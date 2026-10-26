@@ -28,7 +28,7 @@ from relax.algorithms import algorithm_needs_critic
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
 from relax.components.recovery import InferenceRecoveryState, inference_recovery_enabled
 from relax.core.node_group_affinity import require_control_plane_resource, with_control_plane_affinity
-from relax.core.optional_roles import GENRM_ROLE, register_extra_roles
+from relax.core.optional_roles import GENRM_ROLE, is_draft_only, register_extra_roles
 from relax.core.registry import ALGOS, ROLES, process_role
 from relax.core.service import Service, create_placement_group
 from relax.distributed.checkpoint_service.coordinator.service import create_dcs_deployment
@@ -204,11 +204,12 @@ class Controller:
         self._fault_events = fault_events
         self._fault_recovery = fault_recovery
         self.config = config
-        if getattr(config, "train_backend", None) == "fsdp_turbo":
+        draft_only = is_draft_only(config)
+        if not draft_only and getattr(config, "train_backend", None) == "fsdp_turbo":
             from relax.backends.fsdp_turbo.checkpoint_metadata import remember_initial_load_policy
 
             remember_initial_load_policy(config)
-        if checkpoint_saving_enabled(config):
+        if not draft_only and checkpoint_saving_enabled(config):
             from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_generation
 
             config._turbo_checkpoint_generation = checkpoint_generation(config.save)
@@ -270,7 +271,7 @@ class Controller:
 
         # SFT: fill in num_rollout / num_rollout_per_epoch before any actor
         # is launched (RL is resolved later in placement_group.py).
-        self._sft_line_offsets_cache = resolve_sft_num_rollout(self.config)
+        self._sft_line_offsets_cache = None if draft_only else resolve_sft_num_rollout(self.config)
 
         try:
             # Agentic shards and data-source actors may read model metadata as
@@ -280,21 +281,26 @@ class Controller:
             # Include data-system initialization in the constructor cleanup
             # transaction: a cluster-handshake orchestration error can happen
             # after the owner actor has created global TQ state.
-            from relax.distributed.replay_manager import replay_data_manager
+            if draft_only:
+                self.requires_clean_shutdown = False
+                self.dcs = None
+                self.config.coordinator_url = None
+            else:
+                from relax.distributed.replay_manager import replay_data_manager
 
-            self.requires_clean_shutdown = replay_data_manager.uses_references
-            replay_data_manager.start_run()
-            self._initialize_data_system()
-            self._inference_recovery = self._create_inference_recovery_state()
-            self.dcs, self.config.coordinator_url = create_dcs_deployment(
-                ray_actor_options=with_control_plane_affinity(config, {"num_cpus": 1})
-            )
+                self.requires_clean_shutdown = replay_data_manager.uses_references
+                replay_data_manager.start_run()
+                self._initialize_data_system()
+                self._inference_recovery = self._create_inference_recovery_state()
+                self.dcs, self.config.coordinator_url = create_dcs_deployment(
+                    ray_actor_options=with_control_plane_affinity(config, {"num_cpus": 1})
+                )
 
-            self._metrics_service_enabled = getattr(config, "use_metrics_service", False)
+            self._metrics_service_enabled = not draft_only and getattr(config, "use_metrics_service", False)
             if self._metrics_service_enabled:
                 self._deploy_metrics_service()
 
-            if self.config.use_agentic_rollout and not self.config.debug_train_only:
+            if not draft_only and self.config.use_agentic_rollout and not self.config.debug_train_only:
                 deploy_agentic_chat_api_services(
                     config=self.config,
                     runtime_env=self.runtime_env,
@@ -307,7 +313,7 @@ class Controller:
                 raise
 
             autoscaler_config_path = getattr(config, "autoscaler_config", None)
-            if autoscaler_config_path:
+            if not draft_only and autoscaler_config_path:
                 from relax.utils.autoscaler.config import AutoscalerConfig
                 from relax.utils.utils import get_serve_url
 
@@ -682,6 +688,8 @@ class Controller:
         return backend_dict
 
     def _close_data_system(self, *, restarting: bool = False) -> None:
+        if is_draft_only(getattr(self, "config", None)):
+            return
         from relax.distributed.replay_manager import replay_data_manager
 
         try:
@@ -1237,12 +1245,15 @@ class Controller:
         )
 
     def register_all_serve(self):
-        validate_ppo_config(self.config)
+        draft_only = is_draft_only(self.config)
 
-        teacher_pg, self._teacher_manager = maybe_start_managed_opd_teacher(
-            self.config,
-            runtime_env=self.runtime_env,
-        )
+        teacher_pg = None
+        if not draft_only:
+            validate_ppo_config(self.config)
+            teacher_pg, self._teacher_manager = maybe_start_managed_opd_teacher(
+                self.config,
+                runtime_env=self.runtime_env,
+            )
 
         algo_key = resolve_sft_algo_key(self.config)
         if algo_key not in ALGOS:
@@ -1254,7 +1265,8 @@ class Controller:
 
         # Fail-fast on missing SFT producer role; without this the train
         # workers silently block on TransferQueue forever.
-        validate_sft_resource(self.config)
+        if not draft_only:
+            validate_sft_resource(self.config)
         # Register optional services (e.g., GenRM, SFT-side rollout)
         extra_roles = register_extra_roles(self.config, algo)
 
@@ -1262,7 +1274,9 @@ class Controller:
         role_names = {str(r) for r in roles_iter}
         # SFT path returns ROLES_SFT_ONLY (no `rollout` attr); rollout may be
         # injected via extra_roles — gate on the unified name set, not the enum.
-        actor_rollout_colocate = self.config.colocate and "rollout" in role_names and "actor" in role_names
+        actor_rollout_colocate = (
+            not draft_only and self.config.colocate and "rollout" in role_names and "actor" in role_names
+        )
 
         roles_to_create = []
         for role in roles_iter:
@@ -1288,7 +1302,9 @@ class Controller:
 
             roles_to_create.append((role, cls, num_gpus, data_source))
 
-        self._maybe_resolve_num_rollout(roles_to_create)
+        if not draft_only:
+            self._maybe_resolve_num_rollout(roles_to_create)
+
         relax_utils.report_train_start(_build_train_start_config(self.config))
 
         actor_rollout_pg_roles = _actor_rollout_pg_roles(self.config)
@@ -1358,7 +1374,7 @@ class Controller:
             logger.error(f"Failed to report error to metrics service: {e}")
 
     def _shutdown_agentic_rollout_services(self) -> None:
-        if not self.config.use_agentic_rollout:
+        if is_draft_only(self.config) or not self.config.use_agentic_rollout:
             return
         shutdown_agentic_chat_api_services()
 
@@ -1597,7 +1613,11 @@ class Controller:
         # Start all services in parallel without blocking on their completion
         # Each service runs independently: rollout, actor, critic, etc.
         async def run_all_services(*, resume_existing: bool = False, startup: GlobalStartup):
-            if not resume_existing and not (self.config.debug_train_only or self.config.debug_rollout_only):
+            if (
+                not resume_existing
+                and not is_draft_only(self.config)
+                and not (self.config.debug_train_only or self.config.debug_rollout_only)
+            ):
                 # Pass genRM manager(s) to actor for coordinated offload/onload
                 if GENRM_ROLE in self.serve_dict and not self.config.fully_async:
                     genrm_service = self.serve_dict[GENRM_ROLE]
@@ -1864,6 +1884,12 @@ class Controller:
         self._dispose_rollout_manager()
 
         shutdown_managed_opd_teacher(self._teacher_manager)
+
+        if "draft" in self.serve_dict:
+            try:
+                self.serve_dict["draft"].shutdown(timeout=45)
+            except Exception as e:
+                logger.warning(f"Failed to stop draft service: {e}")
 
         self._shutdown_agentic_rollout_services()
 
@@ -2268,12 +2294,13 @@ class Controller:
         saved_global_restart_count = self._global_restart_count
 
         try:
-            # A first checkpoint may finish while old services are shutting down.
-            if checkpoint_saving_enabled(config):
-                from relax.backends.fsdp_turbo.checkpoint_publication import fence_checkpoint_publishers
+            if not is_draft_only(config):
+                # A first checkpoint may finish while old services are shutting down.
+                if checkpoint_saving_enabled(config):
+                    from relax.backends.fsdp_turbo.checkpoint_publication import fence_checkpoint_publishers
 
-                fence_checkpoint_publishers(config.save)
-            recovery_load_path(config)
+                    fence_checkpoint_publishers(config.save)
+                recovery_load_path(config)
             self.__init__(config, runtime_env, fault_events=self._fault_events, fault_recovery=self._fault_recovery)
             self._fault_rebuild_ready = self._fault_recovery
             if self._fault_events is not None:

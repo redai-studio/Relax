@@ -18,6 +18,7 @@ orchestrator. Three responsibilities:
 from argparse import Namespace
 from uuid import uuid4
 
+from relax.core.optional_roles import is_draft_only
 from relax.engine.sft.runtime import is_i2i_sft, is_offline_mode, is_preference_mode, resolve_sft_eval_split
 from relax.utils.logging_utils import get_logger
 
@@ -31,6 +32,8 @@ def resolve_sft_algo_key(config: Namespace) -> str:
     Same priority order as ``process_role`` in ``relax.core.registry`` so the
     ROLES set and the ALGOS dict stay consistent.
     """
+    if is_draft_only(config):
+        return "draft"
     if is_offline_mode(config):
         return "sft"
     return config.advantage_estimator

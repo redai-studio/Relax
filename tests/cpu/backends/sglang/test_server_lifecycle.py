@@ -1,0 +1,398 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Shared server lifecycle tests; no model, GPU, or Ray runtime is started."""
+
+import multiprocessing
+import os
+import signal
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from relax.backends.sglang import sglang_engine as module
+
+
+@pytest.mark.parametrize("startup_timeout", [None, 900.0, 1200.0])
+def test_shared_startup_keeps_callers_timeout_authority(monkeypatch, startup_timeout):
+    # Legacy callers may permit an hour for weight loading and compilation.
+    clock = [0.0]
+    process = Mock(pid=123)
+    process.is_alive.return_value = True
+    monkeypatch.setattr(module.multiprocessing, "Process", lambda **kw: process)
+    monkeypatch.setattr(module.multiprocessing, "set_start_method", lambda *a, **kw: None)
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    stopped = Mock()
+    monkeypatch.setattr(module, "stop_server_process", stopped)
+    session = Mock()
+    session.__enter__ = Mock(return_value=session)
+    session.__exit__ = Mock(return_value=False)
+
+    def ready(*args, **kwargs):
+        clock[0] = 1000.0
+        return SimpleNamespace(status_code=200)
+
+    session.get.side_effect = ready
+    monkeypatch.setattr(module.requests, "Session", lambda: session)
+    kwargs = {} if startup_timeout is None else {"startup_timeout": startup_timeout}
+    engine = module.SGLangEngine(SimpleNamespace(), rank=0, **kwargs)
+    args = SimpleNamespace(node_rank=0, api_key=None, url=lambda: "http://test")
+    if startup_timeout == 900.0:
+        with pytest.raises(TimeoutError):
+            module.launch_server_process(args, startup_timeout=engine.startup_timeout)
+        stopped.assert_called_once()
+    else:
+        assert module.launch_server_process(args, startup_timeout=engine.startup_timeout) is process
+        stopped.assert_not_called()
+        assert session.get.call_count == 2
+
+
+@pytest.mark.parametrize("node_rank", [0, 1])
+def test_launch_publishes_process_before_health_and_returns_followers(monkeypatch, node_rank):
+    process = Mock(pid=123)
+    events = []
+    process.start.side_effect = lambda: events.append("start")
+    monkeypatch.setattr(module.multiprocessing, "Process", lambda **kw: process)
+    monkeypatch.setattr(module.multiprocessing, "set_start_method", lambda *a, **kw: None)
+    monkeypatch.setattr(module, "_wait_server_healthy", lambda **kw: events.append(("ready", kw["timeout"])))
+    args = SimpleNamespace(node_rank=node_rank, api_key=None, url=lambda: "http://test")
+    result = module.launch_server_process(args, startup_timeout=7, on_started=lambda p: events.append("owned"))
+    assert result is process
+    assert events == ["start", "owned"] + ([("ready", 7)] if node_rank == 0 else [])
+
+
+@pytest.mark.parametrize("stage", ["callback", "health", "interrupt"])
+def test_launch_failure_cleans_owned_process(monkeypatch, stage):
+    process = Mock(pid=123)
+    monkeypatch.setattr(module.multiprocessing, "Process", lambda **kw: process)
+    monkeypatch.setattr(module.multiprocessing, "set_start_method", lambda *a, **kw: None)
+    stopped = Mock()
+    monkeypatch.setattr(module, "stop_server_process", stopped)
+
+    def fail(*a, **kw):
+        if stage == "interrupt":
+            raise KeyboardInterrupt("startup")
+        raise TimeoutError("startup")
+
+    monkeypatch.setattr(module, "_wait_server_healthy", fail)
+    args = SimpleNamespace(node_rank=0, api_key=None, url=lambda: "http://test")
+    with pytest.raises((TimeoutError, KeyboardInterrupt), match="startup"):
+        module.launch_server_process(args, on_started=fail if stage == "callback" else None)
+    stopped.assert_called_once_with(process, timeout=30)
+
+
+def test_launch_cancelled_before_start_has_no_process(monkeypatch):
+    cancel = threading.Event()
+    cancel.set()
+    construct = Mock()
+    monkeypatch.setattr(module.multiprocessing, "Process", construct)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        module.launch_server_process(SimpleNamespace(), cancel_event=cancel)
+    construct.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["health_generate", "flush_cache"])
+def test_health_timeout_and_cancellation_are_bounded(monkeypatch, phase):
+    session = Mock()
+    session.__enter__ = Mock(return_value=session)
+    session.__exit__ = Mock(return_value=False)
+    timeouts = []
+
+    def get(url, *, headers, timeout):
+        timeouts.append(timeout)
+        return SimpleNamespace(status_code=503 if url.endswith(phase) else 200)
+
+    session.get.side_effect = get
+    monkeypatch.setattr(module.requests, "Session", lambda: session)
+    with pytest.raises(TimeoutError, match=phase):
+        module._wait_server_healthy("http://test", None, lambda: True, timeout=0.02)
+    assert timeouts and all(0 < timeout <= 0.02 for timeout in timeouts)
+    assert session.trust_env is False
+    cancel = threading.Event()
+    session.get.side_effect = lambda *a, **kw: cancel.set() or SimpleNamespace(status_code=200)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        module._wait_server_healthy("http://test", None, lambda: True, timeout=1, cancel_event=cancel)
+
+
+@pytest.mark.parametrize("listener", ["owned", "anonymous", "other_key"])
+def test_health_verifies_private_service_before_warmup_or_flush(monkeypatch, listener):
+    calls = []
+    session = Mock()
+    session.__enter__ = Mock(return_value=session)
+    session.__exit__ = Mock(return_value=False)
+
+    def get(url, *, timeout, headers=None):
+        calls.append((url.rsplit("/", 1)[-1], bool(headers)))
+        assert timeout <= 5
+        if url.endswith("get_model_info"):
+            allowed = listener == "anonymous" or (listener == "owned" and headers)
+            return SimpleNamespace(status_code=200 if allowed else 401)
+        return SimpleNamespace(status_code=200)
+
+    session.get.side_effect = get
+    monkeypatch.setattr(module.requests, "Session", lambda: session)
+    if listener == "owned":
+        module._wait_server_healthy("http://test", "private-key", lambda: True, timeout=5)
+        assert calls == [
+            ("get_model_info", True),
+            ("get_model_info", False),
+            ("health_generate", True),
+            ("flush_cache", True),
+        ]
+    else:
+        with pytest.raises(RuntimeError, match="API key"):
+            module._wait_server_healthy("http://test", "private-key", lambda: True, timeout=5)
+        assert all(endpoint == "get_model_info" for endpoint, _ in calls)
+
+
+def test_shutdown_can_cancel_an_engine_before_init(monkeypatch):
+    engine = module.SGLangEngine(SimpleNamespace(rollout_external=False), rank=0)
+    engine.shutdown()
+    assert engine._startup_cancel.is_set()
+    process = Mock(pid=123)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        engine._set_server_process(process)
+    stopped = Mock()
+    monkeypatch.setattr(module, "stop_server_process", stopped)
+    engine.shutdown()
+    engine.shutdown()
+    stopped.assert_called_once_with(process, timeout=30)
+
+
+def test_shutdown_unregisters_engine_after_deferred_registration(monkeypatch):
+    engine = module.SGLangEngine(SimpleNamespace(rollout_external=False), rank=0)
+    engine.node_rank = 0
+    # Scale-out engines skip registration during init, then register later.
+    engine._skip_router_registration = True
+    unregister = Mock()
+    monkeypatch.setattr(engine, "unregister_from_router", unregister)
+    engine.shutdown()
+    unregister.assert_called_once_with(timeout=5.0)
+
+
+@pytest.mark.parametrize("engine_class", [module.SGLangEngine, module.GenRMEngine])
+@pytest.mark.parametrize("node_rank", [0, 1])
+def test_teacher_and_genrm_retain_shared_initialization_and_idempotent_cleanup(monkeypatch, engine_class, node_rank):
+    args = SimpleNamespace(rollout_external=False, sglang_router_ip="", sglang_router_port=0)
+    server_args = {"node_rank": node_rank, "dp_size": 1, "host": "127.0.0.1", "port": 20000}
+    for name in ("_compute_server_args", "_compute_genrm_server_args"):
+        monkeypatch.setattr(module, name, lambda *args, **kwargs: (server_args.copy(), []))
+    monkeypatch.setattr(module, "_apply_sglang_policy_load_plan", lambda value, args: value)
+    monkeypatch.setattr(module, "ServerArgs", lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(
+        module, "Envs", SimpleNamespace(RELAX_OPD_PER_POS_TOKEN_IDS=False, RELAX_REPLAY_REFERENCES=False)
+    )
+    process = Mock(pid=123)
+    launches = []
+
+    def launch(server_args, **kwargs):
+        launches.append(kwargs)
+        kwargs["on_started"](process)
+        return process
+
+    monkeypatch.setattr(module, "launch_server_process", launch)
+    stopped = Mock()
+    monkeypatch.setattr(module, "stop_server_process", stopped)
+    engine = engine_class(args, rank=node_rank)
+    router, dcs = Mock(), Mock()
+    monkeypatch.setattr(engine, "register_to_router", router)
+    monkeypatch.setattr(engine, "register_dcs", dcs)
+    monkeypatch.setattr(engine, "get_pid_and_node_id", lambda: {"pid": 123, "node_id": "test"})
+    init_kwargs = (
+        {"skip_router_registration": True, "skip_dcs_registration": True}
+        if engine_class is module.SGLangEngine
+        else {}
+    )
+    engine.init("127.0.0.1:20002", 20000, 20001, **init_kwargs)
+    assert engine.process is process
+    assert launches[0]["startup_timeout"] is None  # Existing manager/barrier owns its budget.
+    assert launches[0]["isolate_process_group"] is False
+    router.assert_not_called()
+    dcs.assert_not_called()
+    engine.shutdown()
+    engine.shutdown()
+    stopped.assert_called_once_with(process, timeout=30)
+
+
+def _orphan_worker(ready, connection) -> None:
+    os.setsid()
+    ready.value = True
+    child = os.fork()
+    if child == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        connection.send(os.getpid())
+        connection.close()
+        while True:
+            time.sleep(1)
+    os._exit(0)
+
+
+@pytest.mark.skipif(os.name != "posix" or not Path("/proc").exists(), reason="requires Linux process groups")
+def test_stop_cleans_orphaned_worker_after_session_leader_exits():
+    ctx = multiprocessing.get_context("fork")
+    ready = ctx.RawValue("b", False)
+    receive, send = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=_orphan_worker, args=(ready, send))
+    process._relax_session_ready = ready
+    process.start()
+    send.close()
+    try:
+        assert receive.poll(5)
+        worker = receive.recv()
+        process.join(timeout=5)
+        assert not process.is_alive()
+        module.stop_server_process(process, timeout=2)
+        module.stop_server_process(process, timeout=2)
+        # Cleanup must have completed before returning, not eventually later.
+        try:
+            state = Path(f"/proc/{worker}/stat").read_text().split(") ", 1)[1][0]
+        except FileNotFoundError:
+            state = "gone"
+        assert state in ("Z", "gone")
+    finally:
+        receive.close()
+        if ready.value:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        process.join(timeout=2)
+
+
+def _sleep_forever() -> None:
+    while True:
+        time.sleep(1)
+
+
+def test_stop_discovers_workers_after_killing_leader(monkeypatch):
+    import psutil
+
+    events = []
+    process = Mock(pid=123, _relax_session_ready=SimpleNamespace(value=True))
+    process._relax_stopped = False
+    process.is_alive.return_value = False
+    process.join.side_effect = lambda **kw: events.append("join")
+    worker = Mock(pid=124)
+    worker.is_running.return_value = True
+    worker.status.return_value = psutil.STATUS_RUNNING
+
+    def scan():
+        events.append("scan")
+        # A worker created during leader termination is visible after join.
+        return [worker] if events.count("scan") == 1 else []
+
+    monkeypatch.setattr(psutil, "process_iter", scan)
+    monkeypatch.setattr(module.os, "getpgid", lambda pid: 123)
+    monkeypatch.setattr(module.os, "killpg", lambda *args: events.append("kill"))
+    module.stop_server_process(process, timeout=2)
+    assert events == ["kill", "join", "scan", "kill", "scan"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires fork")
+def test_stop_before_session_handshake_avoids_callers_process_group(monkeypatch):
+    ctx = multiprocessing.get_context("fork")
+    process = ctx.Process(target=_sleep_forever)
+    process._relax_session_ready = ctx.RawValue("b", False)
+    process.start()
+    kill_group = Mock()
+    monkeypatch.setattr(module.os, "killpg", kill_group)
+    try:
+        module.stop_server_process(process, timeout=2)
+        assert not process.is_alive()
+        kill_group.assert_not_called()
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(timeout=2)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires fork")
+def test_concurrent_cleanup_is_idempotent_and_waits_for_process():
+    ctx = multiprocessing.get_context("fork")
+    process = ctx.Process(target=_sleep_forever)
+    process.start()
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def stop():
+        try:
+            barrier.wait(timeout=2)
+            module.stop_server_process(process, timeout=2)
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=stop) for _ in range(2)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        assert not any(thread.is_alive() for thread in threads)
+        assert not errors and not process.is_alive()
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(timeout=2)
+
+
+def _fake_http_server(connection, parent_pid, reference_publication) -> None:
+    child = os.fork()
+    if child == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        _sleep_forever()
+    connection.send((os.getpid(), child))
+    connection.close()
+    _sleep_forever()
+
+
+def _cpu_server_owner(connection) -> None:
+    ctx = multiprocessing.get_context("fork")
+    module._launch_server_with_patches = _fake_http_server
+    child = ctx.Process(
+        target=module._launch_server_in_session, args=(connection, ctx.RawValue("b", False), os.getpid())
+    )
+    child.start()
+    _sleep_forever()
+
+
+@pytest.mark.skipif(os.name != "posix" or not Path("/proc").exists(), reason="requires Linux process groups")
+def test_session_watchdog_stops_server_group_when_owner_dies():
+    ctx = multiprocessing.get_context("fork")
+    receive, send = ctx.Pipe(duplex=False)
+    owner = ctx.Process(target=_cpu_server_owner, args=(send,))
+    owner.start()
+    send.close()
+    server = None
+    try:
+        assert receive.poll(5)
+        server, worker = receive.recv()
+        owner.kill()
+        owner.join(timeout=2)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            running = []
+            for pid in (server, worker):
+                try:
+                    state = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1][0]
+                    if state != "Z":
+                        running.append(pid)
+                except FileNotFoundError:
+                    pass
+            if not running:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail(f"Owner watchdog left live processes: {running}")
+    finally:
+        receive.close()
+        if owner.is_alive():
+            owner.kill()
+        owner.join(timeout=2)
+        if server is not None:
+            try:
+                os.killpg(server, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

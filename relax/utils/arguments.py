@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import argparse
+import importlib
 import json
 import math
 import os
@@ -8,7 +9,9 @@ import sys
 import time
 import uuid
 import warnings
-from typing import Any
+from argparse import Namespace
+from types import ModuleType
+from typing import Any, Callable
 
 import yaml
 from sglang_router.launch_router import RouterArgs
@@ -16,6 +19,7 @@ from sglang_router.launch_router import RouterArgs
 from relax.algorithms import get_algorithm, list_algorithm_names
 from relax.backends.sglang.arguments import sglang_parse_args
 from relax.backends.sglang.arguments import validate_args as sglang_validate_args
+from relax.core.optional_roles import is_draft_only
 from relax.engine.sft.data_pipeline_config import configure_sft_data_pipeline
 from relax.engine.sft.runtime import is_dpo_mode, is_offline_mode, is_sft_mode
 from relax.utils import device as device_utils
@@ -195,6 +199,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
     def add_slime_arguments(parser):
         # Ray
         def add_serve_arguments(parser):
+            parser.add_argument("--draft-backend-factory-path", type=str, default=None)
+            parser.add_argument("--specforge-repo-dir", help=argparse.SUPPRESS)  # Legacy option; no longer used.
             parser.add_argument(
                 "--resource",
                 type=json.loads,
@@ -3048,6 +3054,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             help="Path to the YAML config for custom function arguments.",
         )
         parser.add_argument(
+            "--custom-config-factory",
+            help=(
+                "Import path of a config factory. A module with add_arguments(parser) registers options on the "
+                "standalone parser and receives its Namespace; other factories receive arguments after --."
+            ),
+        )
+        parser.add_argument(
             "--normalize-bbox",
             action=argparse.BooleanOptionalAction,
             default=True,
@@ -3064,12 +3077,71 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
     return add_slime_arguments
 
 
-def _pre_parse_mode():
+def _validate_draft_only_args(args: Namespace) -> None:
+    if not args.draft_backend_factory_path:
+        raise ValueError("standalone draft requires --draft-backend-factory-path")
+    if not (args.custom_config_path or args.custom_config_factory):
+        raise ValueError("standalone draft requires --custom-config-path or --custom-config-factory")
+    if not isinstance(args.resource, dict):
+        raise ValueError("--resource must be a JSON mapping")
+    role_resource = args.resource.get("draft")
+    if not isinstance(role_resource, list) or len(role_resource) != 2:
+        raise ValueError("--resource must contain 'draft': [num_serves, total_gpus]")
+    num_serves, total_gpus = role_resource
+    if type(num_serves) is not int or num_serves != 1 or type(total_gpus) is not int or total_gpus < 1:
+        raise ValueError(f"standalone draft requires one service replica and at least one GPU; got {role_resource}")
+
+
+def _get_custom_config_factory(path: str) -> tuple[ModuleType, Callable[..., dict[str, Any]]]:
+    module_path, separator, name = path.rpartition(".")
+    if not separator or not module_path or not name:
+        raise ValueError("--custom-config-factory must be a dotted function path")
+    module = importlib.import_module(module_path)
+    return module, getattr(module, name)
+
+
+def _load_custom_config(args: Namespace, *, protected_keys: set[str] | None = None) -> None:
+    """Merge YAML or factory config, preserving protected standalone CLI
+    settings."""
+    config_factory = getattr(args, "custom_config_factory", None)
+    if args.custom_config_path and config_factory:
+        raise ValueError("--custom-config-path and --custom-config-factory are mutually exclusive")
+    if config_factory:
+        module, factory = _get_custom_config_factory(config_factory)
+        if not is_draft_only(args):
+            raise ValueError("--custom-config-factory currently supports draft-only mode")
+        if not callable(getattr(module, "add_arguments", None)):
+            raise ValueError("custom config factory module must define add_arguments(parser)")
+        custom_config = factory(args, role_args=args)
+    elif args.custom_config_path:
+        with open(args.custom_config_path) as file:
+            custom_config = yaml.safe_load(file) or {}
+    else:
+        return
+    if not isinstance(custom_config, dict):
+        raise ValueError("custom config must contain a mapping")
+    if "resource" in custom_config:
+        resource = custom_config["resource"]
+        if not isinstance(resource, dict) or not resource:
+            raise ValueError("custom config resource must be a nonempty mapping")
+        if is_draft_only(Namespace(resource=resource)) != is_draft_only(args):
+            raise ValueError(
+                "custom config cannot switch between draft-only and other training modes; "
+                "select the mode with --resource on the command line"
+            )
+    for key, value in custom_config.items():
+        if protected_keys is not None and key in protected_keys:
+            continue
+        if hasattr(args, key):
+            logger.info(f"Warning: Argument {key} is already set to {getattr(args, key)}, will override with {value}.")
+        setattr(args, key, value)
+
+
+def _pre_parse_mode() -> tuple[Namespace, list[str]]:
     """Pre-parse CLI to extract arguments that control parsing flow.
 
-    These arguments are removed from add_slime_arguments to avoid registering
-    them twice.  The returned namespace is merged into the final ``args`` after
-    Phase 2 parsing.
+    Return unconsumed arguments for standalone parsing. Merge the routing
+    options back after parsing, including options shared with the main parser.
     """
     temp_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     temp_parser.add_argument(
@@ -3079,10 +3151,21 @@ def _pre_parse_mode():
     temp_parser.add_argument("--debug-train-only", action="store_true", default=False)
     temp_parser.add_argument("--load-debug-rollout-data", type=str, default=None)
     temp_parser.add_argument("--skip-hf-validate", action="store_true", default=False)
-    temp_parser.add_argument("--loss-type", default=None)
-    temp_parser.add_argument("--generation-task", default=None)
-    temp_args, _ = temp_parser.parse_known_args()
-    return temp_args
+    temp_parser.add_argument("--resource", type=json.loads, default=argparse.SUPPRESS)
+    temp_parser.add_argument("--custom-config-path")
+    temp_parser.add_argument("--custom-config-factory")
+    temp_args, remaining = temp_parser.parse_known_args()
+    if hasattr(temp_args, "resource") and (not isinstance(temp_args.resource, dict) or not temp_args.resource):
+        raise ValueError("--resource must be a nonempty mapping")
+    if temp_args.custom_config_path and temp_args.custom_config_factory:
+        raise ValueError("--custom-config-path and --custom-config-factory are mutually exclusive")
+    # Image SFT selects a different validation path. Leave its arguments
+    # available to the full parser so its defaults and choices still apply.
+    image_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    image_parser.add_argument("--loss-type")
+    image_parser.add_argument("--generation-task")
+    image_parser.parse_known_args(remaining, namespace=temp_args)
+    return temp_args, remaining
 
 
 def _pre_parse_cli_model_source():
@@ -3150,11 +3233,12 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
 
     add_slime_arguments = get_slime_extra_args_provider(add_custom_arguments)
 
-    pre = _pre_parse_mode()
+    pre, remaining = _pre_parse_mode()
+    draft_only = is_draft_only(pre)
     from relax.engine.sft.runtime import is_i2i_sft
 
     image_sft = is_i2i_sft(pre)
-    skip_sglang = pre.debug_train_only or pre.load_debug_rollout_data is not None or image_sft
+    skip_sglang = draft_only or pre.debug_train_only or pre.load_debug_rollout_data is not None or image_sft
 
     # Phase 1: Parse sglang args independently (separate parser, parse_known_args).
     # Skipped when sglang servers are not needed.
@@ -3164,23 +3248,33 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
         sglang_ns = sglang_parse_args()
         teacher_sglang_ns = teacher_sglang_parse_args()
 
-    # Phase 2: Parse megatron + slime args.
+    # Phase 2: Register the same Relax arguments for every role. Standalone
+    # backends do not need Megatron model arguments or HF model validation.
     # Uses ignore_unknown_args=True so that --sglang-* and pre-parsed CLI flags
     # are silently ignored by the megatron parser.
-    from relax.backends.megatron.arguments import megatron_parse_args
-    from relax.backends.megatron.arguments import validate_args as megatron_validate_args
+    if draft_only:
+        parser = add_slime_arguments(argparse.ArgumentParser(allow_abbrev=False))
+        if pre.custom_config_factory:
+            module, _ = _get_custom_config_factory(pre.custom_config_factory)
+            add_factory_arguments = getattr(module, "add_arguments", None)
+            if callable(add_factory_arguments):
+                parser = add_factory_arguments(parser)
+        args = parser.parse_args(remaining)
+    else:
+        from relax.backends.megatron.arguments import megatron_parse_args
+        from relax.backends.megatron.arguments import validate_args as megatron_validate_args
 
-    args = megatron_parse_args(
-        extra_args_provider=add_slime_arguments,
-        model_source=model_source,
-        skip_hf_validate=(
-            pre.debug_rollout_only
-            or pre.skip_hf_validate
-            or image_sft
-            or pre.train_backend == "fsdp_turbo"
-            or (model_source is not None and is_s3_uri(model_source.uri))
-        ),
-    )
+        args = megatron_parse_args(
+            extra_args_provider=add_slime_arguments,
+            model_source=model_source,
+            skip_hf_validate=(
+                pre.debug_rollout_only
+                or pre.skip_hf_validate
+                or image_sft
+                or pre.train_backend == "fsdp_turbo"
+                or (model_source is not None and is_s3_uri(model_source.uri))
+            ),
+        )
 
     # Merge pre-parsed args into the main namespace
     for key, value in vars(pre).items():
@@ -3195,6 +3289,28 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     if teacher_sglang_ns is not None:
         for key, value in vars(teacher_sglang_ns).items():
             setattr(args, key, value)
+
+    if draft_only:
+        _validate_draft_only_args(args)
+        if "--" in sys.argv and sys.argv[sys.argv.index("--") + 1 :] and not args.custom_config_factory:
+            parser.error("arguments after -- require --custom-config-factory")
+        # Preserve the original role parser's CLI/default precedence. New
+        # shared defaults must not hide fields previously supplied by YAML.
+        protected_keys = (set(vars(pre)) - {"loss_type", "generation_task"}) | {
+            "resource",
+            "draft_backend_factory_path",
+            "custom_config_path",
+            "custom_config_factory",
+            "specforge_repo_dir",
+            "enable_affinity",
+        }
+        protected_keys.update(
+            parser._option_string_actions[option].dest
+            for arg in remaining
+            if (option := arg.split("=", 1)[0]) in parser._option_string_actions
+        )
+        _load_custom_config(args, protected_keys=protected_keys)
+        return args
 
     # Preserve whether the user explicitly requested a rollout start before
     # validation derives 0 for an apparent HF/cold-start load. Actor init uses
@@ -4057,6 +4173,9 @@ def apply_custom_config_overrides(args) -> None:
     what stops a YAML file from quietly switching on a flag the algorithm
     forbids.
     """
+    if getattr(args, "custom_config_factory", None):
+        raise ValueError("--custom-config-factory currently supports draft-only mode")
+
     if not args.custom_config_path:
         return
 
@@ -4064,6 +4183,18 @@ def apply_custom_config_overrides(args) -> None:
     use_critic_before_override = getattr(args, "use_critic", False)
     with open(args.custom_config_path) as f:
         data = yaml.safe_load(f) or {}
+    if not isinstance(data, dict):
+        raise ValueError("custom config must contain a mapping")
+    if "resource" in data:
+        resource = data["resource"]
+        if not isinstance(resource, dict) or not resource:
+            raise ValueError("custom config resource must be a nonempty mapping")
+
+        if is_draft_only(Namespace(resource=resource)) != is_draft_only(args):
+            raise ValueError(
+                "custom config cannot switch between draft-only and other "
+                "training modes; select the mode with --resource on the command line"
+            )
     if "sft_objective" in data:
         raise ValueError("sft_objective has been removed; select the training objective with --loss-type instead.")
     for k, v in data.items():

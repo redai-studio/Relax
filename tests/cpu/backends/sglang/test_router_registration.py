@@ -149,8 +149,7 @@ class _Clock:
 
 
 def _make_engine(sglang_engine_module):
-    engine = sglang_engine_module.SGLangEngine.__new__(sglang_engine_module.SGLangEngine)
-    engine.args = SimpleNamespace()
+    engine = sglang_engine_module.SGLangEngine(SimpleNamespace(), rank=0)
     engine.node_rank = 0
     engine.worker_type = "regular"
     engine.router_ip = "router"
@@ -541,7 +540,7 @@ def test_pd_init_requires_successful_router_registration(monkeypatch, sglang_eng
     engine._skip_router_registration = False
     engine.register_to_router = Mock(return_value=registered)
     process = SimpleNamespace(pid=123, is_alive=lambda: False)
-    launch = Mock(return_value=process)
+    launch = Mock(side_effect=lambda args, **kwargs: kwargs["on_started"](process) or process)
     monkeypatch.setattr(sglang_engine_module, "launch_server_process", launch)
     monkeypatch.setattr(sglang_engine_module, "ServerArgs", SimpleNamespace)
     monkeypatch.setattr(sglang_engine_module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
@@ -554,7 +553,9 @@ def test_pd_init_requires_successful_router_registration(monkeypatch, sglang_eng
             engine._init_normal(server_args, apply_policy_load_plan=False)
 
     assert engine.process is process
-    launch.assert_called_once_with(SimpleNamespace(**server_args), reference_publication=False)
+    launch.assert_called_once()
+    assert launch.call_args.args == (SimpleNamespace(**server_args),)
+    assert launch.call_args.kwargs["reference_publication"] is False
     engine.register_to_router.assert_called_once_with(bootstrap_port=9000)
 
 
@@ -672,11 +673,12 @@ def test_pd_shutdown_kills_owned_server_even_if_unregister_raises(monkeypatch, s
     unregister = Mock(side_effect=RuntimeError("router is unavailable"))
     killed = Mock()
     monkeypatch.setattr(engine, "unregister_from_router", unregister)
-    monkeypatch.setattr(sglang_engine_module, "kill_process_tree", killed)
+    process = engine.process
+    monkeypatch.setattr(sglang_engine_module, "stop_server_process", killed)
     with pytest.raises(RuntimeError, match="router is unavailable"):
         engine.shutdown()
     unregister.assert_called_once_with(timeout=5.0)
-    killed.assert_called_once_with(123)
+    killed.assert_called_once_with(process, timeout=engine.shutdown_timeout)
     engine.process = None  # Do not exercise the destructor with the fake pid.
 
 

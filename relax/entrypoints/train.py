@@ -21,6 +21,7 @@ try_import_telemetry_hook()
 
 from relax.core.controller import Controller  # noqa: E402
 from relax.core.node_group_affinity import maybe_pin_baseline_to_stable  # noqa: E402
+from relax.core.optional_roles import is_draft_only  # noqa: E402
 from relax.distributed.replay_manager import configure_training_replay  # noqa: E402
 from relax.utils.agentic_obs.run_hooks import RunRecorder  # noqa: E402
 from relax.utils.arguments import parse_args  # noqa: E402
@@ -85,7 +86,7 @@ def _graceful_shutdown(sig=None, frame=None, exit_code: int | None = None):
             if sig is not None:
                 _run_recorder.record_outcome("cancelled", reason=f"Received {sig_name}")
             _run_recorder.flush()
-        logger.info(f"Graceful shutdown triggered ({sig_name}) — cleaning up SGLang engines...")
+        logger.info(f"Graceful shutdown triggered ({sig_name}) — cleaning up role services...")
 
         fault_runtime = globals().get("_fault_runtime")
         if fault_runtime is not None:
@@ -188,7 +189,8 @@ def main(args):
         with open(os.path.join(cur_file_dir, "configs/env.yaml")) as file:
             runtime_env = yaml.safe_load(file)
 
-        configure_training_replay(args, runtime_env)
+        if not is_draft_only(args):
+            configure_training_replay(args, runtime_env)
         runtime_env = post_process_env(args, runtime_env)
         if not ray.is_initialized():
             # this is for local ray cluster
@@ -210,9 +212,9 @@ def main(args):
         # init_tracking must run after serve.start() (metrics adapter probes Ray
         # Serve for the /metrics endpoint) and before Controller() (wandb primary
         # writes wandb_run_id into args, which then propagates to remote actors).
-        init_tracking(args)
-
-        maybe_pin_baseline_to_stable(args)
+        if not is_draft_only(args):
+            init_tracking(args)
+            maybe_pin_baseline_to_stable(args)
 
         # Keep the owner reachable even if initialization fails after creating
         # a teacher, router, or some of the training services.

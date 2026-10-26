@@ -15,6 +15,7 @@ import pytest
 
 from relax.components.background_loop import BackgroundLoopRunner
 from relax.components.recovery import RecoveryGate
+from relax.core.optional_roles import is_draft_only
 from relax.engine.rewards.async_eval import EvalJudgeError
 from relax.engine.rollout.base_types import DatasetStateMismatchError
 
@@ -133,6 +134,7 @@ def controller_fixture():
         DatasetStateMismatchError=DatasetStateMismatchError,
         EvalJudgeError=EvalJudgeError,
         GlobalStartup=GlobalStartup,
+        is_draft_only=is_draft_only,
     )
     cls = load_methods(
         "relax/core/controller.py", "Controller", {"restart_serve", "training_loop", "_consume_restart_cycle"}, ns
@@ -330,6 +332,7 @@ def test_entrypoint_exits_nonzero_for_training_failure(fails, expected):
     scope = {
         "Controller": Controller,
         "configure_training_replay": Mock(),
+        "is_draft_only": is_draft_only,
         "os": SimpleNamespace(path=os.path, environ={}),
         "cur_file_dir": str(ROOT),
         "yaml": SimpleNamespace(safe_load=lambda file: {}),

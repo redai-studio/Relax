@@ -31,7 +31,7 @@ cpu_algorithm_registry = _cpu_registry
 
 
 def test_sparse_configuration_uses_the_same_plan_defaults():
-    roles = ("actor", "actor_fwd")
+    roles = ("actor", "actor_fwd", "draft")
     assert global_plan(Namespace(), roles).expected == expected_evidence("global", Namespace(), roles) == 7
 
 

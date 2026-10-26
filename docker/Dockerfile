@@ -271,6 +271,20 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
         assert b['source_commit'] == '9daabcd801c861088d93b8ce8a2a831490ce4bee'; print(b)" && \
     rm -rf /tmp/router-wheels
 
+ARG SPECFORGE_COMMIT=e8b4ea768128ab7e992de44adeec1377318b4fed
+RUN pip install --no-cache-dir --no-deps \
+        "specforge @ git+https://github.com/sgl-project/SpecForge.git@${SPECFORGE_COMMIT}" && \
+    python -c "import json, importlib.metadata as md; \
+c = json.loads(md.distribution('specforge').read_text('direct_url.json'))['vcs_info']['commit_id']; \
+assert c == '${SPECFORGE_COMMIT}', c"
+
+COPY docker/patch/${PATCH_VERSION}/specforge.patch /tmp/specforge.patch
+RUN SP_ROOT="$(python -c 'import os, specforge; print(os.path.dirname(os.path.dirname(specforge.__file__)))')" && \
+    { patch -p1 --forward --no-backup-if-mismatch -d "$SP_ROOT" < /tmp/specforge.patch || \
+        { find "$SP_ROOT" -name '*.rej' -exec cat {} + ; exit 1 ; } ; } && \
+    rm -f /tmp/specforge.patch && \
+    python -c "import inspect; from specforge.training import backend; s = inspect.getsource(backend); \
+assert 'forward_prefetch=False' in s and 'BackwardPrefetch.BACKWARD_POST' in s, 'specforge.patch did not take effect'"
 
 # The complete CUDA patch retains its provenance in the final image.
 COPY docker/patch/${PATCH_VERSION}/megatron.patch /root/Megatron-LM/megatron.patch

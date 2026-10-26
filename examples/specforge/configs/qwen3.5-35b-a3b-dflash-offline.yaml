@@ -1,0 +1,48 @@
+# Replace paths with shared absolute paths before submitting.
+specforge_workflow:
+  mode: offline
+  run:
+    id: qwen3.5-35b-a3b-dflash-offline
+    output_dir: ./outputs/qwen3.5-35b-a3b-dflash-offline
+    stages: [train, export]
+  topology:
+    nnodes: 1
+    nproc_per_node: 8
+  target:
+    model_path: ./models/Qwen3.5-35B-A3B
+    embedding_key: model.language_model.embed_tokens.weight
+    lm_head_key: lm_head.weight
+  draft:
+    algorithm: dflash
+    init: random
+    config_path: examples/specforge/configs/qwen3.5-35b-a3b-dflash.json
+    seed: 42
+    # checkpoint_path: <HF draft directory for weights-only warm start>
+  data:
+    hidden_states_path: ./features/qwen3.5-35b-a3b/data
+    is_preformatted: true
+    max_length: 4096
+    chat_template: qwen
+  training:
+    num_epochs: 1
+    batch_size: 1
+    num_anchors: 512
+    accumulation_steps: 4
+    learning_rate: 1.0e-4
+    max_grad_norm: 1.0
+    lr_warmup_ratio: 0.03
+    save_interval: 100
+    log_interval: 1
+    max_checkpoints: 2
+    dataloader_num_workers: 2
+    fsdp_sharding: FULL_SHARD
+    fsdp_no_sync_grad_accum: false
+    optimizer_cpu_offload: false
+    attention_backend: flex_attention
+    # Exact resume: same run id, paths, data, topology and hyperparameters.
+    # resume_from: ./outputs/qwen3.5-35b-a3b-dflash-offline/qwen3.5-35b-a3b-dflash-offline-latest
+  capture:
+    aux_layer_ids: [1, 10, 19, 28, 37]
+    context_length: 4104
+  export:
+    format: hf

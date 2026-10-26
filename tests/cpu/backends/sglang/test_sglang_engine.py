@@ -134,7 +134,8 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
     process = SimpleNamespace(pid=123, is_alive=lambda: False)
 
-    def launch(server_args, *, reference_publication=False):
+    def launch(server_args, *, reference_publication=False, on_started, **kwargs):
+        on_started(process)
         module._launch_server_with_patches(server_args, module.os.getppid(), reference_publication)
         return process
 

@@ -13,6 +13,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from relax.core.optional_roles import is_draft_only
+
 
 @pytest.fixture(params=[False, True], ids=["stdlib-strenum", "fallback-strenum"])
 def registry_roles(request):
@@ -56,6 +58,7 @@ def test_register_all_serve_sft_colocate_uses_optional_roles(
     monkeypatch.setitem(sys.modules, registry.__name__, registry)
     namespace = {
         "validate_ppo_config": Mock(),
+        "is_draft_only": is_draft_only,
         "maybe_start_managed_opd_teacher": Mock(return_value=(None, None)),
         "resolve_sft_algo_key": Mock(return_value="sft"),
         "ALGOS": {"sft": algo},
