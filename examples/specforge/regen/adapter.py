@@ -159,17 +159,25 @@ class ModelAdapter:
         if type(meta.get("prompt_tokens")) is not int or meta["prompt_tokens"] != len(input_ids):
             raise RejectedCompletion("server_prompt_mismatch: target did not process the complete input prefix")
         finish = meta.get("finish_reason", {})
-        if not isinstance(finish, dict) or finish.get("type") != "stop":
+        if not isinstance(finish, dict) or finish.get("type") not in ("stop", "length"):
             raise RejectedCompletion(f"incomplete_generation: finish_reason={finish!r}")
         text = response.get("text")
         if not isinstance(text, str):
             raise RejectedCompletion("invalid_response: missing text")
         row = copy.deepcopy(event)
-        row["messages"].append(self.parse(prompt, text))
-        rendered = self.renderer.render(row)
-        # Qwen's chat template adds a newline after the end-of-turn token.
-        if rendered.text.rstrip("\n") != (prompt + text).rstrip("\n"):
-            raise RejectedCompletion("template_mismatch: capture text differs from the actual generated sequence")
+        truncated = finish["type"] == "length"
+        if truncated:
+            if not text.strip():
+                raise RejectedCompletion("empty_answer: expected nonempty text")
+            # Audit the raw partial reply; capture consumes the exact preformatted text.
+            row["messages"].append({"role": "assistant", "content": text, "learn": True})
+            rendered = RenderedSample(prompt + text, [[len(prompt), len(prompt) + len(text)]])
+        else:
+            row["messages"].append(self.parse(prompt, text))
+            rendered = self.renderer.render(row)
+            # Qwen's chat template adds a newline after the end-of-turn token.
+            if rendered.text.rstrip("\n") != (prompt + text).rstrip("\n"):
+                raise RejectedCompletion("template_mismatch: capture text differs from the actual generated sequence")
         # Only generated tokens are targets. In non-thinking Qwen the prompt
         # already contains the empty think block; template-only post-EOS
         # whitespace is also excluded. Preserve this exact mask via --preformatted.
@@ -185,12 +193,13 @@ class ModelAdapter:
         ids, mask = tokenize_rendered(rendered, self.tokenizer)
         if ids[: len(input_ids)] != input_ids:
             raise RejectedCompletion("token_prefix_mismatch: capture tokenization changed the generation context")
-        if len(ids) > self.config.max_length:
+        if self.config.max_length is not None and len(ids) > self.config.max_length:
             raise RejectedCompletion("capture_length: complete sample exceeds max_length")
         if not any(a and b for a, b in zip(mask, mask[1:])):
             raise RejectedCompletion("empty_mask: no consecutive supervised tokens")
         row["metadata"]["specforge_regen"].update(
             finish_reason=finish,
+            truncated=truncated,
             prompt_tokens=len(input_ids),
             captured_tokens=len(ids),
             completion_tokens=meta.get("completion_tokens"),

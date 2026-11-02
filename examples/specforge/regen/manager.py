@@ -65,6 +65,7 @@ class RegenManager(MultiEngineManager):
             "base_gpu_id": 0,
             "api_key": self._api_key,
             "context_length": generation.max_length,
+            "allow_auto_truncate": False,
             "max_running_requests": (concurrency + config.num_replicas - 1) // config.num_replicas,
             "mem_fraction_static": config.mem_fraction_static,
             "chunked_prefill_size": config.chunked_prefill_size,

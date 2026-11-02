@@ -32,8 +32,8 @@ class GenerationConfig:
     top_k: int = -1
     repetition_penalty: float = 1.0
     presence_penalty: float = 0.0
-    max_new_tokens: int | None = None
-    max_length: int = 32768
+    max_new_tokens: int | None = 32768
+    max_length: int | None = None
     seed: int = 42
 
     def __post_init__(self) -> None:
@@ -47,10 +47,14 @@ class GenerationConfig:
             raise ValueError("history_reasoning must be preserve or drop")
         if self.reasoning_effort not in ("high", "max"):
             raise ValueError("reasoning_effort must be high or max")
-        if self.max_length <= 8:
+        if self.max_length is not None and self.max_length <= 8:
             raise ValueError("max_length must exceed the 8-token safety margin")
-        if self.max_new_tokens is not None and (self.max_new_tokens < 1 or self.max_length <= self.max_new_tokens):
+        if self.max_new_tokens is not None and (
+            self.max_new_tokens < 1 or (self.max_length is not None and self.max_length <= self.max_new_tokens)
+        ):
             raise ValueError("max_length must exceed positive max_new_tokens")
+        if self.max_new_tokens is None and self.max_length is None:
+            raise ValueError("auto max_new_tokens requires an explicit max_length")
         if not all(
             math.isfinite(value)
             for value in (self.temperature, self.top_p, self.repetition_penalty, self.presence_penalty)
@@ -71,11 +75,13 @@ class GenerationConfig:
         return {**asdict(self), "history_reasoning": "drop" if self.drop_history_reasoning else "preserve"}
 
     def generation_budget(self, prompt_tokens: int) -> int:
-        """Use the actual rendered prefix, retaining capture's eight-token
-        margin."""
-        remaining = self.max_length - prompt_tokens - 8
+        """Keep the requested generation budget; the engine checks its context.
+
+        Explicit legacy total budgets retain the eight-token capture margin.
+        """
+        remaining = None if self.max_length is None else self.max_length - prompt_tokens - 8
         budget = remaining if self.max_new_tokens is None else self.max_new_tokens
-        if prompt_tokens < 1 or budget < 1 or budget > remaining:
+        if prompt_tokens < 1 or budget < 1 or (remaining is not None and budget > remaining):
             raise ValueError("context_budget: prompt + generation budget + 8 exceeds max_length")
         return budget
 

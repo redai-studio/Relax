@@ -51,7 +51,7 @@ async def regenerate(
     if rendered_path.resolve() == input_path.resolve():
         raise ValueError("Regenerated output must differ from its input")
     manifest = {
-        "version": 1,
+        "version": 2,
         "generation": config.identity(),
         "adapter": adapter.identity,
         "served_model_path": config.target_model_path,
@@ -118,7 +118,10 @@ async def regenerate(
                                     or error.response.status_code >= 500
                                 )
                                 if not retryable:
-                                    raise
+                                    raise ValueError(
+                                        f"Target rejected generation ({error.response.status_code}): "
+                                        f"{error.response.text[:1000]}"
+                                    ) from error
                                 await server.check_health()
                                 if attempt + 1 == max_attempts:
                                     raise GenerationServerError(

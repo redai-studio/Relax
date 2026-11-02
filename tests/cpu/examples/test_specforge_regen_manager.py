@@ -115,6 +115,19 @@ def make_manager(config, cancel=None):
     )
 
 
+@pytest.mark.parametrize("max_length", [None, 4096])
+def test_manager_keeps_model_context_and_disables_silent_truncation(fake_ray, max_length):
+    generation = GenerationConfig("qwen-dflash", "model", "revision", max_new_tokens=128, max_length=max_length)
+    manager = module.RegenManager(generation, ServerConfig(1), 4, threading.Event())
+    try:
+        manager.start()
+        overrides = fake_ray.created[0].ctor["sglang_overrides"]
+        assert overrides["context_length"] == max_length
+        assert overrides["allow_auto_truncate"] is False
+    finally:
+        manager.close()
+
+
 @pytest.mark.parametrize("visible_devices", ["2,5", "GPU-example-a,GPU-example-b", "MIG-a/1/0,MIG-b/1/0"])
 def test_manager_uses_shared_engines_and_complete_gpu_bundles(fake_ray, monkeypatch, visible_devices):
     monkeypatch.setenv("RAY_ADDRESS", "must-not-connect")
@@ -253,7 +266,10 @@ def test_cli_requires_managed_target_and_rejects_external_url(profile):
     without_output = argv[: argv.index("--output-dir")] + argv[argv.index("--output-dir") + 2 :]
     assert parse_args(without_output).output_dir is None
     assert parse_args(argv).ray_address == "local"
-    assert parse_args(argv).max_new_tokens is None
+    assert parse_args(argv).max_new_tokens == 32768
+    assert parse_args(argv).max_length is None
+    assert parse_args(argv + ["--max-length", "auto"]).max_length is None
+    assert parse_args(argv + ["--max-length", "4096"]).max_length == 4096
     assert parse_args(argv + ["--max-new-tokens", "auto"]).max_new_tokens is None
     assert parse_args(argv + ["--max-new-tokens", "4096"]).max_new_tokens == 4096
     for invalid in ("0", "-1", "invalid"):

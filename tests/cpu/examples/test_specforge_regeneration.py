@@ -228,7 +228,7 @@ def test_regeneration_dspark_reference_prefix_and_mask(config, tokenizer, encodi
 @pytest.mark.parametrize(
     "body,match",
     [
-        (response_body(finish="length"), "incomplete_generation"),
+        (response_body(finish="abort"), "incomplete_generation"),
         (response_body("answer"), "missing_eos"),
         (response_body("unclosed<|im_end|>"), "missing_reasoning"),
         (response_body("</think>\n\nanswer<|im_end|>"), "missing_reasoning"),
@@ -425,7 +425,7 @@ async def test_regeneration_errors_require_explicit_retry_and_skips_stay_exclude
         calls.append(prompt)
         if "second" in prompt:
             return httpx.Response(
-                200, json=response_body(finish="length", prompt_tokens=len(json.loads(request.content)["input_ids"]))
+                200, json=response_body(finish="abort", prompt_tokens=len(json.loads(request.content)["input_ids"]))
             )
         if failing:
             return httpx.Response(400, json={"error": "bad request"})
@@ -1186,7 +1186,7 @@ async def test_regeneration_unsuccessful_run_preserves_previously_published_outp
             return httpx.Response(200, json={"model_path": config.target_model_path})
         ids = json.loads(request.content)["input_ids"]
         if all_skipped:
-            return httpx.Response(200, json=response_body(finish="length", prompt_tokens=len(ids)))
+            return httpx.Response(200, json=response_body(finish="abort", prompt_tokens=len(ids)))
         if "first" in tokenizer.decode(ids):
             return httpx.Response(400, json={"error": "bad request"})
         return httpx.Response(200, json=response_body(prompt_tokens=len(ids)))
@@ -1255,7 +1255,7 @@ async def test_regeneration_never_moves_a_legacy_export_used_as_input(
     output = tmp_path / "old-run"
     adapter = ModelAdapter(config, tokenizer)
     manifest = {
-        "version": 1,
+        "version": 2,
         "generation": config.identity(),
         "adapter": adapter.identity,
         "served_model_path": config.target_model_path,
@@ -1275,3 +1275,90 @@ async def test_regeneration_never_moves_a_legacy_export_used_as_input(
     assert not managed_server
     assert source_path.read_bytes() == before and legacy.is_file()
     assert not list((output / "regen_state").iterdir())
+
+
+@pytest.mark.parametrize("profile", ["qwen-dflash", "deepseek-v4-dspark"])
+@pytest.mark.parametrize("reasoning", ["save", "disable"])
+@pytest.mark.parametrize("completion", ["unfinished reasoning", "reason</think>partial answer"])
+def test_regeneration_keeps_truncated_tokens_without_fabricated_endings(
+    config, tokenizer, encoding_path, tmp_path, profile, reasoning, completion
+):
+    config = replace(config, profile=profile, reasoning=reasoning, max_length=None)
+    adapter = ModelAdapter(config, tokenizer, encoding_path if profile == "deepseek-v4-dspark" else None)
+    event = make_event(source(), config, adapter)
+    prompt, ids = adapter.prompt(event)
+    canonical, rendered = adapter.complete(
+        event, prompt, ids, response_body(completion, finish="length", prompt_tokens=len(ids))
+    )
+    assert rendered["text"] == prompt + completion
+    assert rendered["loss_spans"] == [[len(prompt), len(prompt) + len(completion)]]
+    assert canonical["messages"][-1]["content"] == completion
+    assert canonical["metadata"]["specforge_regen"]["truncated"] is True
+    validate_canonical_row(canonical)
+    output = tmp_path / "partial.jsonl"
+    write_rows(output, [rendered])
+    assert validate_preformatted(str(output), tokenizer)["supervised_tokens"] == rendered["supervised_tokens"]
+    from examples.specforge.common.rendering import RenderedSample, tokenize_rendered
+
+    captured_ids, mask = tokenize_rendered(RenderedSample(rendered["text"], rendered["loss_spans"]), tokenizer)
+    assert captured_ids[: len(ids)] == ids
+    assert not any(mask[: len(ids)]) and all(mask[len(ids) :])
+
+
+@pytest.mark.parametrize("completion,match", [("", "empty_answer"), (" ", "empty_answer"), ("x", "empty_mask")])
+def test_regeneration_rejects_truncated_output_without_usable_targets(config, tokenizer, completion, match):
+    adapter = ModelAdapter(config, tokenizer)
+    event = make_event(source(), config, adapter)
+    prompt, ids = adapter.prompt(event)
+    with pytest.raises(RejectedCompletion, match=match):
+        adapter.complete(event, prompt, ids, response_body(completion, finish="length", prompt_tokens=len(ids)))
+
+
+@pytest.mark.parametrize("server_rejects", [False, True])
+async def test_regeneration_fixed_budget_and_truncated_capture_across_context_lengths(
+    config, tokenizer, tmp_path, managed_server, server_rejects
+):
+    config = replace(config, max_new_tokens=8, max_length=None)
+    adapter = ModelAdapter(config, tokenizer)
+    path, output = tmp_path / "input.jsonl", tmp_path / "run"
+    write_rows(path, [source("short", "hi"), source("long", "x" * 33000)])
+    prompt_lengths = []
+
+    def handler(request):
+        if request.url.path == "/get_model_info":
+            return httpx.Response(200, json={"model_path": config.target_model_path})
+        payload = json.loads(request.content)
+        prompt_length = len(payload["input_ids"])
+        prompt_lengths.append(prompt_length)
+        assert payload["sampling_params"]["max_new_tokens"] == 8
+        if server_rejects and prompt_length > 32768:
+            return httpx.Response(400, json={"error": "Requested token count exceeds model context length"})
+        return httpx.Response(200, json=response_body("partial!", finish="length", prompt_tokens=prompt_length))
+
+    kwargs = dict(transport=httpx.MockTransport(handler))
+    report = await regenerate(config, adapter, path, output, ServerConfig(tp_size=1), **kwargs)
+    assert len(prompt_lengths) == 2 and max(prompt_lengths) > 32768
+    assert report["success"] == (1 if server_rejects else 2)
+    assert report["error"] == int(server_rejects) and report["skipped"] == 0
+    if server_rejects:
+        assert "exceeds model context length" in (output / "regen_state/errors.jsonl").read_text()
+        assert not (output / "input_regen.jsonl").exists()
+    else:
+        assert validate_preformatted(str(output / "input_regen.jsonl"), tokenizer)["samples"] == 2
+        await regenerate(config, adapter, path, output, ServerConfig(tp_size=1), resume=True, **kwargs)
+        assert len(prompt_lengths) == 2 and len(managed_server) == 1
+        # A legacy ledger must not silently retain skips from the old completion policy.
+        with sqlite3.connect(output / "regen_state/state.sqlite3") as db:
+            manifest = json.loads(db.execute("SELECT value FROM settings WHERE key='manifest'").fetchone()[0])
+            manifest["version"] = 1
+            from examples.specforge.regen.config import serialize
+
+            db.execute("UPDATE settings SET value=? WHERE key='manifest'", (serialize(manifest),))
+        with pytest.raises(ValueError, match="configuration"):
+            await regenerate(config, adapter, path, output, ServerConfig(tp_size=1), resume=True, **kwargs)
+        assert len(managed_server) == 1
+
+
+def test_regeneration_auto_generation_requires_explicit_context(config):
+    with pytest.raises(ValueError, match="explicit max_length"):
+        replace(config, max_new_tokens=None, max_length=None)

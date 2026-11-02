@@ -35,9 +35,9 @@ and chat template are used for regeneration.
 Keep 9B generation output and captured features in separate directories from
 other models. Set `FEATURE_DIR` to `${DATA_DIR}/qwen3.5-9b/data` when using the
 training script `examples/specforge/train/scripts/run-qwen3.5-9b-dflash-offline.sh`.
-That script defaults to 4096 tokens: use `--max-length 4096` for regeneration
-and capture, or increase the training limit to cover the complete saved
-records. The general example below uses a 32768-token budget. The 9B recipe
+That script defaults to 4096 tokens: use `--max-length 4096 --max-new-tokens auto` for regeneration
+and `--max-length 4096` for capture, or increase the training limit to cover the complete saved
+records. The general example below uses a maximum of 32768 new tokens. The 9B recipe
 uses full-context features and requires a matching five-layer draft checkpoint
 for a weights-only warm start.
 
@@ -53,7 +53,7 @@ python -m examples.specforge.regen \
   --data-path "$DATA_DIR/canonical.jsonl" \
   --output-dir "$DATA_DIR/regen-train" \
   --reasoning save \
-  --max-length 32768
+  --max-new-tokens 32768
 ```
 
 Qwen defaults to removing historical reasoning while retaining historical visible answers. `--history-reasoning preserve` also enables `preserve_thinking` in the local template. `--reasoning disable` selects the model's non-thinking template mode and requires a response without reasoning. The model template must support the selected mode. Per-row template overrides that conflict with the profile are rejected.
@@ -72,7 +72,7 @@ python -m examples.specforge.regen \
   --data-path "$DATA_DIR/canonical.jsonl" \
   --output-dir "$DATA_DIR/regen-train" \
   --reasoning save --reasoning-effort high \
-  --max-length 32768
+  --max-new-tokens 32768
 ```
 
 This profile loads `encoding/encoding_dsv4.py` from the target snapshot. `--encoding-path` selects another copy of the same model's encoder. The file must provide the capture encoder API plus `eos_token` and `parse_message_from_completion_text`. Its hash is included in the run identity. Effort defaults to `high`; `max` is also supported. DSv4 defaults to preserving historical reasoning; `--history-reasoning drop` explicitly removes historical reasoning fields, without removing developer messages. This is distinct from the reference encoder's broader `drop_thinking` transformation.
@@ -97,7 +97,7 @@ By default, `--ray-address local` starts a separate local Ray runtime, even if `
 | `--sglang-chunked-prefill-size` | `4096` | Tokens per prefill chunk |
 | `--sglang-moe-runner-backend` | DeepSeek-V4: `marlin`; Qwen: `auto` | SGLang MoE backend; explicit values take precedence |
 
-Each server uses `--max-length` as its context length. `--concurrency` is the total request limit across replicas and must be at least the replica count; each engine permits at most ceil(concurrency / replicas) running requests. PP and DP are fixed to one. TP must be valid for the model. For an existing two-node cluster, for example, `--ray-address "$RAY_ADDRESS" --sglang-nnodes 2 --sglang-tp-size 16` reserves eight GPUs and one CPU on each of two distinct nodes. Multi-node mode cannot use `--ray-address local`. All workers need the same Relax/SGLang environment and the same target snapshot at `TARGET_MODEL`; the driver must reach the head engine’s HTTP address and workers must reach each other. Data and SQLite remain on the driver. Ray connection/bootstrap uses Ray’s own connection timeouts; the regen startup deadline is checked again after it returns.
+Each server defaults to the model context length; an explicit standalone `--max-length` overrides it. `--concurrency` is the total request limit across replicas and must be at least the replica count; each engine permits at most ceil(concurrency / replicas) running requests. PP and DP are fixed to one. TP must be valid for the model. For an existing two-node cluster, for example, `--ray-address "$RAY_ADDRESS" --sglang-nnodes 2 --sglang-tp-size 16` reserves eight GPUs and one CPU on each of two distinct nodes. Multi-node mode cannot use `--ray-address local`. All workers need the same Relax/SGLang environment and the same target snapshot at `TARGET_MODEL`; the driver must reach the head engine’s HTTP address and workers must reach each other. Data and SQLite remain on the driver. Ray connection/bootstrap uses Ray’s own connection timeouts; the regen startup deadline is checked again after it returns.
 
 Startup failures, runtime engine failures, Ctrl+C and SIGTERM trigger cleanup of this run’s servers, actors and placement group. Engine startup is cancellable, including while loading a model. Owned SGLang process groups are terminated through the shared engine cleanup, including follower nodes and remaining workers after a leader exits. There is no automatic in-run engine rebuild: correct the resource/model issue and rerun with `--resume`. Ray forwards engine startup logs to the command; inspect those logs if allocation or readiness times out. Host failure or uninterruptible OS processes can prevent immediate cleanup.
 
@@ -144,15 +144,17 @@ group removal. Other cluster jobs remain untouched. For Ray Jobs, set
 | `--repetition-penalty` | `1.0` | Native SGLang repetition penalty |
 | `--presence-penalty` | `0.0` | Separate presence penalty |
 | `--seed` | `42` | Base for stable per-event sampling seeds |
-| `--max-new-tokens` | `auto` | Per-event `max_length - actual prompt tokens - 8`; a positive integer selects a fixed budget |
-| `--max-length` | `32768` | Complete sequence budget |
+| `--max-new-tokens` | `32768` | Maximum new tokens per reply, including reasoning; input length is not deducted. Legacy `auto` requires an explicit `--max-length` |
+| `--max-length` | `auto` | Model context by default; an explicit integer retains a standalone total sequence budget |
 | `--concurrency` | `4` | Total concurrent requests across all replicas; at least the replica count |
 | `--request-timeout` | `600` | HTTP timeout in seconds |
 | `--max-attempts` | `3` | Request attempts for retryable transport/HTTP failures |
 
 Requests are bounded by concurrency; successful results are saved as they finish. Seeds support repeatable request identities, but do not guarantee bitwise-identical generations across serving configurations.
 
-The tokenizer must be fast. Omitting `--max-new-tokens`, or passing `auto`, computes each completion budget as `max_length - len(input_ids) - 8` after rendering and encoding the full prompt. This includes history, template tokens and the generation prefix, and excludes the original response being replaced. Events with fewer than one token available are skipped. An explicit fixed budget must fit together with the prompt and eight-token margin; otherwise the event is skipped without reducing that budget. Neither mode truncates the prompt. Returned length-limited responses are also skipped; the utility never appends a missing EOS. The server's `prompt_tokens` must match the submitted prefix length to reject server-side truncation. A successful completion must reproduce the local capture text, apart from template-only trailing newlines, and preserve the input token prefix.
+The tokenizer must be fast. Each reply defaults to at most 32768 new tokens, without deducting the input length. The engine uses the model context and rejects requests that exceed its actual window, without truncating inputs or reducing the requested budget; errors retain the server's explanation. Standalone callers can still explicitly set `--max-length`, including with `--max-new-tokens auto`, to retain the legacy total budget and eight-token margin.
+
+Nonempty `finish_reason=length` replies retain the exact `prompt + completion` text and generated supervision span, even during unfinished reasoning. No EOS or closing marker is added. Audit metadata records `truncated=true`; the partial reply's content in `regen_state/dataset.jsonl` is raw completion text for auditing, so capture must use the main preformatted output. Normally stopped replies retain the existing structured parsing and template checks. Both paths require matching server prompt counts, an unchanged input token prefix, and at least two consecutive supervised tokens.
 
 ## Resume and inspect results
 
@@ -162,14 +164,14 @@ The SQLite ledger in the selected output directory's `regen_state/` is the sourc
 
 Resume accepts reordered input rows, but rejects duplicate identities, changed content, added/removed sources, or changed generation/tokenizer/encoder settings. Use a fresh directory for those changes. Ray addresses, concurrency, timeouts and serving topology do not change the sample identity. Keep TP and kernel settings consistent when numerical comparability matters. Exports retain the first run's source and turn ordering regardless of completion order.
 
-Automatic and fixed budgets are recorded as `max_new_tokens: null` and an integer in the manifest. Switching modes requires a new output directory. To resume an existing fixed-budget ledger, explicitly supply its original `--max-new-tokens` value.
+Manifest version 2 prevents reusing skips produced by the old completion policy. Resume older ledgers with the original program or use a fresh output directory. Changing the generation budget also requires a new directory.
 
 | Output | Use |
 | --- | --- |
 | `<output-directory>/regen_state/dataset.jsonl` | Successful canonical messages, explicit `learn` flags and source metadata |
 | `<output-directory>/<input-stem>_regen.jsonl` | Capture-ready text, exact generated-region `loss_spans`, and token counts |
 | `<output-directory>/regen_state/errors.jsonl` | Failed requests or validation errors, with attempt counts |
-| `<output-directory>/regen_state/skipped.jsonl` | Unsupported targets, incomplete responses and rejected outputs |
+| `<output-directory>/regen_state/skipped.jsonl` | Unsupported targets, invalid responses and outputs without usable supervision |
 | `<output-directory>/regen_state/manifest.json` | Target, sampling, tokenizer and renderer identity |
 | `<output-directory>/regen_state/report.json` | Source/event counts and completion status, plus output absolute path and SHA256 on success; published last |
 | `<output-directory>/regen_state/state.sqlite3` | Durable source and event ledger |
@@ -191,7 +193,7 @@ Accounting is by generation event: a multi-turn source can create several events
 
 Error and skipped records retain source identity, rejection reason, attempt count, and the parsed generation response when available, so rejected reasoning or incomplete responses can be inspected without entering the training corpus.
 
-Old external-server ledgers remain resumable only when their recorded `served_model_path` equals `TARGET_MODEL`; otherwise use a new output directory. Startup failure and engine failure exit nonzero. Ctrl+C and SIGTERM return `130` and `143` after cleanup. The ledger is retained, and only a completed run republishes the output JSONL files and report.
+Use the original program for older ledgers, or choose a new output directory. Startup failure and engine failure exit nonzero. Ctrl+C and SIGTERM return `130` and `143` after cleanup. The ledger is retained, and only a completed run republishes the output JSONL files and report.
 
 ## Capture the regenerated data
 

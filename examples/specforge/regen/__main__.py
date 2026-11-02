@@ -75,11 +75,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--max-new-tokens",
         type=generation_limit,
-        default=None,
-        help="Positive fixed budget, or auto (default): max_length - actual prompt tokens - 8",
+        default=32768,
+        help="Maximum new tokens (default: 32768); auto requires an explicit --max-length",
     )
     parser.add_argument(
-        "--max-length", type=int, default=32768, help="Full sequence budget, including an 8-token margin"
+        "--max-length",
+        type=generation_limit,
+        default=None,
+        help="Optional full sequence budget; auto (default) uses the model context",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(

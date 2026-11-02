@@ -34,8 +34,8 @@ tokenizer 和 chat template。
 9B 的生成输出和特征目录应与其他模型分开。使用训练脚本
 `examples/specforge/train/scripts/run-qwen3.5-9b-dflash-offline.sh` 时，将 `FEATURE_DIR`
 设为 `${DATA_DIR}/qwen3.5-9b/data`。该脚本默认训练长度为 4096，因此重生成和采集
-可设置 `--max-length 4096`，或增大训练长度以覆盖完整记录；下方通用示例使用
-32768-token 预算。9B 配方保留完整上下文特征，权重 warm start 需要匹配的 5 层
+重生成可设置 `--max-length 4096 --max-new-tokens auto`、采集设置 `--max-length 4096`，或增大训练长度以覆盖完整记录；下方通用示例使用
+最多新增 32768 token。9B 配方保留完整上下文特征，权重 warm start 需要匹配的 5 层
 draft checkpoint。
 
 以下示例使用一张可见 GPU、TP=1。将 `TARGET_MODEL` 指向 DFlash 对应的 Qwen 快照，确保显存足以容纳模型、上下文和并发请求。较大的模型可以配置更多可见 GPU 和相应的 TP。
@@ -50,7 +50,7 @@ python -m examples.specforge.regen \
   --data-path "$DATA_DIR/canonical.jsonl" \
   --output-dir "$DATA_DIR/regen-train" \
   --reasoning save \
-  --max-length 32768
+  --max-new-tokens 32768
 ```
 
 Qwen 默认删除历史 reasoning，但保留历史可见回答。`--history-reasoning preserve` 同时开启本地模板的 `preserve_thinking`。`--reasoning disable` 选择模型的非思考模板模式，要求输出不含 reasoning；模型模板必须支持所选模式。与 profile 冲突的逐行模板覆盖参数会报错。
@@ -69,7 +69,7 @@ python -m examples.specforge.regen \
   --data-path "$DATA_DIR/canonical.jsonl" \
   --output-dir "$DATA_DIR/regen-train" \
   --reasoning save --reasoning-effort high \
-  --max-length 32768
+  --max-new-tokens 32768
 ```
 
 该 profile 从目标快照加载 `encoding/encoding_dsv4.py`，可通过 `--encoding-path` 指向同一模型的其他编码器副本。文件必须提供 capture 所需编码 API，以及 `eos_token` 和 `parse_message_from_completion_text`；其哈希计入运行身份。reasoning effort 默认 `high`，也支持 `max`。DSv4 默认保留历史 reasoning；`--history-reasoning drop` 只显式移除历史 reasoning 字段，不删除 developer 消息，与官方编码器范围更广的 `drop_thinking` 转换不同。
@@ -94,7 +94,7 @@ python -m examples.specforge.regen \
 | `--sglang-chunked-prefill-size` | `4096` | 每个 prefill chunk 的 token 数 |
 | `--sglang-moe-runner-backend` | DeepSeek-V4：`marlin`；Qwen：`auto` | SGLang MoE 算子后端，显式值优先 |
 
-每个服务的上下文长度使用 `--max-length`，PP 和 DP 固定为 1，TP 还需满足模型结构要求。`--concurrency` 是整个副本池的总请求数，必须至少等于副本数；每副本请求上限为总并发除以副本数向上取整。例如已有双节点集群可配置 `--ray-address "$RAY_ADDRESS" --sglang-nnodes 2 --sglang-tp-size 16`，在两个不同节点分别申请八张 GPU 和一个 CPU。多节点模式不能使用 `--ray-address local`。各 worker 必须具有相同的 Relax/SGLang 环境，并在 `TARGET_MODEL` 路径提供相同快照；driver 需能访问主节点引擎的 HTTP 地址，worker 之间也需网络互通。数据文件和 SQLite 保留在 driver。Ray 连接与 runtime 引导使用 Ray 自身的连接超时，返回后会继续检查 regen 的启动总期限。
+每个服务默认使用模型上下文长度；独立 CLI 显式设置 `--max-length` 时才覆盖，PP 和 DP 固定为 1，TP 还需满足模型结构要求。`--concurrency` 是整个副本池的总请求数，必须至少等于副本数；每副本请求上限为总并发除以副本数向上取整。例如已有双节点集群可配置 `--ray-address "$RAY_ADDRESS" --sglang-nnodes 2 --sglang-tp-size 16`，在两个不同节点分别申请八张 GPU 和一个 CPU。多节点模式不能使用 `--ray-address local`。各 worker 必须具有相同的 Relax/SGLang 环境，并在 `TARGET_MODEL` 路径提供相同快照；driver 需能访问主节点引擎的 HTTP 地址，worker 之间也需网络互通。数据文件和 SQLite 保留在 driver。Ray 连接与 runtime 引导使用 Ray 自身的连接超时，返回后会继续检查 regen 的启动总期限。
 
 启动失败、运行中引擎故障、Ctrl+C 和 SIGTERM 都会触发本次服务、actor 与 placement group 的清理；模型加载过程中也可取消。共享引擎清理逻辑终止本次拥有的 SGLang 进程组，覆盖 follower 节点及主进程退出后的残留 worker。运行中不自动重建引擎：修复资源或模型问题后使用 `--resume` 续跑。Ray 会将引擎启动日志转发到当前命令，资源申请或就绪超时时应检查这些日志。宿主机故障或操作系统中的不可中断进程可能阻止即时清理。
 
@@ -135,15 +135,17 @@ shutdown timeout + 45 秒，让 JobSupervisor 的停止宽限覆盖清理。QS �
 | `--repetition-penalty` | `1.0` | SGLang 原生 repetition penalty |
 | `--presence-penalty` | `0.0` | 独立的 presence penalty |
 | `--seed` | `42` | 用于派生稳定的逐事件采样种子 |
-| `--max-new-tokens` | `auto` | 默认逐样本使用 `max_length - 实际 prompt tokens - 8`；可显式指定正整数固定预算 |
-| `--max-length` | `32768` | 完整序列的长度预算 |
+| `--max-new-tokens` | `32768` | 每次回复最多新增的 token 数，包含思考，不扣除输入长度；旧 `auto` 模式需显式设置 `--max-length` |
+| `--max-length` | `auto` | 默认使用模型上下文；独立 CLI 仍可显式指定总长度预算 |
 | `--concurrency` | `4` | 所有副本的总并发请求数，必须至少等于副本数 |
 | `--request-timeout` | `600` | HTTP 超时，单位为秒 |
 | `--max-attempts` | `3` | 可重试传输/HTTP 错误的最大请求次数 |
 
 请求数受并发限制，成功结果完成后即持久化。种子使请求身份可复现，但不能保证不同服务配置下的生成逐位相同。
 
-tokenizer 必须为 fast tokenizer。省略 `--max-new-tokens` 或传 `auto` 时，在完整 prompt 渲染和编码后按 `max_length - len(input_ids) - 8` 计算每条样本的生成额度，包含历史、模板和生成前缀，但不包含当前待替换的原回复。额度不足 1 token 时直接跳过。显式固定预算时仍要求 prompt + 预算 + 8 不超过 `max_length`，超限跳过而不缩小固定预算。两种模式都不截断；因长度上限终止的响应也会跳过，不补造 EOS。服务端返回的 `prompt_tokens` 必须等于提交的前缀长度，以拒绝服务端截断历史的结果。成功回复必须能还原为本地 capture 文本，仅允许模板在末尾添加换行，且输入 token 前缀必须保持一致。
+tokenizer 必须为 fast tokenizer。默认每条回复最多新增 32768 token；输入长度不从生成预算中扣除。服务默认使用模型上下文，禁止自动截断输入或缩小预算；超过实际窗口的请求由引擎拒绝，原始原因写入 errors.jsonl。独立 CLI 仍支持显式 `--max-length` 总预算及配套 `--max-new-tokens auto`，此时保留原有 8-token 余量。
+
+`finish_reason=length` 的非空回复保留为实际 `prompt + completion` 文本和生成区间，不要求思考闭合或最终答案，不补 EOS/结束标记；审计记录标记 `truncated=true`。`regen_state/dataset.jsonl` 中的截断回复 content 保存原始 completion，仅作审计，capture 必须使用主输出的 preformatted 文本。正常结束的回复仍执行原来的结构解析和模板一致性校验。服务返回的 prompt token 数和本地输入前缀必须一致，两类输出都至少需要两个连续监督 token。
 
 ## 续跑与检查结果
 
@@ -153,14 +155,14 @@ SQLite 账本是恢复依据，保存于所选输出目录的 `regen_state/`。�
 
 续跑允许输入行重排，但拒绝重复身份、修改内容、增删源样本或更改生成/tokenizer/encoder 配置。这些变更应使用新目录。Ray 地址、并发数、超时和服务拓扑不参与样本身份；需要比较数值结果时，应保持 TP 与算子设置一致。最终输出始终按首次运行的源样本和轮次顺序排列，不受完成顺序影响。
 
-自动与固定预算分别以 `max_new_tokens: null` 和整数写入 manifest，切换预算模式须使用新输出目录。恢复旧固定预算账本时，仍须显式传入原来的 `--max-new-tokens` 数值。
+manifest 版本升级为 2，防止恢复旧策略下已经跳过的截断回复。旧账本须沿用旧版程序恢复，或新建输出目录；修改生成预算同样需要新目录。
 
 | 文件 | 用途 |
 | --- | --- |
 | `<输出目录>/regen_state/dataset.jsonl` | 成功的 canonical 消息、显式 `learn` 和来源 metadata |
 | `<输出目录>/<输入名>_regen.jsonl` | 供 capture 使用的文本、精确生成区间 `loss_spans` 和 token 统计 |
 | `<输出目录>/regen_state/errors.jsonl` | 请求或验证错误及尝试次数 |
-| `<输出目录>/regen_state/skipped.jsonl` | 不支持的目标、不完整回复及被拒绝的输出 |
+| `<输出目录>/regen_state/skipped.jsonl` | 不支持的目标、异常回复及无有效监督的输出 |
 | `<输出目录>/regen_state/manifest.json` | 目标、采样、tokenizer 与 renderer 身份 |
 | `<输出目录>/regen_state/report.json` | 源数据和事件计数、完成状态，成功时含输出绝对路径和 SHA256，最后发布 |
 | `<输出目录>/regen_state/state.sqlite3` | 持久化源样本及事件账本 |
@@ -182,7 +184,7 @@ SQLite 账本是恢复依据，保存于所选输出目录的 `regen_state/`。�
 
 错误和跳过记录保留来源身份、拒绝原因、尝试次数，以及可用时已解析的生成响应，便于检查被拒绝的 reasoning 或不完整回复，而不将其收入训练集。
 
-旧外部服务模式的账本仅在记录的 `served_model_path` 与 `TARGET_MODEL` 相同时可继续恢复，否则应新建输出目录。启动或引擎故障返回非零退出码；Ctrl+C、SIGTERM 在清理后分别返回 `130`、`143`。账本始终保留，只有完整结束的运行才重新发布输出 JSONL 与报告。
+旧版账本使用原程序恢复或新建输出目录。启动或引擎故障返回非零退出码；Ctrl+C、SIGTERM 在清理后分别返回 `130`、`143`。账本始终保留，只有完整结束的运行才重新发布输出 JSONL 与报告。
 
 ## 采集重生成数据
 
