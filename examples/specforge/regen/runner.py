@@ -7,19 +7,39 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import random
 import time
 from pathlib import Path
 
 import httpx
 
 from examples.specforge.regen.adapter import ModelAdapter, RejectedCompletion
+from examples.specforge.regen.async_state import AsyncRunState
 from examples.specforge.regen.config import GenerationConfig
 from examples.specforge.regen.managed import GenerationServerError, ManagedGeneration, ServerConfig
-from examples.specforge.regen.state import RunState
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+
+def _exception_chain(error: BaseException) -> str:
+    causes = []
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        causes.append(repr(error))
+        error = error.__cause__ or error.__context__
+    return " <- ".join(causes)
+
+
+async def _monitor_loop_delay() -> None:
+    while True:
+        started = time.monotonic()
+        await asyncio.sleep(1)
+        delay = time.monotonic() - started - 1
+        if delay >= 1:
+            logger.warning(f"Regeneration event loop delayed: lag_seconds={delay:.3f}")
 
 
 async def regenerate(
@@ -56,21 +76,26 @@ async def regenerate(
         "adapter": adapter.identity,
         "served_model_path": config.target_model_path,
     }
-    state = RunState(output_dir, manifest, resume=resume, rendered_path=rendered_path, input_path=input_path)
-    logger.info(f"Capture output: {rendered_path}; regeneration state: {state.output_dir}")
-    try:
-        state.import_sources(input_path, config)
+    async with AsyncRunState(
+        output_dir, manifest, resume=resume, rendered_path=rendered_path, input_path=input_path
+    ) as state:
+        logger.info(f"Capture output: {rendered_path}; regeneration state: {state.output_dir}")
+        import_started = time.monotonic()
+        await state.import_sources(input_path, config)
+        logger.info(f"Regeneration ledger import completed: elapsed_seconds={time.monotonic() - import_started:.3f}")
         # A prior report is no longer a completion marker while errors are retried.
-        (state.output_dir / "report.json").unlink(missing_ok=True)
+        await state.invalidate_report()
         if retry_errors:
-            state.retry_errors()
-        if not state.db.execute("SELECT 1 FROM events WHERE status='pending' LIMIT 1").fetchone():
-            return state.export()
+            await state.retry_errors()
+        if not await state.has_pending():
+            return await state.export()
         async with (
             ManagedGeneration(config, server_config, concurrency) as server,
             httpx.AsyncClient(
                 timeout=httpx.Timeout(timeout),
-                limits=httpx.Limits(max_connections=concurrency),
+                # Synchronous processing can delay reuse beyond the server's
+                # idle timeout. Generation requests do not need idle sockets.
+                limits=httpx.Limits(max_connections=concurrency, max_keepalive_connections=0),
                 transport=transport,
                 trust_env=False,
                 headers=server.headers,
@@ -83,19 +108,38 @@ async def regenerate(
                 if os.path.normpath(info.get("model_path", "")) != os.path.normpath(config.target_model_path):
                     raise GenerationServerError(f"Target server {url} serves a different model_path")
             last_progress = time.monotonic()
-            logger.info(f"Generating with {len(server.urls)} replicas and {concurrency} total concurrent requests")
+            logger.info(
+                f"Generating with {len(server.urls)} replicas and {concurrency} total concurrent requests; "
+                f"max_attempts={max_attempts}, request_timeout={timeout}, keepalive_connections=0"
+            )
+            slots = [
+                asyncio.Semaphore(sum(index % len(server.urls) == replica for index in range(concurrency)))
+                for replica in range(len(server.urls))
+            ]
+            stats = {"attempts": 0, "failures": 0, "recovered": 0, "deferred": 0}
+            consecutive_failures = 0
+            failed_urls: set[str] = set()
+            failure_limit = max(2, concurrency) * max_attempts
 
-            async def worker(url: str) -> None:
-                nonlocal last_progress
-                while claimed := state.claim():
+            async def worker(replica: int) -> None:
+                nonlocal last_progress, consecutive_failures
+                while claimed := await state.claim():
                     # Locally rejected rows perform no HTTP await. Yield between
                     # rows so cancellation and the engine monitor still run.
                     await asyncio.sleep(0)
                     event_id, event = claimed
                     body = None
+                    received_response = False
                     try:
+                        processing_started = time.monotonic()
                         event = adapter.prepare_event(event)
                         prompt, input_ids = adapter.prompt(event)
+                        preparation_seconds = time.monotonic() - processing_started
+                        if preparation_seconds >= 1:
+                            logger.warning(
+                                f"Slow generation preparation: event_id={event_id} "
+                                f"elapsed_seconds={preparation_seconds:.3f}"
+                            )
                         payload = {
                             "input_ids": input_ids,
                             "sampling_params": {
@@ -105,57 +149,108 @@ async def regenerate(
                             "stream": False,
                         }
                         for attempt in range(max_attempts):
-                            state.attempted(event_id)
+                            target = (replica + attempt) % len(server.urls)
+                            url = server.urls[target]
+                            await state.attempted(event_id)
                             try:
-                                response = await client.post(url + "/generate", json=payload)
-                                response.raise_for_status()
-                                body = response.json()
+                                async with slots[target]:
+                                    started = time.monotonic()
+                                    stats["attempts"] += 1
+                                    response = await client.post(url + "/generate", json=payload)
+                                    response.raise_for_status()
+                                    body = response.json()
+                                    received_response = True
+                                consecutive_failures = 0
+                                failed_urls.clear()
+                                if attempt:
+                                    stats["recovered"] += 1
+                                    logger.info(
+                                        f"Generation request recovered: event_id={event_id} url={url} "
+                                        f"attempt={attempt + 1}/{max_attempts} "
+                                        f"elapsed_seconds={time.monotonic() - started:.3f}"
+                                    )
                                 break
                             except (httpx.TransportError, httpx.HTTPStatusError) as error:
+                                stats["failures"] += 1
                                 retryable = (
                                     not isinstance(error, httpx.HTTPStatusError)
                                     or error.response.status_code in (408, 409, 425, 429)
                                     or error.response.status_code >= 500
                                 )
+                                logger.warning(
+                                    f"Generation request failed: event_id={event_id} url={url} "
+                                    f"attempt={attempt + 1}/{max_attempts} prompt_tokens={len(input_ids)} "
+                                    f"elapsed_seconds={time.monotonic() - started:.3f} "
+                                    f"retryable={retryable} causes={_exception_chain(error)}"
+                                )
                                 if not retryable:
+                                    consecutive_failures = 0
+                                    failed_urls.clear()
                                     raise ValueError(
                                         f"Target rejected generation ({error.response.status_code}): "
                                         f"{error.response.text[:1000]}"
                                     ) from error
+                                consecutive_failures += 1
+                                failed_urls.add(url)
                                 await server.check_health()
-                                if attempt + 1 == max_attempts:
+                                if consecutive_failures >= failure_limit and len(failed_urls) == len(server.urls):
                                     raise GenerationServerError(
-                                        "Target requests exhausted retries; use --resume to continue"
+                                        f"Target pool unavailable after {consecutive_failures} consecutive request "
+                                        f"failures across all replicas; use --resume to continue"
                                     ) from error
-                                await asyncio.sleep(min(2**attempt, 30))
-                        canonical, rendered = adapter.complete(event, prompt, input_ids, body)
-                        state.finish(event_id, "success", result={"canonical": canonical, "rendered": rendered})
+                                if attempt + 1 == max_attempts:
+                                    # Keep this event resumable without blocking unrelated rows.
+                                    # claim() selects only pending rows, so it is not retried
+                                    # forever in this run. No incomplete export is published.
+                                    await state.finish(
+                                        event_id,
+                                        "running",
+                                        error=f"requests_exhausted: url={url} causes={_exception_chain(error)}",
+                                    )
+                                    stats["deferred"] += 1
+                                    logger.error(
+                                        f"Generation request deferred until resume: event_id={event_id} "
+                                        f"url={url} attempts={max_attempts}"
+                                    )
+                                    break
+                                await asyncio.sleep(min(2**attempt, 30) + random.uniform(0, 0.5))
+                        if received_response:
+                            processing_started = time.monotonic()
+                            canonical, rendered = adapter.complete(event, prompt, input_ids, body)
+                            processing_seconds = time.monotonic() - processing_started
+                            if processing_seconds >= 1:
+                                logger.warning(
+                                    f"Slow generation result processing: event_id={event_id} "
+                                    f"elapsed_seconds={processing_seconds:.3f}"
+                                )
+                            await state.finish(
+                                event_id, "success", result={"canonical": canonical, "rendered": rendered}
+                            )
                     except GenerationServerError:
                         raise
                     except RejectedCompletion as error:
-                        state.finish(
+                        await state.finish(
                             event_id,
                             "skipped",
                             result={"response": body} if body is not None else None,
                             error=str(error),
                         )
                     except (ValueError, TypeError, KeyError, AssertionError, RuntimeError, httpx.HTTPError) as error:
-                        state.finish(
+                        await state.finish(
                             event_id,
                             "error",
                             result={"response": body} if body is not None else None,
                             error=f"{type(error).__name__}: {error}",
                         )
                     if time.monotonic() - last_progress >= 10:
-                        counts = dict(state.db.execute("SELECT status, COUNT(*) FROM events GROUP BY status"))
-                        logger.info(f"Regeneration progress: {counts}")
                         last_progress = time.monotonic()
+                        counts = await state.counts()
+                        logger.info(f"Regeneration progress: {counts}; http={stats}")
 
-            workers = [
-                asyncio.create_task(worker(server.urls[index % len(server.urls)])) for index in range(concurrency)
-            ]
+            workers = [asyncio.create_task(worker(index % len(server.urls))) for index in range(concurrency)]
             generation = asyncio.gather(*workers)
             monitor = asyncio.create_task(server.monitor())
+            loop_monitor = asyncio.create_task(_monitor_loop_delay())
             try:
                 done, _ = await asyncio.wait((generation, monitor), return_when=asyncio.FIRST_COMPLETED)
                 if monitor in done:
@@ -163,13 +258,18 @@ async def regenerate(
                     raise GenerationServerError("Target engine monitor stopped unexpectedly")
                 await generation
                 await server.check_health()
+                if stats["deferred"]:
+                    raise GenerationServerError(
+                        f"Target requests exhausted retries for {stats['deferred']} events; "
+                        "successful results are saved; use --resume to continue"
+                    )
             finally:
                 for task in workers:
                     task.cancel()
                 monitor.cancel()
-                await asyncio.gather(*workers, generation, monitor, return_exceptions=True)
-        report = state.export()
+                loop_monitor.cancel()
+                await asyncio.gather(*workers, generation, monitor, loop_monitor, return_exceptions=True)
+                logger.info(f"Regeneration HTTP summary: {stats}")
+        report = await state.export()
         logger.info(f"Regeneration completed: {report}")
         return report
-    finally:
-        state.close()
