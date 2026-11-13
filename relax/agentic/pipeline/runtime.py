@@ -39,9 +39,11 @@ from relax.agentic.profile import mark_sample_agentic_event
 from relax.agentic.session.state import check_messages
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.utils.agentic_obs.records import utc_now
+from relax.utils.agentic_obs.source import sample_prompt_id
 from relax.utils.http_utils import get, init_http_client, is_expected_sglang_499, post, router_worker_base_urls
 from relax.utils.logging_utils import get_logger
 from relax.utils.multimodal.config import MultimodalConfig
+from relax.utils.rl_tracing import current_rollout, inference_headers
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.score_centering import (
     configure_score_centering_request,
@@ -650,7 +652,7 @@ class SGLangBackendAdapter:
             output = await send(
                 f"{engine_url or self._router_url}/generate",
                 payload,
-                headers=headers,
+                headers=inference_headers(headers),
                 fail_fast_no_workers=fail_fast_no_workers,
             )
         except httpx.HTTPStatusError as error:
@@ -853,6 +855,7 @@ def _build_session_specs(
                 input_payload=input_payload,
                 sampling_params=sampling_params,
                 session_id=session_id,
+                prompt_id=sample_prompt_id(sample),
                 group_index=sample.group_index,
                 index=sample.index,
                 label=sample.label,
@@ -897,6 +900,8 @@ class RuntimeGroupStream:
     shard: _SessionShardBinding
     first_request_barrier: "asyncio.Future[bool]"
     session_results: Tuple[_SessionResultRef, ...]
+    trace_iterations: set[int] = field(default_factory=set)
+    trace_admitted_at: int | None = None
     interrupted: bool = False
     protected: bool = False
     dropping: bool = False
@@ -1065,7 +1070,13 @@ class RuntimeDomain:
             self._inventory.preparation_failed(group_id, session_ids, error, started_at=prepare_started_at)
             raise
         self._inventory.record_group(group_id, group_input.samples, session_ids, started_at=prepare_started_at_utc)
+        rollout = current_rollout()
+        if rollout is not None:
+            rollout.span.set("rl.backend.name", "sglang")
+            rollout.admit(list(session_ids))
+        rollout_trace = rollout.carrier() if rollout is not None else None
         for spec in session_specs:
+            spec.rollout_trace = rollout_trace
             spec.observation_stage_id = f"session:{spec.session_id}:rollout"
             spec.observation_started_at = prepare_started_at_utc
         shard.group_streams[group_id] = stream
@@ -1110,8 +1121,17 @@ class RuntimeDomain:
     async def lease_group(self, stream: RuntimeGroupStream, rollout_id: int) -> None:
         """Move one prepared group into Runtime and release its IR gate."""
 
+        # The lease RPC can release generation before collect_group starts.
+        if stream.trace_admitted_at is None:
+            stream.trace_admitted_at = time.time_ns()
         try:
-            await stream.shard.handle.lease_group.remote(stream.group_id, rollout_id)
+            rollout = current_rollout()
+            trace_kwargs = {"rollout_trace": rollout.carrier()} if rollout else {}
+            await stream.shard.handle.lease_group.remote(stream.group_id, rollout_id, **trace_kwargs)
+            if rollout:
+                rollout.span.set("rl.backend.name", "sglang")
+                rollout.admit([result.session_id for result in stream.session_results])
+            stream.trace_iterations.add(rollout_id)
         except BaseException:
             await finish_before_cancellation(
                 self.drop_group(stream),
@@ -1123,10 +1143,24 @@ class RuntimeDomain:
         """Release the partial-resume gate for the same requests."""
 
         self._start_shard_observers()
-        revisions = await asyncio.gather(
-            *(shard.handle.resume_generation.remote(rollout_id) for shard in self._shards)
+        rollout = current_rollout()
+        trace_kwargs = {"rollout_trace": rollout.carrier()} if rollout else {}
+        responses = await asyncio.gather(
+            *(shard.handle.resume_generation.remote(rollout_id, **trace_kwargs) for shard in self._shards)
         )
+        if rollout:
+            revisions = []
+            for revision, resumed in responses:
+                revisions.append(revision)
+                rollout.admit(resumed)
+            rollout.span.set("rl.backend.name", "sglang")
+        else:
+            revisions = responses
         await self._wait_for_shard_revisions(revisions)
+        for shard in self._shards:
+            for stream in shard.group_streams.values():
+                if stream.trace_iterations:
+                    stream.trace_iterations.add(rollout_id)
 
     async def pause_generation(self) -> None:
         """Seal train IR admission, abort active attempts, and join
@@ -1303,6 +1337,9 @@ class RuntimeDomain:
             )
             await self._release_shard_group(stream)
             self._schedule_group_cleanup(stream, drop=False)
+            rollout = current_rollout()
+            if rollout:
+                rollout.exported_versions(group.samples)
             return group
         except BaseException:
             await finish_before_cancellation(

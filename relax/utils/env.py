@@ -278,6 +278,9 @@ class Envs(metaclass=_EnvsMeta):
 
     # ------------- Telemetry / Log -------------
     RELAX_TELEMETRY_HOOK = EnvProperty("RELAX_TELEMETRY_HOOK", str, None)
+    RELAX_OTEL_ENABLED = EnvProperty("RELAX_OTEL_ENABLED", bool, True)
+    RELAX_OTEL_DIR = EnvProperty("RELAX_OTEL_DIR", str, None)
+    RELAX_OTEL_RUN_ID = EnvProperty("RELAX_OTEL_RUN_ID", str, None)
     LOG_LEVEL = EnvProperty("LOG_LEVEL", str, "INFO")
     # Ray's own knob; it accepts "1" and "legacy", so it stays a string rather
     # than a bool to avoid rejecting a value Ray itself considers valid.
