@@ -626,7 +626,7 @@ def test_pd_shutdown_kills_owned_server_even_if_unregister_raises(monkeypatch, s
 
     engine = _pd_engine(sglang_engine_module)
     engine.args.rollout_external = False
-    engine.process = SimpleNamespace(pid=123)
+    engine.process = SimpleNamespace(pid=123, is_alive=lambda: True)
     unregister = Mock(side_effect=RuntimeError("router is unavailable"))
     killed = Mock()
     monkeypatch.setattr(engine, "unregister_from_router", unregister)
@@ -634,7 +634,7 @@ def test_pd_shutdown_kills_owned_server_even_if_unregister_raises(monkeypatch, s
     with pytest.raises(RuntimeError, match="router is unavailable"):
         engine.shutdown()
     unregister.assert_called_once_with(timeout=5.0)
-    killed.assert_called_once_with(123)
+    killed.assert_called_once_with(123, wait_timeout=5)
     engine.process = None  # Do not exercise the destructor with the fake pid.
 
 
@@ -757,3 +757,19 @@ def test_pd_id_cleanup_rejects_url_shared_with_another_generation(monkeypatch, s
     )
     assert not sglang_engine_module.remove_dead_router_worker("http://router:3000", old["url"], cleanup)
     assert requests.deletes == []
+
+
+def test_shutdown_propagates_process_exit_timeout(monkeypatch, sglang_engine_module):
+    from unittest.mock import Mock
+
+    engine = _pd_engine(sglang_engine_module)
+    engine.args.rollout_external = False
+    engine.process = SimpleNamespace(pid=123, is_alive=lambda: True)
+    monkeypatch.setattr(engine, "unregister_from_router", lambda **kwargs: None)
+    kill = Mock(side_effect=RuntimeError("exit unconfirmed"))
+    monkeypatch.setattr(sglang_engine_module, "kill_process_tree", kill)
+    try:
+        with pytest.raises(RuntimeError, match="exit unconfirmed"):
+            engine.shutdown()
+    finally:
+        engine.process = None

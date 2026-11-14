@@ -1045,8 +1045,8 @@ class SGLangEngine(RayActor):
             self.unregister_from_router(timeout=5.0)
         finally:
             process = getattr(self, "process", None)
-            if process is not None:
-                kill_process_tree(process.pid)
+            if process is not None and process.is_alive():
+                kill_process_tree(process.pid, wait_timeout=5)
 
     def __del__(self):
         """Safety net: kill SGLang child processes when the actor is garbage-
