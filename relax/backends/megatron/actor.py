@@ -9,7 +9,7 @@ import socket
 import time
 from argparse import Namespace
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from functools import partial
 from threading import Event
 from typing import Any, List
@@ -3119,44 +3119,18 @@ class MegatronTrainRayActor(TrainRayActor):
     def abort_colocate_weight_group(self, name: str) -> None:
         self.weight_updater.abort_colocate_group(name)
 
-    @contextmanager
-    def _report_failed_colocate_full(self, group_name: str):
-        try:
-            yield
-        except Exception:
-            if dist.get_rank(get_gloo_group()) == 0:
-                try:
-                    ray.get(self.rollout_manager.fail_colocate_full.remote(group_name), timeout=5)
-                except Exception:
-                    logger.exception("[Colocate FULL] Could not report failure of %s", group_name)
-            raise
-
     def _acquire_colocate_full(self) -> dict:
         source = ray.get_runtime_context().current_actor
+        probe_result = None
         while True:
-            snapshot, obsolete = ray.get(self.rollout_manager.acquire_colocate_full.remote(source))
+            snapshot, obsolete = ray.get(self.rollout_manager.acquire_colocate_full.remote(source, probe_result))
+            probe_result = None
             if snapshot is not None:
                 if precheck := snapshot.get("precheck"):
                     rank_offset, engines, local_gpu_count, expires_at = precheck
                     timeout = min(30.0, expires_at - time.time())
-                    try:
-                        success, sender_stopped, receivers_stopped, pending = precheck_colocate_receiver(
-                            engines, [local_gpu_count] * len(engines), timeout
-                        )
-                    except Exception:
-                        logger.exception("[Colocate FULL] Could not confirm probe result")
-                        success, sender_stopped, receivers_stopped, pending = False, False, False, ()
-                    ray.get(
-                        self.rollout_manager.finish_colocate_precheck.remote(
-                            rank_offset,
-                            success,
-                            sender_stopped,
-                            receivers_stopped,
-                            pending,
-                        )
-                    )
-                    if not sender_stopped:
-                        raise RuntimeError("Could not confirm that the colocate NCCL sender probe stopped")
+                    success, sender_stopped, pending = precheck_colocate_receiver(engines, local_gpu_count, timeout)
+                    probe_result = rank_offset, success, sender_stopped, pending
                     continue
                 return snapshot
             if obsolete is not None:
@@ -3179,6 +3153,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
         self._flush_resident_sft_parameters()
+        retained_source = None
         retain_actor_weights = getattr(self, "_actor_weights_pending_sync", False)
         if retain_actor_weights:
             from .weight_update.utils import run_rank0_rpc_calls, run_with_distributed_error_check
@@ -3199,7 +3174,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
                 return weights, backup_done
 
-            weights, backup_done = run_with_distributed_error_check(prepare_actor_weights_for_sync, get_gloo_group())
+            retained_source = run_with_distributed_error_check(prepare_actor_weights_for_sync, get_gloo_group())
 
         if getattr(self, "_use_dcs_hybrid_weight_sync", False):
             if self.args.offload_train:
@@ -3251,6 +3226,22 @@ class MegatronTrainRayActor(TrainRayActor):
         snapshot = None
         if getattr(self, "_colocate_elastic", False):
             snapshot = run_on_training_rank_zero(self._acquire_colocate_full, phase="Colocate FULL admission")
+        try:
+            self._sync_rollout_weights(snapshot, retained_source)
+        except Exception:
+            if snapshot and snapshot["group_name"] and dist.get_rank(get_gloo_group()) == 0:
+                try:
+                    ray.get(self.rollout_manager.fail_colocate_full.remote(snapshot["group_name"]), timeout=5)
+                except Exception:
+                    logger.exception("[Colocate FULL] Could not report failure of %s", snapshot["group_name"])
+            raise
+
+    def _sync_rollout_weights(self, snapshot: dict | None, retained_source: tuple | None) -> None:
+        retain_actor_weights = retained_source is not None
+        if retain_actor_weights:
+            from .weight_update.utils import run_rank0_rpc_calls, run_with_distributed_error_check
+
+            weights, backup_done = retained_source
         elastic_full = snapshot is not None and snapshot["group_name"] is not None
         receivers = None
         connect_kwargs = {}
@@ -3279,73 +3270,71 @@ class MegatronTrainRayActor(TrainRayActor):
         # a reconnect here, then sleep() at the end.
         reconnect_rollout_engines = self.args.offload_train and self.args.use_critic and not self.args.colocate
 
-        failure_guard = self._report_failed_colocate_full(snapshot["group_name"]) if elastic_full else nullcontext()
-        with failure_guard:
-            if reconnect_rollout_engines:
-                self.wake_up()
-            elif self.args.offload_train:
-                reload_process_groups(
-                    timeout_minutes=self.args.distributed_timeout_minutes,
-                    process_groups=getattr(self.weight_updater, "process_groups_for_update", None),
-                )
+        if reconnect_rollout_engines:
+            self.wake_up()
+        elif self.args.offload_train:
+            reload_process_groups(
+                timeout_minutes=self.args.distributed_timeout_minutes,
+                process_groups=getattr(self.weight_updater, "process_groups_for_update", None),
+            )
 
-            if num_new_engines > 0 or reconnect_rollout_engines:
-                self.weight_updater.connect_rollout_engines(
-                    rollout_engines,
-                    rollout_engine_lock,
-                    engine_gpu_counts=engine_gpu_counts,
-                    engine_gpu_offsets=engine_gpu_offsets,
-                    **connect_kwargs,
-                )
-                dist.barrier(group=get_gloo_group())
-                if snapshot is not None:
-                    self._colocate_receivers = receivers
-                if elastic_full:
-                    if snapshot["num_new_engines"] > 0:
-                        run_on_training_rank_zero(
-                            lambda: ray.get(self.rollout_manager.clear_num_new_engines.remote()),
-                            phase="Colocate receiver reconciliation",
-                        )
-                elif dist.get_rank(get_gloo_group()) == 0:
-                    ray.get(self.rollout_manager.clear_num_new_engines.remote())
-
-            with self._train_state_offloader.disable_during_update():
-                print_memory("before update_weights")
-                if retain_actor_weights:
-                    self.weight_updater.update_weights(live_weights=weights, backup_done=backup_done)
-
-                    # Receiver ACKs cover CUDA completion and closing source mappings.
-                    def release_actor_weights_after_sync():
-                        snapshot = self._train_state_offloader.finish_weight_sync()
-                        self.weights_backuper.reuse_actor_cpu_backup(snapshot)
-
-                    run_with_distributed_error_check(release_actor_weights_after_sync, get_gloo_group())
-                    self._actor_weights_pending_sync = False
-                else:
-                    self.weight_updater.update_weights()
-                light_cleanup = retain_actor_weights and self.args.use_direct_gpu_weight_sync
-                if light_cleanup:
-                    # finish_weight_sync already frees parameters and empties the
-                    # allocator cache. Wait for GPU completion, but skip the extra
-                    # GC/cache cleanup normally performed by print_memory.
-                    device_module.synchronize()
-                print_memory(
-                    "after update_weights", clear_before_print=not light_cleanup and not device_utils.is_npu_available
-                )
-
-                if elastic_full:
+        if num_new_engines > 0 or reconnect_rollout_engines:
+            self.weight_updater.connect_rollout_engines(
+                rollout_engines,
+                rollout_engine_lock,
+                engine_gpu_counts=engine_gpu_counts,
+                engine_gpu_offsets=engine_gpu_offsets,
+                **connect_kwargs,
+            )
+            dist.barrier(group=get_gloo_group())
+            if snapshot is not None:
+                self._colocate_receivers = receivers
+            if elastic_full:
+                if snapshot["num_new_engines"] > 0:
                     run_on_training_rank_zero(
-                        lambda: self._publish_colocate_full(rollout_engines), phase="Colocate FULL publication"
+                        lambda: ray.get(self.rollout_manager.clear_num_new_engines.remote()),
+                        phase="Colocate receiver reconciliation",
                     )
-                if self.args.ci_test and len(rollout_engines) > 0:
-                    engine = random.choice(rollout_engines)
-                    engine_version = ray.get(engine.get_weight_version.remote())
-                    if str(engine_version) != str(self.weight_updater.weight_version):
-                        raise RuntimeError(
-                            f"Weight version mismatch! Engine: {engine_version}, Updater: {self.weight_updater.weight_version}"
-                        )
+            elif dist.get_rank(get_gloo_group()) == 0:
+                ray.get(self.rollout_manager.clear_num_new_engines.remote())
 
-                self._advance_keep_old_actor_queue()
+        with self._train_state_offloader.disable_during_update():
+            print_memory("before update_weights")
+            if retain_actor_weights:
+                self.weight_updater.update_weights(live_weights=weights, backup_done=backup_done)
+
+                # Receiver ACKs cover CUDA completion and closing source mappings.
+                def release_actor_weights_after_sync():
+                    snapshot = self._train_state_offloader.finish_weight_sync()
+                    self.weights_backuper.reuse_actor_cpu_backup(snapshot)
+
+                run_with_distributed_error_check(release_actor_weights_after_sync, get_gloo_group())
+                self._actor_weights_pending_sync = False
+            else:
+                self.weight_updater.update_weights()
+            light_cleanup = retain_actor_weights and self.args.use_direct_gpu_weight_sync
+            if light_cleanup:
+                # finish_weight_sync already frees parameters and empties the
+                # allocator cache. Wait for GPU completion, but skip the extra
+                # GC/cache cleanup normally performed by print_memory.
+                device_module.synchronize()
+            print_memory(
+                "after update_weights", clear_before_print=not light_cleanup and not device_utils.is_npu_available
+            )
+
+            if elastic_full:
+                run_on_training_rank_zero(
+                    lambda: self._publish_colocate_full(rollout_engines), phase="Colocate FULL publication"
+                )
+            if self.args.ci_test and len(rollout_engines) > 0:
+                engine = random.choice(rollout_engines)
+                engine_version = ray.get(engine.get_weight_version.remote())
+                if str(engine_version) != str(self.weight_updater.weight_version):
+                    raise RuntimeError(
+                        f"Weight version mismatch! Engine: {engine_version}, Updater: {self.weight_updater.weight_version}"
+                    )
+
+            self._advance_keep_old_actor_queue()
         if reconnect_rollout_engines:
             self.sleep()
         elif self.args.offload_train and not self._keep_train_process_groups:
