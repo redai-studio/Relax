@@ -135,6 +135,7 @@ class UpdateWeightFromTensor:
         self._ipc_gather_src = None
         self._ipc_engine = None
         self._model_update_groups = None
+        self._colocate_remote_full = False
         self._uncertain_group_removal: str | None = None
         self.distributed_rollout_engines: list[ActorHandle] = []
 
@@ -257,6 +258,7 @@ class UpdateWeightFromTensor:
             colocate_engine_nums = shared_engine_count
 
         self.use_distribute = len(rollout_engines) > colocate_engine_nums
+        self._colocate_remote_full = shared_engine_count is not None and self.use_distribute
         if self._route_experts and self.use_distribute:
             raise ValueError("Expert routing does not support mixed remote/colocated engines")
 
@@ -584,11 +586,12 @@ class UpdateWeightFromTensor:
         # Pause/flush must cover both IPC and distributed-broadcast engines,
         # otherwise NCCL-path engines see torn reads and stale radix-KV cache.
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
+        colocate_remote_full = getattr(self, "_colocate_remote_full", False)
 
         rank = dist.get_rank()
 
         def call_engines(method: str, **kwargs) -> None:
-            if self._route_experts or retained or self.use_distribute:
+            if self._route_experts or retained or colocate_remote_full:
                 self._call_engines_and_wait(all_engines, method, **kwargs)
             elif rank == 0:
                 ray.get([getattr(engine, method).remote(**kwargs) for engine in all_engines])
@@ -659,13 +662,11 @@ class UpdateWeightFromTensor:
                     else:
                         self._wait_for_ipc(
                             prev_refs,
-                            error=("; ".join(dispatch_errors) or None) if retained else None,
+                            error=("; ".join(dispatch_errors) or None) if (retained or colocate_remote_full) else None,
                             all_ranks=retained,
                         )
                         prev_refs = []
-                        if self.use_distribute and not retained:
-                            self._wait_for_ipc([], error="; ".join(dispatch_errors) or None)
-                        elif dispatch_errors and not retained:
+                        if dispatch_errors and not (retained or colocate_remote_full):
                             self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors))
                     prev_long_lived_tensors = long_lived_tensors
                     prev_refs, current_refs = current_refs, []
@@ -753,7 +754,7 @@ class UpdateWeightFromTensor:
                     error = str(exc) or type(exc).__name__
                 # A batched wait may fail before the other readers finish.
                 drain_ipc_refs(refs)
-        if not self._route_experts and not all_ranks and not getattr(self, "use_distribute", False):
+        if not self._route_experts and not all_ranks and not getattr(self, "_colocate_remote_full", False):
             if error is not None:
                 raise RuntimeError(f"Weight load failed: {error}")
             return
@@ -1046,19 +1047,22 @@ class UpdateWeightFromTensor:
 
         if self.use_distribute and self._is_distributed_src_rank:
             try:
-                update_weights_from_distributed(
+                remote_refs = update_weights_from_distributed(
                     self._group_name,
                     self._model_update_groups,
                     self.weight_version,
                     self.distributed_rollout_engines,
                     hf_named_tensors,
-                    submitted_refs=all_refs,
                 )
             except Exception as exc:
-                if dispatch_errors is None:
+                # A failed broadcast can leave remote receivers waiting for data.
+                # Only the IPC readers already submitted here hold source storage.
+                if dispatch_errors is None or not getattr(self, "_colocate_remote_full", False):
                     drain_ipc_refs(all_refs)
                     raise
                 dispatch_errors.append(str(exc))
+            else:
+                all_refs.extend(remote_refs)
 
         return all_refs, long_lived_tensors
 
