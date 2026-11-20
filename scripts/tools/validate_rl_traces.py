@@ -102,8 +102,8 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
                             if int(span["endTimeUnixNano"]) < int(span["startTimeUnixNano"]):
                                 raise ValueError("Negative stage duration")
                             attrs = attributes(span["attributes"])
-                            if minor >= 19 and not attrs.get("rl.producer.role"):
-                                raise ValueError("Missing rl.producer.role")
+                            if minor >= 19 and not attrs.get("rl.process.role"):
+                                raise ValueError("Missing rl.process.role")
                             processes[identity] = (resource_attrs["host.name"], resource_attrs["process.pid"])
                             records[identity] = (span, attrs, minor)
                             runs.add(attrs["rl.run.id"])

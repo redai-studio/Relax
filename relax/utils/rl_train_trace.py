@@ -78,7 +78,8 @@ def dispatch_training(group: Any, method: str, rollout_id: int) -> list:
 
     parent = telemetry(group.args).train_step(
         group.role,
-        producer_role=f"{group.role}_service",
+        role=f"{group.role}_service",
+        group=group.role,
         iteration=rollout_id,
         execution_side="training",
         backend_name="megatron",
@@ -223,7 +224,8 @@ def window(
     local = {"name": name, "updates": [], "futures": [], "owner": _owner()}
     if data is not None and local["owner"]:
         _collect_members(data, local)
-    operation = Stage(args, name, parent=request.span, attributes=attrs)
+    # These built-in phases use the overview; nested native spans keep their own detail level.
+    operation = Stage(args, name, level=1, parent=request.span, attributes=attrs)
     local["span"] = operation
     token = _CURRENT.set(local)
     failure = None

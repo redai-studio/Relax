@@ -30,19 +30,21 @@ EXP_NAME="${EXP_NAME:-qwen3-30b-a3b-dapo-16xgpu-otel-smoke}"
 NUM_ROLLOUT="${NUM_ROLLOUT:-2}"
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
-# Preserve the network interface selected by the experiment environment.
-# Trace collection uses framework defaults; this script does not enable it.
-if [[ -n "${GLOO_SOCKET_IFNAME:-}" ]]; then
-    RUNTIME_ENV_JSON=$(python3 - <<'INNER_PY'
+# Preserve explicitly selected tracing settings and an isolated SDK interpreter.
+RUNTIME_ENV_JSON=$(python3 - <<'INNER_PY'
 import json, os
 runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON", "{}"))
-runtime.setdefault("env_vars", {})["GLOO_SOCKET_IFNAME"] = os.environ["GLOO_SOCKET_IFNAME"]
+env = runtime.setdefault("env_vars", {})
+for name in ("GLOO_SOCKET_IFNAME", "RELAX_OTEL_ENABLED", "RELAX_OTEL_DIR", "CLEARML_OFFLINE_MODE"):
+    if name in os.environ:
+        env[name] = os.environ[name]
+if os.environ.get("RELAX_TEST_PYTHON"):
+    runtime["py_executable"] = os.environ["RELAX_TEST_PYTHON"]
 print(json.dumps(runtime))
 INNER_PY
 )
-    export RUNTIME_ENV_JSON
-    export RELAX_PROPAGATE_ENV_VARS="${RELAX_PROPAGATE_ENV_VARS:+${RELAX_PROPAGATE_ENV_VARS},}GLOO_SOCKET_IFNAME"
-fi
+export RUNTIME_ENV_JSON
+export RELAX_PROPAGATE_ENV_VARS="${RELAX_PROPAGATE_ENV_VARS:+${RELAX_PROPAGATE_ENV_VARS},}GLOO_SOCKET_IFNAME"
 
 CKPT_ARGS=(
    --hf-checkpoint "${MODEL_DIR}/Qwen3-30B-A3B"
@@ -106,6 +108,10 @@ PERF_ARGS=(
    --moe-router-dtype fp32
 )
 
+if [[ "${OTEL_SMOKE_SELECTIVE_OFFLOAD:-0}" == 1 ]]; then
+   PERF_ARGS+=(--selective-offload)
+fi
+
 GRPO_ARGS=(
    --advantage-estimator grpo
    --use-kl-loss
@@ -140,6 +146,10 @@ SGLANG_ARGS=(
    --sglang-cuda-graph-bs 1 2 4 8 $(seq 16 8 256)
    --sglang-expert-parallel-size 8
 )
+
+if [[ "${OTEL_SMOKE_DISABLE_CUDA_GRAPH:-0}" == 1 ]]; then
+   SGLANG_ARGS+=(--sglang-cuda-graph-backend-decode disabled --sglang-cuda-graph-backend-prefill disabled)
+fi
 
 if [[ -n "${SGLANG_TRACE_ENDPOINT:-}" ]]; then
    SGLANG_ARGS+=(--sglang-enable-trace --sglang-otlp-traces-endpoint "${SGLANG_TRACE_ENDPOINT}")

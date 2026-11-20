@@ -41,11 +41,18 @@ def serve(listen: str, output: Path, ready_file: Path | None = None) -> None:
                 # Its instrumentation scope also identifies health checks and token spans.
                 for resource in payload.get("resourceSpans", []):
                     for scope in resource.get("scopeSpans", []):
-                        if scope.get("scope", {}).get("name") == "sglang server":
-                            for span in scope.get("spans", []):
-                                attrs = span.setdefault("attributes", [])
-                                if not any(attr["key"] == "rl.producer.role" for attr in attrs):
-                                    attrs.append({"key": "rl.producer.role", "value": {"stringValue": "sglang"}})
+                        scope_name = scope.get("scope", {}).get("name")
+                        default_level = {"nemo.lens": 2, "sglang server": 3}.get(scope_name)
+                        if default_level is None:
+                            continue
+                        for span in scope.get("spans", []):
+                            attrs = span.setdefault("attributes", [])
+                            if scope_name == "sglang server" and not any(
+                                attr["key"] == "rl.process.role" for attr in attrs
+                            ):
+                                attrs.append({"key": "rl.process.role", "value": {"stringValue": "sglang"}})
+                            if not any(attr["key"] == "rl.level" for attr in attrs):
+                                attrs.append({"key": "rl.level", "value": {"intValue": str(default_level)}})
                 _hex_trace_ids(payload)
                 line = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                 with lock, output.open("a", encoding="utf-8") as stream:

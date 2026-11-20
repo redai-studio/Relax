@@ -55,13 +55,26 @@ def initialize(args: Namespace) -> None:
     }
     if rl_tracing.enabled(args):
         resource["rl.run.id"] = rl_tracing.run_id(args)
-        resource["rl.producer.role"] = rl_tracing.process_role()
+        resource["rl.process.role"] = rl_tracing.process_role()
+        group = rl_tracing.process_group()
+        if group is not None:
+            resource["rl.process.group"] = group
     _handle = setup_telemetry(
         config,
         rank=args.rank,
         world_size=args.world_size,
         resource_attributes=resource,
     )
+    if _handle.is_exporting:
+        from opentelemetry import trace
+        from opentelemetry.sdk.trace import SpanProcessor
+
+        class DefaultLevelProcessor(SpanProcessor):
+            def on_start(self, span: Any, parent_context: Any = None) -> None:
+                if "rl.level" not in span.attributes:
+                    span.set_attribute("rl.level", 2)
+
+        trace.get_tracer_provider().add_span_processor(DefaultLevelProcessor())
     # The pinned MCore exposes a getter but no setter. Native checkpoint and
     # schedule code consult this handle in addition to Lens's span-group state.
     global_vars._GLOBAL_TELEMETRY_HANDLE = _handle

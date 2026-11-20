@@ -17,7 +17,7 @@ import httpx
 
 
 @contextmanager
-def agent_span(name: str, attributes: dict[str, str], *, entry: bool = False, client: bool = False) -> Iterator[bool]:
+def agent_span(name: str, attributes: dict[str, Any], *, entry: bool = False, client: bool = False) -> Iterator[bool]:
     """Attach the invocation to Relax and each operation to its active
     application parent."""
     traceparent = os.getenv("RELAX_TRACEPARENT")
@@ -42,7 +42,7 @@ def agent_span(name: str, attributes: dict[str, str], *, entry: bool = False, cl
 
     kind = trace.SpanKind.CLIENT if client else trace.SpanKind.INTERNAL
     with trace.get_tracer("relax.example.agent").start_as_current_span(
-        name, context=parent, kind=kind, attributes={**attributes, "rl.producer.role": "agent"}
+        name, context=parent, kind=kind, attributes={"rl.level": 3, **attributes, "rl.process.role": "agent"}
     ):
         yield True
 

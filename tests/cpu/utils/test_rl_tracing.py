@@ -72,6 +72,7 @@ def test_otlp_roots_links_resources_and_full_inline_data(run, monkeypatch):
         assert re.fullmatch("[0-9a-f]{16}", record["spanId"])
         assert not record.get("parentSpanId")
         assert record["kind"] == 1
+        assert attrs(record)["rl.level"] == "2"
         assert record.get("status", {}).get("code", 0) == 0
         assert attrs(record)["rl.run.id"] == args.rl_trace_run_id
         assert attrs(record)["rl.step.id"] == "iteration:0"
@@ -79,6 +80,35 @@ def test_otlp_roots_links_resources_and_full_inline_data(run, monkeypatch):
     assert len(reward["links"]) == 1
     assert artifact(reward, "rl.reward.results") == {"content": "全量" * 100000}
     assert not (root / "artifacts").exists()
+
+
+def test_stage_level_is_explicit_and_does_not_inherit_from_parent(run):
+    from relax.utils import rl_service_trace as lifecycle
+
+    args, root = run
+    with tracing.stage(args, "level_one", level=1, attributes={"custom": "kept"}) as parent:
+        assert parent.span.attributes["rl.level"] == 1
+        with tracing.stage(args, "level_two", parent=parent):
+            pass
+        with tracing.stage(args, "level_three", level=3, parent=parent):
+            pass
+        with tracing.telemetry(args).data_filter(parent=parent):
+            pass
+        with tracing.stage(args, "attribute_level", attributes={"rl.level": 3}):
+            pass
+        with tracing.stage(args, "parameter_level", level=1, attributes={"rl.level": 3}):
+            pass
+        with lifecycle.operation(args, "rl.service.prepare", role="actor", attributes={"rl.level": 3}):
+            pass
+    records = {s["name"]: s for s in spans(root)}
+    assert attrs(records["level_one"])["rl.level"] == "1"
+    assert attrs(records["level_one"])["custom"] == "kept"
+    for name, level in (("level_two", 2), ("level_three", 3), ("rl.data.filter", 1)):
+        assert attrs(records[name])["rl.level"] == str(level)
+        assert records[name]["parentSpanId"] == records["level_one"]["spanId"]
+    assert attrs(records["attribute_level"])["rl.level"] == "3"
+    assert attrs(records["parameter_level"])["rl.level"] == "1"
+    assert attrs(records["rl.service.prepare"])["rl.level"] == "3"
 
 
 def test_error_preserves_exception_and_marks_span(run):
@@ -1074,6 +1104,7 @@ def test_opd_forward_uses_one_request_span_and_reports_result(run, role, success
     (record,) = spans(root, f"rl.{role}.forward")
     assert not spans(root, f"rl.{role}.forward.sample")
     assert attrs(record)["rl.execution.side"] == "rollout"
+    assert attrs(record)["rl.level"] == "3"
     assert not record.get("parentSpanId")
     assert attrs(record)["rl.batch.size"] == "1"
     assert attrs(record)["rl.export.id"] == hooks.export_id(value)
@@ -1239,7 +1270,7 @@ def test_dispatch_preserves_async_refs_errors_and_backend_arguments(run, monkeyp
 
 
 @pytest.mark.parametrize("delegated", [False, True], ids=["direct", "hybrid-delegation"])
-def test_rank_weight_sync_preserves_sender_link_and_independent_startup(run, monkeypatch, delegated):
+def test_rank_weight_sync_preserves_publication_and_independent_startup(run, monkeypatch, delegated):
     import torch.distributed as dist
 
     from relax.utils import rl_train_trace as train
@@ -1287,16 +1318,18 @@ def test_rank_weight_sync_preserves_sender_link_and_independent_startup(run, mon
             execute(worker, 1, trace_headers=dispatch.headers())
     workers = {attrs(s)["rl.rank.global"]: s for s in spans(root, "rl.actor.train_rank")}
     standalone, first, second = spans(root, "rl.weight.sync")
+    assert all(attrs(s)["rl.level"] == "1" for s in (standalone, first, second))
     assert not standalone.get("parentSpanId")
     assert first["parentSpanId"] == workers["0"]["spanId"]
     assert second["parentSpanId"] == workers["1"]["spanId"]
-    deliveries, loads = spans(root, "rl.actor.publish_weights"), spans(root, "rl.rollout.load_weights")
-    assert len(deliveries) == len(loads) == 2
-    for stage, delivery, activation in zip((standalone, first), deliveries, loads, strict=True):
-        assert stage["spanId"] == delivery["parentSpanId"] == activation["parentSpanId"]
-        assert stage["traceId"] == delivery["traceId"] == activation["traceId"]
-        assert activation["links"][0]["spanId"] == delivery["spanId"]
-        assert attrs(delivery)["rl.weight.transfer.id"] == attrs(activation)["rl.weight.transfer.id"]
+    deliveries = spans(root, "rl.actor.publish_weights")
+    assert len(deliveries) == 2
+    assert not spans(root, "rl.rollout.load_weights")
+    for stage, delivery in zip((standalone, first), deliveries, strict=True):
+        assert attrs(delivery)["rl.level"] == "1"
+        assert stage["spanId"] == delivery["parentSpanId"]
+        assert stage["traceId"] == delivery["traceId"]
+        assert attrs(delivery)["rl.weight.transfer.id"]
     validate(root)
 
 
@@ -1922,17 +1955,18 @@ Replica(Namespace(**json.loads(sys.argv[1])))
         s["parentSpanId"] == startup["spanId"] and s["traceId"] == startup["traceId"] for s in [*prepare, start]
     )
     assert next(s for s in prepare if attrs(s)["rl.service.role"] == "rollout")["status"]["code"] == 2
-    assert attrs(start)["rl.producer.role"] == "driver" and attrs(start)["rl.service.gpus"] == "4"
-    enters = [s for s in records if s["name"] == "enter actor_service"]
+    assert attrs(start)["rl.process.role"] == "driver" and attrs(start)["rl.service.gpus"] == "4"
+    assert attrs(start)["rl.process.group"] == "driver"
     inits = [s for s in records if s["name"] == "init actor_service"]
-    assert len(enters) == len({s["traceId"] for s in enters}) == 3 and len(inits) == 2
-    assert all(s["startTimeUnixNano"] == s["endTimeUnixNano"] for s in enters)
+    assert not any(s["name"].startswith("enter ") for s in records)
+    assert len(inits) == len({s["traceId"] for s in inits}) == 2
     assert {s.get("status", {}).get("code", 0) for s in inits} == {0, 2}
-    assert {s["parentSpanId"] for s in enters} >= {s["spanId"] for s in inits}
-    assert all(attrs(s)["rl.producer.role"] == "actor_service" for s in enters + inits)
-    assert all(attrs(s)["rl.service.deployment.id"] == start["spanId"] for s in enters + inits)
+    assert all(attrs(s)["rl.process.role"] == "actor_service" for s in inits)
+    assert all(attrs(s)["rl.process.group"] == "actor" for s in inits)
+    assert all(attrs(s)["rl.service.deployment.id"] == start["spanId"] for s in inits)
     assert all(s["links"][0]["spanId"] == start["spanId"] for s in inits)
     assert all("rl.step.id" not in attrs(s) for s in records if s is not train)
+    assert all(attrs(s)["rl.level"] == "1" for s in records if s is not train)
     assert not hasattr(args, "_rl_service_deployment")
 
 
@@ -1986,11 +2020,14 @@ def test_native_megatron_step_inherits_rank_local_training_window(run, monkeypat
     (operation,) = spans(root, "rl.actor.train")
     native = {s.name: s for s in exporter.get_finished_spans()}
     step = native["relax.train.step"]
+    assert attrs(operation)["rl.level"] == "1"
+    assert attrs(rank)["rl.level"] == "1"
     assert operation["parentSpanId"] == rank["spanId"]
     assert operation["traceId"] == f"{step.context.trace_id:032x}"
     assert operation["spanId"] == f"{step.parent.span_id:016x}"
     assert native["megatron.microbatch.backward"].parent == step.context
     (reference,) = spans(root, "rl.reference.forward")
+    assert attrs(reference)["rl.level"] == "1"
     for child, parent in ((native["megatron.microbatch.forward"], reference), (native["between_phases"], rank)):
         assert child.parent is not None
         assert f"{child.context.trace_id:032x}" == parent["traceId"]
@@ -2014,7 +2051,8 @@ def test_native_megatron_resource_preserves_lens_identity(run, monkeypatch, rela
     args.context_parallel_size = args.expert_model_parallel_size = 1
     monkeypatch.setenv("MEGATRON_OTEL_ENABLED", "1")
     monkeypatch.setenv("RELAX_OTEL_ENABLED", str(int(relax_enabled)))
-    monkeypatch.setattr(sdk_tracing, "_PROCESS_ROLE", (os.getpid(), "actor_rank"))
+    monkeypatch.setattr(sdk_tracing, "_PROCESS_ROLE", None)
+    tracing.set_process_role("actor_rank", group="actor")
     captured = {}
     lens_config = SimpleNamespace(run_id="explicit-lens-id", exporter="console", span_groups="step")
 
@@ -2038,10 +2076,12 @@ def test_native_megatron_resource_preserves_lens_identity(run, monkeypatch, rela
     assert (captured["rank"], captured["world_size"]) == (3, 4)
     assert resource["relax.run.id"] == "explicit-lens-id"
     assert ("rl.run.id" in resource) is relax_enabled
-    assert ("rl.producer.role" in resource) is relax_enabled
+    assert ("rl.process.role" in resource) is relax_enabled
+    assert ("rl.process.group" in resource) is relax_enabled
     if relax_enabled:
         assert resource["rl.run.id"] == args.rl_trace_run_id
-        assert resource["rl.producer.role"] == "actor_rank"
+        assert resource["rl.process.role"] == "actor_rank"
+        assert resource["rl.process.group"] == "actor"
 
 
 def test_installed_sdk_and_relax_share_context_without_implicit_parentage(tmp_path, monkeypatch):
@@ -2068,3 +2108,59 @@ def test_installed_sdk_and_relax_share_context_without_implicit_parentage(tmp_pa
                     records.extend(scope["spans"])
     assert len({span["traceId"] for span in records}) == 2
     assert all(not span.get("parentSpanId") for span in records)
+
+
+@pytest.mark.parametrize("exporting", [True, False])
+def test_native_megatron_levels_are_defaults_on_the_exporting_provider(run, monkeypatch, exporting):
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from relax.backends.megatron import telemetry
+
+    args, _ = run
+    args.rank, args.world_size = 0, 1
+    args.tensor_model_parallel_size = args.pipeline_model_parallel_size = 1
+    args.context_parallel_size = args.expert_model_parallel_size = 1
+    monkeypatch.setenv("MEGATRON_OTEL_ENABLED", "1")
+    monkeypatch.setattr(telemetry, "_handle", None)
+    monkeypatch.setattr(telemetry, "atexit", SimpleNamespace(register=lambda callback: None))
+    provider = TracerProvider(shutdown_on_exit=False)
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
+    config = SimpleNamespace(run_id="native-levels", exporter="otlp", span_groups="per_step,microbatch")
+    setups = []
+
+    def setup(*args, **kwargs):
+        setups.append(kwargs)
+        return SimpleNamespace(is_exporting=exporting, shutdown=provider.shutdown)
+
+    monkeypatch.setitem(sys.modules, "megatron.core.telemetry.span_groups", SimpleNamespace(MegatronSpanGroup=object))
+    monkeypatch.setitem(sys.modules, "megatron.training", SimpleNamespace(global_vars=SimpleNamespace()))
+    monkeypatch.setitem(
+        sys.modules,
+        "nemo.lens",
+        SimpleNamespace(NemoLensConfig=SimpleNamespace(from_env=lambda **kwargs: config), setup_telemetry=setup),
+    )
+    try:
+        telemetry.initialize(args)
+        telemetry.initialize(args)
+        assert len(setups) == 1
+        tracer = provider.get_tracer("nemo.lens")
+        with tracer.start_as_current_span("parent", attributes={"rl.level": 1}):
+            with tracer.start_as_current_span("child"):
+                pass
+            with tracer.start_as_current_span("explicit", attributes={"rl.level": 3}):
+                pass
+        exported = {span.name: span for span in exporter.get_finished_spans()}
+        assert exported["parent"].attributes["rl.level"] == 1
+        assert exported["explicit"].attributes["rl.level"] == 3
+        if exporting:
+            assert exported["child"].attributes["rl.level"] == 2
+        else:
+            assert "rl.level" not in exported["child"].attributes
+        assert exported["child"].parent == exported["parent"].context
+    finally:
+        provider.shutdown()

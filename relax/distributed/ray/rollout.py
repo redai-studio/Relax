@@ -917,7 +917,7 @@ class RolloutManager(ReloadableMixin):
     _WEIGHT_SYNC_MAX_INIT_ATTEMPTS = Envs.RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS
 
     def __init__(self, args, pg, data_source=None):
-        set_process_role("rollout_manager")
+        set_process_role("rollout_manager", group="rollout")
         self.pg = pg
         self.args = args
         self._engine_actor_states = _get_engine_actor_states()

@@ -80,7 +80,8 @@ async def test_two_turn_agent_preserves_reasoning_and_uses_real_reward(tmp_path,
     assert not output.with_suffix(".json.tmp").exists()
     spans = exported.get_finished_spans()
     if traced:
-        assert all(span.attributes["rl.producer.role"] == "agent" for span in spans if span.name != "Req")
+        assert all(span.attributes["rl.process.role"] == "agent" for span in spans if span.name != "Req")
+        assert all(span.attributes["rl.level"] == 3 for span in spans if span.name != "Req")
         assert [span.name for span in spans] == ["Req", "llm.call", "Req", "llm.call", "agent.invoke"]
         first_req, first_llm, second_req, second_llm, invocation = spans
         assert invocation.parent.span_id == int(run_id, 16)
@@ -144,3 +145,12 @@ async def test_tool_spans_cover_actual_execution_including_async_failure(monkeyp
     assert [s.attributes["gen_ai.tool.name"] for s in (first, second)] == ["add", "failing"]
     assert all(s.parent.span_id == invocation.context.span_id for s in (first, second))
     assert second.status.status_code == invocation.status.status_code == trace.StatusCode.ERROR
+
+
+def test_agent_preserves_explicit_display_level(monkeypatch, sdk):
+    _, exporter = sdk
+    monkeypatch.setenv("RELAX_TRACEPARENT", "00-" + "1" * 32 + "-" + "2" * 16 + "-01")
+    with agent.agent_span("custom_call", {"rl.level": 2}):
+        pass
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["rl.level"] == 2

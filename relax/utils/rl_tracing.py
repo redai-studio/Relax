@@ -27,6 +27,7 @@ from rl_lens import (
     inference_context,
     iteration_attributes,
     iteration_context,
+    process_group,
     process_role,
     set_process_role,
     use_stage,
@@ -63,6 +64,7 @@ __all__ = [
     "inference_headers",
     "iteration_attributes",
     "iteration_context",
+    "process_group",
     "process_role",
     "set_process_role",
 ]
@@ -129,8 +131,16 @@ def _config(args: Namespace | None) -> TraceConfig:
 class Stage(SDKStage):
     """Compatibility entry point accepting Relax's existing Namespace."""
 
-    def __init__(self, args: Namespace | None, name: str, **options: Any) -> None:
-        super().__init__(_config(args), name, **options)
+    def __init__(
+        self,
+        args: Namespace | None,
+        name: str,
+        *,
+        level: int | None = None,
+        attributes: dict[str, Any] | None = None,
+        **options: Any,
+    ) -> None:
+        super().__init__(_config(args), name, level=level, attributes=attributes, **options)
         self.args = args
 
 
@@ -141,8 +151,9 @@ def telemetry(args: Namespace | None = None) -> RLTracer:
 
 
 @contextmanager
-def stage(args: Namespace | None, name: str, **options: Any) -> Iterator[Stage]:
-    with Stage(args, name, **options) as observation:
+def stage(args: Namespace | None, name: str, *, level: int | None = None, **options: Any) -> Iterator[Stage]:
+    """Record a stage with an explicit collection level (default: 2)."""
+    with Stage(args, name, level=level, **options) as observation:
         yield observation
 
 

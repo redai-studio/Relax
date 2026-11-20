@@ -1522,7 +1522,7 @@ class AgenticSessionShard:
         args: Namespace,
         admission_coordinator: Any,
     ) -> None:
-        set_process_role("agentic_session_shard")
+        set_process_role("agentic_session_shard", group="rollout")
         self.args = args
         self._groups: Dict[str, ResidentGroup] = {}
         # OpenAI ingress index. ResidentGroup.sessions owns each Session's

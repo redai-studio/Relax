@@ -166,7 +166,7 @@ batch 相关参数（`--global-batch-size`、`--n-samples-per-prompt`、并行�
 ## 本地 RL Trace
 
 RL span 使用独立的 **RL Lens** 包（发行名 `rl-lens`，Python 导入名
-`rl_lens`）。Relax 在 `requirements.txt` 中声明 `rl-lens[otel]==0.1.0`，
+`rl_lens`）。Relax 在 `requirements.txt` 中声明 `rl-lens[otel]==0.2.0b1`，
 只在 `relax.utils.rl_tracing` 中保留配置和对象适配层。SDK 源码、测试和语义约定
 由独立的 `rl-lens` 仓库维护，Relax 不再打包 SDK 副本。
 
@@ -189,7 +189,7 @@ python -c 'import rl_lens; from importlib.metadata import version; print(version
 
 提交任务前设置 `RELAX_OTEL_DIR` 可更改输出根目录，设置 `RELAX_OTEL_ENABLED=0` 可关闭 RL trace，`OTEL_SDK_DISABLED=true` 也会关闭采集。若需要在一台机器上读取所有 worker 的数据，请使用共享持久化目录；使用节点本地磁盘时，需要分别收集各 worker 的文件。采集不依赖 Collector 地址。
 
-展开 `start services` 查看各角色的部署调用，例如 `start actor`，展开 `rl.service.restart` 查看触发角色、局部或全局恢复以及实际重新部署的角色。每次恢复有独立 trace，可用 `rl.run.id` 查询。全局恢复计时到 Controller 重建完成。副本开始构造时立即写入 `enter <role>_service`，返回或抛错时写入 `init <role>_service`。按角色和 `rl.service.deployment.id` 查询同一部署中的多次构造，再按 Resource 中的主机和 PID 定位进程。
+展开 `start services` 查看各角色的部署调用，例如 `start actor`，展开 `rl.service.restart` 查看触发角色、局部或全局恢复以及实际重新部署的角色。每次恢复有独立 trace，可用 `rl.run.id` 查询。全局恢复计时到 Controller 重建完成。副本构造返回或抛错时写入 `init <role>_service`，记录本次构造耗时和结果。按角色和 `rl.service.deployment.id` 查询同一部署中的多次构造，再按 Resource 中的主机和 PID 定位进程。
 
 内置普通 rollout 和 Agentic rollout 会通过 W3C headers 将对应 RL span 传给 SGLang：普通请求的 parent 是 `rl.rollout.sample`，Agentic 请求使用该回调中有效、同 trace 的父上下文，缺失、无效或跨 trace 时使用当前 `rl.agent.run`。SGLang 请求继承相同 trace ID，其内部父子树保持不变。使用 `--sglang-enable-trace --sglang-otlp-traces-endpoint "$SGLANG_TRACE_ENDPOINT"` 启用后端采集；该地址必须能被各推理节点访问。后端仍单独导出，不会自动写入上述 RL 文件。
 
@@ -219,7 +219,7 @@ Megatron 原生 span 仍由按需启用的 Nemo Lens provider 生成。RL Lens S
 
 结构化结果、题目和 response 直接以完整 JSON 字符串保存在 span 属性中，新 trace 不依赖 `_ref` 附件。真实的逐样本 rollout 和评分调用创建成员 span，标记 `rl.sample.timing=operation`。批量评分、前向、优势、过滤、传输和训练将成员结果保存在批次 span 上，不生成零时长结果 span。OPD 单样本前向只保留一个真实请求 span。训练 uses 通过 update_id 关联 updates 中的更新结果。旧版 0.10 的 result span 可兼容读取，但应与执行时间线分开展示。父子 span 的耗时也不能相加。Agentic 运行还会启用已有 observation 记录，保存 Session 的请求、尝试、状态及 Export，并通过 Export ID 关联实际训练消费。无法观测的外部工具时间保持未知。这些记录包含模型输入输出，应根据训练数据设置目录权限和保留期限。
 
-使用 span 属性 `rl.producer.role` 查找记录操作的进程角色。一次 Agentic 调用依次经过 `rollout_manager`、`agentic_session_shard`、`agent` 和 `sglang`。训练由 `actor_service` 分发给 `actor_rank`；权重交付与加载确认都由发送端 rank 记录。旧 SGLang 镜像通过仓库附带的 OTLP 接收器补充此属性。
+使用 span 属性 `rl.process.role` 查找记录操作的进程类型；显式传入的 `rl.process.group` 表示业务归属，如 `actor` 或 `rollout`。一次 Agentic 调用依次经过 `rollout_manager`、`agentic_session_shard`、`agent` 和 `sglang`。训练由 `actor_service` 分发给 `actor_rank`；权重交付与加载确认都由发送端 rank 记录。旧 SGLang 镜像通过仓库附带的 OTLP 接收器补充此属性。
 
 展开 `rl.actor.train_step` 或 `rl.critic.train_step`，每个收到 RPC 的 worker 都有一个直接子节点 `train_rank`。总 span 记录分发到完成的耗时。各 worker 在本进程记录实际执行的前向、优势、训练及同步阶段，本地计算标为 `rl.timing.scope=rank_local`。用 `rl.rank.global` 选择 rank，用 Resource 的主机和 PID 定位进程。成员数和 CP 计算结果按本地分片解释。权重发布和加载在 rank 0 的 `rl.weight.sync` 下，继续保留交付 Link。0.17 及以前的历史 trace 可以按原有代表 rank 口径查看。
 

@@ -114,7 +114,8 @@ class Advantages(Base):
                         f"Successfully got rollout_id: {step} data from transfer queue for compute advantages and returns."
                     )
                     with telemetry(self.config).advantage_compute(
-                        producer_role="advantages_service",
+                        role="advantages_service",
+                        group="advantages",
                         iteration=step,
                         attributes={
                             "rl.advantage.estimator": self.config.advantage_estimator,

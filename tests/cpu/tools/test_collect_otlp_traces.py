@@ -55,13 +55,43 @@ def test_otlp_receiver_preserves_parent_identity_and_acknowledges_disk_write(tmp
             start_time_unix_nano=10,
             end_time_unix_nano=20,
         )
+        for index, level in enumerate((1, 2, 3), start=1):
+            explicit = scope.spans.add()
+            explicit.CopyFrom(span)
+            explicit.name = f"sglang-explicit-{level}"
+            explicit.span_id = index.to_bytes(8, "big")
+            explicit.attributes.add(key="rl.level").value.int_value = level
+        native = resource.scope_spans.add()
+        native.scope.name = "nemo.lens"
+        for index, level in enumerate((None, 1, 3), start=4):
+            item = native.spans.add()
+            item.CopyFrom(span)
+            item.name = f"megatron-{level}"
+            item.span_id = index.to_bytes(8, "big")
+            if level is not None:
+                item.attributes.add(key="rl.level").value.int_value = level
+        custom = resource.scope_spans.add()
+        custom.scope.name = "user.instrumentation"
+        custom.spans.add().CopyFrom(span)
         with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
             TraceServiceStub(channel).Export(request, timeout=10)
         record = json.loads(output.read_text())["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
         assert record["traceId"] == span.trace_id.hex()
         assert record["spanId"] == span.span_id.hex()
         assert record["parentSpanId"] == span.parent_span_id.hex()
-        assert {"key": "rl.producer.role", "value": {"stringValue": "sglang"}} in record["attributes"]
+        assert {"key": "rl.process.role", "value": {"stringValue": "sglang"}} in record["attributes"]
+        scopes = json.loads(output.read_text())["resourceSpans"][0]["scopeSpans"]
+        expected = {"sglang server": [3, 1, 2, 3], "nemo.lens": [2, 1, 3]}
+        for scope in scopes:
+            name = scope["scope"]["name"]
+            fields = [
+                {attribute["key"]: next(iter(attribute["value"].values())) for attribute in row.get("attributes", [])}
+                for row in scope["spans"]
+            ]
+            if name in expected:
+                assert [int(row["rl.level"]) for row in fields] == expected[name]
+            else:
+                assert all("rl.level" not in row for row in fields)
     finally:
         process.terminate()
         process.wait(timeout=15)

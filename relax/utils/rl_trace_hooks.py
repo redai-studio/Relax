@@ -920,7 +920,7 @@ def trace_opd_forward(role: str) -> Callable:
             else:
                 attrs["rl.forward.purpose"] = "distillation"
             with telemetry(owner.args).forward(
-                role, links=_sources([sample]), **_rollout_stage_options(attrs)
+                role, level=3, links=_sources([sample]), **_rollout_stage_options(attrs)
             ) as observation:
                 result = await function(owner, sample, *args, **kwargs)
                 observation.freeze_end()

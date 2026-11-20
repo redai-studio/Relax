@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Weight publication and activation boundaries, using existing ACKs only."""
+"""Source-side weight publication boundaries, using existing ACKs only."""
 
 from __future__ import annotations
 
@@ -44,8 +44,8 @@ def trace_weight_call(function: Callable) -> Callable:
     def call(owner: Any, *args: Any, **kwargs: Any) -> Any:
         if not enabled(owner.args):
             return function(owner, *args, **kwargs)
-        previous = getattr(owner, "_rl_weight_stages", None)
-        owner._rl_weight_stages = None
+        previous = getattr(owner, "_rl_weight_publication", None)
+        owner._rl_weight_publication = None
         error = None
         try:
             return function(owner, *args, **kwargs)
@@ -53,14 +53,11 @@ def trace_weight_call(function: Callable) -> Callable:
             error = exc
             raise
         finally:
-            stages = owner._rl_weight_stages
-            if stages is not None:
-                publication, activation = stages
-                end_time = publication.freeze_end()
-                activation.freeze_end(end_time)
+            publication = owner._rl_weight_publication
+            if publication is not None:
+                publication.freeze_end()
                 publication.end(error)
-                activation.end(error)
-            owner._rl_weight_stages = previous
+            owner._rl_weight_publication = previous
 
     return call
 
@@ -78,7 +75,6 @@ def begin_weights(owner: Any) -> None:
     engines = list(owner.rollout_engines) + list(getattr(owner, "distributed_rollout_engines", []))
     if not engines:
         return
-    targets = [engine._actor_id.hex() for engine in engines]
     attrs = {
         "rl.model.name": model_name(owner.args),
         "rl.timing.scope": "source_sync",
@@ -90,20 +86,11 @@ def begin_weights(owner: Any) -> None:
     publication = telemetry(owner.args).actor_publish_weights(
         parent=parent, attributes={**attrs, "rl.backend.name": "megatron"}
     )
-    activation = telemetry(owner.args).rollout_load_weights(
-        parent=parent,
-        attributes={
-            **attrs,
-            "rl.backend.name": "sglang",
-            "rl.weight.target.id": "ray-actors:" + ",".join(targets),
-        },
-        links=[publication.context()] if publication.context() else [],
-    )
-    owner._rl_weight_stages = (publication, activation)
+    owner._rl_weight_publication = publication
 
 
 @best_effort
 def weights_delivered(owner: Any) -> None:
-    stages = getattr(owner, "_rl_weight_stages", None)
-    if stages is not None:
-        stages[0].end()
+    publication = getattr(owner, "_rl_weight_publication", None)
+    if publication is not None:
+        publication.end()

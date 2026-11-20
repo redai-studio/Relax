@@ -59,7 +59,7 @@ class TrainRayActor(RayActor):
         self.args = args
         self.role = role
         set_memory_role(role)
-        set_process_role(f"{role}_rank")
+        set_process_role(f"{role}_rank", group=role)
         self.with_ref = with_ref
         self.with_opd_teacher = with_opd_teacher
 

@@ -10458,13 +10458,15 @@ index 127be7f2b9555b25d845e4c64d96ac7788a6bf14..7d422206bd8b84e6aa616c4f4e75c821
      from opentelemetry.sdk.trace.export import BatchSpanProcessor
      from opentelemetry.trace import Status, StatusCode
      from opentelemetry.trace.propagation.tracecontext import (
-@@ -247,6 +247,11 @@
+@@ -247,6 +247,13 @@
              schedule_delay_millis=schedule_delay_millis,
              max_export_batch_size=max_export_batch_size,
          )
 +        class RelaxProducerRoleProcessor(SpanProcessor):
 +            def on_start(self, span, parent_context=None):
-+                span.set_attribute("rl.producer.role", "sglang")
++                span.set_attribute("rl.process.role", "sglang")
++                if "rl.level" not in span.attributes:
++                    span.set_attribute("rl.level", 3)
 +
 +        tracer_provider.add_span_processor(RelaxProducerRoleProcessor())
          tracer_provider.add_span_processor(processor)
