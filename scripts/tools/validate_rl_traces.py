@@ -75,7 +75,7 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
                             raise ValueError(f"Missing Resource {key}")
                     for scope in resource["scopeSpans"]:
                         version = scope["scope"].get("version")
-                        if scope["scope"].get("name") != "relax.rl" or version not in (
+                        if scope["scope"].get("name") not in ("relax.rl", "rl_lens") or version not in (
                             "0.9.0",
                             "0.10.0",
                             "0.11.0",

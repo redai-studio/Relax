@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import signal
 import threading
@@ -14,10 +15,23 @@ from pathlib import Path
 from typing import Any
 
 from relax.utils.logging_utils import get_logger
-from relax.utils.rl_tracing import _hex_trace_ids
 
 
 logger = get_logger(__name__)
+
+
+def _hex_trace_ids(value: Any) -> None:
+    """Convert protobuf JSON byte identities to the OTLP JSON hex
+    representation."""
+    if isinstance(value, list):
+        for item in value:
+            _hex_trace_ids(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key in ("traceId", "spanId", "parentSpanId") and isinstance(item, str):
+                value[key] = base64.b64decode(item).hex()
+            else:
+                _hex_trace_ids(item)
 
 
 def serve(listen: str, output: Path, ready_file: Path | None = None) -> None:

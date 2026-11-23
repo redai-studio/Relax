@@ -48,6 +48,24 @@ def test_post_process_env_preserves_configured_sft_tq_shards(monkeypatch):
     assert runtime_env["env_vars"]["RELAX_SFT_TQ_SHARDS"] == "2"
 
 
+def test_post_process_env_propagates_sdk_configuration(monkeypatch):
+    from rl_lens import get_runtime_envs, initialize_run
+
+    monkeypatch.setenv("RL_LENS_RUN_ID", "previous-run")
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "both")
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "team=rl")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://localhost:4318/v1/traces")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-test=local")
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    initialize_run("env-bridge-run")
+    runtime_env = post_process_env(_make_args(), {"env_vars": {"EXISTING_ENV": "preserved"}})
+    assert runtime_env["env_vars"]["EXISTING_ENV"] == "preserved"
+    assert runtime_env["env_vars"]["RL_LENS_RUN_ID"] == "env-bridge-run"
+    for key, value in get_runtime_envs().items():
+        assert runtime_env["env_vars"][key] == value
+
+
 def test_post_process_env_propagates_kernel_cache_session(monkeypatch):
     monkeypatch.setenv("RELAX_KERNEL_CACHE_DIR", "/shared/cache")
     monkeypatch.setenv("RELAX_KERNEL_CACHE_LOCAL_DIR", "/local/cache")

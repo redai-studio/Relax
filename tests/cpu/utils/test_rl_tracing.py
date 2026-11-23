@@ -13,7 +13,7 @@ from functools import partial
 from types import SimpleNamespace
 
 import pytest
-from rl_lens import RLTracer, TraceConfig, current_stage, iteration_context
+from rl_lens import RLTracer, current_stage, iteration_context
 from rl_lens import tracing as sdk_tracing
 
 from relax.utils import rl_trace_hooks as hooks
@@ -22,22 +22,32 @@ from relax.utils import rl_tracing as tracing
 
 @pytest.fixture
 def run(tmp_path, monkeypatch):
-    monkeypatch.setenv("RELAX_OTEL_DIR", str(tmp_path))
-    monkeypatch.setenv("RELAX_OTEL_ENABLED", "1")
-    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
-    monkeypatch.setenv("RELAX_OTEL_RUN_ID", "")
+    monkeypatch.delenv("RUN_NAME", raising=False)
+    for name in list(os.environ):
+        if name.startswith(("RL_LENS_", "OTEL_")):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("OTEL_EXPORTER_FILE_DIR", str(tmp_path))
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PID", None)
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PROVIDER", None)
+    monkeypatch.setattr(sdk_tracing, "_TRACER", None)
+    monkeypatch.setattr(sdk_tracing, "_TRACER_INITIALIZATION_FAILED", False)
     args = Namespace(hf_checkpoint="models/policy", rm_type="math", custom_rm_path=None, reward_key=None)
     tracing.initialize_run(args)
-    return args, tmp_path / args.rl_trace_run_id
+    yield args, tmp_path / tracing.run_id()
+    if sdk_tracing._TRACER_PROVIDER is not None:
+        sdk_tracing._TRACER_PROVIDER.shutdown()
 
 
 def spans(root, name=None):
+    tracing.flush()
     result = []
     for path in root.glob("*.jsonl"):
         for line in path.read_text().splitlines():
             for resource in json.loads(line)["resourceSpans"]:
                 for scope in resource["scopeSpans"]:
-                    assert scope["scope"] == {"name": "relax.rl", "version": "0.21.0"}
+                    assert scope["scope"] == {"name": "rl_lens", "version": "0.21.0"}
                     result.extend(scope["spans"])
     return [span for span in result if name is None or span["name"] == name]
 
@@ -74,7 +84,7 @@ def test_otlp_roots_links_resources_and_full_inline_data(run, monkeypatch):
         assert record["kind"] == 1
         assert attrs(record)["rl.level"] == "2"
         assert record.get("status", {}).get("code", 0) == 0
-        assert attrs(record)["rl.run.id"] == args.rl_trace_run_id
+        assert attrs(record)["rl.run.id"] == tracing.run_id(args)
         assert attrs(record)["rl.step.id"] == "iteration:0"
     reward = next(s for s in records if s["name"] == "rl.reward.score")
     assert len(reward["links"]) == 1
@@ -140,7 +150,7 @@ def test_stage_scope_starts_on_entry_and_supports_reusable_decorators(run):
 @pytest.mark.parametrize("value", ["0", "false", "off", "no"])
 def test_disabled_is_transparent(run, monkeypatch, value):
     _, root = run
-    monkeypatch.setenv("RELAX_OTEL_ENABLED", value)
+    monkeypatch.setenv("RL_LENS_ENABLED", value)
     value_returned = object()
     calls = []
 
@@ -611,7 +621,9 @@ def test_failed_transfer_does_not_invent_ack(run):
 
 def test_storage_failure_does_not_break_business(run, monkeypatch):
     args, _ = run
-    monkeypatch.setattr(sdk_tracing, "_runtime", lambda args: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(
+        sdk_tracing, "_build_trace_provider", lambda config: (_ for _ in ()).throw(OSError("disk full"))
+    )
     with tracing.stage(args, "rl.actor.train") as observation:
         observation.data("rl.train.results", {"updates": []})
     assert observation.context() is None
@@ -623,14 +635,14 @@ def test_two_processes_have_separate_files_and_same_run(run):
     for _ in range(2):
         subprocess.run([sys.executable, "-c", code], env=os.environ.copy(), check=True)
     assert len(list(root.glob("*.jsonl"))) == 2
-    assert {attrs(span)["rl.run.id"] for span in spans(root)} == {args.rl_trace_run_id}
+    assert {attrs(span)["rl.run.id"] for span in spans(root)} == {tracing.run_id(args)}
 
 
 def test_restart_has_new_run_identity(run):
     args, _ = run
-    previous = args.rl_trace_run_id
+    previous = tracing.run_id(args)
     tracing.initialize_run(args)
-    assert previous != args.rl_trace_run_id
+    assert previous != tracing.run_id(args)
 
 
 def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
@@ -1092,7 +1104,7 @@ def test_opd_forward_uses_one_request_span_and_reports_result(run, role, success
     value = sample()
     value.response_length = 2
     owner = SimpleNamespace(args=args, topk_worker=None)
-    source = tracing.Stage(args, "rl.rollout.generate", attributes={"rl.batch.id": "source"})
+    source = tracing.Stage("rl.rollout.generate", attributes={"rl.batch.id": "source"})
     value.metadata["_rl_source"] = source.context()
     source.end()
 
@@ -1117,10 +1129,11 @@ def test_validator_rejects_synthetic_result_spans_in_new_scope(run):
     from scripts.tools.validate_rl_traces import validate
 
     args, root = run
-    parent = tracing.Stage(args, "rl.data.filter", attributes={"rl.batch.id": "batch"})
+    parent = tracing.Stage("rl.data.filter", attributes={"rl.batch.id": "batch"})
     parent.result_detail("rl.filter.results", {"sample_index": "1", "decision": "keep"})
     parent.end()
     with pytest.raises(ValueError, match="Result rows must be stored on the batch"):
+        tracing.flush()
         validate(root)
 
 
@@ -1138,6 +1151,7 @@ def test_validator_rejects_reward_batch_parented_to_sample(run):
             with tracing.stage(args, "rl.reward.batch", parent=detail, attributes={"rl.batch.id": "reward"}):
                 pass
     with pytest.raises(ValueError, match="direct child of rl.rollout.generate"):
+        tracing.flush()
         validate(root)
 
 
@@ -1148,7 +1162,7 @@ def test_inference_headers_use_explicit_parent_without_mutating_routing(run, mon
     args, _ = run
     headers = {"X-SMG-Routing-Key": "session-1", "TraceParent": "stale", "tracestate": "stale=state"}
     assert tracing.inference_headers(headers) is headers
-    parent = tracing.Stage(args, "rl.rollout.sample")
+    parent = tracing.Stage("rl.rollout.sample")
     try:
         with tracing.inference_context(parent):
             carrier = tracing.inference_headers(headers)
@@ -1161,9 +1175,9 @@ def test_inference_headers_use_explicit_parent_without_mutating_routing(run, mon
             with tracing.inference_context(None):
                 assert tracing.inference_headers() is None
             assert tracing.inference_headers()["traceparent"] == carrier["traceparent"]
-            monkeypatch.setenv("RELAX_OTEL_ENABLED", "0")
+            monkeypatch.setenv("RL_LENS_ENABLED", "0")
             assert tracing.inference_headers(headers) is headers
-            monkeypatch.setenv("RELAX_OTEL_ENABLED", "1")
+            monkeypatch.setenv("RL_LENS_ENABLED", "1")
         assert tracing.inference_headers() is None
     finally:
         parent.end()
@@ -1263,7 +1277,7 @@ def test_dispatch_preserves_async_refs_errors_and_backend_arguments(run, monkeyp
     assert dispatch_training(group, "train", 4) == refs
     assert calls[-2:] == [(4, {}), (4, {})]
     args.train_backend = "megatron"
-    monkeypatch.setenv("RELAX_OTEL_ENABLED", "0")
+    monkeypatch.setenv("RL_LENS_ENABLED", "0")
     assert dispatch_training(group, "train", 5) == refs
     assert calls[-2:] == [(5, {}), (5, {})]
     assert len(spans(root)) == 1
@@ -1330,6 +1344,7 @@ def test_rank_weight_sync_preserves_publication_and_independent_startup(run, mon
         assert stage["spanId"] == delivery["parentSpanId"]
         assert stage["traceId"] == delivery["traceId"]
         assert attrs(delivery)["rl.weight.transfer.id"]
+    tracing.flush()
     validate(root)
 
 
@@ -1535,6 +1550,7 @@ def test_framework_rollout_owns_multiple_submissions(run, evaluation):
         assert attrs(reward)["rl.batch.size"] == "2"
         assert sum(s["parentSpanId"] == reward["spanId"] for s in scores) == 2
     assert {s["links"][0]["spanId"] for s in scores} == {s["spanId"] for s in details}
+    tracing.flush()
     validate(root)
 
 
@@ -1622,6 +1638,7 @@ def test_rollout_operations_use_the_invocation_at_start(run, agentic):
         assert attrs(record)["rl.batch.id"] != attrs(roots[step])["rl.batch.id"]
         if name == "rl.data.transfer":
             assert attrs(record)["rl.transfer.target.step_id"] == "iteration:0"
+    tracing.flush()
     validate(root)
 
 
@@ -1658,6 +1675,7 @@ def test_megatron_and_sglang_student_forward_keep_distinct_origins(run, monkeypa
     assert attrs(training)["rl.execution.side"] == "training" and not training.get("parentSpanId")
     assert attrs(prefill)["rl.execution.side"] == "rollout"
     assert (prefill["traceId"], prefill["parentSpanId"]) == (rollout["traceId"], rollout["spanId"])
+    tracing.flush()
     validate(root)
 
 
@@ -1742,6 +1760,7 @@ def test_agentic_resident_scoring_belongs_to_rollout_at_submission(run, monkeypa
         assert attrs(batch)["rl.step.id"] == name
         assert (batch["traceId"], batch["parentSpanId"]) == (roots[name]["traceId"], roots[name]["spanId"])
         assert sum(s["parentSpanId"] == batch["spanId"] for s in spans(root, "rl.reward.score")) == int(size)
+    tracing.flush()
     validate(root)
 
 
@@ -2050,7 +2069,7 @@ def test_native_megatron_resource_preserves_lens_identity(run, monkeypatch, rela
     args.tensor_model_parallel_size = args.pipeline_model_parallel_size = 1
     args.context_parallel_size = args.expert_model_parallel_size = 1
     monkeypatch.setenv("MEGATRON_OTEL_ENABLED", "1")
-    monkeypatch.setenv("RELAX_OTEL_ENABLED", str(int(relax_enabled)))
+    monkeypatch.setenv("RL_LENS_ENABLED", str(int(relax_enabled)))
     monkeypatch.setattr(sdk_tracing, "_PROCESS_ROLE", None)
     tracing.set_process_role("actor_rank", group="actor")
     captured = {}
@@ -2079,33 +2098,22 @@ def test_native_megatron_resource_preserves_lens_identity(run, monkeypatch, rela
     assert ("rl.process.role" in resource) is relax_enabled
     assert ("rl.process.group" in resource) is relax_enabled
     if relax_enabled:
-        assert resource["rl.run.id"] == args.rl_trace_run_id
+        assert resource["rl.run.id"] == tracing.run_id(args)
         assert resource["rl.process.role"] == "actor_rank"
         assert resource["rl.process.group"] == "actor"
 
 
-def test_installed_sdk_and_relax_share_context_without_implicit_parentage(tmp_path, monkeypatch):
-    from argparse import Namespace
-
-    from relax.utils import rl_tracing as relax_tracing
-
-    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
-    monkeypatch.setenv("RELAX_OTEL_ENABLED", "1")
-    args = Namespace(rl_trace_run_id="mixed", rl_trace_dir=str(tmp_path))
-    tracer = RLTracer(TraceConfig("mixed", str(tmp_path)))
+def test_installed_sdk_and_relax_share_context_without_implicit_parentage(run):
+    args, root = run
+    tracer = RLTracer()
     with iteration_context(7), tracer.rollout_generate() as outer:
-        assert relax_tracing.current_stage() is outer
-        with relax_tracing.telemetry(args).actor_train(algorithm="grpo") as independent:
+        assert tracing.current_stage() is outer
+        with tracing.telemetry(args).actor_train(algorithm="grpo") as independent:
             assert current_stage() is independent
-            assert relax_tracing.iteration_attributes()["rl.iteration.index"] == 7
+            assert tracing.iteration_attributes()["rl.iteration.index"] == 7
         assert current_stage() is outer
     assert current_stage() is None
-    records = []
-    for path in tmp_path.rglob("*.jsonl"):
-        for line in path.read_text().splitlines():
-            for resource in json.loads(line)["resourceSpans"]:
-                for scope in resource["scopeSpans"]:
-                    records.extend(scope["spans"])
+    records = spans(root)
     assert len({span["traceId"] for span in records}) == 2
     assert all(not span.get("parentSpanId") for span in records)
 

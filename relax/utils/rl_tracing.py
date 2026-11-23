@@ -10,20 +10,23 @@ from __future__ import annotations
 
 import asyncio
 import os
+import tempfile
 import threading
+import time
 import uuid
 from argparse import Namespace
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import partial
 from pathlib import Path
 from typing import Any, Iterator
 
 from rl_lens import (
     RLTracer,
+    Stage,
     TraceConfig,
     current_stage,
     flush,
+    get_runtime_envs,
     inference_context,
     iteration_attributes,
     iteration_context,
@@ -32,18 +35,14 @@ from rl_lens import (
     set_process_role,
     use_stage,
 )
-from rl_lens import Stage as SDKStage
-from rl_lens.tracing import _hex_trace_ids as _hex_trace_ids  # Compatibility for the OTLP collector.
+from rl_lens import initialize_run as sdk_initialize_run
 from rl_lens.tracing import inference_headers as sdk_inference_headers
-from rl_lens.tracing import inference_parent
 
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
 _ROLLOUT_CALL: ContextVar[RolloutCall | None] = ContextVar("rl_rollout_call", default=None)
-_ENV_NAMES = ("RELAX_OTEL_ENABLED", "RELAX_OTEL_DIR", "RELAX_OTEL_RUN_ID", "OTEL_SDK_DISABLED")
 
 # These names remain public aliases to the SDK's single process-local state.
 __all__ = [
@@ -53,7 +52,7 @@ __all__ = [
     "rollout_call",
     "enabled",
     "initialize_run",
-    "runtime_env",
+    "get_runtime_envs",
     "run_id",
     "model_name",
     "stage",
@@ -71,38 +70,28 @@ __all__ = [
 
 
 def enabled(args: Namespace | None = None) -> bool:
-    """Enable launched runs by default, without activating during imports."""
-    return (
-        Envs.RELAX_OTEL_ENABLED
-        and os.environ.get("OTEL_SDK_DISABLED", "false").lower() != "true"
-        and bool(getattr(args, "rl_trace_run_id", None) or os.environ.get("RELAX_OTEL_RUN_ID"))
-    )
+    """Read the process configuration prepared by initialize_run."""
+    return TraceConfig.is_enabled() and bool(os.environ.get("RL_LENS_RUN_ID"))
 
 
 def initialize_run(args: Namespace) -> None:
-    """Stamp each actual driver launch, including checkpoint restarts."""
-    args.rl_trace_run_id = uuid.uuid4().hex
+    """Use the launch name or the Agentic timestamp/random ID format."""
+    run_id = os.environ.get("RUN_NAME") or f"{time.strftime('run_%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:12]}"
+    file_dir = os.environ.get("OTEL_EXPORTER_FILE_DIR")
     args.rl_trace_dir = str(
-        Path(os.environ.get("RELAX_OTEL_DIR") or Path(getattr(args, "save", None) or Path.cwd()) / "otel-traces")
-        .expanduser()
-        .resolve()
+        Path(file_dir).expanduser() if file_dir else Path(tempfile.gettempdir()) / "rl-lens-traces"
     )
-    os.environ["RELAX_OTEL_RUN_ID"] = args.rl_trace_run_id
-    os.environ["RELAX_OTEL_DIR"] = args.rl_trace_dir
+    sdk_initialize_run(run_id)
     if enabled(args) and getattr(args, "use_agentic_rollout", False):
         if not getattr(args, "dump_agentic_obs", None):
             args.dump_agentic_obs = str(Path(args.rl_trace_dir) / "agentic")
-        args.agentic_obs_run_id = args.rl_trace_run_id
+        args.agentic_obs_run_id = run_id
     if enabled(args):
-        logger.info("RL OTel traces: %s/%s", args.rl_trace_dir, args.rl_trace_run_id)
-
-
-def runtime_env() -> dict[str, str]:
-    return {key: os.environ[key] for key in _ENV_NAMES if key in os.environ}
+        logger.info("RL tracing run: %s, exporter: %s", run_id, os.environ["RL_LENS_EXPORTER"])
 
 
 def run_id(args: Namespace | None = None) -> str:
-    return str(getattr(args, "rl_trace_run_id", None) or os.environ.get("RELAX_OTEL_RUN_ID", ""))
+    return os.environ.get("RL_LENS_RUN_ID", "")
 
 
 def model_name(args: Namespace, role: str = "actor") -> str | None:
@@ -118,48 +107,20 @@ def model_name(args: Namespace, role: str = "actor") -> str | None:
     return None
 
 
-def _config(args: Namespace | None) -> TraceConfig:
-    return TraceConfig(
-        run_id=run_id(args),
-        output_dir=str(getattr(args, "rl_trace_dir", None) or os.environ.get("RELAX_OTEL_DIR", "")),
-        service_name="relax",
-        scope_name="relax.rl",
-        enabled=enabled(args),
-    )
-
-
-class Stage(SDKStage):
-    """Compatibility entry point accepting Relax's existing Namespace."""
-
-    def __init__(
-        self,
-        args: Namespace | None,
-        name: str,
-        *,
-        level: int | None = None,
-        attributes: dict[str, Any] | None = None,
-        **options: Any,
-    ) -> None:
-        super().__init__(_config(args), name, level=level, attributes=attributes, **options)
-        self.args = args
-
-
 def telemetry(args: Namespace | None = None) -> RLTracer:
-    """Translate framework configuration once at the instrumentation
-    boundary."""
-    return RLTracer(_config(args), stage_factory=partial(Stage, args))
+    """Keep framework helpers while the SDK reads process configuration."""
+    return RLTracer()
 
 
 @contextmanager
 def stage(args: Namespace | None, name: str, *, level: int | None = None, **options: Any) -> Iterator[Stage]:
     """Record a stage with an explicit collection level (default: 2)."""
-    with Stage(args, name, level=level, **options) as observation:
+    with Stage(name, level=level, **options) as observation:
         yield observation
 
 
 def inference_headers(headers: dict[str, str] | None = None) -> dict[str, str] | None:
-    parent = inference_parent()
-    if isinstance(parent, Stage) and not enabled(parent.args):
+    if not enabled():
         return headers
     return sdk_inference_headers(headers)
 

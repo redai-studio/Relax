@@ -2339,13 +2339,18 @@ def test_routing_replay_preserves_selected_session_branch():
 
 @pytest.mark.asyncio
 async def test_concurrent_agentic_backend_requests_inherit_their_session_span(monkeypatch, tmp_path):
+    from rl_lens import tracing as sdk_tracing
+
     from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
     from relax.utils import rl_tracing as tracing
 
-    monkeypatch.setenv("RELAX_OTEL_ENABLED", "1")
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    monkeypatch.setenv("RL_LENS_RUN_ID", "agent-parent-test")
+    monkeypatch.setenv("OTEL_EXPORTER_FILE_DIR", str(tmp_path))
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PID", None)
     monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
-    args = Namespace(rl_trace_run_id="agent-parent-test", rl_trace_dir=str(tmp_path / "otel"))
-    parents = [tracing.Stage(args, "rl.agent.run") for _ in range(2)]
+    parents = [tracing.Stage("rl.agent.run") for _ in range(2)]
     ready = asyncio.Event()
     entered = 0
     calls = []

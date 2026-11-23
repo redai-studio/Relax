@@ -185,9 +185,9 @@ RL Lens wheel。只用 `--working-dir` 上传 Relax 不会分发 SDK。各节点
 python -c 'import rl_lens; from importlib.metadata import version; print(version("rl-lens"), rl_lens.__file__)'
 ```
 
-通过 `relax.entrypoints.train` 启动训练时，默认将 RL 阶段 trace 写入磁盘。每次启动新的 driver 都会生成新的 `rl.run.id`，包括重新提交作业从 checkpoint 续训。同一 driver 内的 Controller 恢复沿用原 run ID。文件默认位于 `<save>/otel-traces/<run_id>/`；没有设置 `--save` 时，使用 driver 工作目录下的 `otel-traces`。每个进程独立写入一个 OTLP JSONL 文件，每行是一次 OTLP trace 导出请求，分析时逐行合并读取。
+RL tracing 默认关闭。提交训练前设置 `RL_LENS_ENABLED=true` 可开启采集。设置 `RUN_NAME` 时，driver 将其作为 `rl.run.id`；没有设置时，每次启动都根据时间戳和随机后缀生成 run ID。同一 driver 内的 Controller 恢复沿用当前 run ID。默认使用 OTLP 导出，通过 `OTEL_EXPORTER_OTLP_*` 配置地址和认证。
 
-提交任务前设置 `RELAX_OTEL_DIR` 可更改输出根目录，设置 `RELAX_OTEL_ENABLED=0` 可关闭 RL trace，`OTEL_SDK_DISABLED=true` 也会关闭采集。若需要在一台机器上读取所有 worker 的数据，请使用共享持久化目录；使用节点本地磁盘时，需要分别收集各 worker 的文件。采集不依赖 Collector 地址。
+需要输出本地文件时，设置 `RL_LENS_EXPORTER=file`；设置为 `both` 可同时通过 OTLP 导出。文件默认位于 `<系统临时目录>/rl-lens-traces/<run_id>/`，提交任务前设置 `OTEL_EXPORTER_FILE_DIR` 可更改输出根目录。每个进程异步写入独立的 OTLP JSONL 文件，每行是一次 trace 导出请求。读取仍在运行的进程所写文件前，调用 `relax.utils.rl_tracing.flush()` 排空导出队列。若需要在一台机器上收集所有 worker 的输出，请使用共享持久化目录；使用节点本地磁盘时，需要分别收集各 worker 的文件。仅输出文件时不需要 Collector 地址。设置 `RL_LENS_ENABLED=false` 或 `OTEL_SDK_DISABLED=true` 可关闭采集。
 
 展开 `start services` 查看各角色的部署调用，例如 `start actor`，展开 `rl.service.restart` 查看触发角色、局部或全局恢复以及实际重新部署的角色。每次恢复有独立 trace，可用 `rl.run.id` 查询。全局恢复计时到 Controller 重建完成。副本构造返回或抛错时写入 `init <role>_service`，记录本次构造耗时和结果。按角色和 `rl.service.deployment.id` 查询同一部署中的多次构造，再按 Resource 中的主机和 PID 定位进程。
 

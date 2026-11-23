@@ -524,14 +524,18 @@ async def test_eval_keeps_original_complete_prompt_groups(monkeypatch, group_rm,
 
 @pytest.mark.asyncio
 async def test_standard_generation_retry_preserves_parent_and_routing(monkeypatch, tmp_path):
+    from rl_lens import tracing as sdk_tracing
+
     from relax.utils import rl_tracing as tracing
 
-    monkeypatch.setenv("RELAX_OTEL_ENABLED", "1")
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    monkeypatch.setenv("RL_LENS_RUN_ID", "retry-parent")
+    monkeypatch.setenv("OTEL_EXPORTER_FILE_DIR", str(tmp_path))
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PID", None)
     monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
     args = _router_args(fully_async=True)
-    args.rl_trace_run_id = "retry-parent"
-    args.rl_trace_dir = str(tmp_path)
-    parent = tracing.Stage(args, "rl.rollout.sample")
+    parent = tracing.Stage("rl.rollout.sample")
     calls = []
 
     async def post(url, payload, headers=None, **kwargs):

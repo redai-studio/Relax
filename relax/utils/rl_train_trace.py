@@ -225,7 +225,7 @@ def window(
     if data is not None and local["owner"]:
         _collect_members(data, local)
     # These built-in phases use the overview; nested native spans keep their own detail level.
-    operation = Stage(args, name, level=1, parent=request.span, attributes=attrs)
+    operation = Stage(name, level=1, parent=request.span, attributes=attrs)
     local["span"] = operation
     token = _CURRENT.set(local)
     failure = None

@@ -490,9 +490,9 @@ def post_process_env(args, env):
     if "env_vars" not in env or not isinstance(env["env_vars"], dict):
         env["env_vars"] = {}
 
-    from relax.utils.rl_tracing import runtime_env as trace_runtime_env
+    from relax.utils.rl_tracing import get_runtime_envs
 
-    env["env_vars"].update(trace_runtime_env())
+    env["env_vars"].update(get_runtime_envs())
 
     # Dynamic-batch streaming ends via the producer's is_last signal, not a
     # pre-allocated partition, so pre-allocate the minimum (1) and let it grow.
