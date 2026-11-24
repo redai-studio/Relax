@@ -29,7 +29,8 @@ from relax.utils.megatron_peft_utils import (
 )
 from relax.utils.reloadable_process_group import retain_process_groups
 
-from ..sglang import FlattenedTensorBucket, FlattenedTensorMetadata, MultiprocessingSerializer
+from ..sglang import FlattenedTensorBucket, MultiprocessingSerializer
+from .delta_export import create_delta_exporter
 from .expert_layout import DirectExpertLayout, direct_expert_chunk, expert_slice_chunk
 from .expert_routing import ExpertLayout, validate_bf16_server_layout, validate_server_layout
 from .hf_weight_iterator_base import HfWeightIteratorBase
@@ -127,6 +128,9 @@ class UpdateWeightFromTensor:
         self._hf_weight_iterator = HfWeightIteratorBase.create(
             args=args, model=model, model_name=model_name, quantization_config=quantization_config
         )
+        self.delta_exporter = create_delta_exporter(
+            args, model, model_name=model_name, quantization_config=quantization_config
+        )
 
         self._direct_expert_layout: DirectExpertLayout | None = None
 
@@ -173,6 +177,15 @@ class UpdateWeightFromTensor:
         to colocated IPC engines.
         """
         self.rollout_engines = rollout_engines
+        if getattr(self, "delta_exporter", None) is not None:
+            self._delta_gpu_counts = list(
+                engine_gpu_counts or [self.args.rollout_num_gpus_per_engine] * len(rollout_engines)
+            )
+            self.distributed_rollout_engines = []
+            # The original updater still owns pause/session/resume. Its delta
+            # data groups terminate at the engine's GPU owners, not SG's live
+            # model workers or another per-model synchronization path.
+            return
         explicit_placement = engine_gpu_counts is not None and engine_gpu_offsets is not None
         if getattr(self, "_auto_expert_routing", False):
             self._hf_weight_iterator.configure_expert_routing(None)
@@ -502,6 +515,10 @@ class UpdateWeightFromTensor:
                 self._direct_expert_layout or reason or "source expert mapping/geometry requires HF loading",
             )
 
+    def disconnect_rollout_engines(self) -> None:
+        if getattr(self, "delta_exporter", None) is not None:
+            self.delta_exporter.disconnect(group=get_gloo_group())
+
     @torch.no_grad()
     def update_weights(
         self, *, live_weights: dict[str, torch.Tensor] | None = None, backup_done: torch.cuda.Event | None = None
@@ -542,26 +559,40 @@ class UpdateWeightFromTensor:
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
 
         rank = dist.get_rank()
-
-        def call_engines(method: str, **kwargs) -> None:
-            if self._route_experts or retained:
-                self._call_engines_and_wait(all_engines, method, **kwargs)
-            elif rank == 0:
-                ray.get([getattr(engine, method).remote(**kwargs) for engine in all_engines])
-
-        # Explicit expert routing uses post-processing instead of an update session.
-        explicit_expert_routing = self._route_experts and not getattr(self, "_auto_expert_routing", False)
-        postprocess_weights = explicit_expert_routing or (
-            not self._route_experts
-            and self.quantization_config
-            and self.quantization_config["quant_method"] == "compressed-tensors"
+        delta_overlap = (
+            getattr(self, "delta_exporter", None) is not None and self.delta_exporter.config.receive_overlap
         )
-        call_engines("pause_generation")
-        call_engines("flush_cache")
-        if postprocess_weights:
-            call_engines("post_process_weights", restore_weights_before_load=True, post_process_quantization=False)
-        if not explicit_expert_routing:
-            call_engines("begin_weight_update")
+
+        def pause_delta_apply() -> None:
+            self._routed_engine_call(all_engines, "pause_generation")
+            self._routed_engine_call(all_engines, "flush_cache")
+            self._routed_engine_call(all_engines, "begin_weight_update")
+
+        if getattr(self, "delta_exporter", None) is not None:
+            if not delta_overlap:
+                pause_delta_apply()
+        elif self._route_experts:
+            self._routed_engine_call(all_engines, "pause_generation")
+            self._routed_engine_call(all_engines, "flush_cache")
+            if getattr(self, "_auto_expert_routing", False):
+                self._routed_engine_call(all_engines, "begin_weight_update")
+            else:
+                self._routed_engine_call(
+                    all_engines,
+                    "post_process_weights",
+                    restore_weights_before_load=True,
+                    post_process_quantization=False,
+                )
+        elif rank == 0:
+            ray.get([engine.pause_generation.remote() for engine in all_engines])
+            ray.get([engine.flush_cache.remote() for engine in all_engines])
+            if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
+                post_process_weights(
+                    restore_weights_before_load=True,
+                    post_process_quantization=False,
+                    rollout_engines=all_engines,
+                )
+            ray.get([engine.begin_weight_update.remote() for engine in all_engines])
         dist.barrier(group=get_gloo_group())
 
         megatron_local_weights = live_weights if retained else self.weights_getter()
@@ -598,39 +629,42 @@ class UpdateWeightFromTensor:
         current_refs: list[ObjectRef] = []
         long_lived_tensors = None
         try:
-            with export_ctx:
-                hf_chunks = (
-                    self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights, backup_done=backup_done)
-                    if retained
-                    else self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights)
+            if getattr(self, "delta_exporter", None) is not None:
+                self.delta_exporter.synchronize(
+                    self.weights_getter,
+                    engines=all_engines,
+                    gpu_counts=self._delta_gpu_counts,
+                    version=str(self.weight_version),
+                    group=get_gloo_group(),
+                    force_full=self.args.offload_rollout,
+                    before_first_apply=pause_delta_apply if delta_overlap else None,
                 )
-                for hf_named_tensors in hf_chunks:
-                    dispatch_errors = []
-                    current_refs, long_lived_tensors = self._send_hf_params(
-                        hf_named_tensors, dispatch_errors=dispatch_errors, pack_error_group=pack_error_group
-                    )
-                    if self._route_experts:
-                        self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors) or None)
-                        current_refs = []
-                    else:
-                        self._wait_for_ipc(
-                            prev_refs,
-                            error=("; ".join(dispatch_errors) or None) if retained else None,
-                            all_ranks=retained,
+            else:
+                with export_ctx:
+                    for hf_named_tensors in self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights):
+                        dispatch_errors = []
+                        current_refs, long_lived_tensors = self._send_hf_params(
+                            hf_named_tensors, dispatch_errors=dispatch_errors
                         )
-                        prev_refs = []
-                        if dispatch_errors and not retained:
-                            self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors))
-                    prev_long_lived_tensors = long_lived_tensors
-                    prev_refs, current_refs = current_refs, []
-                    if self._route_experts:
-                        prev_long_lived_tensors = long_lived_tensors = None
-                    if self._route_experts or retained:
-                        # The IPC payload keeps its backing storage alive until ACK.
-                        del hf_named_tensors
-                    device_utils.maybe_backend_barrier_on_weight_chunk(group=get_gloo_group())
-                self._wait_for_ipc(prev_refs, all_ranks=retained)
-                prev_refs = []
+                        # Routed export agrees on failures before advancing its
+                        # collective generator. Ordinary export keeps two chunks
+                        # overlapped, including the previous chunk's storage.
+                        if self._route_experts:
+                            self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors) or None)
+                            current_refs = []
+                        else:
+                            self._wait_for_ipc(prev_refs)
+                            prev_refs = []
+                            if dispatch_errors:
+                                self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors))
+                        prev_long_lived_tensors = long_lived_tensors
+                        prev_refs, current_refs = current_refs, []
+                        if self._route_experts:
+                            prev_long_lived_tensors = long_lived_tensors = None
+                            del hf_named_tensors
+                        device_utils.maybe_backend_barrier_on_weight_chunk(group=get_gloo_group())
+                    self._wait_for_ipc(prev_refs)
+                    prev_refs = []
         finally:
             # Conversion or ACK failures must not release storage while an
             # already submitted receiver is still reading it. No additional
@@ -644,29 +678,33 @@ class UpdateWeightFromTensor:
         dist.barrier(group=get_gloo_group())
 
         # int4/fp4 post_process
-        defer_generation = (
-            getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
-        )
-        if retained and not self._route_experts:
-            # Fence receiver reads before repacking or releasing the Actor GPU source.
-            serialized_empty = [
-                MultiprocessingSerializer.serialize([], output_str=True)
-            ] * self.args.rollout_num_gpus_per_engine
-            call_engines(
-                "update_weights_from_tensor",
-                serialized_named_tensors=serialized_empty,
-                load_format=NATIVE_SYNC_FENCE_LOADER,
-                flush_cache=False,
-            )
-        if postprocess_weights:
-            call_engines("post_process_weights", restore_weights_before_load=False, post_process_quantization=True)
-        if not explicit_expert_routing:
-            call_engines("end_weight_update")
-        if self._route_experts:
-            call_engines("update_weight_version", weight_version=str(self.weight_version))
-        if not defer_generation and (self._route_experts or not retained):
-            call_engines("continue_generation")
+        if getattr(self, "delta_exporter", None) is not None:
+            self._routed_engine_call(all_engines, "end_weight_update")
+            self._routed_engine_call(all_engines, "continue_generation")
+        elif self._route_experts:
+            if getattr(self, "_auto_expert_routing", False):
+                self._routed_engine_call(all_engines, "end_weight_update")
+            else:
+                self._routed_engine_call(
+                    all_engines,
+                    "post_process_weights",
+                    restore_weights_before_load=False,
+                    post_process_quantization=True,
+                )
+            self._routed_engine_call(all_engines, "update_weight_version", weight_version=str(self.weight_version))
+            self._routed_engine_call(all_engines, "continue_generation")
+        elif rank == 0:
+            if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
+                post_process_weights(
+                    restore_weights_before_load=False,
+                    post_process_quantization=True,
+                    rollout_engines=all_engines,
+                )
+            ray.get([engine.end_weight_update.remote() for engine in all_engines])
+            ray.get([engine.continue_generation.remote() for engine in all_engines])
         dist.barrier(group=get_gloo_group())
+        if getattr(self, "delta_exporter", None) is not None:
+            self.delta_exporter.finish_delivery()
 
     def resume_generation_after_sync(self) -> None:
         """Resume SGLang after Actor weight release and rollout KV-cache
@@ -689,24 +727,18 @@ class UpdateWeightFromTensor:
                 refs = []
         self._wait_for_ipc(refs, error=error, all_ranks=True)
 
-    def _wait_for_ipc(self, refs: list[ObjectRef], *, error: str | None = None, all_ranks: bool = False) -> None:
-        """Wait for receiver ACKs before callers can reuse the transmitted
-        storage.
-
-        For expert routing or retained Actor weights, every rank calls this,
-        including ranks with no refs, so receiver failures reach all senders.
-        """
-        if refs:
-            try:
-                for result in ray.get(refs):
-                    if isinstance(result, Mapping) and result.get("success") is False:
-                        raise RuntimeError(f"SGLang rejected weights: {result}")
-            except Exception as exc:
-                if error is None:
-                    error = str(exc) or type(exc).__name__
-                # A batched wait may fail before the other readers finish.
-                drain_ipc_refs(refs)
-        if not self._route_experts and not all_ranks:
+    def _wait_for_ipc(self, refs: list[ObjectRef], *, error: str | None = None) -> None:
+        try:
+            results = ray.get(refs) if refs else []
+            for result in results:
+                if isinstance(result, Mapping) and result.get("success") is False:
+                    raise RuntimeError(f"SGLang rejected weights: {result}")
+        except Exception as exc:
+            error = str(exc)
+            # ray.get(list) may raise before other requests finish. Keep source
+            # buffers alive until every submitted reader has completed/failed.
+            _drain_ipc_refs(refs)
+        if not self._route_experts and getattr(self, "delta_exporter", None) is None:
             if error is not None:
                 raise RuntimeError(f"Weight load failed: {error}")
             return

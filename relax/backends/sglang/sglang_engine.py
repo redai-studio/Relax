@@ -34,6 +34,7 @@ except ImportError:
 
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
+from relax.distributed.weight_sync.config import supports_delta_layout
 from relax.utils import device as device_utils
 from relax.utils import scale_utils
 from relax.utils.async_utils import run
@@ -714,7 +715,7 @@ class SGLangEngine(RayActor):
                         "num_gpus_per_engine": effective_num_gpus,
                         "actor_id": ray.get_runtime_context().get_actor_id(),
                         "sync_nextn_draft": self._sync_nextn_draft,
-                        "weight_versioned_hicache": getattr(self, "_weight_versioned_hicache", False),
+                        "delta_gpu_local": self._delta_layout_supported(effective_num_gpus),
                     },
                 )
             )
@@ -811,6 +812,19 @@ class SGLangEngine(RayActor):
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
         server_args = ServerArgs(**server_args_dict)
+        if getattr(self.args, "memory_weight_sync_config", None):
+            self._weight_sync_server_args = {
+                key: getattr(server_args, key)
+                for key in (
+                    "nnodes",
+                    "tp_size",
+                    "pp_size",
+                    "dp_size",
+                    "base_gpu_id",
+                    "gpu_id_step",
+                    "speculative_algorithm",
+                )
+            }
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
@@ -1210,6 +1224,11 @@ class SGLangEngine(RayActor):
             process = getattr(self, "process", None)
             if process is not None:
                 kill_process_tree(process.pid)
+            proxy = getattr(self, "_weight_sync_proxy", None)
+            if proxy is not None:
+                # Unresolved IPC producers may retire only after their model
+                # consumers exited; killing the server above establishes that.
+                proxy.close(timeout=10, after_worker_exit=True)
 
     def shutdown_for_recovery(self, timeout: float = 15.0) -> None:
         """Confirm the still-observable local server tree exits after
@@ -1542,7 +1561,12 @@ class SGLangEngine(RayActor):
 
     def release_memory_occupation(self):
         self.flush_cache()
-        return self._make_request("release_memory_occupation")
+        response = self._make_request("release_memory_occupation")
+        if getattr(self, "_weight_sync_proxy", None) is not None:
+            # All update consumers finished before this original offload
+            # boundary. Retire extra contexts as well as the staging arena.
+            self.delta_weight_sync("close", timeout=30)
+        return response
 
     def resume_memory_occupation(self, tags: list[str] = None):
         """Available tags for multi-stage resume: weights, kv_cache."""
@@ -1895,6 +1919,52 @@ class SGLangEngine(RayActor):
         )
         response.raise_for_status()
         return response
+
+    def begin_weight_update(self):
+        """Open a weight-update session; newer SGLang rejects weight loads
+        outside one.
+
+        No-op on older SGLang.
+        """
+        if not _sglang_has_weight_update_session():
+            return
+        return self._make_request("begin_weight_update", {})
+
+    def delta_weight_sync(self, action: str, **kwargs):
+        """Operate only this engine's per-GPU data owners; no pause/resume."""
+        from .weight_sync_proxy import WeightSyncProxy
+
+        if action not in ("prepare", "join", "receive", "ready", "begin", "consume", "finalize", "close"):
+            raise ValueError("Unknown delta data operation")
+        proxy = getattr(self, "_weight_sync_proxy", None)
+        if proxy is None:
+            if action == "close":
+                return
+            if action != "prepare":
+                raise ValueError("Delta GPU receivers must be prepared before data delivery")
+            proxy = self._weight_sync_proxy = WeightSyncProxy(self)
+        result = getattr(proxy, action)(**kwargs)
+        if action == "close":
+            self._weight_sync_proxy = None
+        return result
+
+    def get_delta_weight_sync_layout(self) -> dict:
+        """Resolved CPU topology only; GPU identities come from their
+        owners."""
+        return dict(getattr(self, "_weight_sync_server_args", {}))
+
+    def _delta_layout_supported(self, gpu_count: int) -> bool:
+        layout = getattr(self, "_weight_sync_server_args", {})
+        return supports_delta_layout(layout, gpu_count)
+
+    def end_weight_update(self):
+        """Close the session opened by ``begin_weight_update``.
+
+        No-op on older SGLang.
+        """
+        if not _sglang_has_weight_update_session():
+            return
+        return self._make_request("end_weight_update", {})
 
     def post_process_weights(
         self,
@@ -2386,8 +2456,13 @@ def _compute_server_args(
         loaders = list(kwargs.get("custom_weight_loader") or [])
         if EXPERT_SLICE_LOADER not in loaders:
             loaders.append(EXPERT_SLICE_LOADER)
-        if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
-            loaders.append(NATIVE_SYNC_FENCE_LOADER)
+        if getattr(args, "memory_weight_sync_config", None):
+            from relax.backends.sglang.delta_loader import LOADER
+            from relax.backends.sglang.delta_pipeline import PIPELINE_LOADER
+
+            for loader in (LOADER, PIPELINE_LOADER):
+                if loader not in loaders:
+                    loaders.append(loader)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names
