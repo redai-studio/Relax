@@ -45,8 +45,7 @@ class SampleTrace:
         if group is not None:
             attrs["rl.group.id"] = str(group)
         attrs.pop("rl.step.id", None)
-        attrs.pop("rl.iteration.index", None)
-        self.span = telemetry(args).rollout_sample(parent=parent, attributes=attrs, inherit_iteration=False)
+        self.span = telemetry(args).rollout_sample(parent=parent, attributes=attrs, inherit_step=False)
         self.memberships: list[dict[str, Any]] = []
         self.version: str | None = None
         if getattr(sample, "prompt", None) is not None:
@@ -61,7 +60,7 @@ class SampleTrace:
         membership = {"batch_id": attrs.get("rl.batch.id")}
         iteration = iteration_attributes()
         if iteration:
-            membership.update(step_id=iteration["rl.step.id"], iteration_index=iteration["rl.iteration.index"])
+            membership.update(step_id=iteration["rl.step.id"], iteration_index=iteration["rl.step.id"])
         if membership not in self.memberships:
             if self.memberships:
                 self.span.add_link(parent.context())

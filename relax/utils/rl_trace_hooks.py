@@ -74,14 +74,14 @@ def _rollout_stage_options(attributes: dict[str, Any], parent: Stage | None = No
             parent = rollout.span
     if parent is None:
         # Between resident invocations a long-lived task still has its launch iteration in its Context.
-        return {"attributes": attributes, "inherit_iteration": resident_parent is None}
+        return {"parent": None, "attributes": attributes, "inherit_step": resident_parent is None}
     ownership = parent.child_attributes()
     return {
         "parent": parent,
-        "inherit_iteration": False,
+        "inherit_step": False,
         "attributes": {
             **attributes,
-            **{key: ownership[key] for key in ("rl.purpose", "rl.step.id", "rl.iteration.index") if key in ownership},
+            **{key: ownership[key] for key in ("rl.purpose", "rl.step.id") if key in ownership},
             "rl.execution.side": "rollout",
         },
     }
@@ -747,7 +747,7 @@ def trace_forward(function: Callable) -> Callable:
             with window(
                 owner.args,
                 role,
-                iteration_attributes().get("rl.iteration.index"),
+                iteration_attributes().get("rl.step.id"),
                 data=data,
                 name=name,
                 attributes=attrs,
@@ -765,7 +765,7 @@ def trace_forward(function: Callable) -> Callable:
                 "rl.execution.side": "training",
             }
         )
-        with telemetry(owner.args).forward(role, attributes=attrs, active=active) as observation:
+        with telemetry(owner.args).forward(role, parent=None, attributes=attrs, active=active) as observation:
             result = function(
                 owner, data_iterator, num_microbatches, store_prefix=store_prefix, collect_topk=collect_topk
             )
@@ -785,7 +785,7 @@ def trace_advantage(function: Callable) -> Callable:
         from relax.utils.rl_tracing import iteration_attributes
         from relax.utils.rl_train_trace import window
 
-        iteration = iteration_attributes().get("rl.iteration.index")
+        iteration = iteration_attributes().get("rl.step.id")
         # Match compute_advantages_and_returns: other PP stages return without
         # computing, even when their input contains rollout_log_probs.
         if not mpu.is_pipeline_last_stage() or all(

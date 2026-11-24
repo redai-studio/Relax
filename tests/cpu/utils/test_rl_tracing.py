@@ -69,9 +69,9 @@ def test_otlp_roots_links_resources_and_full_inline_data(run, monkeypatch):
     args, root = run
     monkeypatch.setenv("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "32")
     monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "32")
-    with tracing.stage(args, "rl.rollout.generate", iteration=0) as generation:
+    with tracing.stage(args, "rl.rollout.generate", step=0) as generation:
         with tracing.stage(
-            args, "rl.reward.score", iteration=0, links=[generation.context(), generation.context()]
+            args, "rl.reward.score", step=0, parent=None, links=[generation.context(), generation.context()]
         ) as reward:
             reward.data("rl.reward.results", {"content": "全量" * 100000})
     records = spans(root)
@@ -85,7 +85,7 @@ def test_otlp_roots_links_resources_and_full_inline_data(run, monkeypatch):
         assert attrs(record)["rl.level"] == "2"
         assert record.get("status", {}).get("code", 0) == 0
         assert attrs(record)["rl.run.id"] == tracing.run_id(args)
-        assert attrs(record)["rl.step.id"] == "iteration:0"
+        assert attrs(record)["rl.step.id"] == "0"
     reward = next(s for s in records if s["name"] == "rl.reward.score")
     assert len(reward["links"]) == 1
     assert artifact(reward, "rl.reward.results") == {"content": "全量" * 100000}
@@ -136,7 +136,7 @@ def test_stage_scope_starts_on_entry_and_supports_reusable_decorators(run):
     scope = tracing.stage(args, "rl.actor.train")
     assert not spans(root)
     with tracing.iteration_context(4), scope:
-        assert tracing.current_stage().span.attributes["rl.iteration.index"] == 4
+        assert tracing.current_stage().span.attributes["rl.step.id"] == 4
 
     @tracing.stage(args, "rl.critic.train")
     def train(value):
@@ -173,7 +173,7 @@ def test_trace_ids_are_independent_of_the_training_random_seed(run):
             for _ in range(2):
                 random.seed(42)
                 initial = random.getstate()
-                with tracing.stage(args, "rl.rollout.generate") as root:
+                with tracing.stage(args, "rl.rollout.generate", parent=None) as root:
                     roots.append(root.span.get_span_context().trace_id)
                 with tracing.stage(args, "rl.actor.train_rank", parent=dispatch) as child:
                     children.append(child.span.get_span_context().span_id)
@@ -204,8 +204,8 @@ def test_concurrent_eval_and_training_contexts(run):
 
     assert asyncio.run(both()) == [0.0, 0.0]
     assert {(attrs(s)["rl.purpose"], attrs(s)["rl.step.id"]) for s in spans(root)} == {
-        ("evaluation", "iteration:3"),
-        ("training", "iteration:4"),
+        ("evaluation", "3"),
+        ("training", "4"),
     }
     assert tracing.iteration_attributes() == {}
 
@@ -599,7 +599,7 @@ def test_transfer_backfill_keeps_source_iteration_and_real_ack(run):
     with tracing.iteration_context(4):
         assert asyncio.run(transfer(args, [[member]], 0, 3, None)) == "ack"
     record = spans(root, "rl.data.transfer")[0]
-    assert attrs(record)["rl.step.id"] == "iteration:4"
+    assert attrs(record)["rl.step.id"] == "4"
     assert attrs(record)["rl.transfer.target.step_id"] == "iteration:3"
     assert artifact(record, "rl.transfer.data")["receive_ack_time"] > 0
     assert not spans(root, "rl.data.transfer.sample")
@@ -631,7 +631,7 @@ def test_storage_failure_does_not_break_business(run, monkeypatch):
 
 def test_two_processes_have_separate_files_and_same_run(run):
     args, root = run
-    code = "from relax.utils.rl_tracing import stage\nwith stage(None, 'rl.actor.train', iteration=2): pass"
+    code = "from relax.utils.rl_tracing import stage\nwith stage(None, 'rl.actor.train', step=2): pass"
     for _ in range(2):
         subprocess.run([sys.executable, "-c", code], env=os.environ.copy(), check=True)
     assert len(list(root.glob("*.jsonl"))) == 2
@@ -812,7 +812,7 @@ def test_training_rpc_retains_each_cp_shard_on_its_worker(
         time.sleep(0.01)  # checkpoint/offload outside the observed window
         cp["rank"] += 10  # live group queries are no longer valid after offload
 
-    with tracing.stage(args, "rl.actor.train_step", iteration=0, attributes={"rl.rank.world_size": 2}) as dispatch:
+    with tracing.stage(args, "rl.actor.train_step", step=0, attributes={"rl.rank.world_size": 2}) as dispatch:
         for rank in (0, 1):
             cp["rank"] = rank
             worker = SimpleNamespace(args=args, role="actor", _rank=rank, _world_size=2)
@@ -866,7 +866,7 @@ def test_checkpoint_failure_preserves_finished_training_without_changing_excepti
                 train.optimizer_result(True)
         raise original
 
-    with tracing.stage(args, "rl.actor.train_step", iteration=0) as dispatch:
+    with tracing.stage(args, "rl.actor.train_step", step=0) as dispatch:
         with pytest.raises(OSError) as caught:
             execute(
                 SimpleNamespace(args=args, role="actor", _rank=0, _world_size=1), 0, trace_headers=dispatch.headers()
@@ -1326,7 +1326,7 @@ def test_rank_weight_sync_preserves_publication_and_independent_startup(run, mon
         rollout_engines=[SimpleNamespace(_actor_id=b"target")],
     )
     sync(worker)
-    with tracing.stage(args, "rl.actor.train_step", iteration=1, attributes={"rl.rank.world_size": 2}) as dispatch:
+    with tracing.stage(args, "rl.actor.train_step", step=1, attributes={"rl.rank.world_size": 2}) as dispatch:
         for rank in range(2):
             worker._rank = rank
             execute(worker, 1, trace_headers=dispatch.headers())
@@ -1373,7 +1373,7 @@ def test_advantage_excludes_pipeline_noop_without_changing_call(run, monkeypatch
     def execute(owner, rollout_id):
         compute(args, {"rollout_log_probs": [1.0]})
 
-    with tracing.stage(args, "rl.actor.train_step", iteration=0) as dispatch:
+    with tracing.stage(args, "rl.actor.train_step", step=0) as dispatch:
         for i in (0, 3):
             rank["pp"] = i
             execute(
@@ -1410,7 +1410,7 @@ def test_async_training_starts_at_train_call_not_rpc_entry(run, monkeypatch):
             clock["now"] = 600
         clock["now"] = 900  # checkpoint/export after train
 
-    with tracing.stage(args, "rl.actor.train_step", iteration=0) as dispatch:
+    with tracing.stage(args, "rl.actor.train_step", step=0) as dispatch:
         train_async(
             SimpleNamespace(args=args, role="actor", _rank=0, _world_size=1), 0, trace_headers=dispatch.headers()
         )
@@ -1524,7 +1524,7 @@ def test_framework_rollout_owns_multiple_submissions(run, evaluation):
     details = spans(root, "rl.rollout.sample")
     assert attrs(batch)["rl.batch.size"] == "4"
     assert attrs(batch)["rl.model.version"] == "actor-7"
-    assert attrs(batch)["rl.step.id"] == "iteration:3"
+    assert attrs(batch)["rl.step.id"] == "3"
     assert attrs(batch)["rl.purpose"] == ("evaluation" if evaluation else "training")
     assert sorted(attrs(s)["rl.group.id"] for s in details) == ["0", "0", "1", "1"]
     assert all(s["parentSpanId"] == batch["spanId"] and s["traceId"] == batch["traceId"] for s in details)
@@ -1545,7 +1545,7 @@ def test_framework_rollout_owns_multiple_submissions(run, evaluation):
         assert all(row["prompt_id"] == answers[row["sample_id"]] for row in rows)
         assert "rl.prompt.id" not in attrs(reward)
         assert (reward["traceId"], reward["parentSpanId"]) == (batch["traceId"], batch["spanId"])
-        assert attrs(reward)["rl.step.id"] == "iteration:3"
+        assert attrs(reward)["rl.step.id"] == "3"
         assert attrs(reward)["rl.purpose"] == attrs(batch)["rl.purpose"]
         assert attrs(reward)["rl.batch.size"] == "2"
         assert sum(s["parentSpanId"] == reward["spanId"] for s in scores) == 2
@@ -1631,7 +1631,7 @@ def test_rollout_operations_use_the_invocation_at_start(run, agentic):
     assert sorted(s["name"] for s in operations) == sorted(expected)
     for record in operations:
         name = record["name"]
-        step = "iteration:0" if agentic and name == "rl.teacher.forward" else "iteration:1"
+        step = "0" if agentic and name == "rl.teacher.forward" else "1"
         assert (record["traceId"], record["parentSpanId"]) == (roots[step]["traceId"], roots[step]["spanId"])
         assert attrs(record)["rl.step.id"] == step
         assert attrs(record)["rl.execution.side"] == "rollout"
@@ -1703,7 +1703,7 @@ def test_resident_filter_without_active_step_or_in_nested_rollout(run):
 
     asyncio.run(execute())
     nested, standalone = spans(root, "rl.data.filter")
-    nested_root = next(s for s in spans(root, "rl.rollout.generate") if attrs(s)["rl.step.id"] == "iteration:7")
+    nested_root = next(s for s in spans(root, "rl.rollout.generate") if attrs(s)["rl.step.id"] == "7")
     assert (nested["traceId"], nested["parentSpanId"]) == (nested_root["traceId"], nested_root["spanId"])
     assert attrs(nested)["rl.purpose"] == "evaluation"
     assert not standalone.get("parentSpanId")
@@ -1755,7 +1755,7 @@ def test_agentic_resident_scoring_belongs_to_rollout_at_submission(run, monkeypa
     roots = {attrs(s)["rl.step.id"]: s for s in spans(root, "rl.rollout.generate")}
     batches = spans(root, "rl.reward.batch")
     assert len(batches) == 2
-    for size, name in [("1", "iteration:0"), ("2", "iteration:1")]:
+    for size, name in [("1", "0"), ("2", "1")]:
         (batch,) = [s for s in batches if attrs(s)["rl.batch.size"] == size]
         assert attrs(batch)["rl.step.id"] == name
         assert (batch["traceId"], batch["parentSpanId"]) == (roots[name]["traceId"], roots[name]["spanId"])
@@ -1866,12 +1866,12 @@ def test_prefetched_agent_keeps_first_parent_and_links_consumer(run):
         agent.finish()
     roots = {attrs(s)["rl.step.id"]: s for s in spans(root, "rl.rollout.generate")}
     (detail,) = spans(root, "rl.rollout.sample")
-    assert detail["parentSpanId"] == roots["iteration:0"]["spanId"]
-    assert len(detail["links"]) == 1 and detail["links"][0]["spanId"] == roots["iteration:1"]["spanId"]
+    assert detail["parentSpanId"] == roots["0"]["spanId"]
+    assert len(detail["links"]) == 1 and detail["links"][0]["spanId"] == roots["1"]["spanId"]
     memberships = artifact(detail, "rl.sample.memberships")
     assert memberships == [
-        {"batch_id": attrs(roots["iteration:0"])["rl.batch.id"]},
-        {"batch_id": attrs(roots["iteration:1"])["rl.batch.id"], "step_id": "iteration:1"},
+        {"batch_id": attrs(roots["0"])["rl.batch.id"]},
+        {"batch_id": attrs(roots["1"])["rl.batch.id"], "step_id": "iteration:1"},
     ]
 
 
@@ -1920,8 +1920,8 @@ def test_resumed_group_attributes_model_version_to_consuming_rollout(run):
 
     call_rollout_fn(consume, args, 1, evaluation=False)
     roots = {attrs(s)["rl.step.id"]: attrs(s) for s in spans(root, "rl.rollout.generate")}
-    assert "rl.model.version" not in roots["iteration:0"]
-    assert roots["iteration:1"]["rl.model.version"] == "actor-4"
+    assert "rl.model.version" not in roots["0"]
+    assert roots["1"]["rl.model.version"] == "actor-4"
 
 
 def test_role_startup_across_threads_and_replacement_processes(run):
@@ -2103,19 +2103,21 @@ def test_native_megatron_resource_preserves_lens_identity(run, monkeypatch, rela
         assert resource["rl.process.group"] == "actor"
 
 
-def test_installed_sdk_and_relax_share_context_without_implicit_parentage(run):
+def test_installed_sdk_and_relax_share_context_and_implicit_parentage(run):
     args, root = run
     tracer = RLTracer()
     with iteration_context(7), tracer.rollout_generate() as outer:
         assert tracing.current_stage() is outer
-        with tracing.telemetry(args).actor_train(algorithm="grpo") as independent:
-            assert current_stage() is independent
-            assert tracing.iteration_attributes()["rl.iteration.index"] == 7
+        with tracing.telemetry(args).actor_train(algorithm="grpo") as child:
+            assert current_stage() is child
+            assert tracing.iteration_attributes()["rl.step.id"] == 7
         assert current_stage() is outer
     assert current_stage() is None
     records = spans(root)
-    assert len({span["traceId"] for span in records}) == 2
-    assert all(not span.get("parentSpanId") for span in records)
+    assert len({span["traceId"] for span in records}) == 1
+    assert (
+        next(row for row in records if row["name"] == "rl.actor.train")["parentSpanId"] == outer.context()["span_id"]
+    )
 
 
 @pytest.mark.parametrize("exporting", [True, False])

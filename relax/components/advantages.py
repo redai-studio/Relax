@@ -116,7 +116,7 @@ class Advantages(Base):
                     with telemetry(self.config).advantage_compute(
                         role="advantages_service",
                         group="advantages",
-                        iteration=step,
+                        step=step,
                         attributes={
                             "rl.advantage.estimator": self.config.advantage_estimator,
                             "rl.execution.side": "training",

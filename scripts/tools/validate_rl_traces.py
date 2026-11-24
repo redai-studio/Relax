@@ -228,7 +228,7 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
             if side == "rollout" and span.get("parentSpanId") and not rollout_parent:
                 raise ValueError(f"Incorrect rollout parent for {name}")
             if rollout_parent:
-                for key in ("rl.run.id", "rl.step.id", "rl.iteration.index", "rl.purpose"):
+                for key in ("rl.run.id", "rl.step.id", "rl.purpose"):
                     if attrs.get(key) != parent[1].get(key):
                         raise ValueError(f"Rollout child {name} disagrees with its parent on {key}")
             if attrs.get("rl.timing.scope") == "representative_rank" or attrs.get("rl.backend.name") == "megatron":

@@ -34,7 +34,7 @@ def operation(
         name,
         span_name=span_name,
         parent=None if name == "rl.service.restart" else current(),
-        inherit_iteration=False,
+        inherit_step=False,
         role="driver",
         group="driver",
         attributes={"rl.level": 1, "rl.service.role": role, **(attributes or {})},
@@ -67,7 +67,7 @@ def phase_task(config: Namespace, phase: str, task: Callable) -> Callable:
             span_name=f"start {role}" if phase == "deploy" else None,
             level=1,
             parent=parent,
-            inherit_iteration=False,
+            inherit_step=False,
             role="driver",
             group="driver",
             attributes={"rl.service.role": str(role), "rl.service.gpus": resources[1] if resources else None},
@@ -106,7 +106,7 @@ def trace_replica_init(function: Callable) -> Callable:
             return function(self, *args, **kwargs)
         role, origin = deployment["role"], deployment["origin"]
         attrs = {"rl.service.role": role, "rl.service.deployment.id": origin["span_id"]}
-        options = {"attributes": attrs, "role": f"{role}_service", "group": str(role), "inherit_iteration": False}
+        options = {"attributes": attrs, "role": f"{role}_service", "group": str(role), "inherit_step": False}
         # Serve may invoke the same bound constructor again after the driver call has ended.
         with stage(config, f"init {role}_service", level=1, links=[origin], **options):
             return function(self, *args, **kwargs)

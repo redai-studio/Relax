@@ -80,7 +80,7 @@ def dispatch_training(group: Any, method: str, rollout_id: int) -> list:
         group.role,
         role=f"{group.role}_service",
         group=group.role,
-        iteration=rollout_id,
+        step=rollout_id,
         execution_side="training",
         backend_name="megatron",
         world_size=len(workers),
@@ -150,7 +150,7 @@ def training_rpc(function: Callable) -> Callable:
 
         with telemetry(owner.args).train_rank(
             owner.role,
-            iteration=rollout_id,
+            step=rollout_id,
             execution_side="training",
             backend_name="megatron",
             rank=owner._rank,

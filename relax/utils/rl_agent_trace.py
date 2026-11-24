@@ -43,7 +43,7 @@ class AgentBatch:
         self.error: BaseException | None = None
         self.versions: dict[str, str | None] = {}
         self.span = telemetry(args).rollout_generate(
-            inherit_iteration=False,
+            inherit_step=False,
             batch_size=len(sessions),
             purpose="evaluation" if mode == "eval" else "training",
             mode="agentic",
@@ -130,13 +130,13 @@ class AgentTrace:
                 args, session.group.group_id, session.group.rollout_mode, {session.session_id}
             )
         attrs = origin["attributes"] if origin else self.batch.span.child_attributes()
-        attrs = {k: v for k, v in attrs.items() if k not in ("rl.step.id", "rl.iteration.index")}
+        attrs = {k: v for k, v in attrs.items() if k != "rl.step.id"}
         self.batch_id = attrs.get("rl.batch.id")
         self.memberships: list[dict[str, str]] = [{"batch_id": self.batch_id}]
         self.sample = telemetry(args).rollout_sample(
             parent=self.batch.span if self.batch else None,
             parent_headers=origin["headers"] if origin else None,
-            inherit_iteration=False,
+            inherit_step=False,
             attributes={
                 **attrs,
                 "rl.prompt.id": self.prompt_id,
@@ -150,7 +150,7 @@ class AgentTrace:
             self.sample.data("rl.sample.input", session_input.input_payload["messages"])
         self.span = telemetry(args).agent_run(
             parent=self.sample,
-            inherit_iteration=False,
+            inherit_step=False,
             attributes={
                 "rl.sample.id": session.session_id,
                 "rl.session.id": session.session_id,

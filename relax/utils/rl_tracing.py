@@ -214,7 +214,7 @@ def rollout_call(args: Any, rollout_id: int | None, evaluation: bool) -> Iterato
         else ("multi_turn" if getattr(args, "custom_generate_function_path", None) else "single_turn")
     )
     span = telemetry(args).rollout_generate(
-        iteration=rollout_id,
+        step=rollout_id,
         purpose="evaluation" if evaluation else "training",
         model_name=model_name(args),
         mode=mode,

@@ -117,7 +117,7 @@ def test_worker_uses_propagated_configuration_and_parent(monkeypatch, tmp_path):
     monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "team=rl")
     args = Namespace()
     tracing.initialize_run(args)
-    with tracing.telemetry(args).rollout_generate(iteration=3) as parent:
+    with tracing.telemetry(args).rollout_generate(step=3) as parent:
         assert parent.span is not None
         headers = parent.headers()
     repo = Path(__file__).resolve().parents[3]
@@ -192,8 +192,9 @@ def test_generation_reward_hooks_keep_source_links(monkeypatch, tmp_path):
         return 0.0
 
     async def execute():
-        assert await generate(None, args, value) is value
-        assert await reward(args, value) == 0.0
+        with tracing.iteration_context(0):
+            assert await generate(None, args, value) is value
+            assert await reward(args, value) == 0.0
 
     asyncio.run(execute())
     root = tmp_path / "rl-lens-traces" / tracing.run_id()
@@ -202,6 +203,7 @@ def test_generation_reward_hooks_keep_source_links(monkeypatch, tmp_path):
     score = next(record for record in records if record["name"] == "rl.reward.score")
     assert score["links"][0]["spanId"] == sample["spanId"]
     assert sample["attributes"]["rl.model.name"] == "policy"
+    assert sample["attributes"]["rl.step.id"] == 0
     assert score["attributes"]["rl.reward.name"]
 
 
@@ -243,10 +245,10 @@ def test_training_rpc_preserves_role_and_propagates_parent(monkeypatch, tmp_path
         rank = rl_train_trace.current_rank_span()
         assert rank.span.attributes["rl.rank.global"] == 1
         assert rank.span.attributes["rl.rank.world_size"] == 2
-        assert rank.span.attributes["rl.iteration.index"] == rollout_id
+        assert rank.span.attributes["rl.step.id"] == rollout_id
         return result
 
-    with RLTracer().train_step(role, iteration=3, world_size=2) as parent:
+    with RLTracer().train_step(role, step=3, world_size=2) as parent:
         assert train(owner, 3, trace_headers=parent.headers()) is result
     assert rl_train_trace.current_rank_span() is None
     root = tmp_path / "rl-lens-traces" / tracing.run_id()
@@ -255,3 +257,29 @@ def test_training_rpc_preserves_role_and_propagates_parent(monkeypatch, tmp_path
     rank = next(record for record in records if record["name"] == f"rl.{role}.train_rank")
     assert rank["parentSpanId"] == dispatch["spanId"]
     assert rank["traceId"] == dispatch["traceId"]
+
+
+def test_sample_continuation_keeps_memberships_across_numeric_steps(monkeypatch, tmp_path):
+    from relax.utils.rl_sample_trace import admit_sample
+
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    args = Namespace()
+    tracing.initialize_run(args)
+    value = SimpleNamespace(metadata={}, status=SimpleNamespace(name="ABORTED"), sample_export_id=0)
+    with tracing.iteration_context(0), tracing.rollout_call(args, 0, False) as first:
+        observation = admit_sample(args, value, first.span)
+        assert observation is not None
+        observation.finish(value, [value], None)
+        assert observation.span.span.is_recording()
+    value.status = SimpleNamespace(name="COMPLETED")
+    with tracing.iteration_context(1), tracing.rollout_call(args, 1, False) as second:
+        assert admit_sample(args, value, second.span) is observation
+        observation.finish(value, [value], None)
+    sample = next(
+        row for row in read_spans(tmp_path / "rl-lens-traces" / tracing.run_id()) if row["name"] == "rl.rollout.sample"
+    )
+    memberships = json.loads(sample["attributes"]["rl.sample.memberships"])
+    assert [item["step_id"] for item in memberships] == [0, 1]
+    assert [item["iteration_index"] for item in memberships] == [0, 1]
+    assert "rl.step.id" not in sample["attributes"]
