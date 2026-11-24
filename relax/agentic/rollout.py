@@ -928,7 +928,7 @@ async def _init_agentic_resident_pipeline_async(
             data_system_client=data_system_client,
         )
         _RESIDENT_PIPELINE = pipeline
-        if args.agentic_prelaunch:
+        if args.agentic_prelaunch and args.num_rollout > 0:  # Skip train prelaunch for eval-only runs.
             prepare_domain.open_step(prelaunch_next_step=True)
             prepare_domain.fill()
     except BaseException:

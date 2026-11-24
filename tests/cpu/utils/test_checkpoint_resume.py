@@ -4,7 +4,7 @@ from argparse import Namespace
 
 import pytest
 
-from relax.utils.utils import checkpoint_resume_step, recovery_load_path
+from relax.utils.utils import checkpoint_resume_step, recovery_load_path, resolve_rollout_start
 
 
 @pytest.mark.parametrize("tracker,override,iteration", [(0, None, 0), (199, None, 199), (199, 0, 199), (199, 99, 99)])
@@ -32,18 +32,28 @@ def test_recovery_without_checkpoint_preserves_explicit_initial_cursor(tmp_path)
 
 
 def test_recovery_uses_checkpoint_committed_after_restart_configuration(tmp_path):
-    from relax.components.actor import _resolve_start_rollout_id
-
     tracker = tmp_path / "latest_checkpointed_iteration.txt"
     tracker.write_text("19")
     (tmp_path / "iter_0000019").mkdir()
-    args = Namespace(save=str(tmp_path), no_save_optim=False, no_save_rng=False, start_rollout_id=20)
+    args = Namespace(
+        save=str(tmp_path),
+        load=str(tmp_path),
+        no_save_optim=False,
+        no_save_rng=False,
+        start_rollout_id=0,
+        _start_rollout_id_explicit=False,
+        train_backend="megatron",
+        finetune=False,
+        ckpt_step=None,
+    )
+    args.start_rollout_id = resolve_rollout_start(args)
+    assert args.start_rollout_id == 20
     recovery_load_path(args)
 
     (tmp_path / "iter_0000023").mkdir()
     tracker.write_text("23")
-    loaded_step = checkpoint_resume_step(args.load)
-    assert _resolve_start_rollout_id(args.start_rollout_id, loaded_step, explicitly_set=True) == 24
+    assert resolve_rollout_start(args) == 24
+    assert checkpoint_resume_step(args.load, args.ckpt_step) == 24
 
 
 @pytest.mark.parametrize("tracker", ["release", "-1", "incomplete", ""])
@@ -60,12 +70,36 @@ def test_resume_rejects_missing_committed_directory(tmp_path):
         checkpoint_resume_step(str(tmp_path))
 
 
-def test_fsdp_recovery_keeps_backend_specific_checkpoint_layout(tmp_path):
-    (tmp_path / "latest_checkpointed_iteration.txt").write_text("199")
-    (tmp_path / "image_sft" / "iter_0000199").mkdir(parents=True)
-    args = Namespace(save=str(tmp_path), no_save_optim=False, no_save_rng=False, train_backend="fsdp")
+@pytest.mark.parametrize("backend,root_marker", [("fsdp", True), ("fsdp_turbo", True), ("fsdp_turbo", False)])
+def test_fsdp_recovery_keeps_backend_specific_checkpoint_layout(tmp_path, backend, root_marker):
+    if root_marker:
+        (tmp_path / "latest_checkpointed_iteration.txt").write_text("199")
+    if backend == "fsdp":
+        (tmp_path / "image_sft" / "iter_0000199").mkdir(parents=True)
+    else:
+        checkpoint = tmp_path / "199"
+        checkpoint.mkdir()
+        (checkpoint / "latest_checkpointed_iteration.txt").write_text("199")
+        (checkpoint / ".metadata").touch()
+        (checkpoint / "config.json").write_text("{}")
+    args = Namespace(
+        save=str(tmp_path),
+        no_save_optim=False,
+        no_save_rng=False,
+        train_backend=backend,
+        _turbo_initial_load_policy={},
+    )
 
     recovery_load_path(args)
 
     assert args.start_rollout_id is None
     assert args.load == str(tmp_path)
+    if backend == "fsdp_turbo":
+        checkpoint = tmp_path / "203"
+        checkpoint.mkdir()
+        (checkpoint / "latest_checkpointed_iteration.txt").write_text("203")
+        (checkpoint / ".metadata").touch()
+        (checkpoint / "config.json").write_text("{}")
+        assert resolve_rollout_start(args) == 200
+        recovery_load_path(args)
+        assert resolve_rollout_start(args) == 204
