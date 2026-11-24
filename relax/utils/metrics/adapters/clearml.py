@@ -6,6 +6,7 @@ from pathlib import Path
 from relax.utils.env import Envs, is_env_set
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta
+from relax.utils.rl_tracing import stage
 
 
 logger = get_logger(__name__)
@@ -94,6 +95,12 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
             reuse_last_task_id=False,
             auto_connect_frameworks={"tensorboard": False, "pytorch": False},
         )
+        with stage(None, "relax.clearml.task") as span:
+            span.freeze_end(span.start_time)
+            span.set("clearml.project.name", self.project_name)
+            span.set("clearml.task.id", self._task.id)
+            span.set("clearml.project.id", self._task.project)
+            span.set("clearml.task.name", self._task.name)
         try:
             from relax.utils.agentic_obs.tracking import record_clearml_task
 
