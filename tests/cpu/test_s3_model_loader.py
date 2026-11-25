@@ -143,6 +143,7 @@ def sglang_engine_module(monkeypatch):
     # Restore both import caches so later tests cannot reuse the stubbed engine.
     module_name = "relax.backends.sglang.sglang_engine"
     parent = importlib.import_module("relax.backends.sglang")
+    # import_module writes both caches. Let monkeypatch restore both after the mocked import.
     monkeypatch.setattr(parent, "sglang_engine", getattr(parent, "sglang_engine", None), raising=False)
     monkeypatch.setitem(sys.modules, module_name, sys.modules.get(module_name))
     del sys.modules[module_name]
