@@ -12,7 +12,7 @@
 | `train/*.jsonl` | `samples[].consumed_weight_version` | 训练实际消费该样本时 actor 的权重版本（发布序号，每 policy 单调递增；未采集为 `null`）。 |
 | `train/*.jsonl` | `samples[].loss_mask.ranges` | 训练实际生效的 loss mask（response 空间左闭右开区间）。token 加权指标只统计这些 token。 |
 
-两流按 `sample_export_id` join。审计先把 lineage 中每个 resp 节点的 span 平移到 response 坐标（加上该节点之前已提交的 response token，包括中间的工具观测），使 span 与 loss mask 指同一批 token。版本号来自同一发布序号体系：colocate/hybrid 模式取 `weight_updater.weight_version`，DCS 模式取 `DeviceDirectBackend.weight_version`（仅刷新 actor_fwd、不向 rollout 发布的同步不计入该序号，避免把一次实际发布差算成两个）。
+两流按 `sample_export_id` join。审计先把 lineage 中每个 resp 节点的 span 平移到 response 坐标（加上该节点之前已提交的 response token，包括中间的工具观测），使 span 与 loss mask 指同一批 token。版本号取"生成侧看到的那一个"：colocate/hybrid 模式取 `weight_updater.weight_version`；DCS 传统路径取 `DeviceDirectBackend.weight_version`（仅刷新 actor_fwd、不向 rollout 发布的同步不计入，避免把一次实际发布差算成两个）；managed LoRA publication 模式取该发布器已确认发布的序号（与 Session 的 `lora_binding.version_id` 同源，`capacity_skipped` 的发布不推进序号）。
 
 ## 统计总体
 
