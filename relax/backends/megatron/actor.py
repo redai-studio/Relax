@@ -1,4 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
+# ruff: noqa: I001  (megatron_adaptor must be imported before megatron.core)
 
 import json
 import logging
@@ -16,15 +17,15 @@ from typing import Any, List
 import ray
 import torch
 import torch.distributed as dist
-from megatron.core import mpu
 
 
 try:
-    # NPU patch
-    from mindspeed.megatron_adaptor import repatch
+    # Installs the NPU stand-ins; must run before a config Namespace is unpickled.
+    import megatron_adaptor  # noqa
 except ImportError:
-    repatch = None
+    pass
 
+from megatron.core import mpu
 from tensordict import TensorDict
 from transformers import AutoConfig, AutoTokenizer
 
@@ -438,8 +439,6 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self.genrm_manager = None
 
-        if repatch is not None:
-            repatch(args)
         init(args)
         self.data_system_client = attach_tq_client(
             args.tq_config,
