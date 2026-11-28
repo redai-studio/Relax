@@ -557,6 +557,7 @@ class EngineGroup:
                 key: os.environ.get(key, default_val)
                 for key, default_val in {
                     "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
+                    "SGLANG_QSA_DETERMINISTIC_TOPK": "0",
                     # Mooncake's default 15000-17000 overlaps allocated HTTP ports
                     # before they bind. Use the upper range reserved by ray-job.sh.
                     "MC_MIN_RPC_PORT": "65001",

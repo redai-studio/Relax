@@ -1795,7 +1795,7 @@ index 2ee23a97..a5c757e8 100644
              return
  
 diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
-index 0f0edd88..9141e888 100644
+index 0f0edd88..c1cd7d5a 100644
 --- a/python/sglang/srt/disaggregation/mooncake/conn.py
 +++ b/python/sglang/srt/disaggregation/mooncake/conn.py
 @@ -17,6 +17,8 @@ from prometheus_client import Counter
@@ -1829,12 +1829,17 @@ index 0f0edd88..9141e888 100644
                              self.conclude_failure(
                                  bootstrap_room=kv_chunk.room,
                                  failure_reason=(
-@@ -2450,9 +2446,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -2450,10 +2446,52 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                      room_to_be_aborted = int(waiting_req_bytes[1].decode("ascii"))
                      decode_ip = waiting_req_bytes[2].decode("ascii")
                      decode_port = int(waiting_req_bytes[3].decode("ascii"))
+-                    room_active = (
+-                        room_to_be_aborted in self.request_status
+-                        and self.check_status(room_to_be_aborted) != KVPoll.Success
+-                    )
 +                    # Old four-frame ABORTs remain untyped. Only an explicit
 +                    # versioned control proof can later authorize a canonical 499.
++                    control_rid = ""
 +                    if (
 +                        len(waiting_req_bytes) == 6
 +                        and waiting_req_bytes[4] == TOKENIZER_ABORT_TAG
@@ -1842,28 +1847,67 @@ index 0f0edd88..9141e888 100644
 +                        try:
 +                            control_rid = waiting_req_bytes[5].decode("utf-8")
 +                        except UnicodeDecodeError:
-+                            control_rid = ""
-+                        with self.failure_lock:
-+                            if control_rid and self.request_status.get(
-+                                room_to_be_aborted
-+                            ) in (
++                            pass
++                    with self.failure_lock:
++                        room_status = self.request_status.get(room_to_be_aborted)
++                        room_active = (
++                            room_status is not None and room_status != KVPoll.Success
++                        )
++                        # Success is not drained while staging writes remain.
++                        # Observe the counter once: its worker updates are not
++                        # protected by failure_lock.
++                        pending_write = self.enable_deferred_decode_kv_release and (
++                            self._staging_outstanding.get(room_to_be_aborted, 0) > 0
++                        )
++                        needs_deferred_ack = (
++                            self.enable_deferred_decode_kv_release
++                            and (room_active or pending_write)
++                        )
++                        if control_rid and (
++                            room_status
++                            in (
 +                                KVPoll.Bootstrapping,
 +                                KVPoll.WaitingForInput,
 +                                KVPoll.Transferring,
-+                            ):
-+                                self.failure_records.setdefault(
-+                                    room_to_be_aborted,
-+                                    KVPeerTokenizerAbort(control_rid),
-+                                )
-+                    room_status = self.request_status.get(room_to_be_aborted)
-                     room_active = (
--                        room_to_be_aborted in self.request_status
--                        and self.check_status(room_to_be_aborted) != KVPoll.Success
-+                        room_status is not None and room_status != KVPoll.Success
-                     )
++                            )
++                            or (room_status == KVPoll.Success and pending_write)
++                        ):
++                            self.failure_records.setdefault(
++                                room_to_be_aborted,
++                                KVPeerTokenizerAbort(control_rid),
++                            )
++                        # Keep proof and the Failed transition on the same
++                        # status snapshot. update_status also takes this Lock.
++                        # Preserve its rule that absent rooms are not revived.
++                        if room_status is not None and (
++                            room_active or needs_deferred_ack
++                        ):
++                            self.request_status[room_to_be_aborted] = KVPoll.Failed
                      if self.enable_deferred_decode_kv_release:
                          # Mark Failed FIRST (stops add_transfer_request enqueuing
-@@ -2744,19 +2762,30 @@ class MooncakeFailureExceptionMixin:
+                         # new chunks), THEN register the ack target: registering
+@@ -2461,11 +2499,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                         # not yet Failed, so a newly enqueued chunk could still
+                         # write to the freed pages. The worker (not this thread)
+                         # acks once its in-flight write drains.
+-                        if (
+-                            room_active
+-                            or self._staging_outstanding.get(room_to_be_aborted, 0) > 0
+-                        ):
+-                            self.update_status(room_to_be_aborted, KVPoll.Failed)
++                        if needs_deferred_ack:
+                             self.register_deferred_ack_target(
+                                 room_to_be_aborted, decode_ip, decode_port
+                             )
+@@ -2486,7 +2520,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                         continue
+                     # No need to abort the room if it has already succeeded
+                     if room_active:
+-                        self.update_status(room_to_be_aborted, KVPoll.Failed)
+                         logger.debug(
+                             f"Received abort notification for room {room_to_be_aborted}, "
+                             f"marked as Failed"
+@@ -2744,19 +2777,30 @@ class MooncakeFailureExceptionMixin:
      """
  
      def failure_exception(self):
@@ -1899,7 +1943,7 @@ index 0f0edd88..9141e888 100644
          )
  
  
-@@ -2854,8 +2883,8 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+@@ -2854,8 +2898,8 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
  
          self.trace_ctx.trace_req_start()
  
@@ -13757,3 +13801,696 @@ diff --git a/test/registered/unit/disaggregation/test_deferred_decode_kv_release
      def test_host_release_requires_drain_on_every_rank_even_after_timeout(self):
          mgr = _make_manager()
          q = _make_queue(timeout=-1)
+diff --git a/python/sglang/srt/mem_cache/pool_host/mamba.py b/python/sglang/srt/mem_cache/pool_host/mamba.py
+--- a/python/sglang/srt/mem_cache/pool_host/mamba.py
++++ b/python/sglang/srt/mem_cache/pool_host/mamba.py
+@@ -107,6 +107,15 @@
+         self.conv_dtype = device_pool.mamba_cache.conv[0].dtype
+         self.temporal_dtype = device_pool.mamba_cache.temporal.dtype
+         self.dtype = self.conv_dtype
++        self.slot_state_entries = [
++            (f"{kind}_{layer_id}", tensor)
++            for sibling in getattr(device_pool, "_slot_siblings", ())
++            for kind, tensor, _, layer_id in sibling.iter_transfer_state_entries()
++        ]
++        self.slot_state_keys = [name for name, _ in self.slot_state_entries]
++        if len(set(self.slot_state_keys)) != len(self.slot_state_keys):
++            raise ValueError("Mamba slot side-state identities must be unique")
++        self.slot_state_buffers = []
+         self.size_per_token = self.get_size_per_token()
+ 
+         device_capacity = getattr(device_pool, "host_capacity_tokens", None)
+@@ -264,11 +273,27 @@
+                         allocator=self.allocator,
+                     )
+                 )
++        self.slot_state_buffers = [
++            alloc_func(
++                (self.size, *tensor.shape[1:]),
++                dtype=tensor.dtype,
++                device=self.device,
++                pin_memory=self.pin_memory,
++                allocator=self.allocator,
++            )
++            for _, tensor in self.slot_state_entries
++        ]
+         # destroy() unregisters via kv_buffer; without this list the pinned
+         # registrations leak past the buffers' mmap. 0-element buffers
+         # (conv-only models' temporal state) were never registered.
+         return [
+-            buf for buf in (self.temporal_buffer, *self.conv_buffer) if buf.numel() > 0
++            buf
++            for buf in (
++                self.temporal_buffer,
++                *self.conv_buffer,
++                *self.slot_state_buffers,
++            )
++            if buf.numel() > 0
+         ]
+ 
+     def _init_write_back_staging_buffers(self):
+@@ -284,7 +309,11 @@
+ 
+     def get_hybrid_pool_buffer(self):
+         # Expose all mamba host tensors that need Mooncake buffer registration.
+-        return [self.temporal_buffer, *self.conv_buffer]
++        return [
++            self.temporal_buffer,
++            *self.conv_buffer,
++            *getattr(self, "slot_state_buffers", ()),
++        ]
+ 
+     def _iter_page_tensors(self, index: int):
+         if self.layout in ["page_first", "page_first_direct"]:
+@@ -296,6 +325,9 @@
+             for conv_buf in self.conv_buffer:
+                 yield conv_buf[:, index : index + self.page_size]
+ 
++        for buffer in getattr(self, "slot_state_buffers", ()):
++            yield buffer[index : index + self.page_size]
++
+     @staticmethod
+     def _flatten_tensor_bytes(tensor: torch.Tensor) -> torch.Tensor:
+         return tensor.contiguous().view(torch.uint8).reshape(-1)
+@@ -343,7 +375,11 @@
+             for conv_elem_size in self.conv_state_elem_sizes
+         )
+         temporal_size = self.temporal_state_elem_size * self.temporal_dtype.itemsize
+-        return (conv_total_size + temporal_size) * self.num_mamba_layers
++        side_state_size = sum(
++            int(tensor[0].numel()) * tensor.element_size()
++            for _, tensor in getattr(self, "slot_state_entries", ())
++        )
++        return (conv_total_size + temporal_size) * self.num_mamba_layers + side_state_size
+ 
+     def get_ksize_per_token(self):
+         return self.get_size_per_token()
+@@ -599,6 +635,20 @@
+         else:
+             raise ValueError(f"Unsupported io_backend: {io_backend}")
+ 
++    def _copy_slot_states(self, host_indices, device_indices, io_backend, *, to_device):
++        for (_, device_buffer), host_buffer in zip(
++            getattr(self, "slot_state_entries", ()),
++            getattr(self, "slot_state_buffers", ()),
++        ):
++            if to_device:
++                self._copy_tensor(
++                    host_buffer, device_buffer, host_indices, device_indices, io_backend
++                )
++            else:
++                self._copy_tensor(
++                    device_buffer, host_buffer, device_indices, host_indices, io_backend
++                )
++
+     def load_to_device_per_layer(
+         self,
+         device_pool,
+@@ -609,6 +659,11 @@
+         *,
+         is_draft: bool = False,
+     ):
++        if layer_id == 0:
++            # Request-wide side states must arrive before the first restored layer.
++            self._copy_slot_states(
++                host_indices, device_indices, io_backend, to_device=True
++            )
+         if self.layout in ["page_first", "page_first_direct"]:
+             if io_backend == "kernel_ascend" and transfer_mamba_state is not None:
+                 # NPU: transfer all layers at once via dedicated kernel.
+@@ -674,6 +729,9 @@
+     def backup_from_device_all_layer(
+         self, device_pool, host_indices, device_indices, io_backend="kernel"
+     ):
++        self._copy_slot_states(
++            host_indices, device_indices, io_backend, to_device=False
++        )
+         if self.layout in ["page_first", "page_first_direct"]:
+             if io_backend == "kernel" and host_indices.device != device_indices.device:
+                 # The mamba JIT kernel wants both index tensors on the device;
+@@ -746,6 +804,11 @@
+         data_page: torch.Tensor,
+     ) -> None:
+         flat_bytes = data_page.contiguous().view(torch.uint8).reshape(-1)
++        expected_bytes = self.page_size * self.size_per_token
++        if flat_bytes.numel() != expected_bytes:
++            raise ValueError(
++                f"Mamba page has {flat_bytes.numel()} bytes, expected {expected_bytes}"
++            )
+         start = 0
+         for tensor in self._iter_page_tensors(index):
+             num_bytes = tensor.numel() * tensor.element_size()
+@@ -814,6 +877,10 @@
+                 )
+                 ptr_list.append(conv_ptr)
+                 element_size_list.append(conv_element_sizes[j])
++            for buffer in getattr(self, "slot_state_buffers", ()):
++                tensor = buffer[indices[i] : indices[i] + self.page_size]
++                ptr_list.append(tensor.data_ptr())
++                element_size_list.append(tensor.numel() * tensor.element_size())
+         return ptr_list, element_size_list
+ 
+     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:
+diff --git a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
+--- a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
++++ b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
+@@ -783,6 +783,10 @@
+             suffixes = [f"_{self.mha_suffix}_conv_{i}" for i in range(conv_num)]
+             if getattr(host_pool, "temporal_state_elem_size", 1) > 0:
+                 suffixes = [f"_{self.mha_suffix}_temporal"] + suffixes
++            suffixes.extend(
++                f"_{self.mha_suffix}_slot_v1_{name}"
++                for name in getattr(host_pool, "slot_state_keys", ())
++            )
+         elif pool_name == PoolName.DRAFT:
+             # Draft pool's MLA/MHA layout is independent from the target
+             # (e.g. EAGLE-MHA draft on top of an MLA target), so pick the
+@@ -1369,10 +1373,23 @@
+         self, key_strs: List[str], buffer_ptrs: List[Any], buffer_sizes: List[Any]
+     ) -> List[int]:
+         if self._uses_multi_buffer(buffer_ptrs):
+-            return self.store.batch_get_into_multi_buffers(
++            results = self.store.batch_get_into_multi_buffers(
+                 key_strs, buffer_ptrs, buffer_sizes
+             )
+-        return self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
++        else:
++            results = self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
++        if len(results) != len(key_strs):
++            return [-1] * len(key_strs)
++        expected_sizes = [
++            sum(size) if isinstance(size, Sequence) else size
++            for size in buffer_sizes
++        ]
++        # A positive receipt can still be a short read. Never publish a page
++        # whose tail or required side state was not fully restored.
++        return [
++            result if result == expected and expected > 0 else -1
++            for result, expected in zip(results, expected_sizes)
++        ]
+ 
+     def _batch_exist(
+         self, key_strs: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
+diff --git a/test/registered/unit/mem_cache/test_mooncake_ple_roundtrip.py b/test/registered/unit/mem_cache/test_mooncake_ple_roundtrip.py
+new file mode 100644
+--- /dev/null
++++ b/test/registered/unit/mem_cache/test_mooncake_ple_roundtrip.py
+@@ -0,0 +1,190 @@
++import ctypes
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++import torch
++
++from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
++from sglang.srt.mem_cache.memory_pool import MambaPool
++from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
++from sglang.srt.mem_cache.pool_host.mamba import ALLOC_MEMORY_FUNCS, MambaPoolHost
++from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=10, suite="base-a-test-cpu")
++
++
++def make_host(*, side_states=True):
++    device = object.__new__(MambaPool)
++    device.size = 6
++    device.device = "cpu"
++    device.num_mamba_layers = 2
++    device._slot_siblings = []
++    device.mamba_cache = MambaPool.State(
++        conv=[torch.arange(168, dtype=torch.float32).reshape(2, 7, 4, 3)],
++        temporal=torch.arange(168, dtype=torch.float32).reshape(2, 7, 2, 2, 3) + 1000,
++    )
++    if side_states:
++        conv = ShortConvPool(
++            size=6,
++            state_shape=(4, 3),
++            layer_ids=[2],
++            dtype=torch.bfloat16,
++            device="cpu",
++        )
++        gram = NGramPool(size=6, context_len=2, eos_token_id=0, device="cpu")
++        conv.conv_state.copy_(torch.arange(84).reshape(1, 7, 4, 3) + 2000)
++        gram.context.copy_(torch.arange(14).reshape(7, 2) + 3000)
++        device.register_slot_state(conv)
++        device.register_slot_state(gram)
++
++    def allocate(dims, *, dtype, device, **kwargs):
++        return torch.empty(dims, dtype=dtype, device=device)
++
++    # Only the GPU host-memory allocator is replaced. Product pool sizing,
++    # serialization, indexed copies, keys and receipt validation all execute.
++    with patch.dict(ALLOC_MEMORY_FUNCS, {"cpu": allocate}):
++        host = MambaPoolHost(
++            device, 2.0, 0, pin_memory=False, layout="page_first_direct"
++        )
++    return device, host
++
++
++def payloads(device):
++    tensors = [*device.mamba_cache.conv, device.mamba_cache.temporal]
++    out = [(tensor, 1) for tensor in tensors]
++    for sibling in device._slot_siblings:
++        for _, tensor, _, _ in sibling.iter_transfer_state_entries():
++            out.append((tensor, 0))
++    return out
++
++
++class BufferStore:
++    """External storage boundary: copies the exact bytes at product pointers."""
++
++    def __init__(self):
++        self.objects = {}
++        self.short_key = None
++
++    def batch_is_exist(self, keys):
++        return [int(key in self.objects) for key in keys]
++
++    def batch_put_from(self, keys, ptrs, sizes, *args):
++        for key, ptr, size in zip(keys, ptrs, sizes):
++            self.objects[key] = ctypes.string_at(ptr, size)
++        return [0] * len(keys)
++
++    def batch_get_into(self, keys, ptrs, sizes):
++        result = []
++        for key, ptr, size in zip(keys, ptrs, sizes):
++            data = self.objects.get(key)
++            if data is None:
++                result.append(-1)
++                continue
++            if key == self.short_key:
++                data = data[:-1]
++            ctypes.memmove(ptr, data, min(size, len(data)))
++            result.append(len(data))
++        return result
++
++
++def make_store(host):
++    store = object.__new__(MooncakeStore)
++    store.mem_pool_host = SimpleNamespace(kv_buffer=None)
++    store.registered_pools = {PoolName.MAMBA: host}
++    store.mha_suffix = "0"
++    store.mla_suffix = ""
++    store.is_mla_backend = False
++    store.should_split_heads = False
++    store.config_prefix = "test"
++    store._use_group_semantics = False
++    store.store = BufferStore()
++    return store
++
++
++def transfer(indices):
++    return PoolTransfer(
++        name=PoolName.MAMBA,
++        host_indices=torch.tensor(indices),
++        keys=["first", "second"],
++        hit_policy=PoolHitPolicy.ALL_PAGES,
++    )
++
++
++@pytest.mark.parametrize("side_states", [False, True])
++def test_mamba_host_and_l3_restore_into_different_slots(side_states):
++    device, host = make_host(side_states=side_states)
++    expected = [
++        tensor.index_select(axis, torch.tensor([1, 4])).clone()
++        for tensor, axis in payloads(device)
++    ]
++    host.backup_from_device_all_layer(
++        device, torch.tensor([0, 3]), torch.tensor([1, 4]), "kernel_ascend"
++    )
++    store = make_store(host)
++    assert store.batch_set_v2([transfer([0, 3])]) == {PoolName.MAMBA: [True, True]}
++    assert (
++        store.batch_exists_v2(["first", "second"], [transfer([0, 3])]).kv_hit_pages == 2
++    )
++    for buffer in host.get_hybrid_pool_buffer():
++        buffer.zero_()
++    assert store.batch_get_v2([transfer([2, 5])]) == {PoolName.MAMBA: [True, True]}
++    for layer in range(device.num_mamba_layers):
++        host.load_to_device_per_layer(
++            device, torch.tensor([2, 5]), torch.tensor([5, 2]), layer, "kernel_ascend"
++        )
++    for (tensor, axis), value in zip(payloads(device), expected):
++        torch.testing.assert_close(
++            tensor.index_select(axis, torch.tensor([5, 2])), value, rtol=0, atol=0
++        )
++    if side_states:
++        assert len([key for key in store.store.objects if "_slot_v1_" in key]) == 4
++    else:
++        assert sorted(store.store.objects) == [
++            "test_first_0_conv_0",
++            "test_first_0_temporal",
++            "test_second_0_conv_0",
++            "test_second_0_temporal",
++        ]
++
++
++def test_missing_or_short_ple_component_is_not_a_hit():
++    device, host = make_host()
++    host.backup_from_device_all_layer(
++        device, torch.tensor([0, 3]), torch.tensor([1, 4]), "kernel_ascend"
++    )
++    store = make_store(host)
++    store.batch_set_v2([transfer([0, 3])])
++    ple_keys = [
++        key for key in store.store.objects if "first" in key and "_slot_v1_" in key
++    ]
++    assert ple_keys, "PLE state must be present in the stored logical page"
++    key = ple_keys[0]
++    store.store.short_key = key
++    assert store.batch_get_v2([transfer([2, 5])]) == {PoolName.MAMBA: [False, True]}
++    del store.store.objects[key]
++    assert (
++        store.batch_exists_v2(["first", "second"], [transfer([0, 3])]).kv_hit_pages == 0
++    )
++
++
++def test_positive_short_read_is_not_a_complete_mamba_page():
++    device, host = make_host(side_states=False)
++    host.backup_from_device_all_layer(
++        device, torch.tensor([0, 3]), torch.tensor([1, 4]), "kernel_ascend"
++    )
++    store = make_store(host)
++    store.batch_set_v2([transfer([0, 3])])
++    store.store.short_key = "test_first_0_temporal"
++    assert store.batch_get_v2([transfer([2, 5])]) == {PoolName.MAMBA: [False, True]}
++
++
++def test_whole_page_short_read_is_rejected_before_writing():
++    _, host = make_host()
++    for buffer in host.get_hybrid_pool_buffer():
++        buffer.fill_(7)
++    before = host.get_data_page(0).clone()
++    with pytest.raises(ValueError, match="expected"):
++        host.set_from_flat_data_page(0, before[:-1])
++    torch.testing.assert_close(host.get_data_page(0), before, rtol=0, atol=0)
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -259,13 +259,18 @@
+         """Original CLI arguments or Engine constructor call; ``None`` for direct construction."""
+         return getattr(self, "_launch_command", None)
+ 
+-    def resolved_dict(self) -> dict[str, Any]:
+-        """Serialize resolved field values, expanding nested records and excluding bookkeeping."""
+-
+-        return {
++    def resolved_dict(self, *, redact_secrets: bool = False) -> dict[str, Any]:
++        """Serialize resolved values; redact credentials for logs and public APIs."""
++
++        values = {
+             field.name: _plain(resolution_result(self, field.name))
+             for field in record_fields(type(self))
+         }
++        if redact_secrets:
++            for name in ("api_key", "admin_api_key"):
++                if values.get(name):
++                    values[name] = "<redacted>"
++        return values
+ 
+     LANGUAGE_MODEL_ONLY_ARCHITECTURES = (
+         "MuseGlimmerForConditionalGeneration",
+--- a/python/sglang/srt/entrypoints/engine.py
++++ b/python/sglang/srt/entrypoints/engine.py
+@@ -288,7 +288,7 @@
+                 "Engine(" + ", ".join(f"{k}={v!r}" for k, v in kwargs.items()) + ")",
+             )
+         self.server_args = server_args
+-        logger.info(f"server_args={server_args.resolved_dict()}")
++        logger.info(f"server_args={server_args.resolved_dict(redact_secrets=True)}")
+ 
+         # Rust Server is not supported with the offline Engine API
+         if envs.SGLANG_RUST_SERVER.get():
+@@ -1122,7 +1122,7 @@
+             # Allocate ports for inter-process communications
+             if port_args is None:
+                 port_args = PortArgs.init_new(server_args)
+-            logger.info(f"server_args={server_args.resolved_dict()}")
++            logger.info(f"server_args={server_args.resolved_dict(redact_secrets=True)}")
+ 
+             # Start the engine info bootstrap server if per-rank info is needed.
+             engine_info_bootstrap_server = None
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -875,11 +875,16 @@
+         internal_states = []
+ 
+     server_args = _global_state.tokenizer_manager.server_args
++    public_args = server_args.resolved_dict(redact_secrets=True)
++    # An original CLI or Engine call can itself contain credential values.
++    launch_command = server_args.launch_command
++    if public_args.get("api_key") or public_args.get("admin_api_key"):
++        launch_command = None
+ 
+     return msgspec_to_builtins(
+         {
+-            **server_args.resolved_dict(),
+-            "launch_command": server_args.launch_command,
++            **public_args,
++            "launch_command": launch_command,
+             **_global_state.scheduler_info,
+             "startup_time": _global_state.tokenizer_manager.startup_time,
+             "internal_states": internal_states,
+
+--- a/python/sglang/srt/managers/communicator.py
++++ b/python/sglang/srt/managers/communicator.py
+@@ -27,6 +27,9 @@
+         send: Callable[[T], None],
+         fan_out: int,
+         mode: str = "queueing",
++        *,
++        correlate_by_rid: bool = False,
++        response_rank: Optional[Callable[[T], Optional[int]]] = None,
+     ):
+         self._send = send
+         self._fan_out = fan_out
+@@ -35,10 +38,18 @@
+         self._result_values: Optional[List[T]] = None
+         self._result_fan_out: Optional[int] = None
+         self._queueing_lock = asyncio.Lock()
++        self._correlate_by_rid = correlate_by_rid
++        self._response_rank = response_rank
++        self._result_rid: Optional[str] = None
++        self._result_ranks = set()
+ 
+         assert mode in ["queueing", "watching"]
++        if correlate_by_rid:
++            assert mode == "queueing" and response_rank is not None
+ 
+     async def queueing_call(self, obj: T):
++        if self._correlate_by_rid:
++            return await self._correlated_queueing_call(obj)
+         # asyncio.Lock is FIFO-fair: a new caller cannot acquire while earlier
+         # callers are still waiting, so requests are strictly serialized in
+         # arrival order. It also releases on exception/cancellation, so a
+@@ -55,6 +66,29 @@
+             self._result_event = self._result_values = None
+             self._result_fan_out = None
+             return result_values
++
++    async def _correlated_queueing_call(self, obj: T):
++        # Only get_internal_state opts into this protocol. Do not reuse a
++        # cancelled request's collection for a later caller.
++        async with self._queueing_lock:
++            rid = getattr(obj, "rid", None)
++            if not isinstance(rid, str) or not rid:
++                raise ValueError("Correlated control requests require a request ID")
++            event = asyncio.Event()
++            self._result_event = event
++            self._result_values = []
++            self._result_fan_out = self._fan_out
++            self._result_rid = rid
++            self._result_ranks = set()
++            try:
++                self._send(obj)
++                await event.wait()
++                return list(self._result_values)
++            finally:
++                self._result_event = self._result_values = None
++                self._result_fan_out = None
++                self._result_rid = None
++                self._result_ranks = set()
+ 
+     async def watching_call(self, obj):
+         if self._result_event is None:
+@@ -98,6 +132,23 @@
+                 type(recv_obj).__name__,
+             )
+             return
++        if self._correlate_by_rid:
++            if (
++                getattr(recv_obj, "rid", None) != self._result_rid
++                or self._result_event.is_set()
++            ):
++                return
++            try:
++                rank = self._response_rank(recv_obj)
++            except (AttributeError, KeyError, TypeError, ValueError):
++                return
++            if (
++                type(rank) is not int
++                or not 0 <= rank < self._result_fan_out
++                or rank in self._result_ranks
++            ):
++                return
++            self._result_ranks.add(rank)
+         self._result_values.append(recv_obj)
+         if len(self._result_values) == self._result_fan_out:
+             self._result_event.set()
+--- a/python/sglang/srt/managers/tokenizer_control_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -189,10 +189,17 @@
+         for spec in _COMMUNICATOR_SPECS:
+             name, resp_type = spec[0], spec[1]
+             mode = spec[2] if len(spec) > 2 else "queueing"
++            correlated = name == "get_internal_state"
+             comm = FanOutCommunicator(
+                 self._dispatch_to_scheduler,
+                 get_parallel().dp_size,
+                 mode,
++                correlate_by_rid=correlated,
++                response_rank=(
++                    (lambda response: response.internal_state.get("control_dp_rank"))
++                    if correlated
++                    else None
++                ),
+             )
+             setattr(self, f"{name}_communicator", comm)
+             dispatch_pairs.append((resp_type, comm.handle_recv))
+@@ -1073,7 +1080,7 @@
+ 
+     async def get_internal_state(self: TokenizerManager) -> List[Dict[Any, Any]]:
+         self.auto_create_handle_loop()
+-        req = GetInternalStateReq()
++        req = GetInternalStateReq(rid=uuid.uuid4().hex)
+         responses: List[
+             GetInternalStateReqOutput
+         ] = await self.get_internal_state_communicator(req)
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -5321,7 +5321,19 @@
+         # consumes it.
+         ret.pop("custom_sigquit_handler", None)
+ 
+-        return GetInternalStateReqOutput(internal_state=msgspec_to_builtins(ret))
++        parallel = get_parallel()
++        # Only the PP0 attention TP/CP leader has a tokenizer output socket.
++        # Plain single-DP launches have no controller and publish dp_rank=None.
++        control_dp_rank = (
++            parallel.attn_dp_rank
++            if parallel.enable_dp_attention
++            else (parallel.dp_rank if parallel.dp_rank is not None else 0)
++        )
++        ret["control_dp_rank"] = control_dp_rank
++        ret["control_request_id"] = recv_req.rid
++        return GetInternalStateReqOutput(
++            rid=recv_req.rid, internal_state=msgspec_to_builtins(ret)
++        )
+ 
+     def set_internal_state(self, recv_req: SetInternalStateReq):
+         server_args_dict = recv_req.server_args
+
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -874,6 +874,19 @@
+         )
+         internal_states = []
+ 
++    # Scheduler state includes resolved arguments too. Redact a copy so public
++    # responses cannot expose credentials or mutate the control-plane snapshot.
++    public_states = []
++    for internal_state in internal_states:
++        state = dict(internal_state)
++        has_credentials = bool(state.get("api_key") or state.get("admin_api_key"))
++        for name in ("api_key", "admin_api_key"):
++            if state.get(name):
++                state[name] = "<redacted>"
++        if has_credentials and "launch_command" in state:
++            state["launch_command"] = None
++        public_states.append(state)
++
+     server_args = _global_state.tokenizer_manager.server_args
+     public_args = server_args.resolved_dict(redact_secrets=True)
+     # An original CLI or Engine call can itself contain credential values.
+@@ -887,7 +900,7 @@
+             "launch_command": launch_command,
+             **_global_state.scheduler_info,
+             "startup_time": _global_state.tokenizer_manager.startup_time,
+-            "internal_states": internal_states,
++            "internal_states": public_states,
+             "version": __version__,
+             "frontend": "python",
+             # Structured KV-event publisher descriptor for KV-aware routers.
+
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1661,6 +1661,9 @@
+     SGLANG_INKLING_DEFAULT_REASONING_EFFORT = EnvStr("0.9")
+     SGLANG_INKLING_RS_MM_PREPROCESS = EnvBool(True)
+ 
++    # Deterministic QSA selection without enabling other batch-invariant ops.
++    SGLANG_QSA_DETERMINISTIC_TOPK = EnvBool(False)
++
+     # ===================================================================
+     # DSA backend (GLM 5 and DeepSeek V3.2)
+     # ===================================================================
+diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
+--- a/python/sglang/srt/layers/attention/qsa/kernel.py
++++ b/python/sglang/srt/layers/attention/qsa/kernel.py
+@@ -7,6 +7,9 @@
+ import torch
+ import triton
+ import triton.language as tl
++
++from sglang.srt.environ import envs
++from sglang.srt.utils import is_hip
+ 
+ 
+ def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
+@@ -31,6 +34,19 @@
+     lengths = (row_ends - row_starts).to(device=logits.device, dtype=torch.int32)
+     starts = row_starts.to(device=logits.device, dtype=torch.int32)
+     if logits.is_cuda:
++        if envs.SGLANG_QSA_DETERMINISTIC_TOPK.get() and not is_hip():
++            from flashinfer import TopKTieBreak, top_k_ragged_transform
++
++            return top_k_ragged_transform(
++                logits,
++                torch.zeros_like(starts),
++                lengths,
++                topk,
++                deterministic=True,
++                tie_break=TopKTieBreak.SMALL,
++                dsa_graph_safe=True,
++                row_starts=starts,
++            )
+         if topk == 512:
+             # Prefer the JIT kernel: it ships with the sglang python package,
+             # so top-k 512 works regardless of the installed sgl_kernel version.
+diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -5,6 +5,8 @@
+ from typing import Tuple
+ 
+ import torch
++
++from sglang.srt.environ import envs
+ 
+ from sglang.srt.layers.attention.qsa.kernel import (
+     average_pool_qsa_keys,
+@@ -495,7 +497,11 @@
+             compressed_lengths,
+             max_model_len,
+         )
+-        if logits.is_cuda and self.block_topk == 512:
++        if (
++            logits.is_cuda
++            and self.block_topk == 512
++            and not envs.SGLANG_QSA_DETERMINISTIC_TOPK.get()
++        ):
+             # Decode rows start at zero, so compressed lengths double as row lengths;
+             # skip the generic zero-fill + subtract.
+             from sglang.kernels.ops.attention.fast_topk import fast_topk

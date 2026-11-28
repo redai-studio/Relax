@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import time
 import uuid
 from argparse import Namespace
@@ -804,6 +805,41 @@ class SGLangBackendAdapter:
         response.raise_for_status()
         return response.json()
 
+    async def _abort_control_headers(self, targets: set[str]) -> dict[str, dict[str, str]]:
+        if not os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE"):
+            return {}
+
+        # The admin credential is only for confirmed P control endpoints. The
+        # legacy URL-only discovery cannot establish a worker's role.
+        response = await get(f"{self._router_url}/workers", client=self._managed_http)
+        workers = response.get("workers") if isinstance(response, dict) else None
+        if not isinstance(workers, list):
+            raise RuntimeError("Cannot authenticate backend abort without worker roles")
+        roles: dict[str, str] = {}
+        for worker in workers:
+            if not isinstance(worker, dict) or not isinstance(worker.get("url"), str):
+                raise RuntimeError("Invalid worker identity for authenticated backend abort")
+            role = worker.get("worker_type")
+            if role not in {"prefill", "decode"}:
+                raise RuntimeError("Unknown worker role for authenticated backend abort")
+            url = router_worker_base_urls([worker["url"]])[0]
+            if url in roles and roles[url] != role:
+                raise RuntimeError("Conflicting worker roles for authenticated backend abort")
+            roles[url] = role
+        if any(url not in roles for url in targets):
+            raise RuntimeError("Cannot authenticate backend abort for an unknown worker")
+
+        prefill_targets = {url for url in targets if roles[url] == "prefill"}
+        if not prefill_targets:
+            return {}
+        headers = getattr(self, "_hicache_abort_headers", None)
+        if headers is None:
+            from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
+
+            headers = {"Authorization": f"Bearer {load_hicache_admin_key()}"}
+            self._hicache_abort_headers = headers
+        return {url: headers for url in prefill_targets}
+
     async def abort_request(self, request_id: str, *, retain_request: bool = False) -> None:
         attempt = self._requests.get(request_id)
         if attempt is None:
@@ -816,8 +852,15 @@ class SGLangBackendAdapter:
             if not targets:
                 raise RuntimeError("Cannot confirm backend abort without any worker targets")
 
+        control_headers = await self._abort_control_headers(targets)
+        if self._requests.get(request_id) is not attempt:
+            return
+
         async def abort(url: str, *, final: bool) -> None:
-            await post(f"{url}/abort_request", {"rid": attempt.wire_id}, client=self._managed_http)
+            kwargs: dict[str, Any] = {"client": self._managed_http}
+            if url in control_headers:
+                kwargs["headers"] = control_headers[url]
+            await post(f"{url}/abort_request", {"rid": attempt.wire_id}, **kwargs)
             if final:
                 targets.discard(url)
 

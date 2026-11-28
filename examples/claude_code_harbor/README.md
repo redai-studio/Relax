@@ -142,3 +142,15 @@ bash scripts/entrypoint/ray-job.sh \
 `--load` 和 `--save` 都使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，重启时保持这两个变量即可从已有 checkpoint 恢复；实验日志名带时间戳，但 checkpoint 路径不变。默认阻塞提交时，提交与 driver 输出位于 `examples/claude_code_harbor/scripts/log/${EXP_NAME}-<timestamp>.log`；设置 `RAY_NO_WAIT=1` 时该文件只保留提交输出，driver 日志用 `ray job logs --address="$RAY_DASHBOARD_ADDRESS" <job-id>` 查看。训练使用 ClearML 和 metrics service。ClearML 配置和凭证需要对 Ray worker 可见。
 
 脚本不管理 GPU 占卡进程。本次验收由 `tmp` 内的外部监督器负责运行前释放占卡，以及结束或失败后恢复占卡。
+
+### 可选的 Prefill Mooncake L3
+
+设置 `MOONCAKE_L3_CONFIG=/path/to/mooncake-store.json` 后，启动脚本才会启用 L3。第一阶段仅支持上述全异步 2P6D、全量 DCS 权重同步 recipe；Decode 继续使用现有 L1/L2 HiCache。先部署独立的 Mooncake Master、metadata service 和有内存配额的 Store provider，再按 `scripts/mooncake-l3.example.json` 填写实际地址及 RDMA 配置。P 客户端的 `global_segment_size` 固定为 0，provider 内存不能从现有 P 节点 cgroup 余量直接扣取。
+
+每次提交生成独立配置和权限为 0600 的管理员密钥，保存在共享仓库的 `tmp/mooncake-l3/<submission-id>/` 下。Ray worker 只传递密钥文件路径；所有节点必须能读取同一共享路径。启用 L3 时，P 的 DCS 和引擎控制请求携带该密钥。
+
+L3 页面同时包含 attention KV、Mamba temporal/conv、PLE short-conv 和 NGram 状态；任一组件缺失或读取字节数不完整均不能作为完整缓存命中。Docker 的 SGLang 补丁需同步使用本 recipe 所带版本。
+
+DCS 在暂停生成、成功清空本地缓存后，为新权重版本切换独立 namespace；所有 Attention-DP worker 确认切换后才发送权重并恢复生成。普通 batch 边界不切换 namespace。控制结果不确定时保持失败，不能直接恢复；丢失 ACK 通过状态回读核实，不透明重放 attach/detach。旧版本对象由 Store 正常容量淘汰回收，不执行全局 clear，因此不能跨权重版本复用。
+
+上线前另需验证实际 GPU 的完整状态恢复、跨机器 RDMA、128K 多轮输出一致性、权重同步暂停时长和命中收益。CPU 与 loopback TCP 测试不能代替这些验收，也不能证明 D 节点 KV 传输量下降。

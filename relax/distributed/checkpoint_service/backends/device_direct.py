@@ -901,12 +901,25 @@ class DeviceDirectBackend(CommBackend):
                 # Flush cache on all rollout nodes
                 logger.info("Flushing cache on all rollout nodes...")
                 for rank, engine in self.rollout_engines.items():
-                    ray.get(engine.flush_cache.remote())
+                    topology = getattr(self, "rollout_topology", {})
+                    info = topology.get(rank, topology.get(str(rank), {}))
+                    kwargs = {}
+                    if (info.get("metadata") or {}).get("weight_versioned_hicache"):
+                        kwargs["weight_version"] = str(self.weight_version)
+                    ray.get(engine.flush_cache.remote(**kwargs))
 
             if managed:
                 run_on_training_rank_zero(pause_and_flush, phase="initial LoRA base pause")
-            elif dist.get_rank() == 0:
-                pause_and_flush()
+            else:
+                error = [None]
+                if dist.get_rank(group=get_gloo_group()) == 0:
+                    try:
+                        pause_and_flush()
+                    except Exception as exc:
+                        error[0] = f"{type(exc).__name__}: {exc}"
+                dist.broadcast_object_list(error, src=0, group=get_gloo_group())
+                if error[0] is not None:
+                    raise RuntimeError(f"Rollout cache preparation failed: {error[0]}")
             dist.barrier(group=get_gloo_group())
             if reload_quantized_base:
                 self._rollout_control_request(
@@ -1705,6 +1718,14 @@ class RolloutEngine:
         self.rank = rank
         self.node_info = node_info
         self.base_url = f"http://{node_info['ip']}:{node_info['port']}"
+        self._hicache_weight_namespace = None
+        self._admin_request_kwargs = {}
+        if node_info.get("metadata", {}).get("weight_versioned_hicache"):
+            from relax.backends.sglang.hicache_weight_namespace import HiCacheWeightNamespace, load_hicache_admin_key
+
+            admin_key = load_hicache_admin_key()
+            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
+            self._hicache_weight_namespace = HiCacheWeightNamespace(self.base_url, admin_api_key=admin_key)
         logger.info(f"RolloutEngine #{self.rank} initialized for {self.base_url}")
 
     def health(self, timeout: float = 5.0, generate: bool = True) -> bool:
@@ -1725,7 +1746,7 @@ class RolloutEngine:
         """
         endpoint = endpoint.lstrip("/")
         url = f"{self.base_url}/{endpoint}"
-        response = requests.post(url, json=payload or {})
+        response = requests.post(url, json=payload or {}, **getattr(self, "_admin_request_kwargs", {}))
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -1733,7 +1754,7 @@ class RolloutEngine:
             raise
         return response.json()
 
-    def flush_cache(self) -> None:
+    def flush_cache(self, weight_version: str | None = None) -> None:
         """Poll the remote server until its cache is flushed or timeout.
 
         Retries for a short period and raises on timeout.
@@ -1742,7 +1763,10 @@ class RolloutEngine:
         url = f"{self.base_url}/flush_cache"
         for _ in range(60):
             try:
-                response = requests.get(url)
+                kwargs = dict(getattr(self, "_admin_request_kwargs", {}))
+                if getattr(self, "_hicache_weight_namespace", None) is not None:
+                    kwargs["timeout"] = 5.0
+                response = requests.get(url, **kwargs)
                 if response.status_code == 200:
                     break
             except NewConnectionError:
@@ -1753,3 +1777,7 @@ class RolloutEngine:
                 continue
         else:
             raise TimeoutError("Timeout while flushing cache.")
+
+        namespace = getattr(self, "_hicache_weight_namespace", None)
+        if namespace is not None:
+            namespace.prepare(weight_version)

@@ -65,6 +65,18 @@ PY
 (( MAX_CONTEXT_TOKENS > MAX_OUTPUT_TOKENS && MAX_OUTPUT_TOKENS > 0 ))
 now="$(date +%Y%m%d-%H%M%S)"
 SUBMISSION_ID="${RELAX_SUBMISSION_ID:-${EXP_NAME}-${now}-${BASHPID}}"
+SGLANG_CONFIG="${SCRIPT_DIR}/pd-hicache-cpu-2p6d-tp8.yaml"
+if [[ -n "${MOONCAKE_L3_CONFIG:-}" ]]; then
+    L3_RUN_DIR="${EXAMPLE_DIR}/tmp/mooncake-l3/${SUBMISSION_ID}"
+    export RELAX_HICACHE_ADMIN_KEY_FILE="${L3_RUN_DIR}/admin.key"
+    SGLANG_CONFIG="${L3_RUN_DIR}/pd.yaml"
+    PYTHONPATH="${RELAX_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m examples.claude_code_harbor.scripts.mooncake_l3 \
+        --base-config "${SCRIPT_DIR}/pd-hicache-cpu-2p6d-tp8.yaml" \
+        --storage-config "${MOONCAKE_L3_CONFIG}" \
+        --namespace "${SUBMISSION_ID}" \
+        --output "${SGLANG_CONFIG}" \
+        --admin-key-file "${RELAX_HICACHE_ADMIN_KEY_FILE}"
+fi
 printf -v AGENT_COMMAND '%q -m examples.claude_code_harbor.agent' "${HARBOR_PYTHON}"
 
 # Checkpoint PLE by HC stream while keeping its projection, norm, and convolution
@@ -86,6 +98,7 @@ export NCCL_P2P_PXN_LEVEL=0
 export NCCL_NVLS_ENABLE=0
 export SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM=0
 export SGLANG_RETURN_ORIGINAL_LOGPROB=0
+export SGLANG_QSA_DETERMINISTIC_TOPK="${SGLANG_QSA_DETERMINISTIC_TOPK:-1}"
 unset MC_FORCE_TCP
 RUNTIME_ENV_JSON="$(python3 - <<'PY'
 import json
@@ -108,9 +121,12 @@ for name in (
     "NVTE_FLASH_ATTN_V4", "EP_DISABLE_GIN", "NVSHMEM_DISABLE_NCCL",
     "NCCL_P2P_PXN_LEVEL", "NCCL_NVLS_ENABLE",
     "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM", "SGLANG_RETURN_ORIGINAL_LOGPROB",
+    "SGLANG_QSA_DETERMINISTIC_TOPK",
 ):
     env[name] = os.environ[name]
 env.update((name, value) for name, value in os.environ.items() if name.startswith("RELAX_QWEN38_"))
+if os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE"):
+    env["RELAX_HICACHE_ADMIN_KEY_FILE"] = os.environ["RELAX_HICACHE_ADMIN_KEY_FILE"]
 forwarded = [name for name in env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",") if name and name != "MC_FORCE_TCP"]
 env["RELAX_PROPAGATE_ENV_VARS"] = ",".join(dict.fromkeys([*forwarded, *env]))
 print(json.dumps(runtime))
@@ -263,9 +279,9 @@ PERF_ARGS=(
 
 SGLANG_ARGS=(
     --rollout-num-gpus-per-engine 8
-    --sglang-config "${SCRIPT_DIR}/pd-hicache-cpu-2p6d-tp8.yaml"
+    --sglang-config "${SGLANG_CONFIG}"
     --sglang-served-model-name relax_model
-    --sglang-load-format safetensors
+    --sglang-load-format dummy
     --sglang-pp-size 1
     --sglang-enable-dp-attention
     --sglang-dp-size 2

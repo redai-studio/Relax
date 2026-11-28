@@ -13,7 +13,7 @@ sglang:
           mamba_track_interval: 256
           enable_session_radix_cache: true
           enable_hierarchical_cache: true
-          hicache_size: 96  # GB of host memory per rank.
+          hicache_size: 128  # GB of host memory per rank.
           hicache_write_policy: write_through
           hicache_io_backend: direct
           hicache_mem_layout: page_first_direct
