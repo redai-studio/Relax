@@ -73,7 +73,8 @@ _DEFAULT_CONNECTION_DIR = "/tmp/relax_sandbox"  # kept for backward-compat; unus
 _DELETE_CHUNK = 256
 # Pid-prefixed so the atexit sweep (below) only reaps this process's own
 # leftovers — sibling Ray workers on the same host stay safe.
-_SESSION_TMP_PREFIX = "relax-apptainer-"
+_SESSION_TMP_PREFIX = "a-"
+_CONNECTION_DIR_NAME = "c"
 # Leave time for env.close() inside the framework's root TERM window.
 _SANDBOX_TERMINATION_GRACE_SECONDS = 90.0
 # Bound the local wait after SIGKILL; the framework subreaper owns remaining descendants.
@@ -273,7 +274,7 @@ class ApptainerJupyterBackend(BaseSandbox):
             )
             os.chmod(session_tmp, 0o755)
 
-            host_conn_dir = session_tmp / "conn"
+            host_conn_dir = session_tmp / _CONNECTION_DIR_NAME
             host_conn_dir.mkdir()
             os.chmod(host_conn_dir, 0o755)
 
@@ -762,6 +763,28 @@ def _is_port_collision(stderr_tail: str) -> bool:
     return any(marker in stderr_tail for marker in _ZMQ_EADDRINUSE_MARKERS)
 
 
+def _process_group_exists(group_id: int) -> bool:
+    try:
+        os.killpg(group_id, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+async def _wait_for_process_group_exit(proc: asyncio.subprocess.Process, timeout_s: float) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while _process_group_exists(proc.pid):
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(_IPC_SOCKET_POLL_INTERVAL_S)
+    if proc.returncode is None:
+        await proc.wait()
+    return True
+
+
 async def _teardown_partial(
     proc: Optional[asyncio.subprocess.Process],
     kernel_client: Any,
@@ -783,13 +806,12 @@ async def _teardown_partial(
                 os.killpg(proc.pid, signal_value)
             except ProcessLookupError:
                 break
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=grace)
+            if await _wait_for_process_group_exit(proc, grace):
                 break
-            except asyncio.TimeoutError:
-                continue
         else:
-            logger.warning("apptainer_jupyter: process did not exit; framework supervisor retains cleanup ownership")
+            logger.warning(
+                "apptainer_jupyter: process group did not exit; framework supervisor retains cleanup ownership"
+            )
             return
     # Managed directories remain until the framework has reaped the complete attempt tree.
     if session_tmp is not None and not os.environ.get("RELAX_SESSION_IO_DIR") and session_tmp.exists():
