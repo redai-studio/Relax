@@ -1867,7 +1867,7 @@ def test_restart_observation_uses_last_attempt(tmp_path):
         session.observation.generated_tokens = 936
         session.observation.diagnostics.append({"reason_code": "old-attempt-error"})
         error = AgentExecutionError("agent failed", reason_code="agent_exit_nonzero", return_code=1)
-        assert shard._restart_failed_session(session, error)
+        assert await shard._restart_failed_session(session, error)
         replacement = session.group.sessions[0]
         replacement.observation.begin_attempt("new-request", 0)
         replacement.observation.generated_tokens += 7

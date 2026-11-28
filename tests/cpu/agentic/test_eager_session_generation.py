@@ -74,6 +74,7 @@ async def harness(*, mode="train", **overrides):
     shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
     processes, generated, held_permits = {}, [], set()
+    process_started = asyncio.Event()
     generation_gate = asyncio.Event()
     generation_gate.set()
 
@@ -87,6 +88,7 @@ async def harness(*, mode="train", **overrides):
             self.error = None
             self.cleanup_error = None
             processes[session_id] = self
+            process_started.set()
 
         async def wait(self):
             await self.exit.wait()
@@ -166,6 +168,7 @@ async def harness(*, mode="train", **overrides):
         generated=generated,
         held_permits=held_permits,
         generation_gate=generation_gate,
+        process_started=process_started,
         prepare=prepare,
         chat=chat,
     )
@@ -289,7 +292,6 @@ async def test_nonzero_exit_restarts_without_waiting_for_old_cleanup():
         await eventually(lambda: failed not in group.sessions)
 
         replacement = next(session for session in group.sessions if session is not sibling)
-        assert replacement.result_cell is failed.result_cell
         assert agentic_trace_events(replacement.forest.static_metadata) == group_events
         assert failed.session_id not in group.first_ir_seen_session_ids
         assert not group.all_first_ir_arrived and not replacement.result_cell.terminal
@@ -301,6 +303,9 @@ async def test_nonzero_exit_restarts_without_waiting_for_old_cleanup():
         h.processes[sibling.session_id].exit.set()
         result = await asyncio.wait_for(collector, 3)
         assert [sample.tokens for sample in result.samples] == [[112, 99], [112, 98]]
+        exported_events = agentic_trace_events(result.samples[0].metadata)
+        assert {key: exported_events[key] for key in group_events} == group_events
+        assert "old_attempt_only" not in exported_events
         assert h.runtime.resident_group_count == 0
         old_process.cleanup.set()
 
@@ -435,10 +440,13 @@ async def test_first_ir_timeout_drops_group_and_releases_capacity(monkeypatch, m
 async def test_first_ir_timeout_restarts_one_attempt(monkeypatch):
     monkeypatch.setattr(service_module, "_FIRST_IR_TIMEOUT_S", 1.0)
     async with harness(agent_max_restarts=1, n_samples_per_prompt=1) as h:
-        stream = await h.prepare()
+        prepare = asyncio.create_task(h.prepare())
+        await h.process_started.wait()
+        group = next(iter(h.shard._groups.values()))
+        first = group.sessions[0]
+        stream = await prepare
         await h.runtime.resume_generation(0)
         await h.runtime.lease_group(stream, 0)
-        first = h.shard._groups[stream.group_id].sessions[0]
         await eventually(lambda: first not in first.group.sessions)
         replacement = first.group.sessions[0]
         assert replacement.result_cell is first.result_cell

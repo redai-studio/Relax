@@ -3262,7 +3262,7 @@ class AgenticSessionShard:
             restartable = not session.first_ir_ready.is_set() or process_error.return_code not in (None, 0)
             if restartable:
                 try:
-                    if self._restart_failed_session(session, process_error):
+                    if await self._restart_failed_session(session, process_error):
                         return
                 except Exception as error:
                     await self._handle_infra_failure(session, error)
@@ -3306,60 +3306,67 @@ class AgenticSessionShard:
             f"dropped-session-cleanup:{session.session_id}",
         )
 
-    def _restart_failed_session(self, session: _SessionRecord, error: AgentExecutionError) -> bool:
-        """Replace one failed physical attempt before cleaning it in the
+    async def _restart_failed_session(self, session: _SessionRecord, error: AgentExecutionError) -> bool:
+        """Retire one failed run, replace it, then clean it in the
         background."""
 
         group = session.group
-        cell = session.result_cell
-        if (
-            session.phase is not SessionPhase.ACTIVE
-            or group.drop_task is not None
-            or group.dropped
-            or cell.restart_count >= self.args.agent_max_restarts
-        ):
-            return False
-        session_position = group.sessions.index(session)
-        actor_name = session.session_id.rsplit(".session-", maxsplit=1)[0]
-        replacement = self._create_session_attempt(
-            group,
-            cell,
-            session.session_sampling_params,
-            session_id=f"{actor_name}.session-{uuid4().hex}",
-        )
-        replacement.rollout_id = session.rollout_id
-        replacement.protection_pending_until_resume = session.protection_pending_until_resume
-        replacement.protected_until_finalize = session.protected_until_finalize
-        old_trace = cast(dict[str, Any], cast(SessionForest, session.forest).static_metadata.get(TRACE_KEY, {}))
-        old_events = cast(dict[str, Any], old_trace.get(EVENTS_KEY, {}))
-        group_events = {
-            key: old_events[key]
-            for key in (
-                "group_first_requests_ready_at",
-                "group_runtime_leased_at",
-                "group_generation_open_at",
-            )
-            if key in old_events
-        }
-        if group_events:
-            agentic_trace_events(cast(SessionForest, replacement.forest).static_metadata).update(group_events)
-        spec = cell.session_spec
-        self._start_session(
-            replacement,
-            SessionInput(
-                session_id=replacement.session_id,
-                group_id=group.group_id,
-                rollout_mode=group.rollout_mode,
-                input_payload=spec.input_payload,
-            ),
-        )
-        group.sessions[session_position] = replacement
-        group.first_ir_seen_session_ids.discard(session.session_id)
-        session.phase = SessionPhase.FINALIZING
-        session.emit_terminal_observation = False
-        self._session_records.pop(session.session_id, None)
-        self._session_records[replacement.session_id] = replacement
-        cell.restart_count += 1
+        async with self._generation_gate_lock:
+            async with session.lock:
+                cell = session.result_cell
+                if (
+                    session.phase is not SessionPhase.ACTIVE
+                    or self._session_records.get(session.session_id) is not session
+                    or group.drop_task is not None
+                    or group.dropped
+                    or cell.restart_count >= self.args.agent_max_restarts
+                ):
+                    return False
+                session_position = group.sessions.index(session)
+                actor_name = session.session_id.rsplit(".session-", maxsplit=1)[0]
+                replacement = self._create_session_attempt(
+                    group,
+                    cell,
+                    session.session_sampling_params,
+                    session_id=f"{actor_name}.session-{uuid4().hex}",
+                )
+                replacement.rollout_id = session.rollout_id
+                replacement.protection_pending_until_resume = session.protection_pending_until_resume
+                replacement.protected_until_finalize = session.protected_until_finalize
+                old_trace = cast(
+                    dict[str, Any], cast(SessionForest, session.forest).static_metadata.get(TRACE_KEY, {})
+                )
+                old_events = cast(dict[str, Any], old_trace.get(EVENTS_KEY, {}))
+                group_events = {
+                    key: old_events[key]
+                    for key in (
+                        "group_first_requests_ready_at",
+                        "group_runtime_leased_at",
+                        "group_generation_open_at",
+                    )
+                    if key in old_events
+                }
+                if group_events:
+                    agentic_trace_events(cast(SessionForest, replacement.forest).static_metadata).update(group_events)
+                spec = cell.session_spec
+                self._start_session(
+                    replacement,
+                    SessionInput(
+                        session_id=replacement.session_id,
+                        group_id=group.group_id,
+                        rollout_mode=group.rollout_mode,
+                        input_payload=spec.input_payload,
+                    ),
+                )
+
+                session.phase = SessionPhase.FINALIZING
+                session.emit_terminal_observation = False
+                self._retire_session_requests(session)
+                group.sessions[session_position] = replacement
+                group.first_ir_seen_session_ids.discard(session.session_id)
+                self._session_records.pop(session.session_id, None)
+                self._session_records[replacement.session_id] = replacement
+                cell.restart_count += 1
         self._schedule_agent_cleanup(session, None)
         self._notify_state_change(group)
         logger.warning(
@@ -3585,6 +3592,18 @@ class AgenticSessionShard:
         if finish_task is not None:
             await asyncio.shield(finish_task)
 
+    @staticmethod
+    def _retire_session_requests(session: _SessionRecord) -> None:
+        """Finish old request waiters without waiting for backend cleanup."""
+
+        for ir in session.live_irs:
+            if not ir.waiter.done():
+                ir.waiter.set_result(_error_from_exception(_session_discarded_error(session.session_id)))
+            # Backend-started runners are stopped by background abort. A queued
+            # runner has no backend owner and can be cancelled immediately.
+            if ir.runner_task is not None and not ir.backend_started:
+                ir.runner_task.cancel()
+
     async def _finish_session_once(self, session: _SessionRecord, outcome: _SessionResultPayload) -> None:
         group = session.group
         if session.replay and isinstance(outcome, SessionExportTransport):
@@ -3594,13 +3613,7 @@ class AgenticSessionShard:
         if outcome is None or isinstance(outcome, RuntimeGroupError):
             group.drop_committed = True
         session.protected_until_finalize = False
-        for ir in session.live_irs:
-            if not ir.waiter.done():
-                ir.waiter.set_result(_error_from_exception(_session_discarded_error(session.session_id)))
-            # Keep the HTTP send observable until terminal cleanup aborts it.
-            # A worker can ACK an abort before it receives the generation request.
-            if ir.runner_task is not None and not ir.backend_started:
-                ir.runner_task.cancel()
+        self._retire_session_requests(session)
         session.result_cell.publish(outcome)
         self._schedule_agent_cleanup(session, outcome)
         self._notify_state_change(group)
