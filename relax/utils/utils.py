@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Union
 import numpy as np
 import ray
 import torch
-from tensordict import TensorDict
+from tensordict import TensorDict, TensorDictBase
 
 from relax.algorithms import get_algorithm
 from relax.algorithms.rewards import REWARD_NORMALIZERS
@@ -109,15 +109,44 @@ def _extract_audio_seqlens(multimodal_train_inputs) -> list[int]:
     return audio_seqlens
 
 
+def _has_multimodal_payload(value: Any) -> bool:
+    if isinstance(value, torch.Tensor):
+        return value.numel() > 0
+    if isinstance(value, np.ndarray):
+        return value.size > 0
+    if isinstance(value, (dict, TensorDictBase)):
+        get_value = value.get_non_tensor if isinstance(value, TensorDictBase) else value.get
+        return any(_has_multimodal_payload(get_value(key)) for key in value.keys())
+    if isinstance(value, (list, tuple)):
+        return any(_has_multimodal_payload(item) for item in value)
+    return bool(value)
+
+
+def _validate_turbo_rollout_payload(args: Any, train_data: Any) -> None:
+    if getattr(args, "train_backend", None) != "fsdp_turbo" or getattr(args, "loss_type", None) == "sft":
+        return
+    get_field = train_data.get_non_tensor if isinstance(train_data, TensorDictBase) else train_data.get
+    if any(_has_multimodal_payload(get_field(key, None)) for key in ("multimodal_inputs", *MULTIMODAL_PAYLOAD_FIELDS)):
+        raise ValueError("fsdp_turbo supports text GRPO only; multimodal rollout payloads are unsupported")
+
+
 def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[Sample]]):
     """Convert inference generated samples to training data."""
+    if getattr(args, "train_backend", None) == "fsdp_turbo" and getattr(args, "loss_type", None) != "sft":
+        for item in samples:
+            for sample in item if isinstance(item, list) else [item]:
+                if _has_multimodal_payload(sample.multimodal_inputs) or _has_multimodal_payload(
+                    sample.multimodal_train_inputs
+                ):
+                    raise ValueError("fsdp_turbo supports text GRPO only; multimodal rollout payloads are unsupported")
     # Native generative RL emits a lightweight diffusion TQ row (numeric-only)
     # via a declared hook, so the default token converter below is bypassed
     # (design doc 8.3). When unset the standard token path runs unchanged.
-    custom_convert_path = getattr(args, "custom_convert_samples_to_train_data_path", None)
+    custom_convert_path = args.custom_convert_samples_to_train_data_path
     if custom_convert_path is not None:
         custom_convert_func = load_function(custom_convert_path)
         train_data = custom_convert_func(args, samples)
+        _validate_turbo_rollout_payload(args, train_data)
         if getattr(args, "advantage_estimator", None) == "score_centering":
             from relax.utils.score_centering import SCORE_CENTERING_FIELDS
 
@@ -249,7 +278,7 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     producer = replay_data_manager.register_producer(rollout_kinds(args))
     train_data.update(producer.build_tq_fields(samples))
 
-    if getattr(args, "use_rollout_indexer_replay", False):
+    if args.use_rollout_indexer_replay:
         indexer_topk = [getattr(sample, "rollout_indexer_topk", None) for sample in samples]
         if any(value is None for value in indexer_topk):
             raise RuntimeError("Every training sample must contain rollout_indexer_topk when replay is enabled")
@@ -290,6 +319,7 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
 
     total_lengths = [len(t) for t in train_data["tokens"]]
     train_data["total_lengths"] = total_lengths
+    _validate_turbo_rollout_payload(args, train_data)
     if args.debug_train_only:
         return train_data
     rollout_batch = dict_to_tensordict(train_data, len(total_lengths))
@@ -510,7 +540,7 @@ def post_process_env(args, env):
     # Dynamic-batch streaming ends via the producer's is_last signal, not a
     # pre-allocated partition, so pre-allocate the minimum (1) and let it grow.
     # The non-dynamic path still pre-allocates the exact count for its .all() check.
-    if args.fully_async and getattr(args, "use_dynamic_batch_size", False):
+    if args.fully_async and args.use_dynamic_batch_size:
         env["env_vars"]["TQ_PRE_ALLOC_SAMPLE_NUM"] = str(
             args.rollout_batch_size * args.n_samples_per_prompt
         )  ## * args.max_num_agents
@@ -520,7 +550,14 @@ def post_process_env(args, env):
             if args.partial_rollout and args.use_dynamic_global_batch_size
             else args.rollout_batch_size
         )
-        env["env_vars"]["TQ_PRE_ALLOC_SAMPLE_NUM"] = str(batch_size_for_capacity * args.n_samples_per_prompt)
+        from relax.engine.sft.runtime import sft_tq_num_shards
+
+        samples_per_partition = batch_size_for_capacity * args.n_samples_per_prompt
+        sft_shards = sft_tq_num_shards(args, runtime_env=env["env_vars"])
+        if sft_shards > 1:
+            # The SFT producer slices the training batch, not the rollout batch.
+            samples_per_partition = max(1, args.global_batch_size // sft_shards)
+        env["env_vars"]["TQ_PRE_ALLOC_SAMPLE_NUM"] = str(samples_per_partition)
     env["env_vars"]["TQ_ZERO_COPY_SERIALIZATION"] = "true"
     env["env_vars"]["SLIME_HOST_IP"] = _resolve_to_ip(Envs.MASTER_ADDR)
 
@@ -549,10 +586,16 @@ def post_process_env(args, env):
     if extra_modules and "RELAX_EXTRA_MODULES" not in env["env_vars"]:
         env["env_vars"]["RELAX_EXTRA_MODULES"] = extra_modules
 
+    if "RELAX_ELASTIC_NODE_GROUP" in os.environ:
+        env["env_vars"].setdefault("RELAX_ELASTIC_NODE_GROUP", os.environ["RELAX_ELASTIC_NODE_GROUP"])
+
     # Producer and consumer derive the same TransferQueue partition names from
     # this value, so it must be identical in every Serve and Megatron actor.
     if "RELAX_SFT_TQ_SHARDS" not in env["env_vars"]:
         env["env_vars"]["RELAX_SFT_TQ_SHARDS"] = str(Envs.RELAX_SFT_TQ_SHARDS)
+    for name in ("RELAX_SFT_ROPE_FP32", "RELAX_SFT_ROUTER_FP32"):
+        if name in os.environ:
+            env["env_vars"].setdefault(name, os.environ[name])
 
     # Use the same file-scanning concurrency in the driver and SFT replicas.
     env["env_vars"].setdefault("RELAX_JSONL_INDEX_WORKERS", str(Envs.RELAX_JSONL_INDEX_WORKERS))
@@ -691,7 +734,7 @@ async def put_rollout_batch(
     if batch is None:
         batch = convert_samples_to_train_data(args, samples)
     custom_meta = build_rollout_custom_meta(batch)
-    if getattr(args, "save_debug_rollout_data", None) and replay_data_manager.uses_references:
+    if args.save_debug_rollout_data and replay_data_manager.uses_references:
         from relax.distributed.replay_manager.consumer import read_debug_routes
 
         # Actor may retire the partition as soon as the write becomes visible.
@@ -838,14 +881,27 @@ def checkpoint_resume_step(path: str, ckpt_step: Optional[int] = None) -> int:
 
 def recovery_load_path(args: Namespace) -> Optional[str]:
     """Determine the checkpoint path to load for recovery, if applicable."""
-    if args.save is not None and os.path.exists(os.path.join(args.save, "latest_checkpointed_iteration.txt")):
+    load_path = None
+    if args.save is not None:
+        if os.path.exists(os.path.join(args.save, "latest_checkpointed_iteration.txt")):
+            load_path = args.save
+        if getattr(args, "train_backend", None) == "fsdp_turbo":
+            from relax.backends.fsdp_turbo.checkpoint_metadata import find_latest_complete_checkpoint
+
+            if load_path is None and find_latest_complete_checkpoint(args.save) is not None:
+                load_path = args.save
+    if load_path is not None:
         args.no_load_optim = args.no_save_optim
+        if getattr(args, "train_backend", None) == "fsdp_turbo":
+            from relax.backends.fsdp_turbo.checkpoint_metadata import checkpoint_recovery_load_policy
+
+            args._turbo_recovery_load_path, args.no_load_optim = checkpoint_recovery_load_policy(args, load_path)
         args.no_load_rng = args.no_save_rng
         args.finetune = False
         # A save may finish before teardown; use the backend's actual loaded step.
         args.start_rollout_id = None
         args._start_rollout_id_explicit = False
-        args.load = args.save
+        args.load = load_path
 
 
 def compute_dp_size(config) -> int:

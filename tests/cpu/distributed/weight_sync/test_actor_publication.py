@@ -66,8 +66,9 @@ class PublicationRoutingTests(unittest.TestCase):
             _is_standard_dpo=lambda: False,
             _backup_actor_weights_after_train=lambda: events.append("backup"),
             publish_weight_version=publish,
+            rollout_manager=object(),
+            _flush_resident_sft_parameters=Mock(),
             _run_step_evaluation=Mock(),
-            _wait_for_previous_eval=Mock(),
         )
 
         def gather(output, value, **kwargs):
@@ -91,12 +92,19 @@ class PublicationRoutingTests(unittest.TestCase):
             dist=SimpleNamespace(all_gather_object=gather, barrier=lambda **kw: None),
             get_gloo_group=lambda: None,
         )
-        for step in range(2):
-            train_actor(actor, step, {"total_lengths": [2], "loss_masks": [[1, 1]]})
-        self.assertEqual(events, ["train", "backup", "publish"] * 2)
-        self.assertEqual(
-            [c.kwargs["published_version"] for c in actor._run_step_evaluation.call_args_list], publications
+        predict = Mock()
+        evaluate = actor_method(
+            "_run_step_evaluation",
+            should_run_sft_eval=lambda *_: False,
+            should_run_sft_predict=lambda *_: True,
+            manual_gc_eval=lambda *_: nullcontext(),
+            run_sft_predict=predict,
         )
+        for step, expected in enumerate(publications):
+            train_actor(actor, step, {"total_lengths": [2], "loss_masks": [[1, 1]]})
+            evaluate(actor, step)
+            predict.assert_called_with(actor, step, published_version=expected)
+        self.assertEqual(events, ["train", "backup", "publish"] * 2)
 
     def test_predict_request_reuses_step_publication_and_restores_training_on_error(self):
         from relax.backends.megatron import initialize
@@ -220,30 +228,33 @@ class PublicationRoutingTests(unittest.TestCase):
         self.assertEqual(update(actor, 9, rollout_only=True, actor_fwd_only=True), {"version": 9})
         actor.publish_weight_version.assert_called_once_with()
 
-    def test_independent_publisher_does_not_wait_for_inference_evaluation(self):
-        actor = SimpleNamespace(args=SimpleNamespace(weight_version_config="publisher.json"))
-        wait = actor_method("_wait_for_previous_eval")
-        # No HTTP, Ray or process-group symbols are supplied: this route must
-        # finish without reaching any inference coordination operation.
-        self.assertIsNone(wait(actor, before_publication=True))
+    def test_versioned_async_publication_waits_for_eval_only_at_shutdown(self):
+        from relax.distributed.ray import inference_sync
 
-    def test_final_async_evaluation_finishes_before_shutdown(self):
-        actor = SimpleNamespace(args=SimpleNamespace(weight_version_config="publisher.json"))
-        requests = Mock()
-        requests.get.return_value.json.return_value = {"done": True}
-        dist = Mock()
-        dist.get_rank.return_value = 0
-        wait = actor_method(
-            "_wait_for_previous_eval",
-            requests=requests,
-            dist=dist,
-            time=SimpleNamespace(monotonic=lambda: 0),
-            get_serve_url=lambda role: "http://rollout",
-            get_gloo_group=lambda: "training-group",
+        config = SimpleNamespace(
+            weight_version_config="publisher.json",
+            fully_async=True,
+            hybrid=False,
+            num_rollout=2,
+            debug_train_only=False,
+            debug_rollout_only=False,
+            loss_type="policy_loss",
         )
-        wait(actor)
-        requests.get.assert_called_once_with("http://rollout/is_eval_done", timeout=10)
-        dist.barrier.assert_called_once_with(group="training-group")
+        group = Mock()
+        with (
+            patch.object(inference_sync, "wait_for_previous_eval") as wait,
+            patch.object(inference_sync, "check_services_health", return_value=(True, False)) as health,
+            patch.object(inference_sync, "_evaluate_rollout"),
+        ):
+            for step in (0, 1):
+                inference_sync.complete_inference_step(
+                    config, group, step, has_rollout=True, managed=False, settle=Mock()
+                )
+                self.assertEqual(wait.call_count, step)
+                health.assert_called_with(config, managed=True)
+                group.async_update_weights_fully_async.assert_called_with(
+                    step, rollout_only=True, actor_fwd_only=False
+                )
 
     def test_initial_async_publication_without_forward_recipient(self):
         update = actor_method("update_weights_fully_async")

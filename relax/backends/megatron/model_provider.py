@@ -515,6 +515,15 @@ def get_model_provider_func(
         if getattr(provider, "vision_dp_when_cp", False):
             _install_bridge_vision_cp_all_gather_compat()
 
+        # MoK constructs its MXFP8 weights before DDP from the provider config.
+        if (
+            getattr(args, "moe_megakernel_backend", None) == "mok"
+            and getattr(args, "fp8_recipe", None) == "mxfp8"
+            and getattr(args, "optimizer", None) == "muon"
+            and getattr(args, "use_layer_wise_distributed_optimizer", False)
+        ):
+            provider.fp8_param = bool(args.fp8_param_gather)
+
         # Handle name-mismatched attributes that require explicit mapping
         if getattr(args, "decoder_first_pipeline_num_layers", None) is not None:
             provider.num_layers_in_first_pipeline_stage = args.decoder_first_pipeline_num_layers
@@ -613,6 +622,14 @@ def get_model_provider_func(
             if pg_collection is not None:
                 provider._pg_collection = pg_collection
             model = _call_model_provider(original_provide, *p_args, **p_kwargs)
+            if getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "ple_layer_ids", None):
+                from relax.models.qwen3_8.precision import configure_fp8
+
+                configure_fp8(model, args)
+                if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD:
+                    from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
+
+                    configure_ple_row_grad(model, args)
             configure_gdn_a_log_fp32(model)
             configure_mtp_detach_paths(args, model)
             post_process = p_kwargs.get("post_process", p_args[1] if len(p_args) > 1 else True)

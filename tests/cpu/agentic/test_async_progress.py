@@ -29,6 +29,7 @@ from relax.agentic.session.service import (
     _SessionResultCell,
 )
 from relax.agentic.stage_recorder import StageRecorder
+from relax.components.recovery import RecoveryGate
 from relax.utils.logging_utils import get_logger
 from relax.utils.types import Sample
 
@@ -240,6 +241,11 @@ class _Sink:
     async def async_check_production_completed(self, partition):
         return partition in self.active and bool(self.eos[partition])
 
+    async def async_check_stream_drained(self, task_name, partition_id):
+        # clear() models actor consumption followed by retirement; TQ retains
+        # that task's completed status after the active partition disappears.
+        return task_name == "actor_train" and bool(self.eos[partition_id]) and partition_id not in self.active
+
     def clear(self, step):
         partition = f"train_{step}"
         assert self.eos[partition] == 1
@@ -324,9 +330,11 @@ class _Harness:
         self.rollout = object.__new__(Rollout)
         self.rollout._logger_instance = get_logger(__name__)
         self.rollout.config = self.args
+        self.rollout._recovery_gate = RecoveryGate(self.args, "rollout")
         self.rollout.step = 0
         self.rollout.status = "running"
-        self.rollout.eval_handler = None
+        self.rollout._eval_handlers = {}
+        self.rollout._eval_error = None
         self.rollout._stop_event = asyncio.Event()
         self.rollout._peer_barrier = None
         self.rollout.data_system_client = self.sink

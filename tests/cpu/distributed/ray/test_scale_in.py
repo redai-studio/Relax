@@ -26,6 +26,7 @@ from conftest import (
     AwaitableValue,
     create_test_manager,
     make_engine_group,
+    make_mock_args,
     make_mock_engine,
     make_rollout_server,
     mock_ray_get,
@@ -589,6 +590,7 @@ async def test_live_removal_orders_router_drain_dcs_shutdown_and_pg(patch_ray_ge
     engine.shutdown.remote.side_effect = lambda: events.append("shutdown") or AwaitableValue(None)
     group = make_engine_group(engines=[engine], is_scaled_out=True)
     group.pg = (MagicMock(), [], [])
+    group.skip_router_registration = True  # Manual native scale-out without the autoscaler.
     server = make_rollout_server(engine_groups=[group])
     manager = create_test_manager(servers={"default": server})
 
@@ -718,7 +720,7 @@ class TestRemoveEngine:
     @pytest.mark.asyncio
     async def test_shutdown_retry_keeps_multi_node_actor_and_placement_group(self):
         first, second = make_mock_engine(), make_mock_engine()
-        args = type("A", (), {"num_gpus_per_node": 1})()
+        args = make_mock_args(num_gpus_per_node=1)
         group = make_engine_group(args=args, engines=[first, second], num_gpus_per_engine=2, is_scaled_out=True)
         group.pg = (MagicMock(), [], [])
         server = make_rollout_server(engine_groups=[group])
@@ -777,7 +779,7 @@ class TestRemoveEngine:
     @pytest.mark.asyncio
     async def test_multi_node_engine_removal(self, patch_ray_get):
         """All sub-actors of a multi-node engine are removed."""
-        args = type("A", (), {"num_gpus_per_node": 4})()
+        args = make_mock_args(num_gpus_per_node=4)
         engines = [make_mock_engine() for _ in range(2)]
         g = make_engine_group(
             args=args,
@@ -811,7 +813,7 @@ class TestCleanupEngineGroups:
         srv = make_rollout_server(engine_groups=[g_live, g_empty])
         manager = create_test_manager(servers={"default": srv})
 
-        manager._cleanup_engine_groups(srv)
+        manager._cleanup_engine_groups(srv, {id(g_empty)})
         assert len(srv.engine_groups) == 1
         assert srv.engine_groups[0] is g_live
 
@@ -821,7 +823,7 @@ class TestCleanupEngineGroups:
         srv = make_rollout_server(engine_groups=[g1, g2])
         manager = create_test_manager(servers={"default": srv})
 
-        manager._cleanup_engine_groups(srv)
+        manager._cleanup_engine_groups(srv, {id(g1), id(g2)})
         assert len(srv.engine_groups) == 2
 
     def test_stops_health_monitors_for_removed_groups(self):
@@ -833,7 +835,7 @@ class TestCleanupEngineGroups:
         mock_monitor._engine_group = g_empty
         manager._health_monitors.append(mock_monitor)
 
-        manager._cleanup_engine_groups(srv)
+        manager._cleanup_engine_groups(srv, {id(g_empty)})
         mock_monitor.stop.assert_called_once()
         assert mock_monitor not in manager._health_monitors
 
@@ -845,7 +847,7 @@ class TestCleanupEngineGroups:
         manager = create_test_manager(servers={"default": srv})
 
         with patch("ray.util.remove_placement_group") as mock_remove:
-            manager._cleanup_engine_groups(srv)
+            manager._cleanup_engine_groups(srv, {id(g_empty)})
             mock_remove.assert_called_once_with(mock_pg)
 
 
