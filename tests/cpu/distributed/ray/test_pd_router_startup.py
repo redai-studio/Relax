@@ -130,11 +130,25 @@ def _router_args(**changes):
     return make_mock_args(
         sglang_router_ip=None,
         sglang_router_port=3000,
-        use_slime_router=False,
         sglang_router_request_timeout_secs=60,
         router_decode_policy="power_of_two",
         **changes,
     )
+
+
+def test_r3_router_start_rechecks_worker_build_for_new_model(monkeypatch, rollout_module, tmp_path):
+    import sglang_router
+
+    # Driver validation cannot establish what is installed on this Ray worker.
+    # A later model still launches locally although args now holds model 0's IP.
+    monkeypatch.setattr(sglang_router, "__file__", str(tmp_path / "__init__.py"))
+    args = _router_args(use_rollout_routing_replay=True)
+    args.sglang_router_ip = "first-model-router"
+    constructor = Mock()
+    monkeypatch.setattr(rollout_module.multiprocessing, "Process", constructor)
+    with pytest.raises(ValueError, match="return_routed_experts"):
+        rollout_module._start_router(args, force_new=True)
+    constructor.assert_not_called()
 
 
 def test_managed_pd_defers_endpoint_until_owner_starts_router(monkeypatch, rollout_module):
@@ -670,3 +684,46 @@ def test_recovery_retires_pending_replacements_when_next_group_cannot_start(monk
     server.recover()
     assert server.engines == [survivor, pending, partial]
     assert server.num_new_engines == 2
+
+
+@pytest.mark.parametrize("has_survivor", [True, False])
+def test_recovery_continues_if_scale_in_removes_external_group_during_healthcheck(
+    monkeypatch, rollout_module, has_survivor
+):
+    import asyncio
+
+    from conftest import create_test_manager, make_rollout_server
+
+    external = make_engine_group(engines=[make_mock_engine()], is_scaled_out=True)
+    survivors = [make_mock_engine()] if has_survivor else []
+    managed = make_engine_group(engines=[*survivors, None], rank_offset=1)
+    managed.pg = (object(), [0], [0])
+    replacement = make_mock_engine()
+    server = make_rollout_server(engine_groups=[external, managed])
+    manager = create_test_manager(servers={"default": server})
+
+    remove_pg = Mock()
+    monkeypatch.setattr(rollout_module.ray.util, "remove_placement_group", remove_pg)
+
+    def healthcheck():
+        removed, failed = asyncio.run(
+            manager._remove_live_engines(server, [(external, 0)], drain_timeout=0, shutdown_timeout=1, force=True)
+        )
+        assert removed == ["group_0_engine_0"] and not failed
+        return set()
+
+    def start(cursors):
+        managed.all_engines[-1] = replacement
+        managed.num_new_engines = 1
+        return [], cursors
+
+    monkeypatch.setattr(external, "healthcheck_engines", healthcheck)
+    monkeypatch.setattr(managed, "start_engines", start)
+    manager.args.inference_recovery = False
+    manager.rollout_id = 0
+    manager.rollout_engine_lock = Mock()
+    manager.health_monitoring_pause = Mock()
+    manager.recover_rollout_engines("default")
+    assert server.engine_groups == [managed]
+    assert server.engines == [*survivors, replacement]
+    remove_pg.assert_not_called()
