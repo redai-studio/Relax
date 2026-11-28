@@ -3667,7 +3667,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
             f"--advantage-estimator {estimator} supports synchronous colocate training only; "
             "--fully-async and --hybrid are not supported because normalization requires a closed global batch."
         )
-    if not getattr(args, "colocate", False):
+    if not args.colocate:
         raise ValueError(f"--advantage-estimator {estimator} currently requires --colocate.")
     if getattr(args, "context_parallel_size", 1) != 1:
         raise ValueError(f"--advantage-estimator {estimator} currently requires --context-parallel-size 1.")

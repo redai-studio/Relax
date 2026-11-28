@@ -230,7 +230,7 @@ def validate_fsdp_turbo_args(args) -> None:
         problems.append("fsdp_turbo SFT only supports --task-type causal_lm")
     if getattr(args, "loss_type", None) not in ("sft", "policy_loss"):
         problems.append("only --loss-type sft and policy_loss are supported")
-    if not getattr(args, "colocate", False):
+    if not args.colocate:
         problems.append("--colocate is required (fsdp_turbo is colocate-only)")
     if getattr(args, "fully_async", False):
         problems.append("--fully-async is not supported")

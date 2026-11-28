@@ -79,7 +79,7 @@ def _supports_reference_training(args: Any, kinds: frozenset[str]) -> bool:
         return False
     if getattr(args, "fully_async", False) or getattr(args, "hybrid", False):
         return kinds.issubset({"moe", "mm_embedding"})
-    return getattr(args, "colocate", False)
+    return args.colocate
 
 
 def _r3_unsupported_layout(args: Any) -> str | None:
