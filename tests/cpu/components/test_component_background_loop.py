@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, call
 import pytest
 
 from relax.components.background_loop import BackgroundLoopRunner
+from relax.components.recovery import RecoveryGate
 
 
 @pytest.fixture(params=[("actor", "Actor"), ("actor_fwd", "ActorFwd"), ("critic", "Critic")])
@@ -27,8 +28,11 @@ def component(request, monkeypatch):
     obj.role = module_name
     obj.step = 0
     obj.config = Namespace(num_rollout=1, fully_async=True, loss_type="policy_loss", use_health_check=False)
+    obj._recovery = RecoveryGate(obj.config, obj.role)
     obj.healthy = Mock()
     obj.data_system_client = Mock()
+    if module_name == "actor":
+        obj._pending_sft_clear = None
     yield obj
     # Detach while this fixture still owns the process-global lifecycle mock.
     obj.__del__()
@@ -54,6 +58,10 @@ async def test_component_concurrent_failure_preserves_health_policy(
         assert release.wait(5)
         raise error
 
+    component.config.train_backend = "megatron"
+    manager = Mock()
+    manager.get_lora_training_config.remote.return_value = None
+    monkeypatch.setattr("ray.get", lambda value: value)
     method = {"actor": "_execute_training", "actor_fwd": "compute_actor_log_prob", "critic": "train"}[component.role]
     worker = Mock(side_effect=fail)
     setattr(component, method, worker)
@@ -98,6 +106,47 @@ async def test_component_success_preserves_step_heartbeat_and_reset(component):
             partition_id="train_0", task_name="train_actor" if component.role == "actor" else "actor_log_probs"
         )
     assert await component._loop_runner.join(1)
+
+
+@pytest.mark.parametrize("component", [("actor", "Actor")], indirect=True)
+async def test_sft_partition_cleanup_overlaps_the_next_step_and_drains_on_exit(component, monkeypatch):
+    monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "0")
+    component.config = Namespace(
+        loss_type="sft",
+        train_backend="megatron",
+        sft_async_prepack=True,
+        fully_async=False,
+        hybrid=False,
+        colocate=False,
+        num_rollout=2,
+        use_health_check=False,
+    )
+    clear_started = threading.Event()
+    release_clear = threading.Event()
+    cleared = []
+
+    async def clear_partition(partition_id):
+        if partition_id == "sft_0":
+            clear_started.set()
+            assert await asyncio.to_thread(release_clear.wait, 5)
+        cleared.append(partition_id)
+
+    def train():
+        if component.step == 1:
+            assert clear_started.wait(5)
+            assert cleared == []
+            release_clear.set()
+        return True
+
+    component.data_system_client.async_clear_partition = clear_partition
+    component._execute_training = train
+
+    try:
+        await asyncio.wait_for(component.run(), 10)
+        assert cleared == ["sft_0", "sft_1"]
+        assert component.step == 2
+    finally:
+        release_clear.set()
 
 
 @pytest.mark.parametrize("joins", [[True], [False, True], [False, False]])
@@ -197,16 +246,24 @@ async def test_actor_weight_initialization_keeps_event_loop_responsive(component
         if fails:
             raise failure
 
+    component.config.train_backend = "megatron"
+    manager = Mock()
+    manager.get_lora_training_config.remote.return_value = None
+    monkeypatch.setattr("ray.get", lambda value: value)
     method = {
         "manager": "set_rollout_manager",
         "initial_sync": "update_weights",
-        "async_sync": "update_weights_fully_async",
+        "async_sync": "wait_for_maintenance",
     }[phase]
-    getattr(component.actor_model, method).side_effect = blocked
+    if phase == "async_sync":
+        component._recovery = Mock()
+        component._recovery.wait_for_maintenance.side_effect = blocked
+    else:
+        getattr(component.actor_model, method).side_effect = blocked
     if phase == "async_sync":
         task = asyncio.create_task(component.update_weights_fully_async(rollout_only=True, recovery_token=token))
     else:
-        task = asyncio.create_task(component.set_rollout_manager("manager"))
+        task = asyncio.create_task(component.set_rollout_manager(manager))
     try:
         async with asyncio.timeout(2):
             while not entered.is_set():
@@ -222,8 +279,8 @@ async def test_actor_weight_initialization_keeps_event_loop_responsive(component
     assert result is (failure if fails else None)
     if phase == "async_sync":
         receipt.assert_called_once_with(component, token, "actor_send", "failed" if fails else "succeeded")
-        component.actor_model.update_weights_fully_async.assert_called_once_with(
-            0, rollout_only=True, actor_fwd_only=False
+        component.actor_model.async_inference_call.assert_called_once_with(
+            "update_weights_fully_async", 0, rollout_only=True, actor_fwd_only=False
         )
     elif phase == "manager" and fails:
         component.actor_model.update_weights.assert_not_called()

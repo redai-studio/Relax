@@ -307,6 +307,8 @@ def native_write(published, monkeypatch):
         rollout_replay_refs={"moe": ref.to_dict()},
     )
     args = SimpleNamespace(
+        custom_convert_samples_to_train_data_path=None,
+        use_rollout_indexer_replay=False,
         custom_reward_post_process_path=None,
         reward_key=None,
         rewards_normalization=False,
@@ -314,6 +316,7 @@ def native_write(published, monkeypatch):
         multimodal_keys=None,
         use_opd=False,
         debug_train_only=False,
+        save_debug_rollout_data=None,
     )
     return args, sample, manager.register_producer({"moe"})
 
@@ -815,6 +818,10 @@ def test_reference_prefetches_next_microbatch_without_blocking_cached_layers(pub
     monkeypatch.setattr(store, "_read_layers_into", gated_read)
     try:
         groups[0][0].read()
+        # A layer can become ready before its prefetch window finishes. Wait
+        # for this window so the next read can cache every remaining layer
+        # and schedule the next microbatch, independent of worker timing.
+        cache._read_ahead.pending.future.result(timeout=2)
         groups[0][1].read()
         assert started.wait(2), "Next-microbatch prefetch did not start"
         assert len(cache._read_ahead.pending.sources) == 5
