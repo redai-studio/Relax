@@ -109,7 +109,7 @@ def default_reference_r3(args: Any) -> bool:
         in {"relax.engine.rollout.sglang_rollout.generate_rollout", "relax.agentic.rollout.generate_rollout"}
         and not getattr(args, "custom_generate_function_path", None)
         and not getattr(args, "custom_convert_samples_to_train_data_path", None)
-        and (getattr(args, "rollout_external", False) or getattr(args, "sglang_pp_size", 1) == 1)
+        and (args.rollout_external or getattr(args, "sglang_pp_size", 1) == 1)
     )
 
 

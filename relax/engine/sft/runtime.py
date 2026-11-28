@@ -197,7 +197,7 @@ def should_skip_sft_weight_management(
         and not getattr(args, "offload_train", False)
         and not with_ref
         and not with_opd_teacher
-        and not getattr(args, "keep_old_actor", False)
+        and not args.keep_old_actor
     )
 
 
