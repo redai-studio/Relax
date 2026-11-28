@@ -3678,9 +3678,9 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
         )
 
     kl_coef = getattr(args, "kl_coef", 0.0)
-    kl_loss_coef = getattr(args, "kl_loss_coef", 0.0)
-    kl_loss_type = getattr(args, "kl_loss_type", "k1")
-    use_kl_loss = getattr(args, "use_kl_loss", False)
+    kl_loss_coef = args.kl_loss_coef
+    kl_loss_type = args.kl_loss_type
+    use_kl_loss = args.use_kl_loss
 
     if estimator == "reinforce_plus_plus":
         if kl_coef <= 0:
@@ -3794,7 +3794,7 @@ def validate_kl_coefficients(args: argparse.Namespace) -> None:
 def _normalize_sync_ppo_kl_args(args) -> bool:
     """Disable KL options that have no ref-logprob producer in sync PPO."""
     is_sync_ppo = getattr(args, "use_critic", False) and not args.fully_async and not args.hybrid
-    if not is_sync_ppo or (not getattr(args, "use_kl_loss", False) and getattr(args, "kl_coef", 0.0) == 0):
+    if not is_sync_ppo or (not args.use_kl_loss and getattr(args, "kl_coef", 0.0) == 0):
         return False
 
     args.use_kl_loss = False
