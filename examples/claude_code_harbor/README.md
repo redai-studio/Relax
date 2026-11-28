@@ -145,7 +145,7 @@ bash scripts/entrypoint/ray-job.sh \
 
 ### 可选的 Prefill Mooncake L3
 
-设置 `MOONCAKE_L3_CONFIG=/path/to/mooncake-store.json` 后，启动脚本才会启用 L3。第一阶段仅支持上述全异步 2P6D、全量 DCS 权重同步 recipe；Decode 继续使用现有 L1/L2 HiCache。先部署独立的 Mooncake Master、metadata service 和有内存配额的 Store provider，再按 `scripts/mooncake-l3.example.json` 填写实际地址及 RDMA 配置。P 客户端的 `global_segment_size` 固定为 0，provider 内存不能从现有 P 节点 cgroup 余量直接扣取。
+L3 默认关闭。显式设置 `ENABLE_MOONCAKE_L3=1` 和 `MOONCAKE_L3_CONFIG=/path/to/mooncake-store.json` 后，启动脚本才会启用 L3。第一阶段仅支持上述全异步 2P6D、全量 DCS 权重同步 recipe；Decode 继续使用现有 L1/L2 HiCache。先部署独立的 Mooncake Master、metadata service 和有内存配额的 Store provider，再按 `scripts/mooncake-l3.example.json` 填写实际地址及 RDMA 配置。P 客户端的 `global_segment_size` 固定为 0，provider 内存不能从现有 P 节点 cgroup 余量直接扣取。
 
 每次提交生成独立配置和权限为 0600 的管理员密钥，保存在共享仓库的 `tmp/mooncake-l3/<submission-id>/` 下。Ray worker 只传递密钥文件路径；所有节点必须能读取同一共享路径。启用 L3 时，P 的 DCS 和引擎控制请求携带该密钥。
 

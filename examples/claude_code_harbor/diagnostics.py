@@ -593,3 +593,256 @@ def archive(error: BaseException | None = None) -> Path | None:
             # Warning filters may promote warnings to exceptions. Preserve the caller's error even then.
             pass
         return None
+
+
+# NoCapture metadata-only retention. Deliberately does not call archive(), whose
+# broader artifact allowlist contains Session payloads and transcripts.
+_NO_CAPTURE_READ_CAP = 65536
+_NO_CAPTURE_TEXT_CAP = 2048
+_NO_CAPTURE_TOTAL_CAP = 16384
+_NO_CAPTURE_REVISION = "harbor-no-capture-metadata-v1"
+
+
+def _no_capture_local_root() -> Path | None:
+    cache = os.environ.get("HARBOR_SIF_CACHE_ROOT", "")
+    job = os.environ.get("RAY_JOB_ID", "")
+    if not cache or not job:
+        return None
+    cache_path = Path(cache)
+    # Never consult the shared HARBOR_TASK_ROOT or an arbitrary shared override.
+    if not cache_path.is_absolute() or not (
+        cache_path.is_relative_to("/data/temp") or cache_path.is_relative_to("/tmp")
+    ):
+        return None
+    top_fd = os.open("/", _DIR_FLAGS)
+    try:
+        with _directory(top_fd, cache_path.parts[1:]) as cache_fd:
+            policy_fd = os.open("diagnostics.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cache_fd)
+            try:
+                info = os.fstat(policy_fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                    return None
+                raw = os.read(policy_fd, 16385)
+            finally:
+                os.close(policy_fd)
+    finally:
+        os.close(top_fd)
+    if len(raw) > 16384:
+        return None
+    policy = json.loads(raw)
+    if not isinstance(policy, dict) or set(policy) != {"root", "job_id", "enabled"}:
+        return None
+    if policy["enabled"] is not True or policy["job_id"] != job:
+        return None
+    root = Path(policy["root"])
+    if not root.is_absolute() or not root.is_relative_to("/tmp") or ".." in root.parts or root == Path("/tmp"):
+        return None
+    return root
+
+
+def _no_capture_error_text(value: str) -> str:
+    # Only protocol error fields or explicitly marked stderr error lines enter
+    # here. Result/body/content/transcript fields never do.
+    text = _redact_text(value)
+    for key in ("RELAX_SESSION_ID", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        secret = os.environ.get(key)
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"(?i)(\btoken[\"']?\s*[:=]\s*)[^\s,;}]+", r"\1[REDACTED]", text)
+    text = re.sub(r"https?://[^\s<>\"']+", "[URL_REDACTED]", text)
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]+", "[REDACTED]", text)
+    text = re.sub(
+        r"(?is)[\"']?\b(?:request[ _-]?body|response[ _-]?body|body|payload|messages|prompt|"
+        r"input|inputs|input_ids|token_ids|content|context|system_prompt)[\"']?\s*[:=].*",
+        "[BODY_OMITTED]",
+        text,
+    )
+    return text.encode("utf-8")[:_NO_CAPTURE_TEXT_CAP].decode("utf-8", "ignore")
+
+
+def archive_no_capture(task_slug: str, mode: str) -> Path | None:
+    """Write at most 16 KiB of local, private failure metadata; never raise.
+
+    Called only immediately before the existing NoCapture RuntimeError, whose
+    command exits nonzero. CLI exit status is separate and may itself be zero.
+    """
+    try:
+        import hashlib
+
+        root = _no_capture_local_root()
+        if root is None:
+            return None
+        session = os.environ.get("RELAX_SESSION_ID", "")
+        if not session:
+            return None
+        source = Path(os.environ["RELAX_SESSION_IO_DIR"])
+        source_fd = os.open(source, _DIR_FLAGS)
+        report: dict[str, Any] = {
+            "schema_version": 1,
+            "kind": "harbor_no_capture",
+            "diagnostic_revision": _NO_CAPTURE_REVISION,
+            "timestamp": _now(),
+            "pid": os.getpid(),
+            "session_sha256": hashlib.sha256(session.encode()).hexdigest(),
+            "group_sha256": hashlib.sha256(os.environ.get("RELAX_GROUP_ID", "").encode()).hexdigest(),
+            "ray_job_id": os.environ.get("RAY_JOB_ID"),
+            "task_slug": task_slug if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task_slug) else None,
+            "mode": mode if mode in {"train", "eval"} else None,
+            "command_exit_expected": 1,
+            "cli_exit_code": None,
+            "files": [],
+            "cli_terminal": [],
+            "readable_errors": [],
+            "proxy_lifecycle": [],
+            "payloads_archived": False,
+        }
+        try:
+            cli, ci = _read(source_fd, f"{_TRIAL}/agent/claude-exit-code.txt", 128)
+            report["files"].append(ci)
+            if ci.get("status") == "read" and not ci.get("truncated") and re.fullmatch(rb"\s*-?\d+\s*", cli):
+                report["cli_exit_code"] = int(cli)
+            text_budget = _NO_CAPTURE_TEXT_CAP
+            paths = [
+                f"{_TRIAL}/agent/claude-code.txt",
+                f"{_TRIAL}/agent/claude-code.stderr",
+                f"{_TRIAL}/agent/claude-code-stderr.txt",
+                "proxy-errors.jsonl",
+                "proxy-requests.jsonl",
+            ]
+            for relative in paths:
+                data, entry = _read(source_fd, relative, _NO_CAPTURE_READ_CAP, tail=True)
+                if entry.get("status") != "read":
+                    report["files"].append(entry)
+                    continue
+                entry["retained_bytes"] = 0
+                entry["read_bytes"] = len(data)
+                entry["sha256_of_bounded_read"] = hashlib.sha256(data).hexdigest()
+                report["files"].append(entry)
+                text = data.decode("utf-8", "replace")
+                values = []
+                try:
+                    obj = json.loads(text)
+                    values = obj if isinstance(obj, list) else [obj]
+                except ValueError:
+                    for line in text.splitlines():
+                        try:
+                            values.append(json.loads(line))
+                        except ValueError:
+                            # A merged stderr write can precede the JSON writer's
+                            # newline. Accept only a complete JSON prefix; any
+                            # trailing text still needs the strict error prefix.
+                            try:
+                                decoded, consumed = json.JSONDecoder().raw_decode(line)
+                                values.append(decoded)
+                                line = line[consumed:].lstrip()
+                            except ValueError:
+                                pass
+                            # Harbor 0.24 merges stderr into this one known stream
+                            # with --print 2>&1 | tee claude-code.txt. Only strict
+                            # error prefixes are retained; unknown text is hashed.
+                            if ("stderr" in relative or relative == f"{_TRIAL}/agent/claude-code.txt") and re.match(
+                                r"^\s*(?:ERROR\b|\[error\]|Error:|[A-Za-z_]+Error:)", line
+                            ):
+                                safe = (
+                                    _no_capture_error_text(line)
+                                    .encode("utf-8")[:text_budget]
+                                    .decode("utf-8", "ignore")
+                                )
+                                if safe:
+                                    report["readable_errors"].append({"source": relative, "text": safe})
+                                    text_budget -= len(safe.encode("utf-8"))
+                for obj in values:
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("type") == "result":
+                        terminal = {}
+                        for key in ("type", "subtype", "is_error", "num_turns", "duration_ms", "duration_api_ms"):
+                            value = obj.get(key)
+                            if (
+                                value is None
+                                or isinstance(value, (bool, int, float))
+                                or (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", value))
+                            ):
+                                terminal[key] = value
+                        report["cli_terminal"].append(terminal)
+                        if obj.get("is_error") is True:
+                            raw_errors = obj.get("errors", [])
+                            if isinstance(raw_errors, str):
+                                raw_errors = [raw_errors]
+                            if isinstance(raw_errors, list):
+                                for value in raw_errors[:4]:
+                                    if isinstance(value, str) and text_budget > 0:
+                                        safe = (
+                                            _no_capture_error_text(value)
+                                            .encode("utf-8")[:text_budget]
+                                            .decode("utf-8", "ignore")
+                                        )
+                                        report["readable_errors"].append({"source": relative, "text": safe})
+                                        text_budget -= len(safe.encode("utf-8"))
+                    elif obj.get("type") == "error" and relative == f"{_TRIAL}/agent/claude-code.txt":
+                        error = obj.get("error")
+                        if isinstance(error, dict):
+                            error_type = error.get("type")
+                            if isinstance(error_type, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", error_type):
+                                report["cli_terminal"].append({"type": "error", "error_type": error_type})
+                            message = error.get("message")
+                        else:
+                            message = obj.get("message") if not isinstance(error, str) else error
+                        if isinstance(message, str) and text_budget > 0:
+                            safe = (
+                                _no_capture_error_text(message).encode("utf-8")[:text_budget].decode("utf-8", "ignore")
+                            )
+                            report["readable_errors"].append({"source": relative, "text": safe})
+                            text_budget -= len(safe.encode("utf-8"))
+                    elif relative.startswith("proxy-"):
+                        item = {}
+                        for key in (
+                            "request_seq",
+                            "phase",
+                            "status",
+                            "error_type",
+                            "operation",
+                            "capture_committed",
+                            "elapsed_ms",
+                        ):
+                            value = obj.get(key)
+                            if (
+                                isinstance(value, (bool, int, float))
+                                or value is None
+                                or (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value))
+                            ):
+                                item[key] = value
+                        report["proxy_lifecycle"].append(item)
+                report["cli_terminal"] = report["cli_terminal"][-8:]
+                report["proxy_lifecycle"] = report["proxy_lifecycle"][-24:]
+        finally:
+            os.close(source_fd)
+        root_fd = os.open("/", _DIR_FLAGS)
+        try:
+            with _directory(root_fd, root.parts[1:]) as destination_fd:
+                info = os.fstat(destination_fd)
+                if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                    return None
+                name = "nocapture-" + report["session_sha256"] + ".json"
+                encoded = (json.dumps(report, ensure_ascii=False, allow_nan=False) + "\n").encode()
+                if len(encoded) > _NO_CAPTURE_TOTAL_CAP:
+                    report["proxy_lifecycle"] = []
+                    encoded = (json.dumps(report, ensure_ascii=False, allow_nan=False) + "\n").encode()
+                if len(encoded) > _NO_CAPTURE_TOTAL_CAP:
+                    return None
+                # Exclusive creation makes each completed failure receipt immutable.
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=destination_fd)
+                try:
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(encoded)
+                except BaseException:
+                    try:
+                        os.unlink(name, dir_fd=destination_fd)
+                    except OSError:
+                        pass
+                    raise
+        finally:
+            os.close(root_fd)
+        return root / name
+    except BaseException:
+        return None

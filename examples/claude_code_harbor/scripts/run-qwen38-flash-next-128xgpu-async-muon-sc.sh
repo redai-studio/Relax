@@ -10,6 +10,8 @@
 #       examples/claude_code_harbor/scripts/run-qwen38-flash-next-128xgpu-async-muon-sc.sh
 #
 # Defaults: 64 prompt groups x 8 Sessions = 512 logical samples per update.
+# L3 is disabled by default. Enable it explicitly with ENABLE_MOONCAKE_L3=1
+# and MOONCAKE_L3_CONFIG=/path/to/mooncake-store.json.
 # Context length comes from the existing Harbor config.yaml (131072 tokens).
 # Set NUM_ROLLOUT=2 for initial end-to-end validation. Checkpoints use a stable EXP_NAME.
 
@@ -65,8 +67,10 @@ PY
 (( MAX_CONTEXT_TOKENS > MAX_OUTPUT_TOKENS && MAX_OUTPUT_TOKENS > 0 ))
 now="$(date +%Y%m%d-%H%M%S)"
 SUBMISSION_ID="${RELAX_SUBMISSION_ID:-${EXP_NAME}-${now}-${BASHPID}}"
+ENABLE_MOONCAKE_L3="${ENABLE_MOONCAKE_L3:-0}"
 SGLANG_CONFIG="${SCRIPT_DIR}/pd-hicache-cpu-2p6d-tp8.yaml"
-if [[ -n "${MOONCAKE_L3_CONFIG:-}" ]]; then
+if [[ "${ENABLE_MOONCAKE_L3}" == "1" ]]; then
+    : "${MOONCAKE_L3_CONFIG:?Set MOONCAKE_L3_CONFIG when enabling L3}"
     L3_RUN_DIR="${EXAMPLE_DIR}/tmp/mooncake-l3/${SUBMISSION_ID}"
     export RELAX_HICACHE_ADMIN_KEY_FILE="${L3_RUN_DIR}/admin.key"
     SGLANG_CONFIG="${L3_RUN_DIR}/pd.yaml"
@@ -76,6 +80,8 @@ if [[ -n "${MOONCAKE_L3_CONFIG:-}" ]]; then
         --namespace "${SUBMISSION_ID}" \
         --output "${SGLANG_CONFIG}" \
         --admin-key-file "${RELAX_HICACHE_ADMIN_KEY_FILE}"
+else
+    unset MOONCAKE_L3_CONFIG RELAX_HICACHE_ADMIN_KEY_FILE
 fi
 printf -v AGENT_COMMAND '%q -m examples.claude_code_harbor.agent' "${HARBOR_PYTHON}"
 
@@ -99,6 +105,19 @@ export NCCL_NVLS_ENABLE=0
 export SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM=0
 export SGLANG_RETURN_ORIGINAL_LOGPROB=0
 export SGLANG_QSA_DETERMINISTIC_TOPK="${SGLANG_QSA_DETERMINISTIC_TOPK:-1}"
+# Numerical alignment measured on the current Qwen3.8 runtime.
+export RELAX_QWEN38_GDN_BF16_EXP="${RELAX_QWEN38_GDN_BF16_EXP:-1}"
+export RELAX_QWEN38_FP32_ROUTER="${RELAX_QWEN38_FP32_ROUTER:-1}"
+export RELAX_GDN_PREFILL_FP32_PRODUCT="${RELAX_GDN_PREFILL_FP32_PRODUCT:-1}"
+export RELAX_GDN_NORM_BF16_ROUND="${RELAX_GDN_NORM_BF16_ROUND:-1}"
+export RELAX_HC_MCORE_PRECISION="${RELAX_HC_MCORE_PRECISION:-1}"
+export RELAX_HC_MCORE_PRECISION_SCOPE="${RELAX_HC_MCORE_PRECISION_SCOPE:-both}"
+export SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE="${SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE:-1}"
+# Keep the former, differently rounded experimental paths disabled.
+export RELAX_GDN_MATCH_TRAINING_CONV=0
+export RELAX_HC_MATCH_TRAINING=0
+export RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT=0
+export RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT=0
 unset MC_FORCE_TCP
 RUNTIME_ENV_JSON="$(python3 - <<'PY'
 import json
@@ -107,6 +126,9 @@ import os
 runtime = json.loads(os.environ["RUNTIME_ENV_JSON"])
 env = runtime.setdefault("env_vars", {})
 env.pop("MC_FORCE_TCP", None)
+env.pop("RELAX_HICACHE_ADMIN_KEY_FILE", None)
+if not os.environ.get("MOONCAKE_L3_CONFIG"):
+    env.pop("MOONCAKE_L3_CONFIG", None)
 env.update(
     # Disable Ray task-state telemetry only for this experiment's new processes.
     RAY_task_events_report_interval_ms="0",
@@ -122,12 +144,20 @@ for name in (
     "NCCL_P2P_PXN_LEVEL", "NCCL_NVLS_ENABLE",
     "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM", "SGLANG_RETURN_ORIGINAL_LOGPROB",
     "SGLANG_QSA_DETERMINISTIC_TOPK",
+    "SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE",
+    "RELAX_GDN_PREFILL_FP32_PRODUCT", "RELAX_GDN_NORM_BF16_ROUND",
+    "RELAX_HC_MCORE_PRECISION", "RELAX_HC_MCORE_PRECISION_SCOPE",
+    "RELAX_GDN_MATCH_TRAINING_CONV", "RELAX_HC_MATCH_TRAINING",
+    "RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT", "RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT",
 ):
     env[name] = os.environ[name]
 env.update((name, value) for name, value in os.environ.items() if name.startswith("RELAX_QWEN38_"))
 if os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE"):
     env["RELAX_HICACHE_ADMIN_KEY_FILE"] = os.environ["RELAX_HICACHE_ADMIN_KEY_FILE"]
-forwarded = [name for name in env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",") if name and name != "MC_FORCE_TCP"]
+disabled = {"MC_FORCE_TCP"}
+if not os.environ.get("MOONCAKE_L3_CONFIG"):
+    disabled.update({"MOONCAKE_L3_CONFIG", "RELAX_HICACHE_ADMIN_KEY_FILE"})
+forwarded = [name for name in env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",") if name and name not in disabled]
 env["RELAX_PROPAGATE_ENV_VARS"] = ",".join(dict.fromkeys([*forwarded, *env]))
 print(json.dumps(runtime))
 PY
@@ -287,6 +317,8 @@ SGLANG_ARGS=(
     --sglang-dp-size 2
     --sglang-ep-size 8
     --sglang-kv-cache-dtype fp8_e4m3
+    --sglang-linear-attn-prefill-backend triton
+    --sglang-moe-runner-backend triton
     --sglang-mem-fraction-static 0.78
     --sglang-context-length "${MAX_CONTEXT_TOKENS}"
     --sglang-max-running-requests 128
@@ -298,7 +330,10 @@ SGLANG_ARGS=(
     --sglang-enable-session-radix-cache
     --sglang-radix-eviction-policy priority
     --sglang-router-policy consistent_hashing
-    --sglang-router-prefill-policy consistent_hashing
+    --sglang-router-prefill-policy cache_aware
+    --sglang-router-cache-threshold 0.3 \
+    --sglang-router-balance-abs-threshold 10 \
+    --sglang-router-balance-rel-threshold 1.2 \
     --sglang-router-decode-policy session_least_load
     --sglang-router-health-check-timeout-secs 360
 )

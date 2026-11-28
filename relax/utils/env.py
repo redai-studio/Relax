@@ -388,6 +388,18 @@ class Envs(metaclass=_EnvsMeta):
     # Rollout-only NAME=VALUE pairs; NPU/CANN performance knobs can hang FSDP backward in training actors.
     RELAX_ROLLOUT_EXTRA_ENV_VARS = EnvProperty("RELAX_ROLLOUT_EXTRA_ENV_VARS", str, "")
 
+    # Model numerical alignment; enabled only by an explicit recipe.
+    RELAX_QWEN38_GDN_BF16_EXP = EnvProperty("RELAX_QWEN38_GDN_BF16_EXP", bool, False)
+    RELAX_QWEN38_FP32_ROUTER = EnvProperty("RELAX_QWEN38_FP32_ROUTER", bool, False)
+    RELAX_GDN_PREFILL_FP32_PRODUCT = EnvProperty("RELAX_GDN_PREFILL_FP32_PRODUCT", bool, False)
+    RELAX_GDN_NORM_BF16_ROUND = EnvProperty("RELAX_GDN_NORM_BF16_ROUND", bool, False)
+    RELAX_HC_MCORE_PRECISION = EnvProperty("RELAX_HC_MCORE_PRECISION", bool, False)
+    RELAX_HC_MCORE_PRECISION_SCOPE = EnvProperty("RELAX_HC_MCORE_PRECISION_SCOPE", str, "both")
+    RELAX_GDN_MATCH_TRAINING_CONV = EnvProperty("RELAX_GDN_MATCH_TRAINING_CONV", bool, False)
+    RELAX_HC_MATCH_TRAINING = EnvProperty("RELAX_HC_MATCH_TRAINING", bool, False)
+    RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT = EnvProperty("RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT", bool, False)
+    RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT = EnvProperty("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT", bool, False)
+
     # ------------- Env validation -------------
     RELAX_STRICT_ENV = EnvProperty("RELAX_STRICT_ENV", bool, False)
     RELAX_EXTRA_ENV_ALLOWLIST = EnvProperty("RELAX_EXTRA_ENV_ALLOWLIST", str, "")

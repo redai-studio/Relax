@@ -244,104 +244,6 @@ index 85ba16c8..fb0916e2 100644
          num_warps=4,
      )
      return out
-diff --git a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
-index 9449a3a4..ebf26f3f 100644
---- a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
-+++ b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
-@@ -4,6 +4,7 @@
- # Adapted from https://github.com/Dao-AILab/causal-conv1d/blob/main/causal_conv1d/causal_conv1d_interface.py
- # and https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
- 
-+import os
- from typing import List, Optional, Union
- 
- import torch
-@@ -48,6 +49,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
-     HAS_BIAS: tl.constexpr,
-     KERNEL_WIDTH: tl.constexpr,
-     SILU_ACTIVATION: tl.constexpr,
-+    MATCH_TRAINING_CONV: tl.constexpr,
-     HAS_INITIAL_STATES: tl.constexpr,
-     HAS_CACHE: tl.constexpr,
-     IS_CONTINUOUS_BATCHING: tl.constexpr,
-@@ -363,7 +365,10 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
-                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                     matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
- 
--            acc += matrix_x * matrix_w  # [BLOCK_N]
-+            if MATCH_TRAINING_CONV:
-+                acc += matrix_x.to(tl.float32) * matrix_w.to(tl.float32)
-+            else:
-+                acc += matrix_x * matrix_w  # [BLOCK_N]
- 
-         if KERNEL_WIDTH == 2:
-             col0 = matrix_x
-@@ -375,6 +380,8 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
-             col1 = col2
-             col2 = matrix_x
- 
-+        if MATCH_TRAINING_CONV:
-+            acc = acc.to(x_ptr.dtype.element_ty).to(tl.float32)
-         if SILU_ACTIVATION:
-             acc = acc / (1 + tl.exp(-acc))
-         mask_1d = (idx_token < segment_len) & (
-@@ -554,6 +561,7 @@ def causal_conv1d_fn(
-         HAS_BIAS=bias is not None,
-         KERNEL_WIDTH=width,
-         SILU_ACTIVATION=activation in ["silu", "swish"],
-+        MATCH_TRAINING_CONV=os.environ.get("RELAX_GDN_MATCH_TRAINING_CONV", "0") == "1",
-         HAS_INITIAL_STATES=has_initial_state is not None,
-         HAS_CACHE=conv_states is not None,
-         IS_CONTINUOUS_BATCHING=cache_indices is not None,
-@@ -634,6 +642,7 @@ def _causal_conv1d_update_kernel(
-     HAS_BIAS: tl.constexpr,
-     KERNEL_WIDTH: tl.constexpr,
-     SILU_ACTIVATION: tl.constexpr,
-+    MATCH_TRAINING_CONV: tl.constexpr,
-     IS_CONTINUOUS_BATCHING: tl.constexpr,
-     IS_SPEC_DECODING: tl.constexpr,
-     NP2_STATELEN: tl.constexpr,
-@@ -887,7 +896,10 @@ def _causal_conv1d_update_kernel(
-                             mask=mask_w,
-                         )
- 
--                acc += matrix_x * matrix_w
-+                if MATCH_TRAINING_CONV:
-+                    acc += matrix_x.to(tl.float32) * matrix_w.to(tl.float32)
-+                else:
-+                    acc += matrix_x * matrix_w
- 
-                 # move to parent for next iteration
-                 if _idx_token > 0:
-@@ -944,7 +956,10 @@ def _causal_conv1d_update_kernel(
-                         x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                         matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
- 
--                acc += matrix_x * matrix_w  # [BLOCK_N]
-+                if MATCH_TRAINING_CONV:
-+                    acc += matrix_x.to(tl.float32) * matrix_w.to(tl.float32)
-+                else:
-+                    acc += matrix_x * matrix_w  # [BLOCK_N]
- 
-             if KERNEL_WIDTH == 2:
-                 col0 = matrix_x
-@@ -972,6 +987,8 @@ def _causal_conv1d_update_kernel(
-                 if KERNEL_WIDTH >= 4:
-                     tl.store(base_ptr + 2 * stride_inter_win, col2, mask=mask_w)
- 
-+        if MATCH_TRAINING_CONV:
-+            acc = acc.to(x_ptr.dtype.element_ty).to(tl.float32)
-         if SILU_ACTIVATION:
-             acc = acc / (1 + tl.exp(-acc))
-         mask_1d = (idx_token < seqlen) & (
-@@ -1195,6 +1212,7 @@ def causal_conv1d_update(
-         HAS_BIAS=bias is not None,
-         KERNEL_WIDTH=width,
-         SILU_ACTIVATION=activation in ["silu", "swish"],
-+        MATCH_TRAINING_CONV=os.environ.get("RELAX_GDN_MATCH_TRAINING_CONV", "0") == "1",
-         IS_CONTINUOUS_BATCHING=conv_state_indices is not None,
-         IS_SPEC_DECODING=num_accept_tokens is not None,
-         NP2_STATELEN=np2_statelen,
 diff --git a/python/sglang/multimodal_gen/configs/pipeline_configs/qwen_image.py b/python/sglang/multimodal_gen/configs/pipeline_configs/qwen_image.py
 index c99622e3..72cd96a1 100644
 --- a/python/sglang/multimodal_gen/configs/pipeline_configs/qwen_image.py
@@ -2819,108 +2721,6 @@ index bf6c1e8f..dd78f504 100644
          get_parallel().attn_tp_group.all_gather_into_tensor(
              output, scattered_local_tokens
          )
-diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
-index cac970b0..c7f67729 100644
---- a/python/sglang/srt/layers/hyperconnection.py
-+++ b/python/sglang/srt/layers/hyperconnection.py
-@@ -1,3 +1,4 @@
-+import os
- from typing import Optional
- 
- import msgspec
-@@ -160,6 +161,7 @@ class GatedResidual(HyperConnectionBase):
-                 and lowrank % 8 == 0
-             )
-             self._mix_up_weight_padded = None
-+            self.input_mix_weight_up.weight.weight_loader = self._load_mix_up_weight
- 
-         if use_combine:
-             self.block_inject_weight = nn.Linear(
-@@ -194,10 +196,12 @@ class GatedResidual(HyperConnectionBase):
-             input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
-             input_mix_weight = torch.sigmoid(input_mix_weight)
-             input_mix_weight = input_mix_weight.unflatten(-1, (hc, hs))
--            output = (
--                input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))
--            ).mean(dim=-2)
--            return output
-+            product = input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))
-+            if self._match_training:
-+                # Batch-invariant mean reduces BF16 values in BF16. Native Torch
-+                # accumulates in FP32 and rounds only the final average.
-+                return product.float().mean(dim=-2).to(product.dtype)
-+            return product.mean(dim=-2)
- 
-         def _combine_compute(
-             block_output: torch.Tensor,
-@@ -216,8 +220,36 @@ class GatedResidual(HyperConnectionBase):
-             )
-             return (R + injection).flatten(-2)
- 
--        self._mix_compute = torch.compile(_mix_compute)
--        self._combine_compute = torch.compile(_combine_compute)
-+        # AutoModel eager HC has BF16 rounding at each operator boundary.
-+        # Fused/compiled inference kernels retain FP32 intermediates instead.
-+        self._match_training = os.environ.get("RELAX_HC_MATCH_TRAINING") == "1"
-+        if self._match_training:
-+            self._mix_compute = _mix_compute
-+            self._combine_compute = _combine_compute
-+        else:
-+            self._mix_compute = torch.compile(_mix_compute)
-+            self._combine_compute = torch.compile(_combine_compute)
-+
-+    def finalize_mix_weights(self) -> None:
-+        # Allocate during model loading, before memory-saver enrollment and
-+        # graph capture. Reloads must refresh the storage captured by graphs.
-+        if not getattr(self, "_jit_mix_ok", False) or self._match_training:
-+            return
-+        from sglang.kernels.ops.elementwise.hc_mix import permute_pad_up_weight
-+
-+        updated = permute_pad_up_weight(self.input_mix_weight_up.weight, self.hc_count)
-+        if self._mix_up_weight_padded is None:
-+            self._mix_up_weight_padded = updated
-+        else:
-+            self._mix_up_weight_padded.copy_(updated)
-+
-+    def _load_mix_up_weight(
-+        self, param: torch.Tensor, loaded_weight: torch.Tensor
-+    ) -> None:
-+        assert param.shape == loaded_weight.shape
-+        param.data.copy_(loaded_weight)
-+        if self._mix_up_weight_padded is not None:
-+            self.finalize_mix_weights()
- 
-     def mix(self, hyper_input: torch.Tensor):
-         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
-@@ -234,7 +266,8 @@ class GatedResidual(HyperConnectionBase):
-                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
-             ).flatten(-2)
-         if (
--            self._jit_mix_ok
-+            not self._match_training
-+            and self._jit_mix_ok
-             and hyper_input_normed.is_cuda
-             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
-             and hyper_input_normed.shape[0] <= 24
-@@ -255,7 +288,7 @@ class GatedResidual(HyperConnectionBase):
-                 self.hc_count,
-                 self.hidden_size,
-             ).to(self.params_dtype)
--        elif fused_hc_mix_supported(
-+        elif not self._match_training and fused_hc_mix_supported(
-             hyper_input_normed,
-             self.input_mix_weight_down.weight,
-             self.input_mix_weight_up.weight,
-@@ -285,7 +318,8 @@ class GatedResidual(HyperConnectionBase):
-             return hyper_input.to(self.params_dtype)
- 
-         if (
--            self._jit_combine_ok
-+            not self._match_training
-+            and self._jit_combine_ok
-             and block_output.is_cuda
-             and block_output.dtype in (torch.bfloat16, torch.float16)
-             and hyper_input.dtype == block_output.dtype
 diff --git a/python/sglang/srt/layers/linear.py b/python/sglang/srt/layers/linear.py
 index 4504bbcb..3e9fa0c8 100644
 --- a/python/sglang/srt/layers/linear.py
@@ -5961,78 +5761,6 @@ index c4230279..8a0fb63a 100644
  
      def position_embeddings(
          self,
-diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
-index 8755df79..571e41e3 100644
---- a/python/sglang/srt/models/qwen2_moe.py
-+++ b/python/sglang/srt/models/qwen2_moe.py
-@@ -19,6 +19,7 @@
- """Inference-only Qwen2MoE model compatible with HuggingFace weights."""
- 
- import logging
-+import os
- from contextlib import nullcontext
- from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
- 
-@@ -250,7 +251,12 @@ class Qwen2MoeMLP(nn.Module):
-         if self._enable_silu_fp4_quant_fusion and not isinstance(gate_up, tuple):
-             x, _ = self.down_proj(self._silu_fp4_quant_fused(gate_up))
-             return x
--        x = self.act_fn(gate_up)
-+        if os.environ.get("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT") == "1":
-+            # Native shared MLP rounds SiLU before multiplying the up projection.
-+            gate, up = gate_up.chunk(2, dim=-1)
-+            x = F.silu(gate) * up
-+        else:
-+            x = self.act_fn(gate_up)
-         x, _ = self.down_proj(x)
-         return x
- 
-@@ -584,7 +590,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
-         shared_output = None
-         if hidden_states.shape[0] > 0:
-             # router_logits: (num_tokens, n_experts)
--            router_logits, _ = self.gate(hidden_states)
-+            if os.environ.get("RELAX_QWEN38_FP32_ROUTER") == "1":
-+                # Avoid BF16 top-k ties while retaining the checkpoint storage dtype.
-+                with torch.autocast(device_type=hidden_states.device.type, enabled=False):
-+                    router_logits = F.linear(hidden_states.float(), self.gate.weight.float())
-+            else:
-+                router_logits, _ = self.gate(hidden_states)
-             if enable_dual_stream:
-                 from sglang.srt.hardware_backend.npu.cmo import (
-                     shared_expert_on_independent_stream,
-@@ -712,7 +723,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
-         defer_finalize: bool = False,
-     ):
-         # router_logits: (num_tokens, n_experts)
--        router_logits, _ = self.gate(hidden_states)
-+        if os.environ.get("RELAX_QWEN38_FP32_ROUTER") == "1":
-+            # Avoid BF16 top-k ties while retaining the checkpoint storage dtype.
-+            with torch.autocast(device_type=hidden_states.device.type, enabled=False):
-+                router_logits = F.linear(hidden_states.float(), self.gate.weight.float())
-+        else:
-+            router_logits, _ = self.gate(hidden_states)
-         topk_output = self.topk(hidden_states, router_logits)
-         if defer_finalize:
-             if not self.supports_deferred_finalize:
-@@ -738,6 +754,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
-     ) -> torch.Tensor:
-         if self.shared_expert_gate is None:
-             return shared_output
-+        if os.environ.get("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT") == "1":
-+            # Preserve the training gate, sigmoid and product rounding boundaries.
-+            return F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_output
-         return fused_gate_sigmoid_mul(
-             hidden_states,
-             self.shared_expert_gate.weight.squeeze(0),
-@@ -829,6 +848,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
- 
-         use_fused_gate = (
-             self.shared_expert_gate is not None
-+            and os.environ.get("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT") != "1"
-             and not use_intel_amx_backend(self.shared_expert_gate)
-             and not is_npu()
-         )
 diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
 index fac16f30..569d8c04 100644
 --- a/python/sglang/srt/models/qwen3_5.py
@@ -6060,111 +5788,6 @@ index fac16f30..569d8c04 100644
              return self.forward_prepare_fused_gate(
                  positions=positions,
                  hidden_states=hidden_states,
-diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index 7bcc07ca..3328f8db 100644
---- a/python/sglang/srt/models/qwen4_exp.py
-+++ b/python/sglang/srt/models/qwen4_exp.py
-@@ -1,6 +1,7 @@
- """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
- 
- import math
-+import os
- from contextlib import nullcontext
- from typing import Any, Iterable, Optional, Set, Tuple, Union
- 
-@@ -47,6 +48,7 @@ from sglang.srt.layers.quantization.modelopt_quant import (
-     ModelOptMixedPrecisionConfig,
- )
- from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
-+from sglang.srt.layers.quantization.utils import is_layer_skipped
- from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
- from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
- from sglang.srt.model_executor.forward_batch_info import (
-@@ -72,7 +74,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
-     make_ple_file_prefetcher,
-     make_ple_file_rss_trimmer,
- )
--from sglang.srt.runtime_context import get_forward, get_parallel
-+from sglang.srt.runtime_context import get_forward, get_model, get_parallel
- from sglang.srt.utils import get_bool_env_var, is_hip, logger
- 
- _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
-@@ -94,7 +96,7 @@ def _ple_table_is_fp8(
-     if quant_config is None:
-         return False
-     if quant_config.get_name() == "fp8":
--        return True
-+        return not is_layer_skipped(prefix, quant_config.ignored_layers)
-     if isinstance(quant_config, ModelOptMixedPrecisionConfig):
-         return quant_config.resolve_quant_algo(prefix) == "FP8"
-     return False
-@@ -1626,7 +1628,10 @@ class Qwen4ExpAttentionDecoderLayer(
-             if attn_output.is_cuda:
-                 # The strided 3D gate view feeds the kernel directly, so the
-                 # gate reshape copy disappears along with the sigmoid + mul.
--                attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
-+                attn_output = fused_sigmoid_mul(
-+                    attn_output, gate, inplace=True,
-+                    round_gate=os.environ.get("RELAX_QSA_MATCH_TRAINING_OUTPUT_GATE") == "1",
-+                )
-             else:
-                 gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
-                 attn_output = attn_output * torch.sigmoid(gate)
-@@ -2006,11 +2011,15 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
-                 local_start = ov_start - tp_start
-                 src_start = ov_start - row_start
-                 n_rows = ov_end - ov_start
--                emb.weight.data[local_start : local_start + n_rows].copy_(
--                    loaded_weight[src_start : src_start + n_rows].to(
--                        device=emb.weight.device, dtype=emb.weight.dtype
--                    )
--                )
-+                target = emb.weight.data[local_start : local_start + n_rows]
-+                source = loaded_weight[src_start : src_start + n_rows]
-+                if target.device.type == "cpu" and source.dtype == target.dtype:
-+                    # Copy directly into the host table, avoiding a pageable
-+                    # D2H temporary and a second CPU copy. Keep this blocking:
-+                    # the sender may release its IPC buffer after this call.
-+                    target.copy_(source)
-+                else:
-+                    target.copy_(source.to(device=target.device, dtype=target.dtype))
- 
-         def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
-             if ".ngram_embedding.shard_" not in name:
-@@ -2280,12 +2289,31 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
-                 f"{skipped_visual_count} visual weights"
-             )
- 
-+        self._finalize_fused_in_proj()
-+        return loaded_params
-+
-+    def post_load_weights(self) -> None:
-+        # Dummy initialization randomizes floating-point state_dict buffers too.
-+        # The BF16 PLE table exported by training is already dequantized and has
-+        # no scale to reload, so preserve the constructor's identity scale.
-+        # Other loaders may have loaded a genuine non-unit FP8 checkpoint scale.
-+        if get_model().load_format == "dummy":
-+            for module in self.modules():
-+                if isinstance(module, Qwen4ExpNGramEmbedding):
-+                    module.ngram_embedding.weight_scale.fill_(1)
-+        for module in self.modules():
-+            if isinstance(module, GatedResidual):
-+                module.finalize_mix_weights()
-+        self._finalize_fused_in_proj()
-+
-+    def _finalize_fused_in_proj(self) -> None:
-+        # Dummy and other loaders that bypass load_weights invoke this hook too.
-+        # Establish the fused projection storage before CUDA graph capture and
-+        # memory-saver enrollment; later reloads must update the same storage.
-         for module in self.modules():
-             if isinstance(module, Qwen3_5GatedDeltaNet):
-                 module.finalize_fused_in_proj()
- 
--        return loaded_params
--
-     def precompile_kernels_after_loading(self) -> None:
-         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
- 
 diff --git a/python/sglang/srt/models/qwen4_exp_mtp.py b/python/sglang/srt/models/qwen4_exp_mtp.py
 index 103e1600..d3ac4655 100644
 --- a/python/sglang/srt/models/qwen4_exp_mtp.py
@@ -11750,139 +11373,6 @@ index a709da10..3e8224ed 100644
                      self._remove_req_state(rid)
              dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
              if dispatch_ready is not None:
-diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index 3328f8d..8618d1a 100644
---- a/python/sglang/srt/models/qwen4_exp.py
-+++ b/python/sglang/srt/models/qwen4_exp.py
-@@ -75,7 +75,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
-     make_ple_file_rss_trimmer,
- )
- from sglang.srt.runtime_context import get_forward, get_model, get_parallel
--from sglang.srt.utils import get_bool_env_var, is_hip, logger
-+from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, logger
- 
- _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
- 
-@@ -135,6 +135,7 @@ class _PLEBatch(msgspec.Struct, frozen=True):
-     token_offsets: torch.Tensor
-     valid_tokens: torch.Tensor
-     state_indices: torch.Tensor
-+    query_start_loc: torch.Tensor | None
-     ngram_context: Optional[torch.Tensor]
-     ngram_eos_token_id: Optional[int]
- 
-@@ -174,6 +175,8 @@ def _prepare_ple_batch(
-     tokens = input_ids[:processed_tokens]
-     positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
- 
-+    packed_query_start_loc = None
-+
-     if mode.is_target_verify():
-         assert forward_batch.spec_info is not None
-         row_width = int(forward_batch.spec_info.draft_token_num)
-@@ -221,6 +224,11 @@ def _prepare_ple_batch(
-         query_start_loc = torch.cat(
-             [lengths.new_zeros(1), torch.cumsum(lengths, dim=0)]
-         )
-+        if mode in (
-+            ForwardMode.EXTEND,
-+            ForwardMode.MIXED,
-+        ):
-+            packed_query_start_loc = query_start_loc
-         sequence_count = lengths.shape[0]
-         req_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
-         if processed_tokens:
-@@ -298,6 +306,7 @@ def _prepare_ple_batch(
-         token_offsets=token_offsets,
-         valid_tokens=valid_tokens,
-         state_indices=state_indices,
-+        query_start_loc=packed_query_start_loc,
-         ngram_context=ngram_context,
-         ngram_eos_token_id=ngram_eos_token_id,
-     )
-@@ -394,6 +403,44 @@ def _pad_token_rows(x: torch.Tensor, total_tokens: int) -> torch.Tensor:
-     return out
- 
- 
-+def _use_qwen4_varlen_prefill(
-+    mode: ForwardMode,
-+    query_start_loc: torch.Tensor | None,
-+    x: torch.Tensor,
-+    weight: torch.Tensor,
-+    state: torch.Tensor,
-+    state_indices: torch.Tensor,
-+    req_indices: torch.Tensor,
-+    token_offsets: torch.Tensor,
-+    dilation: int,
-+) -> bool:
-+    if (
-+        not envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
-+        or not is_cuda()
-+        or mode
-+        not in (
-+            ForwardMode.EXTEND,
-+            ForwardMode.MIXED,
-+        )
-+        or query_start_loc is None
-+    ):
-+        return False
-+    from sglang.kernels.ops.mamba.qwen4_short_conv import (
-+        can_fuse_qwen4_varlen_conv,
-+    )
-+
-+    return can_fuse_qwen4_varlen_conv(
-+        x,
-+        weight,
-+        state,
-+        state_indices,
-+        query_start_loc,
-+        req_indices,
-+        token_offsets,
-+        dilation,
-+    )
-+
-+
- def _use_attn_tp_ngram() -> bool:
-     return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
- 
-@@ -1020,6 +1067,37 @@ class Qwen4ExpPLELayer(nn.Module):
-         pool = get_req_to_token_pool()
-         conv_state = pool.short_conv_layer_cache(self.layer_id)
- 
-+        if _use_qwen4_varlen_prefill(
-+            batch.mode,
-+            batch.query_start_loc,
-+            x,
-+            self.conv1d.weight,
-+            conv_state,
-+            batch.state_indices,
-+            batch.req_indices,
-+            batch.token_offsets,
-+            self.short_conv_dilation,
-+        ):
-+            from sglang.kernels.ops.mamba.qwen4_short_conv import (
-+                fused_qwen4_varlen_conv,
-+            )
-+
-+            track = _ple_track_targets(forward_batch, batch)
-+            track_indices, track_offsets = track if track is not None else (None, None)
-+            conv_output = fused_qwen4_varlen_conv(
-+                x,
-+                self.conv1d.weight,
-+                conv_state,
-+                batch.state_indices,
-+                batch.query_start_loc,
-+                batch.req_indices,
-+                batch.token_offsets,
-+                self.short_conv_dilation,
-+                track_indices=track_indices,
-+                track_offsets=track_offsets,
-+            )
-+            return F.silu(conv_output)
-+
-         if batch.use_decode_fast_path:
-             # With row_width=1 the padded/transpose path is x.unsqueeze(-1),
-             # and each state boundary is a one-column shift; conv and SiLU stay native.
 diff --git a/python/sglang/srt/multimodal/processors/base_processor.py b/python/sglang/srt/multimodal/processors/base_processor.py
 index 9c6824b1..d9b5980c 100644
 --- a/python/sglang/srt/multimodal/processors/base_processor.py
@@ -14423,19 +13913,6 @@ new file mode 100644
              "frontend": "python",
              # Structured KV-event publisher descriptor for KV-aware routers.
 
-diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
---- a/python/sglang/srt/environ.py
-+++ b/python/sglang/srt/environ.py
-@@ -1661,6 +1661,9 @@
-     SGLANG_INKLING_DEFAULT_REASONING_EFFORT = EnvStr("0.9")
-     SGLANG_INKLING_RS_MM_PREPROCESS = EnvBool(True)
- 
-+    # Deterministic QSA selection without enabling other batch-invariant ops.
-+    SGLANG_QSA_DETERMINISTIC_TOPK = EnvBool(False)
-+
-     # ===================================================================
-     # DSA backend (GLM 5 and DeepSeek V3.2)
-     # ===================================================================
 diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
 --- a/python/sglang/srt/layers/attention/qsa/kernel.py
 +++ b/python/sglang/srt/layers/attention/qsa/kernel.py
@@ -14494,3 +13971,734 @@ diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sgla
              # Decode rows start at zero, so compressed lengths double as row lengths;
              # skip the generic zero-fill + subtract.
              from sglang.kernels.ops.attention.fast_topk import fast_topk
+diff --git a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
+--- a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
++++ b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
+@@ -4,6 +4,7 @@
+ # Adapted from https://github.com/Dao-AILab/causal-conv1d/blob/main/causal_conv1d/causal_conv1d_interface.py
+ # and https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+ 
++import os
+ from typing import List, Optional, Union
+ 
+ import torch
+@@ -48,6 +49,7 @@
+     HAS_BIAS: tl.constexpr,
+     KERNEL_WIDTH: tl.constexpr,
+     SILU_ACTIVATION: tl.constexpr,
++    MATCH_TRAINING_CONV: tl.constexpr,
+     HAS_INITIAL_STATES: tl.constexpr,
+     HAS_CACHE: tl.constexpr,
+     IS_CONTINUOUS_BATCHING: tl.constexpr,
+@@ -55,6 +57,7 @@
+     NP2_STATELEN: tl.constexpr,
+     BLOCK_M: tl.constexpr,
+     BLOCK_N: tl.constexpr,
++    FP32_PRODUCT: tl.constexpr = False,
+ ):
+     conv_states_ptr = initial_states_ptr
+     conv_state_indices_ptr = cache_indices_ptr
+@@ -363,7 +366,10 @@
+                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
+                     matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+ 
+-            acc += matrix_x * matrix_w  # [BLOCK_N]
++            if MATCH_TRAINING_CONV or FP32_PRODUCT:
++                acc += matrix_x.to(tl.float32) * matrix_w.to(tl.float32)
++            else:
++                acc += matrix_x * matrix_w  # [BLOCK_N]
+ 
+         if KERNEL_WIDTH == 2:
+             col0 = matrix_x
+@@ -375,6 +381,8 @@
+             col1 = col2
+             col2 = matrix_x
+ 
++        if MATCH_TRAINING_CONV:
++            acc = acc.to(x_ptr.dtype.element_ty).to(tl.float32)
+         if SILU_ACTIVATION:
+             acc = acc / (1 + tl.exp(-acc))
+         mask_1d = (idx_token < segment_len) & (
+@@ -448,6 +456,10 @@
+ 
+     out: same shape as `x`
+     """
++    # Product precision only: preserve the FP32 accumulator through SiLU.
++    prefill_fp32_product = os.environ.get("RELAX_GDN_PREFILL_FP32_PRODUCT", "0") == "1"
++    if prefill_fp32_product and os.environ.get("RELAX_GDN_MATCH_TRAINING_CONV", "0") == "1":
++        raise ValueError("Prefill FP32 products cannot be combined with legacy pre-SiLU rounding")
+     if isinstance(activation, bool) and activation:
+         activation = "silu"
+ 
+@@ -554,6 +566,8 @@
+         HAS_BIAS=bias is not None,
+         KERNEL_WIDTH=width,
+         SILU_ACTIVATION=activation in ["silu", "swish"],
++        MATCH_TRAINING_CONV=os.environ.get("RELAX_GDN_MATCH_TRAINING_CONV", "0") == "1",
++        FP32_PRODUCT=prefill_fp32_product,
+         HAS_INITIAL_STATES=has_initial_state is not None,
+         HAS_CACHE=conv_states is not None,
+         IS_CONTINUOUS_BATCHING=cache_indices is not None,
+@@ -634,6 +648,7 @@
+     HAS_BIAS: tl.constexpr,
+     KERNEL_WIDTH: tl.constexpr,
+     SILU_ACTIVATION: tl.constexpr,
++    MATCH_TRAINING_CONV: tl.constexpr,
+     IS_CONTINUOUS_BATCHING: tl.constexpr,
+     IS_SPEC_DECODING: tl.constexpr,
+     NP2_STATELEN: tl.constexpr,
+@@ -887,7 +902,10 @@
+                             mask=mask_w,
+                         )
+ 
+-                acc += matrix_x * matrix_w
++                if MATCH_TRAINING_CONV:
++                    acc += matrix_x.to(tl.float32) * matrix_w.to(tl.float32)
++                else:
++                    acc += matrix_x * matrix_w
+ 
+                 # move to parent for next iteration
+                 if _idx_token > 0:
+@@ -944,7 +962,10 @@
+                         x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
+                         matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+ 
+-                acc += matrix_x * matrix_w  # [BLOCK_N]
++                if MATCH_TRAINING_CONV:
++                    acc += matrix_x.to(tl.float32) * matrix_w.to(tl.float32)
++                else:
++                    acc += matrix_x * matrix_w  # [BLOCK_N]
+ 
+             if KERNEL_WIDTH == 2:
+                 col0 = matrix_x
+@@ -972,6 +993,8 @@
+                 if KERNEL_WIDTH >= 4:
+                     tl.store(base_ptr + 2 * stride_inter_win, col2, mask=mask_w)
+ 
++        if MATCH_TRAINING_CONV:
++            acc = acc.to(x_ptr.dtype.element_ty).to(tl.float32)
+         if SILU_ACTIVATION:
+             acc = acc / (1 + tl.exp(-acc))
+         mask_1d = (idx_token < seqlen) & (
+@@ -1195,6 +1218,7 @@
+         HAS_BIAS=bias is not None,
+         KERNEL_WIDTH=width,
+         SILU_ACTIVATION=activation in ["silu", "swish"],
++        MATCH_TRAINING_CONV=os.environ.get("RELAX_GDN_MATCH_TRAINING_CONV", "0") == "1",
+         IS_CONTINUOUS_BATCHING=conv_state_indices is not None,
+         IS_SPEC_DECODING=num_accept_tokens is not None,
+         NP2_STATELEN=np2_statelen,
+diff --git a/python/sglang/kernels/ops/attention/fla/layernorm_gated.py b/python/sglang/kernels/ops/attention/fla/layernorm_gated.py
+--- a/python/sglang/kernels/ops/attention/fla/layernorm_gated.py
++++ b/python/sglang/kernels/ops/attention/fla/layernorm_gated.py
+@@ -6,6 +6,7 @@
+ # The models we train have hidden dim up to 8k anyway (e.g. Llama 70B), so this is fine.
+ 
+ 
++import os
+ from contextlib import nullcontext
+ from functools import lru_cache
+ 
+@@ -98,6 +99,7 @@
+     IS_RMS_NORM: tl.constexpr,
+     ACTIVATION: tl.constexpr,
+     USE_GDC: tl.constexpr = False,
++    NORM_BF16_ROUND: tl.constexpr = False,
+ ):
+     if USE_GDC:
+         tl.extra.cuda.gdc_wait()
+@@ -179,6 +181,9 @@
+     y = x_hat * w[None, :] + b[None, :] if HAS_BIAS else x_hat * w[None, :]
+ 
+     if HAS_Z and NORM_BEFORE_GATE:
++        # Match the BF16 tensor returned by standalone training RMSNorm.
++        if NORM_BF16_ROUND and IS_RMS_NORM and ACTIVATION == "sigmoid" and X.dtype.element_ty == tl.bfloat16:
++            y = y.to(tl.bfloat16).to(tl.float32)
+         if Z_IS_3D:
+             z_row_offsets = (rows[:, None] // Z_HEADS) * stride_z_token + (
+                 rows[:, None] % Z_HEADS
+@@ -317,6 +322,7 @@
+             IS_RMS_NORM=is_rms_norm,
+             num_warps=num_warps,
+             ACTIVATION=activation,
++            NORM_BF16_ROUND=os.environ.get("RELAX_GDN_NORM_BF16_ROUND", "0") == "1",
+             **pdl_kwargs,
+         )
+     return out, mean, rstd
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -1,3 +1,4 @@
++import os
+ from typing import Optional
+ 
+ import msgspec
+@@ -160,6 +161,7 @@
+                 and lowrank % 8 == 0
+             )
+             self._mix_up_weight_padded = None
++            self.input_mix_weight_up.weight.weight_loader = self._load_mix_up_weight
+ 
+         if use_combine:
+             self.block_inject_weight = nn.Linear(
+@@ -194,10 +196,12 @@
+             input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
+             input_mix_weight = torch.sigmoid(input_mix_weight)
+             input_mix_weight = input_mix_weight.unflatten(-1, (hc, hs))
+-            output = (
+-                input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))
+-            ).mean(dim=-2)
+-            return output
++            product = input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))
++            if self._match_training:
++                # Batch-invariant mean reduces BF16 values in BF16. Native Torch
++                # accumulates in FP32 and rounds only the final average.
++                return product.float().mean(dim=-2).to(product.dtype)
++            return product.mean(dim=-2)
+ 
+         def _combine_compute(
+             block_output: torch.Tensor,
+@@ -216,8 +220,44 @@
+             )
+             return (R + injection).flatten(-2)
+ 
+-        self._mix_compute = torch.compile(_mix_compute)
+-        self._combine_compute = torch.compile(_combine_compute)
++        # AutoModel eager HC has BF16 rounding at each operator boundary.
++        # Fused/compiled inference kernels retain FP32 intermediates instead.
++        # Match MCore native BF16 Linear boundaries and
++        # FP32 post-Linear elementwise/reductions. The norm implementation stays unchanged.
++        self._mcore_precision = os.environ.get("RELAX_HC_MCORE_PRECISION") == "1"
++        self._mcore_scope = os.environ.get("RELAX_HC_MCORE_PRECISION_SCOPE", "both")
++        if self._mcore_precision:
++            assert self._mcore_scope in ("mix", "combine", "both")
++        self._match_training = os.environ.get("RELAX_HC_MATCH_TRAINING") == "1"
++        if self._mcore_precision and self._match_training:
++            raise ValueError("MCore HC precision cannot be combined with legacy eager HC precision")
++        if self._match_training:
++            self._mix_compute = _mix_compute
++            self._combine_compute = _combine_compute
++        else:
++            self._mix_compute = torch.compile(_mix_compute)
++            self._combine_compute = torch.compile(_combine_compute)
++
++    def finalize_mix_weights(self) -> None:
++        # Allocate during model loading, before memory-saver enrollment and
++        # graph capture. Reloads must refresh the storage captured by graphs.
++        if not getattr(self, "_jit_mix_ok", False) or self._match_training:
++            return
++        from sglang.kernels.ops.elementwise.hc_mix import permute_pad_up_weight
++
++        updated = permute_pad_up_weight(self.input_mix_weight_up.weight, self.hc_count)
++        if self._mix_up_weight_padded is None:
++            self._mix_up_weight_padded = updated
++        else:
++            self._mix_up_weight_padded.copy_(updated)
++
++    def _load_mix_up_weight(
++        self, param: torch.Tensor, loaded_weight: torch.Tensor
++    ) -> None:
++        assert param.shape == loaded_weight.shape
++        param.data.copy_(loaded_weight)
++        if self._mix_up_weight_padded is not None:
++            self.finalize_mix_weights()
+ 
+     def mix(self, hyper_input: torch.Tensor):
+         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
+@@ -233,8 +273,22 @@
+             hyper_input_normed = self.hc_norm(
+                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
+             ).flatten(-2)
++        if self._mcore_precision and self._mcore_scope in ("mix", "both"):
++            assert hyper_input.dtype == self.params_dtype == torch.bfloat16
++            assert hyper_input_normed.dtype == torch.bfloat16
++            down = F.silu(self.input_mix_weight_down(hyper_input_normed).float() / self.hc_count)
++            gate = torch.sigmoid(
++                self.input_mix_weight_up(down.to(hyper_input_normed.dtype)).float()
++            )
++            product = gate.unflatten(-1, (self.hc_count, self.hidden_size)) * (
++                hyper_input_normed.float().unflatten(-1, (self.hc_count, self.hidden_size))
++            )
++            mixed_input = product.mean(dim=-2).to(hyper_input.dtype)
++            return mixed_input, (hyper_input, hyper_input_normed)
++
+         if (
+-            self._jit_mix_ok
++            not self._match_training
++            and self._jit_mix_ok
+             and hyper_input_normed.is_cuda
+             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
+             and hyper_input_normed.shape[0] <= 24
+@@ -255,7 +309,7 @@
+                 self.hc_count,
+                 self.hidden_size,
+             ).to(self.params_dtype)
+-        elif fused_hc_mix_supported(
++        elif not self._match_training and fused_hc_mix_supported(
+             hyper_input_normed,
+             self.input_mix_weight_down.weight,
+             self.input_mix_weight_up.weight,
+@@ -284,8 +338,19 @@
+         if block_output.shape[0] == 0:
+             return hyper_input.to(self.params_dtype)
+ 
++        if self._mcore_precision and self._mcore_scope in ("combine", "both"):
++            assert hyper_input.dtype == block_output.dtype == self.params_dtype == torch.bfloat16
++            assert hyper_input_normed.dtype == torch.bfloat16
++            inject = 2.0 * torch.sigmoid(
++                self.block_inject_weight(hyper_input_normed).float() / self.hc_count
++            )
++            update = inject.unsqueeze(-1) * block_output.float().unsqueeze(-2)
++            result = hyper_input.float().unflatten(-1, (self.hc_count, self.hidden_size)) + update
++            return result.flatten(-2).to(hyper_input.dtype)
++
+         if (
+-            self._jit_combine_ok
++            not self._match_training
++            and self._jit_combine_ok
+             and block_output.is_cuda
+             and block_output.dtype in (torch.bfloat16, torch.float16)
+             and hyper_input.dtype == block_output.dtype
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1661,6 +1661,12 @@
+     SGLANG_INKLING_DEFAULT_REASONING_EFFORT = EnvStr("0.9")
+     SGLANG_INKLING_RS_MM_PREPROCESS = EnvBool(True)
+ 
++    # Deterministic QSA selection without enabling other batch-invariant ops.
++    SGLANG_QSA_DETERMINISTIC_TOPK = EnvBool(False)
++
++    # Keep separate shared-expert TP reduction before its BF16 scalar gate.
++    SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE = EnvBool(False)
++
+     # ===================================================================
+     # DSA backend (GLM 5 and DeepSeek V3.2)
+     # ===================================================================
+diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
+--- a/python/sglang/srt/models/qwen2_moe.py
++++ b/python/sglang/srt/models/qwen2_moe.py
+@@ -19,6 +19,7 @@
+ """Inference-only Qwen2MoE model compatible with HuggingFace weights."""
+ 
+ import logging
++import os
+ from contextlib import nullcontext
+ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+ 
+@@ -73,6 +74,8 @@
+     RoutingMethodType,
+     filter_moe_weight_param_global_expert,
+     is_deepep_class_backend,
++    get_moe_runner_backend,
++    should_skip_post_experts_all_reduce,
+     uses_per_rank_fused_shared_slots,
+ )
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+@@ -96,6 +99,8 @@
+ from sglang.srt.model_loader.weight_utils import default_weight_loader
+ from sglang.srt.runtime_context import (
+     get_exec,
++    get_forward,
++    get_lora,
+     get_parallel,
+     get_stream,
+ )
+@@ -250,7 +255,12 @@
+         if self._enable_silu_fp4_quant_fusion and not isinstance(gate_up, tuple):
+             x, _ = self.down_proj(self._silu_fp4_quant_fused(gate_up))
+             return x
+-        x = self.act_fn(gate_up)
++        if os.environ.get("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT") == "1":
++            # Native shared MLP rounds SiLU before multiplying the up projection.
++            gate, up = gate_up.chunk(2, dim=-1)
++            x = F.silu(gate) * up
++        else:
++            x = self.act_fn(gate_up)
+         x, _ = self.down_proj(x)
+         return x
+ 
+@@ -405,6 +415,40 @@
+         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
+         self._mega_intermediate_size = config.moe_intermediate_size
+         self._mega_hidden_size = config.hidden_size
++        self.reduce_shared_before_gate = (
++            envs.SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE.get()
++        )
++        if self.reduce_shared_before_gate:
++            if (
++                quant_config is not None
++                or not get_moe_a2a_backend().is_none()
++                or not get_moe_runner_backend().is_triton()
++                or self.shared_expert is None
++                or self.enable_shared_expert_fusion
++                or get_lora().enable_lora
++                or get_exec().comm.enable_quant_communications
++                or os.environ.get("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT") == "1"
++            ):
++                raise ValueError(
++                    "Shared reduce-before-gate requires unquantized Triton MoE, "
++                    "A2A none, a separate shared MLP, and unmodified shared activation"
++                )
++            down = self.shared_expert.down_proj
++            up = self.shared_expert.gate_up_proj
++            parallel = get_parallel()
++            if (
++                down.reduce_results
++                or down.tp_size != parallel.tp_size
++                or up.tp_size != parallel.tp_size
++                or down.tp_rank != parallel.tp_rank
++                or up.tp_rank != parallel.tp_rank
++                or self.shared_expert._enable_silu_fp4_quant_fusion
++                or self.shared_expert_gate.bias is not None
++            ):
++                raise ValueError(
++                    "Shared reduce-before-gate requires unreduced shared TP shards "
++                    "on the original model TP group and a bias-free scalar gate"
++                )
+ 
+     def get_moe_weights(self):
+         return [
+@@ -584,7 +628,12 @@
+         shared_output = None
+         if hidden_states.shape[0] > 0:
+             # router_logits: (num_tokens, n_experts)
+-            router_logits, _ = self.gate(hidden_states)
++            if os.environ.get("RELAX_QWEN38_FP32_ROUTER") == "1":
++                # Avoid BF16 top-k ties while retaining the checkpoint storage dtype.
++                with torch.autocast(device_type=hidden_states.device.type, enabled=False):
++                    router_logits = F.linear(hidden_states.float(), self.gate.weight.float())
++            else:
++                router_logits, _ = self.gate(hidden_states)
+             if enable_dual_stream:
+                 from sglang.srt.hardware_backend.npu.cmo import (
+                     shared_expert_on_independent_stream,
+@@ -712,7 +761,12 @@
+         defer_finalize: bool = False,
+     ):
+         # router_logits: (num_tokens, n_experts)
+-        router_logits, _ = self.gate(hidden_states)
++        if os.environ.get("RELAX_QWEN38_FP32_ROUTER") == "1":
++            # Avoid BF16 top-k ties while retaining the checkpoint storage dtype.
++            with torch.autocast(device_type=hidden_states.device.type, enabled=False):
++                router_logits = F.linear(hidden_states.float(), self.gate.weight.float())
++        else:
++            router_logits, _ = self.gate(hidden_states)
+         topk_output = self.topk(hidden_states, router_logits)
+         if defer_finalize:
+             if not self.supports_deferred_finalize:
+@@ -738,6 +792,9 @@
+     ) -> torch.Tensor:
+         if self.shared_expert_gate is None:
+             return shared_output
++        if os.environ.get("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT") == "1":
++            # Preserve the training gate, sigmoid and product rounding boundaries.
++            return F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_output
+         return fused_gate_sigmoid_mul(
+             hidden_states,
+             self.shared_expert_gate.weight.squeeze(0),
+@@ -806,6 +863,45 @@
+ 
+         return router_output, shared_output
+ 
++    def _forward_shared_reduce_gate(
++        self,
++        hidden_states: torch.Tensor,
++        defer_finalize: bool,
++    ) -> torch.Tensor:
++        # Qwen4's caller disables reduce-scatter for this complete-output path.
++        forward = get_forward()
++        if (
++            defer_finalize
++            or forward.sp_active
++            or should_skip_post_experts_all_reduce(is_tp_path=True)
++        ):
++            raise RuntimeError(
++                "Shared reduce-before-gate owns both TP sums; deferred/fused "
++                "all-reduce, sequence parallelism and outer reduction are unsupported"
++            )
++        if hidden_states.dtype != torch.bfloat16:
++            raise RuntimeError("Shared reduce-before-gate requires BF16 activations")
++        if hidden_states.shape[0] == 0:
++            topk_output = self.topk.empty_topk_output(hidden_states.device)
++            return reduce_moe_output(self.experts(hidden_states, topk_output))
++
++        shared_output = self._forward_shared_experts(hidden_states, apply_gate=False)
++        if shared_output.dtype != torch.bfloat16:
++            raise RuntimeError("Shared projection must return BF16 TP partials")
++        shared_output = get_parallel().tp_group.all_reduce(shared_output)
++        # Preserve all three BF16 boundaries used by the measured reduce_gate path:
++        # Linear output, sigmoid output, then gate-times-shared output.
++        gate = self.shared_expert_gate(hidden_states)
++        if gate.dtype != torch.bfloat16:
++            raise RuntimeError("Shared scalar gate must return BF16 logits")
++        gated_shared = gate.sigmoid() * shared_output
++        routed_output = self._forward_router_experts(
++            hidden_states, defer_finalize=False
++        )
++        routed_output = reduce_moe_output(routed_output)
++        routed_output.add_(gated_shared)
++        return routed_output
++
+     def forward(
+         self,
+         hidden_states: torch.Tensor,
+@@ -814,6 +910,10 @@
+     ) -> torch.Tensor:
+         num_tokens, hidden_dim = hidden_states.shape
+         hidden_states = hidden_states.view(-1, hidden_dim)
++        if self.reduce_shared_before_gate:
++            return self._forward_shared_reduce_gate(
++                hidden_states, defer_finalize
++            ).view(num_tokens, hidden_dim)
+         if defer_finalize and num_tokens == 0:
+             raise RuntimeError("Qwen deferred finalize does not support M=0")
+ 
+@@ -829,6 +929,7 @@
+ 
+         use_fused_gate = (
+             self.shared_expert_gate is not None
++            and os.environ.get("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT") != "1"
+             and not use_intel_amx_backend(self.shared_expert_gate)
+             and not is_npu()
+         )
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -1,6 +1,7 @@
+ """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
+ 
+ import math
++import os
+ from contextlib import nullcontext
+ from typing import Any, Iterable, Optional, Set, Tuple, Union
+ 
+@@ -47,6 +48,7 @@
+     ModelOptMixedPrecisionConfig,
+ )
+ from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
++from sglang.srt.layers.quantization.utils import is_layer_skipped
+ from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+ from sglang.srt.model_executor.forward_batch_info import (
+@@ -72,8 +74,8 @@
+     make_ple_file_prefetcher,
+     make_ple_file_rss_trimmer,
+ )
+-from sglang.srt.runtime_context import get_forward, get_parallel
+-from sglang.srt.utils import get_bool_env_var, is_hip, logger
++from sglang.srt.runtime_context import get_forward, get_model, get_parallel
++from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, logger
+ 
+ _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+ 
+@@ -94,7 +96,7 @@
+     if quant_config is None:
+         return False
+     if quant_config.get_name() == "fp8":
+-        return True
++        return not is_layer_skipped(prefix, quant_config.ignored_layers)
+     if isinstance(quant_config, ModelOptMixedPrecisionConfig):
+         return quant_config.resolve_quant_algo(prefix) == "FP8"
+     return False
+@@ -133,6 +135,7 @@
+     token_offsets: torch.Tensor
+     valid_tokens: torch.Tensor
+     state_indices: torch.Tensor
++    query_start_loc: torch.Tensor | None
+     ngram_context: Optional[torch.Tensor]
+     ngram_eos_token_id: Optional[int]
+ 
+@@ -171,6 +174,8 @@
+     processed_tokens = _get_processed_token_count(forward_batch, physical_tokens)
+     tokens = input_ids[:processed_tokens]
+     positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
++
++    packed_query_start_loc = None
+ 
+     if mode.is_target_verify():
+         assert forward_batch.spec_info is not None
+@@ -219,6 +224,11 @@
+         query_start_loc = torch.cat(
+             [lengths.new_zeros(1), torch.cumsum(lengths, dim=0)]
+         )
++        if mode in (
++            ForwardMode.EXTEND,
++            ForwardMode.MIXED,
++        ):
++            packed_query_start_loc = query_start_loc
+         sequence_count = lengths.shape[0]
+         req_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
+         if processed_tokens:
+@@ -296,6 +306,7 @@
+         token_offsets=token_offsets,
+         valid_tokens=valid_tokens,
+         state_indices=state_indices,
++        query_start_loc=packed_query_start_loc,
+         ngram_context=ngram_context,
+         ngram_eos_token_id=ngram_eos_token_id,
+     )
+@@ -390,6 +401,44 @@
+     out = x.new_zeros((total_tokens, *x.shape[1:]))
+     out[: x.shape[0]] = x
+     return out
++
++
++def _use_qwen4_varlen_prefill(
++    mode: ForwardMode,
++    query_start_loc: torch.Tensor | None,
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    state: torch.Tensor,
++    state_indices: torch.Tensor,
++    req_indices: torch.Tensor,
++    token_offsets: torch.Tensor,
++    dilation: int,
++) -> bool:
++    if (
++        not envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
++        or not is_cuda()
++        or mode
++        not in (
++            ForwardMode.EXTEND,
++            ForwardMode.MIXED,
++        )
++        or query_start_loc is None
++    ):
++        return False
++    from sglang.kernels.ops.mamba.qwen4_short_conv import (
++        can_fuse_qwen4_varlen_conv,
++    )
++
++    return can_fuse_qwen4_varlen_conv(
++        x,
++        weight,
++        state,
++        state_indices,
++        query_start_loc,
++        req_indices,
++        token_offsets,
++        dilation,
++    )
+ 
+ 
+ def _use_attn_tp_ngram() -> bool:
+@@ -1018,6 +1067,37 @@
+         pool = get_req_to_token_pool()
+         conv_state = pool.short_conv_layer_cache(self.layer_id)
+ 
++        if _use_qwen4_varlen_prefill(
++            batch.mode,
++            batch.query_start_loc,
++            x,
++            self.conv1d.weight,
++            conv_state,
++            batch.state_indices,
++            batch.req_indices,
++            batch.token_offsets,
++            self.short_conv_dilation,
++        ):
++            from sglang.kernels.ops.mamba.qwen4_short_conv import (
++                fused_qwen4_varlen_conv,
++            )
++
++            track = _ple_track_targets(forward_batch, batch)
++            track_indices, track_offsets = track if track is not None else (None, None)
++            conv_output = fused_qwen4_varlen_conv(
++                x,
++                self.conv1d.weight,
++                conv_state,
++                batch.state_indices,
++                batch.query_start_loc,
++                batch.req_indices,
++                batch.token_offsets,
++                self.short_conv_dilation,
++                track_indices=track_indices,
++                track_offsets=track_offsets,
++            )
++            return F.silu(conv_output)
++
+         if batch.use_decode_fast_path:
+             # With row_width=1 the padded/transpose path is x.unsqueeze(-1),
+             # and each state boundary is a one-column shift; conv and SiLU stay native.
+@@ -1440,7 +1520,13 @@
+             attn_tp_chunks = list(hidden_states.tensor_split(attn_tp_size))
+             hidden_states = attn_tp_chunks[get_parallel().attn_tp_rank].contiguous()
+ 
+-        use_reduce_scatterv = use_dp_moe_gather and should_use_dp_reduce_scatterv()
++        # The shared reduce-before-gate branch already returns both complete TP
++        # sums. Only scatter copies to attention-DP ranks; never sum them again.
++        use_reduce_scatterv = (
++            use_dp_moe_gather
++            and should_use_dp_reduce_scatterv()
++            and not self.mlp.reduce_shared_before_gate
++        )
+         with get_forward().scoped(mlp_reduce_scatter=use_reduce_scatterv):
+             hidden_states = self.mlp(hidden_states, forward_batch)
+ 
+@@ -1626,7 +1712,10 @@
+             if attn_output.is_cuda:
+                 # The strided 3D gate view feeds the kernel directly, so the
+                 # gate reshape copy disappears along with the sigmoid + mul.
+-                attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
++                attn_output = fused_sigmoid_mul(
++                    attn_output, gate, inplace=True,
++                    round_gate=os.environ.get("RELAX_QSA_MATCH_TRAINING_OUTPUT_GATE") == "1",
++                )
+             else:
+                 gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
+                 attn_output = attn_output * torch.sigmoid(gate)
+@@ -2006,11 +2095,15 @@
+                 local_start = ov_start - tp_start
+                 src_start = ov_start - row_start
+                 n_rows = ov_end - ov_start
+-                emb.weight.data[local_start : local_start + n_rows].copy_(
+-                    loaded_weight[src_start : src_start + n_rows].to(
+-                        device=emb.weight.device, dtype=emb.weight.dtype
+-                    )
+-                )
++                target = emb.weight.data[local_start : local_start + n_rows]
++                source = loaded_weight[src_start : src_start + n_rows]
++                if target.device.type == "cpu" and source.dtype == target.dtype:
++                    # Copy directly into the host table, avoiding a pageable
++                    # D2H temporary and a second CPU copy. Keep this blocking:
++                    # the sender may release its IPC buffer after this call.
++                    target.copy_(source)
++                else:
++                    target.copy_(source.to(device=target.device, dtype=target.dtype))
+ 
+         def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
+             if ".ngram_embedding.shard_" not in name:
+@@ -2280,11 +2373,30 @@
+                 f"{skipped_visual_count} visual weights"
+             )
+ 
++        self._finalize_fused_in_proj()
++        return loaded_params
++
++    def post_load_weights(self) -> None:
++        # Dummy initialization randomizes floating-point state_dict buffers too.
++        # The BF16 PLE table exported by training is already dequantized and has
++        # no scale to reload, so preserve the constructor's identity scale.
++        # Other loaders may have loaded a genuine non-unit FP8 checkpoint scale.
++        if get_model().load_format == "dummy":
++            for module in self.modules():
++                if isinstance(module, Qwen4ExpNGramEmbedding):
++                    module.ngram_embedding.weight_scale.fill_(1)
++        for module in self.modules():
++            if isinstance(module, GatedResidual):
++                module.finalize_mix_weights()
++        self._finalize_fused_in_proj()
++
++    def _finalize_fused_in_proj(self) -> None:
++        # Dummy and other loaders that bypass load_weights invoke this hook too.
++        # Establish the fused projection storage before CUDA graph capture and
++        # memory-saver enrollment; later reloads must update the same storage.
+         for module in self.modules():
+             if isinstance(module, Qwen3_5GatedDeltaNet):
+                 module.finalize_fused_in_proj()
+-
+-        return loaded_params
+ 
+     def precompile_kernels_after_loading(self) -> None:
+         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics

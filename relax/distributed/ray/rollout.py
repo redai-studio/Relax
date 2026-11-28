@@ -558,6 +558,16 @@ class EngineGroup:
                 for key, default_val in {
                     "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
                     "SGLANG_QSA_DETERMINISTIC_TOPK": "0",
+                    "SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE": "0",
+                    "RELAX_QWEN38_FP32_ROUTER": "0",
+                    "RELAX_GDN_PREFILL_FP32_PRODUCT": "0",
+                    "RELAX_GDN_NORM_BF16_ROUND": "0",
+                    "RELAX_HC_MCORE_PRECISION": "0",
+                    "RELAX_HC_MCORE_PRECISION_SCOPE": "both",
+                    "RELAX_GDN_MATCH_TRAINING_CONV": "0",
+                    "RELAX_HC_MATCH_TRAINING": "0",
+                    "RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT": "0",
+                    "RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT": "0",
                     # Mooncake's default 15000-17000 overlaps allocated HTTP ports
                     # before they bind. Use the upper range reserved by ray-job.sh.
                     "MC_MIN_RPC_PORT": "65001",

@@ -190,6 +190,12 @@ async def main_async() -> None:
     if not records:
         # A successful empty output would fall back to implicit Session export.
         # Fail explicitly so Runtime drops and replenishes the complete Group.
+        try:
+            from examples.claude_code_harbor.diagnostics import archive_no_capture
+
+            archive_no_capture(task.name, mode)
+        except Exception:
+            pass
         raise RuntimeError(
             f"Harbor trial produced no captured model context; task={task.name}, mode={mode}, "
             f"trial_exception={getattr(info, 'exception_type', None)}, "
