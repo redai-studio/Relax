@@ -18,21 +18,16 @@ from relax.utils.utils import get_serve_url
 logger = get_logger(__name__)
 
 
-def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bool, bool]:
+def check_services_health(args: Namespace) -> tuple[bool, bool]:
     """Pause Rollout and select existing weight receivers for this version."""
     component_recovery = getattr(args, "inference_recovery", False)
     rollout_only = actor_fwd_only = False
     actor_fwd_absent = getattr(args, "true_on_policy_mode", False)
     # Check rollout service
     try:
-        if managed:
-            # Version publication owns rollout readiness. Do not enter
-            # the legacy pause/recovery handshake.
-            rollout_serve_url = None
-        else:
-            rollout_serve_url = get_serve_url("rollout")
+        rollout_serve_url = get_serve_url("rollout")
         retry_deadline = None
-        while rollout_serve_url is not None:
+        while True:
             request_timeout = args.rollout_http_timeout
             if retry_deadline is not None:
                 request_timeout = retry_deadline - time.monotonic()
@@ -116,9 +111,7 @@ def wait_for_previous_eval(max_wait_seconds: int = 1800) -> None:
         logger.warning(f"Error checking eval status: {e}, proceeding with weight update.")
 
 
-def _end_rollout_update(config: Namespace, step: int, *, managed: bool) -> None:
-    if managed:
-        return
+def _end_rollout_update(config: Namespace, step: int) -> None:
     try:
         response = requests.get(f"{get_serve_url('rollout')}/end_update_weight", timeout=config.rollout_http_timeout)
         response.raise_for_status()
@@ -128,7 +121,7 @@ def _end_rollout_update(config: Namespace, step: int, *, managed: bool) -> None:
         logger.warning(f"Error ending update weight for rollout_id {step}: {exc}")
 
 
-def _evaluate_rollout(config: Namespace, step: int, *, asynchronous: bool, managed: bool) -> None:
+def _evaluate_rollout(config: Namespace, step: int, *, asynchronous: bool) -> None:
     try:
         rollout_url = get_serve_url("rollout")
         try:
@@ -139,7 +132,7 @@ def _evaluate_rollout(config: Namespace, step: int, *, asynchronous: bool, manag
             logger.warning(f"Error during actor post-train evaluation for rollout_id {step}: {exc}")
     finally:
         if asynchronous:
-            _end_rollout_update(config, step, managed=managed)
+            _end_rollout_update(config, step)
 
 
 def complete_inference_step(
@@ -148,7 +141,6 @@ def complete_inference_step(
     step: int,
     *,
     has_rollout: bool,
-    managed: bool,
     settle: Callable[[list], list] = wait_all,
 ) -> None:
     """Coordinate the same post-training stages with or without recovery."""
@@ -164,10 +156,10 @@ def complete_inference_step(
     if asynchronous:
         wait_for_previous_eval()
         started = time.monotonic()
-        rollout_only, actor_fwd_only = check_services_health(config, managed=managed)
+        rollout_only, actor_fwd_only = check_services_health(config)
         settle(train_group.async_inference_call("record_inference_wait", time.monotonic() - started))
         if config.hybrid and actor_fwd_only:
-            _end_rollout_update(config, step, managed=managed)
+            _end_rollout_update(config, step)
             settle(train_group.async_inference_call("finish_training_metrics", step))
             return
     if config.fully_async and not config.hybrid:
@@ -180,7 +172,7 @@ def complete_inference_step(
     settle_weights(refs)
     if not asynchronous:
         settle(train_group.async_inference_call("finish_training_metrics", step))
-    _evaluate_rollout(config, step, asynchronous=asynchronous, managed=managed)
+    _evaluate_rollout(config, step, asynchronous=asynchronous)
     if step + 1 == config.num_rollout:
         wait_for_previous_eval()
     if asynchronous:

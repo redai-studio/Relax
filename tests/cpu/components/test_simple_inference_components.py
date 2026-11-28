@@ -337,7 +337,6 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
         step=4,
         actor_model=group,
         rollout_manager=object(),
-        _managed_lora_publication=False,
         _recovery=gate,
         _maybe_save_model=lambda: events.append("save"),
     )
@@ -397,7 +396,6 @@ def test_failed_weight_sync_does_not_commit_training_step(monkeypatch, failure):
         rollout_http_timeout=2,
         inference_recovery_state=SimpleNamespace(begin_sync=remote(state.begin_sync), end_sync=remote(state.end_sync)),
     )
-    actor._managed_lora_publication = False
     actor._recovery = recovery.RecoveryGate(actor.config, "actor")
     actor_cls = actor_module.Actor.func_or_class
     actor._execute_training = lambda: actor_cls._execute_training(actor)

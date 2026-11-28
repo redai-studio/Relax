@@ -105,13 +105,9 @@ def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypat
         backend.tracking_utils.flush_metrics.assert_not_called()
         if step < failed_updates:
             with pytest.raises(RuntimeError, match="Failed to fetch rollout topology: DCS coordinator unavailable"):
-                inference_sync.complete_inference_step(
-                    args, group, step, has_rollout=True, managed=False, settle=lambda refs: refs
-                )
+                inference_sync.complete_inference_step(args, group, step, has_rollout=True, settle=lambda refs: refs)
         else:
-            inference_sync.complete_inference_step(
-                args, group, step, has_rollout=True, managed=False, settle=lambda refs: refs
-            )
+            inference_sync.complete_inference_step(args, group, step, has_rollout=True, settle=lambda refs: refs)
 
     backend.tracking_utils.flush_metrics.assert_called_once()
     metrics = backend.tracking_utils.log.call_args.args[1]
@@ -125,9 +121,7 @@ def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypat
         assert duration_us == metrics[f"perf/{name}_time"] * 1_000_000
     advance(5)
     worker.train_async(step + 1)
-    inference_sync.complete_inference_step(
-        args, group, step + 1, has_rollout=True, managed=False, settle=lambda refs: refs
-    )
+    inference_sync.complete_inference_step(args, group, step + 1, has_rollout=True, settle=lambda refs: refs)
     assert backend.tracking_utils.flush_metrics.call_count == 2
     next_metrics = backend.tracking_utils.log.call_args.args[1]
     assert (next_metrics["perf/train_time"], next_metrics["perf/train_wait_time"]) == (3, 5)

@@ -55,10 +55,7 @@ from relax.agentic.session.service import (
     _SessionResultCell,
 )
 from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest, check_messages
-from relax.engine.lora_versions.manager import SessionKey
 from relax.utils.types import Sample
-from tests.cpu.engine.lora_versions.test_manager import publish
-from tests.cpu.engine.lora_versions.test_runtime import host_with_version, remote
 
 
 # ``relax.agentic.rollout`` only needs this logging helper at import time. Keep
@@ -934,7 +931,6 @@ def _backend_adapter(*, lifecycle_enabled: bool) -> SGLangBackendAdapter:
     adapter._session_lifecycle = lifecycle_enabled
     adapter._managed_http = MagicMock(spec=httpx.AsyncClient)
     adapter._requests = {}
-    adapter._session_endpoints = {}
     adapter.tokenizer = _FakeTokenizer()
     adapter.compiler = SimpleNamespace(processor=None)
     return adapter
@@ -1145,11 +1141,9 @@ async def test_agentic_r3_handoff_by_wire_id(monkeypatch, agentic_replay_store, 
             "meta_info": {"finish_reason": {"type": "stop"}, "routed_experts": sglang._wire_ref(route)},
         }
 
-    monkeypatch.setattr(adapter, "_managed_post", send)
+    monkeypatch.setattr(adapter, "_worker_urls", AsyncMock(return_value=["http://worker"]))
     monkeypatch.setattr(runtime_mod, "post", send)
-    result = adapter.generate(
-        input_ids=[1], sampling_params={}, session_id="s", request_id="r", lora_path="v", engine_url="http://worker"
-    )
+    result = adapter.generate(input_ids=[1], sampling_params={}, session_id="s", request_id="r")
     if delivery == "success":
         meta = (await result).meta_info
         producer = runtime_mod.replay_data_manager.register_producer({"moe"})
@@ -2472,11 +2466,10 @@ async def test_pause_abort_keeps_wire_id_until_ambiguous_generation_is_cleaned_u
     assert not ir.backend_started and not adapter._requests
 
 
-@pytest.mark.parametrize("managed", [False, True])
-async def test_parameter_rejection_fails_only_current_ir(monkeypatch, managed, caplog):
-    shard, group, session, ir, _host, _manager = _managed_shard_session()
-    if not managed:
-        session.lora_key = None
+async def test_parameter_rejection_fails_only_current_ir(monkeypatch, caplog):
+    monkeypatch.setattr(service_mod.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(service_mod.logger, "propagate", False)
+    shard, group, session, ir = _router_recovery_shard()
     adapter = _backend_adapter(lifecycle_enabled=False)
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
     shard._generation_backend = adapter
@@ -2486,7 +2479,6 @@ async def test_parameter_rejection_fails_only_current_ir(monkeypatch, managed, c
     async def rejected(*_args, **_kwargs):
         raise httpx.HTTPStatusError("invalid parameter", request=request, response=response)
 
-    adapter._managed_post = rejected
     monkeypatch.setattr(runtime_mod, "post", rejected)
     sibling = _requeue_ir()
     sibling.request_id = "sibling"
@@ -2505,8 +2497,6 @@ async def test_parameter_rejection_fails_only_current_ir(monkeypatch, managed, c
     assert not adapter._requests and not shard._pending_backend_cleanups
     session.live_irs.clear()
     sibling.waiter.cancel()
-    if managed:
-        await shard._release_lora_session(session)
 
 
 @pytest.mark.asyncio
@@ -2614,330 +2604,6 @@ async def test_agentic_503_is_pre_dispatch_before_permit_cleanup_finishes():
     assert task.done() and list(session.queued_irs) == [ir]
     assert ir.backend_started is False
     abort_request.assert_not_awaited()
-
-
-def _managed_shard_session():
-    shard, group, session, ir = _router_recovery_shard()
-    shard._trajectory_recorder = service_mod.ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
-    host, manager = host_with_version()
-    manager.register_shard("s", "boot")
-    shard._lora_runtime = SimpleNamespace(
-        bind=remote(host.bind),
-        route=remote(host.route),
-        release=remote(host.release),
-        advance_watermark=remote(host.advance_watermark),
-        close_shard=remote(host.close_shard),
-    )
-    shard._lora_release_lock = asyncio.Lock()
-    shard._lora_shard_id = "s"
-    shard._lora_instance_id = "boot"
-    shard._lora_sequence = 1
-    shard._lora_live_sequences = {0}
-    shard._lora_pending_releases = set()
-    shard._agent_cleanup_tasks = set()
-    shard._permit_cleanup_tasks = set()
-    shard._session_records = {session.session_id: session}
-    shard.args.agentic_session_lifecycle = False
-    session.lora_key = SessionKey("s", "boot", 0)
-    return shard, group, session, ir, host, manager
-
-
-async def test_managed_session_bind_lost_reply_retries_original_key():
-    shard, _group, session, _ir, host, manager = _managed_shard_session()
-
-    async def lost_reply(key):
-        await host.bind(key)
-        raise TimeoutError("lost bind reply")
-
-    shard._lora_runtime.bind = remote(lost_reply)
-    with pytest.raises(TimeoutError):
-        await shard._bind_lora_session(session)
-    publish(manager, 1)
-    shard._lora_runtime.bind = remote(host.bind)
-    bound = await shard._bind_lora_session(session)
-    assert bound.version_id == 0
-    assert manager.publication(0).session_count == 1
-    assert manager.publication(1).session_count == 0
-
-
-async def test_managed_session_finish_publishes_before_pending_bind_cleanup():
-    shard, group, session, ir, host, manager = _managed_shard_session()
-    entered, resume = asyncio.Event(), asyncio.Event()
-
-    async def delayed_bind(key):
-        binding = await host.bind(key)
-        entered.set()
-        await resume.wait()
-        return binding
-
-    shard._lora_runtime.bind = remote(delayed_bind)
-    backend = SimpleNamespace(generate=AsyncMock(), abort_request=AsyncMock(), close_session=AsyncMock())
-    shard._generation_backend = backend
-    task = asyncio.create_task(shard._run_ir(session, ir))
-    ir.runner_task = task
-    await entered.wait()
-    closing = asyncio.create_task(shard._finish_session(session, None))
-    assert await asyncio.wait_for(closing, 2) is None
-    assert session.result_cell.terminal and session not in group.sessions
-    assert manager.publication(0).session_count == 1
-    resume.set()
-    while shard._agent_cleanup_tasks:
-        await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks)), 2)
-    backend.generate.assert_not_awaited()
-    assert manager.publication(0).session_count == 0
-    assert session not in group.sessions
-    assert not shard._lora_live_sequences
-
-
-@pytest.mark.parametrize("failure_stage", ["close", "release"])
-async def test_managed_cleanup_failure_keeps_result_and_retries_release(failure_stage):
-    shard, group, session, _ir, host, manager = _managed_shard_session()
-    await shard._bind_lora_session(session)
-    shard._generation_backend = SimpleNamespace(
-        close_session=AsyncMock(side_effect=TimeoutError("close unavailable") if failure_stage == "close" else None),
-        abort_request=AsyncMock(),
-    )
-    if failure_stage == "release":
-        shard._lora_runtime.release = remote(AsyncMock(side_effect=TimeoutError("release unavailable")))
-    await shard._finish_session(session, None)
-    while shard._agent_cleanup_tasks:
-        await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True), 2)
-    assert session.result_cell.dropped and not group.sessions
-    assert shard._lora_pending_releases == ({session.lora_key} if failure_stage == "release" else set())
-    shard._lora_runtime.release = remote(host.release)
-    await shard.lora_heartbeat()
-    assert not shard._lora_pending_releases and not shard._lora_live_sequences
-    assert manager.publication(0).session_count == 0
-    if failure_stage == "release":
-        assert shard._pending_backend_cleanups == {session.session_id: session}
-        shard._schedule_agent_cleanup(session, session.result_cell.payload)
-        while shard._agent_cleanup_tasks:
-            await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks)), 2)
-    assert not shard._pending_backend_cleanups
-
-
-async def test_managed_release_retries_after_cleanup_cancels_pending_bind():
-    shard, _group, session, _ir, _host, manager = _managed_shard_session()
-    await shard._bind_lora_session(session)
-    session.lora_bind_task = asyncio.create_task(asyncio.Event().wait())
-    releasing = asyncio.create_task(shard._release_lora_session(session))
-    try:
-        await asyncio.sleep(0)
-        assert shard._lora_pending_releases == {session.lora_key}
-        releasing.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await releasing
-        assert manager.publication(0).session_count == 1
-        assert shard._lora_live_sequences == {session.lora_key.sequence}
-        await shard.lora_heartbeat()
-        assert not shard._lora_pending_releases and not shard._lora_live_sequences
-        assert manager.publication(0).session_count == 0
-    finally:
-        releasing.cancel()
-        session.lora_bind_task.cancel()
-        await asyncio.gather(releasing, session.lora_bind_task, return_exceptions=True)
-
-
-async def test_managed_release_retry_watermark_preserves_unbound_prelaunch_session():
-    shard, _group, session, _ir, host, manager = _managed_shard_session()
-    # Sequence zero is an older prelaunch Session, not yet bound.
-    session.lora_key = SessionKey("s", "boot", 1)
-    shard._lora_live_sequences = {0, 1}
-    shard._lora_sequence = 2
-    await shard._bind_lora_session(session)
-
-    async def lost_release(key):
-        await host.release(key)
-        raise TimeoutError("lost release reply")
-
-    shard._lora_runtime.release = remote(lost_release)
-    assert isinstance(await shard._release_lora_session(session), TimeoutError)
-    assert shard._lora_pending_releases == {session.lora_key}
-    assert shard._lora_live_sequences == {0, 1}
-    shard._lora_runtime.release = remote(host.release)
-    await shard.lora_heartbeat()
-    assert shard._lora_live_sequences == {0}
-    assert await host.bind(SessionKey("s", "boot", 0)) == session.lora_binding
-    assert manager.publication(0).session_count == 1
-
-
-async def test_managed_session_keeps_version_across_abort_resume_and_tool_gap():
-    shard, _group, session, ir, _host, manager = _managed_shard_session()
-    calls = []
-
-    async def generate(**kwargs):
-        calls.append(kwargs)
-        return SimpleNamespace(
-            new_tokens=[], new_log_probs=[], finish_type="abort", meta_info={"weight_version": "mutable"}, elapsed=0.1
-        )
-
-    shard._generation_backend = SimpleNamespace(generate=generate, tokenizer=_FakeTokenizer())
-    for iteration in range(2):
-        if iteration:
-            publish(manager, 1)
-            session.queued_irs.clear()
-        task = asyncio.create_task(shard._run_ir(session, ir))
-        ir.runner_task = task
-        await task
-    assert len(calls) == 2
-    assert calls[0]["lora_path"] == calls[1]["lora_path"] == session.lora_binding.lora_name
-    assert calls[0]["engine_url"] == calls[1]["engine_url"]
-    assert ir.pending_weight_version_delta == ["0", "0"]
-    assert ir.latest_backend_meta["engine_weight_version"] == "mutable"
-    assert manager.publication(0).session_count == 1
-
-
-async def test_managed_generation_transport_error_aborts_and_ends_session():
-    from relax.agentic.observability import SessionObservation
-
-    shard, _group, session, ir, _host, manager = _managed_shard_session()
-    session.observation = SessionObservation()
-    backend = SimpleNamespace(
-        generate=AsyncMock(side_effect=httpx.ReadError("accepted then disconnected")),
-        abort_request=AsyncMock(),
-        close_session=AsyncMock(),
-        tokenizer=_FakeTokenizer(),
-    )
-    shard._generation_backend = backend
-    task = asyncio.create_task(shard._run_ir(session, ir))
-    ir.runner_task = task
-    await asyncio.wait_for(task, 2)
-    backend.generate.assert_awaited_once()
-    assert isinstance(session.result_cell.payload, RuntimeGroupError)
-    assert session.session_id not in shard._session_records
-    while shard._agent_cleanup_tasks:
-        await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks)), 2)
-    assert manager.publication(0).session_count == 0
-    backend.abort_request.assert_awaited_once()
-    assert backend.abort_request.call_args.args[0] == backend.generate.call_args.kwargs["request_id"]
-    observation = session.observation
-    assert not observation.token_count_complete
-    (attempt,) = observation.calls[ir.request_id]["attempts"]
-    assert attempt["status"] == "failed" and attempt["reason_code"] == "ReadError"
-    assert attempt["started_at"] <= attempt["finished_at"]
-
-
-async def test_managed_abort_failure_keeps_version_until_session_cleanup_retries():
-    shard, _group, session, ir, _host, manager = _managed_shard_session()
-    backend = SimpleNamespace(
-        generate=AsyncMock(side_effect=httpx.ReadError("accepted then disconnected")),
-        abort_request=AsyncMock(side_effect=[TimeoutError("abort unavailable"), None]),
-        close_session=AsyncMock(return_value=True),
-        tokenizer=_FakeTokenizer(),
-    )
-    shard._generation_backend = backend
-    runner = asyncio.create_task(shard._run_ir(session, ir))
-    ir.runner_task = runner
-    await asyncio.wait_for(runner, 1)
-    while shard._agent_cleanup_tasks:
-        await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True), 1)
-    assert session.result_cell.terminal
-    assert list(shard._pending_backend_cleanups.values()) == [session]
-    assert manager.publication(0).session_count == 1
-    backend.close_session.assert_not_awaited()
-    shard._schedule_agent_cleanup(session, session.result_cell.payload)
-    while shard._agent_cleanup_tasks:
-        await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True), 1)
-    assert backend.abort_request.await_count == 2
-    assert manager.publication(0).session_count == 0
-    assert not shard._pending_backend_cleanups
-
-
-async def test_managed_backend_direct_transport_never_resends_and_cleans_endpoint_maps(monkeypatch):
-    adapter = _backend_adapter(lifecycle_enabled=True)
-    requests = []
-
-    async def transport(request):
-        requests.append(request)
-        raise httpx.ReadError("accepted then disconnected")
-
-    adapter._managed_http = httpx.AsyncClient(transport=httpx.MockTransport(transport))
-    monkeypatch.setattr(runtime_mod, "post", AsyncMock(side_effect=AssertionError("must not resend")))
-    try:
-        with pytest.raises(httpx.ReadError):
-            await adapter.generate(
-                input_ids=[1],
-                sampling_params={},
-                session_id="s",
-                request_id="r",
-                lora_path="version",
-                engine_url="http://managed",
-            )
-        assert len(requests) == 1
-        assert json.loads(requests[0].content)["lora_path"] == "version"
-        assert str(requests[0].url) == "http://managed/generate"
-        cleanup = AsyncMock(side_effect=TimeoutError("cleanup unavailable"))
-        monkeypatch.setattr(runtime_mod, "post", cleanup)
-        with pytest.raises(TimeoutError):
-            await adapter.abort_request("r")
-        assert cleanup.call_args.args[0] == "http://managed/abort_request"
-        assert not await adapter.close_session("s", timeout_s=1)
-        assert adapter._requests["r"].targets == {"http://managed"}
-        assert not adapter._session_endpoints
-    finally:
-        await adapter._managed_http.aclose()
-
-
-async def test_managed_transport_failure_and_concurrent_finish_do_not_wait_on_each_other():
-    shard, _group, session, ir, _host, manager = _managed_shard_session()
-    entered, resume = asyncio.Event(), asyncio.Event()
-
-    async def abort(_request_id):
-        entered.set()
-        await resume.wait()
-
-    shard._generation_backend = SimpleNamespace(
-        generate=AsyncMock(side_effect=httpx.ReadError("accepted then disconnected")),
-        abort_request=abort,
-        close_session=AsyncMock(),
-        tokenizer=_FakeTokenizer(),
-    )
-    runner = asyncio.create_task(shard._run_ir(session, ir))
-    ir.runner_task = runner
-    await entered.wait()
-    finishing = asyncio.create_task(shard._finish_session(session, None))
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    resume.set()
-    await asyncio.wait_for(asyncio.gather(runner, finishing), 2)
-    while shard._agent_cleanup_tasks:
-        await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks)), 2)
-    assert manager.publication(0).session_count == 0
-
-
-async def test_managed_shard_shutdown_is_idempotent_after_host_exits():
-    shard, _group, session, _ir, _host, manager = _managed_shard_session()
-    shard._permit_cleanup_tasks = set()
-    shard._generation_backend = SimpleNamespace(
-        abort_request=AsyncMock(),
-        close_session=AsyncMock(),
-        shutdown=AsyncMock(),
-    )
-    await shard._bind_lora_session(session)
-    await shard.shutdown()
-    assert manager.publication(0).session_count == 0
-    assert shard._lora_runtime is None
-    await shard.shutdown()
-    shard._generation_backend.shutdown.assert_awaited_once()
-
-
-async def test_managed_prepare_gate_does_not_bind_and_failed_fleet_injection_closes_all_shards():
-    shard, _group, session, ir, _host, manager = _managed_shard_session()
-    shard._train_generation_open = False
-    shard._generation_backend = SimpleNamespace(generate=AsyncMock())
-    runner = asyncio.create_task(shard._run_ir(session, ir))
-    ir.runner_task = runner
-    await runner
-    assert session.lora_bind_task is None
-    assert manager.publication(0).session_count == 0
-    handles = [SimpleNamespace(set_lora_runtime=remote(AsyncMock()), shutdown=remote(AsyncMock())) for _ in range(2)]
-    handles[1].set_lora_runtime.remote.side_effect = RuntimeError("failed injection")
-    bindings = [SimpleNamespace(actor_name=f"shard-{i}", handle=handle) for i, handle in enumerate(handles)]
-    domain = RuntimeDomain(Namespace(), "train", bindings, concurrency=1)
-    with pytest.raises(RuntimeError, match="failed to configure"):
-        await domain.bind_lora_runtime(object())
-    for handle in handles:
-        handle.shutdown.remote.assert_awaited_once()
 
 
 async def test_pause_abort_propagates_ordinary_error_after_finalization() -> None:

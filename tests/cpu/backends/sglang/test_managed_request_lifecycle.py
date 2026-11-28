@@ -20,7 +20,6 @@ async def tokenizer():
     pytest.importorskip("sglang")
     if Version(metadata.version("sglang")) < Version("0.5.21"):
         pytest.skip("Requires SGLang 0.5.21")
-    sglang_source_path("srt/lora/relax_control.py")
     from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
     from sglang.srt.managers import tokenizer_manager
     from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput
@@ -84,13 +83,13 @@ async def test_retired_parent_abort_reaches_children_and_keeps_lease_until_termi
     manager.abort_request(logical)
     assert {call.args[0].rid for call in manager._dispatch_to_scheduler.call_args_list} == set(children)
     assert manager._dispatch_to_scheduler.call_count == 2
-    assert manager.lora_registry.request_count(parent_state.obj.lora_id) == 1
+    assert manager.lora_registry._counters[parent_state.obj.lora_id].value() == 1
     manager._handle_abort_req(abort_type(rid=children[0]))
-    assert manager.lora_registry.request_count(parent_state.obj.lora_id) == 1
+    assert manager.lora_registry._counters[parent_state.obj.lora_id].value() == 1
     manager._handle_abort_req(abort_type(rid=children[1]))
     manager._handle_abort_req(abort_type(rid=children[1]))
     await asyncio.gather(*manager._lora_release_tasks)
-    assert manager.lora_registry.request_count(parent_state.obj.lora_id) == 0
+    assert manager.lora_registry._counters[parent_state.obj.lora_id].value() == 0
     assert not manager.rid_to_state and not manager._lora_draining_requests
     assert not manager.logical_rid_to_child_rids and not manager.child_rid_to_logical_rid
 
@@ -209,7 +208,7 @@ async def test_parent_abort_during_child_mm_preparation_prevents_dispatch(tokeni
         manager.cuda_vmm_feature_transport.cancel_for_dispatch.assert_called_once_with([])
         manager._release_req_states_on_failure({parent.rid, child.rid})
         await asyncio.gather(*manager._lora_release_tasks)
-        assert manager.lora_registry.request_count(parent.lora_id) == 0
+        assert manager.lora_registry._counters[parent.lora_id].value() == 0
     finally:
         resume.set()
         task.cancel()
@@ -235,7 +234,7 @@ async def test_delayed_lora_resolution_does_not_attach_to_reused_id(tokenizer):
         await asyncio.gather(*manager._lora_release_tasks)
         assert manager.rid_to_state[old.rid] is replacement
         assert replacement.lora_lease is None
-        assert manager.lora_registry.request_count(old.lora_id) == 0
+        assert manager.lora_registry._counters[old.lora_id].value() == 0
     finally:
         if task is not None:
             task.cancel()

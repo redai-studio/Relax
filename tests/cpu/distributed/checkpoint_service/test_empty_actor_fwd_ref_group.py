@@ -201,7 +201,7 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
                 empty=lambda shape, **kwargs: CpuTensor([None] * shape[0]),
                 distributed=SimpleNamespace(broadcast=broadcast),
             ),
-            dist=SimpleNamespace(broadcast=broadcast, barrier=barrier, get_rank=lambda: 0),
+            dist=SimpleNamespace(broadcast=broadcast, barrier=barrier, get_rank=lambda group=None: 0),
             httpx=SimpleNamespace(Timeout=lambda **kwargs: None, ReadTimeout=TimeoutError),
             get_gloo_group=lambda: "training-gloo",
             tqdm=lambda **kwargs: SimpleNamespace(update=lambda *args: None),
@@ -216,7 +216,6 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
         actor._named_params_and_buffers = lambda **kwargs: self.methods["_named_params_and_buffers"](actor, **kwargs)
         actor.weight_version = 0
         actor._use_bridge = actor._lora_merge_mode = actor._lora_adapter_mode = False
-        actor.managed_lora_publication_enabled = False
         actor._group_name = "slime-pp_0"
         tensor = CpuTensor([1.25, -3.5])
         actor._megatron.named_params_and_buffers = lambda *args, **kwargs: [("weight", tensor)]
