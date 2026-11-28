@@ -71,8 +71,6 @@ def _translate(exc: BaseException, *, context: str) -> SandboxError:
 
 _DEFAULT_CONNECTION_DIR = "/tmp/relax_sandbox"  # kept for backward-compat; unused under IPC transport
 _DELETE_CHUNK = 256
-# Pid-prefixed so the atexit sweep (below) only reaps this process's own
-# leftovers — sibling Ray workers on the same host stay safe.
 _SESSION_TMP_PREFIX = "a-"
 _CONNECTION_DIR_NAME = "c"
 # Leave time for env.close() inside the framework's root TERM window.

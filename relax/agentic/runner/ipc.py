@@ -124,7 +124,7 @@ class _LauncherProcess:
         return await asyncio.shield(self._exit)
 
     async def terminate(self) -> None:
-        """Ask the daemon to terminate and join the complete process group."""
+        """Ask the daemon to stop the agent root process."""
 
         try:
             if not self._exit.done():
@@ -423,7 +423,7 @@ class ManagedAgentProcess:
         await self._pause_timeout()
 
     async def terminate_and_join(self) -> None:
-        """Terminate the process group and join its task."""
+        """Stop the managed agent and join its Session task."""
 
         self._terminated = True
         await self._pause_timeout()

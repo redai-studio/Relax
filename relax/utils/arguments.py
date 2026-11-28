@@ -1721,7 +1721,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Active runtime budget in seconds for each managed-command agent session. "
                     "The clock runs while the session is admitted and pauses while it is gated; "
-                    "on timeout, SIGTERM is sent to the managed agent process group."
+                    "on timeout, SIGTERM is sent to the managed agent root process."
                 ),
             )
             parser.add_argument(

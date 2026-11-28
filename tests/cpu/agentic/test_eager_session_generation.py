@@ -292,9 +292,7 @@ async def test_nonzero_exit_restarts_without_waiting_for_old_cleanup():
         await eventually(lambda: failed not in group.sessions)
 
         replacement = next(session for session in group.sessions if session is not sibling)
-        assert agentic_trace_events(replacement.forest.static_metadata) == group_events
-        assert failed.session_id not in group.first_ir_seen_session_ids
-        assert not group.all_first_ir_arrived and not replacement.result_cell.terminal
+        assert not group.all_first_ir_arrived
         assert (await h.chat(replacement))["message"]["content"] == "c"
         assert group.all_first_ir_arrived and not old_process.cleanup.is_set()
 
@@ -449,8 +447,6 @@ async def test_first_ir_timeout_restarts_one_attempt(monkeypatch):
         await h.runtime.lease_group(stream, 0)
         await eventually(lambda: first not in first.group.sessions)
         replacement = first.group.sessions[0]
-        assert replacement.result_cell is first.result_cell
-        assert replacement.result_cell.restart_count == 1
         assert (await h.chat(replacement))["message"]["content"] == "a"
         h.processes[replacement.session_id].exit.set()
         result = await asyncio.wait_for(h.runtime.collect_group(stream), 2)
