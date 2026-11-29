@@ -8450,7 +8450,7 @@ index c40145219..3abd8b8df 100644
 +    def _forward_native(
          self,
 diff --git a/megatron/core/transformer/moe/fused_a2a.py b/megatron/core/transformer/moe/fused_a2a.py
-index 0336cce5a..33295ab9e 100644
+index 0336cce5a..5a8882e63 100644
 --- a/megatron/core/transformer/moe/fused_a2a.py
 +++ b/megatron/core/transformer/moe/fused_a2a.py
 @@ -11,3 +11,3 @@ from megatron.core.utils import internal_api
@@ -8483,25 +8483,32 @@ index 0336cce5a..33295ab9e 100644
 +    except ImportError:
 +        HAVE_DEEP_EP_V2 = False
  
-@@ -94,3 +101,6 @@ def get_elastic_buffer(
+@@ -94,3 +101,13 @@ def get_elastic_buffer(
      """Get or create a DeepEP v2 elastic buffer for all-to-all communication."""
 -    global _elastic_buffer
 +    global _elastic_buffer, ElasticBuffer
 +
 +    if ElasticBuffer is None:
 +        from _relax_deep_ep_v2 import ElasticBuffer
++
++    # DeepEP reads the NCCL communicator handle even for a size query. PyTorch
++    # creates it lazily on the first collective on this exact process group.
++    if _elastic_buffer is None or _elastic_buffer.group != group:
++        ready = torch.ones(1, dtype=torch.int32, device=torch.cuda.current_device())
++        torch.distributed.all_reduce(ready, group=group)
++        torch.cuda.current_stream().synchronize()
  
-@@ -502,3 +512,3 @@ def _has_parameter(function: Callable, parameter: str) -> bool:
+@@ -502,3 +519,3 @@ def _has_parameter(function: Callable, parameter: str) -> bool:
  try:
 -    from deep_ep import HybridEPBuffer
 +    from _relax_hybrid_ep import HybridEPBuffer
  
-@@ -509,3 +519,3 @@ try:
+@@ -509,3 +526,3 @@ try:
      try:
 -        import hybrid_ep_cpp
 +        from _relax_hybrid_ep import hybrid_ep_cpp
  
-@@ -527,4 +537,4 @@ _hybrid_ep_buffer = None
+@@ -527,4 +544,4 @@ _hybrid_ep_buffer = None
  
 -# HybridEP dispatch/combine kernels use 64-token chunks for their public APIs.
 -HYBRIDEP_TOKEN_ALIGNMENT = 64
@@ -8547,7 +8554,7 @@ index 89c52296e..1ddf63ff8 100644
 +                    output = self.cached_output * self.gate_score
                  self.gate_score = None
 diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
-index 3c6ab4b0f..3bc0361e9 100644
+index 3c6ab4b0f..4c312976c 100644
 --- a/megatron/core/transformer/moe/token_dispatcher.py
 +++ b/megatron/core/transformer/moe/token_dispatcher.py
 @@ -1140,5 +1140,11 @@ class _HybridEPManager(_DispatchManager):
@@ -8565,7 +8572,33 @@ index 3c6ab4b0f..3bc0361e9 100644
 +                    [num_tokens], device=routing_map.device, dtype=torch.long
 +                )
              torch.distributed.all_reduce(
-@@ -1964,3 +1970,8 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+@@ -1608,3 +1614,9 @@ class _DeepepV2Manager(_DeepepManager):
+         self.config = config
++        # Packed sequences can have different local lengths on the same EP group.
++        # DeepEP requires the same allocation and dispatch capacity on every rank.
++        configured_capacity = os.getenv("DEEPEP_V2_MAX_TOKENS_PER_RANK")
++        self.max_tokens_per_rank = int(configured_capacity) if configured_capacity else None
++        if self.max_tokens_per_rank is not None and self.max_tokens_per_rank <= 0:
++            raise ValueError("DEEPEP_V2_MAX_TOKENS_PER_RANK must be positive")
+-
++
+         self.router_topk = router_topk
+@@ -1633,5 +1645,8 @@ class _DeepepV2Manager(_DeepepManager):
+     def _get_buffer(self, hidden_states: torch.Tensor):
++        capacity = self.max_tokens_per_rank or hidden_states.shape[0]
++        if hidden_states.shape[0] > capacity:
++            raise ValueError(f"DeepEP v2 input has {hidden_states.shape[0]} rows, exceeding capacity {capacity}")
+         self.buffer = get_elastic_buffer(
+             self.group,
+-            num_max_tokens_per_rank=hidden_states.shape[0],
++            num_max_tokens_per_rank=capacity,
+             hidden=hidden_states.shape[1],
+@@ -1662,3 +1677,3 @@ class _DeepepV2Manager(_DeepepManager):
+                 self.num_experts,
+-                num_max_tokens_per_rank=hidden_states.shape[0],
++                num_max_tokens_per_rank=buffer.num_max_tokens_per_rank,
+                 expert_alignment=1,
+@@ -1964,3 +1979,8 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
              assert self.tp_size * self.ep_size > 1, "DeepEP v2 dispatcher requires TPxEP > 1"
 -            self._comm_manager = _DeepepV2Manager(
 +            manager_class = _DeepepV2Manager
