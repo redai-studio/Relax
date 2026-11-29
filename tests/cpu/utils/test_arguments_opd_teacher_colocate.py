@@ -77,6 +77,7 @@ def _opd_args() -> SimpleNamespace:
     return SimpleNamespace(
         loss_type="grpo",
         task_type="causal_lm",
+        num_labels=None,
         eval_config=None,
         eval_prompt_data=None,
         disable_thinking=False,
@@ -121,6 +122,7 @@ def _opd_args() -> SimpleNamespace:
         eval_size=None,
         custom_dataset_class_path=None,
         save_interval=None,
+        save_lora_only=False,
         save=None,
         sft_predict_interval=None,
         advantage_estimator="grpo",
@@ -183,6 +185,11 @@ def _opd_args() -> SimpleNamespace:
         hybrid=False,
         fully_async=False,
         sft_chunked_logits=False,
+        save_hf=None,
+        save_hf_dtype="bf16",
+        save_hf_fp8_quant_mode="block",
+        save_hf_fp8_block_size=None,
+        save_hf_post_hook_path=None,
     )
 
 
