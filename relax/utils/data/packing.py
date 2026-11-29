@@ -2,6 +2,32 @@
 
 """CPU-only bin packing shared by local and wholepack scheduling."""
 
+from argparse import Namespace
+
+
+def uses_mok_mxfp8(args: Namespace) -> bool:
+    recipe = getattr(args, "fp8_recipe", None)
+    return (
+        getattr(args, "moe_megakernel_backend", None) == "mok"
+        and bool(getattr(args, "fp8", None))
+        and getattr(recipe, "value", recipe) == "mxfp8"
+    )
+
+
+def vl_cp_document_alignment(args: Namespace, tp_size: int, cp_size: int) -> int:
+    """MoK MXFP8 needs a full tile on each TP/CP shard."""
+    return tp_size * cp_size * (32 if uses_mok_mxfp8(args) else 2)
+
+
+def padded_document_length(length: int, alignment: int) -> int:
+    return (length + alignment - 1) // alignment * alignment
+
+
+def vl_cp_padded_lengths(lengths: list[int], args: Namespace, tp_size: int, cp_size: int) -> list[int]:
+    """Physical lengths of unsplit Bridge documents before CP partitioning."""
+    alignment = vl_cp_document_alignment(args, tp_size, cp_size)
+    return [padded_document_length(length, alignment) for length in lengths]
+
 
 def get_binpack_partitions(total_lengths: list[int], max_tokens_per_gpu: int) -> list[list[int]]:
     """Worst-fit-decreasing bin packing, matching ms-swift's

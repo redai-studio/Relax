@@ -190,3 +190,25 @@ def test_gae_adapter_forwards_shaped_rewards_and_padding(cp_disabled, monkeypatc
     expected_rewards = [torch.tensor([-0.05, -0.1, 1.35]), torch.tensor([-0.2, -2.25])]
     for actual, expected in zip(seen["args"][3], expected_rewards, strict=True):
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_gae_shapes_terminal_reward_on_its_cp_rank(monkeypatch, rank):
+    mpu = pytest.importorskip("megatron.core").mpu
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda: rank)
+    # Capture the actual rewards handed to GAE before its cross-rank gather.
+    monkeypatch.setattr(advantages_module, "get_advantages_and_returns_batch", lambda *a, **kw: (a[3], a[3]))
+    positions = torch.arange(128).view(8, 16)[[rank, 7 - rank]].flatten()
+    totals, responses = [103, 33, 37, 5], [100, 1, 1, 0]
+    predictors = [positions[(positions >= n - r - 1) & (positions < n - 1)] for n, r in zip(totals, responses)]
+    shaped, _ = compute_advantages_and_returns(
+        _args("ppo"),
+        rewards=[1.5] * len(totals),
+        kl=[torch.zeros_like(seq, dtype=torch.float32) for seq in predictors],
+        total_lengths=totals,
+        response_lengths=responses,
+        padded_total_lengths=[128] * len(totals),
+    )
+    for actual, seq, total in zip(shaped, predictors, totals, strict=True):
+        torch.testing.assert_close(actual, (seq == total - 2).float() * 1.5)

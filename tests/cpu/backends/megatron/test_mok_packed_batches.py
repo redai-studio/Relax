@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from argparse import Namespace
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -77,3 +77,40 @@ def test_legacy_vl_cp_forward_excludes_alignment_padding_from_aux_loss(monkeypat
     reference_routes, reference_scores = compute_routing_scores_for_aux_loss(logits[expected], 1, "softmax")
     torch.testing.assert_close(routed.sum(0), reference_routes.sum(0))
     torch.testing.assert_close(scores.sum(0), reference_scores.sum(0))
+
+
+@pytest.mark.parametrize("pre_process,has_input", [(True, True), (False, False), (True, False)])
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_qwen_decoder_and_mtp_receive_their_own_padding_layout(monkeypatch, pre_process, has_input, tp_rank):
+    text = pytest.importorskip("megatron.bridge.models.qwen_vl.modelling_qwen3_vl.text_model")
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.tensor_parallel import mappings
+
+    # SP scatter is a local slice; use the explicit TP group without starting a rendezvous.
+    monkeypatch.setattr(mappings, "get_tensor_model_parallel_group_if_none", lambda group: group)
+
+    # CP0's two zigzag pieces for a document of 13 tokens padded to 16.
+    ids = torch.tensor([[1, 2, 3, 4, 13, 0, 0, 0]])
+    mask = ids == 0
+    hidden = torch.zeros(4, 1, 2)
+    model = SimpleNamespace(
+        config=Namespace(sequence_parallel=True, ple_layer_ids=[]),
+        pre_process=pre_process,
+        pg_collection=SimpleNamespace(tp=SimpleNamespace(size=lambda: 2, rank=lambda: tp_rank)),
+        position_embedding_type="none",
+        mtp_process=False,
+        embedding=Mock(scatter_to_sequence_parallel=False, return_value=torch.zeros(8, 1, 2)),
+        decoder=Mock(return_value=hidden),
+        _postprocess=Mock(return_value=hidden),
+    )
+    model._preprocess = MethodType(GPTModel._preprocess, model)
+    text.Qwen3VLGPTModel.forward(
+        model,
+        ids,
+        None,
+        None,
+        decoder_input=hidden if has_input else None,
+        padding_mask=mask,
+    )
+    torch.testing.assert_close(model.decoder.call_args.kwargs["padding_mask"], mask.chunk(2, dim=1)[tp_rank])
+    torch.testing.assert_close(model._postprocess.call_args.kwargs["padding_mask"], mask)

@@ -123,7 +123,7 @@ def test_vl_cp_mxfp8_padding_preserves_supervised_tokens(monkeypatch, fp8, expec
     assert sorted(supervised) == expected
 
 
-def test_colocated_rollout_metrics_reassemble_mok_cp_response(monkeypatch):
+def test_colocated_rollout_metrics_use_mok_cp_rank_local_contributions(monkeypatch):
     data = _load_data_module(monkeypatch)
     args = Namespace(
         moe_megakernel_backend="mok",

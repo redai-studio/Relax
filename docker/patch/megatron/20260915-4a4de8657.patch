@@ -9904,6 +9904,142 @@ diff --git a/megatron/core/distributed/distributed_data_parallel.py b/megatron/c
          for buffer in self.buffers + self.expert_parallel_buffers:
              buffer.reset()
          for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
+index 0c22b6f..f32bf64 100644
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
+@@ -914,15 +914,6 @@ class Qwen3VLModel(MegatronModule):
+                     combined_embeddings, group=self.pg_collection.tp
+                 )
+                 combined_embeddings = combined_embeddings.contiguous()
+-                if padding_mask is not None:
+-                    padding_mask = (
+-                        tensor_parallel.scatter_to_sequence_parallel_region(
+-                            padding_mask.transpose(0, 1).contiguous(),
+-                            group=self.pg_collection.tp,
+-                        )
+-                        .transpose(0, 1)
+-                        .contiguous()
+-                    )
+ 
+         else:
+             combined_embeddings = None
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
+index b213b74..7662db0 100644
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
+@@ -198,13 +198,24 @@ class Qwen3VLGPTModel(GPTModel):
+         # `_preprocess` can optionally return an extra fused cos/sin buffer (for
+         # flash decode). Match the upstream GPTModel handling to avoid unpack
+         # errors when six values are returned.
++        # Token IDs and the MTP halo use the complete CP shard. The decoder
++        # consumes an SP shard even on pipeline stages without an embedding.
++        router_padding_mask = padding_mask
++        if (
++            padding_mask is not None
++            and self.config.sequence_parallel
++            and (decoder_input is not None or not self.pre_process)
++        ):
++            router_padding_mask = tensor_parallel.scatter_to_sequence_parallel_region(
++                padding_mask.T.contiguous(), group=self.pg_collection.tp
++            ).T.contiguous()
+         preproc_output = self._preprocess(
+             input_ids=input_ids,
+             position_ids=position_ids,
+             decoder_input=decoder_input,
+             inference_context=inference_context,
+             packed_seq_params=packed_seq_params,
+-            padding_mask=padding_mask,
++            padding_mask=router_padding_mask,
+         )
+ 
+         (
+@@ -215,7 +226,7 @@ class Qwen3VLGPTModel(GPTModel):
+             sequence_len_offset,
+         ) = preproc_output[:5]
+         if len(preproc_output) > 5:
+-            padding_mask = preproc_output[5]
++            router_padding_mask = preproc_output[5]
+ 
+         # Per-layer (hashed n-gram) embeddings (Qwen4-Exp PLE) need the raw token ids
+         # prepared before the decoder runs — mirror the base GPTModel.forward.
+@@ -234,7 +245,7 @@ class Qwen3VLGPTModel(GPTModel):
+             # the standard components only.
+             packed_seq_params=packed_seq_params,
+             sequence_len_offset=sequence_len_offset,
+-            padding_mask=padding_mask,
++            padding_mask=router_padding_mask,
+             visual_pos_masks=visual_pos_masks,
+             deepstack_visual_embeds=deepstack_visual_embeds,
+             **(extra_block_kwargs or {}),
+diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gpt_model.py
+index e7e480d..e34a5e9 100644
+--- a/megatron/core/models/gpt/gpt_model.py
++++ b/megatron/core/models/gpt/gpt_model.py
+@@ -369,7 +369,7 @@ class GPTModel(LanguageModule):
+             if padding_mask is not None and self.config.sequence_parallel:
+                 padding_mask = (
+                     tensor_parallel.scatter_to_sequence_parallel_region(
+-                        padding_mask.transpose(0, 1).contiguous()
++                        padding_mask.transpose(0, 1).contiguous(), group=self.pg_collection.tp
+                     )
+                     .transpose(0, 1)
+                     .contiguous()
+@@ -611,7 +611,7 @@ class GPTModel(LanguageModule):
+             rotary_pos_cos,
+             rotary_pos_sin,
+             sequence_len_offset,
+-            padding_mask,
++            router_padding_mask,
+         ) = preproc_output[:6]
+ 
+         rotary_pos_cos_sin = preproc_output[6] if len(preproc_output) == 7 else None
+@@ -637,7 +637,7 @@ class GPTModel(LanguageModule):
+             rotary_pos_cos_sin=rotary_pos_cos_sin,
+             packed_seq_params=packed_seq_params,
+             sequence_len_offset=sequence_len_offset,
+-            padding_mask=padding_mask,
++            padding_mask=router_padding_mask,
+             **decoder_extra_block_kwargs,
+         )
+         # When mHC + MTP, the decoder returns (contracted, multi-stream).
+diff --git a/megatron/core/transformer/multi_token_prediction.py b/megatron/core/transformer/multi_token_prediction.py
+index a4cf771..7d4ad50 100755
+--- a/megatron/core/transformer/multi_token_prediction.py
++++ b/megatron/core/transformer/multi_token_prediction.py
+@@ -2575,6 +2575,14 @@ class MultiTokenPredictionLayer(MegatronModule):
+         if mtp_input_mask is not None:
+             mtp_input_mask = embedding_result[5]
+ 
++        # Roll on the full CP shard at every depth; the MoE router consumes
++        # only the local sequence-parallel rows.
++        router_padding_mask = padding_mask
++        if padding_mask is not None and self.config.sequence_parallel:
++            router_padding_mask = tensor_parallel.scatter_to_sequence_parallel_region(
++                padding_mask.T.contiguous(), group=self.tp_group
++            ).T.contiguous()
++
+         # Legacy GPT MTP owns one outer checkpoint around its projection and Transformer
+         # layer. Hybrid MTP instead delegates full recompute to the nested HybridStack so
+         # that ``recompute_num_layers`` controls its layer chunks without nesting checkpoints.
+@@ -2589,7 +2597,7 @@ class MultiTokenPredictionLayer(MegatronModule):
+                 decoder_input=decoder_input,
+                 input_ids=input_ids,
+                 attention_mask=attention_mask,
+-                padding_mask=padding_mask,
++                padding_mask=router_padding_mask,
+                 context=context,
+                 context_mask=context_mask,
+                 rotary_pos_emb=rotary_pos_emb,
+@@ -2606,7 +2614,7 @@ class MultiTokenPredictionLayer(MegatronModule):
+                 decoder_input=decoder_input,
+                 input_ids=input_ids,
+                 attention_mask=attention_mask,
+-                padding_mask=padding_mask,
++                padding_mask=router_padding_mask,
+                 context=context,
+                 context_mask=context_mask,
+                 rotary_pos_emb=rotary_pos_emb,
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py

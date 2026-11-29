@@ -27,6 +27,7 @@ def _exercise_rank(rank, init_url):
             get_context_parallel_world_size=lambda: 2,
             get_context_parallel_rank=lambda: cp,
             get_context_parallel_group=lambda: cp_groups[dp],
+            get_tensor_model_parallel_world_size=lambda: 1,
             get_data_parallel_world_size=lambda **kwargs: 3,
             get_data_parallel_group=lambda **kwargs: dp_groups[cp],
         )
@@ -79,6 +80,17 @@ def _exercise_rank(rank, init_url):
             replay = it.reset().get_next(["total_lengths"])
             cp_utils.dynamic_cp_split_data(replay, 16)
             assert sum(replay["total_lengths"]) == cp1_tokens[0]
+            # DP2's heaviest CP1 subgroup would have 640 rows. All replicas
+            # must choose CP2 before entering the same MoK collectives.
+            mok_args = SimpleNamespace(
+                moe_megakernel_backend="mok",
+                fp8="e4m3",
+                fp8_recipe="mxfp8",
+                moe_megakernel_backend_config={"fixed_num_local_tokens": 512},
+                sequence_parallel=False,
+            )
+            packed = {"total_lengths": [320 if dp == 2 else 64] * 3}
+            assert cp_utils.dynamic_cp_split_data(packed, 512, mok_args=mok_args, pad_multiplier=128) == 2
     finally:
         dist.destroy_process_group()
 

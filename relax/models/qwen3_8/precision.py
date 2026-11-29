@@ -101,7 +101,7 @@ def _store_mxfp8_weights(module: torch.nn.Module) -> None:
         module.register_parameter(name, quantized)
 
 
-def configure_fp8(model: torch.nn.Module, args: Namespace, *, native_mok_mxfp8: bool = False) -> dict[str, str]:
+def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
     """Configure TE layers before DDP; optionally replace expert weight
     storage."""
     if not getattr(args, "fp8", None):
@@ -130,9 +130,9 @@ def configure_fp8(model: torch.nn.Module, args: Namespace, *, native_mok_mxfp8: 
         raise ValueError(
             "Qwen3.8 FP8 parameters require MXFP8, --use-distributed-optimizer and --reuse-grad-buf-for-mxfp8-param-ag"
         )
-    if mok_muon or native_mok_mxfp8:
+    if mok_muon:
         # Native TE projections inherit global MXFP8 and MoK owns its expert weights.
-        logger.info("Qwen3.8 MoK uses native MXFP8 weights")
+        logger.info("Qwen3.8 MoK uses native MXFP8 weights with layer-wise distributed Muon")
         return {}
     if primary_fp8 and getattr(args, "overlap_param_gather", False):
         raise ValueError("Qwen3.8 FP8 parameter storage currently requires synchronous parameter gather")

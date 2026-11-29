@@ -14,6 +14,7 @@ except ImportError as e:
         "docker/patch/transferqueue; see its README.md for the image build details."
     ) from e
 
+from relax.utils.data.packing import padded_document_length
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
 
 
@@ -94,10 +95,14 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         dp_size: int,
         placement: Literal["sequential", "balanced", "streaming"],
         balance_unit_multiplier: int = 1,
+        document_alignment: int = 1,
+        workspace_tokens: int | None = None,
     ) -> None:
         super().__init__(n_samples_per_prompt=1, balance_unit_multiplier=balance_unit_multiplier)
         self.dp_size = dp_size
         self.placement = placement
+        self.document_alignment = document_alignment
+        self.workspace_tokens = workspace_tokens
         self._partition_task_states: dict[tuple[str, str], _PartitionTaskState] = {}
         self._cache_window_by_key: dict[tuple[str, str, int, int], int] = {}
         self._window_buckets: dict[tuple[str, str, int], dict[int, list[int]]] = {}
@@ -258,6 +263,18 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         for rank in range(dp_size):
             buckets.setdefault(rank, [])
 
+        # Checkpoints retain logical lengths. Charge only pending rows at the
+        # current layout, including rows recovered from an older checkpoint.
+        costs = {
+            row: padded_document_length(resolved_lengths[row], self.document_alignment)
+            for bucket in buckets.values()
+            for row in bucket
+        }
+        if self.workspace_tokens is not None:
+            token_budget = min(token_budget, self.workspace_tokens)
+            if any(cost > self.workspace_tokens for cost in costs.values()):
+                raise ValueError("A restored document's padded length exceeds the fixed MoK workspace")
+
         if not window.admission_closed:
             rows_by_identity, identity_order, custom_meta = self._ready_identities(
                 ready_indexes,
@@ -267,7 +284,7 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
             identity_offset = 0
 
             def bucket_tokens(rank: int) -> int:
-                return sum(resolved_lengths[index] for index in buckets[rank])
+                return sum(costs[index] for index in buckets[rank])
 
             while not window.admission_closed and not all(
                 self._cached_result(partition_id, task_name, rank, batch_index) is not None
@@ -296,13 +313,20 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
                 if len(selected_rows) < ranks_without_rows and not production_done and not closes_window:
                     break
 
+                new_lengths = {index: int(custom_meta[index]["total_lengths"]) for index in selected_rows}
+                new_costs = {
+                    index: padded_document_length(length, self.document_alignment)
+                    for index, length in new_lengths.items()
+                }
+                if self.workspace_tokens is not None and max(new_costs.values()) > self.workspace_tokens:
+                    raise ValueError("A document's padded length exceeds the fixed MoK workspace")
                 self._admit_identities(task_state, window, selected_identities, rows_by_identity)
                 identity_offset += len(selected_identities)
-                new_lengths = {index: int(custom_meta[index]["total_lengths"]) for index in selected_rows}
                 resolved_lengths.update(new_lengths)
+                costs.update(new_costs)
                 _StreamingRowPlacement.place(
                     selected_rows,
-                    new_lengths,
+                    new_costs,
                     buckets,
                     dp_size,
                     [
@@ -337,7 +361,7 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
             bucket = buckets[rank]
             if not bucket:
                 continue
-            row_count = self._select_up_to_budget(bucket, resolved_lengths, token_budget)
+            row_count = self._select_up_to_budget(bucket, costs, token_budget)
             row_count = max(row_count, 1)
             rows = bucket[:row_count]
             del bucket[:row_count]

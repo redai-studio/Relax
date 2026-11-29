@@ -27,6 +27,53 @@ class _Partition:
         return {index: self._custom_meta[index] for index in global_indexes}
 
 
+@pytest.mark.parametrize("task", ["actor_train", "forward_only"])
+def test_streaming_budget_charges_physical_rows_and_preserves_response_lengths(task):
+    lengths = dict.fromkeys(range(18), 112)
+    partition = _Partition(lengths)
+    sampler = IdentityWindowSampler(1, "streaming", document_alignment=128, workspace_tokens=2048)
+    ready = list(lengths)
+    config = dict(
+        batch_size=0,
+        task_name=task,
+        partition_id="p",
+        partition=partition,
+        dp_rank=0,
+        dp_size=1,
+        token_budget=2048,
+        production_done=True,
+    )
+    first, _ = sampler.sample(ready, batch_index=0, **config)
+    assert len(first) == 16
+    restored = IdentityWindowSampler(1, "streaming", document_alignment=128, workspace_tokens=2048)
+    restored.load_checkpoint(sampler.save_checkpoint())
+    remaining = [row for row in ready if row not in first]
+    second, _ = restored.sample(remaining, batch_index=1, **config)
+    assert sorted(first + second) == ready
+    assert [meta["total_lengths"] for meta in partition.get_custom_meta(ready).values()] == [112] * 18
+
+
+@pytest.mark.parametrize("length", [1048576, 1048577])
+def test_streaming_singleton_is_limited_by_workspace_not_packing_target(length):
+    sampler = IdentityWindowSampler(1, "streaming", document_alignment=1024, workspace_tokens=1048576)
+    kwargs = dict(
+        batch_size=0,
+        task_name="actor_train",
+        partition_id="p",
+        partition=_Partition({0: length}),
+        dp_rank=0,
+        dp_size=1,
+        token_budget=524288,
+        batch_index=0,
+        production_done=True,
+    )
+    if length == 1048576:
+        assert sampler.sample([0], **kwargs)[0] == [0]
+    else:
+        with pytest.raises(ValueError, match="fixed MoK workspace"):
+            sampler.sample([0], **kwargs)
+
+
 @pytest.mark.parametrize("first_rank", [0, 1])
 def test_identity_window_sampler_balances_count_windows_after_delayed_arrival(first_rank: int) -> None:
     sampler = IdentityWindowSampler(dp_size=2, placement="balanced")

@@ -107,10 +107,20 @@ def advantage_gae(
     from megatron.core import mpu
 
     shaped_rewards = []
-    cp_rank = mpu.get_context_parallel_rank()
-    for reward, k in zip(rewards, kl, strict=False):
+    cp_size = mpu.get_context_parallel_world_size()
+    for i, (reward, k) in enumerate(zip(rewards, kl, strict=True)):
         k *= -args.kl_coef
-        if cp_rank == 0:
+        owns_last_token = bool(k.numel())
+        if cp_size > 1 and owns_last_token:
+            from relax.backends.megatron.cp_utils import get_logits_and_tokens_offset_with_cp
+
+            _, _, _, spans = get_logits_and_tokens_offset_with_cp(
+                total_lengths[i],
+                response_lengths[i],
+                padded_total_length=padded_total_lengths[i] if padded_total_lengths is not None else None,
+            )
+            owns_last_token = any(end == total_lengths[i] for _, end in spans)
+        if owns_last_token:
             k[-1] += reward
         shaped_rewards.append(k)
     return get_advantages_and_returns_batch(

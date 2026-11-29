@@ -39,10 +39,13 @@ def load_functions(path, names, namespace):
 
 def production_namespace(cp_size, rank, tp_size=2):
     from relax.engine.sft.runtime import is_preference_mode, is_sft_mode
+    from relax.utils.data.packing import uses_mok_mxfp8, vl_cp_padded_lengths
     from relax.utils.env import Envs
 
     namespace = {
         "Envs": Envs,
+        "uses_mok_mxfp8": uses_mok_mxfp8,
+        "vl_cp_padded_lengths": vl_cp_padded_lengths,
         "os": os,
         "torch": torch,
         "F": F,
@@ -65,7 +68,7 @@ def production_namespace(cp_size, rank, tp_size=2):
         "ce_implementation": lambda _: "native",
         "_COMPUTE_MTP_ACCEPTANCE_COUNTS": None,
     }
-    load_functions(ROOT / "relax/backends/megatron/cp_utils.py", ["slice_with_cp", "vl_cp_padded_lengths"], namespace)
+    load_functions(ROOT / "relax/backends/megatron/cp_utils.py", ["slice_with_cp"], namespace)
     load_functions(ROOT / "relax/backends/megatron/data.py", ["get_batch"], namespace)
     load_functions(ROOT / "relax/backends/megatron/model.py", ["_attach_mtp_forward_kwargs"], namespace)
     load_functions(ROOT / "relax/models/common/chunked_mtp_loss.py", ["_chunked_head_ce"], namespace)

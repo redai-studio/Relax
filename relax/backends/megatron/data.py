@@ -20,7 +20,7 @@ from relax.engine.sft.runtime import is_embedding_sft_mode, is_preference_mode, 
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
 from relax.utils.data.data import get_minimum_num_micro_batch_size
-from relax.utils.data.packing import get_binpack_partitions
+from relax.utils.data.packing import get_binpack_partitions, uses_mok_mxfp8
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -509,7 +509,19 @@ def get_batch(
         # estimate CP (fewer DP subdivisions) and lose forward-only throughput. Falls back to
         # args.max_tokens_per_gpu when the iterator didn't record one.
         mt = getattr(data_iterator, "max_tokens_per_gpu", None) or get_args().max_tokens_per_gpu
-        cp_size = dynamic_cp_split_data(batch, mt)
+        args = get_args()
+        if (
+            qkv_format == "thd"
+            and uses_mok_mxfp8(args)
+            and (
+                is_vl_model
+                or getattr(args, "uses_unsplit_forward", False)
+                or batch.get("multimodal_train_inputs") is not None
+            )
+        ):
+            cp_size = dynamic_cp_split_data(batch, mt, mok_args=args, pad_multiplier=pad_multiplier)
+        else:
+            cp_size = dynamic_cp_split_data(batch, mt)
         batch["dynamic_cp_size"] = cp_size
         cp_group = mpu.get_dynamic_data_context_parallel_groups(group_size=cp_size)
         cp_rank = dist.get_rank(cp_group)

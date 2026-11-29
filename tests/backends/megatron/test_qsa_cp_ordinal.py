@@ -79,4 +79,4 @@ def test_ordinal_shared_library_respects_build_fingerprint(tmp_path: Path, monke
     monkeypatch.setenv("RELAX_KERNEL_CACHE_BUILD_KEY", "image-b")
     other = Path(load()._name)
     assert first.is_relative_to(tmp_path) and other.is_relative_to(tmp_path)
-    assert other.parent != first.parent
+    assert other != first

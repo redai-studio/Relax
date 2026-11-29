@@ -836,7 +836,7 @@ def test_bridge_provider_receives_packed_sequence_limits(monkeypatch, max_tokens
 
 
 @pytest.mark.parametrize("te_config", [None, "per-module.yaml"])
-def test_bridge_sets_qwen_mok_fp8_param_before_construction(monkeypatch, te_config):
+def test_bridge_sets_layerwise_muon_fp8_param_before_construction(monkeypatch, te_config):
     provider = _FakeProvider()
     provider.qsa_indexer_n_heads = 4
     provider.ple_layer_ids = [1]
@@ -850,7 +850,9 @@ def test_bridge_sets_qwen_mok_fp8_param_before_construction(monkeypatch, te_conf
         fp8_recipe="mxfp8",
         fp8_param_gather=True,
         overlap_param_gather=True,
-        use_distributed_optimizer=True,
+        optimizer="muon",
+        use_distributed_optimizer=False,
+        use_layer_wise_distributed_optimizer=True,
         reuse_grad_buf_for_mxfp8_param_ag=True,
         te_precision_config_file=te_config,
     )
