@@ -3235,7 +3235,7 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     if not skip_sglang:
         sglang_validate_args(args)
 
-    if getattr(args, "colocate_expert_weight_routing", False) and (
+    if args.colocate_expert_weight_routing and (
         args.train_backend != "megatron" or not args.colocate or args.megatron_to_hf_mode != "bridge"
     ):
         raise ValueError("--colocate-expert-weight-routing requires colocated Megatron Bridge training")
