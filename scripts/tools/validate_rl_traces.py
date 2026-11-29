@@ -253,11 +253,16 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
         if parent_name is not None:
             parent = records.get((trace_id, span.get("parentSpanId")))
             standalone_sample = name == "rl.rollout.sample" and not span.get("parentSpanId")
+            session_sample = name == "rl.rollout.sample" and "rl.session.id" in attrs
             if not standalone_sample and (
                 parent is None or (name != "rl.rollout.sample" and parent[0]["name"] != parent_name)
             ):
                 raise ValueError(f"Missing or incorrect parent for {name}")
-            if not standalone_sample and attrs.get("rl.batch.id") != parent[1].get("rl.batch.id"):
+            if (
+                not standalone_sample
+                and not session_sample
+                and attrs.get("rl.batch.id") != parent[1].get("rl.batch.id")
+            ):
                 raise ValueError(f"Mismatched batch identity for {name}")
             kind = attrs.get("rl.sample.timing")
             if kind not in ("operation", "result"):

@@ -974,6 +974,7 @@ def test_partial_step_close_keeps_resident_tail(tmp_path, rollout_module):
 @pytest.mark.parametrize("rollout_mode", ["train", "eval"])
 def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollout_mode):
     from relax.agentic.session.service import AgenticSessionShard
+    from relax.utils.rl_agent_trace import SessionTrace
 
     args = _obs_args(tmp_path)
     forest, _ = _two_turn_forest()
@@ -984,7 +985,10 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
     group_id = f"{rollout_mode}:dataset_a:7:prepare_group_0"
     session = SimpleNamespace(
-        forest=forest, group=SimpleNamespace(group_id=group_id, rollout_mode=rollout_mode), observation=None
+        forest=forest,
+        group=SimpleNamespace(group_id=group_id, rollout_mode=rollout_mode),
+        observation=None,
+        trace=SessionTrace(),
     )
 
     async def scenario():
@@ -1883,7 +1887,9 @@ def otel_trace(tmp_path, monkeypatch):
 
 def _session_observation_fixture(tmp_path):
     from relax.agentic.observability import SessionObservation
+    from relax.agentic.pipeline import SessionSpec
     from relax.agentic.session import service
+    from relax.utils.rl_agent_trace import SessionTrace
 
     shard = object.__new__(service.AgenticSessionShard.__ray_metadata__.modified_class)
     shard.args = _obs_args(
@@ -1902,20 +1908,32 @@ def _session_observation_fixture(tmp_path):
     shard._agent_cleanup_tasks = set()
     cell = service._SessionResultCell()
     group = service.ResidentGroup("train", "g", {"s": cell}, [], ownership=service.GroupOwnership.RUNTIME)
-    session = service._SessionRecord(group, "s", {}, cell, observation=SessionObservation())
+    session = service._SessionRecord(
+        group,
+        "s",
+        {},
+        cell,
+        observation=SessionObservation(),
+        trace=SessionTrace(shard.args, group=group, spec=SessionSpec(session_id="s", label="gold")),
+    )
     group.sessions.append(session)
     shard._session_records = {"s": session}
     shard._groups = {"g": group}
     return shard, session
 
 
+@pytest.mark.parametrize("with_observation", [False, True])
 @pytest.mark.parametrize("outcome", ["completed", "failed", "pause_resume"])
-def test_session_lifecycle_exports_one_otel_agent_span(tmp_path, rollout_module, otel_trace, outcome):
+def test_session_lifecycle_exports_one_otel_agent_span(
+    tmp_path, rollout_module, otel_trace, outcome, with_observation
+):
     from relax.agentic.runner import AgentExecutionError
     from relax.utils.rl_tracing import flush, initialize_run
 
     async def scenario():
         shard, session = _session_observation_fixture(tmp_path)
+        if not with_observation:
+            session.observation = None
         shard.args.use_agentic_rollout = True
         shard.args.agent_command = "test-agent"
         initialize_run(shard.args)
@@ -1946,13 +1964,13 @@ def test_session_lifecycle_exports_one_otel_agent_span(tmp_path, rollout_module,
         )
         watcher = session.resources.watcher_task
         await shard.resume_generation(0)
-        original_context = session.observation.rl_trace.span.context()
+        original_context = session.trace.agent_span.context()
         if outcome == "pause_resume":
             await shard.pause_generation()
-            assert session.observation.rl_trace.sample.span.is_recording()
-            assert session.observation.rl_trace.span.span.is_recording()
+            assert session.trace.sample_span.span.is_recording()
+            assert session.trace.agent_span.span.is_recording()
             await shard.resume_generation(1)
-            assert session.observation.rl_trace.span.context() == original_context
+            assert session.trace.agent_span.context() == original_context
         finished.set()
         await asyncio.wait_for(watcher, timeout=5)
         assert session.result_cell.terminal and not shard._session_records
@@ -1972,6 +1990,9 @@ def test_session_lifecycle_exports_one_otel_agent_span(tmp_path, rollout_module,
     attributes = {item["key"]: next(iter(item["value"].values())) for item in record["attributes"]}
     assert attributes["rl.session.id"] == "s"
     assert attributes["rl.session.export_count"] == ("0" if outcome == "failed" else "1")
+    if not with_observation:
+        assert "rl.session.turn_count" not in attributes
+        assert "rl.session.output_tokens" not in attributes
     assert record.get("status", {}).get("code", 0) == (2 if outcome == "failed" else 0)
     if outcome == "pause_resume":
         assert "rl.step.id" not in attributes
@@ -2881,7 +2902,7 @@ def test_real_shard_group_exports_sample_spans_without_rollout(tmp_path, rollout
             watchers = [session.resources.watcher_task for session in sessions]
             for session in sessions:
                 session.forest, _ = _two_turn_forest()
-                session.observation.rl_trace.assign(0)
+                session.trace.record_step(0)
             finish.set()
             await asyncio.wait_for(asyncio.gather(*watchers), timeout=5)
             assert not shard._session_records

@@ -44,7 +44,6 @@ logger = get_logger(__name__)
 # These names remain public aliases to the SDK's single process-local state.
 __all__ = [
     "Stage",
-    "rollout_carrier",
     "enabled",
     "initialize_run",
     "get_runtime_envs",
@@ -120,11 +119,3 @@ def inference_headers(headers: dict[str, str] | None = None) -> dict[str, str] |
     if not enabled():
         return headers
     return sdk_inference_headers(headers)
-
-
-def rollout_carrier(observation: Stage) -> dict[str, Any]:
-    return {
-        "headers": observation.headers(),
-        "context": observation.context(),
-        "attributes": observation.child_attributes(),
-    }

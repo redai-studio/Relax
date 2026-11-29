@@ -6,11 +6,19 @@ from __future__ import annotations
 
 import copy
 import time
+from argparse import Namespace
+from contextlib import AbstractContextManager
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.agentic_obs.writers import best_effort
-from relax.utils.rl_tracing import enabled, iteration_attributes, model_name, telemetry
+from relax.utils.rl_tracing import Stage, enabled, inference_context, iteration_attributes, model_name, telemetry
+
+
+if TYPE_CHECKING:
+    from relax.agentic.observability import SessionObservation
+    from relax.agentic.pipeline import SessionSpec
+    from relax.agentic.session.service import ResidentGroup
 
 
 def _timestamps(value: Any) -> Any:
@@ -30,84 +38,114 @@ def _timestamps(value: Any) -> Any:
     return result
 
 
-class AgentTrace:
-    def __init__(self, args: Any, session: Any, session_input: Any) -> None:
-        self.observation = session.observation
-        self.session_id = session.session_id
-        self.prompt_id = getattr(session_input, "prompt_id", None)
+class SessionTrace:
+    """Session-owned spans, with explicit start, data collection and finish.
+
+    An unconfigured instance is inactive. Construction never starts a span.
+    """
+
+    def __init__(
+        self,
+        args: Namespace | None = None,
+        *,
+        group: ResidentGroup | None = None,
+        spec: SessionSpec | None = None,
+    ) -> None:
+        self._args = args
+        self._group = group
+        self._spec = spec
+        self.sample_span: Stage | None = None
+        self.agent_span: Stage | None = None
+
+    @best_effort
+    def start(self) -> None:
+        if (
+            self._args is None
+            or self._spec is None
+            or self._group is None
+            or self.sample_span is not None
+            or not enabled(self._args)
+        ):
+            return
+        spec, group = self._spec, self._group
+        self.session_id = spec.session_id
         self.steps: set[int] = set()
         self.exports: list[dict[str, Any]] = []
         self.version: str | None = None
         self.states: list[dict[str, Any]] = []
+        self.external_links: list[Any] = []
         self.execution = {"start_time": time.time()}
-        self.input = {
-            "input_payload": copy.deepcopy(session_input.input_payload),
-            "sampling_config": copy.deepcopy(session.session_sampling_params),
-        }
-        if session.forest is not None:
-            self.input["label"] = copy.deepcopy(session.forest.label)
-            self.input["tools"] = copy.deepcopy(session_input.input_payload.get("tools", []))
-        self.external_links = copy.deepcopy(getattr(session.forest, "static_metadata", {}).get("external_links", []))
-        origin = getattr(session_input, "rollout_trace", None)
-        self.parent_context = origin["context"] if origin else None
-        attrs = origin["attributes"] if origin else {}
-        attrs = {k: v for k, v in attrs.items() if k != "rl.step.id"}
-        self.batch_id = attrs.get("rl.batch.id")
-        self.memberships: list[dict[str, str]] = [{"batch_id": self.batch_id}] if self.batch_id is not None else []
-        self.sample = telemetry(args).rollout_sample(
+        self.input: dict[str, Any] = {}
+        self._label = spec.label
+        self._failure: tuple[str, str, str] | None = None
+        purpose = "evaluation" if group.rollout_mode == "eval" else "training"
+        self.sample_span = telemetry().rollout_sample(
+            sample_id=self.session_id,
+            group_id=group.group_id,
+            model_name=model_name(self._args),
+            purpose=purpose,
             parent=None,
-            parent_headers=origin["headers"] if origin else None,
+            parent_headers=spec.trace_headers,
+            attributes={"rl.session.id": self.session_id},
+        )
+        self.agent_span = telemetry().agent_run(
+            agent_name=self._args.agent_command,
+            parent=self.sample_span,
             inherit_step=False,
+            purpose=purpose,
             attributes={
-                "rl.model.name": model_name(args),
-                "rl.purpose": "evaluation" if session.group.rollout_mode == "eval" else "training",
-                **attrs,
-                "rl.prompt.id": self.prompt_id,
-                "rl.group.id": session.group.group_id,
-                "rl.sample.id": session.session_id,
-                "rl.session.id": session.session_id,
-                "rl.sample.timing": "operation",
+                "rl.sample.id": self.session_id,
+                "rl.session.id": self.session_id,
+                "rl.group.id": group.group_id,
+                "rl.group.expected_sessions": len(group.result_cells),
             },
         )
-        if session_input.input_payload.get("messages") is not None:
-            self.sample.data("rl.sample.input", session_input.input_payload["messages"])
-        self.span = telemetry(args).agent_run(
-            parent=self.sample,
-            inherit_step=False,
-            attributes={
-                "rl.sample.id": session.session_id,
-                "rl.session.id": session.session_id,
-                "rl.agent.name": args.agent_command,
-                "rl.purpose": "evaluation" if session.group.rollout_mode == "eval" else "training",
-                "rl.group.id": session.group.group_id,
-                "rl.group.expected_sessions": len(session.group.result_cells),
-            },
-        )
+        self._group = None
+        self._spec = None
 
     @best_effort
-    def assign(self, iteration: int, rollout_trace: dict | None = None) -> None:
-        self.steps.add(iteration)
-        batch_id = rollout_trace["attributes"].get("rl.batch.id") if rollout_trace else self.batch_id
-        membership = {"step_id": f"iteration:{iteration}"}
-        if batch_id is not None:
-            membership["batch_id"] = batch_id
-        if batch_id == self.batch_id and self.memberships == [{"batch_id": self.batch_id}]:
-            self.memberships.clear()
-        if membership not in self.memberships:
-            self.memberships.append(membership)
-            if rollout_trace and rollout_trace["context"] != self.parent_context:
-                self.sample.add_link(rollout_trace["context"])
+    def record_config(self, *, input_payload: dict[str, Any], sampling_params: dict[str, Any]) -> None:
+        if self.sample_span is None:
+            return
+        self.input = {
+            "input_payload": copy.deepcopy(input_payload),
+            "sampling_config": copy.deepcopy(sampling_params),
+            "label": copy.deepcopy(self._label),
+            "tools": copy.deepcopy(input_payload.get("tools", [])),
+        }
+        if input_payload.get("messages") is not None:
+            self.sample_span.data("rl.sample.input", input_payload["messages"])
+
+    def headers(self) -> dict[str, str]:
+        return self.agent_span.headers() if self.agent_span is not None else {}
+
+    def inference_context(self, headers: dict[str, str] | None = None) -> AbstractContextManager[None]:
+        return inference_context(self.agent_span, headers)
 
     @best_effort
-    def execution_end(self, error: BaseException | None) -> None:
+    def record_failure(self, failure: tuple[str, str, str] | None) -> None:
+        if self.sample_span is not None and self._failure is None:
+            self._failure = failure
+
+    @best_effort
+    def record_step(self, step: int) -> None:
+        if self.sample_span is None:
+            return
+        self.steps.add(step)
+
+    @best_effort
+    def record_execution_end(self, error: BaseException | None) -> None:
+        if self.sample_span is None:
+            return
         self.execution.update(end_time=time.time(), result="failed" if error else "completed")
         if error:
             self.execution["reason"] = f"{type(error).__name__}: {error}"
 
     @best_effort
-    def capture_states(self, forest: Any) -> None:
-        if forest is None:
+    def record_states(self, forest: Any) -> None:
+        if self.sample_span is None or forest is None:
             return
+        self.external_links = copy.deepcopy(forest.static_metadata.get("external_links", []))
         self.states = [
             {
                 "hash": node.state_hash,
@@ -121,7 +159,9 @@ class AgentTrace:
         ]
 
     @best_effort
-    def capture_exports(self, prepared: list[Any], start_time: float) -> None:
+    def record_exports(self, prepared: list[Any], start_time: float) -> None:
+        if self.sample_span is None:
+            return
         end_time = time.time()
         self.exports = []
         histories = [payload["sample_payload"].get("weight_versions") for _, payload in prepared]
@@ -134,15 +174,13 @@ class AgentTrace:
             and len(versions) == 1
         ):
             self.version = next(iter(versions))
-            self.sample.set("rl.model.version", self.version)
+            self.sample_span.set("rl.model.version", self.version)
         for state_hash, payload in prepared:
             sample = payload["sample_payload"]
             metadata = sample.setdefault("metadata", {})
             if not isinstance(metadata, dict):
                 metadata = sample["metadata"] = {}
-            metadata.update(_rl_sample_id=self.session_id, _rl_source=self.sample.context())
-            if self.prompt_id is not None:
-                sample["prompt_id"] = self.prompt_id
+            metadata.update(_rl_sample_id=self.session_id, _rl_source=self.sample_span.context())
             if self.version is not None:
                 metadata["_rl_session_model_version"] = self.version
             item = {
@@ -159,17 +197,24 @@ class AgentTrace:
             self.exports.append(item)
 
     @best_effort
-    def _finish_data(self, error: BaseException | None = None) -> None:
-        requests = _timestamps(copy.deepcopy(list(self.observation.calls.values())))
+    def _finish_data(self, observation: SessionObservation | None) -> None:
+        if self.agent_span is None:
+            return
+        requests = _timestamps(copy.deepcopy(list(observation.calls.values()))) if observation is not None else []
         committed = [request for request in requests if request.get("response_messages") is not None]
-        self.span.set("rl.rollout.assignment", "assigned" if self.steps else "unassigned")
-        self.span.set("rl.session.turn_count", len(committed))
-        self.span.set("rl.session.export_count", len(self.exports))
+        self.agent_span.set("rl.rollout.assignment", "assigned" if self.steps else "unassigned")
+        if observation is not None:
+            self.agent_span.set("rl.session.turn_count", len(committed))
+        self.agent_span.set("rl.session.export_count", len(self.exports))
         if len(self.steps) == 1:
             for key, value in iteration_attributes(next(iter(self.steps))).items():
-                self.span.set(key, value)
-        if all("usage" in request for request in committed) and len(committed) == len(requests):
-            self.span.set(
+                self.agent_span.set(key, value)
+        if (
+            observation is not None
+            and all("usage" in request for request in committed)
+            and len(committed) == len(requests)
+        ):
+            self.agent_span.set(
                 "rl.session.output_tokens", sum(request["usage"]["completion_tokens"] for request in committed)
             )
         tools: dict[str, dict[str, Any]] = {}
@@ -191,20 +236,22 @@ class AgentTrace:
             "states": self.states,
             "tools": list(tools.values()),
             "exports": self.exports,
-            "step_memberships": [
-                {"session_id": self.session_id, "step_id": f"iteration:{step}"} for step in sorted(self.steps)
-            ],
         }
         if self.external_links:
             data["external_links"] = self.external_links
-        self.span.data("rl.trajectory.data", data)
+        self.agent_span.data("rl.trajectory.data", data)
 
     @best_effort
-    def finish(self, error: BaseException | None = None) -> None:
-        end_time = self.span.freeze_end()
-        self.sample.freeze_end(end_time)
+    def finish(self, error: BaseException | None = None, *, observation: SessionObservation | None = None) -> None:
+        if self.sample_span is None:
+            return
+        if error is None and self._failure is not None and self._failure[1] in ("execution", "infra"):
+            error = RuntimeError(f"{self._failure[0]}: {self._failure[2]}")
+        end_time = self.sample_span.freeze_end()
+        if self.agent_span is not None:
+            self.agent_span.freeze_end(end_time)
         try:
-            self._finish_data(error)
+            self._finish_data(observation)
             nodes = {node["hash"]: node for node in self.states}
             responses = []
             for exported in self.exports:
@@ -224,17 +271,11 @@ class AgentTrace:
                         break
                     node = nodes.get(node["parent_hash"])
             if responses:
-                self.sample.data("rl.sample.response", responses)
-            self.sample.data("rl.sample.memberships", self.memberships)
+                self.sample_span.data("rl.sample.response", responses)
             if len(self.steps) == 1:
                 for key, value in iteration_attributes(next(iter(self.steps))).items():
-                    self.sample.set(key, value)
+                    self.sample_span.set(key, value)
         finally:
-            self.span.end(error)
-            self.sample.end(error)
-
-
-@best_effort
-def start_agent_trace(args: Any, session: Any, session_input: Any) -> None:
-    if enabled(args) and session.observation is not None:
-        session.observation.rl_trace = AgentTrace(args, session, session_input)
+            if self.agent_span is not None:
+                self.agent_span.end(error)
+            self.sample_span.end(error)

@@ -2376,7 +2376,7 @@ async def test_concurrent_agentic_backend_requests_inherit_their_session_span(mo
             session.session_id = f"session-{index}"
             ir.request_id = f"request-{index}"
             session.observation = SessionObservation()
-            session.observation.rl_trace = SimpleNamespace(span=parent)
+            session.trace.agent_span = parent
             shard._trajectory_recorder = ShardTrajectoryRecorder(
                 Namespace(dump_agentic_obs=str(tmp_path / str(index)), agentic_obs_run_id="retry"), shard_ordinal=index
             )

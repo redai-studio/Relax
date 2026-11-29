@@ -611,7 +611,8 @@ def test_restart_has_new_run_identity(run):
 
 
 def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
-    from relax.utils.rl_agent_trace import AgentTrace
+    from relax.agentic.pipeline import SessionSpec
+    from relax.utils.rl_agent_trace import SessionTrace
 
     args, root = run
     args.agent_command = "python agent.py"
@@ -665,25 +666,40 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
     (spec,) = _build_session_specs(
         [Sample(prompt="task", prompt_id="question-A")], session_ids=["session"], include_input_payload=True
     )
-    session_input = SessionInput(
-        "session", "train", "group", input_payload=spec.input_payload, prompt_id=spec.prompt_id
-    )
+    session_input = SessionInput("session", "train", "group", input_payload=spec.input_payload)
     assert session_input.to_agent_payload() == {"messages": [{"role": "user", "content": "task"}]}
-    observation = AgentTrace(args, session, session_input)
-    identity = observation.span.context()
-    observation.assign(0)
-    observation.assign(1)
-    observation.execution_end(None)
-    observation.capture_states(forest)
+    trace = SessionTrace(args, group=session.group, spec=SessionSpec(session_id="session", label=forest.label))
+    trace.record_config(input_payload=session_input.input_payload, sampling_params=session.session_sampling_params)
+    trace.finish()
+    assert spans(root) == []
+    trace.start()
+    trace.start()
+    trace.record_config(input_payload=session_input.input_payload, sampling_params=session.session_sampling_params)
+    identity = trace.agent_span.context()
+    trace.record_step(0)
+    trace.record_step(1)
+    trace.record_execution_end(None)
+    trace.record_states(forest)
     exports = [
         (
             "a",
-            {"name": "first", "sample_payload": Sample(sample_export_id=11, response_length=3, reward=0.0).to_dict()},
+            {
+                "name": "first",
+                "sample_payload": Sample(
+                    sample_export_id=11, response_length=3, reward=0.0, prompt_id="question-A"
+                ).to_dict(),
+            },
         ),
-        ("c", {"name": "second", "sample_payload": Sample(sample_export_id=12, response_length=3).to_dict()}),
+        (
+            "c",
+            {
+                "name": "second",
+                "sample_payload": Sample(sample_export_id=12, response_length=3, prompt_id="question-A").to_dict(),
+            },
+        ),
     ]
-    observation.capture_exports(exports, 1.0)
-    observation.finish()
+    trace.record_exports(exports, 1.0)
+    trace.finish(observation=session.observation)
 
     @hooks.trace_reward
     async def score(args, sample):
@@ -693,7 +709,7 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
         asyncio.run(score(args, Sample.from_dict(payload["sample_payload"])))
     (detail,) = spans(root, "rl.rollout.sample")
     scores = spans(root, "rl.reward.score")
-    assert attrs(detail)["rl.prompt.id"] == spec.prompt_id == "question-A"
+    assert "rl.prompt.id" not in attrs(detail)
     assert {(attrs(s)["rl.prompt.id"], attrs(s)["rl.sample.id"], attrs(s)["rl.export.id"]) for s in scores} == {
         ("question-A", "session", "11"),
         ("question-A", "session", "12"),
@@ -708,7 +724,10 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
     assert "rl.step.id" not in attrs(record)
     assert attrs(record)["rl.session.turn_count"] == "1"
     assert attrs(record)["rl.session.export_count"] == "2"
+    assert "rl.batch.id" not in attrs(detail)
+    assert "rl.sample.memberships" not in attrs(detail)
     data = artifact(record, "rl.trajectory.data")
+    assert "step_memberships" not in data
     assert len(data["states"]) == 3
     assert len(data["requests"][0]["attempts"]) == 2
     assert data["tools"][0]["return_message"]["content"] == "final tool result"
@@ -1660,8 +1679,9 @@ def test_agent_callback_preserves_its_call_or_falls_back_to_its_session(run):
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
     from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
+    from relax.agentic.pipeline import SessionSpec
     from relax.engine.rollout.base_types import call_rollout_fn
-    from relax.utils.rl_agent_trace import AgentTrace
+    from relax.utils.rl_agent_trace import SessionTrace
 
     args, root = run
     args.use_agentic_rollout = True
@@ -1683,9 +1703,11 @@ def test_agent_callback_preserves_its_call_or_falls_back_to_its_session(run):
             group=SimpleNamespace(rollout_mode="train", group_id="prompt", result_cells={"A": None, "B": None}),
         )
         # Ray crosses a serialization boundary, including when preparation is prefetched.
-        origin = json.loads(json.dumps(tracing.rollout_carrier(rollout)))
-        agent = AgentTrace(args, session, SimpleNamespace(input_payload={}, rollout_trace=origin))
-        launch = agent.span.headers()
+        origin = json.loads(json.dumps(tracing.current_headers()))
+        agent = SessionTrace(args, group=session.group, spec=SessionSpec(session_id=sid, trace_headers=origin))
+        agent.start()
+        agent.record_config(input_payload={}, sampling_params=session.session_sampling_params)
+        launch = agent.headers()
         with tracer.start_as_current_span("llm.call", context=propagator.extract(launch)) as app:
             callback = {}
             propagator.inject(callback)
@@ -1697,18 +1719,18 @@ def test_agent_callback_preserves_its_call_or_falls_back_to_its_session(run):
                 (foreign, False),
                 ({"traceparent": "bad", "tracestate": "wrong=bad"}, False),
             ]:
-                with tracing.inference_context(agent.span, incoming):
+                with agent.inference_context(incoming):
                     await asyncio.sleep(0)
                     carrier = tracing.inference_headers({"X-SMG-Routing-Key": sid})
                     assert carrier["X-SMG-Routing-Key"] == sid
                     assert carrier.get("tracestate") == ("vendor=local" if forwarded else None)
                     with tracer.start_as_current_span("Req", context=propagator.extract(carrier)) as req:
-                        expected = app if forwarded else agent.span.span
+                        expected = app if forwarded else agent.agent_span.span
                         assert req.parent.span_id == expected.get_span_context().span_id
                         assert req.parent.trace_id == rollout.span.get_span_context().trace_id
             app.set_attribute("session", sid)
-        agent.assign(0)
-        agent.finish()
+        agent.record_step(0)
+        agent.finish(observation=session.observation)
 
     async def collect():
         await asyncio.gather(simulate_session("A"), simulate_session("B"))
@@ -1732,15 +1754,15 @@ def test_agent_callback_preserves_its_call_or_falls_back_to_its_session(run):
 
 
 @pytest.mark.parametrize("batch_parent", [False, True])
-def test_prefetched_agent_keeps_first_parent_and_links_consumer(run, batch_parent):
-    from relax.utils.rl_agent_trace import AgentTrace
+def test_prefetched_agent_keeps_first_parent_when_consumed_later(run, batch_parent):
+    from relax.agentic.pipeline import SessionSpec
+    from relax.utils.rl_agent_trace import SessionTrace
+    from scripts.tools.validate_rl_traces import validate
 
     args, root = run
     args.agent_command = "agent.py"
     args.use_agentic_rollout = True
     with rollout_scope(args, 0) if batch_parent else tracing.stage(args, "custom.prepare", step=0):
-        origin = tracing.current_stage()
-
         session = SimpleNamespace(
             session_id="prefetched",
             session_sampling_params={},
@@ -1748,28 +1770,25 @@ def test_prefetched_agent_keeps_first_parent_and_links_consumer(run, batch_paren
             forest=None,
             group=SimpleNamespace(group_id="g", result_cells={}, rollout_mode="train"),
         )
-        origin_carrier = tracing.rollout_carrier(origin)
-    agent = AgentTrace(args, session, SimpleNamespace(input_payload={}, rollout_trace=origin_carrier))
+        origin_carrier = tracing.current_headers()
+    agent = SessionTrace(
+        args, group=session.group, spec=SessionSpec(session_id=session.session_id, trace_headers=origin_carrier)
+    )
+    agent.start()
+    agent.record_config(input_payload={}, sampling_params=session.session_sampling_params)
     with rollout_scope(args, 1) if batch_parent else tracing.stage(args, "custom.prepare", step=1):
-        consumer = tracing.current_stage()
-
-        agent.assign(1, tracing.rollout_carrier(consumer))
-        agent.assign(1, tracing.rollout_carrier(consumer))
-        agent.finish()
+        agent.record_step(1)
+        agent.record_step(1)
+        agent.finish(observation=session.observation)
     parent_name = "rl.rollout.generate" if batch_parent else "custom.prepare"
     roots = {attrs(s)["rl.step.id"]: s for s in spans(root, parent_name)}
     (detail,) = spans(root, "rl.rollout.sample")
     assert detail["parentSpanId"] == roots["0"]["spanId"]
-    assert len(detail["links"]) == 1 and detail["links"][0]["spanId"] == roots["1"]["spanId"]
-    memberships = artifact(detail, "rl.sample.memberships")
-    assert memberships == (
-        [
-            {"batch_id": attrs(roots["0"])["rl.batch.id"]},
-            {"batch_id": attrs(roots["1"])["rl.batch.id"], "step_id": "iteration:1"},
-        ]
-        if batch_parent
-        else [{"step_id": "iteration:1"}]
-    )
+    assert not detail.get("links")
+    assert "rl.batch.id" not in attrs(detail)
+    assert "rl.sample.memberships" not in attrs(detail)
+    assert attrs(detail)["rl.step.id"] == "1"
+    validate(root)
 
 
 def test_role_startup_across_threads_and_replacement_processes(run):

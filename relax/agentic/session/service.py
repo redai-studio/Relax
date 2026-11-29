@@ -77,7 +77,7 @@ from relax.utils.agentic_obs.records import utc_now
 from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
-from relax.utils.rl_agent_trace import start_agent_trace
+from relax.utils.rl_agent_trace import SessionTrace
 from relax.utils.rl_tracing import set_process_role
 from relax.utils.types import get_spec_token_counts
 
@@ -1494,6 +1494,7 @@ class _SessionRecord:
     lora_bind_task: Optional[asyncio.Task] = None
     observation: SessionObservation | None = None
     first_ir_ready: asyncio.Event = field(default_factory=asyncio.Event)
+    trace: SessionTrace = field(default_factory=SessionTrace)
 
     @property
     def interrupted(self) -> bool:
@@ -1722,6 +1723,7 @@ class AgenticSessionShard:
                     session_id=session_id,
                     session_sampling_params={},
                     result_cell=result_cells[session_id],
+                    trace=SessionTrace(args=self.args, group=group, spec=session_spec),
                     observation=(
                         SessionObservation(
                             stage_id=session_spec.observation_stage_id or f"session:{session_id}:rollout",
@@ -1758,18 +1760,14 @@ class AgenticSessionShard:
                         group_id=group_id,
                         rollout_mode=rollout_mode,
                         input_payload=session_spec.input_payload,
-                        rollout_trace=session_spec.rollout_trace,
-                        prompt_id=getattr(session_spec, "prompt_id", None),
                     ),
                 )
         except BaseException as error:
+            failure = ("session_prepare_failed", "infra", f"{type(error).__name__}: {error}")
             for session in tuple(group.sessions):
+                session.trace.record_failure(failure)
                 if session.observation is not None:
-                    session.observation.failure = (
-                        "session_prepare_failed",
-                        "infra",
-                        f"{type(error).__name__}: {error}",
-                    )
+                    session.observation.failure = failure
             await self.drop_group(group_id)
             raise
 
@@ -1814,7 +1812,7 @@ class AgenticSessionShard:
         request.pending_prefix_cache_delta["cached_tokens"] += int(meta_info.get("cached_tokens", 0) or 0)
         request.pending_prefix_cache_delta["total_prompt_tokens"] += int(meta_info.get("prompt_tokens", 0) or 0)
 
-    async def lease_group(self, group_id: str, rollout_id: int, *, rollout_trace: dict | None = None) -> None:
+    async def lease_group(self, group_id: str, rollout_id: int) -> None:
         """Move one prepared group ref into Runtime and release its IR gate."""
 
         group = self._groups[group_id]
@@ -1824,8 +1822,7 @@ class AgenticSessionShard:
         # Commit every Session ID and Runtime ownership before a drop can interleave at an await.
         for session in group.sessions:
             session.rollout_id = rollout_id
-            if session.observation is not None and session.observation.rl_trace is not None:
-                session.observation.rl_trace.assign(rollout_id, rollout_trace)
+            session.trace.record_step(rollout_id)
         group.ownership = GroupOwnership.RUNTIME
         self._mark_group_timing(group, "group_runtime_leased_at")
         await self._open_group(group)
@@ -1940,12 +1937,9 @@ class AgenticSessionShard:
                 if isinstance(outcome, BaseException):
                     raise outcome
 
-    async def resume_generation(
-        self, rollout_id: int, *, rollout_trace: dict | None = None
-    ) -> int | tuple[int, list[str]]:
+    async def resume_generation(self, rollout_id: int) -> int:
         """Open the step and release prepared or interrupted Runtime groups."""
 
-        resumed: list[str] = []
         async with self._generation_gate_lock:
             if getattr(self, "_closed", False):
                 raise RuntimeGroupError("Cannot open a new paused rollout after shutdown")
@@ -1958,10 +1952,7 @@ class AgenticSessionShard:
                         async with session.lock:
                             if session.phase is SessionPhase.ACTIVE:
                                 session.rollout_id = rollout_id
-                                if rollout_trace is not None:
-                                    resumed.append(session.session_id)
-                                if session.observation is not None and session.observation.rl_trace is not None:
-                                    session.observation.rl_trace.assign(rollout_id, rollout_trace)
+                                session.trace.record_step(rollout_id)
                                 if session.protection_pending_until_resume:
                                     session.protection_pending_until_resume = False
                                     session.protected_until_finalize = True
@@ -1977,7 +1968,7 @@ class AgenticSessionShard:
         for group in runtime_groups:
             await self._open_group(group)
         self._notify_state_change()
-        return (self._state_revision, resumed) if rollout_trace is not None else self._state_revision
+        return self._state_revision
 
     async def _set_runtime_timeouts_active(self, active: bool) -> None:
         """Set timeout activity for every Runtime-owned group."""
@@ -2524,10 +2515,12 @@ class AgenticSessionShard:
     def _start_session(self, session: _SessionRecord, session_input: SessionInput) -> None:
         """Attach a record-owned process to one Session."""
 
-        start_agent_trace(self.args, session, session_input)
-        trace = getattr(session.observation, "rl_trace", None)
-        if trace is not None:
-            session_input = replace(session_input, agent_trace_headers=trace.span.headers())
+        session.trace.start()
+        session.trace.record_config(
+            input_payload=session_input.input_payload,
+            sampling_params=session.session_sampling_params,
+        )
+        session_input = replace(session_input, trace_headers=session.trace.headers())
         process = self._agent_launcher.start_agent(session_input)
         if session.observation is not None:
             log_path = self._trajectory_recorder.session_log_path(session.session_id)
@@ -2731,7 +2724,6 @@ class AgenticSessionShard:
 
         # Import in the worker so Ray does not capture the unpicklable ContextVar.
         from relax.utils.http_utils import PostObservation, post_observation
-        from relax.utils.rl_tracing import inference_context
 
         group = session.group
         runner_task = asyncio.current_task()
@@ -2802,8 +2794,7 @@ class AgenticSessionShard:
                                 backend_request_id=backend_request_id, step_id=f"iteration:{ir.rollout_id}"
                             )
                         try:
-                            rl_trace = getattr(observation, "rl_trace", None)
-                            with inference_context(rl_trace.span if rl_trace is not None else None, ir.trace_headers):
+                            with session.trace.inference_context(ir.trace_headers):
                                 result = await self._generation_backend.generate(
                                     input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
                                     sampling_params={**ir.sampling_params, "max_new_tokens": remaining_tokens},
@@ -3223,8 +3214,7 @@ class AgenticSessionShard:
             process_error = AgentExecutionError(
                 "agent exited before its first request", reason_code="agent_no_request"
             )
-        if session.observation is not None and session.observation.rl_trace is not None:
-            session.observation.rl_trace.execution_end(process_error)
+        session.trace.record_execution_end(process_error)
 
         group = session.group
         if isinstance(process_error, AgentExecutionError):
@@ -3392,8 +3382,7 @@ class AgenticSessionShard:
                     raise _NonFinalizableExportError(
                         f"R3 export routed-experts shape {actual_shape} does not match expected {expected_shape}"
                     )
-        if session.observation is not None and session.observation.rl_trace is not None:
-            session.observation.rl_trace.capture_exports(prepared, export_started_at)
+        session.trace.record_exports(prepared, export_started_at)
         # Publish trajectories only after every export has passed validation.
         for state_hash, export_payload in prepared:
             sample_payload = export_payload["sample_payload"]
@@ -3469,6 +3458,7 @@ class AgenticSessionShard:
         async with session.lock:
             if session.finish_task is None and session in session.group.sessions:
                 session.phase = SessionPhase.FINALIZING
+                session.trace.record_failure(failure)
                 if session.observation is not None and session.observation.failure is None and failure is not None:
                     session.observation.failure = failure
                 session.finish_task = asyncio.create_task(
@@ -3591,8 +3581,7 @@ class AgenticSessionShard:
                 ir.backend_started = False
             session.live_irs.clear()
             session.queued_irs.clear()
-            if session.observation is not None and session.observation.rl_trace is not None:
-                session.observation.rl_trace.capture_states(session.forest)
+            session.trace.record_states(session.forest)
             session.forest = None
             session.resp_state_hash_by_request_id.clear()
             session.resources = None
@@ -3618,11 +3607,10 @@ class AgenticSessionShard:
                     category=failure[1],
                     reason=failure[2],
                 )
-            if session.observation is not None and session.observation.rl_trace is not None:
-                trace_error = outcome if isinstance(outcome, BaseException) else None
-                if failure is not None and failure[1] in ("execution", "infra"):
-                    trace_error = trace_error or RuntimeError(f"{failure[0]}: {failure[2]}")
-                session.observation.rl_trace.finish(trace_error)
+            session.trace.finish(
+                error=outcome if isinstance(outcome, BaseException) else None,
+                observation=session.observation,
+            )
 
     async def _drop_group(self, group: ResidentGroup) -> None:
         """Discard a group and release every Session owner."""

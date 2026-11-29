@@ -275,29 +275,6 @@ def reward_attributes(args: Any, evaluation: bool = False) -> dict[str, Any]:
     }
 
 
-@best_effort
-def record_rewards(observation: Any, samples: list[Any], values: list[Any], args: Any) -> None:
-    results = []
-    for sample, value in zip(samples, values, strict=True):
-        item = {
-            "export_id": export_id(sample),
-            "source": observation.span.attributes.get("rl.reward.name", reward_attributes(args)["rl.reward.name"])
-            if observation.span is not None
-            else reward_attributes(args)["rl.reward.name"],
-            "status": "valid",
-            "value": value,
-        }
-        if (prompt_id := sample_prompt_id(sample)) is not None:
-            item["prompt_id"] = prompt_id
-        if isinstance(value, dict) and getattr(args, "reward_key", None):
-            item["scalar_key"] = args.reward_key
-        if value is None:
-            item.update(status="invalid", reason="scorer returned no reward")
-        results.append(item)
-    observation.data("rl.reward.results", results)
-    _publish_source(samples, observation)
-
-
 def trace_reward(function: Callable) -> Callable:
     @wraps(function)
     async def call(args: Any, sample: Any, **kwargs: Any) -> Any:
@@ -720,11 +697,6 @@ def optimizer_result(rollout_id: int, step_id: int, successful: bool, reason: st
     from relax.utils.rl_train_trace import optimizer_result as record
 
     record(successful, reason)
-
-
-def trace_agentic_generation(function: Callable) -> Callable:
-    """Compatibility decorator; the SessionShard now owns the full batch."""
-    return function
 
 
 def trace_agentic_transfer(function: Callable) -> Callable:
