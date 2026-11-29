@@ -38,6 +38,11 @@ class _FakeProvider:
         self.bf16 = False
         self.params_dtype = None
         self.vision_dp_when_cp = False
+        self.activation_func = torch.nn.functional.gelu
+        self.gated_linear_unit = False
+        self.glu_linear_offset = 0.0
+        self.use_te_activation_func = False
+        self.bias_activation_fusion = False
 
     def finalize(self):
         self.finalized = True
@@ -168,6 +173,7 @@ def _bridge_args(**overrides):
         "dsa_indexer_use_sparse_loss": None,
         "attention_softmax_in_fp32": True,
         "bias_dropout_fusion": True,
+        "bias_swiglu_fusion": True,
         "apply_rope_fusion": False,
         "recompute_granularity": None,
         "recompute_method": None,
