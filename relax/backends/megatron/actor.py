@@ -120,6 +120,7 @@ from relax.utils.utils import (
 from ...utils.profile_utils import TrainProfiler
 from ...utils.straggler import install_straggler_profiler
 from ...utils.training.tensor_backper import TensorBackuper
+from .async_checkpoint import is_installed as checkpoint_snapshot_installed
 from .checkpoint import _checkpoint_iteration_dir, is_megatron_checkpoint, load_checkpoint
 from .collective_utils import _agree_drained
 from .cp_utils import (
@@ -2926,12 +2927,22 @@ class MegatronTrainRayActor(TrainRayActor):
 
         dist.barrier(group=get_gloo_group())
 
+        save_options: dict[str, Any] = {}
+        if (
+            self.args.async_save
+            and getattr(self.args, "ckpt_assume_constant_structure", False)
+            and checkpoint_snapshot_installed()
+        ):
+            if not hasattr(self, "_checkpoint_save_context"):
+                self._checkpoint_save_context: dict[str, Any] = {}
+            save_options["checkpointing_context"] = self._checkpoint_save_context
         save(
             rollout_id,
             self.model,
             self.optimizer,
             self.opt_param_scheduler,
             lora_only=self.role == "actor" and self.args.save_lora_only,
+            **save_options,
         )
 
         if (force_sync or self._is_standard_dpo()) and self.args.async_save:
