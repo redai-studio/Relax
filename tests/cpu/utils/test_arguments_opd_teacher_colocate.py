@@ -91,6 +91,7 @@ def _opd_args() -> SimpleNamespace:
         kl_coef=0.0,
         kl_loss_coef=0.0,
         use_kl_loss=False,
+        dpo_beta=0.1,
         ref_load="/student",
         opd_teacher_timeout_s=600,
         opd_log_prob_top_k=0,
