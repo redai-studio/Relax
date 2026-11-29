@@ -22,8 +22,8 @@ from relax.distributed.weight_sync.codec import (
     validate_directory,
 )
 
+from .nan_mask import CHUNK_BYTES, apply_flush
 from .routed_expert_delta import EXPERT_ROUTE_CAPACITY, RoutedExpertReceiver
-from .verl_nan_mask import CHUNK_BYTES, apply_flush
 
 
 LOADER = "relax.backends.sglang.delta_loader.load_delta_weights"

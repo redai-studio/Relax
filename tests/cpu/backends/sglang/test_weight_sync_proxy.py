@@ -594,7 +594,7 @@ def test_large_inline_preview_falls_back_for_whole_engine_before_export(monkeypa
     assert wire._compressed_directory(wire.json_bytes(_metadata(160, entropy=140)), 4) is None
 
 
-def test_ipc_manifest_admission_charges_every_verl_flush(monkeypatch):
+def test_ipc_manifest_admission_charges_every_flush(monkeypatch):
     import zlib
 
     from relax.backends.sglang import weight_sync_proxy as wire

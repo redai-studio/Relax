@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 
 from .shard_snapshot import CudaShardInputs
-from .verl_sparse_gather import changed_words, shard_delta_indices
+from .sparse_gather import changed_words, shard_delta_indices
 
 
 class UnsupportedStreamedLayout(ValueError):

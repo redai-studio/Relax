@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import torch
 
-from .verl_sparse_gather import gather_slot_entries_to_rank0
+from .sparse_gather import gather_slot_entries_to_rank0
 
 
 class _GatherQueue:

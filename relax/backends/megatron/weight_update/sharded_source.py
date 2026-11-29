@@ -17,11 +17,11 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from .gather_queue import _GatherQueue
+from .projection import build_export_index, mcore_hf_delta_entry
 from .shard_snapshot import CudaShardInputs
+from .sparse_gather import SparseGatherTraffic, shard_delta_indices
 from .streamed_row_projection import UnsupportedStreamedLayout
-from .verl_gather_queue import _GatherQueue
-from .verl_projection import build_export_index, mcore_hf_delta_entry
-from .verl_sparse_gather import SparseGatherTraffic, shard_delta_indices
 
 
 @contextmanager
@@ -337,7 +337,7 @@ class BridgeShardSource:
                 yield chunks[j] if root else []
             chunks.clear()
         self.metrics = dict(
-            source="verl_delta_sharded",
+            source="delta_sharded",
             source_global_rank=ranks[rank],
             directory_rows=len(self.index),
             hf_slots=len(self.schema),

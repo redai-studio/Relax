@@ -14,7 +14,7 @@ from itertools import groupby
 
 import torch
 
-from .verl_codec import DeltaParam, checksum
+from .sharded_codec import DeltaParam, checksum
 
 
 _DTYPES = {

@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from relax.backends.sglang import verl_nan_mask
+from relax.backends.sglang import nan_mask
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="requires CUDA")
@@ -16,7 +16,7 @@ from relax.backends.sglang import verl_nan_mask
     ],
 )
 def test_native_cuda_mask_writes_only_present_words(dtype, word, infinity, sign):
-    from relax.backends.sglang.verl_masked_copy_kernel import copy_present
+    from relax.backends.sglang.masked_copy_kernel import copy_present
 
     # Include both signs of zero, subnormals, infinities and NaNs with different payloads.
     words = torch.tensor(
@@ -39,7 +39,7 @@ def test_native_cuda_mask_writes_only_present_words(dtype, word, infinity, sign)
     # Overlap needs a snapshot of the source before any destination words change.
     assert not copy_present(model.weight[1:], model.weight[:-1])
     expected[1:] = torch.where(torch.isnan(expected[:-1].view(dtype)), expected[1:], expected[:-1])
-    with verl_nan_mask._masked_copy(model):
+    with nan_mask._masked_copy(model):
         model.weight[1:].copy_(model.weight[:-1])
     assert torch.equal(model.weight.view(word).cpu(), expected)
 
@@ -49,11 +49,11 @@ def test_cuda_virtual_zero_and_forward_ad_use_native_copy():
     model = torch.nn.Module()
     model.register_buffer("weight", torch.ones(3, device="cuda"))
     zeros = torch._efficientzerotensor((3,), dtype=torch.float32, device="cuda")
-    with verl_nan_mask._masked_copy(model):
+    with nan_mask._masked_copy(model):
         model.weight.copy_(zeros)
     assert torch.equal(model.weight.cpu(), torch.zeros(3))
 
-    with torch.no_grad(), torch.autograd.forward_ad.dual_level(), verl_nan_mask._masked_copy(model):
+    with torch.no_grad(), torch.autograd.forward_ad.dual_level(), nan_mask._masked_copy(model):
         values = torch.tensor([3.0, float("nan"), -0.0], device="cuda")
         dual = torch.autograd.forward_ad.make_dual(values, torch.ones_like(values))
         model.weight.copy_(dual)
@@ -64,7 +64,7 @@ def test_cuda_virtual_zero_and_forward_ad_use_native_copy():
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="requires CUDA")
 def test_sparse_cuda_to_pinned_native_weight_transfers_only_present_words(monkeypatch):
-    from relax.backends.sglang import verl_host_masked_copy as host
+    from relax.backends.sglang import host_masked_copy as host
 
     model = torch.nn.Module()
     old = torch.full((10, 8), 0x7FC5, dtype=torch.int16)
@@ -84,7 +84,7 @@ def test_sparse_cuda_to_pinned_native_weight_transfers_only_present_words(monkey
 
     monkeypatch.setattr(host, "_download", record)
     monkeypatch.setattr(host, "_TILE_ELEMENTS", 5)
-    with verl_nan_mask._masked_copy(model):
+    with nan_mask._masked_copy(model):
         model.weight[1:5, ::2].copy_(source)
     assert torch.equal(model.weight.view(torch.int16), expected)
     assert transfers == [(4, 2), (4, 2)]

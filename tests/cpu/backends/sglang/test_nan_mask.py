@@ -9,7 +9,7 @@ import math
 import pytest
 import torch
 
-from relax.backends.sglang import delta_loader, verl_nan_mask
+from relax.backends.sglang import delta_loader, nan_mask
 from relax.distributed.weight_sync import codec
 
 
@@ -66,7 +66,7 @@ def install(model, frames, *, budget=1024):
             for blob in (positions, values):
                 if blob.numel():
                     assert blob.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
-            verl_nan_mask.apply_flush(model, spec, positions, values)
+            nan_mask.apply_flush(model, spec, positions, values)
 
 
 @pytest.mark.parametrize(
@@ -247,7 +247,7 @@ def test_bucket_rejects_an_oversize_packet_without_changing_existing_state(has_p
 
 @pytest.mark.parametrize("sparse", [False, True])
 def test_receiver_decoded_chunk_budget_preserves_complete_tensor_order(sparse, monkeypatch):
-    monkeypatch.setattr(verl_nan_mask, "CHUNK_BYTES", 40)
+    monkeypatch.setattr(nan_mask, "CHUNK_BYTES", 40)
     shapes = {"first": (4,), "second": (2, 3), "third": (8,)}
     templates = {name: torch.zeros(shape) for name, shape in shapes.items()}
     model = NativeCopyModel(templates)
@@ -604,7 +604,7 @@ def test_oversized_slots_share_fenced_workspace_through_native_vocab_loader(monk
     from relax.backends.sglang.weight_sync_proxy import _StagingArena
 
     vocab = pytest.importorskip("sglang.srt.layers.vocab_parallel_embedding", exc_type=ImportError)
-    monkeypatch.setattr(verl_nan_mask, "CHUNK_BYTES", 32)
+    monkeypatch.setattr(nan_mask, "CHUNK_BYTES", 32)
     monkeypatch.setattr(codec, "NAN_CHUNK_BYTES", 32)
     native_shard = SimpleNamespace(
         org_vocab_size=8,
@@ -681,7 +681,7 @@ def test_native_retained_decode_view_invalidates_publication_without_ack(monkeyp
             if getattr(self, "retain", False):
                 self.cache = weights[0][1].narrow(0, 1, 2)
 
-    monkeypatch.setattr(verl_nan_mask, "CHUNK_BYTES", 16)
+    monkeypatch.setattr(nan_mask, "CHUNK_BYTES", 16)
     monkeypatch.setattr(codec, "NAN_CHUNK_BYTES", 16)
     source = torch.ones(12)
     model = RetainingModel({"table": source})
@@ -738,7 +738,7 @@ def test_unleasable_sparse_group_does_not_crowd_out_either_neighbor(monkeypatch)
 
 @pytest.mark.parametrize("operation", ["copy", "strided", "advanced", "mask", "separated"])
 def test_host_resident_sparse_native_writes_match_word_oracle(monkeypatch, operation):
-    from relax.backends.sglang import verl_host_masked_copy as host
+    from relax.backends.sglang import host_masked_copy as host
 
     # Drive the CUDA -> CPU branch with CPU-backed words. Only D2H itself is substituted.
     model = torch.nn.Module()
@@ -769,7 +769,7 @@ def test_host_resident_sparse_native_writes_match_word_oracle(monkeypatch, opera
     monkeypatch.setattr(host, "_download", download)
     monkeypatch.setattr(host, "_TILE_ELEMENTS", 3)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t.untyped_storage() == source.untyped_storage()))
-    with verl_nan_mask._masked_copy(model):
+    with nan_mask._masked_copy(model):
         if operation == "copy":
             target = model.weight[index]
             assert target.copy_(source, non_blocking=True) is target
@@ -780,7 +780,7 @@ def test_host_resident_sparse_native_writes_match_word_oracle(monkeypatch, opera
 
 
 def test_host_resident_empty_invalid_and_ambiguous_writes(monkeypatch):
-    from relax.backends.sglang import verl_host_masked_copy as host
+    from relax.backends.sglang import host_masked_copy as host
 
     monkeypatch.setattr(host, "_download", lambda *_: pytest.fail("unexpected transfer"))
     dst = torch.zeros(4, 3)
@@ -798,7 +798,7 @@ def test_host_resident_empty_invalid_and_ambiguous_writes(monkeypatch):
 
 
 def test_host_sparse_interleaved_storage_and_float8(monkeypatch):
-    from relax.backends.sglang import verl_host_masked_copy as host
+    from relax.backends.sglang import host_masked_copy as host
 
     monkeypatch.setattr(host, "_download", lambda positions, values: (positions, values))
     base = torch.full((8,), 0x7D, dtype=torch.uint8).view(torch.float8_e4m3fn)

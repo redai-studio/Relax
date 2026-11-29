@@ -19,7 +19,7 @@ from relax.distributed.weight_sync.native_groups import encoded_member, native_g
 from .bridge_converter import _normalize_global_name
 from .shard_snapshot import CudaShardInputs
 from .sharded_source import BridgeShardSource, _agree_on_projection
-from .verl_sparse_gather import changed_words, shard_delta_indices
+from .sparse_gather import changed_words, shard_delta_indices
 
 
 _SPARSE_DTYPES = {torch.float16, torch.bfloat16, torch.float32, torch.float64}
@@ -596,7 +596,7 @@ class QuantizedShardSource:
         if root:
             self.metrics.update(self.directory_storage, **changes)
         self.metrics.update(
-            source="verl_delta_sharded",
+            source="delta_sharded",
             source_global_rank=ranks[dist.get_rank(metadata_group)],
             projection="sharded_coordinates_and_native_quantized_groups",
             projected_slots=len(self.projected.schema),

@@ -34,9 +34,9 @@ def test_native_full_seed_rejects_duplicate_slots(shape):
 
 
 def _streamed_rows(rank, rendezvous):
+    from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec
     from relax.backends.megatron.weight_update.shard_snapshot import CudaShardInputs
     from relax.backends.megatron.weight_update.streamed_row_projection import StreamedRowTable
-    from relax.backends.megatron.weight_update.verl_projection import McoreParamExport, ShardSpec
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=20))
     try:
@@ -114,7 +114,7 @@ def test_streamed_row_projection_matches_native_tp_sum_across_uneven_hf_and_owne
 
 
 def _projection_failures(rank, rendezvous):
-    from relax.backends.megatron.weight_update.verl_projection import McoreParamExport, ShardSpec
+    from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec
 
     timeout = timedelta(seconds=10)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timeout)

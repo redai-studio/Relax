@@ -256,8 +256,8 @@ def _run(rank, rendezvous):
             # Ordinary TP and EP can both be one while expert TP spans both
             # ranks. Only rank one changes; losing its contribution leaves the
             # published HF tensor silently stale.
+            from relax.backends.megatron.weight_update.projection import build_export_index
             from relax.backends.megatron.weight_update.sharded_source import BridgeShardSource
-            from relax.backends.megatron.weight_update.verl_projection import build_export_index
 
             patch.setattr(mpu, "get_tensor_model_parallel_world_size", lambda: 1)
             patch.setattr(mpu, "get_expert_model_parallel_world_size", lambda: 1)
