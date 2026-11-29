@@ -125,7 +125,7 @@ def test_conflicts_or_missing_publications_invalidate_old_frontier(epoch, seq, r
     assert ledger.snapshot("1") == {"epoch": None, "sequence": None, "source_sequence": None}
 
 
-async def test_coordinator_snapshot_and_publish_operations_are_atomic():
+async def test_coordinator_snapshot_and_publish_operations_are_atomic(monkeypatch):
     from relax.agentic.session.admission_coordinator import AdmissionCoordinator
 
     cls = AdmissionCoordinator.__ray_metadata__.modified_class
@@ -147,12 +147,24 @@ async def test_coordinator_snapshot_and_publish_operations_are_atomic():
     assert await cls.release_request_permit(coordinator, "first", audit_version="1", audit=True) is None
     for permit_id in ("third", "fourth"):
         assert await asyncio.wait_for(coordinator.acquire_request_permit(permit_id), timeout=1)
+
+    permits = coordinator._request_permits
+    acquire = permits.acquire
+    locked_on_entry: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+    async def observe_acquire() -> bool:
+        locked_on_entry.set_result(permits.locked())
+        return await acquire()
+
+    monkeypatch.setattr(permits, "acquire", observe_acquire)
     waiting = asyncio.create_task(coordinator.acquire_request_permit("fifth"))
-    await asyncio.sleep(0)  # Let the request reach the semaphore.
-    assert not waiting.done()
-    waiting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiting
+    try:
+        assert await asyncio.wait_for(locked_on_entry, timeout=1), "fifth request found a spare permit"
+        assert not waiting.done()
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+    assert waiting.cancelled()
 
 
 def test_lost_publication_rpc_cannot_report_false_zero_age(monkeypatch):
