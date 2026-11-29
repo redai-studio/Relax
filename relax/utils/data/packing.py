@@ -2,6 +2,14 @@
 
 """CPU-only bin packing shared by local and wholepack scheduling."""
 
+from argparse import Namespace
+
+
+def vl_cp_document_alignment(args: Namespace | None, tp_size: int, cp_size: int) -> int:
+    # The Qwen3.8 SFT recipes need a complete MXFP8 tile per local shard.
+    local_rows = 32 if getattr(args, "qwen38_sft_mok_packing", False) else 2
+    return tp_size * cp_size * local_rows
+
 
 def get_binpack_partitions(total_lengths: list[int], max_tokens_per_gpu: int) -> list[list[int]]:
     """Worst-fit-decreasing bin packing, matching ms-swift's

@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from argparse import Namespace
 from collections.abc import Callable
 
 import torch
@@ -14,6 +15,7 @@ except ModuleNotFoundError as exc:
         raise
     mpu = None
 
+from relax.utils.data.packing import vl_cp_document_alignment
 from relax.utils.logging_utils import get_logger
 from relax.utils.reloadable_process_group import ReloadableProcessGroup
 
@@ -124,11 +126,12 @@ def maybe_padded_total_lengths(
     total_lengths: list[int],
     qkv_format: str,
     is_vl_model: bool,
+    args: Namespace | None = None,
 ) -> list[int] | None:
-    """Per-sample tp*cp*2 padded lengths for the bridge VL+CP+thd path.
+    """Per-sample physical document lengths for the bridge VL+CP+thd path.
 
     Bridge's `preprocess_packed_seqs` (Qwen3-VL et al.) pads each sample to a
-    multiple of `tp*cp*2` before zigzag-splitting along CP, so the local logits
+    multiple of the document alignment before zigzag-splitting along CP, so the local logits
     returned by the bridge index per-sample chunks at `padded_len // (2*cp)`.
     Relax helpers that re-derive those chunks must agree.
 
@@ -139,7 +142,7 @@ def maybe_padded_total_lengths(
     if not (is_vl_model and cp_size > 1 and qkv_format == "thd"):
         return None
     tp_size = mpu.get_tensor_model_parallel_world_size()
-    align = tp_size * cp_size * 2
+    align = vl_cp_document_alignment(args, tp_size, cp_size)
     return [(t + align - 1) // align * align for t in total_lengths]
 
 

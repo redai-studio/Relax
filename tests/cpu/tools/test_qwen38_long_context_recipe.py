@@ -243,3 +243,36 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path):
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
     assert [call["argv"][:2] for call in calls] == [["list", "nodes"], ["job", "submit"]]
     assert all(call["address"] == address for call in calls)
+
+
+@pytest.mark.parametrize("recipe,cp", [("128k-text", 4), ("128k-mm", 4), ("256k", 8), ("512k", 16), ("1m", 32)])
+def test_qwen38_ordinal_sft_recipes(tmp_path, recipe, cp):
+    scripts = ROOT / "examples/models/qwen3.8-flash-next/scripts"
+    result = run_recipe(tmp_path, script=scripts / "run-qwen38-sft-ordinal.sh", extra=[recipe], NUM_STEPS="30")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    argv = payload["argv"]
+    assert "--qwen38-sft-mok-packing" in argv
+    assert option(argv, "--tensor-model-parallel-size") == option(argv, "--pipeline-model-parallel-size") == "1"
+    assert option(argv, "--context-parallel-size") == str(cp)
+    assert option(argv, "--seq-length") == str(cp * 32768)
+    assert option(argv, "--global-batch-size") == ("512" if cp == 4 else "32")
+    assert option(argv, "--num-rollout") == "30"
+    assert option(argv, "--optimizer") == "muon" and option(argv, "--fp8-recipe") == "mxfp8"
+    assert option(argv, "--moe-megakernel-backend") == "mok"
+    assert ("--vision-dp-when-tp" in argv) == (recipe == "256k")
+    assert (option(argv, "--multimodal-keys") == "null") == (recipe == "128k-text")
+    assert json.loads(option(argv, "--moe-megakernel-backend-config"))["fixed_num_local_tokens"] == 32768
+    for env in [payload["runtime_env"]["env_vars"], json.loads(option(argv, "--train-env-vars"))]:
+        assert env["RELAX_QSA_EXACT_FRESH_MODE"] == "ordinal-full"
+        assert env["RELAX_QWEN38_QSA_SELECTOR_BACKEND"] == "dosa"
+
+
+def test_original_qwen38_sft_launcher_keeps_existing_packing(tmp_path):
+    script = ROOT / "examples/models/qwen3.8-flash-next/scripts/run-qwen38-sft-32xgpu-muon.sh"
+    result = run_recipe(tmp_path, script=script)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert "--qwen38-sft-mok-packing" not in payload["argv"]
+    assert option(payload["argv"], "--pipeline-model-parallel-size") == "4"
+    assert "RELAX_QSA_EXACT_FRESH_MODE" not in json.loads(option(payload["argv"], "--train-env-vars"))

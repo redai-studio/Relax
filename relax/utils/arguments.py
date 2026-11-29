@@ -742,6 +742,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Enable the reviewed 64-GPU Qwen3.5 wholepack scheduling policy explicitly.",
             )
             parser.add_argument(
+                "--qwen38-sft-mok-packing",
+                action="store_true",
+                help="Use 32-row MoK MXFP8 tiles per CP shard for the Qwen3.8 colocated SFT recipes.",
+            )
+            parser.add_argument(
                 "--sft-packing-strategy",
                 choices=["balanced", "binpack"],
                 default="balanced",
