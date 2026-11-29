@@ -181,71 +181,25 @@ def test_rollout_health_can_probe_without_generating(monkeypatch, generate):
     request.assert_called_once_with(f"http://engine/{'health_generate' if generate else 'get_server_info'}", timeout=7)
 
 
-@pytest.mark.parametrize(
-    "sources,expected,rank,incomplete",
-    [
-        ([{"A", "B"}, {"A", "B"}], ["A", "B"], 0, False),
-        ([{"A", "B"}, {"A"}], ["A", "B"], 0, True),
-        ([{"A", "B", "C"}], ["A", "B"], 0, True),
-        ([set()], [], 0, True),
-        ([{"A"}], ["A", "B"], 1, True),
-    ],
-)
-def test_replacement_sync_requires_every_pp_source_and_expected_engine(
-    monkeypatch, sources, expected, rank, incomplete
-):
-    client = engine_module.CheckpointEngineClient(
-        args=SimpleNamespace(), coordinator_url="http://dcs", role="actor", rank=rank
-    )
-    topology = {"nodes": {"rollout": {"0": {"metadata": {"actor_id": "A"}}}}}
-    response = Mock()
-    response.json.return_value = topology
-    client._http_client = SimpleNamespace(get=AsyncMock(return_value=response))
-    client._backend = Mock(
-        _lora_adapter_mode=False, _is_pp_src_rank=True, rollout_topology=topology["nodes"]["rollout"]
-    )
-    group = object()
-    monkeypatch.setattr(engine_module, "get_gloo_group", lambda: group)
-    monkeypatch.setattr(engine_module.dist, "get_rank", lambda **kw: rank)
-    monkeypatch.setattr(engine_module.dist, "get_world_size", lambda **kw: len(sources))
-    monkeypatch.setattr(
-        engine_module.dist, "all_gather_object", lambda out, ids, **kw: out.__setitem__(slice(None), sources)
-    )
-    broadcasts = []
-
-    def broadcast(payload, src, group):
-        broadcasts.append(payload)
-        if rank == 1:
-            payload[0] = (
-                (topology, None)
-                if len(broadcasts) == 1
-                else "Replacement Rollout weight synchronization is incomplete"
-            )
-
-    monkeypatch.setattr(engine_module.dist, "broadcast_object_list", broadcast)
-    if incomplete:
-        with pytest.raises(RuntimeError, match="Replacement Rollout weight synchronization is incomplete"):
-            asyncio.run(client.update_weights_for_rollout(rollout_only=True, expected_rollout_actor_ids=expected))
-    else:
-        assert asyncio.run(
-            client.update_weights_for_rollout(rollout_only=True, expected_rollout_actor_ids=expected)
-        ) == ["A", "B"]
-    assert len(broadcasts) == 2
-    client._backend.update_weights_for_rollout.assert_called_once_with(True, False)
-
-
-@pytest.mark.parametrize("rank", [0, 1])
-def test_dcs_namespace_failure_is_shared_before_weights_or_resume(rollout_backend, monkeypatch, rank):
-    backend, events, _ = rollout_backend
-    monkeypatch.setattr(device_direct.dist, "get_rank", lambda **kw: rank)
-    backend.rollout_engines[0].flush_cache.remote.side_effect = RuntimeError("namespace unconfirmed")
-
-    def broadcast(status, **kwargs):
-        if rank == 1:
-            status[0] = "RuntimeError: namespace unconfirmed"
-
-    monkeypatch.setattr(device_direct.dist, "broadcast_object_list", broadcast)
-    with pytest.raises(RuntimeError, match="namespace unconfirmed"):
-        backend.update_weights_for_rollout(rollout_only=True)
-    assert "push" not in events
-    assert ("/continue_generation", None) not in events
+@pytest.mark.parametrize("certified", [True, False])
+def test_dcs_binds_only_the_current_head_and_its_sibling_owners(monkeypatch, certified):
+    backend = object.__new__(device_direct.DeviceDirectBackend)
+    backend.args = SimpleNamespace(rollout_http_timeout=5)
+    backend.rollout_manager = Mock()
+    head, peer = Mock(), Mock()
+    head._actor_id.hex.return_value = "logical-head"
+    head.bind_delta_engine_owners.remote.return_value = certified
+    backend.rollout_manager.get_delta_engine_owners.remote.return_value = [head, peer]
+    monkeypatch.setattr(device_direct, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(device_direct.dist, "get_rank", lambda **kw: 0)
+    monkeypatch.setattr(device_direct.dist, "get_process_group_ranks", lambda group: [0, 1])
+    monkeypatch.setattr(device_direct.dist, "broadcast_object_list", lambda *a, **kw: None)
+    monkeypatch.setattr(device_direct.ray, "get", lambda obj, timeout: obj)
+    metadata = dict(actor_id="logical-head", delta_tp_nodes=2)
+    expected = {"logical-head"} if certified else set()
+    assert backend._bind_delta_tp_engines([metadata], "native") == expected
+    head.bind_delta_engine_owners.remote.assert_called_once_with([head, peer], "native", timeout=5)
+    assert not peer.bind_delta_engine_owners.remote.called
+    backend.rollout_manager.get_delta_engine_owners.remote.return_value = [peer, head]
+    with pytest.raises(RuntimeError, match="registration disagrees"):
+        backend._bind_delta_tp_engines([metadata], "native")

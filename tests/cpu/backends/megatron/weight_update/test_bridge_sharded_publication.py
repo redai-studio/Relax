@@ -32,7 +32,11 @@ def _parameter(model, name, value, *, tp):
 
 def _run(rank, rendezvous):
     from megatron.bridge import AutoBridge
-    from megatron.bridge.models.conversion.param_mapping import ColumnParallelMapping, FusedGatedExpertMapping
+    from megatron.bridge.models.conversion.param_mapping import (
+        ColumnParallelMapping,
+        FusedExpertMapping,
+        FusedGatedExpertMapping,
+    )
     from megatron.core import mpu
 
     from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
@@ -41,7 +45,6 @@ def _run(rank, rendezvous):
     from relax.backends.megatron.weight_update.delta_export import ShardDeltaExporter
     from relax.backends.megatron.weight_update.expert_gather import Bf16ExpertGather
     from relax.distributed.weight_sync.config import DeltaSyncConfig
-    from relax.utils.types import ParamInfo
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=25))
     group = dist.group.WORLD
@@ -61,39 +64,62 @@ def _run(rank, rendezvous):
             patch.setattr(bridge.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
             patch.setattr(bridge.device_module, "synchronize", lambda *args: None)
 
-            args = Namespace(vocab_size=32, update_weight_buffer_size=128, hf_checkpoint="fixture")
+            patch.setattr(mpu, "get_expert_model_parallel_rank", lambda: rank)
+            patch.setattr(
+                "relax.backends.megatron.weight_update.common.get_transformer_layer_offset", lambda config: 0
+            )
+            args = Namespace(vocab_size=32, update_weight_buffer_size=128, hf_checkpoint="fixture", num_experts=4)
             model = torch.nn.Module()
             model.config = SimpleNamespace(share_embeddings_and_output_weights=False)
             converter = BridgeConverter(args, [model], None)
             converter._bridge_task_map = {}
-            ordinary, experts, tasks = [], [], []
-            ordinary_name = "decoder.layers.0.attn.weight"
+            converter._bridge_expert_transposes_down = False
+            tasks = []
             dtype = torch.bfloat16
-            for name, hf_name, owner, expert in (
-                (ordinary_name, "model.attn.weight", rank, False),
-                ("decoder.layers.0.mlp.experts.linear_fc1.weight0", "model.mlp.experts.gate_up_proj", 0, True),
-                ("decoder.layers.0.mlp.experts.linear_fc1.weight1", "model.mlp.experts.gate_up_proj", 1, True),
-            ):
-                info = ParamInfo(
-                    "module.module." + name,
-                    dtype,
-                    torch.Size((4, 2)),
-                    {"tensor_model_parallel": True, "partition_dim": 0, "partition_stride": 1, "parallel_mode": None},
-                    16,
-                    owner,
+            cases = [
+                (
+                    "decoder.layers.0.attn.weight",
+                    "decoder.layers.0.attn.weight",
+                    "model.attn.weight",
+                    ColumnParallelMapping,
+                    rank,
                 )
-                (experts if expert else ordinary).append(info)
-                if owner != rank:
-                    continue
-                param = _parameter(model, name, torch.arange(8, dtype=dtype).reshape(4, 2) + rank * 16, tp=not expert)
-                mapping = FusedGatedExpertMapping(name, hf_name) if expert else ColumnParallelMapping(name, hf_name)
+            ]
+            for local_id in range(2):
+                expert_id = 2 * rank + local_id
+                for source, target, mapping_type in (
+                    (
+                        "decoder.layers.0.mlp.experts.linear_fc1.weight{}",
+                        "model.mlp.experts.gate_up_proj",
+                        FusedGatedExpertMapping,
+                    ),
+                    (
+                        "decoder.layers.1.mlp.experts.local_experts.{}.linear_fc1.weight",
+                        "model.layers.1.mlp.experts.gate_up_proj",
+                        FusedGatedExpertMapping,
+                    ),
+                    (
+                        "decoder.layers.1.mlp.experts.local_experts.{}.linear_fc2.weight",
+                        "model.layers.1.mlp.experts.down_proj",
+                        FusedExpertMapping,
+                    ),
+                ):
+                    cases.append((source.format(local_id), source.format(expert_id), target, mapping_type, expert_id))
+            for local_name, global_name, hf_name, mapping_type, value_id in cases:
+                param = _parameter(
+                    model,
+                    "module." + local_name,
+                    torch.arange(8, dtype=dtype).reshape(4, 2) + value_id * 16,
+                    tp=mapping_type is ColumnParallelMapping,
+                )
+                mapping = mapping_type(global_name, hf_name)
                 for child in converter.collect_all_mappings(mapping):
                     if hasattr(child, "_get_or_create_mapping") and child._mapping is None:
                         child._mapping = child._get_or_create_mapping("replicated")
                 task = SimpleNamespace(
-                    mapping=mapping, param_weight=param, megatron_module=model, global_param_name=name
+                    mapping=mapping, param_weight=param, megatron_module=model, global_param_name=global_name
                 )
-                converter._bridge_task_map[name] = task
+                converter._bridge_task_map[global_name] = task
                 tasks.append(task)
 
             patch.setattr(
@@ -106,13 +132,14 @@ def _run(rank, rendezvous):
             iterator.args = args
             iterator.model = [model]
             iterator._bridge_converter = converter
-            iterator._vanilla_key_map = {
-                info.name: "vp_stages.0." + info.name.removeprefix("module.module.") for info in [*ordinary, *experts]
-            }
-            iterator._non_expert_buckets = [ordinary]
-            iterator._expert_buckets = iterator._bf16_expert_buckets = [experts]
-            iterator._bf16_expert_gathers = [Bf16ExpertGather()]
-            iterator._expert_broadcast_caches = [({}, {})]
+            experts, ordinary, iterator._vanilla_key_map, _ = bridge._build_param_info_buckets(
+                args, [model], converter.can_convert
+            )
+            experts = [[info] for bucket in experts for info in bucket]
+            iterator._non_expert_buckets = ordinary
+            iterator._expert_buckets = iterator._bf16_expert_buckets = experts
+            iterator._bf16_expert_gathers = [Bf16ExpertGather() for _ in experts]
+            iterator._expert_broadcast_caches = [({}, {}) for _ in experts]
             iterator._gdn_split_sizes = {}
             iterator._async_weight_gather = iterator._packed_expert_sync = iterator.lora_merge_mode = False
             iterator._expert_router = None
@@ -136,12 +163,25 @@ def _run(rank, rendezvous):
                 return chunks
 
             def native_full():
-                return dict(item for chunk in native_chunks(shards) for item in chunk)
+                rows = [item for chunk in native_chunks(shards) for item in chunk]
+                by_name = {}
+                for name, value in rows:
+                    assert name not in by_name, f"Duplicate native FULL slot {name}"
+                    by_name[name] = value
+                return by_name
 
             def words(value):
                 return value.contiguous().reshape(-1).view(torch.int16)
 
             original = native_full()
+            # Each owner stores local expert zero. Both layouts must install the global
+            # expert id and the two native halves on rank zero.
+            for owner in range(4):
+                fc = torch.arange(8, dtype=dtype).reshape(4, 2) + owner * 16
+                for prefix in ("model.mlp.experts", "model.layers.1.mlp.experts"):
+                    assert torch.equal(original[f"{prefix}.{owner}.gate_proj.weight"], fc[:2])
+                    assert torch.equal(original[f"{prefix}.{owner}.up_proj.weight"], fc[2:])
+                assert torch.equal(original[f"model.layers.1.mlp.experts.{owner}.down_proj.weight"], fc)
             seed = [entry for chunk in publication_rows() for entry in chunk]
             with source.publication(group):
                 source.finish_delivery()

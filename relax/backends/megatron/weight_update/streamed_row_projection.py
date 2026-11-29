@@ -105,7 +105,8 @@ class StreamedRowTable:
             raise UnsupportedStreamedLayout("Local streamed rows disagree with native FULL shape or dtype")
         return cls(slots, local_shape, native_group if native_group is not None else tp_group, tp_size, tp_rank)
 
-    def windows(self, limit_bytes: int, itemsize: int, group_size: int) -> Iterator[RowWindow]:
+    @staticmethod
+    def word_budget(limit_bytes: int, itemsize: int, group_size: int) -> int:
         # Reserve count exchange/control storage, transient int64 indices and typed pairs,
         # including the padded sparse gather on the publisher when only one rank has data.
         control_bytes = 16 + 12 * group_size
@@ -113,6 +114,9 @@ class StreamedRowTable:
         max_words = (limit_bytes - control_bytes) // bytes_per_word
         if max_words < 1:
             raise ValueError("Streamed projection budget cannot hold one changed word")
+        return max_words
+
+    def windows(self, max_words: int) -> Iterator[RowWindow]:
         owner_size = self.local_shape[0] * self.local_shape[1]
         global_start = 0
         for name, shape in self.slots:
@@ -147,57 +151,49 @@ class StreamedRowTable:
                     counts[i] = torch.count_nonzero(changed_words(new, old))
         return counts.to(control_device)
 
-    def local_changes(
+    def native_entry(
         self,
-        window: RowWindow,
+        windows: Sequence[tuple[RowWindow, int]],
         current: Mapping,
         previous: Mapping,
         key: str | None,
         dtype: torch.dtype,
         device: torch.device,
         contributes: bool,
-        expected_count: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if contributes and self.tp_rank == window.owner:
-            new = window.read(current, key, self.local_shape, dtype, device)
-            old = window.read(previous, key, self.local_shape, dtype, device)
-            indices, values = shard_delta_indices(new, old, 0)
-            if indices.numel() != expected_count:
-                raise ValueError("Streamed source changed while its publication held the weights")
-            previous_values = old[indices]
-        else:
-            indices = torch.empty(0, dtype=torch.int64, device=device)
-            values = previous_values = torch.empty(0, dtype=dtype, device=device)
-        return indices, values, previous_values
-
-    def native_entry(
-        self,
-        window: RowWindow,
-        changes: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-        participates: bool,
-        expected_count: int,
         reserve: Callable[[], AbstractContextManager],
     ) -> tuple[list, torch.Tensor, torch.Tensor, torch.Tensor, int]:
-        indices, new, old = changes
-        payload_bytes = 0
-        # The native HF shard is assembled by summing its owner's rows with zeros.
-        # Use the same operator/backend on both versions, including signed zeros.
-        n = expected_count if self.tp_size > 1 and participates else 0
-        # Reach a common allocation verdict before the native TP data collective.
+        # Windows partition a single native slot in TP-owner order. Each packed
+        # position has exactly one contributor in the native SUM, including -0.
+        count = sum(n for _, n in windows)
+        local_count = sum(n for w, n in windows if contributes and w.owner == self.tp_rank)
+        first = sum(n for w, n in windows if w.owner < self.tp_rank)
         with reserve():
-            if n:
-                pair = new.new_zeros((2, n))
-                if self.tp_rank == window.owner:
-                    pair[0].copy_(new)
-                    pair[1].copy_(old)
-        if n:
+            pair = torch.zeros((2, count if contributes else 0), dtype=dtype, device=device)
+            indices = torch.empty(local_count, dtype=torch.int32, device=device)
+            offset = first
+            for window, amount in windows:
+                if not contributes or window.owner != self.tp_rank:
+                    continue
+                new = window.read(current, key, self.local_shape, dtype, device)
+                old = window.read(previous, key, self.local_shape, dtype, device)
+                idx, values = shard_delta_indices(new, old, 0)
+                if idx.numel() != amount:
+                    raise ValueError("Streamed source changed while its publication held the weights")
+                part = slice(offset, offset + amount)
+                pair[0, part].copy_(values)
+                pair[1, part].copy_(old[idx])
+                indices[offset - first : offset - first + amount].copy_(idx.add_(window.slot_start))
+                offset += amount
+                del new, old, idx, values
+        native_bytes = 0
+        if self.tp_size > 1 and contributes:
             dist.all_reduce(pair, op=dist.ReduceOp.SUM, group=self.tp_group)
-            payload_bytes = pair.nbytes
-            if self.tp_rank == window.owner:
-                new, old = pair.unbind()
-        if indices.numel():
+            native_bytes = pair.nbytes
+        if local_count:
+            new, old = pair[:, first : first + local_count].unbind()
             keep = (changed_words(new, old) & ~torch.isnan(new)).nonzero(as_tuple=True)[0]
-            indices, new = indices[keep].add_(window.slot_start).int(), new[keep]
+            indices, new = indices[keep], new[keep]
         else:
-            indices = indices.int()
-        return [(window.name, window.shape)], torch.tensor([indices.numel()]), indices, new, payload_bytes
+            new = pair.new_empty(0)
+        window = windows[0][0]
+        return [(window.name, window.shape)], torch.tensor([indices.numel()]), indices, new, native_bytes

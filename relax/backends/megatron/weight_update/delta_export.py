@@ -10,6 +10,7 @@ layouts.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -20,7 +21,12 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from relax.distributed.weight_sync.config import RETAINED_DIRECTORY_BYTES, DeltaSyncConfig, supports_delta_layout
+from relax.distributed.weight_sync.config import (
+    RETAINED_DIRECTORY_BYTES,
+    DeltaSyncConfig,
+    checkpoint_native_layout,
+    supports_delta_layout,
+)
 from relax.utils.logging_utils import get_logger
 
 from .shard_snapshot import (
@@ -46,20 +52,39 @@ def delta_sync_config(args: Any, quantization_config: Any) -> DeltaSyncConfig | 
         return None
     # These change the actual exported/loaded state contract. Keep their
     # existing FULL implementation rather than banning an execution mode.
+    native_layout = checkpoint_native_layout(getattr(args, "hf_checkpoint", None), quantization_config)
+    if quantization_config and not native_layout:
+        logger.info(
+            "Native FULL fallback: unsupported checkpoint/receiver quantization method=%s format=%s",
+            quantization_config.get("quant_method"),
+            quantization_config.get("format"),
+        )
+        return None
+    dp_attention = native_layout == "deepseek_v4_fp8" and getattr(args, "sglang_enable_dp_attention", False)
+    engine_size = getattr(args, "rollout_num_gpus_per_engine", 1)
+    local_size = getattr(args, "num_gpus_per_node", 8)
+    cross_node_broadcast = (
+        getattr(args, "fully_async", False)
+        and not getattr(args, "hybrid", False)
+        and not getattr(args, "offload_rollout", False)
+        and getattr(args, "sglang_pp_size", 1) == 1
+        and getattr(args, "sglang_dp_size", 1) == 1
+        and config.transport == "nccl_socket"
+        and not config.direct_expert_delta
+        and local_size > 0
+        and engine_size % local_size == 0
+    )
     incompatible = bool(
-        quantization_config
-        or getattr(args, "use_lora", False)
+        getattr(args, "use_lora", False)
         or getattr(args, "lora_rank", 0)
         or getattr(args, "sglang_speculative_algorithm", None)
         or getattr(args, "mtp_num_layers", 0)
         or getattr(args, "rollout_external", False)
-        or getattr(args, "sglang_dp_size", 1) != 1
-        or getattr(args, "rollout_num_gpus_per_engine", 1) > getattr(args, "num_gpus_per_node", 8)
+        or (getattr(args, "sglang_dp_size", 1) != 1 and not dp_attention)
+        or (engine_size > local_size and not cross_node_broadcast)
     )
     if incompatible:
-        logger.info(
-            "Delta export retains original FULL for quantized, adapter, draft or external/multinode/inference-DP state"
-        )
+        logger.info("Delta export retains original FULL for adapter, draft or external/multinode/inference-DP state")
         return None
     if getattr(args, "sglang_config", None) and (
         getattr(args, "fully_async", False) or getattr(args, "hybrid", False)
@@ -127,6 +152,7 @@ class ShardDeltaExporter:
         from .sharded_source import BridgeShardSource
 
         self.sharded = BridgeShardSource(current_iterator)
+        self.native_layout = None
         self._in_publication = False
         self.recipients_confirmed = True
         self.snapshot_budget_bytes = snapshot_budget_bytes
@@ -165,6 +191,13 @@ class ShardDeltaExporter:
             args, model, model_name=model_name, quantization_config=quantization_config
         )
         exporter = cls(current, **kwargs)
+        if quantization_config:
+            from .quantized_shard_source import QuantizedShardSource
+
+            exporter.native_layout = checkpoint_native_layout(args.hf_checkpoint, quantization_config)
+            if not exporter.native_layout:
+                raise ValueError("Unsupported native quantized export")
+            exporter.sharded = QuantizedShardSource(current)
         exporter._supports_live_shards = (
             getattr(args, "fully_async", False)
             and not getattr(args, "hybrid", False)
@@ -189,8 +222,7 @@ class ShardDeltaExporter:
             )
         )
 
-    @staticmethod
-    def supports_recipients(engines: list, gpu_counts: list[int], *, group: dist.ProcessGroup) -> bool:
+    def supports_recipients(self, engines: list, gpu_counts: list[int], *, group: dist.ProcessGroup) -> bool:
         """Query actual SG topology before the original pause boundary."""
         import ray
 
@@ -200,7 +232,9 @@ class ShardDeltaExporter:
                 layouts = ray.get([engine.get_delta_weight_sync_layout.remote() for engine in engines], timeout=60)
                 result[0] = (
                     all(
-                        supports_delta_layout(layout, count) for layout, count in zip(layouts, gpu_counts, strict=True)
+                        supports_delta_layout(layout, count)
+                        and (not self.native_layout or layout.get("native_delta_layout") == self.native_layout)
+                        for layout, count in zip(layouts, gpu_counts, strict=True)
                     ),
                     None,
                 )
@@ -232,7 +266,7 @@ class ShardDeltaExporter:
         succeed. An optional owner barrier defers its pause until bounded
         immutable reception finishes; only that owner knows how to pause.
         """
-        from relax.distributed.weight_sync.codec import WireBucket, encode
+        from relax.distributed.weight_sync.codec import WireBucket, encode, update_manifest_digest
         from relax.distributed.weight_sync.transport import DeltaTransfer
 
         if self.config is None or self.failed:
@@ -382,6 +416,8 @@ class ShardDeltaExporter:
             if rank == 0:
                 try:
                     options = {"verify": True} if verify else {}
+                    if self.native_layout:
+                        options["native_layout"] = self.native_layout
                     self.transfer.begin(
                         version=version, base=self._version, seed=seed, defer_apply=not applying, **options
                     )
@@ -418,8 +454,15 @@ class ShardDeltaExporter:
             )
             pack = self.config.transport == "nccl_socket"
             bucket = (
-                WireBucket(min(self.config.staging_budget_bytes, self.config.gpu_budget_bytes // 8)) if pack else None
+                WireBucket(
+                    min(self.config.staging_budget_bytes, self.config.gpu_budget_bytes // 8),
+                    arena_bytes=self.config.staging_budget_bytes,
+                    coalesce=seed or verify or self.config.coalesce_delta_frames,
+                )
+                if pack
+                else None
             )
+            native_manifest = hashlib.sha256() if self.native_layout and rank == 0 else None
             while True:
                 error, chunk = None, None
                 try:
@@ -440,6 +483,17 @@ class ShardDeltaExporter:
                         if chunk is None:
                             frame = bucket.finish()
                         else:
+                            if native_manifest is not None:
+                                for item in chunk:
+                                    update_manifest_digest(
+                                        native_manifest,
+                                        item.name,
+                                        item.shape,
+                                        str(item.dtype).removeprefix("torch."),
+                                        item.full,
+                                        item.values.numel(),
+                                        item.verify,
+                                    )
                             frame = encode(
                                 ((item.name, item.shape, item.dtype, item.positions, item.values) for item in chunk),
                                 max_bytes=self.config.staging_budget_bytes,
@@ -519,7 +573,9 @@ class ShardDeltaExporter:
             error = None
             if rank == 0:
                 try:
-                    result = self.transfer.finalize()
+                    result = self.transfer.finalize(
+                        **({"native_manifest": native_manifest.hexdigest()} if native_manifest is not None else {})
+                    )
                     constraints.update(result.pop("final_full_names"))
                     status[0] = dict(
                         result,
@@ -532,6 +588,8 @@ class ShardDeltaExporter:
                         full_names=sorted(constraints),
                         force_full_seed=any(reply["force_full_seed"] for reply in result["receivers"]),
                         source_torch_workspace_peak_bytes=[peak for peak, _ in source_peaks],
+                        source_coalescing_enabled=bucket is not None and bucket.coalesce,
+                        source_coalesced_peak_bytes=bucket.peak_coalesced_bytes if bucket is not None else 0,
                         receive_overlap_requested=self.config.receive_overlap,
                         receive_overlap_eligible=overlap,
                         shard_gather=[metrics for _, metrics in source_peaks],
@@ -701,7 +759,9 @@ class ShardDeltaExporter:
             elif verify:
                 # The native converter reads the same locked version as the
                 # delta. Preserve the sparse byte counters and the FULL schema.
-                for entries in self.sharded.iterator.get_hf_weight_chunks(current):
+                native = self.sharded.iterator
+                rows = native.iter_native_rows(current) if self.native_layout else native.get_hf_weight_chunks(current)
+                for entries in rows:
                     yield (
                         [
                             DeltaWeight(

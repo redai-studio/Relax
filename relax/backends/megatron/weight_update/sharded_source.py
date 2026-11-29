@@ -63,8 +63,8 @@ class BridgeShardSource:
         for chunk in self.iterator.get_hf_weight_chunks(shards):
             for name, tensor in chunk:
                 signature = (tuple(tensor.shape), tensor.dtype)
-                if name in schema and schema[name] != signature:
-                    raise ValueError(f"Conflicting native FULL slots for {name}")
+                if name in schema:
+                    raise ValueError(f"Duplicate native FULL slot {name}: {schema[name]} followed by {signature}")
                 schema[name] = signature
             yield chunk
         if self.schema != schema:
@@ -79,7 +79,7 @@ class BridgeShardSource:
         cropped = {key: remove_padding(name, tensor, self.iterator.args.vocab_size) for key, tensor in outputs.items()}
         return dict(self.iterator._bridge_converter.postprocess_hf_outputs(name, cropped))
 
-    def prepare(self, metadata_group) -> None:
+    def prepare(self, metadata_group, *, selected_sources=None) -> None:
         if (self.index is not None or self.native_only_reason is not None) and self.group is metadata_group:
             return
         from megatron.bridge import AutoBridge
@@ -102,6 +102,7 @@ class BridgeShardSource:
                     postprocess=self._postprocess,
                     postprocess_preserves_bits=self.iterator._bridge_converter.postprocess_preserves_bits,
                     native_schema=self.schema,
+                    selected_sources=selected_sources,
                 )
         except UnsupportedStreamedLayout as exc:
             # The native FULL just completed. Preserve that exact stream on subsequent versions.
@@ -191,13 +192,18 @@ class BridgeShardSource:
         for i, rec in enumerate(self.index):
             if rec.streamed_rows is None:
                 if i + 1 - start == 32:
-                    yield range(start, i + 1), None, 0
+                    yield range(start, i + 1), None
                     start = i + 1
                 continue
             if start < i:
-                yield range(start, i), None, 0
+                yield range(start, i), None
             table = rec.streamed_rows
-            windows = table.windows(window_budget, self.dtypes[i].itemsize, dist.get_world_size(group))
+            max_words = table.word_budget(window_budget, self.dtypes[i].itemsize, dist.get_world_size(group))
+            windows = table.windows(max_words)
+            # Bound both the raw input read per window and the total sparse workspace
+            # per native slot batch. The prescan count is an upper bound after TP SUM.
+            pending = []
+            words = 0
             count_batch = max(1, min(128, window_budget // 32))
             while batch := list(islice(windows, count_batch)):
                 started = perf_counter()
@@ -220,12 +226,20 @@ class BridgeShardSource:
                 stats["prescan_host_wall_s"] += perf_counter() - started
                 stats["windows"] += len(batch)
                 for window, amount in zip(batch, amounts, strict=True):
+                    if pending and (
+                        window.name != pending[0][0].name or words + amount > max_words or len(pending) == count_batch
+                    ):
+                        yield range(i, i + 1), pending
+                        pending, words = [], 0
                     if amount:
+                        pending.append((window, amount))
+                        words += amount
                         stats["changed_windows"] += 1
-                        yield range(i, i + 1), window, amount
+            if pending:
+                yield range(i, i + 1), pending
             start = i + 1
         if start < len(self.index):
-            yield range(start, len(self.index)), None, 0
+            yield range(start, len(self.index)), None
 
     def chunks(
         self,
@@ -254,11 +268,16 @@ class BridgeShardSource:
         group_stats = {}
         traffic = defaultdict(SparseGatherTraffic)
         streamed = dict(
-            windows=0, changed_windows=0, prescan_host_wall_s=0.0, count_input_bytes=0, tp_sum_input_bytes=0
+            windows=0,
+            changed_windows=0,
+            slot_batches=0,
+            prescan_host_wall_s=0.0,
+            count_input_bytes=0,
+            tp_sum_input_bytes=0,
         )
 
         # Every Actor walks the same directory. Only the wire publisher retains gathered slots.
-        for batch, window, amount in self._batches(
+        for batch, windows in self._batches(
             min(limit, gpu_budget_bytes or limit), current, previous, device, metadata_group, control, streamed
         ):
             chunks: list[list] = []
@@ -283,31 +302,26 @@ class BridgeShardSource:
 
             queue = _GatherQueue(max_round_bytes, root, consume, traffic)
             started = perf_counter()
-            if window is not None:
-                i = batch.start
-                rec = self.index[i]
-                table = rec.streamed_rows
-                with _agree_on_projection(metadata_group, control):
-                    changes = table.local_changes(
-                        window, current, previous, self.keys[i], self.dtypes[i], device, rec.spec.contributes, amount
-                    )
             with _agree_on_projection(metadata_group, control):
                 for i in batch:
                     rec = self.index[i]
                     group = rec.spec.gather_group
                     wire_dtype = self.output_dtypes[i]
-                    if window is None:
+                    if windows is None:
                         slots, counts, idx, val = self._project_local(i, current, previous, device, root)
                     else:
-                        slots, counts, idx, val, native_bytes = table.native_entry(
-                            window,
-                            changes,
+                        slots, counts, idx, val, native_bytes = rec.streamed_rows.native_entry(
+                            windows,
+                            current,
+                            previous,
+                            self.keys[i],
+                            self.dtypes[i],
+                            device,
                             rec.spec.contributes,
-                            amount,
                             lambda: _agree_on_projection(metadata_group, control),
                         )
                         streamed["tp_sum_input_bytes"] += native_bytes
-                        del changes
+                        streamed["slot_batches"] += 1
                     totals = group_stats.setdefault(group, [0, 0, 0])
                     totals[0] += 1
                     totals[1] += idx.nbytes

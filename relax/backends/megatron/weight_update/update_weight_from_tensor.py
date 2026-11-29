@@ -566,7 +566,8 @@ class UpdateWeightFromTensor:
         def pause_delta_apply() -> None:
             self._routed_engine_call(all_engines, "pause_generation")
             self._routed_engine_call(all_engines, "flush_cache")
-            self._routed_engine_call(all_engines, "begin_weight_update")
+            if not getattr(self.delta_exporter, "native_layout", None):
+                self._routed_engine_call(all_engines, "begin_weight_update")
 
         if getattr(self, "delta_exporter", None) is not None:
             if not delta_overlap:
@@ -679,7 +680,8 @@ class UpdateWeightFromTensor:
 
         # int4/fp4 post_process
         if getattr(self, "delta_exporter", None) is not None:
-            self._routed_engine_call(all_engines, "end_weight_update")
+            if not getattr(self.delta_exporter, "native_layout", None):
+                self._routed_engine_call(all_engines, "end_weight_update")
             self._routed_engine_call(all_engines, "continue_generation")
         elif self._route_experts:
             if getattr(self, "_auto_expert_routing", False):

@@ -52,5 +52,9 @@ def checksum(positions: torch.Tensor, values: torch.Tensor) -> int:
     plus one ``.item()`` sync per argument.
     """
     p = int(torch.hash_tensor(positions).item()) if positions.numel() else 0
+    # PyTorch exposes the float8 storage but has no xor reduction for it.
+    # Hash the encoded byte, including E8M0, without a numerical conversion.
+    if values.element_size() == 1 and values.is_floating_point():
+        values = values.view(torch.uint8)
     v = int(torch.hash_tensor(values).item()) if values.numel() else 0
     return p ^ (v << 1)

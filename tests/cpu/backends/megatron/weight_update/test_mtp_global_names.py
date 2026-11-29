@@ -16,6 +16,17 @@ def common(monkeypatch):
     return module
 
 
+def test_dense_global_names_without_an_expert_process_group(common, monkeypatch):
+    monkeypatch.setattr(common.mpu, "get_expert_model_parallel_world_size", lambda: 0)
+    model = torch.nn.Linear(2, 2)
+    model.config = Namespace()
+
+    params = dict(common.named_params_and_buffers(Namespace(num_experts=None), [model]))
+
+    assert list(params) == ["module.weight", "module.bias"]
+    assert params["module.weight"] is model.weight and params["module.bias"] is model.bias
+
+
 @pytest.mark.parametrize("inner_path", ["transformer_layer", "mtp_model_layer.layers.0"])
 @pytest.mark.parametrize("model_prefix", ["", "language_model."])
 @pytest.mark.parametrize("projection", ["linear_fc1", "linear_fc2"])

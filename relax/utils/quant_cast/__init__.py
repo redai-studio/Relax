@@ -92,7 +92,10 @@ def get_hf_quantization_config(config: Any) -> dict | None:
 
     quant_config = field(config, "quantization_config")
     if quant_config is None:
-        quant_config = field(field(config, "text_config"), "quantization_config")
+        text_config = config.get("text_config") or {}
+        quant_config = text_config.get("quantization_config")
+    if quant_config is None:
+        quant_config = config.get("compression_config") or (config.get("text_config") or {}).get("compression_config")
     return quant_config
 
 

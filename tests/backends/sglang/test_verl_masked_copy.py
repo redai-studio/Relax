@@ -60,3 +60,31 @@ def test_cuda_virtual_zero_and_forward_ad_use_native_copy():
         primal, tangent = torch.autograd.forward_ad.unpack_dual(model.weight)
         assert torch.equal(primal.cpu().view(torch.int32), torch.tensor([3.0, 0.0, -0.0]).view(torch.int32))
         assert torch.equal(tangent.cpu(), torch.tensor([1.0, 0.0, 1.0]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="requires CUDA")
+def test_sparse_cuda_to_pinned_native_weight_transfers_only_present_words(monkeypatch):
+    from relax.backends.sglang import verl_host_masked_copy as host
+
+    model = torch.nn.Module()
+    old = torch.full((10, 8), 0x7FC5, dtype=torch.int16)
+    model.register_buffer("weight", old.pin_memory().view(torch.bfloat16))
+    source = torch.full((4, 4), float("nan"), dtype=torch.bfloat16, device="cuda")
+    source[0, 0], source[3, 3] = -0.0, float("inf")
+    expected = old.clone()
+    expected[1, 0], expected[4, 6] = -32768, 0x7F80
+    transfers = []
+    download = host._download
+
+    def record(indices, values):
+        transfers.append((indices.nbytes, values.nbytes))
+        positions, words = download(indices, values)
+        assert positions.is_pinned() and words.is_pinned()
+        return positions, words
+
+    monkeypatch.setattr(host, "_download", record)
+    monkeypatch.setattr(host, "_TILE_ELEMENTS", 5)
+    with verl_nan_mask._masked_copy(model):
+        model.weight[1:5, ::2].copy_(source)
+    assert torch.equal(model.weight.view(torch.int16), expected)
+    assert transfers == [(4, 2), (4, 2)]

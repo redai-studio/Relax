@@ -13,7 +13,14 @@ from typing import Any
 
 import torch
 
-from relax.distributed.weight_sync.codec import frame_flushes, schema_digest, validate_directory
+from relax.distributed.weight_sync.codec import (
+    WIRE_ALIGNMENT,
+    arena_decode_bytes,
+    frame_flushes,
+    schema_digest,
+    update_manifest_digest,
+    validate_directory,
+)
 
 from .routed_expert_delta import EXPERT_ROUTE_CAPACITY, RoutedExpertReceiver
 from .verl_nan_mask import CHUNK_BYTES, apply_flush
@@ -93,6 +100,8 @@ class DeltaReceiver:
         self.failed = False
         self.expert_receiver: RoutedExpertReceiver | None = None
         self.verifier = None
+        self.native_groups = {}
+        self.model_update_open = False
 
     def begin(self, control: dict) -> None:
         if self.active is not None or self.failed:
@@ -115,7 +124,21 @@ class DeltaReceiver:
         if control["seed"]:
             self.expert_receiver = RoutedExpertReceiver(self.model) if control.get("expert_direct") else None
         self.active = dict(control=control, next_frame=0, schema={}, verified_schema={})
+        if control.get("native_layout"):
+            hook = getattr(self.model, "relax_native_delta_layout", None)
+            if hook is None or hook() != control["native_layout"] or control.get("expert_direct"):
+                raise ValueError("Target runner no longer has the certified native quantized layout")
+            if control["native_layout"] == "kimi_k3_mxfp4" and not all(
+                callable(getattr(self.model, name, None)) for name in ("begin_weight_update", "end_weight_update")
+            ):
+                raise ValueError("Kimi target lacks the model cache-refresh lifecycle")
+            self.active.update(manifest=hashlib.sha256(), coupled=set(), verified_coupled=set(), groups={})
         self.document = None
+
+    def _finish_model_update(self) -> None:
+        if self.model_update_open:
+            self.model.end_weight_update()
+            self.model_update_open = False
 
     def accept_document(self, control: dict) -> None:
         if self.active is None or control.get("kind") != "frame":
@@ -226,6 +249,20 @@ class DeltaReceiver:
             raise ValueError("Invalid expert-direct or verification frame phase")
         validate_directory(directory, max_bytes=active["control"]["staging_budget_bytes"])
         entries = directory["tensors"]
+        workspace = None
+        if "arena_decode" in control:
+            size = arena_decode_bytes(entries)
+            offset = (directory["bytes"] + WIRE_ALIGNMENT - 1) // WIRE_ALIGNMENT * WIRE_ALIGNMENT
+            if (
+                type(control["arena_decode"]) is not int
+                or control["arena_decode"] != size
+                or not size
+                or raw.numel() != offset + size
+                or raw.numel() > active["control"]["staging_budget_bytes"]
+                or (raw.storage_offset() + offset) % WIRE_ALIGNMENT
+            ):
+                raise ValueError("Invalid proxy decode workspace")
+            workspace, raw = raw[offset:], raw[: directory["bytes"]]
         if directory["bytes"] != raw.numel() or status.numel() != len(entries) or workspace_bytes(directory) > budget:
             raise ValueError("Frame exceeds its admitted workspace or has an invalid length")
         for entry in entries:
@@ -251,14 +288,53 @@ class DeltaReceiver:
         if verify and self.verifier is None:
             from .installed_weight_verify import InstalledWeightVerifier
 
+            # Snapshot the fully materialized candidate before starting the independent FULL phase.
+            self._finish_model_update()
             self.verifier = InstalledWeightVerifier(self.model)
+        native = "manifest" in active
+        dense_inputs = []
+        if native:
+            from relax.distributed.weight_sync.native_groups import native_groups
+
+            groups = native_groups((row["name"], row["dtype"], row["shape"]) for row in entries)
+            names = {row["name"] for row in entries if row["full"]}
+            seen = active["verified_coupled" if verify else "coupled"]
+            coupled_in_frame = set().union(*groups.values())
+            for key, members in groups.items():
+                if (
+                    not members <= names
+                    or seen.intersection(members)
+                    or (not seed and self.native_groups.get(key) != members)
+                ):
+                    raise ValueError(f"Split, duplicated or unexpected native loader group: {key}")
+                seen.update(members)
+                if seed:
+                    active["groups"][key] = members
+            if not seed and any(
+                row["name"] in self.native_members and row["name"] not in coupled_in_frame for row in entries
+            ):
+                raise ValueError("Frame omitted a member of an acknowledged native loader group")
+            for row in entries:
+                update_manifest_digest(
+                    active["manifest"], row["name"], row["shape"], row["dtype"], row["full"], row["count"], verify
+                )
+        if active["control"].get("native_layout") == "kimi_k3_mxfp4" and not self.model_update_open:
+            # Defer Kimi's MLA/AttnRes/KDA cache refresh across native calls. Its
+            # model hooks leave resident quantized expert storage installed.
+            self.model.begin_weight_update()
+            self.model_update_open = True
         for spec, positions, values in frame_flushes(directory, raw):
-            load_weights = None
+            load_weights = dense_inputs.extend if native and spec["encoding"] == "dense" else None
             if spec.get("expert_direct"):
                 load_weights = self.expert_receiver.load_local
             elif seed and self.expert_receiver is not None:
                 load_weights = self.expert_receiver.load_full
+            if workspace is not None and spec["encoding"] == "indices":
+                spec["decode_workspace"] = workspace
             apply_flush(self.model, spec, positions, values, load_weights=load_weights)
+        if dense_inputs:
+            # Every value is an IPC view of this same live frame. All its dtype flushes have been checked.
+            self.model.load_weights(dense_inputs)
         status.zero_()
         if raw.is_cuda:
             torch.cuda.synchronize(raw.device)
@@ -291,6 +367,18 @@ class DeltaReceiver:
             or (count and (count != len(schema) or control.get("full_required_schema") != schema_digest(schema)))
         ):
             raise ValueError("Final receiver schema or acknowledgement size differs")
+        if "manifest" in active:
+            if active["manifest"].hexdigest() != control.get("native_manifest"):
+                raise ValueError("Target receipt differs from the source native publication manifest")
+            if active["control"]["seed"]:
+                from relax.distributed.weight_sync.native_groups import native_groups
+
+                complete = native_groups((name, dtype, shape) for name, (shape, dtype) in schema.items())
+                if active["groups"] != complete:
+                    raise ValueError("The seed split a coupled native loader group across frames")
+                self.native_groups = complete
+                self.native_members = set().union(*complete.values())
+        self._finish_model_update()
         payload = b""
         if verify:
             if self.verifier is None or active["verified_schema"] != schema:
