@@ -240,7 +240,7 @@ def validate_fsdp_turbo_args(args) -> None:
         problems.append("--sft-predict-interval is not supported (SFT on fsdp_turbo runs no rollout service)")
     if getattr(args, "kl_coef", 0.0) != 0:
         problems.append("--kl-coef must be 0 (reference model is not supported)")
-    if getattr(args, "use_kl_loss", False):
+    if args.use_kl_loss:
         problems.append("--use-kl-loss is not supported")
     if not is_sft and algorithm_needs_critic(args):
         problems.append("critic-based advantage estimators are not supported; use a GRPO-family estimator")
