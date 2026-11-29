@@ -11,8 +11,6 @@ from relax.utils.data.wholepack_policy import enabled as wholepack_enabled
 
 
 def configure_sft_data_pipeline(args: Namespace) -> None:
-    # Non-SFT callers may pass a partial namespace (no loss_type at all), so this
-    # one read keeps its fallback.
     is_sft = is_sft_mode(args) or getattr(args, "loss_type", None) in ("sft_loss", "sft-loss")
     if is_sft or is_offline_mode(args):
         args.per_rank_fetch = args.train_backend == "megatron"
