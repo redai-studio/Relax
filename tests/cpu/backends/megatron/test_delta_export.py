@@ -405,6 +405,30 @@ def test_first_live_seed_prepares_one_spare_under_its_existing_budget(case, monk
         assert source._ack_bank is second_bank
 
 
+def test_distributed_tp_admission_preserves_original_fallbacks(tmp_path):
+    from types import SimpleNamespace
+
+    from relax.backends.megatron.weight_update.delta_export import delta_sync_config
+
+    settings = tmp_path / "delta.json"
+    settings.write_text('{"stream":"test","transport":"nccl_socket","direct_expert_delta":false}')
+    args = dict(
+        memory_weight_sync_config=settings, fully_async=True, rollout_num_gpus_per_engine=8, num_gpus_per_node=4
+    )
+    assert delta_sync_config(SimpleNamespace(**args), None).stream == "test"
+    for change in (
+        dict(fully_async=False),
+        dict(hybrid=True),
+        dict(offload_rollout=True),
+        dict(sglang_pp_size=2),
+        dict(sglang_dp_size=2),
+        dict(num_gpus_per_node=3),
+    ):
+        assert delta_sync_config(SimpleNamespace(**(args | change)), None) is None
+    settings.write_text('{"stream":"test","transport":"nccl_socket","direct_expert_delta":true}')
+    assert delta_sync_config(SimpleNamespace(**args), None) is None
+
+
 def test_requested_delta_admits_single_node_tp_pp_mesh(tmp_path):
     from types import SimpleNamespace
 
@@ -438,6 +462,7 @@ def test_requested_delta_admits_single_node_tp_pp_mesh(tmp_path):
         ({}, ["delta", "delta", "delta", "delta"]),
         ({"verify_every": 0, "anchor_interval": 0}, ["delta", "delta", "delta", "delta"]),
         ({"verify_every": 2}, ["delta", "delta_verify", "delta", "delta_verify"]),
+        ({"verify_every": 2, "coalesce_delta_frames": False}, ["delta", "delta_verify", "delta", "delta_verify"]),
         ({"anchor_interval": 3, "verify_every": 2}, ["delta", "delta_verify", "periodic_anchor", "delta"]),
         ({"full_only": True}, ["full_only"] * 4),
     ],
@@ -513,8 +538,8 @@ def test_steady_intervals_and_recovery_run_through_the_receiver(options, expecte
     def sparse(current, previous, **kwargs):
         values = current["weight"].T.contiguous().reshape(-1)
         indices = (values != previous["weight"].T.contiguous().reshape(-1)).nonzero().view(-1).int()
-        if indices.numel():
-            yield [DeltaWeight("hf.weight", (2, 2), values.dtype, indices, values[indices.long()])]
+        for position in indices.view(-1, 1):
+            yield [DeltaWeight("hf.weight", (2, 2), values.dtype, position, values[position.long()])]
 
     source.transfer = SimpleNamespace(
         connect=connect, begin=begin, send=send, finalize=finalize, route_frame=lambda meta, raw: (meta, raw)
@@ -533,12 +558,20 @@ def test_steady_intervals_and_recovery_run_through_the_receiver(options, expecte
                     group=dist.group.WORLD,
                     force_full=force,
                 )
-            return status["publication_reason"]
+            reason = status["publication_reason"]
+            coalesce = reason != "delta" or options.get("coalesce_delta_frames", True)
+            assert status["source_coalescing_enabled"] is coalesce
+            if reason != "delta":
+                assert status["source_coalesced_peak_bytes"] > 0
+            elif not coalesce:
+                assert status["source_coalesced_peak_bytes"] == 0
+                assert len(frames) == 2
+            return reason
 
         assert publish(0) == "initial_seed"
         for step, reason in enumerate(expected, 1):
             if step != 2:
-                live["weight"][step % 2, 0] += 1
+                live["weight"][step % 2] += 1
             assert publish(step) == reason
             assert compared[-1] == (24 if reason == "delta_verify" else 0)
             assert frames == sorted(frames)
@@ -564,3 +597,125 @@ def test_steady_intervals_and_recovery_run_through_the_receiver(options, expecte
             assert source._version == receiver.version == "8" and source._committed_deltas == 5
     finally:
         dist.destroy_process_group()
+
+
+def test_native_source_compares_all_mhc_inputs_and_skips_unchanged_expert(tmp_path):
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+    from relax.backends.megatron.weight_update.quantized_shard_source import QuantizedShardSource
+    from relax.distributed.weight_sync.native_groups import native_weight_chunks
+
+    alpha = [f"block.hc.alpha_{role}" for role in ("pre", "post", "res")]
+    expert = "block.expert"
+    snapshots = {key: torch.tensor([index + 1.0]) for index, key in enumerate(alpha)}
+    snapshots[expert] = torch.ones(2, 2)
+    visits = []
+
+    class Rows:
+        _bridge_converter = BridgeConverter(SimpleNamespace(), [], None)
+        _vanilla_key_map = {key: key for key in snapshots}
+
+        def iter_native_rows(self, weights, *, selected=None, observe=None, converter=None):
+            converter = converter or self._bridge_converter
+
+            def rows():
+                for key in [*alpha[:2], expert, alpha[2]]:
+                    if selected is not None and key not in selected:
+                        continue
+                    visits.append(key)
+                    if key == expert:
+                        outputs = [
+                            ("expert.weight", weights[key].to(torch.int8)),
+                            ("expert.weight_scale_inv", torch.ones(1, dtype=torch.uint8)),
+                        ]
+                    else:
+                        task = SimpleNamespace(
+                            mapping=SimpleNamespace(hf_param="hc_scale" if key == alpha[0] else None)
+                        )
+                        import re
+
+                        match = re.match(r"(?P<group>.*)\.alpha_(?P<which>pre|post|res)$", key)
+                        outputs = converter._convert_hc_alpha(key, key, weights[key], task, match)
+                    if observe is not None:
+                        observe(key, outputs)
+                    yield from outputs
+
+            return native_weight_chunks(rows(), limit=64)
+
+    source = QuantizedShardSource(Rows())
+    dist.init_process_group("gloo", init_method=(tmp_path / "gloo").as_uri(), world_size=1, rank=0)
+    try:
+        list(source.seed(snapshots))
+        assert source.metrics == dict(
+            complete_native_storage_words=5,
+            complete_native_storage_bytes=5,
+            sparse_directory_storage_words=3,
+            sparse_directory_storage_bytes=12,
+        )
+        source.prepare(dist.group.WORLD)
+        assert source.projected.schema == {}
+        visits.clear()
+        current = dict(snapshots)
+        current[alpha[0]] = torch.tensor([9.0])
+        rows = list(
+            source.chunks(
+                current,
+                snapshots,
+                full_names=set(),
+                metadata_group=dist.group.WORLD,
+                device="cpu",
+                max_round_bytes=128,
+                staging_budget_bytes=128,
+            )
+        )
+        ((changed,),) = rows
+        assert changed.name == "hc_scale" and changed.positions.tolist() == [0] and changed.values.tolist() == [9.0]
+        assert set(visits) == set(alpha) and len(visits) == 6
+        # The unselected expert stays in the complete directory denominator.
+        assert source.metrics["complete_native_storage_words"] == 5
+        assert source.metrics["complete_native_storage_bytes"] == 5
+        assert source.metrics["changed_complete_native_storage_words"] == 0
+        assert source.metrics["changed_complete_native_storage_bytes"] == 0
+        assert source.metrics["native_sparse_words"] == 1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_native_bucket_counts_actual_changed_bytes_and_preserves_loader_groups():
+    from relax.backends.megatron.weight_update.quantized_shard_source import QuantizedShardSource
+    from relax.distributed.weight_sync.native_groups import native_groups
+
+    old = {}
+    for module in ("same", "scale", "packed"):
+        old[f"experts.{module}.weight_packed"] = torch.zeros((1, 2), dtype=torch.uint8)
+        old[f"experts.{module}.weight_scale"] = torch.zeros(1, dtype=torch.uint8)
+    plain = "sparse.weight"
+    old[plain] = torch.zeros(2, dtype=torch.bfloat16)
+    pair = ["attn.q_a_proj.weight", "attn.kv_a_proj_with_mqa.weight"]
+    for name in pair:
+        old[name] = torch.zeros(6, dtype=torch.bfloat16)
+    new = {name: value.clone() for name, value in old.items()}
+    new["experts.scale.weight_scale"][0] = 1
+    new["experts.packed.weight_packed"][0, 1] = 255  # Two FP4 nibbles share one storage word.
+    new[plain][0] = 1
+    # Only one byte changes in the first BF16 word and both change in the other.
+    new[pair[0]].view(torch.int16)[:2] = torch.tensor([1, 257])
+
+    source = QuantizedShardSource(None)
+    source.signatures = {name: (tuple(t.shape), t.dtype) for name, t in old.items()}
+    source.groups = native_groups((name, str(t.dtype).removeprefix("torch."), t.shape) for name, t in old.items())
+    source.group_by_name = {name: key for key, members in source.groups.items() for name in members}
+    changes = dict(changed_complete_native_storage_words=0, changed_complete_native_storage_bytes=0)
+    output = list(source._diff_bucket(list(old.items()), list(new.items()), 16, changes))
+    assert [[v.name for v in group] for group in output] == [
+        ["experts.scale.weight_packed", "experts.scale.weight_scale"],
+        ["experts.packed.weight_packed", "experts.packed.weight_scale"],
+        [plain],
+        pair,
+    ]
+    assert output[2][0].positions.tolist() == [0]
+    assert all(v.positions is None for group in (output[0], output[1], output[3]) for v in group)
+    assert changes == dict(changed_complete_native_storage_words=4, changed_complete_native_storage_bytes=5)

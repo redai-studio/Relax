@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -16,10 +17,11 @@ import sys
 import time
 import zlib
 from multiprocessing.connection import Connection
+from multiprocessing.reduction import ForkingPickler
 from typing import Any
 
-from relax.distributed.weight_sync.codec import WIRE_ALIGNMENT
-from relax.distributed.weight_sync.config import supports_delta_layout
+from relax.distributed.weight_sync.codec import WIRE_ALIGNMENT, arena_decode_bytes
+from relax.distributed.weight_sync.config import supports_delta_layout, supports_multinode_tp
 from relax.distributed.weight_sync.gpu_transport import GpuSyncGroup, remaining
 
 from .delta_loader import LOADER as PROXY_MEMORY_LOADER
@@ -83,6 +85,44 @@ def _serialize(control: dict, tensor: Any = None, status: Any = None) -> str:
     if status is not None:
         weights.append(("__delta_capability__", status))
     return MultiprocessingSerializer.serialize(weights, output_str=True)
+
+
+def _serialize_cuda_frame(control: dict, slab: Any, ack: Any, device_uuid: str) -> str:
+    """Serialize proxy-owned CUDA tensors for SGLang's native UUID-aware
+    unpickler."""
+    import torch
+    from torch.multiprocessing import reductions
+
+    buf = io.BytesIO()
+    pickler = ForkingPickler(buf)
+    reduce = pickler.dispatch_table.get(torch.Tensor)
+    rebuild = reductions.rebuild_cuda_tensor
+    signature = getattr(getattr(rebuild, "__code__", None), "co_varnames", ())
+    if (
+        type(slab) is not torch.Tensor
+        or type(ack) is not torch.Tensor
+        or slab.device.type != "cuda"
+        or ack.device != slab.device
+        or reduce is not reductions.reduce_tensor
+        or getattr(reduce, "__module__", None) != reductions.__name__
+        or signature[6:7] != ("storage_device",)
+        or (getattr(rebuild, "__module__", None), getattr(rebuild, "__name__", None))
+        != (reductions.__name__, "rebuild_cuda_tensor")
+    ):
+        return _serialize(control, slab, ack)
+
+    def reduce_cuda(tensor):
+        # Torch creates the original handle, refcount and event exactly once. On
+        # the receiver SGLang installs its UUID-aware rebuild at this same Torch
+        # global *before* unpickling each rank's tensors.
+        fn, args = reduce(tensor)
+        if fn is not rebuild or args[6] not in (tensor.device.index, tensor.device):
+            raise RuntimeError("Unexpected PyTorch CUDA IPC reduction")
+        return fn, (*args[:6], device_uuid, *args[7:])
+
+    pickler.dispatch_table[torch.Tensor] = reduce_cuda
+    pickler.dump([(json_bytes(control).decode(), slab), ("__delta_capability__", ack)])
+    return base64.b64encode(buf.getbuffer()).decode()
 
 
 def _status_buffer(count: int, tail: bytes, device: Any) -> Any:
@@ -173,14 +213,30 @@ class _StagingArena:
         if not size:
             self.active[key] = (0, 0)
             return self.storage[:0]
-        charged = (size + WIRE_ALIGNMENT - 1) // WIRE_ALIGNMENT * WIRE_ALIGNMENT
         for index, (offset, available) in enumerate(self.free):
             if size <= available:
-                charged = min(charged, available)
+                charged = self._take(index, size)
                 self.active[key] = (offset, charged)
-                self.free[index : index + 1] = [(offset + charged, available - charged)] if charged < available else []
                 return self.storage[offset : offset + size]
         raise ValueError("Retained round storage exceeds the staging arena")
+
+    def _take(self, index: int, size: int) -> int:
+        start, available = self.free[index]
+        charged = min((size + WIRE_ALIGNMENT - 1) // WIRE_ALIGNMENT * WIRE_ALIGNMENT, available)
+        self.free[index : index + 1] = [(start + charged, available - charged)] if charged < available else []
+        return charged
+
+    def extend_for_decode(self, key: int, size: int) -> Any | None:
+        """Lease adjacent free bytes until the original round's consumption
+        fence."""
+        if type(size) is not int or size <= 0:
+            raise ValueError("Invalid decode workspace size")
+        offset, used = self.active[key]
+        for index, (start, available) in enumerate(self.free):
+            if start == offset + used and size <= available:
+                self.active[key] = (offset, used + self._take(index, size))
+                return self.storage[offset : start + size]
+        return None
 
     def release(self, key: int) -> None:
         offset, size = self.active.pop(key)
@@ -210,6 +266,7 @@ def _child(connection: Connection) -> None:
         identity = dict(pid=os.getpid(), device=device.index, uuid=str(properties.uuid), rank=config["rank"])
         identity.update({k: config[k] for k in ("tp_size", "pp_size", "tp_rank", "pp_rank")})
         identity["nccl_net"] = os.getenv("NCCL_NET")
+        identity["nccl_cumem_enable"] = os.getenv("NCCL_CUMEM_ENABLE")
         free, total = torch.cuda.mem_get_info(device)
         connection.send(
             dict(
@@ -313,7 +370,19 @@ def _child(connection: Connection) -> None:
                     ):
                         if size:
                             item[key] = ack[prefix_count : prefix_count + size]
-                    result = dict(success=True, serialized=_serialize(command["control"], slab, ack))
+                    control = dict(command["control"])
+                    decode_bytes = control.get("arena_decode", 0)
+                    extended = arena.extend_for_decode(command["round"], decode_bytes) if decode_bytes else None
+                    if extended is None:
+                        control.pop("arena_decode", None)
+                    else:
+                        slab = extended
+                    result = dict(
+                        success=True,
+                        serialized=_serialize_cuda_frame(control, slab, ack, identity["uuid"]),
+                        decode_bytes=decode_bytes if extended is not None else 0,
+                    )
+                    del extended
                     del item, slab, ack
                 elif op == "status":
                     item = buffers[command["round"]]
@@ -398,6 +467,8 @@ class WeightSyncProxy:
         self._verify = False
         self.tp_size = self.pp_size = 1
         self.children: list[tuple[Any, Connection]] = []
+        self._prewarm_cumem_enable: str | None = None
+        self._unbound_children: list[tuple[subprocess.Popen, Connection]] = []
         self._closing: dict[Connection, tuple[bool, bool]] = {}
         self._stopping = False
         self._workers: list[tuple[int, int]] = []
@@ -429,7 +500,56 @@ class WeightSyncProxy:
             connection.send(command)
         return self._receive_replies(deadline=deadline)
 
-    def prepare(self, ranks: list[int], *, timeout: float) -> list:
+    @property
+    def _worker_count(self) -> int:
+        return len(self.children)
+
+    @staticmethod
+    def _spawn_child(child_env: dict[str, str]) -> tuple[subprocess.Popen, Connection]:
+        from multiprocessing import Pipe
+
+        parent, child = Pipe(duplex=True)
+        fd = child.fileno()
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-m", __name__, str(fd)],
+                pass_fds=(fd,),
+                env=child_env,
+            )
+        except BaseException:
+            parent.close()
+            raise
+        finally:
+            child.close()
+        return process, parent
+
+    def prewarm(self, count: int, *, nccl_cumem_enable: str | None = None) -> list[int]:
+        """Start CPU receivers that wait for prepare before selecting CUDA."""
+        if self.children or self._unbound_children:
+            raise RuntimeError("GPU proxy processes have already been started")
+        child_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        if nccl_cumem_enable is not None:
+            child_env["NCCL_CUMEM_ENABLE"] = nccl_cumem_enable
+        self._prewarm_cumem_enable = child_env.get("NCCL_CUMEM_ENABLE")
+        try:
+            for _ in range(count):
+                self._unbound_children.append(self._spawn_child(child_env))
+            return [process.pid for process, _ in self._unbound_children]
+        except BaseException:
+            self.close_unbound()
+            raise
+
+    def close_unbound(self, *, timeout: float = 10) -> None:
+        deadline = time.monotonic() + timeout
+        for process, connection in self._unbound_children:
+            connection.close()
+            if process.poll() is None:
+                process.kill()
+        for process, _ in self._unbound_children:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        self._unbound_children.clear()
+
+    def prepare(self, ranks: list[int], *, timeout: float, nccl_cumem_enable: str | None = None) -> list:
         if self.children:
             if [item["rank"] for item in self.identities] != ranks:
                 raise ValueError("Proxy GPU delivery identities changed")
@@ -439,13 +559,13 @@ class WeightSyncProxy:
             type(args.get(key)) is not int for key in ("nnodes", "tp_size", "base_gpu_id", "gpu_id_step")
         ):
             raise ValueError("GPU proxy requires resolved integer GPU topology")
-        if not supports_delta_layout(args, len(ranks)):
+        multi_node = "node_rank" in args and supports_multinode_tp(args)
+        local_width = args["tp_size"] // args["nnodes"] if multi_node else args["tp_size"]
+        if not (multi_node and local_width == len(ranks)) and not supports_delta_layout(args, len(ranks)):
             raise ValueError("GPU proxy requires one local process per TP/PP coordinate")
         self.tp_size, self.pp_size = args["tp_size"], args["pp_size"]
         if args["base_gpu_id"] < 0 or args["gpu_id_step"] <= 0:
             raise ValueError("GPU proxy requires a nonnegative base device and a positive device step")
-        from multiprocessing import Pipe
-
         import psutil
 
         root = psutil.Process(self.engine.process.pid)
@@ -457,40 +577,61 @@ class WeightSyncProxy:
         devices = [
             args["base_gpu_id"] + pp * self.tp_size + tp * args["gpu_id_step"]
             for pp in range(self.pp_size)
-            for tp in range(self.tp_size)
+            for tp in range(local_width)
         ]
         if len(set(devices)) != len(devices):
             raise ValueError("SGLang TP/PP coordinates overlap on a physical GPU")
-        for local, rank in enumerate(ranks):
-            pp, tp = divmod(local, self.tp_size)
-            parent, child = Pipe(duplex=True)
-            fd = child.fileno()
-            process = subprocess.Popen(
-                [sys.executable, "-m", __name__, str(fd)],
-                pass_fds=(fd,),
-                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-            )
-            child.close()
-            self.children.append((process, parent))
-            parent.send(
-                dict(
-                    rank=rank,
-                    timeout_s=remaining(deadline),
-                    workers=workers,
-                    device=devices[local],
-                    tp_size=self.tp_size,
-                    pp_size=self.pp_size,
-                    tp_rank=tp,
-                    pp_rank=pp,
+        child_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        if nccl_cumem_enable is not None:
+            child_env["NCCL_CUMEM_ENABLE"] = nccl_cumem_enable
+        if self._unbound_children and (
+            self._prewarm_cumem_enable != child_env.get("NCCL_CUMEM_ENABLE")
+            or len(self._unbound_children) != len(ranks)
+            or any(process.poll() is not None for process, _ in self._unbound_children)
+        ):
+            self.close_unbound(timeout=remaining(deadline))
+        try:
+            for local, rank in enumerate(ranks):
+                child = self._unbound_children.pop(0) if self._unbound_children else self._spawn_child(child_env)
+                self.children.append(child)
+                _, parent = child
+                pp, tp = divmod(local, self.tp_size)
+                if multi_node:
+                    tp += args["node_rank"] * local_width
+                parent.send(
+                    dict(
+                        rank=rank,
+                        timeout_s=remaining(deadline),
+                        workers=workers,
+                        device=devices[local],
+                        tp_size=self.tp_size,
+                        pp_size=self.pp_size,
+                        tp_rank=tp,
+                        pp_rank=pp,
+                    )
                 )
-            )
-        self.identities = self._receive_replies(deadline=deadline)
-        if len({item["uuid"] for item in self.identities}) != len(ranks):
-            raise ValueError("Proxy TP processes do not map to distinct physical GPUs")
+            identities = self._receive_replies(deadline=deadline)
+            if len({item["uuid"] for item in identities}) != len(ranks):
+                raise ValueError("Proxy TP processes do not map to distinct physical GPUs")
+            if args.get("native_delta_layout") or multi_node:
+                for worker, proxy in zip(args["native_delta_workers"], identities, strict=True):
+                    if (
+                        worker["uuid"] != proxy["uuid"]
+                        or worker["tp_rank"] != proxy["tp_rank"]
+                        or worker["pp_rank"] != proxy["pp_rank"]
+                    ):
+                        raise ValueError("Native target scheduler and CUDA IPC proxy physical identities differ")
+        except Exception:
+            # No group or IPC storage exists until prepare returns.
+            self._unbound_children.extend(self.children)
+            self.children.clear()
+            self.close_unbound()
+            raise
+        self.identities = identities
         return self.identities
 
     def join(self, connection: dict, ranks: list[int | None], *, timeout: float) -> list:
-        if len(ranks) != len(self.children) or not self.children or self.connection is not None:
+        if len(ranks) != self._worker_count or not self._worker_count or self.connection is not None:
             raise ValueError("Prepare fixed GPU owners before joining their transport")
         replies = self._commands(
             [dict(op="join", connection=connection, rank=rank) for rank in ranks], deadline=time.monotonic() + timeout
@@ -510,7 +651,7 @@ class WeightSyncProxy:
     def ready(self, round_id: int, *, timeout: float) -> list:
         deadline = time.monotonic() + timeout
         return self._commands(
-            [dict(op="ready", round=round_id, deadline=deadline)] * len(self.children), deadline=deadline
+            [dict(op="ready", round=round_id, deadline=deadline)] * self._worker_count, deadline=deadline
         )
 
     def _request(self, endpoint: str, payload: dict, *, deadline: float) -> None:
@@ -535,7 +676,10 @@ class WeightSyncProxy:
                 for rank in range(self.tp_size)
             ]
             loader = PIPELINE_LOADER
-        return dict(serialized_named_tensors=serialized, load_format=loader, flush_cache=flush)
+        payload = dict(serialized_named_tensors=serialized, load_format=loader, flush_cache=flush)
+        if getattr(self, "_native_layout", None):
+            payload["selector"] = "target"
+        return payload
 
     def _controls(self, controls: list[dict], *, deadline: float, flush: bool = False) -> None:
         self._request(
@@ -545,7 +689,7 @@ class WeightSyncProxy:
         )
 
     def _send_frame_directory(self, data: bytes, identity: str, *, deadline: float) -> None:
-        ranks = len(self.children)
+        ranks = self._worker_count
         self._send_frame_directories([data] * ranks, [identity] * ranks, deadline=deadline)
 
     def _send_frame_directories(self, documents: list[bytes], identities: list[str], *, deadline: float) -> None:
@@ -599,7 +743,7 @@ class WeightSyncProxy:
         return _http_bytes(preview) <= MAX_HTTP_BYTES
 
     def _fits_ipc(self, control: dict) -> bool:
-        return self._fits_controls_ipc([control] * len(self.children))
+        return self._fits_controls_ipc([control] * self._worker_count)
 
     def begin(self, control: dict, *, timeout: float) -> dict:
         if self._publication_failed:
@@ -622,6 +766,7 @@ class WeightSyncProxy:
         self._workspace_budget = control.get("receiver_gpu_budget_bytes", 0) - self.staging_budget
         self._announce_expert_routes = bool(control["seed"] and control.get("expert_direct"))
         self._verify = bool(control.get("verify"))
+        self._native_layout = control.get("native_layout")
         extra = EXPERT_ROUTE_CAPACITY if self._announce_expert_routes else VERIFY_ACK_BYTES if self._verify else 0
         if extra and extra + 1 + int(self.pp_size > 1) > self._workspace_budget:
             raise ValueError("Expert or verification acknowledgement exceeds receiver workspace")
@@ -637,9 +782,11 @@ class WeightSyncProxy:
             raise ValueError("Proxy document exceeds its bounded worker directory capacity")
         identity = hashlib.sha256(data).hexdigest()
         control = dict(op="consume", version=self.version, frame=self.batch, metadata_id=identity)
+        if size := arena_decode_bytes(metadata["tensors"]):
+            control["arena_decode"] = size
         inline = False
         if self._inline_frame_directory:
-            compressed = _compressed_directory(data, len(self.children))
+            compressed = _compressed_directory(data, self._worker_count)
             if compressed is not None:
                 candidate = dict(control, metadata_zlib=dict(bytes=len(data), data=compressed))
                 if self._fits_ipc(candidate):
@@ -663,7 +810,7 @@ class WeightSyncProxy:
             if not self._fits_ipc(control):
                 raise ValueError("One GPU bucket IPC control exceeds its HTTP budget")
             self._send_frame_directory(data, identity, deadline=deadline)
-        return [control] * len(self.children), inline, tail
+        return [control] * self._worker_count, inline, tail
 
     def _direct_controls(self, lanes: list[dict], deadline: float) -> tuple[list[dict], list[bytes]]:
         encoded = [json_bytes(lane) for lane in lanes]
@@ -673,6 +820,8 @@ class WeightSyncProxy:
         base = [dict(op="consume", version=self.version, frame=self.batch, metadata_id=key) for key in identities]
         controls, tails = [], []
         for lane, data, control in zip(lanes, encoded, base, strict=True):
+            if size := arena_decode_bytes(lane["tensors"]):
+                control["arena_decode"] = size
             count = len(lane["tensors"])
             compressed = zlib.compress(data, level=1)
             allocation = ((count + len(compressed) + int(self.pp_size > 1) + 511) // 512) * 512
@@ -697,10 +846,10 @@ class WeightSyncProxy:
         if round_id != self.batch:
             raise ValueError("Unexpected logical round")
         directed = isinstance(metadata, list)
-        lanes = metadata if directed else [metadata] * len(self.children)
+        lanes = metadata if directed else [metadata] * self._worker_count
         if (
             not lanes
-            or len(lanes) != len(self.children)
+            or len(lanes) != self._worker_count
             or any(
                 not isinstance(lane, dict)
                 or lane.get("format") != 2
@@ -731,17 +880,23 @@ class WeightSyncProxy:
             "update_weights_from_tensor", self._payload([item["serialized"] for item in replies]), deadline=deadline
         )
         self.metrics["consume_http_s"] = self.metrics.get("consume_http_s", 0.0) + (time.monotonic() - before)
+        peak = max((reply.get("decode_bytes", 0) for reply in replies), default=0)
+        if peak:
+            self.metrics["arena_decode_peak_bytes"] = max(peak, self.metrics.get("arena_decode_peak_bytes", 0))
+            self.metrics["arena_decode_rank_frames"] = self.metrics.get("arena_decode_rank_frames", 0) + sum(
+                bool(reply.get("decode_bytes")) for reply in replies
+            )
         ack_started = time.monotonic()
         statuses = self._commands(
-            [dict(op="status", round=round_id, deadline=deadline)] * len(self.children), deadline=deadline
+            [dict(op="status", round=round_id, deadline=deadline)] * self._worker_count, deadline=deadline
         )
-        if len(statuses) != len(self.children) or any(
+        if len(statuses) != self._worker_count or any(
             len(s["full_required"]) != len(items)
             or any(type(v) is not int or v not in (0, 1) for v in s["full_required"])
             for items, s in zip(entries, statuses, strict=True)
         ):
             raise RuntimeError("Missing or invalid delta install acknowledgement")
-        self._commands([dict(op="release", round=round_id, consumed=True)] * len(self.children), deadline=deadline)
+        self._commands([dict(op="release", round=round_id, consumed=True)] * self._worker_count, deadline=deadline)
         self.metrics["consume_ack_s"] = self.metrics.get("consume_ack_s", 0.0) + (time.monotonic() - ack_started)
         self.metrics["consume_calls"] += 1
         if directed:
@@ -772,7 +927,9 @@ class WeightSyncProxy:
         self._publication_failed = False
         return dict(success=True, full_required=required)
 
-    def finalize(self, update: str, *, timeout: float, final_schema: dict | None = None) -> dict:
+    def finalize(
+        self, update: str, *, timeout: float, final_schema: dict | None = None, native_manifest: str | None = None
+    ) -> dict:
         if self._publication_failed:
             raise RuntimeError("Receiver publication has an ambiguous outcome")
         if update != self.version:
@@ -780,10 +937,12 @@ class WeightSyncProxy:
         started = time.monotonic()
         deadline = started + timeout
         control = dict(op="finalize", version=update, frames=self.batch)
+        if native_manifest is not None:
+            control["native_manifest"] = native_manifest
         count = 1
         if final_schema is not None:
             if (
-                len(self.children) != self.tp_size * self.pp_size
+                self._worker_count != self.tp_size * self.pp_size
                 or not isinstance(final_schema, dict)
                 or type(final_schema.get("count")) is not int
                 or final_schema["count"] <= 0
@@ -805,7 +964,7 @@ class WeightSyncProxy:
             raise ValueError("Final acknowledgement exceeds admitted workspace")
         self._publication_failed = True
         empty = dict(bytes=0, entries=[])
-        self.receive(self.batch, [empty] * len(self.children), self.staging_budget, timeout=remaining(deadline))
+        self.receive(self.batch, [empty] * self._worker_count, self.staging_budget, timeout=remaining(deadline))
         self.ready(self.batch, timeout=remaining(deadline))
         replies = self._commands(
             [
@@ -817,7 +976,7 @@ class WeightSyncProxy:
                     directory_tail=tail,
                 )
             ]
-            * len(self.children),
+            * self._worker_count,
             deadline=deadline,
         )
         self._request(
@@ -827,11 +986,11 @@ class WeightSyncProxy:
         )
         ack_started = time.monotonic()
         statuses = self._commands(
-            [dict(op="status", round=self.batch, deadline=deadline)] * len(self.children), deadline=deadline
+            [dict(op="status", round=self.batch, deadline=deadline)] * self._worker_count, deadline=deadline
         )
         if (
             not statuses
-            or len(statuses) != len(self.children)
+            or len(statuses) != self._worker_count
             or any(
                 len(r["full_required"]) != count
                 or any(type(v) is not int or v not in (0, 1) for v in r["full_required"])
@@ -862,18 +1021,18 @@ class WeightSyncProxy:
             # finalize request (including SGLang's cache flush and TP barrier).
             confirm = dict(op="confirm_flush", version=update)
             replies = self._commands(
-                [dict(op="export", round=self.batch, control=confirm, count=0)] * len(self.children),
+                [dict(op="export", round=self.batch, control=confirm, count=0)] * self._worker_count,
                 deadline=deadline,
             )
             self._request(
                 "update_weights_from_tensor", self._payload([r["serialized"] for r in replies]), deadline=deadline
             )
             flushed = self._commands(
-                [dict(op="status", round=self.batch, deadline=deadline)] * len(self.children), deadline=deadline
+                [dict(op="status", round=self.batch, deadline=deadline)] * self._worker_count, deadline=deadline
             )
-            if len(flushed) != len(self.children) or any(r["full_required"] != [] for r in flushed):
+            if len(flushed) != self._worker_count or any(r["full_required"] != [] for r in flushed):
                 raise RuntimeError("Incomplete pipeline flush acknowledgement")
-        self._commands([dict(op="release", round=self.batch, consumed=True)] * len(self.children), deadline=deadline)
+        self._commands([dict(op="release", round=self.batch, consumed=True)] * self._worker_count, deadline=deadline)
         self.metrics["finalize_ack_s"] = time.monotonic() - ack_started
         self._request("update_weight_version", dict(new_version=update, abort_all_requests=False), deadline=deadline)
         self.metrics["finalize_s"] = time.monotonic() - started
@@ -895,6 +1054,8 @@ class WeightSyncProxy:
         return result
 
     def close(self, *, timeout: float = 10, after_worker_exit: bool = False, abort_group: bool = False) -> None:
+        if self._unbound_children:
+            self.close_unbound(timeout=timeout)
         if not self.children:
             return
         deadline = time.monotonic() + timeout

@@ -5740,6 +5740,77 @@ index fab5c4d9..98a7f65a 100644
  def set_global_experts_capturer(capturer: Optional[RoutedExpertsCapturer]):
  
      get_resources().experts_capturer = capturer
+diff --git a/python/sglang/srt/utils/hf_transformers/config.py b/python/sglang/srt/utils/hf_transformers/config.py
+index 645ee3c10..7e890fff1 100644
+--- a/python/sglang/srt/utils/hf_transformers/config.py
++++ b/python/sglang/srt/utils/hf_transformers/config.py
+@@ -50,6 +50,47 @@
+
+ def _set_architectures(config, arch_name):
+     config.update({"architectures": [arch_name]})
++
++
++def _prepare_gemma4_attention_profiles(text_config):
++    """Project heterogeneous HF attention shapes onto SGLang's full/SWA fields."""
++    layers = getattr(text_config, "per_layer_config", None)
++    if layers is None or not hasattr(text_config, "allow_global_per_layer_attribute_access"):
++        return None
++
++    by_type = {}
++    overrides = {
++        int(i): fields for i, fields in text_config.to_dict().get("per_layer_config", {}).items()
++    }
++    # The decoder reads its other settings from one shared config. A per-layer
++    # change to these settings cannot be represented by its two attention layouts.
++    uniform = {}
++    extra_fields = {key for fields in overrides.values() for key in fields} - {"head_dim", "num_key_value_heads"}
++    for field in sorted(extra_fields):
++        value = getattr(layers[0], field)
++        if any(getattr(layers[i], field) != value for i in range(1, len(text_config.layer_types))):
++            raise ValueError(f"SGLang cannot apply per-layer Gemma4 overrides for {field}")
++        uniform[field] = value
++
++    for i, kind in enumerate(text_config.layer_types):
++        if kind not in ("full_attention", "sliding_attention"):
++            raise ValueError(f"Unsupported Gemma4 attention type at layer {i}: {kind}")
++        layer = layers[i]
++        shape = (layer.head_dim, layer.num_key_value_heads)
++        if by_type.setdefault(kind, shape) != shape:
++            raise ValueError(f"SGLang requires one head dimension and KV head count for {kind}")
++        overrides.setdefault(i, {}).update(head_dim=shape[0], num_key_value_heads=shape[1])
++
++    if not by_type:
++        raise ValueError("Gemma4 requires at least one attention layer")
++    full = by_type.get("full_attention") or by_type["sliding_attention"]
++    sliding = by_type.get("sliding_attention", full)
++    text_config.allow_global_per_layer_attribute_access = True
++    for field, value in uniform.items():
++        setattr(text_config, field, value)
++    text_config.head_dim, text_config.num_key_value_heads = sliding
++    text_config.global_head_dim, text_config.num_global_key_value_heads = full
++    return overrides
+
+
+ def _apply_deepseek_ocr_overrides(config, model):
+@@ -226,6 +267,7 @@
+             # variants for full-attention layers.  SGLang expects the opposite:
+             # base = full-attention, `swa_*` = sliding-window overrides.
+             text_config = config.text_config
++            layer_profiles = _prepare_gemma4_attention_profiles(text_config)
+             global_head_dim = getattr(text_config, "global_head_dim", None)
+             global_kv_heads = getattr(text_config, "num_global_key_value_heads", None)
+
+@@ -245,6 +287,10 @@
+                 text_config.v_head_dim = text_config.head_dim
+             if not hasattr(text_config, "swa_v_head_dim"):
+                 text_config.swa_v_head_dim = text_config.swa_head_dim
++
++            if layer_profiles is not None:
++                # HF stores overrides relative to the current base, which is now full attention.
++                text_config.per_layer_config = layer_profiles
+
+             # Unified Gemma4 names the end-of-audio token `eoa_token_index`,
+             # but the multimodal processor expects `eoa_token_id`.
 diff --git a/rust/sglang-radix-tree/src/python_bindings.rs b/rust/sglang-radix-tree/src/python_bindings.rs
 index 3b930856..698971b2 100644
 --- a/rust/sglang-radix-tree/src/python_bindings.rs
@@ -10477,3 +10548,495 @@ diff --git a/python/sglang/kernels/aot/CMakeLists.txt b/python/sglang/kernels/ao
      )
      # refer sm_121, sm_110 and sm_101 description  https://github.com/pytorch/pytorch/pull/156176
      if ("${CUDA_VERSION}" VERSION_GREATER_EQUAL "13.0")
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+index 739ad795..fea5d006 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+@@ -63,7 +63,7 @@ from sglang.srt.layers.quantization.base_config import (
+ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+     CompressedTensorsMxInt4MoE,
+ )
+-from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
++from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod, cast_e2m1fn_to_e4m3fn
+ from sglang.srt.layers.quantization.fp8_utils import quantize_block_fp8_weight_to_mxfp4
+ from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
+ from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+@@ -228,6 +228,36 @@ def create_moe_dispatcher(
+         raise NotImplementedError(f"Unsupported a2a backend: {a2a_backend}")
+ 
+ 
++class PackedExpertInputs:
++    """Pair original checkpoint members for one native load invocation."""
++
++    def __init__(self):
++        self.pending = {}
++        self.complete = set()
++
++    def add(
++        self, key: tuple[str, int, str], is_scale: bool, value: torch.Tensor
++    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
++        if key in self.complete:
++            raise ValueError(f"Duplicate packed expert input: {key}")
++        previous = self.pending.pop(key, None)
++        if previous is None:
++            # A RunAI stream or an online transfer can reuse this storage.
++            self.pending[key] = (is_scale, value.detach().clone())
++            return None
++        prior_is_scale, prior_value = previous
++        if prior_is_scale == is_scale:
++            raise ValueError(f"Duplicate packed expert member: {key}")
++        self.complete.add(key)
++        return (prior_value, value) if is_scale else (value, prior_value)
++
++    def finish(self) -> None:
++        if self.pending:
++            raise ValueError(
++                f"Incomplete packed expert weight/scale pair: {next(iter(self.pending))}"
++            )
++
++
+ class FusedMoeWeightScaleSupported(Enum):
+     TENSOR = "tensor"
+     CHANNEL = "channel"
+@@ -888,6 +918,167 @@ class FusedMoE(torch.nn.Module):
+         else:
+             expert_data.copy_(loaded_weight)
+ 
++    def _expert_checkpoint_shape(self, shard_id: str) -> tuple[int, int]:
++        intermediate = self.intermediate_size_per_partition
++        if not self.use_presharded_weights:
++            intermediate *= self.moe_tp_size
++        if shard_id == "w2":
++            return self.hidden_size, intermediate
++        return intermediate, self.hidden_size
++
++    def is_fp4_checkpoint_member(
++        self,
++        value: torch.Tensor,
++        shard_id: str,
++        *,
++        is_scale: bool,
++        shared: bool,
++    ) -> bool:
++        if not is_scale:
++            return value.dtype == torch.int8 or (
++                shared and value.dtype == torch.float8_e4m3fn
++            )
++        if value.dtype not in (torch.float8_e8m0fnu, torch.float32):
++            return False
++        rows, cols = self._expert_checkpoint_shape(shard_id)
++        # Routed checkpoint FP4 has per-row K/32 scales. Online senders may
++        # instead supply a resident FP8 weight or its 128x128 scale alone.
++        return value.shape == (rows, cols // 32) or (
++            shared and value.shape == (rows // 128, cols // 128)
++        )
++
++    def _skips_expert(self, target: torch.Tensor, expert_id: int) -> bool:
++        # EPLB can install a logical expert into several physical slots.
++        return (
++            get_global_expert_location_metadata() is None
++            and not getattr(target, "_sglang_require_global_experts", False)
++            and self._map_global_expert_id_to_local_expert_id(expert_id) == -1
++        )
++
++    def reload_mxfp4_expert_pair(
++        self,
++        packed: torch.Tensor,
++        scales: torch.Tensor,
++        weight_name: str,
++        shard_id: str,
++        expert_id: int,
++    ) -> None:
++        """Install one compressed-tensors MXFP4 pair into the BF16 fallback."""
++        from triton_kernels.numerics_details.mxfp import upcast_from_mxfp
++
++        target = self.w2_weight if shard_id == "w2" else self.w13_weight
++        rows, cols = self._expert_checkpoint_shape(shard_id)
++        if (
++            packed.dtype != torch.uint8
++            or scales.dtype != torch.uint8
++            or cols % 32
++            or packed.shape != (rows, cols // 2)
++            or scales.shape != (rows, cols // 32)
++        ):
++            raise ValueError(
++                f"Invalid compressed-tensors MXFP4 pair for {weight_name} {shard_id}"
++            )
++        if self._skips_expert(target, expert_id):
++            return
++        unpacked = upcast_from_mxfp(
++            packed.to(target.device),
++            scales.to(target.device),
++            target_dtype=target.dtype,
++            axis=-1,
++        )
++        self.weight_loader(target, unpacked, weight_name, shard_id, expert_id)
++
++    def has_block_fp8_expert_reload_layout(self) -> bool:
++        # Other backends can shuffle weights or maintain separate kernel caches.
++        method = self.quant_method
++        return (
++            isinstance(method, Fp8MoEMethod)
++            and method.quant_config.is_fp4_experts
++            and method.dequant_fp4_to_fp8
++            and not method.is_fp4_expert
++            and not (_is_hip or _is_cpu or _is_npu)
++            and get_moe_a2a_backend().is_none()
++            and get_moe_runner_backend().is_auto()
++        )
++
++    def has_plain_block_fp8_expert_weights(self) -> bool:
++        if not self.has_block_fp8_expert_reload_layout():
++            return False
++        for prefix in ("w13", "w2"):
++            weight = getattr(self, f"{prefix}_weight")
++            scale = getattr(self, f"{prefix}_weight_scale_inv")
++            if (
++                weight.dtype != torch.float8_e4m3fn
++                or scale.dtype != torch.float32
++                or getattr(scale, "format_ue8m0", False)
++                or not weight.is_contiguous()
++                or not scale.is_contiguous()
++                or tuple(scale.shape[-2:])
++                != tuple((dim + 127) // 128 for dim in weight.shape[-2:])
++            ):
++                return False
++        return True
++
++    def has_triton_bf16_mxfp4_expert_weights(self) -> bool:
++        if _is_hip or _is_npu or not get_moe_runner_backend().is_triton():
++            return False
++        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
++
++        return (
++            isinstance(self.quant_method, Mxfp4MoEMethod)
++            and self.w13_weight.dtype == torch.bfloat16
++            and self.w2_weight.dtype == torch.bfloat16
++            and not hasattr(self, "w13_weight_scale")
++            and not hasattr(self, "w2_weight_scale")
++        )
++
++    def reload_fp4_expert_pair(
++        self,
++        packed: torch.Tensor,
++        source_scale: torch.Tensor,
++        weight_name: str,
++        shard_id: str,
++        expert_id: int,
++        *,
++        shared: bool,
++    ) -> None:
++        """Install one original checkpoint pair into the resident block-FP8 expert."""
++        prefix = "w2" if shard_id == "w2" else "w13"
++        weight = getattr(self, f"{prefix}_weight")
++        scale = getattr(self, f"{prefix}_weight_scale_inv")
++        if not self.has_plain_block_fp8_expert_weights():
++            raise ValueError(
++                "Cannot hot-load packed FP4 into this resident expert layout"
++            )
++        rows, cols = self._expert_checkpoint_shape(shard_id)
++        shared_fp8 = shared and packed.dtype == torch.float8_e4m3fn
++        if (
++            (not shared_fp8 and packed.dtype != torch.int8)
++            or source_scale.dtype not in (torch.float8_e8m0fnu, torch.float32)
++            or rows % 128
++            or cols % 128
++            or packed.shape != ((rows, cols) if shared_fp8 else (rows, cols // 2))
++            or source_scale.shape
++            != ((rows // 128, cols // 128) if shared_fp8 else (rows, cols // 32))
++        ):
++            raise ValueError(
++                f"Invalid packed FP4 expert pair for {weight_name} {shard_id}"
++            )
++        if self._skips_expert(weight, expert_id):
++            return
++        packed = packed.to(device=weight.device)
++        source_scale = source_scale.to(device=scale.device)
++        if shared_fp8:
++            # The cold loader first quantizes the fused shared expert to FP4.
++            packed, source_scale = quantize_block_fp8_weight_to_mxfp4(
++                packed, source_scale, self.quant_config.weight_block_size
++            )
++        converted, block_scales = cast_e2m1fn_to_e4m3fn(packed, source_scale.float())
++        self.weight_loader(weight, converted, weight_name, shard_id, expert_id)
++        self.weight_loader(
++            scale, block_scales.float(), weight_name + "_scale_inv", shard_id, expert_id
++        )
++
+     def _maybe_load_fp8_shared_expert_as_fp4(
+         self,
+         param: torch.nn.Parameter,
+@@ -900,6 +1091,7 @@ class FusedMoE(torch.nn.Module):
+     ) -> bool:
+         if (
+             not self._has_fused_shared
++            or self.has_block_fp8_expert_reload_layout()
+             or expert_id < self._num_local_routed
+             or self.quant_config is None
+             or not getattr(self.quant_config, "is_fp4_experts", False)
+diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
+index e29d2396..e072e94e 100644
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -108,6 +108,7 @@ from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
+ from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+ from sglang.srt.layers.moe import get_moe_a2a_backend, should_use_dp_reduce_scatterv
+ from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
++from sglang.srt.layers.moe.fused_moe_triton.layer import PackedExpertInputs
+ from sglang.srt.layers.moe.utils import (
+     is_shared_experts_fusion_disabled,
+     uses_per_rank_fused_shared_slots,
+@@ -5370,9 +5371,26 @@ class DeepseekV4ForCausalLM(nn.Module):
+             time.perf_counter() - tic - compile_secs,
+         )
+ 
++    def relax_native_delta_layout(self) -> str | None:
++        if self.wo_a_fp8 or self.config.model_type != "deepseek_v4":
++            return None
++        if self.model.start_layer == self.model.end_layer:
++            return None
++        for idx in range(self.model.start_layer, self.model.end_layer):
++            experts = self.model.layers[idx].mlp.experts
++            if (
++                not isinstance(experts, FusedMoE)
++                or not experts.has_plain_block_fp8_expert_weights()
++            ):
++                return None
++        return "deepseek_v4_fp8"
++
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
+         params_dict = dict(self.named_parameters())
+         loaded_params: Set[str] = set()
++        # Local to this load invocation. A failed or partial bucket cannot
++        # pair with a different update. Only post-conversion FP8 experts enter.
++        packed_experts = PackedExpertInputs()
+ 
+         if is_nextn:
+             if hasattr(self.config, "num_nextn_predict_layers"):
+@@ -5571,6 +5589,35 @@ class DeepseekV4ForCausalLM(nn.Module):
+                                 continue
+                             param = params_dict[resolved_name]
+                             weight_loader = param.weight_loader
++                            owner = getattr(weight_loader, "__self__", None)
++                            is_scale = resolved_name.endswith("_weight_scale_inv")
++                            shared = expert_id >= self.config.n_routed_experts
++                            if (
++                                isinstance(owner, FusedMoE)
++                                and owner.has_block_fp8_expert_reload_layout()
++                                and owner.is_fp4_checkpoint_member(
++                                    loaded_weight,
++                                    shard_id,
++                                    is_scale=is_scale,
++                                    shared=shared,
++                                )
++                                and resolved_name.endswith(
++                                    ("_weight", "_weight_scale_inv")
++                                )
++                            ):
++                                base = resolved_name.removesuffix("_scale_inv")
++                                key = (base, expert_id, shard_id)
++                                pair = packed_experts.add(key, is_scale, loaded_weight)
++                                if pair is not None:
++                                    owner.reload_fp4_expert_pair(
++                                        *pair,
++                                        base,
++                                        shard_id,
++                                        expert_id,
++                                        shared=shared,
++                                    )
++                                loaded_params.add(resolved_name)
++                                break
+                             maybe_executor_submit(
+                                 executor=executor,
+                                 futures=futures,
+@@ -5667,9 +5714,9 @@ class DeepseekV4ForCausalLM(nn.Module):
+                                 )
+                                 bucket = cache_wqkv_a_weight.setdefault(param_name, {})
+                                 shard_key = "q" if is_q else "kv"
+-                                assert shard_key not in bucket, (
+-                                    f"duplicate shard {shard_key} for {param_name}"
+-                                )
++                                assert (
++                                    shard_key not in bucket
++                                ), f"duplicate shard {shard_key} for {param_name}"
+                                 bucket[shard_key] = _clone_if_runai_streamed_tensor(
+                                     loaded_weight
+                                 )
+@@ -5722,6 +5769,7 @@ class DeepseekV4ForCausalLM(nn.Module):
+             for future in concurrent.futures.as_completed(futures):
+                 future.result()
+ 
++        packed_experts.finish()
+         assert len(cache_compressor_weight) == 0
+         assert len(cache_wqkv_a_weight) == 0, cache_wqkv_a_weight.keys()
+         if skipped_by_group:
+diff --git a/python/sglang/srt/models/kimi_k3.py b/python/sglang/srt/models/kimi_k3.py
+index 92217cac..986dc0a2 100644
+--- a/python/sglang/srt/models/kimi_k3.py
++++ b/python/sglang/srt/models/kimi_k3.py
+@@ -56,7 +56,7 @@ from sglang.srt.layers.linear import (
+ from sglang.srt.layers.logits_processor import LogitsProcessor
+ from sglang.srt.layers.moe import route_quant_handoff
+ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+-from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
++from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE, PackedExpertInputs
+ from sglang.srt.layers.moe.topk import (
+     TopK,
+     TopKOutputFormat,
+@@ -3226,6 +3226,21 @@ class KimiK3LinearForCausalLM(nn.Module):
+             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
+         )
+ 
++    def relax_native_delta_layout(self) -> str | None:
++        found = False
++        for idx in range(self.model.start_layer, self.model.end_layer):
++            layer = self.model.layers[idx]
++            if not layer._is_moe_layer:
++                continue
++            experts = layer.mlp.experts
++            if (
++                not isinstance(experts, FusedMoE)
++                or not experts.has_triton_bf16_mxfp4_expert_weights()
++            ):
++                return None
++            found = True
++        return "kimi_k3_mxfp4" if found else None
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+         use_full_rank_gate = bool(
+             (self.config.linear_attn_config or {}).get("use_full_rank_gate", False)
+@@ -3276,6 +3291,7 @@ class KimiK3LinearForCausalLM(nn.Module):
+         else:
+             expert_params_mapping = []
+ 
++        packed_experts = PackedExpertInputs()
+         params_dict = dict(self.named_parameters())
+         loaded_params: set[str] = set()
+         # Keyed by the `experts.<id>.<proj>.` fragment (see _EXPERT_WEIGHT_NAME).
+@@ -3383,6 +3399,31 @@ class KimiK3LinearForCausalLM(nn.Module):
+                 if expert_entry is not None:
+                     param_name, weight_name, expert_id, shard_id = expert_entry
+                     name = name.replace(weight_name, param_name)
++                    # The native Triton BF16 fallback unregisters its two source
++                    # scales and replaces both packed Parameters after cold load.
++                    is_scale = name.endswith("_weight_scale")
++                    base = name.removesuffix("_scale") if is_scale else name
++                    resident = params_dict.get(base)
++                    if (
++                        resident is not None
++                        and resident.dtype == torch.bfloat16
++                        and args[0].endswith((".weight_packed", ".weight_scale"))
++                        and base + "_scale" not in params_dict
++                    ):
++                        owner = self.get_submodule(base.rsplit(".", 1)[0])
++                        if (
++                            isinstance(owner, FusedMoE)
++                            and owner.has_triton_bf16_mxfp4_expert_weights()
++                        ):
++                            pair = packed_experts.add(
++                                (base, expert_id, shard_id), is_scale, loaded_weight
++                            )
++                            if pair is not None:
++                                owner.reload_mxfp4_expert_pair(
++                                    *pair, base, shard_id, expert_id
++                                )
++                            loaded_params.add(base)
++                            continue
+                     # Skip experts of layers outside a truncated config (e.g.
+                     # num_hidden_layers override), mirroring the non-expert
+                     # `name not in params_dict` guard below.
+@@ -3420,6 +3461,7 @@ class KimiK3LinearForCausalLM(nn.Module):
+                         weight_loader(param, loaded_weight, **kwargs)
+             loaded_params.add(name)
+ 
++        packed_experts.finish()
+         if not getattr(self, "_relax_defer_post_load", False):
+             self.post_load_weights()
+         return loaded_params
+@@ -3615,6 +3657,11 @@ class KimiK3ForConditionalGeneration(nn.Module):
+             return
+         super().__setattr__(name, value)
+ 
++    def relax_native_delta_layout(self) -> str | None:
++        if self.language_model is not None:
++            return self.language_model.relax_native_delta_layout()
++        return None
++
+     def begin_weight_update(self):
+         if self.language_model is not None:
+             self.language_model.begin_weight_update()
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 9cf16997..f6627c99 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -18,6 +18,7 @@ from __future__ import annotations
+ import contextlib
+ import inspect
+ import logging
++import os
+ import time
+ from dataclasses import dataclass
+ from typing import Callable, List, Optional, Union
+@@ -416,8 +417,6 @@ class ModelRunner:
+         try:
+             torch.get_device_module(self.device).set_device(get_device().gpu_id)
+         except Exception:
+-            import os
+-
+             logger.warning(
+                 f"Context: {self.device=} {get_device().gpu_id=} {os.environ.get('CUDA_VISIBLE_DEVICES')=} {get_parallel().tp_rank=} {get_parallel().tp_size=}"
+             )
+@@ -485,6 +484,13 @@ class ModelRunner:
+         self.init_weight_updater()
+         self.init_weight_exporter()
+ 
++        if not self.is_draft_worker and os.environ.get("RELAX_NATIVE_DELTA_PROBE_DIR"):
++            from relax.backends.sglang.native_delta_layout import (
++                record_scheduler_layout,
++            )
++
++            record_scheduler_layout(self)
++
+     def init_startup_observability(self) -> None:
+         self.weight_load_time = 0.0
+         self.graph_memory_usage: dict[str, float] = {}
+diff --git a/python/sglang/srt/layers/attention/dsv4/compressor.py b/python/sglang/srt/layers/attention/dsv4/compressor.py
+index 81cfd1af..9653134c 100644
+--- a/python/sglang/srt/layers/attention/dsv4/compressor.py
++++ b/python/sglang/srt/layers/attention/dsv4/compressor.py
+@@ -408,17 +408,16 @@ class Compressor(BaseFusedOp):
+         param.data.copy_(loaded_weight)
+         self.norm.fp4_weight_bf16.copy_(param.data)
+
+-    def _apply_ape_hotfix(self):
++    def _apply_ape_hotfix(self, loaded_weight: Optional[torch.Tensor] = None):
++        if self.overlap and not _is_npu:
++            # Convert incoming HF coordinates before updating resident APE storage.
++            weight = self.ape.data if loaded_weight is None else loaded_weight
++            halves = weight.chunk(2, dim=-1)
++            loaded_weight = torch.cat(halves, dim=0).view(self.ratio, -1)
++        if loaded_weight is not None:
++            self.ape.data.copy_(loaded_weight)
+         self.ape_converted = True
+
+-        if _is_npu:
+-            return
+-
+-        if self.overlap:
+-            ape = torch.chunk(self.ape.data, 2, dim=-1)
+-            ape = torch.cat([ape[0], ape[1]], dim=0)
+-            self.ape.data.copy_(ape.view(self.ratio, -1))
+-
+     def apply_ape_hotfix(self):
+         assert not self.ape_converted
+         self._apply_ape_hotfix()
+@@ -426,8 +425,7 @@ class Compressor(BaseFusedOp):
+     def load_ape_weight(self, param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+         assert param is self.ape
+         assert loaded_weight.shape == param.shape
+-        param.data.copy_(loaded_weight)
+-        self._apply_ape_hotfix()
++        self._apply_ape_hotfix(loaded_weight)
+
+     def get_state_pool(self, attn_backend: AttentionBackend) -> CompressStatePool:
+         token_to_kv_pool = attn_backend.token_to_kv_pool

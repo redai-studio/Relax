@@ -463,3 +463,349 @@ def test_native_receiver_acknowledges_only_admitted_decoded_workspace(workspace_
         expected[3] = 21.0
         assert model.calls == [["weight"], ["weight"]]
         assert torch.equal(model.weights["weight"], expected)
+
+
+def test_native_mla_frame_loads_both_projections_and_scales_before_ack():
+    import hashlib
+
+    from relax.distributed.weight_sync.native_groups import native_weight_chunks
+
+    class NativeMLA(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.reference = torch.nn.Parameter(torch.zeros(1))
+            self.installed = {}
+
+        def relax_native_delta_layout(self):
+            return "deepseek_v4_fp8"
+
+        def load_weights(self, weights):
+            values = dict(weights)
+            assert values.keys() == inputs.keys()
+            self.installed = {name: tensor.view(torch.uint8).clone() for name, tensor in values.items()}
+
+    prefix = "layers.1.attn."
+    inputs = {
+        prefix + "wkv.weight_scale_inv": torch.tensor([[130]], dtype=torch.uint8).view(torch.float8_e8m0fnu),
+        prefix + "wq_a.weight": torch.arange(16, dtype=torch.uint8).view(4, 4).view(torch.float8_e4m3fn),
+        prefix + "wkv.weight": torch.arange(16, 32, dtype=torch.uint8).view(4, 4).view(torch.float8_e4m3fn),
+        prefix + "wq_a.scale": torch.tensor([[127]], dtype=torch.uint8).view(torch.float8_e8m0fnu),
+    }
+    chunks = list(native_weight_chunks(inputs.items(), limit=16))
+    assert len(chunks) == 1
+    entries = [(name, tuple(x.shape), x.dtype, None, x.flatten()) for name, x in chunks[0]]
+    meta, raw = codec.encode(entries, max_bytes=1024)
+    model = NativeMLA()
+    control = dict(native_layout="deepseek_v4_fp8", staging_budget_bytes=1024, receiver_gpu_budget_bytes=8192)
+    for index in range(2):
+        version = str(index)
+        command(model, dict(op="begin", version=version, base=None if index == 0 else "0", seed=index == 0, **control))
+        command(
+            model,
+            dict(op="consume", version=version, frame=0, metadata=meta),
+            raw,
+            torch.full((4,), 255, dtype=torch.uint8),
+        )
+        digest = hashlib.sha256()
+        for name, shape, dtype, _, words in entries:
+            codec.update_manifest_digest(digest, name, shape, str(dtype)[6:], True, words.numel(), False)
+        final = dict(op="finalize", version=version, frames=1, native_manifest=digest.hexdigest())
+        if index == 0:
+            command(model, final, status=torch.full((1,), 255, dtype=torch.uint8))
+            assert all(torch.equal(model.installed[k], v.view(torch.uint8)) for k, v in inputs.items())
+        else:
+            final["native_manifest"] = hashlib.sha256(b"").hexdigest()
+            with pytest.raises(ValueError, match="source native publication manifest"):
+                command(model, final, status=torch.full((1,), 255, dtype=torch.uint8))
+            assert model._relax_delta_receiver.version == "0"
+
+
+def test_kimi_model_cache_refresh_precedes_verification_and_final_ack():
+    import hashlib
+
+    class CachedModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+            self.register_buffer("cached", torch.zeros(2))
+            self.refreshes = 0
+            self.deferred = self.fail_refresh = False
+
+        def relax_native_delta_layout(self):
+            return "kimi_k3_mxfp4"
+
+        def begin_weight_update(self):
+            assert not self.deferred
+            self.deferred = True
+
+        def end_weight_update(self):
+            assert self.deferred
+            if self.fail_refresh:
+                raise RuntimeError("cache refresh failure")
+            self.cached.copy_(self.weight.square())
+            self.refreshes += 1
+            self.deferred = False
+
+        def load_weights(self, weights):
+            assert self.deferred
+            for _, weight in weights:
+                self.weight.copy_(weight)
+
+    model = CachedModel()
+    common = dict(native_layout="kimi_k3_mxfp4", staging_budget_bytes=1024, receiver_gpu_budget_bytes=8192)
+    for index in range(4):
+        digest = hashlib.sha256()
+        version = str(index)
+        verify = index == 1
+        command(
+            model, dict(op="begin", seed=index == 0, base=str(index - 1), version=version, verify=verify, **common)
+        )
+        values = torch.tensor([index + 1.0, index + 3.0])
+        frames = 0
+        for phase in [] if index == 2 else [False, True] if verify else [False]:
+            full = phase or index == 0
+            positions = None if full else torch.arange(2, dtype=torch.int32)
+            row = ("weight", (2,), values.dtype, positions, values)
+            metadata, raw = codec.encode([row], max_bytes=1024)
+            if phase:
+                metadata["verify"] = True
+            codec.update_manifest_digest(digest, "weight", (2,), "float32", full, 2, phase)
+            command(
+                model,
+                dict(op="consume", version=version, frame=frames, metadata=metadata),
+                raw,
+                torch.full((1,), 255, dtype=torch.uint8),
+            )
+            assert model.deferred
+            frames += 1
+        final = dict(op="finalize", version=version, frames=frames, native_manifest=digest.hexdigest())
+        size = 1
+        if verify:
+            final["verify_ack_bytes"] = delta_loader.VERIFY_ACK_BYTES
+            size += delta_loader.VERIFY_ACK_BYTES
+        status = torch.full((size,), 255, dtype=torch.uint8)
+        if index == 3:
+            model.fail_refresh = True
+            with pytest.raises(RuntimeError, match="cache refresh failure"):
+                command(model, final, status=status)
+            assert status.item() == 255 and model._relax_delta_receiver.failed
+            assert model._relax_delta_receiver.version == "2" and model.deferred
+        else:
+            command(model, final, status=status)
+            assert status[0].item() == 0 and not model.deferred
+            assert model.refreshes == [1, 3, 3][index]
+            assert torch.equal(model.cached, model.weight.square())
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_oversized_slots_share_fenced_workspace_through_native_vocab_loader(monkeypatch, tp_rank):
+    from types import SimpleNamespace
+
+    from relax.backends.sglang.weight_sync_proxy import _StagingArena
+
+    vocab = pytest.importorskip("sglang.srt.layers.vocab_parallel_embedding", exc_type=ImportError)
+    monkeypatch.setattr(verl_nan_mask, "CHUNK_BYTES", 32)
+    monkeypatch.setattr(codec, "NAN_CHUNK_BYTES", 32)
+    native_shard = SimpleNamespace(
+        org_vocab_size=8,
+        tp_size=2,
+        use_presharded_weights=False,
+        shard_indices=SimpleNamespace(org_vocab_start_index=4 * tp_rank, org_vocab_end_index=4 * tp_rank + 4),
+    )
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Parameter(torch.zeros(5, 8, dtype=torch.bfloat16), requires_grad=False)
+            self.head = self.embed
+            self.embed.output_dim = 0
+            self.input_ptrs = []
+
+        def load_weights(self, weights):
+            for name, tensor in weights:
+                assert tensor.is_contiguous() and tensor.shape == (8, 8)
+                self.input_ptrs.append(tensor.data_ptr())
+                vocab.VocabParallelEmbedding.weight_loader(native_shard, getattr(self, name), tensor)
+
+    model = Model()
+    source = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8)
+    publish(model, packed([row("embed", source.shape, source), row("head", source.shape, source)]), "1")
+    changes = torch.tensor([-0.0, -6.0], dtype=source.dtype)
+    [(directory, raw)] = packed(
+        [row("embed", source.shape, changes, [0, 32]), row("head", source.shape, changes, [1, 33])]
+    )
+    arena = _StagingArena(1024, "cpu")
+    occupied = arena.reserve(0, 11).fill_(173)
+    payload = arena.reserve(1, raw.numel())
+    payload.copy_(raw)
+    extended = arena.extend_for_decode(1, codec.arena_decode_bytes(directory["tensors"]))
+    workspace_ptr = extended[codec._aligned(raw.numel()) :].data_ptr()
+    command(
+        model,
+        dict(op="begin", version="2", base="1", seed=False, staging_budget_bytes=1024, receiver_gpu_budget_bytes=8192),
+    )
+    original_apply = delta_loader.apply_flush
+    flushes = []
+
+    def audit(target, spec, positions, values, *, load_weights=None):
+        flushes.append((spec["encoding"], load_weights))
+        return original_apply(target, spec, positions, values, load_weights=load_weights)
+
+    monkeypatch.setattr(delta_loader, "apply_flush", audit)
+    status = torch.full((2,), 255, dtype=torch.uint8)
+    command(
+        model,
+        dict(op="consume", version="2", frame=0, metadata=directory, arena_decode=source.nbytes),
+        extended,
+        status,
+    )
+    assert status.tolist() == [0, 0] and flushes == [("indices", None)]
+    assert model.input_ptrs[-2:] == [workspace_ptr] * 2
+    assert occupied.tolist() == [173] * 11 and torch.equal(payload, raw)
+    arena.release(1)
+    arena.reserve(2, extended.numel()).zero_()
+    final = torch.full((1,), 255, dtype=torch.uint8)
+    command(model, dict(op="finalize", version="2", frames=1), status=final)
+    assert final.item() == 0 and model._relax_delta_receiver.version == "2"
+    publish(model, [], "3", base="2")
+    source.reshape(-1)[[0, 32, 1, 33]] = changes.repeat(2)
+    assert model.embed is model.head
+    assert torch.equal(model.embed[:4].view(torch.int16), source[4 * tp_rank : 4 * tp_rank + 4].view(torch.int16))
+    assert not model.embed[4].any()
+
+
+def test_native_retained_decode_view_invalidates_publication_without_ack(monkeypatch):
+    class RetainingModel(NativeCopyModel):
+        def load_weights(self, weights):
+            super().load_weights(weights)
+            if getattr(self, "retain", False):
+                self.cache = weights[0][1].narrow(0, 1, 2)
+
+    monkeypatch.setattr(verl_nan_mask, "CHUNK_BYTES", 16)
+    monkeypatch.setattr(codec, "NAN_CHUNK_BYTES", 16)
+    source = torch.ones(12)
+    model = RetainingModel({"table": source})
+    publish(model, packed([row("table", source.shape, source)]), "1")
+    model.retain = True
+    [(metadata, payload)] = packed([row("table", source.shape, torch.tensor([2.0]), [1])])
+    envelope = torch.empty(codec._aligned(payload.numel()) + source.nbytes, dtype=torch.uint8)
+    envelope[: payload.numel()].copy_(payload)
+    command(
+        model,
+        dict(op="begin", seed=False, version="2", base="1", staging_budget_bytes=1024, receiver_gpu_budget_bytes=8192),
+    )
+    status = torch.full((1,), 255, dtype=torch.uint8)
+    orig_copy = torch.Tensor.copy_
+    with pytest.raises(RuntimeError, match="retained leased decode storage"):
+        command(
+            model,
+            dict(op="consume", version="2", frame=0, metadata=metadata, arena_decode=source.nbytes),
+            envelope,
+            status,
+        )
+    assert model._relax_delta_receiver.failed and model._relax_delta_receiver.version == "1"
+    assert status.item() == 255 and torch.Tensor.copy_ is orig_copy
+    with pytest.raises(RuntimeError, match="failed publication"):
+        command(model, dict(op="finalize", version="2", frames=1), status=status)
+
+
+def test_wire_bucket_leaves_decode_space_for_oversized_sparse_slots(monkeypatch):
+    monkeypatch.setattr(codec, "NAN_CHUNK_BYTES", 32)
+    # The 128-byte table has an 8-byte sparse wire payload. Both 64-byte
+    # neighbors fit the wire budget, but would crowd out the decoder together.
+    source = torch.ones(16)
+    neighbor = codec.encode([row("other", (16,), source)], max_bytes=256)
+    table = codec.encode([row("table", (32,), source[:1], [4])], max_bytes=256)
+    bucket = codec.WireBucket(256, arena_bytes=240)
+    assert bucket.offer(*neighbor) is None and bucket.offer(*table) is None
+    directory, raw = bucket.offer(*neighbor)
+    assert [entry["name"] for entry in directory["tensors"]] == ["other", "table"]
+    assert codec._aligned(raw.numel()) + codec.arena_decode_bytes(directory["tensors"]) <= 240
+    assert bucket.finish()[0] == neighbor[0]
+
+
+def test_unleasable_sparse_group_does_not_crowd_out_either_neighbor(monkeypatch):
+    monkeypatch.setattr(codec, "NAN_CHUNK_BYTES", 32)
+    value = torch.ones(1)
+    small = codec.encode([row("small", (16,), value, [3])], max_bytes=256)
+    huge = codec.encode([row("huge", (256,), value, [7])], max_bytes=256)
+    bucket = codec.WireBucket(256, arena_bytes=256)
+    assert bucket.offer(*small) is None
+    assert bucket.offer(*huge)[0] == small[0]
+    assert bucket.offer(*small)[0] == huge[0]
+    assert bucket.finish()[0] == small[0]
+
+
+@pytest.mark.parametrize("operation", ["copy", "strided", "advanced", "mask", "separated"])
+def test_host_resident_sparse_native_writes_match_word_oracle(monkeypatch, operation):
+    from relax.backends.sglang import verl_host_masked_copy as host
+
+    # Drive the CUDA -> CPU branch with CPU-backed words. Only D2H itself is substituted.
+    model = torch.nn.Module()
+    initial = torch.arange(60, dtype=torch.int16).view(5, 3, 4)
+    initial[::2, :, 1] = 0x7FC5
+    model.register_buffer("weight", initial.clone().view(torch.bfloat16))
+    index = {
+        "copy": (slice(1, 4), slice(None), slice(None, None, 2)),
+        "strided": (slice(None, None, 2), 1, slice(None)),
+        "advanced": ([3, 1], slice(None), slice(1, 4)),
+        "mask": (torch.tensor([True, False, True, False, True]), 0, slice(None)),
+        "separated": ([4, 0], slice(None), [1, 3]),
+    }[operation]
+    shape = model.weight[index].shape
+    source = torch.full((*shape[:-1], 2), float("nan"), dtype=torch.float32)[..., :1]
+    source[(0,) * source.ndim] = -0.0
+    source[(-1,) * source.ndim] = -float("inf")
+    before = model.weight.detach().clone()
+    expected = before.clone()
+    expected[index] = torch.where(source.isnan(), before[index], source.to(before.dtype))
+    transferred = []
+
+    def download(indices, values):
+        assert indices.dtype == torch.int32 and values.dtype == source.dtype
+        transferred.append(indices.nbytes + values.nbytes)
+        return indices, values
+
+    monkeypatch.setattr(host, "_download", download)
+    monkeypatch.setattr(host, "_TILE_ELEMENTS", 3)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t.untyped_storage() == source.untyped_storage()))
+    with verl_nan_mask._masked_copy(model):
+        if operation == "copy":
+            target = model.weight[index]
+            assert target.copy_(source, non_blocking=True) is target
+        else:
+            model.weight[index] = source
+    assert torch.equal(model.weight.view(torch.int16), expected.view(torch.int16))
+    assert sum(transferred) == 2 * (4 + source.element_size())
+
+
+def test_host_resident_empty_invalid_and_ambiguous_writes(monkeypatch):
+    from relax.backends.sglang import verl_host_masked_copy as host
+
+    monkeypatch.setattr(host, "_download", lambda *_: pytest.fail("unexpected transfer"))
+    dst = torch.zeros(4, 3)
+    host.copy_present_to_host(dst, torch.full((1, 3), float("nan")))
+    host.copy_present_to_host(dst, torch.full((2, 3), float("nan")), index=[2, 0])
+    with pytest.raises(RuntimeError, match="non-overlapping"):
+        host.copy_present_to_host(dst[:1].expand(3, 3), torch.ones(3, 3))
+    with pytest.raises(ValueError, match="unique"):
+        host.copy_present_to_host(dst, torch.ones(2, 3), index=[2, -2])
+    with pytest.raises(IndexError, match="out of range"):
+        host.copy_present_to_host(dst, torch.ones(2, 3), index=[4, 0])
+    with pytest.raises(RuntimeError, match="expand"):
+        host.copy_present_to_host(dst, torch.ones(5, 3))
+    assert torch.count_nonzero(dst) == 0
+
+
+def test_host_sparse_interleaved_storage_and_float8(monkeypatch):
+    from relax.backends.sglang import verl_host_masked_copy as host
+
+    monkeypatch.setattr(host, "_download", lambda positions, values: (positions, values))
+    base = torch.full((8,), 0x7D, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    interleaved = base.as_strided((2, 3), (3, 2))
+    updates = torch.tensor([[float("nan"), -0.0, 1.0], [2.0, float("nan"), -2.0]]).to(base.dtype)
+    host.copy_present_to_host(interleaved, updates)
+    expected = torch.tensor([0x7D, 0x7D, 0x80, 0x40, 0x38, 0x7D, 0x7D, 0xC0], dtype=torch.uint8)
+    assert torch.equal(base.view(torch.uint8), expected)
+    with pytest.raises(RuntimeError, match="non-overlapping"):
+        host.copy_present_to_host(base.as_strided((2, 3), (2, 1)), updates)

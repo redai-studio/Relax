@@ -21,10 +21,11 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import timedelta
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import httpx
 import ray
@@ -51,9 +52,25 @@ from relax.utils.megatron_peft_utils import (
 )
 
 
+if TYPE_CHECKING:
+    from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+
+
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 logger = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class _RegisteredRolloutControl:
+    owner: Any
+    identity: tuple
+
+
+def _rollout_rpc(engine, method: str, *args, **kwargs):
+    if isinstance(engine, _RegisteredRolloutControl):
+        return engine.owner._dcs_control.remote(engine.identity, method, *args, **kwargs)
+    return getattr(engine, method).remote(*args, **kwargs)
 
 
 @lru_cache(maxsize=1)
@@ -194,7 +211,16 @@ class DeviceDirectBackend(CommBackend):
             weights_getter: Optional snapshot source; defaults to the live model.
         """
         super().__init__(backend_type, role_info)
-        self._megatron = _load_megatron_dependencies()
+        self._lora_enabled = is_lora_enabled(args)
+        registration_only = (
+            role_info is not None
+            and role_info.role_name == "rollout"
+            and model is None
+            and weights_getter is None
+            and not self._lora_enabled
+        )
+        if not registration_only:
+            self._megatron = _load_megatron_dependencies()
         self.args = args
         self.model = model
         self.model_name = model_name
@@ -241,18 +267,18 @@ class DeviceDirectBackend(CommBackend):
         self._rollout_topology_signature: Optional[frozenset] = None
         # Bridge-based HF weight converter (lazy-initialized on first use)
         self._use_bridge = getattr(args, "megatron_to_hf_mode", None) == "bridge"
-        self._rollout_bucket_splitter = self._megatron.get_dcs_bucket_splitter(
-            model_name, use_bridge=self._use_bridge, has_model=bool(model)
-        )
-        if self._use_bridge:
-            from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
-
-            self._bridge_converter = BridgeConverter(args=args, model=model, quantization_config=quantization_config)
+        # Model-less rollout clients register HTTP endpoints. Their native scheduler owns the weights.
+        self._rollout_bucket_splitter = None
+        if not registration_only:
+            self._rollout_bucket_splitter = self._megatron.get_dcs_bucket_splitter(
+                model_name, use_bridge=self._use_bridge, has_model=bool(model)
+            )
+            if self._use_bridge:
+                _ = self._bridge_converter
 
         # LoRA weight-sync state. Mirrors the colocate UpdateWeightFromTensor fields so the
         # fully-async path supports both merge mode (fold adapter into base, reuse the NCCL
         # broadcast) and adapter mode (base synced once, adapter pushed to SGLang each step).
-        self._lora_enabled = is_lora_enabled(args)
         self._lora_merge_mode = is_lora_merge_mode(args) if self._lora_enabled else False
         self._lora_adapter_mode = is_lora_adapter_mode(args) if self._lora_enabled else False
         # Cross-call state (the backend instance is long-lived across update_weights_for_rollout).
@@ -287,6 +313,18 @@ class DeviceDirectBackend(CommBackend):
                 for (_, v_param), (g_name, _) in zip(vanilla_items, global_items, strict=True)
                 if isinstance(v_param, torch.nn.Parameter)
             )
+
+    @cached_property
+    def _megatron(self) -> SimpleNamespace:
+        return _load_megatron_dependencies()
+
+    @cached_property
+    def _bridge_converter(self) -> "BridgeConverter":
+        if not self._use_bridge:
+            raise AttributeError("Bridge conversion is disabled")
+        from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+
+        return BridgeConverter(args=self.args, model=self.model, quantization_config=self.quantization_config)
 
     @property
     def managed_lora_publication_enabled(self) -> bool:
@@ -392,11 +430,51 @@ class DeviceDirectBackend(CommBackend):
         Args:
             rollout_topology: Mapping of rank -> node_info (contains 'ip' and 'port').
         """
+        delta = getattr(self, "delta_exporter", None)
+        if (
+            delta is not None
+            and not delta.config.full_only
+            and self.args.fully_async
+            and not self.args.hybrid
+            and not self._lora_enabled
+            and self.rollout_manager is not None
+            and self._use_registered_rollout_controls(rollout_topology)
+        ):
+            return
         logger.info(f"Creating {len(rollout_topology)} RolloutEngine actors...")
         for rank, node_info in rollout_topology.items():
             actor = RolloutEngine.options(**with_control_plane_affinity(self.args)).remote(int(rank), node_info)
             self.rollout_engines[int(rank)] = actor
             logger.info(f"Created RolloutEngine actor for rank {rank}")
+
+    def _use_registered_rollout_controls(self, topology: dict) -> bool:
+        identities = {row[0]: row for row in self._rollout_topology_signature_of(topology)}
+        if not identities or any(
+            not ip or port is None or count is None or not actor_id
+            for _, ip, port, count, actor_id in identities.values()
+        ):
+            # Older registrations do not identify the engine generation.
+            return False
+        if len(identities) != len(topology) or len({r[4] for r in identities.values()}) != len(identities):
+            return False
+        try:
+            engines, _, _, counts, _ = ray.get(
+                self.rollout_manager.get_rollout_engines_and_lock.remote(), timeout=self.args.rollout_http_timeout
+            )
+            owners = {(engine._actor_id.hex(), count): engine for engine, count in zip(engines, counts, strict=True)}
+            controls = {}
+            for rank in topology:
+                identity = identities[int(rank)]
+                controls[int(rank)] = _RegisteredRolloutControl(owners[identity[4], identity[3]], identity)
+        except Exception:
+            # The directory can lag DCS registration during boot or recovery.
+            # No HTTP request has been issued. Preserve the original health
+            # retries for this entire PP source, without interrupting its peers.
+            logger.warning("Could not bind registered delta controls; using DCS HTTP actors", exc_info=True)
+            return False
+        self.rollout_engines.update(controls)
+        logger.info("Using registered delta rollout controls for ranks %s", list(self.rollout_engines))
+        return True
 
     def _batch_request(self, endpoint: str, payload: Optional[Dict] = None, get_rank: bool = False) -> List[Any]:
         """Send HTTP requests to all rollout engines and collect futures.
@@ -419,7 +497,7 @@ class DeviceDirectBackend(CommBackend):
                 payload_cur = payload.get(int(rank), {}) if payload else None
             else:
                 payload_cur = payload
-            future = engine.make_request.remote(endpoint, payload_cur)
+            future = _rollout_rpc(engine, "make_request", endpoint, payload_cur)
             futures.append(future)
         return futures
 
@@ -433,7 +511,9 @@ class DeviceDirectBackend(CommBackend):
 
         for rank, engine in list(self.rollout_engines.items()):
             try:
-                future = engine.health.remote(
+                future = _rollout_rpc(
+                    engine,
+                    "health",
                     timeout=float(timeout_seconds),
                     generate=not (self.args.hybrid and self.args.offload_rollout),
                 )
@@ -468,7 +548,8 @@ class DeviceDirectBackend(CommBackend):
         for rank in failed_ranks:
             if rank in self.rollout_engines:
                 try:
-                    ray.kill(self.rollout_engines[rank])
+                    if not isinstance(self.rollout_engines[rank], _RegisteredRolloutControl):
+                        ray.kill(self.rollout_engines[rank])
                 except Exception as e:
                     logger.warning(f"Error killing failed RolloutEngine #{rank}: {e}")
                 del self.rollout_engines[rank]
@@ -483,6 +564,8 @@ class DeviceDirectBackend(CommBackend):
     def _cleanup_rollout_engines(self) -> None:
         """Cleanup Ray actors for rollout communication."""
         for rank, actor in self.rollout_engines.items():
+            if isinstance(actor, _RegisteredRolloutControl):
+                continue
             try:
                 ray.kill(actor)
                 logger.debug(f"Killed RolloutEngine actor for rank {rank}")
@@ -568,6 +651,33 @@ class DeviceDirectBackend(CommBackend):
                 continue
         raise RuntimeError(f"No free port available in range [{port_min}, {port_max}]")
 
+    def _bind_delta_tp_engines(self, records, required_layout):
+        group = get_gloo_group()
+        result = [None]
+        if dist.get_rank(group=group) == 0:
+            try:
+                timeout = self.args.rollout_http_timeout
+                accepted = []
+                for meta in records:
+                    owners = ray.get(
+                        self.rollout_manager.get_delta_engine_owners.remote(meta["actor_id"]), timeout=timeout
+                    )
+                    if len(owners) != meta["delta_tp_nodes"] or owners[0]._actor_id.hex() != meta["actor_id"]:
+                        raise RuntimeError("DCS registration disagrees with the current TP owners")
+                    if ray.get(
+                        owners[0].bind_delta_engine_owners.remote(owners, required_layout, timeout=timeout),
+                        timeout=timeout,
+                    ):
+                        accepted.append(meta["actor_id"])
+                result[0] = (accepted, None)
+            except Exception as exc:
+                result[0] = (None, str(exc))
+        dist.broadcast_object_list(result, src=dist.get_process_group_ranks(group)[0], group=group)
+        accepted, error = result[0]
+        if error:
+            raise RuntimeError(f"Failed to bind distributed delta TP engine owners: {error}")
+        return set(accepted)
+
     def init_process_group_for_rollout(self, topology_data: Optional[Dict] = None) -> None:
         """Initialize PyTorch distributed process group for rollout
         communication."""
@@ -578,10 +688,22 @@ class DeviceDirectBackend(CommBackend):
         delta = getattr(self, "delta_exporter", None)
         if delta is not None and topology_data is not None:
             rollout = topology_data.get("nodes", {}).get("rollout", {})
-            if any(not (info.get("metadata") or {}).get("delta_gpu_local", False) for info in rollout.values()):
+            required_layout = getattr(delta, "native_layout", None)
+            multi = [r["metadata"] for r in rollout.values() if (r.get("metadata") or {}).get("delta_tp_nodes")]
+            distributed_heads = self._bind_delta_tp_engines(multi, required_layout) if multi else set()
+            unsupported = [
+                info.get("metadata") or {}
+                for info in rollout.values()
+                if (info.get("metadata") or {}).get("actor_id") not in distributed_heads
+                and (
+                    not (info.get("metadata") or {}).get("delta_gpu_local", False)
+                    or (required_layout and (info.get("metadata") or {}).get("native_delta_layout") != required_layout)
+                )
+            ]
+            if unsupported:
                 delta.disconnect(group=get_gloo_group())
                 self.delta_exporter = None
-                logger.info("Actual SG topology retains original DCS FULL transport")
+                logger.info("Actual SG topology retains original DCS FULL transport: %s", unsupported)
         self._is_pp_src_rank = (
             self._megatron.mpu.get_data_parallel_rank(with_context_parallel=True) == 0
             and self._megatron.mpu.get_tensor_model_parallel_rank() == 0
@@ -902,8 +1024,10 @@ class DeviceDirectBackend(CommBackend):
                     n_expert,
                 )
         self._lora_skip_rollout_base = self._lora_adapter_mode and self._lora_sync.base_sync_done
+        native_partial = delta_active and bool(getattr(self.delta_exporter, "native_layout", None))
         reload_quantized_base = (
-            not self._lora_skip_rollout_base
+            not native_partial
+            and not self._lora_skip_rollout_base
             and (self.quantization_config or {}).get("quant_method") == "compressed-tensors"
         )
 
@@ -917,7 +1041,7 @@ class DeviceDirectBackend(CommBackend):
             ray.get(self._batch_request("/pause_generation"))
             logger.info("Flushing cache on all rollout nodes...")
             for rank, engine in self.rollout_engines.items():
-                ray.get(engine.flush_cache.remote())
+                ray.get(_rollout_rpc(engine, "flush_cache"))
 
         def pause_for_apply() -> None:
             if managed or delta_active:
@@ -926,7 +1050,7 @@ class DeviceDirectBackend(CommBackend):
             elif dist.get_rank() == 0:
                 pause_and_flush()
             dist.barrier(group=get_gloo_group())
-            if delta_active:
+            if delta_active and not native_partial:
                 from relax.backends.sglang.sglang_engine import _sglang_has_weight_update_session
 
                 if _sglang_has_weight_update_session():
@@ -1069,7 +1193,7 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
-            if delta_active:
+            if delta_active and not native_partial:
                 from relax.backends.sglang.sglang_engine import _sglang_has_weight_update_session
 
                 if _sglang_has_weight_update_session():
@@ -1851,18 +1975,22 @@ class RolloutEngine:
 
         Retries for a short period and raises on timeout.
         """
-        # flush_cache may return non-200 while there are pending requests
-        url = f"{self.base_url}/flush_cache"
-        for _ in range(60):
-            try:
-                response = requests.get(url)
-                if response.status_code == 200:
-                    break
-            except NewConnectionError:
-                raise
-            except Exception as e:
-                logger.info(f"Error flushing cache: {e}")
-                time.sleep(1)
-                continue
-        else:
-            raise TimeoutError("Timeout while flushing cache.")
+        _flush_dcs_cache(self.base_url)
+
+
+def _flush_dcs_cache(base_url: str) -> None:
+    # flush_cache may return non-200 while there are pending requests
+    url = f"{base_url}/flush_cache"
+    for _ in range(60):
+        try:
+            response = requests.get(url)
+            if response.status_code == 200:
+                break
+        except NewConnectionError:
+            raise
+        except Exception as e:
+            logger.info(f"Error flushing cache: {e}")
+            time.sleep(1)
+            continue
+    else:
+        raise TimeoutError("Timeout while flushing cache.")

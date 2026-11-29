@@ -4,6 +4,7 @@
 release."""
 
 import ast
+import json
 import os
 from importlib import metadata
 from types import SimpleNamespace
@@ -34,6 +35,47 @@ def _load(path, class_name, name, **namespace):
     )
     exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
     return namespace[name]
+
+
+@pytest.mark.skipif(Version(metadata.version("transformers")) < Version("5.16"), reason="heterogeneous Gemma4 config")
+@pytest.mark.parametrize("variation", ["legacy", "sliding_attention", "intermediate_size", "uniform_ffn"])
+def test_gemma4_parser_preserves_attention_shapes(tmp_path, variation):
+    from sglang.srt.utils.hf_transformers.config import get_config
+
+    kinds = ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]
+    text = {
+        "model_type": "gemma4_text",
+        "num_hidden_layers": len(kinds),
+        "layer_types": kinds,
+        "head_dim": 256,
+        "num_key_value_heads": 16,
+        "global_head_dim": 512,
+        "num_global_key_value_heads": 4,
+        "attention_k_eq_v": True,
+    }
+    if variation != "legacy":
+        overrides = {str(i): {"head_dim": 512, "num_key_value_heads": 4} for i in (1, 3)}
+        if variation == "uniform_ffn":
+            for i in range(len(kinds)):
+                overrides.setdefault(str(i), {})["intermediate_size"] = 4096
+        else:
+            overrides["2"] = {"head_dim": 128} if variation == "sliding_attention" else {"intermediate_size": 4096}
+        text["per_layer_config"] = overrides
+    config = {"model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"], "text_config": text}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    if variation in ("sliding_attention", "intermediate_size"):
+        with pytest.raises(ValueError, match=variation):
+            get_config(str(tmp_path), trust_remote_code=False)
+        return
+
+    actual = get_config(str(tmp_path), trust_remote_code=False).text_config
+    assert (actual.head_dim, actual.num_key_value_heads) == (512, 4)
+    assert (actual.swa_head_dim, actual.swa_num_key_value_heads) == (256, 16)
+    if variation == "uniform_ffn":
+        assert actual.intermediate_size == 4096
+    for i, kind in enumerate(kinds):
+        layer = actual.per_layer_config[i]
+        assert (layer.head_dim, layer.num_key_value_heads) == ((512, 4) if kind == "full_attention" else (256, 16))
 
 
 @pytest.mark.parametrize("kernel_heads", [12])

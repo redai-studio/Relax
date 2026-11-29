@@ -84,9 +84,14 @@ class DeltaTransfer:
         for count in counts:
             self.ranks.append(list(range(rank, rank + count)))
             rank += count
+        # Local P2P peers must export and import the same kind of CUDA handle.
+        # NCCL selects this mode process-wide, before the first communicator.
+        cumem = os.getenv("NCCL_CUMEM_ENABLE") if self.config.transport in ("nccl", "nccl_socket") else None
         prepared = ray.get(
             [
-                engine.delta_weight_sync.remote("prepare", ranks=delivery, timeout=self.config.sync_timeout_s)
+                engine.delta_weight_sync.remote(
+                    "prepare", ranks=delivery, timeout=self.config.sync_timeout_s, nccl_cumem_enable=cumem
+                )
                 for engine, delivery in zip(self.engines, self.ranks, strict=True)
             ],
             timeout=self.config.sync_timeout_s,
@@ -122,6 +127,14 @@ class DeltaTransfer:
                     )
                 )
             collective_ranks.append(assigned)
+        if self.tcp_members and any("owner_actor_id" in route for route in routes):
+            self.close()
+            raise ValueError("Distributed TP broadcast requires disjoint source and receiver GPU UUIDs")
+        if cumem is not None and any(
+            r.get("nccl_cumem_enable") != cumem for r in routes if r["collective_rank"] is not None
+        ):
+            self.close()
+            raise ValueError("NCCL_CUMEM_ENABLE must match the source on each collective member")
         if self.config.transport == "nccl_socket" and self.nccl_members:
             # NCCL_NET overrides ncclConfig_t.netName. Reject a conflicting
             # source or proxy before any member blocks in communicator init.
@@ -164,7 +177,14 @@ class DeltaTransfer:
         return True
 
     def begin(
-        self, *, version: str, base: str | None, seed: bool, defer_apply: bool = False, verify: bool = False
+        self,
+        *,
+        version: str,
+        base: str | None,
+        seed: bool,
+        defer_apply: bool = False,
+        verify: bool = False,
+        native_layout: str | None = None,
     ) -> None:
         self._require_drained()
         if self._staged or self._active_raw is not None or self._prepared is not None:
@@ -204,10 +224,13 @@ class DeltaTransfer:
             receiver_gpu_budget_bytes=self.config.receiver_gpu_budget_bytes,
             staging_budget_bytes=self.config.staging_budget_bytes,
         )
+        if native_layout:
+            self.metrics["native_layout"] = native_layout
+            self._control["native_layout"] = native_layout
         self._final_schema = {} if seed else None
         if seed:
             self._expert_plan = self._expert_version = None
-            if self.connection and self.connection.get("expert_direct"):
+            if not native_layout and self.connection and self.connection.get("expert_direct"):
                 self._control["expert_direct"] = True
         elif self._expert_version != base:
             self._expert_plan = self._expert_version = None
@@ -672,15 +695,17 @@ class DeltaTransfer:
             result.append(rows)
         return result
 
-    def finalize(self) -> dict:
+    def finalize(self, *, native_manifest: str | None = None) -> dict:
         import ray
 
         self._require_drained()
         if not self._applying or self._staged or self._prepared is not None:
             raise RuntimeError("Cannot finalize before staged payload consumption")
-        options = {}
+        options = {"native_manifest": native_manifest} if native_manifest is not None else {}
         if self._final_schema is not None:
             options["final_schema"] = dict(count=len(self._final_schema), digest=schema_digest(self._final_schema))
+        if native_manifest is not None:
+            self.metrics["native_manifest_sha256"] = native_manifest
         final_started = monotonic()
         replies = ray.get(
             [

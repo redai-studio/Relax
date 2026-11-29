@@ -18,6 +18,8 @@ except ImportError:  # bridge <= 0.5.x
     from megatron.bridge.peft.lora import LoRAMerge
 
 
+from relax.distributed.weight_sync.native_groups import fused_pair_key as _fused_pair_key
+from relax.distributed.weight_sync.native_groups import native_weight_chunks
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
 from relax.utils.logging_utils import get_logger
@@ -43,48 +45,7 @@ logger = get_logger(__name__)
 
 _NON_BLOCKING = device_utils.use_non_blocking_copy()
 
-# Name fragments that SGLang fuses pairwise inside a single load_weights() call,
-# so both halves must land in the same sync chunk:
-#   - MLA HF-style : q_a_proj + kv_a_proj_with_mqa -> fused_qkv_a_proj_with_mqa
-#   - MLA DSv4-native: wq_a + wkv -> wqkv_a (deepseek_v4.py `fuse_wqa_wkv`)
-#   - DSv4 compressor: wkv + wgate (deepseek_v4.py COMPRESSOR_PART)
-# Each of those asserts its pending-pair cache is empty when the call ends.
-#
-# Matching replaces the fragment with a sentinel, so the REST of the name -- the
-# `.weight` vs `.weight_scale_inv` tail included -- becomes the pairing key. That
-# matters: quantize_params_fp8 emits weight and scale adjacently, so keying on a
-# stripped suffix alone would pair wq_a.weight with wq_a.weight_scale_inv instead
-# of with its wkv counterpart.
-#
-# Longest fragment wins, because ".wkv." is a substring of ".compressor.wkv.".
-_FUSED_PAIR_FRAGMENTS = (
-    (".q_a_proj.", ".kv_a_proj_with_mqa."),
-    (".wq_a.", ".wkv."),
-    (".compressor.wkv.", ".compressor.wgate."),
-)
-_PAIR_SENTINEL = "\x00"
 _QWEN4EXP_PLE_TABLE_SUFFIX = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
-
-
-def _fused_pair_key(name: str) -> str | None:
-    """Key that both halves of a fused pair map to, or None if `name` is not
-    one.
-
-    The sentinel carries the pair index, because two different families can
-    leave identical text around their fragment: replacing ".wq_a." in
-    `layers.N.attn.wq_a.weight` and ".compressor.wkv." in
-    `layers.N.attn.compressor.wkv.weight` both yield `layers.N.attn<S>weight`,
-    which would let a q_a half pair with a compressor half.
-    """
-    best = None  # (fragment, pair_index)
-    for index, pair in enumerate(_FUSED_PAIR_FRAGMENTS):
-        for fragment in pair:
-            if fragment in name and (best is None or len(fragment) > len(best[0])):
-                best = (fragment, index)
-    if best is None:
-        return None
-    fragment, index = best
-    return name.replace(fragment, f"{_PAIR_SENTINEL}{index}{_PAIR_SENTINEL}", 1)
 
 
 class HfWeightIteratorBridge(HfWeightIteratorBase):
@@ -450,7 +411,49 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             yield gathered
             del gathered
 
-    def _iter_hf_params(self, megatron_local_weights, *, include_experts=True):
+    def iter_native_rows(self, weights, *, selected=None, observe=None, converter=None):
+        """Run the original quantized Bridge conversions for the chosen global
+        parameters."""
+        stream = self._iter_hf_params(weights, selected=selected, observe=observe, converter=converter)
+        return native_weight_chunks(stream, self.args.update_weight_buffer_size)
+
+    def _unique_expert_owner_mesh(self, metadata_group):
+        """Return the original EP group only when each expert has one source
+        owner."""
+        if (
+            not self._expert_buckets
+            or self.lora_merge_mode
+            or self.lora_adapter_mode
+            or mpu.get_pipeline_model_parallel_world_size() != 1
+            or mpu.get_expert_tensor_parallel_world_size() != 1
+            or mpu.get_expert_model_parallel_world_size() <= 1
+        ):
+            return None
+        ep = mpu.get_expert_model_parallel_group()
+        etp = mpu.get_expert_tensor_parallel_group()
+        if (
+            etp is None
+            or dist.get_process_group_ranks(etp) != [dist.get_rank(group=dist.group.WORLD)]
+            or set(dist.get_process_group_ranks(ep)) != set(dist.get_process_group_ranks(metadata_group))
+        ):
+            return None
+        return ep
+
+    def _convert_owned_experts(self, infos, weights, device):
+        """Use the seed's native converter with the same singleton expert TP
+        gather."""
+        converter = self._bridge_converter.for_snapshot()
+        rank = dist.get_rank(group=dist.group.WORLD)
+        owned = [info for info in infos if info.src_rank == rank]
+        params = _load_to_gpu(owned, weights, self._vanilla_key_map, device, rank) if owned else []
+        return {
+            info.name: converter.convert(info.name, all_gather_param(self.args, info.name, param))
+            for info, param in zip(owned, params, strict=True)
+        }
+
+    def _iter_hf_params(
+        self, megatron_local_weights, *, include_experts=True, selected=None, observe=None, converter=None
+    ):
         """Yield individual (name, tensor) pairs for all params.
 
         Expert weights: load → TP gather + convert (src_rank only) →
@@ -467,8 +470,9 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         device = device_utils.make_current_torch_device()
         rank = dist.get_rank()
         # Eagerly init bridge converter so all ranks are ready before broadcast.
-        self._bridge_converter.init_tasks()
-        self._bridge_converter.broadcast_and_apply_configs()
+        converter = converter or self._bridge_converter
+        converter.init_tasks()
+        converter.broadcast_and_apply_configs()
 
         # In LoRA merge mode, fold each adapter into its base weight at load time
         # (on the owning rank), so the rest of the pipeline sees a single merged model.
@@ -482,6 +486,12 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             else getattr(self, "_unrouted_expert_broadcast_caches", [])
         )
         for bucket_infos, phase_caches in zip(expert_buckets, caches, strict=True):
+            if selected is not None:
+                bucket_infos = [info for info in bucket_infos if info.name in selected]
+                if not bucket_infos:
+                    continue
+                # Keep the cached full-bucket metadata for its original owners/order.
+                phase_caches = None
             t_c0 = time.monotonic()
             params = _load_to_gpu(
                 bucket_infos, megatron_local_weights, self._vanilla_key_map, device, rank, merge_fn=merge_fn
@@ -490,7 +500,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             for info, param in zip(bucket_infos, params, strict=True):
                 gathered = all_gather_param(self.args, info.name, param)
                 if rank == info.src_rank:
-                    all_converted.append(self._bridge_converter.convert(info.name, gathered))
+                    all_converted.append(converter.convert(info.name, gathered))
                 else:
                     all_converted.append(None)
                 del gathered
@@ -498,7 +508,9 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             t_convert_total += time.monotonic() - t_c0
 
             t_b0 = time.monotonic()
-            results = _broadcast_converted_bucket(bucket_infos, all_converted, device, phase_caches=phase_caches)
+            results = _broadcast_converted_bucket(
+                bucket_infos, all_converted, device, phase_caches=phase_caches, observe=observe
+            )
             t_bcast_total += time.monotonic() - t_b0
             param_count += len(results)
             yield from results
@@ -506,6 +518,10 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
 
         # --- Non-expert weights: original path ---
         for bucket_infos in self._non_expert_buckets:
+            if selected is not None:
+                bucket_infos = [info for info in bucket_infos if info.name in selected]
+                if not bucket_infos:
+                    continue
             t_b0 = time.monotonic()
             params = _load_and_broadcast(
                 bucket_infos, megatron_local_weights, self._vanilla_key_map, device, rank, merge_fn=merge_fn
@@ -532,7 +548,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                     # Bridge's PLE mapping assembles one HF shard per TP collective.
                     # A full TP gather here would materialize the entire n-gram
                     # table (and convert() would retain all its shard views).
-                    shards = self._bridge_converter.iter_ple_shards(info.name, param)
+                    shards = converter.iter_ple_shards(info.name, param)
                     while True:
                         t_g0 = time.monotonic()
                         try:
@@ -541,6 +557,8 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                             break
                         t_convert_total += time.monotonic() - t_g0
                         param_count += 1
+                        if observe is not None:
+                            observe(info.name, (converted,))
                         yield converted
                     continue
 
@@ -551,10 +569,12 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 t_g1 = time.monotonic()
                 t_gather_total += t_g1 - t_g0
 
-                converted = self._bridge_converter.convert(info.name, gathered)
+                converted = converter.convert(info.name, gathered)
                 t_convert_total += time.monotonic() - t_g1
 
                 param_count += len(converted)
+                if observe is not None:
+                    observe(info.name, converted)
                 yield from converted
                 del gathered, converted
 
@@ -884,7 +904,9 @@ def _load_and_broadcast(bucket_infos, megatron_local_weights, vanilla_key_map, d
     return params
 
 
-def _broadcast_converted_bucket(bucket_infos, all_converted, device, phase_caches: tuple[dict, dict] | None = None):
+def _broadcast_converted_bucket(
+    bucket_infos, all_converted, device, phase_caches: tuple[dict, dict] | None = None, *, observe=None
+):
     """Broadcast converted expert tensors across PP and EP groups.
 
     ``all_converted[i]`` is ``bridge_converter.convert()`` output for
@@ -917,8 +939,10 @@ def _broadcast_converted_bucket(bucket_infos, all_converted, device, phase_cache
         )
 
     out: list[tuple[str, torch.Tensor]] = []
-    for converted in all_converted:
+    for info, converted in zip(bucket_infos, all_converted, strict=True):
         if converted is not None:
+            if observe is not None:
+                observe(info.name, converted)
             out.extend(converted)
     return out
 
@@ -935,6 +959,8 @@ _DTYPE_TO_CODE = {
     torch.float8_e4m3fn: 7,
     torch.float8_e5m2: 8,
 }
+if hasattr(torch, "float8_e8m0fnu"):
+    _DTYPE_TO_CODE[torch.float8_e8m0fnu] = 9
 _CODE_TO_DTYPE = {v: k for k, v in _DTYPE_TO_CODE.items()}
 
 

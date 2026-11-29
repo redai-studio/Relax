@@ -89,7 +89,7 @@ def _get_checkpoint_quantization_config(config: dict) -> dict | None:
         text_config = config.get("text_config") or {}
         quant_config = text_config.get("quantization_config")
     if quant_config is None:
-        quant_config = config.get("compression_config")
+        quant_config = config.get("compression_config") or (config.get("text_config") or {}).get("compression_config")
     return quant_config
 
 

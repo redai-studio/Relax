@@ -9,6 +9,34 @@ from relax.distributed.weight_sync.codec import encode, frame_flushes, validate_
 from relax.distributed.weight_sync.tcp_transport import TcpFrameSource, receive
 
 
+def test_uncoalesced_frames_publish_the_original_complete_native_storage():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from relax.distributed.weight_sync.codec import WireBucket
+    from relax.distributed.weight_sync.native_groups import native_weight_chunks
+
+    class NoTensorOperations(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            pytest.fail(f"Uncoalesced frame assembly unexpectedly dispatched {func}")
+
+    packed = torch.arange(48, dtype=torch.uint8).view(6, 8)
+    scale = torch.arange(16, dtype=torch.uint8)
+    entries = [(f"{name}.weight_packed", packed) for name in ("first", "second")]
+    entries += [(f"{name}.weight_scale", scale) for name in ("first", "second")]
+    bucket = WireBucket(64, coalesce=False)
+    for name, group in zip(("first", "second"), native_weight_chunks(entries, 64), strict=True):
+        directory, raw = encode([(k, t.shape, t.dtype, None, t.reshape(-1)) for k, t in group], max_bytes=64)
+        assert [slot["name"] for slot in directory["tensors"]] == [f"{name}.weight_packed", f"{name}.weight_scale"]
+        validate_directory(directory, max_bytes=64)
+        assert raw.numel() == bucket.limit
+        with NoTensorOperations():
+            metadata, slab = bucket.offer(directory, raw)
+            assert metadata is directory and slab is raw
+    assert bucket.finish() is None and bucket.peak_coalesced_bytes == 0
+    with pytest.raises(ValueError, match="Single frame exceeds"):
+        WireBucket(63, coalesce=False).offer(directory, raw)
+
+
 def test_config_rejects_staging_larger_than_receiver_budget(tmp_path):
     from relax.distributed.weight_sync.config import DeltaSyncConfig
 
@@ -320,16 +348,17 @@ def test_adjacent_staged_frames_preserve_eight_byte_decode_alignment(dtype):
 
 
 @pytest.mark.parametrize(
-    ("transport", "source_net", "peer_net", "reject"),
+    ("transport", "source_net", "peer_net", "peer_cumem", "error"),
     [
-        ("nccl_socket", None, None, False),
-        ("nccl_socket", "IB", None, True),
-        ("nccl_socket", None, "IB", True),
-        ("nccl", "IB", "IB", False),
+        ("nccl_socket", None, None, "0", None),
+        ("nccl_socket", "IB", None, "0", "NCCL_NET"),
+        ("nccl_socket", None, "IB", "0", "NCCL_NET"),
+        ("nccl", "IB", "IB", "0", None),
+        ("nccl_socket", None, None, "1", "NCCL_CUMEM_ENABLE"),
     ],
 )
 def test_collective_selects_network_only_for_unique_gpu_members(
-    monkeypatch, tmp_path, transport, source_net, peer_net, reject
+    monkeypatch, tmp_path, transport, source_net, peer_net, peer_cumem, error
 ):
     import json
     import os
@@ -365,9 +394,15 @@ def test_collective_selects_network_only_for_unique_gpu_members(
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group: None)
     monkeypatch.setattr(torch.distributed, "destroy_process_group", lambda group: None)
 
+    monkeypatch.setenv("NCCL_CUMEM_ENABLE", "0")
+
     def dispatch(op, **kwargs):
         if op == "prepare":
-            return [dict(uuid="GPU-other", nccl_net=peer_net), dict(uuid="GPU-source", nccl_net="IB")]
+            assert kwargs["nccl_cumem_enable"] == "0"
+            return [
+                dict(uuid="GPU-other", nccl_net=peer_net, nccl_cumem_enable=peer_cumem),
+                dict(uuid="GPU-source", nccl_net="IB", nccl_cumem_enable="1"),
+            ]
         if op == "join":
             assert kwargs["ranks"] == [1, None]
             GpuSyncGroup(kwargs["connection"], rank=1, device="cpu", timeout_s=5)
@@ -375,8 +410,8 @@ def test_collective_selects_network_only_for_unique_gpu_members(
     engine = SimpleNamespace(_actor_id=b"id", delta_weight_sync=SimpleNamespace(remote=dispatch))
     source = DeltaTransfer(DeltaSyncConfig.load(config_path), "cpu")
     try:
-        if reject:
-            with pytest.raises(ValueError, match="NCCL_NET"):
+        if error:
+            with pytest.raises(ValueError, match=error):
                 source.connect([engine], [2])
             assert not groups and not source.can_reuse([engine], [2])
         else:

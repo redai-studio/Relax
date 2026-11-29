@@ -32,8 +32,20 @@ _DTYPES = {
         "float64",
     )
 }
+# Low-precision checkpoint words are opaque dense payloads. NaN masking
+# applies only to numeric formats for which the receiver supports scatter.
+_SPARSE_DTYPES = {torch.float16, torch.bfloat16, torch.float32, torch.float64}
+for _name in ("float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu"):
+    if hasattr(torch, _name):
+        _DTYPES[_name] = getattr(torch, _name)
 WIRE_ALIGNMENT = 8
+NAN_CHUNK_BYTES = 512 << 20
 _FIELDS = {"name", "shape", "dtype", "pos_start", "pos_end", "pos_width", "val_start", "val_end", "full", "count"}
+
+
+def update_manifest_digest(digest, name, shape, dtype, dense, count, verify):
+    row = [name, list(shape), dtype, dense, count, verify]
+    digest.update(json.dumps(row, separators=(",", ":")).encode() + b"\n")
 
 
 def schema_digest(schema: dict[str, tuple]) -> str:
@@ -65,7 +77,7 @@ def _weight_flushes(weights: Iterable, limit: int) -> Iterator[tuple[list[dict],
             if not dense:
                 if (
                     math.prod(shape) >= 1 << 31
-                    or not tensor.is_floating_point()
+                    or dtype not in _SPARSE_DTYPES
                     or positions.dtype != torch.int32
                     or positions.ndim != 1
                     or positions.numel() != nnz
@@ -149,22 +161,50 @@ def encode_flushes(
     return directory, torch.cat(parts)
 
 
+def arena_decode_bytes(entries: list[dict]) -> int:
+    """Use an idle part of the existing proxy arena for oversized sparse
+    slots."""
+    largest = max(
+        (
+            math.prod(entry["shape"]) * getattr(torch, entry["dtype"]).itemsize
+            for entry in entries
+            if not entry["full"]
+        ),
+        default=0,
+    )
+    return largest if largest > NAN_CHUNK_BYTES else 0
+
+
 class WireBucket:
     """Batch complete, independently checksummed verl flushes within the proxy
     budget."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, arena_bytes: int = 0, coalesce: bool = True) -> None:
         self.limit = limit
+        self.arena_bytes = arena_bytes
+        self.coalesce = coalesce
+        self.peak_coalesced_bytes = 0
+        self.decode_bytes = 0
         self.frames = []
         self.size = self.entries = 0
 
     def offer(self, directory: dict, raw: torch.Tensor) -> tuple | None:
         if raw.numel() > self.limit:
             raise ValueError("Single frame exceeds the wire bucket limit")
+        if not self.coalesce:
+            # Each encoded input already contains complete native loader groups.
+            # Publish its existing storage without retaining or copying another slab.
+            return directory, raw
         count = len(directory["tensors"])
+        # Keep room for the largest sparse input. An indivisible native group
+        # that cannot borrow this much stays alone, leaving other frames eligible.
+        decode = arena_decode_bytes(directory["tensors"]) if self.arena_bytes else 0
+        combined = _aligned(self.size) + raw.numel()
+        largest = max(self.decode_bytes, decode)
         emit = None
         if self.frames and (
-            _aligned(self.size) + raw.numel() > self.limit
+            combined > self.limit
+            or (largest and _aligned(combined) + largest > self.arena_bytes)
             or self.entries + count > 4096
             or self.frames[0][1].get("verify") != directory.get("verify")
         ):
@@ -172,17 +212,19 @@ class WireBucket:
         self.frames.append((_aligned(self.size), directory, raw))
         self.size = _aligned(self.size) + raw.numel()
         self.entries += count
+        self.decode_bytes = max(self.decode_bytes, decode)
         return emit
 
     def finish(self) -> tuple | None:
         if not self.frames:
             return None
         frames, size = self.frames, self.size
-        self.frames, self.size, self.entries = [], 0, 0
+        self.frames, self.size, self.entries, self.decode_bytes = [], 0, 0, 0
         if len(frames) == 1:
             return frames[0][1:]
         slots, groups = [], []
         raw = frames[0][2].new_empty(size)
+        self.peak_coalesced_bytes = max(self.peak_coalesced_bytes, size)
         end = 0
         for offset, directory, slab in frames:
             raw[end:offset].zero_()
@@ -273,7 +315,7 @@ def validate_directory(meta: dict, *, max_bytes: int) -> None:
                 type(count) is not int
                 or not 0 <= count <= volume
                 or (dense and count != volume)
-                or (not dense and (volume >= 1 << 31 or not _DTYPES[dtype].is_floating_point))
+                or (not dense and (volume >= 1 << 31 or _DTYPES[dtype] not in _SPARSE_DTYPES))
                 or slot["pos_width"] != 4
                 or slot["pos_start"] != pos
                 or slot["val_start"] != val

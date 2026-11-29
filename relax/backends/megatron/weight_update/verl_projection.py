@@ -255,6 +255,7 @@ def build_export_index(
     postprocess=None,
     postprocess_preserves_bits: bool = False,
     native_schema: dict | None = None,
+    selected_sources: frozenset[str] | None = None,
 ) -> list[McoreParamExport]:
     """Enumerate every mcore parameter through the bridge's conversion tasks
     and precompute its probe + wire routing.
@@ -296,6 +297,11 @@ def build_export_index(
         mapping = task.mapping
         param = task.param_weight
         name = task.global_param_name
+        if selected_sources is not None:
+            from .bridge_converter import _normalize_global_name
+
+            if _normalize_global_name(name).replace(".to_wrap.", ".") not in selected_sources:
+                continue
         if native_schema is not None:
             try:
                 table = StreamedRowTable.for_mapping(mapping, param, native_schema, tp_group)

@@ -172,3 +172,27 @@ def test_rollout_health_can_probe_without_generating(monkeypatch, generate):
     monkeypatch.setattr(device_direct.requests, "get", request)
     assert engine.health(timeout=7, generate=generate)
     request.assert_called_once_with(f"http://engine/{'health_generate' if generate else 'get_server_info'}", timeout=7)
+
+
+@pytest.mark.parametrize("certified", [True, False])
+def test_dcs_binds_only_the_current_head_and_its_sibling_owners(monkeypatch, certified):
+    backend = object.__new__(device_direct.DeviceDirectBackend)
+    backend.args = SimpleNamespace(rollout_http_timeout=5)
+    backend.rollout_manager = Mock()
+    head, peer = Mock(), Mock()
+    head._actor_id.hex.return_value = "logical-head"
+    head.bind_delta_engine_owners.remote.return_value = certified
+    backend.rollout_manager.get_delta_engine_owners.remote.return_value = [head, peer]
+    monkeypatch.setattr(device_direct, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(device_direct.dist, "get_rank", lambda **kw: 0)
+    monkeypatch.setattr(device_direct.dist, "get_process_group_ranks", lambda group: [0, 1])
+    monkeypatch.setattr(device_direct.dist, "broadcast_object_list", lambda *a, **kw: None)
+    monkeypatch.setattr(device_direct.ray, "get", lambda obj, timeout: obj)
+    metadata = dict(actor_id="logical-head", delta_tp_nodes=2)
+    expected = {"logical-head"} if certified else set()
+    assert backend._bind_delta_tp_engines([metadata], "native") == expected
+    head.bind_delta_engine_owners.remote.assert_called_once_with([head, peer], "native", timeout=5)
+    assert not peer.bind_delta_engine_owners.remote.called
+    backend.rollout_manager.get_delta_engine_owners.remote.return_value = [peer, head]
+    with pytest.raises(RuntimeError, match="registration disagrees"):
+        backend._bind_delta_tp_engines([metadata], "native")

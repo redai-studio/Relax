@@ -23,9 +23,9 @@ from contextlib import contextmanager
 from itertools import chain
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
-
-CHUNK_BYTES = 512 << 20
+from relax.distributed.weight_sync.codec import NAN_CHUNK_BYTES as CHUNK_BYTES
 
 
 def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch.Tensor]]) -> None:
@@ -70,14 +70,28 @@ def apply_flush(
     with _masked_copy(model):
         chunk: list[tuple[str, torch.Tensor]] = []
         chunk_bytes = 0
+        workspace = spec.get("decode_workspace")
         for p in spec["params"]:
-            t = _decode_one(encoding, positions, values, p)
-            nbytes = t.numel() * t.element_size()
+            nbytes = math.prod(p["shape"]) * getattr(torch, p["dtype"]).itemsize
             if chunk and chunk_bytes + nbytes > CHUNK_BYTES:
                 load_weights(chunk)
                 chunk, chunk_bytes = [], 0
-            chunk.append((p["name"], t))
-            chunk_bytes += nbytes
+            if workspace is not None and nbytes > CHUNK_BYTES:
+                # Native TP slicing, tied weights and loader temporaries see an
+                # ordinary, contiguous tensor with the complete checkpoint shape.
+                tensor = _decode_one(encoding, positions, values, p, workspace=workspace)
+                lease = StorageWeakRef(tensor.untyped_storage())
+                load_weights([(p["name"], tensor)])
+                # A native loader may have copied from this slab on a side stream.
+                # Its next use overwrites the very same storage.
+                if tensor.is_cuda:
+                    torch.cuda.synchronize(tensor.device)
+                del tensor
+                if not lease.expired():
+                    raise RuntimeError(f"Native loader retained leased decode storage for {p['name']}")
+            else:
+                chunk.append((p["name"], _decode_one(encoding, positions, values, p)))
+                chunk_bytes += nbytes
         if chunk:
             load_weights(chunk)
 
@@ -100,11 +114,26 @@ def _apply_dense(load_weights: Callable, params: list[dict], values: torch.Tenso
         load_weights(chunk)
 
 
-def _decode_one(encoding: str, positions: torch.Tensor, values: torch.Tensor, p: dict) -> torch.Tensor:
+def _decode_one(
+    encoding: str, positions: torch.Tensor, values: torch.Tensor, p: dict, *, workspace: torch.Tensor | None = None
+) -> torch.Tensor:
     """Densify one parameter using positions relative to its own allocation."""
     numel = math.prod(p["shape"])
     dtype = getattr(torch, p["dtype"])
-    flat = torch.full((numel,), float("nan"), dtype=dtype, device=values.device)
+    if workspace is None:
+        try:
+            flat = torch.full((numel,), float("nan"), dtype=dtype, device=values.device)
+        except torch.OutOfMemoryError as exc:
+            raise torch.OutOfMemoryError(
+                f"Expanding sparse slot {p['name']} with shape {p['shape']} and dtype {dtype}: {exc}"
+            ) from exc
+    else:
+        # A distinct StorageImpl aliases this lease without allocating its bytes.
+        # Its lifetime tracks any view retained by a native loader, independently
+        # of the transport's other views on the arena.
+        start = workspace.storage_offset()
+        storage = workspace.untyped_storage()[start : start + numel * dtype.itemsize]
+        flat = workspace.new_empty(0, dtype=dtype).set_(storage).fill_(float("nan"))
     vals = values[p["val_start"] : p["val_end"]]
     if vals.numel() == 0:
         return flat.view(p["shape"])
@@ -146,6 +175,9 @@ def _masked_copy(model: torch.nn.Module) -> Iterator[None]:
             and target.untyped_storage() in installed
         )
 
+    def host_weight(target: torch.Tensor, source: torch.Tensor) -> bool:
+        return target.device.type == "cpu" and source.is_cuda
+
     def merge(destination: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
         # Keep the mask on-device. Native loaders can broadcast a source over a
         # destination slice, so use the original destination for every NaN.
@@ -154,6 +186,15 @@ def _masked_copy(model: torch.nn.Module) -> Iterator[None]:
 
     def masked_copy_(self: torch.Tensor, src: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         if writes_weight(self, src):
+            if host_weight(self, src):
+                from relax.backends.sglang.verl_host_masked_copy import copy_present_to_host
+
+                if args or kwargs:
+                    # Let PyTorch validate the native optional non_blocking argument.
+                    empty = self.new_empty(0)
+                    orig_copy(empty, empty, *args, **kwargs)
+                copy_present_to_host(self, src)
+                return self
             if cuda_copy is not None and not args and not kwargs and cuda_copy(self, src):
                 return self
             src = merge(self, src)
@@ -163,6 +204,11 @@ def _masked_copy(model: torch.nn.Module) -> Iterator[None]:
         # Native indexed assignment invokes the C++ setter directly, bypassing
         # the Python copy_ hook even for an ordinary contiguous slice.
         if writes_weight(self, src):
+            if host_weight(self, src):
+                from relax.backends.sglang.verl_host_masked_copy import copy_present_to_host
+
+                copy_present_to_host(self, src, index=index)
+                return
             src = merge(self[index], src)
         orig_setitem(self, index, src)
 

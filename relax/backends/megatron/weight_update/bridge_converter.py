@@ -5,6 +5,7 @@ import re
 from argparse import Namespace
 from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
+from copy import copy
 from types import MethodType, SimpleNamespace
 from typing import Any
 
@@ -14,7 +15,7 @@ from megatron.core import mpu
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.megatron.weight_conversion.processors import quantize_params, remove_padding
-from relax.backends.megatron.weight_update.common import named_params_and_buffers
+from relax.backends.megatron.weight_update.common import match_expert_index, named_params_and_buffers
 from relax.backends.megatron.weight_update.expert_routing import bf16_expert_projection
 from relax.utils.logging_utils import get_logger
 
@@ -540,6 +541,22 @@ class BridgeConverter:
     # Per-parameter conversion
     # ------------------------------------------------------------------
 
+    def for_snapshot(self):
+        """Immutable Bridge task metadata is shared.
+
+        Conversion buffers belong to one snapshot.
+        """
+        converter = copy(self)
+        converter._hc_alpha_buf = {}
+        converter._hc_alpha_hf_name = {}
+        return converter
+
+    @staticmethod
+    def combined_source_group(name: str) -> str | None:
+        """All three mHC scalars are inputs to the same native conversion."""
+        match = _HC_ALPHA_RE.match(_normalize_global_name(name))
+        return match.group("group") if match else None
+
     def _convert_hc_alpha(self, name, global_name, param, task, match) -> list[tuple[str, torch.Tensor]]:
         """Buffer DSv4 mHC alphas and emit `hc_*_scale` once all three arrived.
 
@@ -777,7 +794,7 @@ class BridgeConverter:
             converted_named_tensors.append((resolved_name, tensor))
 
         # Post-process expert weights: split fused gate_up_proj, fix transposes
-        expert_id_match = re.search(r"weight(\d+)", global_name)
+        expert_id_match = match_expert_index(global_name)
         if expert_id_match is not None:
             expert_id = expert_id_match.group(1)
             postprocessed: list[tuple[str, torch.Tensor]] = []
