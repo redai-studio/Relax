@@ -60,8 +60,8 @@ import torch
 
 from relax.utils.logging_utils import get_logger
 
+from .sparse_gather import shard_delta_indices
 from .streamed_row_projection import StreamedRowTable, UnsupportedStreamedLayout
-from .verl_sparse_gather import shard_delta_indices
 
 
 @dataclass

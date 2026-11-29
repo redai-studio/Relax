@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from relax.backends.megatron.weight_update.verl_sparse_gather import (
+from relax.backends.megatron.weight_update.sparse_gather import (
     SparseGatherTraffic,
     gather_slot_entries_to_rank0,
     shard_delta_indices,
@@ -22,7 +22,7 @@ from relax.backends.megatron.weight_update.verl_sparse_gather import (
         (torch.float32, torch.int32, 0x7FC00001, 0x7FC00002, -(1 << 31)),
     ],
 )
-def test_verl_shard_delta_indices_compares_raw_words(dtype, word_dtype, old_nan, new_nan, negative_zero):
+def test_shard_delta_indices_compares_raw_words(dtype, word_dtype, old_nan, new_nan, negative_zero):
     previous = torch.tensor([old_nan, 0, old_nan, 17], dtype=word_dtype).view(dtype)
     current = torch.tensor([new_nan, negative_zero, old_nan, 17], dtype=word_dtype).view(dtype)
     indices, values = shard_delta_indices(current, previous, offset=11)
@@ -93,7 +93,7 @@ def _gather_on_two_ranks(rank, path):
         dist.destroy_process_group()
 
 
-def test_verl_sparse_gather_preserves_raw_words_with_empty_slots_and_bounded_subrounds(tmp_path):
+def test_sparse_gather_preserves_raw_words_with_empty_slots_and_bounded_subrounds(tmp_path):
     torch.multiprocessing.start_processes(
         _gather_on_two_ranks, args=((tmp_path / "sparse-ranks").as_uri(),), nprocs=2, start_method="fork"
     )

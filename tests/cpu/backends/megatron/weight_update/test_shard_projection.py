@@ -5,19 +5,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from relax.backends.megatron.weight_update.verl_projection import (
+from relax.backends.megatron.weight_update.projection import (
     McoreParamExport,
     ShardSpec,
     _local_hf_views,
     mcore_hf_delta_entry,
 )
-from relax.backends.megatron.weight_update.verl_sparse_gather import shard_delta_indices
+from relax.backends.megatron.weight_update.sparse_gather import shard_delta_indices
 
 
 mappings = pytest.importorskip("megatron.bridge.models.conversion.param_mapping", exc_type=ImportError)
 
 
-def test_verl_nan_probe_drops_a_real_nan_after_raw_bit_diff():
+def test_nan_probe_drops_a_real_nan_after_raw_bit_diff():
     """The fixed upstream probe uses the same NaN encoding for a hole and a
     real changed NaN."""
     name = "model.weight"
