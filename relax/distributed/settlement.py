@@ -9,6 +9,10 @@ class UnsafeInferenceError(RuntimeError):
     """An unknown old operation cannot participate in local recovery."""
 
 
+class RetiredTrainGroupError(UnsafeInferenceError):
+    """A failed distributed training group must be rebuilt before use."""
+
+
 def wait_all(refs: list, timeout: float = 600) -> list:
     """An exception from one rank does not prove its peers have stopped."""
     if not refs:

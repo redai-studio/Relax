@@ -418,7 +418,7 @@ async def set_managed_opd_teacher_on_actor_service(actor_service: Any, teacher_m
 def set_managed_opd_teacher_on_train_group(train_group: Any, teacher_manager: Any) -> None:
     import ray
 
-    ray.get([actor.set_teacher_manager.remote(teacher_manager) for actor in train_group._actor_handlers])
+    ray.get(train_group.async_inference_call("set_teacher_manager", teacher_manager))
 
 
 def shutdown_managed_opd_teacher(teacher_manager: Any) -> None:

@@ -53,6 +53,36 @@ class Gate:
         self.events.append("leave")
 
 
+def test_stepwise_actor_propagates_pipeline_failure_before_publication_or_cleanup():
+    from relax.components.actor import Actor
+    from relax.distributed.settlement import RetiredTrainGroupError
+
+    cls = Actor.func_or_class.__mro__[1]
+    actor = Mock()
+    actor.config = SimpleNamespace(
+        loss_type="policy_loss",
+        num_critic_only_steps=0,
+        fully_async=True,
+        hybrid=False,
+        train_backend="megatron",
+        use_dynamic_batch_size=True,
+        pipeline_model_parallel_size=2,
+    )
+    actor.data_system_client.async_get_partition_list = AsyncMock(return_value=["train_3"])
+    actor.data_system_client.async_clear_partition = AsyncMock()
+    actor._execute_training = lambda: cls._execute_training(actor)
+    failure = RetiredTrainGroupError("pipeline worker failed")
+    actor.actor_model.train_streaming_pipeline_and_wait.side_effect = failure
+    with pytest.raises(RetiredTrainGroupError) as caught:
+        cls.train(actor, 3)
+    assert caught.value is failure
+    actor.actor_model.train_streaming_pipeline_and_wait.assert_called_once_with(3)
+    actor._recovery.fail.assert_called_once_with(failure)
+    actor._recovery.synchronize.assert_not_called()
+    actor._maybe_save_model.assert_not_called()
+    actor.data_system_client.async_clear_partition.assert_not_awaited()
+
+
 @pytest.mark.parametrize("hybrid", [False, True])
 def test_actor_commits_next_step_and_clears_partition_before_leaving_operation(hybrid, monkeypatch):
     from relax.components.actor import Actor

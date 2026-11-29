@@ -5,6 +5,7 @@ import pickle
 import time
 from argparse import Namespace
 from concurrent.futures import CancelledError
+from datetime import timedelta
 from functools import partial
 from threading import Event
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -1364,6 +1365,27 @@ def post_process_rollout_data(args, rollout_data):
         ]
 
 
+def create_streaming_round_group(world_control: dist.ProcessGroup, timeout_minutes: int) -> dist.ProcessGroup | None:
+    """Create matching host groups before independently scheduled PP work
+    starts."""
+    stage = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
+    members = tuple(dist.get_process_group_ranks(stage))
+    world_size = dist.get_world_size(group=world_control)
+    if len(members) == world_size:
+        return world_control if world_size > 1 else None
+    # Megatron supports multiple rank orders. Use actual stage membership and
+    # have every rank create the groups in the same order as its peers.
+    all_members: list[tuple[int, ...]] = [()] * world_size
+    dist.all_gather_object(all_members, members, group=world_control)
+    local = None
+    for ranks in sorted(set(all_members)):
+        if len(ranks) > 1:
+            group = dist.new_group(ranks=list(ranks), backend="gloo", timeout=timedelta(minutes=timeout_minutes))
+            if ranks == members:
+                local = group
+    return local
+
+
 class StreamingTQIterator:
     """Streaming iterator that pulls micro-batches from TransferQueue on
     demand.
@@ -1406,6 +1428,7 @@ class StreamingTQIterator:
             the rollout is not yet drained. Exceeding it raises (deadlock guard).
         per_round_dummy: Coordinate input, dummy and end decisions across
             TP/CP/DP peers within one pipeline stage before each model round.
+        round_control_group: Gloo group for those peers, created at worker startup.
     """
 
     def __init__(
@@ -1426,6 +1449,7 @@ class StreamingTQIterator:
         max_empty_sleep: float = 2.0,
         max_stream_stall_s: float = 3600.0,
         per_round_dummy: bool = False,
+        round_control_group: dist.ProcessGroup | None = None,
     ) -> None:
         if window_quota is not None and window_quota <= 0:
             raise ValueError(f"window_quota must be positive when set, got {window_quota}")
@@ -1441,9 +1465,21 @@ class StreamingTQIterator:
         # Train and forward-only workers sharing an expert group use the
         # sampler's round flags so every replica enters its collective in order.
         self.per_round_dummy = per_round_dummy
-        self._coordinate_rounds = per_round_dummy and (
-            dp_size > 1 or mpu.get_tensor_model_parallel_world_size() > 1 or mpu.get_context_parallel_world_size() > 1
-        )
+        self._round_control_group = round_control_group if per_round_dummy else None
+        if (
+            per_round_dummy
+            and round_control_group is None
+            and (
+                dp_size > 1
+                or mpu.get_tensor_model_parallel_world_size() > 1
+                or mpu.get_context_parallel_world_size() > 1
+            )
+        ):
+            # A CPU-only caller can already have the right Gloo stage group.
+            stage = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
+            if dist.get_backend(stage) != "gloo":
+                raise ValueError("Initialize the streaming stage's Gloo control group before fetching batches")
+            self._round_control_group = stage
         self._streaming_layout = streaming_mok_layout(args)
         self.dp_rank = dp_rank
         self.dp_size = dp_size
@@ -1704,12 +1740,11 @@ class StreamingTQIterator:
         model round."""
         waiting = not ready and not ended and error is None
         states = [int(ready), int(ended), int(waiting), int(error is not None)]
-        if self._coordinate_rounds:
+        if self._round_control_group is not None:
             # Different PP stages fetch at different scheduling points. Include
             # all TP/CP ranks of this stage so a local timeout is also shared.
-            group = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
-            votes = torch.tensor(states, dtype=torch.int32, device=device_utils.make_current_torch_device())
-            dist.all_reduce(votes, op=dist.ReduceOp.MAX, group=group)
+            votes = torch.tensor(states, dtype=torch.int32, device="cpu")
+            dist.all_reduce(votes, op=dist.ReduceOp.MAX, group=self._round_control_group)
             states = votes.tolist()
         work, done, waiting, failed = states
         if failed or (work and done):

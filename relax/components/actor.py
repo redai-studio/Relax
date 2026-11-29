@@ -18,7 +18,7 @@ from relax.components.recovery import RecoveryGate
 from relax.distributed.coordination import PeerStepBarrier, RolloutOffloadBarrier
 from relax.distributed.ray.inference_sync import complete_inference_step
 from relax.distributed.ray.placement_group import allocate_train_group
-from relax.distributed.settlement import wait_all
+from relax.distributed.settlement import RetiredTrainGroupError, wait_all
 from relax.engine.sft.runtime import (
     is_dpo_mode,
     is_offline_mode,
@@ -403,12 +403,18 @@ class Actor(Base):
             return False
 
         if self.config.hybrid:
-            refs = self.actor_model.train_hybrid(self.step)
+            self._recovery.wait(self.actor_model.train_hybrid(self.step))
+        elif (
+            self.config.fully_async
+            and self.config.train_backend == "megatron"
+            and getattr(self.config, "use_dynamic_batch_size", False)
+            and getattr(self.config, "pipeline_model_parallel_size", 1) > 1
+        ):
+            self.actor_model.train_streaming_pipeline_and_wait(self.step)
         elif self.config.fully_async:
-            refs = self.actor_model.train_fully_async(self.step)
+            self._recovery.wait(self.actor_model.train_fully_async(self.step))
         else:
-            refs = self.actor_model.async_train(self.step)
-        self._recovery.wait(refs)
+            self._recovery.wait(self.actor_model.async_train(self.step))
         if self.config.train_backend == "megatron":
             synchronized = self._recovery.synchronize(
                 lambda: complete_inference_step(
@@ -482,6 +488,10 @@ class Actor(Base):
                 metrics["success"] = True
                 metrics["message"] = f"No data in partitions {partition_ids}"
 
+        except RetiredTrainGroupError as error:
+            # Stepwise callers must see that this worker group requires a restart.
+            self._recovery.fail(error)
+            raise
         except Exception as e:
             self._logger.error(f"Training failed at step {step}: {e}")
             metrics["success"] = False

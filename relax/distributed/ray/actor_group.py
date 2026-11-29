@@ -9,6 +9,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
+from relax.distributed.settlement import RetiredTrainGroupError
 from relax.utils.agentic_obs.config import train_generation_args
 from relax.utils.env import Envs
 from relax.utils.utils import get_ray_accelerator_kwargs
@@ -52,6 +53,14 @@ class RayTrainGroup:
         num_resources_per_node (int, optional): Number of custom resources to allocate for each node.
             See https://docs.ray.io/en/latest/ray-core/scheduling/resources.html
     """
+
+    _retired = False
+
+    @property
+    def _active_workers(self) -> list:
+        if self._retired:
+            raise RetiredTrainGroupError("The train worker group is retired and must be restarted")
+        return self._actor_handlers
 
     def __init__(
         self,
@@ -153,7 +162,7 @@ class RayTrainGroup:
         init_args = train_generation_args(args)
         return [
             actor.init.remote(init_args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
-            for actor in self._actor_handlers
+            for actor in self._active_workers
         ]
 
     def init_and_wait(
@@ -173,30 +182,29 @@ class RayTrainGroup:
         before the initialization error is propagated.
         """
         try:
-            # Submission itself can fail after one or more actor calls were
-            # already queued.  Keep it inside the same cleanup boundary as
-            # asynchronous task failures so no partially initialized group is
-            # left reusable.
             refs = self.async_init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
-            pending = list(refs)
-            results: dict[Any, Any] = {}
-            # ``ray.get(refs)`` may wait for every ref before surfacing one
-            # failure. A rank blocked in native initialization would then
-            # prevent cleanup forever, so consume whichever ref finishes first.
-            while pending:
-                ready, pending = ray.wait(pending, num_returns=1)
-                if not ready:
-                    raise RuntimeError("Ray returned no completed train-actor initialization task")
-                ref = ready[0]
-                results[ref] = ray.get(ref)
-            return [results[ref] for ref in refs]
+            return self._wait_for_ranks(refs)
         except Exception:
-            self._terminate_failed_init()
+            self._terminate_failed_group()
             raise
 
-    def _terminate_failed_init(self, timeout: float = 10.0) -> None:
-        """Force-kill a failed train group and confirm its actor tasks
-        ended."""
+    @staticmethod
+    def _wait_for_ranks(refs: list) -> list:
+        """Observe failures in completion order and return results in rank
+        order."""
+        pending = list(refs)
+        results = {}
+        while pending:
+            ready, pending = ray.wait(pending, num_returns=1)
+            if not ready:
+                raise RuntimeError("Ray returned no completed train-actor task")
+            ref = ready[0]
+            results[ref] = ray.get(ref)
+        return [results[ref] for ref in refs]
+
+    def _terminate_failed_group(self, timeout: float = 10.0) -> None:
+        """Retire the group, kill its workers and confirm their deaths."""
+        self._retired = True
         probe_refs = []
         control_errors: list[str] = []
 
@@ -206,7 +214,7 @@ class RayTrainGroup:
         for actor in self._actor_handlers:
             try:
                 probe_refs.append(actor.termination_probe.remote())
-            except ray.exceptions.RayActorError:
+            except ray.exceptions.ActorDiedError:
                 # The actor was already dead before cleanup reached it.
                 continue
             except Exception as error:
@@ -215,7 +223,7 @@ class RayTrainGroup:
         for actor in self._actor_handlers:
             try:
                 ray.kill(actor, no_restart=True)
-            except ray.exceptions.RayActorError:
+            except ray.exceptions.ActorDiedError:
                 continue
             except Exception as error:
                 control_errors.append(f"actor kill ({type(error).__name__})")
@@ -235,7 +243,7 @@ class RayTrainGroup:
         for ref in ready:
             try:
                 ray.get(ref)
-            except ray.exceptions.RayActorError:
+            except ray.exceptions.ActorDiedError:
                 continue
             except Exception as error:
                 control_errors.append(f"termination probe result ({type(error).__name__})")
@@ -247,13 +255,13 @@ class RayTrainGroup:
             if pending:
                 detail = f"{detail}, " if detail else ""
                 detail += f"{len(pending)} task(s) remained pending"
-            raise RuntimeError(f"Failed to confirm train actor cleanup after initialization error: {detail}") from None
+            raise RuntimeError(f"Failed to confirm train actor cleanup: {detail}")
 
         self._actor_handlers = []
 
     def async_train(self, rollout_id):
         """Do one rollout training."""
-        return [actor.train.remote(rollout_id) for actor in self._actor_handlers]
+        return [actor.train.remote(rollout_id) for actor in self._active_workers]
 
     def get_recovery_children(self) -> list[Any]:
         """Owned workers and lock; placement groups belong to the Service."""
@@ -265,30 +273,48 @@ class RayTrainGroup:
     def async_inference_call(self, method: str, *args: Any, **kwargs: Any) -> list[Any]:
         """Submit a call to every inference rank; the caller observes all
         results."""
-        return [getattr(actor, method).remote(*args, **kwargs) for actor in self._actor_handlers]
+        return [getattr(actor, method).remote(*args, **kwargs) for actor in self._active_workers]
 
     def async_compute_ref_log_prob(self, rollout_id):
         """Compute reference log prob for routing replay."""
-        return [actor.compute_ref_log_prob.remote(rollout_id) for actor in self._actor_handlers]
+        return [actor.compute_ref_log_prob.remote(rollout_id) for actor in self._active_workers]
 
     def async_compute_actor_log_prob(self, rollout_id):
         """Compute actor log prob for routing replay."""
-        return [actor.compute_actor_log_prob.remote(rollout_id) for actor in self._actor_handlers]
+        return [actor.compute_actor_log_prob.remote(rollout_id) for actor in self._active_workers]
 
     def train_fully_async(self, rollout_id):
         """Do one rollout training without ref log prob computation."""
-        return [actor.train_async.remote(rollout_id) for actor in self._actor_handlers]
+        return [actor.train_async.remote(rollout_id) for actor in self._active_workers]
+
+    def train_streaming_pipeline_and_wait(self, rollout_id: int) -> None:
+        """Settle a dynamic-batch training pipeline before the service can
+        advance."""
+        if not self._active_workers:
+            raise RetiredTrainGroupError("Cannot train with a retired pipeline group")
+        try:
+            self._wait_for_ranks(self.train_fully_async(rollout_id))
+        except Exception as error:
+            # Other PP stages can be blocked in a send/recv issued before the
+            # failing stage fetched its next batch. The old group and partial
+            # optimizer step cannot participate in inference-only recovery.
+            message = f"Training pipeline failed at rollout {rollout_id}: {error}"
+            try:
+                self._terminate_failed_group()
+            except Exception as cleanup_error:
+                message += f"\n{cleanup_error}"
+            raise RetiredTrainGroupError(message) from error
 
     def train_hybrid(self, rollout_id):
         """Hybrid mode: actor handles ref/actor_fwd/adv internally."""
-        return [actor.train_hybrid.remote(rollout_id) for actor in self._actor_handlers]
+        return [actor.train_hybrid.remote(rollout_id) for actor in self._active_workers]
 
     def save_model(self, rollout_id, force_sync=False):
         """Save actor model."""
-        ray.get([actor.save_model.remote(rollout_id, force_sync=force_sync) for actor in self._actor_handlers])
+        ray.get([actor.save_model.remote(rollout_id, force_sync=force_sync) for actor in self._active_workers])
 
     def async_update_weights(self) -> list[ray.ObjectRef]:
-        return [actor.update_weights.remote() for actor in self._actor_handlers]
+        return [actor.update_weights.remote() for actor in self._active_workers]
 
     def update_weights(self) -> None:
         """Broadcast weights from rank 0 to all other ranks."""
@@ -301,7 +327,7 @@ class RayTrainGroup:
             actor.update_weights_fully_async.remote(
                 rollout_id, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only
             )
-            for actor in self._actor_handlers
+            for actor in self._active_workers
         ]
 
     def update_weights_fully_async(self, rollout_id, rollout_only=False, actor_fwd_only=False) -> None:
@@ -312,19 +338,19 @@ class RayTrainGroup:
         )
 
     def recv_weight_fully_async(self, rollout_id) -> None:
-        ray.get([actor.recv_weight_fully_async.remote(rollout_id) for actor in self._actor_handlers])
+        ray.get([actor.recv_weight_fully_async.remote(rollout_id) for actor in self._active_workers])
 
     def onload(self):
-        ray.get([actor.wake_up.remote() for actor in self._actor_handlers])
+        ray.get([actor.wake_up.remote() for actor in self._active_workers])
 
     def offload(self):
-        ray.get([actor.sleep.remote() for actor in self._actor_handlers])
+        ray.get([actor.sleep.remote() for actor in self._active_workers])
 
     def clear_memory(self):
-        ray.get([actor.clear_memory.remote() for actor in self._actor_handlers])
+        ray.get([actor.clear_memory.remote() for actor in self._active_workers])
 
     def set_rollout_manager(self, rollout_manager: Any):
-        ray.get([actor.set_rollout_manager.remote(rollout_manager) for actor in self._actor_handlers])
+        ray.get([actor.set_rollout_manager.remote(rollout_manager) for actor in self._active_workers])
 
     def set_genrm_manager(self, genrm_manager: Any):
         """Set the genRM manager for coordinated offload/onload.
@@ -333,4 +359,4 @@ class RayTrainGroup:
         before training and onload them before rollout, since they share GPU
         resources.
         """
-        ray.get([actor.set_genrm_manager.remote(genrm_manager) for actor in self._actor_handlers])
+        ray.get([actor.set_genrm_manager.remote(genrm_manager) for actor in self._active_workers])

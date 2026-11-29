@@ -74,6 +74,7 @@ from relax.utils.data.stream_dataloader import (
     StreamingTQIterator,
     _prefetch_data_from_transfer_queue,
     create_stream_dataloader,
+    create_streaming_round_group,
     fetch_data_from_transfer_queue,
     get_data_from_transfer_queue,
     post_process_rollout_data,
@@ -444,6 +445,13 @@ class MegatronTrainRayActor(TrainRayActor):
         if repatch is not None:
             repatch(args)
         init(args)
+        self._stream_round_group = None
+        if (
+            args.fully_async
+            and getattr(args, "use_dynamic_batch_size", False)
+            and role in ("actor", "actor_fwd", "reference")
+        ):
+            self._stream_round_group = create_streaming_round_group(get_gloo_group(), args.distributed_timeout_minutes)
         self.data_system_client = attach_tq_client(
             args.tq_config,
             role=role,
@@ -2546,6 +2554,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 or getattr(self.args, "dynamic_context_parallel", False)
                 or streaming_mok_layout(self.args)["workspace_tokens"] is not None
             ),
+            round_control_group=getattr(self, "_stream_round_group", None),
             task_name=task_name,
         )
         if routing_replay:
@@ -3410,6 +3419,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     # fetched meta and emits a zero-grad dummy so all DPs run equal
                     # micro-batch counts (MoE EP all-to-all matches by call order).
                     per_round_dummy=True,
+                    round_control_group=getattr(self, "_stream_round_group", None),
                     dp_rank=dp_rank,
                     dp_size=dp_size,
                     task_name=task_name,

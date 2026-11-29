@@ -147,7 +147,7 @@ def test_streaming_forward_preserves_ordinals_and_full_logprobs(monkeypatch, pre
     monkeypatch.setattr(mpu, "is_pipeline_last_stage", lambda: True)
 
     if coordinated:
-        monkeypatch.setattr(mpu, "get_tensor_and_data_parallel_group", lambda **_: None)
+        actor._stream_round_group = object()
         monkeypatch.setattr(actor_module.dist, "all_reduce", lambda values, **_: None)
         monkeypatch.setattr(actor_module.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
 

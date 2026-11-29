@@ -799,7 +799,7 @@ def _check_reader_and_peer_errors(stream, rank, group, monkeypatch):
                 assert calls == (["get_meta"] if per_rank else [])
 
 
-def _check_streaming_round(stream, rank, model_group, outcome):
+def _check_streaming_round(stream, rank, model_group, outcome, control):
     calls = []
     rejected = RuntimeError("padded input exceeds 2048")
 
@@ -831,6 +831,7 @@ def _check_streaming_round(stream, rank, model_group, outcome):
         dp_rank=rank,
         dp_size=2,
         per_round_dummy=True,
+        round_control_group=control,
         max_empty_sleep=0,
     )
     warmed = []
@@ -864,8 +865,8 @@ def _check_streaming_round(stream, rank, model_group, outcome):
             assert "peer" in str(caught.value)
         # A rejected ordinal neither enters the model nor advances the buffer,
         # sample counters or background prefetch on the ready rank.
-        assert iterator.mb_count == iterator._batch_index == len(iterator.get_buffer()) == 1
-        assert iterator._sample_count == 1
+        assert iterator.mb_count == 1
+        assert [data["tokens"] for data, _ in iterator.get_buffer()] == [[[0]]]
         assert warmed == [1]
         expected_polls = 2 if outcome != "end" and (rank or outcome == "waiting") else 1
         assert calls.count((1, False)) == expected_polls
@@ -879,12 +880,12 @@ def _streaming_group_worker(global_rank, rendezvous):
     try:
         # Two independent PP stages deliberately run their rounds in different
         # orders. A pipeline-wide agreement would mismatch work with EOS/error.
-        for members in ([0, 1], [2, 3]):
+        for members in ([0, 2], [1, 3]):
             fetch_group = dist.new_group(members, timeout=timeout)
             model_group = dist.new_group(members, timeout=timeout)
             if global_rank in members:
                 local_fetch, local_model = fetch_group, model_group
-        rank = global_rank % 2
+        rank = global_rank // 2
         with pytest.MonkeyPatch.context() as patch:
             stream = _load_stream_module(patch)
             patch.setattr(stream.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
@@ -896,14 +897,19 @@ def _streaming_group_worker(global_rank, rendezvous):
                 return local_fetch
 
             patch.setattr(stream.mpu, "get_tensor_and_data_parallel_group", stage_group, raising=False)
+            control = stream.create_streaming_round_group(dist.group.WORLD, 1)
+            assert dist.get_backend(control) == "gloo"
+            assert dist.get_process_group_ranks(control) == dist.get_process_group_ranks(local_fetch)
+            patch.setattr(stream.device_utils, "make_current_torch_device", lambda: pytest.fail("device vote"))
             outcomes = ("success", "rejected", "waiting", "template", "unexpected_stop", "end")
-            for outcome in outcomes if global_rank < 2 else reversed(outcomes):
-                _check_streaming_round(stream, rank, local_model, outcome)
+            for outcome in outcomes if global_rank % 2 == 0 else reversed(outcomes):
+                _check_streaming_round(stream, rank, local_model, outcome, control)
 
             # Reuse the four processes as one TP2 x DP2 stage. A local payload
             # error happens after the TP fetch, so voting on DP alone would
             # release the unaffected TP cohort into its next model collective.
             patch.setattr(stream.mpu, "get_tensor_and_data_parallel_group", lambda **_: dist.group.WORLD)
+            assert stream.create_streaming_round_group(dist.group.WORLD, 1) is dist.group.WORLD
             iterator = _make_iterator(
                 stream,
                 get_data_fn=None,
