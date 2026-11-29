@@ -1,4 +1,4 @@
-import importlib
+import importlib.util
 import json
 import sys
 import types
@@ -21,6 +21,8 @@ def _load_stream_module(monkeypatch):
 
     mpu.get_tensor_model_parallel_rank = lambda: 1
     mpu.get_context_parallel_rank = lambda: 0
+    mpu.get_tensor_model_parallel_world_size = lambda: 1
+    mpu.get_context_parallel_world_size = lambda: 1
     mpu.get_data_parallel_group = lambda with_context_parallel=True: object()
     core.mpu = mpu
 
@@ -47,8 +49,12 @@ def _load_stream_module(monkeypatch):
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
 
-    sys.modules.pop("relax.utils.data.stream_dataloader", None)
-    return importlib.import_module("relax.utils.data.stream_dataloader")
+    # Run against the stubs without replacing the stream module imported by
+    # later Megatron integration tests in the same pytest process.
+    spec = importlib.util.find_spec("relax.utils.data.stream_dataloader")
+    stream = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stream)
+    return stream
 
 
 def _make_iterator(stream_module, *, get_data_fn, all_consumed_fn, **kwargs):
@@ -402,6 +408,8 @@ def test_streaming_tq_iterator_per_round_dummy_then_end(monkeypatch):
         get_data_fn=fake_get,
         all_consumed_fn=lambda: False,  # never consulted on the train path anymore
         per_round_dummy=True,
+        dp_rank=0,
+        dp_size=1,
     )
 
     first, _ = next(iterator)
@@ -599,9 +607,9 @@ def test_sft_token_lengths_leave_rl_batch_unchanged(monkeypatch):
 def test_score_centering_head_ingestion_preserves_dtype_and_cp_alignment(
     monkeypatch, dynamic_cp, allgather_cp, cp_rank, expected_rows
 ):
-    stream_module = _load_stream_module(monkeypatch)
     from relax.backends.megatron import cp_utils
 
+    stream_module = _load_stream_module(monkeypatch)
     monkeypatch.setattr(cp_utils, "mpu", stream_module.mpu)
     monkeypatch.setattr(stream_module.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
     monkeypatch.setattr(stream_module.mpu, "get_context_parallel_rank", lambda: cp_rank)
@@ -719,6 +727,8 @@ def test_first_dummy_fetches_read_only_template_with_the_forward_roles_layout(mo
         all_consumed_fn=lambda: pytest.fail("entered late DP reduction"),
         task_name="ref_log_probs",
         per_round_dummy=True,
+        dp_rank=0,
+        dp_size=1,
         window_quota=None,
         args=Namespace(
             qkv_format="thd",
@@ -737,13 +747,181 @@ def test_first_dummy_fetches_read_only_template_with_the_forward_roles_layout(mo
     assert all(config["document_alignment"] == 128 and config["workspace_tokens"] == 2048 for config in configs)
 
 
-def test_model_parallel_fetch_surfaces_a_peer_rejection_before_retry(monkeypatch):
-    stream = _load_stream_module(monkeypatch)
-    monkeypatch.setattr(stream.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
-    monkeypatch.setattr(stream.mpu, "get_tensor_and_context_parallel_group", lambda: None, raising=False)
-    # This rank has valid metadata; its model-parallel peer received a queue rejection.
-    monkeypatch.setattr(stream.dist, "all_reduce", lambda value, **_: value.add_(value.new_tensor([0, 1, 1])))
-    with pytest.raises(RuntimeError, match="model-parallel peer.*ref"):
-        stream._agree_on_fetch(
-            [None, types.SimpleNamespace(size=1)], lambda: pytest.fail("retried rejection"), False, "ref"
-        )
+def _check_reader_and_peer_errors(stream, rank, group, monkeypatch):
+    # Exercise both metadata capacity rejection and a storage socket failure at
+    # the public entry point. Only the reader can preserve the original cause.
+    mpu = stream.mpu
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: rank)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: group, raising=False)
+    monkeypatch.setattr(mpu, "get_tensor_and_context_parallel_group", lambda: group, raising=False)
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 1, raising=False)
+    for per_rank in (False, True):
+        reader = rank == int(per_rank)
+        for operation in ("get_meta", "get_data"):
+            cause = TimeoutError("socket receive timed out")
+            failure = (
+                ValueError("capacity exceeded") if operation == "get_meta" else RuntimeError("payload read failed")
+            )
+            failure.local_state = lambda: None  # The original exception cannot be pickled.
+            calls = []
+
+            class Client:
+                def get_meta(self, **kwargs):
+                    calls.append("get_meta")
+                    if reader and operation == "get_meta":
+                        raise failure from cause
+                    return types.SimpleNamespace(size=int(reader))
+
+                def get_data(self, meta):
+                    calls.append("get_data")
+                    raise failure from cause
+
+            with pytest.raises(type(failure) if reader else RuntimeError) as caught:
+                stream.get_data_from_transfer_queue(
+                    Namespace(),
+                    Client(),
+                    ["tokens"],
+                    None,
+                    "train_0",
+                    "ref",
+                    {},
+                    1,
+                    broadcast_pp=False,
+                    per_rank_fetch=per_rank,
+                    token_budget=2048,
+                )
+            if reader:
+                assert caught.value is failure and caught.value.__cause__ is cause
+                assert calls == (["get_meta", "get_data"] if operation == "get_data" else ["get_meta"])
+            else:
+                assert "peer" in str(caught.value) or str(caught.value) == str(failure)
+                assert calls == (["get_meta"] if per_rank else [])
+
+
+def _check_streaming_round(stream, rank, model_group, outcome):
+    calls = []
+    rejected = RuntimeError("padded input exceeds 2048")
+
+    def fetch(index, *, dummy_template=False):
+        calls.append((index, dummy_template))
+        if index == 0 or (index == 1 and rank == 0 and outcome != "waiting"):
+            return {"tokens": [[index]]}, None
+        if index > 1 or (index == 1 and rank == 1 and outcome == "end"):
+            return None, types.SimpleNamespace(extra_info={"stream_end": True})
+        if outcome == "waiting" and rank == 0:
+            return None, None
+        if calls.count((1, False)) == 1:
+            return None, None  # The other rank may already hold this ordinal.
+        if outcome in ("rejected", "waiting"):
+            raise rejected
+        if outcome == "unexpected_stop":
+            raise StopIteration("reader stopped")
+        if not dummy_template:
+            return None, types.SimpleNamespace(extra_info={"dummy_round": True})
+        if outcome == "template":
+            raise rejected
+        return {"tokens": [[index]]}, None
+
+    iterator = _make_iterator(
+        stream,
+        args=Namespace(dynamic_context_parallel=True),
+        get_data_fn=fetch,
+        all_consumed_fn=lambda: pytest.fail("entered a pipeline-wide drain"),
+        dp_rank=rank,
+        dp_size=2,
+        per_round_dummy=True,
+        max_empty_sleep=0,
+    )
+    warmed = []
+    iterator._fetch = fetch
+    iterator._warm_next_batch_index = warmed.append
+    batch, _ = next(iterator)
+    assert batch["micro_batch_index"] == 0
+    if outcome == "success":
+        batch, _ = next(iterator)
+        assert batch["micro_batch_index"] == 1 and bool(batch.get("__is_dummy__")) == bool(rank)
+        # The real model would enter a separate group after the input vote.
+        tokens = torch.tensor(batch["tokens"][0])
+        torch.distributed.all_reduce(tokens, group=model_group)
+        assert tokens.tolist() == [2]
+        with pytest.raises(StopIteration):
+            next(iterator)
+        assert len(iterator.get_buffer()) == 2 - rank
+        assert calls.count((1, False)) == 1 + rank
+        assert calls.count((1, True)) == rank
+        assert warmed == ([1] if rank else [1, 2])
+    else:
+        with pytest.raises(RuntimeError) as caught:
+            next(iterator)
+        if outcome == "end":
+            assert "end-of-stream" in str(caught.value)
+        elif outcome == "unexpected_stop" and rank == 1:
+            assert isinstance(caught.value.__cause__, StopIteration)
+        elif rank == 1:
+            assert caught.value is rejected
+        else:
+            assert "peer" in str(caught.value)
+        # A rejected ordinal neither enters the model nor advances the buffer,
+        # sample counters or background prefetch on the ready rank.
+        assert iterator.mb_count == iterator._batch_index == len(iterator.get_buffer()) == 1
+        assert iterator._sample_count == 1
+        assert warmed == [1]
+        expected_polls = 2 if outcome != "end" and (rank or outcome == "waiting") else 1
+        assert calls.count((1, False)) == expected_polls
+
+
+def _streaming_group_worker(global_rank, rendezvous):
+    dist = torch.distributed
+    torch.set_num_threads(1)
+    timeout = timedelta(seconds=45)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=global_rank, world_size=4, timeout=timeout)
+    try:
+        # Two independent PP stages deliberately run their rounds in different
+        # orders. A pipeline-wide agreement would mismatch work with EOS/error.
+        for members in ([0, 1], [2, 3]):
+            fetch_group = dist.new_group(members, timeout=timeout)
+            model_group = dist.new_group(members, timeout=timeout)
+            if global_rank in members:
+                local_fetch, local_model = fetch_group, model_group
+        rank = global_rank % 2
+        with pytest.MonkeyPatch.context() as patch:
+            stream = _load_stream_module(patch)
+            patch.setattr(stream.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+            _check_reader_and_peer_errors(stream, rank, local_fetch, patch)
+            patch.setattr(stream.mpu, "get_tensor_model_parallel_rank", lambda: 1)  # Disable background warm-up.
+
+            def stage_group(with_context_parallel):
+                assert with_context_parallel
+                return local_fetch
+
+            patch.setattr(stream.mpu, "get_tensor_and_data_parallel_group", stage_group, raising=False)
+            outcomes = ("success", "rejected", "waiting", "template", "unexpected_stop", "end")
+            for outcome in outcomes if global_rank < 2 else reversed(outcomes):
+                _check_streaming_round(stream, rank, local_model, outcome)
+
+            # Reuse the four processes as one TP2 x DP2 stage. A local payload
+            # error happens after the TP fetch, so voting on DP alone would
+            # release the unaffected TP cohort into its next model collective.
+            patch.setattr(stream.mpu, "get_tensor_and_data_parallel_group", lambda **_: dist.group.WORLD)
+            iterator = _make_iterator(
+                stream,
+                get_data_fn=None,
+                all_consumed_fn=None,
+                dp_rank=global_rank // 2,
+                dp_size=2,
+                per_round_dummy=True,
+            )
+            iterator._fetch = lambda _: ({"tokens": [] if global_rank == 3 else [[0]]}, None)
+            with pytest.raises(RuntimeError, match="zero sample-aligned fields" if global_rank == 3 else "peer"):
+                next(iterator)
+            assert iterator.mb_count == 0 and not iterator.get_buffer()
+        reached = torch.ones(1)
+        dist.all_reduce(reached)
+        assert reached.item() == 4
+    finally:
+        dist.destroy_process_group()
+
+
+def test_streaming_fetch_and_round_failures_across_peers_and_independent_pipeline_stages(tmp_path):
+    torch.multiprocessing.spawn(_streaming_group_worker, args=((tmp_path / "rounds").as_uri(),), nprocs=4)

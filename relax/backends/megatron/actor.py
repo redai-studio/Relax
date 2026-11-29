@@ -2515,10 +2515,11 @@ class MegatronTrainRayActor(TrainRayActor):
         """Stream token-budget micro-batches, run forward-only, put log_probs
         back.
 
-        A shared expert group must enter the same forward collectives on every
-        DP replica, including rounds where the sampler supplies only a dummy.
-        Each token-budget slice is already one microbatch; preserve its sample
-        order so only real outputs are written back to the queue.
+        Shared expert groups and dynamic CP require matching forward rounds. A
+        bounded MoK consumer must also propagate a rejected input before a peer
+        can enter the end-of-stream DP reduction. Each token-budget slice is
+        already one microbatch; preserve its sample order so only real outputs
+        are written back to the queue.
         """
         dp_rank = mpu.get_data_parallel_rank()
         dp_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
@@ -2543,6 +2544,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and (
                 getattr(self.args, "expert_model_parallel_size", 1) > 1
                 or getattr(self.args, "dynamic_context_parallel", False)
+                or streaming_mok_layout(self.args)["workspace_tokens"] is not None
             ),
             task_name=task_name,
         )

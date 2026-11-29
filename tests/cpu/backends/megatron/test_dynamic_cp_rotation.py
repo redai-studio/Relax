@@ -116,31 +116,46 @@ def test_dynamic_cp_rotation_round_trip(tmp_path):
 
 
 @pytest.mark.parametrize("prefix", ["ref_", ""])
-@pytest.mark.parametrize("shared_ep", [False, True])
-def test_streaming_forward_preserves_ordinals_and_full_logprobs(monkeypatch, prefix, shared_ep):
+@pytest.mark.parametrize("layout", ["single", "shared_ep", "dynamic_cp", "bounded_workspace"])
+def test_streaming_forward_preserves_ordinals_and_full_logprobs(monkeypatch, prefix, layout):
     from relax.backends.megatron import actor as actor_module
 
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor.args = SimpleNamespace(
         max_tokens_per_gpu=16,
-        dynamic_context_parallel=True,
+        dynamic_context_parallel=layout in ("single", "dynamic_cp"),
         qkv_format="thd",
-        expert_model_parallel_size=8 if shared_ep else 1,
+        expert_model_parallel_size=8 if layout == "shared_ep" else 1,
     )
+    if layout == "bounded_workspace":
+        actor.args.fp8 = "e4m3"
+        actor.args.fp8_recipe = "mxfp8"
+        actor.args.moe_megakernel_backend = "mok"
+        actor.args.moe_megakernel_backend_config = {"fixed_num_local_tokens": 512}
+        actor.args.tensor_model_parallel_size = 1
+        actor.args.context_parallel_size = 1
+    coordinated = layout != "single"
     actor.data_system_client = SimpleNamespace(async_put=AsyncMock(), get_meta=Mock())
     mpu = actor_module.mpu
     monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 0)
-    monkeypatch.setattr(mpu, "get_data_parallel_world_size", lambda **_: 2 if shared_ep else 1)
-    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(mpu, "get_data_parallel_world_size", lambda **_: 2 if coordinated else 1)
+    monkeypatch.setattr(
+        mpu, "get_context_parallel_world_size", lambda: 2 if actor.args.dynamic_context_parallel else 1
+    )
     monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda: 0)
     monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(mpu, "is_pipeline_last_stage", lambda: True)
+
+    if coordinated:
+        monkeypatch.setattr(mpu, "get_tensor_and_data_parallel_group", lambda **_: None)
+        monkeypatch.setattr(actor_module.dist, "all_reduce", lambda values, **_: None)
+        monkeypatch.setattr(actor_module.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
 
     stream = []
     for ids in ([9, 4], [8, 3]):
         data = dict(ids=ids, total_lengths=[6, 6], response_lengths=[2, 2])
         stream.append((data, SimpleNamespace(samples=ids)))
-    if shared_ep:
+    if coordinated:
         stream.extend(
             [
                 (None, SimpleNamespace(extra_info={"dummy_round": True})),
@@ -164,7 +179,7 @@ def test_streaming_forward_preserves_ordinals_and_full_logprobs(monkeypatch, pre
     actor.compute_log_prob = compute_log_prob
     key = prefix + "log_probs"
     actor._streaming_fwd_putback(0, key, prefix, ["ids"])
-    assert ordinals == ([0, 1, 2] if shared_ep else [0, 1])
+    assert ordinals == ([0, 1, 2] if coordinated else [0, 1])
     written = []
     for call in actor.data_system_client.async_put.await_args_list:
         ids = call.kwargs["metadata"].samples

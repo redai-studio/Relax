@@ -137,7 +137,7 @@ def _agree_on_fetch(
         got, missing, rejected_count = tally.tolist()
         if rejected_count:
             if rejected:
-                raise meta
+                return rollout_data
             raise RuntimeError(f"TransferQueue fetch failed on a model-parallel peer for {context}")
 
         if not missing or not got:
@@ -886,9 +886,11 @@ def get_data_from_transfer_queue(
     # In per_rank_fetch mode every rank records a real value (no broadcast
     # below) so the metric becomes wall-clock fetch+deserialise per rank.
     fetch_timer_name = "per_rank_fetch" if per_rank_fetch else "tgd_fetch"
+    local_fetch_error = None
 
     def _fetch_once() -> list:
         """One get_meta (+ get_data) round-trip on this rank."""
+        nonlocal local_fetch_error
         try:
             rollout_data, _ = fetch_data_from_transfer_queue(
                 tq_client=tq_client,
@@ -901,11 +903,12 @@ def get_data_from_transfer_queue(
                 token_budget=token_budget,
                 allow_underfill=allow_underfill,
             )
-        except RuntimeError as error:
+        except Exception as error:
             if token_budget is None:
                 raise
-            # Carry the queue's rejection through the same TP/CP/PP agreement
-            # as a successful fetch before the reader or its peers raise.
+            # Publish only a pickle-safe marker. A storage error can wrap a
+            # transport exception with rank-local traceback and socket state.
+            local_fetch_error = error
             return [None, RuntimeError(str(error))]
         return rollout_data
 
@@ -1053,6 +1056,8 @@ def get_data_from_transfer_queue(
     rollout_data, batch_meta, mm_spec = rollout_data[0], rollout_data[1], rollout_data[2]
 
     if isinstance(batch_meta, RuntimeError):
+        if local_fetch_error is not None:
+            raise local_fetch_error
         raise batch_meta
     if indexer_topk_extract_error is not None:
         raise RuntimeError(f"Unable to transfer rollout indexer replay: {indexer_topk_extract_error}")
@@ -1365,8 +1370,8 @@ class StreamingTQIterator:
 
     Each call to ``__next__`` blocks until a token-budget-sized micro-batch is
     available, then returns a ``(batch_dict, batch_meta)`` tuple with
-    ``__loss_scale__`` injected.  ``StopIteration`` is raised when
-    ``all_consumed_fn()`` returns True and the queue is empty.
+    ``__loss_scale__`` injected. Aligned consumers use the sampler's round and
+    end markers. Independent consumers check ``all_consumed_fn`` after an empty fetch.
 
     Every PP stage constructs its own instance.  The sampler result cache in
     ``StreamingTokenBudgetSampler`` guarantees that identical
@@ -1399,6 +1404,8 @@ class StreamingTQIterator:
         max_empty_sleep: Maximum sleep duration (seconds) between empty-poll retries.
         max_stream_stall_s: Wall-clock timeout for consecutive empty polls while
             the rollout is not yet drained. Exceeding it raises (deadlock guard).
+        per_round_dummy: Coordinate input, dummy and end decisions across
+            TP/CP/DP peers within one pipeline stage before each model round.
     """
 
     def __init__(
@@ -1434,6 +1441,9 @@ class StreamingTQIterator:
         # Train and forward-only workers sharing an expert group use the
         # sampler's round flags so every replica enters its collective in order.
         self.per_round_dummy = per_round_dummy
+        self._coordinate_rounds = per_round_dummy and (
+            dp_size > 1 or mpu.get_tensor_model_parallel_world_size() > 1 or mpu.get_context_parallel_world_size() > 1
+        )
         self._streaming_layout = streaming_mok_layout(args)
         self.dp_rank = dp_rank
         self.dp_size = dp_size
@@ -1502,13 +1512,17 @@ class StreamingTQIterator:
             "window_quota": self.window_quota,
         }
 
-    @staticmethod
-    def _num_samples(data: Dict[str, Any]) -> int:
+    def _num_samples(self, data: Dict[str, Any]) -> int:
         for key in ("tokens", "total_lengths", "response_lengths", "loss_masks"):
             value = data.get(key)
             if value is not None:
-                return len(value)
-        return 0
+                if count := len(value):
+                    return count
+                break
+        raise RuntimeError(
+            f"StreamingTQIterator rollout={self.rollout_id} mini={self.rollout_mini_index} "
+            "received a non-empty batch with zero sample-aligned fields"
+        )
 
     def _warm_next_batch_index(self, next_index: int) -> None:
         """Fire-and-forget controller cache warm-up for ``next_index``.
@@ -1567,7 +1581,7 @@ class StreamingTQIterator:
         elif self.per_round_dummy:
             # Match an active peer when DP must agree on a dynamic CP layout,
             # or when a short partition ends before this DP gets any real rows.
-            batch_index = self._batch_index - 1
+            batch_index = self._batch_index
             data, meta = self._fetch(batch_index, dummy_template=True)
             if data is None:
                 raise RuntimeError(f"No dummy template for {self.task_name} batch {batch_index}")
@@ -1576,28 +1590,8 @@ class StreamingTQIterator:
         dummy = dict(data)
         dummy["__is_dummy__"] = True
         dummy["__loss_scale__"] = self.loss_scale
-        dummy["micro_batch_index"] = self._mb_count - 1
+        dummy["micro_batch_index"] = self._mb_count
         return dummy, meta
-
-    def _emit_dummy_batch(self) -> Tuple[Dict[str, Any], Any]:
-        """Emit one zero-grad dummy micro-batch for a DUMMY round (this dp is
-        short this round but another dp still has a real slice).
-
-        Advances batch_index + mb_count for lockstep with other DPs; does NOT
-        count toward sample_count or the log buffer (it carries no real data).
-        """
-        self._batch_index += 1
-        self._mb_count += 1
-        if self._mb_count % 20 == 0:
-            logger.info(
-                "[StreamingTQIterator] rollout=%s mini=%d dp=%d dummy round mb=%d batch_index=%d",
-                self.rollout_id,
-                self.rollout_mini_index,
-                self.dp_rank,
-                self._mb_count,
-                self._batch_index,
-            )
-        return self._make_dummy_batch()
 
     def _finish_real_batches(self, reason: str) -> Tuple[Dict[str, Any], Any]:
         # Real data exhausted. Align mb count across DP ranks: MAX-reduce the
@@ -1635,18 +1629,13 @@ class StreamingTQIterator:
         data: Dict[str, Any],
         meta: Any,
         tq_wait: float,
+        n_samples: int,
     ) -> Tuple[Dict[str, Any], Any]:
-        n_samples = self._num_samples(data)
-        if n_samples <= 0:
-            raise RuntimeError(
-                f"StreamingTQIterator rollout={self.rollout_id} mini={self.rollout_mini_index} "
-                "received a non-empty batch with zero sample-aligned fields"
-            )
-
         # The sampler enforces the per-window global quota, so a fetched mb never
         # straddles a window boundary — no consumer-side split/spill needed.
         data["__loss_scale__"] = self.loss_scale
         self._sample_count += n_samples
+        self._tq_wait_times.append(tq_wait)
         self._buffer.append((data, meta))
         self._batch_index += 1
         self._mb_count += 1
@@ -1710,6 +1699,85 @@ class StreamingTQIterator:
             allow_underfill=True,
         )
 
+    def _agree_on_round(self, ready: bool, ended: bool, error: Exception | None, index: int) -> bool:
+        """Only release a microbatch after every replica can enter the same
+        model round."""
+        waiting = not ready and not ended and error is None
+        states = [int(ready), int(ended), int(waiting), int(error is not None)]
+        if self._coordinate_rounds:
+            # Different PP stages fetch at different scheduling points. Include
+            # all TP/CP ranks of this stage so a local timeout is also shared.
+            group = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
+            votes = torch.tensor(states, dtype=torch.int32, device=device_utils.make_current_torch_device())
+            dist.all_reduce(votes, op=dist.ReduceOp.MAX, group=group)
+            states = votes.tolist()
+        work, done, waiting, failed = states
+        if failed or (work and done):
+            self._shutdown_prefetch()
+            context = f"task={self.task_name} rollout={self.rollout_id} batch_index={index}"
+            if error is not None:
+                if isinstance(error, StopIteration):
+                    raise RuntimeError(f"Streaming fetch stopped before its end marker: {context}") from error
+                raise error
+            if failed:
+                raise RuntimeError(f"A peer in this pipeline stage failed to fetch the streaming round: {context}")
+            raise RuntimeError(f"Peers in this pipeline stage disagree on end-of-stream: {context}")
+        if done and not waiting:
+            self._shutdown_prefetch()
+            raise StopIteration
+        return bool(work and not waiting)
+
+    def _next_aligned_round(self) -> Tuple[Dict[str, Any], Any]:
+        index = self._batch_index
+        started = time.monotonic()
+        ready = None
+        n_samples = 0
+        ended = False
+        error = None
+        polls = 0
+        while True:
+            # Keep an already materialized slice (including its dummy template)
+            # while a peer polls. Only commit the ordinal and warm the next
+            # one after the other replicas can enter the model.
+            if ready is None and not ended:
+                try:
+                    data, meta = self._fetch(index)
+                    extra = getattr(meta, "extra_info", None) or {}
+                    if data is not None:
+                        n_samples = self._num_samples(data)
+                        ready = data, meta
+                    elif extra.get("dummy_round"):
+                        ready = self._make_dummy_batch()
+                    elif extra.get("stream_end"):
+                        ended = True
+                    elif time.monotonic() - started >= self.max_stream_stall_s:
+                        raise RuntimeError(
+                            f"Streaming task {self.task_name} stalled at batch {index} on DP {self.dp_rank}"
+                        )
+                except Exception as exc:
+                    error = exc
+
+            # A waiting replica votes too, so a peer error can stop an open stream.
+            if self._agree_on_round(ready is not None, ended, error, index):
+                assert ready is not None
+                if n_samples:
+                    return self._emit_data_batch(*ready, tq_wait=time.monotonic() - started, n_samples=n_samples)
+                # Dummy inputs incur model work but never a queue write-back.
+                self._batch_index += 1
+                self._mb_count += 1
+                if self._mb_count % 20 == 0:
+                    logger.info(
+                        "[StreamingTQIterator] rollout=%s mini=%d dp=%d dummy round mb=%d batch_index=%d",
+                        self.rollout_id,
+                        self.rollout_mini_index,
+                        self.dp_rank,
+                        self._mb_count,
+                        self._batch_index,
+                    )
+                return ready
+            polls += 1
+            time.sleep(min(0.05 * polls, self.max_empty_sleep))
+
     def __next__(self) -> Tuple[Dict[str, Any], Any]:
         # Dummy-padding phase: real data exhausted, emit dummies up to k_global.
         if self._dummies_remaining is not None:
@@ -1717,6 +1785,7 @@ class StreamingTQIterator:
                 self._shutdown_prefetch()
                 raise StopIteration
             self._dummies_remaining -= 1
+            dummy = self._make_dummy_batch()
             self._mb_count += 1
             logger.info(
                 "[StreamingTQIterator] rollout=%s dp=%d dummy mb=%d (padding to k_global)",
@@ -1724,7 +1793,10 @@ class StreamingTQIterator:
                 self.dp_rank,
                 self._mb_count,
             )
-            return self._make_dummy_batch()
+            return dummy
+
+        if self.per_round_dummy:
+            return self._next_aligned_round()
 
         t0 = time.monotonic()
         empty_streak = 0
@@ -1734,28 +1806,10 @@ class StreamingTQIterator:
 
             if data is not None:
                 tq_wait = time.monotonic() - t0
-                self._tq_wait_times.append(tq_wait)
-                return self._emit_data_batch(data, meta, tq_wait=tq_wait)
+                return self._emit_data_batch(data, meta, tq_wait=tq_wait, n_samples=self._num_samples(data))
 
-            # Data not yet available for this (dp, batch_index).
-            if self.per_round_dummy:
-                # With per-round alignment the consumer decides from the
-                # sampler carries a DUMMY-round flag in the (empty) meta's
-                # extra_info. DUMMY → this dp is short this round but another dp
-                # still got a real slice; emit a zero-grad dummy and advance so all
-                # dps run the SAME number of micro-batches (MoE EP all-to-all
-                # matches by call order). drained → StopIteration. No extra RPC,
-                # no cross-DP all_reduce.
-                extra = getattr(meta, "extra_info", None) or {}
-                if extra.get("dummy_round"):
-                    return self._emit_dummy_batch()
-                if extra.get("stream_end"):
-                    self._shutdown_prefetch()
-                    raise StopIteration
-            else:
-                # Independent forward ranks align their counts after stream drain.
-                if self.all_consumed_fn():
-                    return self._finish_real_batches("transfer queue window drained (underfill ok)")
+            if self.all_consumed_fn():
+                return self._finish_real_batches("transfer queue window drained (underfill ok)")
 
             empty_streak += 1
             elapsed = time.monotonic() - t0
