@@ -132,6 +132,7 @@ async def test_coordinator_snapshot_and_publish_operations_are_atomic():
     coordinator = cls.__new__(cls)
     coordinator._publications = PublicationLedger()
     coordinator._active_request_permits = {"first", "second"}
+    coordinator._cancelled_request_permits = {}
     coordinator._request_permits = asyncio.Semaphore(0)
     await cls.record_publication(coordinator, "run", 1, "1")
     results = await asyncio.gather(
@@ -144,7 +145,14 @@ async def test_coordinator_snapshot_and_publish_operations_are_atomic():
     assert results[2]["sequence"] == 2
     assert results[2]["source_sequence"] == 2
     assert await cls.release_request_permit(coordinator, "first", audit_version="1", audit=True) is None
-    assert coordinator._request_permits._value == 2
+    for permit_id in ("third", "fourth"):
+        assert await asyncio.wait_for(coordinator.acquire_request_permit(permit_id), timeout=1)
+    waiting = asyncio.create_task(coordinator.acquire_request_permit("fifth"))
+    await asyncio.sleep(0)  # Let the request reach the semaphore.
+    assert not waiting.done()
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
 
 
 def test_lost_publication_rpc_cannot_report_false_zero_age(monkeypatch):

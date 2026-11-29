@@ -3209,7 +3209,7 @@ async def test_weight_provenance_excludes_late_cancelled_backend_result(tokens):
     release.set()
     await task
     assert ir.pending_token_delta == [300]
-    assert ir.pending_weight_version_spans == []
+    assert not ir.pending_weight_version_spans
 
 
 @pytest.mark.parametrize("completion_snapshot", [{"epoch": "policy", "sequence": 3}, {}])

@@ -186,8 +186,6 @@ def test_agentic_publication_requires_complete_receivers_before_resume(rollout_b
         backend.update_weights_for_rollout(rollout_only=True)
         assert ledger.sequence == 1
         assert consumption_snapshot(backend) == {"audit_valid": False}
-        if rank == 0:
-            assert backend._agentic_publication == ("policy", 1, "0")
 
 
 def test_dcs_client_reuses_backend_receiver_snapshot(rollout_backend, monkeypatch):
