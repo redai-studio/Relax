@@ -422,26 +422,10 @@ class Controller:
             and not (getattr(self.config, "hybrid", False) and getattr(self.config, "balance_data", False))
             and not use_sft_prepack
         ):
-            from relax.utils.data.packing import uses_mok_mxfp8, vl_cp_document_alignment
-
-            cp = getattr(self.config, "context_parallel_size", 1)
-            alignment, workspace_tokens = 1, None
-            if (
-                getattr(self.config, "train_backend", "megatron") == "megatron"
-                and getattr(self.config, "qkv_format", None) == "thd"
-                and cp > 1
-                and uses_mok_mxfp8(self.config)
-            ):
-                tp = self.config.tensor_model_parallel_size
-                alignment = vl_cp_document_alignment(self.config, tp, cp)
-                local_rows = self.config.moe_megakernel_backend_config["fixed_num_local_tokens"]
-                workspace_tokens = local_rows * cp * (tp if getattr(self.config, "sequence_parallel", False) else 1)
             sampler = IdentityWindowSampler(
                 dp_size=dp_size,
                 placement="streaming",
                 balance_unit_multiplier=self.config.n_samples_per_prompt,
-                document_alignment=alignment,
-                workspace_tokens=workspace_tokens,
             )
             logger.info("Using IdentityWindowSampler (fully_async + dynamic batch)")
         elif is_i2i_sft(self.config):

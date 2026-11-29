@@ -45,8 +45,16 @@ class _WindowState:
         )
 
 
+@dataclass(frozen=True)
+class _StreamingLayout:
+    dp_size: int
+    document_alignment: int
+    workspace_tokens: int | None
+
+
 @dataclass
 class _PartitionTaskState:
+    streaming_layout: _StreamingLayout | None = None
     windows: dict[int, _WindowState] = field(default_factory=dict)
     identity_to_window: dict[int, int] = field(default_factory=dict)
     row_to_identity: dict[int, int] = field(default_factory=dict)
@@ -135,6 +143,27 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
                 **kwargs,
             )
 
+        state = self._task_state(partition_id, task_name)
+        layout = _StreamingLayout(
+            kwargs.get("dp_size", self.dp_size),
+            kwargs.get("document_alignment", self.document_alignment),
+            kwargs.get("workspace_tokens", self.workspace_tokens),
+        )
+        if state.streaming_layout is not None and state.streaming_layout != layout:
+            raise ValueError(f"Streaming layout changed for active task {task_name!r} in partition {partition_id!r}")
+        state.streaming_layout = layout
+        dp_rank = kwargs.get("dp_rank")
+        batch_index = kwargs.get("batch_index")
+        if kwargs.get("dummy_template"):
+            # Borrow a peer's whole slice so the dummy admits the same
+            # dynamic CP sizes. Leave ownership and consumption untouched.
+            for peer in range(layout.dp_size):
+                cached = self._checked_cached_rows(partition_id, task_name, peer, batch_index, layout)
+                if cached:
+                    return cached.copy(), []
+            raise RuntimeError(f"Dummy round {batch_index} has no real row in task {task_name!r}")
+        self._checked_cached_rows(partition_id, task_name, dp_rank, batch_index, layout)
+
         result = super().sample(
             ready_indexes,
             batch_size,
@@ -143,11 +172,30 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
             partition_id=partition_id,
             **kwargs,
         )
-        dp_rank = kwargs.get("dp_rank")
-        batch_index = kwargs.get("batch_index")
         if dp_rank is not None and batch_index is not None:
             self._mark_cache_served(partition_id, task_name, dp_rank, batch_index, result[0])
         return result
+
+    def _checked_cached_rows(
+        self,
+        partition_id: str,
+        task_name: str,
+        dp_rank: int,
+        batch_index: int,
+        layout: _StreamingLayout,
+    ) -> list[int]:
+        cached = self._cached_result(partition_id, task_name, dp_rank, batch_index)
+        rows = cached[0] if cached else []
+        # Checkpoints predating per-task layouts may contain an oversized slice.
+        if rows and layout.workspace_tokens is not None:
+            window_id = self._cache_window_by_key[(partition_id, task_name, dp_rank, batch_index)]
+            lengths = self._window_resolved_lengths[(partition_id, task_name, window_id)]
+            if (
+                sum(padded_document_length(lengths[row], layout.document_alignment) for row in rows)
+                > layout.workspace_tokens
+            ):
+                raise ValueError("Cached batch exceeds this role's fixed MoK workspace; restart the rollout partition")
+        return rows
 
     def _sample_by_count(
         self,
@@ -252,6 +300,8 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
 
         resolved_window_id = 0 if window_id is None else window_id
         task_state = self._task_state(partition_id, task_name)
+        layout = task_state.streaming_layout
+        assert layout is not None
         window = self._window(task_state, resolved_window_id, window_quota)
         # A lagging DP may still need a dummy for an earlier uncached round.
         # Only indexes beyond the established terminal are guaranteed to be done.
@@ -266,13 +316,13 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         # Checkpoints retain logical lengths. Charge only pending rows at the
         # current layout, including rows recovered from an older checkpoint.
         costs = {
-            row: padded_document_length(resolved_lengths[row], self.document_alignment)
+            row: padded_document_length(resolved_lengths[row], layout.document_alignment)
             for bucket in buckets.values()
             for row in bucket
         }
-        if self.workspace_tokens is not None:
-            token_budget = min(token_budget, self.workspace_tokens)
-            if any(cost > self.workspace_tokens for cost in costs.values()):
+        if layout.workspace_tokens is not None:
+            token_budget = min(token_budget, layout.workspace_tokens)
+            if any(cost > layout.workspace_tokens for cost in costs.values()):
                 raise ValueError("A restored document's padded length exceeds the fixed MoK workspace")
 
         if not window.admission_closed:
@@ -315,10 +365,10 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
 
                 new_lengths = {index: int(custom_meta[index]["total_lengths"]) for index in selected_rows}
                 new_costs = {
-                    index: padded_document_length(length, self.document_alignment)
+                    index: padded_document_length(length, layout.document_alignment)
                     for index, length in new_lengths.items()
                 }
-                if self.workspace_tokens is not None and max(new_costs.values()) > self.workspace_tokens:
+                if layout.workspace_tokens is not None and max(new_costs.values()) > layout.workspace_tokens:
                     raise ValueError("A document's padded length exceeds the fixed MoK workspace")
                 self._admit_identities(task_state, window, selected_identities, rows_by_identity)
                 identity_offset += len(selected_identities)
@@ -505,7 +555,8 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         window = task_state.windows[window_id]
         if window.admission_closed and window.admitted_count == 0:
             return True
-        return window.can_close(self.dp_size)
+        dp_size = task_state.streaming_layout.dp_size if task_state.streaming_layout else self.dp_size
+        return window.can_close(dp_size)
 
     def save_checkpoint(self) -> dict:
         state = super().save_checkpoint()

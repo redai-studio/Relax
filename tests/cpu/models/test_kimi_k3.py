@@ -413,11 +413,11 @@ def test_kimi_k3_sequence_parallel_scatter_happens_after_visual_merge_with_expli
         loss_mask=loss_mask,
     )
 
-    assert len(scatter_calls) == 2
+    assert len(scatter_calls) == 1
     assert all(group is model.tp_group for _, group in scatter_calls)
     torch.testing.assert_close(scatter_calls[0][0][1], torch.full((1, 3), 6.0))
     assert output.shape == (2, 1, 3)
-    assert model.language_model.calls[0]["padding_mask"].shape == (1, 2)
+    torch.testing.assert_close(model.language_model.calls[0]["padding_mask"], padding_mask)
     assert model.language_model.calls[0]["loss_mask"] is loss_mask
 
 
@@ -671,7 +671,7 @@ def test_kimi_k3_packed_cp_partitions_visual_features_before_sp(monkeypatch, k3_
         torch.testing.assert_close(scatter_calls[0], expected)
         expected = expected[:6]
     torch.testing.assert_close(output, expected)
-    assert call["padding_mask"].shape == (1, expected.size(0))
+    torch.testing.assert_close(call["padding_mask"], ~valid.flatten()[indices].unsqueeze(0))
     output.sum().backward()
     assert vision.proj.weight.grad is not None
     assert projector.proj.weight.grad is not None
@@ -725,7 +725,8 @@ def test_kimi_k3_later_pipeline_stage_keeps_ragged_cp_sp_padding_and_payload(mon
     assert call["packed_seq_params"] is packed
     assert packed.cu_seqlens_q_cpu == [0, 16, 24]
     assert call["input_ids"].shape == (1, 12)
-    torch.testing.assert_close(call["padding_mask"], torch.tensor([[False, False, False, False, True, True]]))
+    indices = [0, 1, 2, 3, 12, 13, 14, 15, 16, 17, 22, 23]
+    torch.testing.assert_close(call["padding_mask"], ~valid.flatten()[indices].unsqueeze(0))
 
 
 @pytest.mark.parametrize("cp_size", [2, 8])

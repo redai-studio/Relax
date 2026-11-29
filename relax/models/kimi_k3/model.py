@@ -370,14 +370,6 @@ class KimiK3VLModel(MegatronModule):
                 # Packed boundaries and causal attention now describe the local stream.
                 attention_mask = None
 
-        # GPT skips its embedding preprocessing when decoder_input is supplied,
-        # so this wrapper also owns SP partitioning of the padding mask.
-        if padding_mask is not None and self.config.sequence_parallel:
-            padding_mask = (
-                scatter_to_sequence_parallel_region(padding_mask.transpose(0, 1).contiguous(), group=self.tp_group)
-                .transpose(0, 1)
-                .contiguous()
-            )
         return self.language_model(
             input_ids=input_ids,
             position_ids=position_ids,

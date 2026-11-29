@@ -68,6 +68,7 @@ from relax.utils.data.micro_batch_ring import (
     SFTWindowPrefetcher,
     is_sft_async_prepack_enabled,
 )
+from relax.utils.data.packing import streaming_mok_layout
 from relax.utils.data.stream_dataloader import (
     MicroBatchListIterator,
     StreamingTQIterator,
@@ -2514,13 +2515,10 @@ class MegatronTrainRayActor(TrainRayActor):
         """Stream token-budget micro-batches, run forward-only, put log_probs
         back.
 
-        Forward has no backward / gradient all-reduce, so each DP rank drains
-        its own per-DP bucket independently (no cross-DP ``num_microbatches``
-        MAX alignment, unlike ``get_data_iterator``).  Each streamed chunk is
-        already bounded by ``token_budget`` (~one micro-batch), so it is
-        forwarded as a single micro-batch.  ``forward_only`` reorders outputs
-        by ``micro_batch_indices`` when ``use_dynamic_batch_size`` is set, so
-        we build the iterator with an identity index list.
+        A shared expert group must enter the same forward collectives on every
+        DP replica, including rounds where the sampler supplies only a dummy.
+        Each token-budget slice is already one microbatch; preserve its sample
+        order so only real outputs are written back to the queue.
         """
         dp_rank = mpu.get_data_parallel_rank()
         dp_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
@@ -2541,6 +2539,11 @@ class MegatronTrainRayActor(TrainRayActor):
             ),
             dp_rank=dp_rank,
             dp_size=dp_size,
+            per_round_dummy=dp_size > 1
+            and (
+                getattr(self.args, "expert_model_parallel_size", 1) > 1
+                or getattr(self.args, "dynamic_context_parallel", False)
+            ),
             task_name=task_name,
         )
         if routing_replay:
@@ -3440,6 +3443,7 @@ class MegatronTrainRayActor(TrainRayActor):
         dp_group = mpu.get_data_parallel_group()
         partition_id = f"train_{rollout_id}"
         sampling_config = {
+            **streaming_mok_layout(self.args),
             "dp_rank": dp_rank,
             "dp_size": dp_size,
             "task_name": task_name,

@@ -20,6 +20,7 @@ from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils import device as device_utils
 from relax.utils.data.image_refs import MULTIMODAL_PAYLOAD_FIELDS
+from relax.utils.data.packing import streaming_mok_layout
 from relax.utils.env import Envs
 from relax.utils.opd.opd_utils import iter_opd_cp_float_fields
 from relax.utils.timer import Timer, timer
@@ -1415,13 +1416,10 @@ class StreamingTQIterator:
         self.token_budget = token_budget
         self.loss_scale = loss_scale
         self.all_consumed_fn = all_consumed_fn
-        # per_round_dummy: train path only. When True, on an empty fetch the
-        # iterator reads the DUMMY-round flag from the fetched meta's extra_info
-        # (sampler-driven per-round alignment) and emits a zero-grad dummy micro-
-        # batch so all DPs run equal micro-batch counts (MoE EP all-to-all matches
-        # by call order). The forward-only path keeps this False and uses the
-        # legacy end-phase dummy-pad (a dummy there would corrupt put-back data).
+        # Train and forward-only workers sharing an expert group use the
+        # sampler's round flags so every replica enters its collective in order.
         self.per_round_dummy = per_round_dummy
+        self._streaming_layout = streaming_mok_layout(args)
         self.dp_rank = dp_rank
         self.dp_size = dp_size
         self.task_name = task_name
@@ -1475,6 +1473,7 @@ class StreamingTQIterator:
 
     def _sampling_config(self, batch_index: int) -> Dict[str, Any]:
         return {
+            **self._streaming_layout,
             "dp_rank": self.dp_rank,
             "dp_size": self.dp_size,
             "task_name": self.task_name,
@@ -1547,21 +1546,18 @@ class StreamingTQIterator:
         return int(t.item())
 
     def _make_dummy_batch(self) -> Tuple[Dict[str, Any], Any]:
-        """Build a dummy micro-batch from the last real one, tagged so the loss
-        contributes zero gradient (keeps all DP ranks at the same micro-batch
-        count)."""
-        if not self._buffer:
-            # A dp asked to emit a dummy before ever seeing a real batch = it got
-            # ZERO samples this window. With the fair per-window quota
-            # (mini_global_samples % dp_size == 0) every dp normally gets >= 1
-            # real sample, so this is pathological — fail loudly rather than
-            # fabricate a shape-less batch.
-            raise RuntimeError(
-                f"StreamingTQIterator rollout={self.rollout_id} mini={self.rollout_mini_index} "
-                f"dp={self.dp_rank} must emit a dummy micro-batch but received zero real samples "
-                "this window (no template to build a dummy from)."
-            )
-        data, meta = self._buffer[-1]
+        """Reuse a real row's model inputs for an aligned dummy forward."""
+        if self._buffer and not (self.per_round_dummy and getattr(self.args, "dynamic_context_parallel", False)):
+            data, meta = self._buffer[-1]
+        elif self.per_round_dummy:
+            # Match an active peer when DP must agree on a dynamic CP layout,
+            # or when a short partition ends before this DP gets any real rows.
+            batch_index = self._batch_index - 1
+            data, meta = self._fetch(batch_index, dummy_template=True)
+            if data is None:
+                raise RuntimeError(f"No dummy template for {self.task_name} batch {batch_index}")
+        else:
+            raise RuntimeError(f"Cannot pad {self.task_name} without a real batch on DP {self.dp_rank}")
         dummy = dict(data)
         dummy["__is_dummy__"] = True
         dummy["__loss_scale__"] = self.loss_scale
@@ -1681,6 +1677,24 @@ class StreamingTQIterator:
         # A shallow copy keeps the original rows intact for metrics and dummy padding.
         return {**data, "micro_batch_index": self._mb_count - 1}, meta
 
+    def _fetch(self, batch_index: int, *, dummy_template: bool = False):
+        config = self._sampling_config(batch_index)
+        if dummy_template:
+            config["dummy_template"] = True
+        return get_data_from_transfer_queue(
+            args=self.args,
+            tq_client=self.tq_client,
+            data_fields=self.data_fields,
+            batch_size=None,
+            partition_id=f"train_{self.rollout_id}",
+            task_name=self.task_name,
+            sampling_config=config,
+            batch_index=batch_index,
+            broadcast_pp=False,
+            token_budget=self.token_budget,
+            allow_underfill=True,
+        )
+
     def __next__(self) -> Tuple[Dict[str, Any], Any]:
         # Dummy-padding phase: real data exhausted, emit dummies up to k_global.
         if self._dummies_remaining is not None:
@@ -1699,23 +1713,9 @@ class StreamingTQIterator:
 
         t0 = time.monotonic()
         empty_streak = 0
-        partition_id = f"train_{self.rollout_id}"
 
         while True:
-            sampling_config = self._sampling_config(self._batch_index)
-            data, meta = get_data_from_transfer_queue(
-                args=self.args,
-                tq_client=self.tq_client,
-                data_fields=self.data_fields,
-                batch_size=None,
-                partition_id=partition_id,
-                task_name=self.task_name,
-                sampling_config=sampling_config,
-                batch_index=self._batch_index,
-                broadcast_pp=False,
-                token_budget=self.token_budget,
-                allow_underfill=True,
-            )
+            data, meta = self._fetch(self._batch_index)
 
             if data is not None:
                 tq_wait = time.monotonic() - t0
@@ -1724,7 +1724,7 @@ class StreamingTQIterator:
 
             # Data not yet available for this (dp, batch_index).
             if self.per_round_dummy:
-                # Train path: the consumer decides from WHAT IT FETCHED — the
+                # With per-round alignment the consumer decides from the
                 # sampler carries a DUMMY-round flag in the (empty) meta's
                 # extra_info. DUMMY → this dp is short this round but another dp
                 # still got a real slice; emit a zero-grad dummy and advance so all
@@ -1738,8 +1738,7 @@ class StreamingTQIterator:
                     self._shutdown_prefetch()
                     raise StopIteration
             else:
-                # Forward-only / legacy path: end-phase dummy-pad via all_reduce
-                # (a per-round dummy here would corrupt put-back log-probs).
+                # Independent forward ranks align their counts after stream drain.
                 if self.all_consumed_fn():
                     return self._finish_real_batches("transfer queue window drained (underfill ok)")
 

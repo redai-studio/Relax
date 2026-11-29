@@ -9743,40 +9743,11 @@ diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimi
 +        for model_chunk in model_chunks:
              for bucket_group in (
                  model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
-diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py
---- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py
-+++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py
-@@ -705,12 +705,15 @@
-     attention_mask: torch.Tensor,
-     pre_process: bool = True,
-     pg_collection: Optional[ProcessGroupCollection] = None,
-+    alignment: Optional[int] = None,
- ) -> tuple[torch.Tensor, PackedSeqParams]:
-     """
-     Preprocess packed sequences
-     CP splits sequence into CP*2 chunks, and each GPU gets 2 chunks (GPU0 gets first and last chunks, GPU1
-     gets second and second last chunks, and so on), this is for load balancing with causal masking.
-     See https://github.com/NVIDIA/TransformerEngine/issues/1368
-+    ``alignment`` optionally increases each document's physical length alignment;
-+    it must preserve the TP/CP zigzag layout. Valid tokens and mask are unchanged.
-     """
-     batch_size = input_ids.shape[0]
-
-@@ -729,6 +732,10 @@
-         cp_size = mpu.get_context_parallel_world_size()
-         cp_rank = mpu.get_context_parallel_rank()
-     align_size = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-+    if alignment is not None:
-+        if alignment <= 0 or alignment % align_size != 0:
-+            raise ValueError(f"alignment must be a positive multiple of {align_size}, got {alignment}")
-+        align_size = alignment
-
-     pad_size = (align_size - seqlens_in_batch % align_size) % align_size
-     seqlens_in_batch_padded = seqlens_in_batch + pad_size
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
+index cfbaefe..f32bf64 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-@@ -635,6 +635,15 @@
+@@ -635,6 +635,15 @@ class Qwen3VLModel(MegatronModule):
  
          cp_rank = self.pg_collection.cp.rank()
          cp_size = self.pg_collection.cp.size()
@@ -9792,7 +9763,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
          # A singleton BSHD row is shape-identical to THD. The legacy Qwen step
          # supplies a keep mask and lets this model construct MRoPE, while THD
          # producers supply explicit 3D MRoPE positions.
-@@ -642,9 +651,13 @@
+@@ -642,9 +651,13 @@ class Qwen3VLModel(MegatronModule):
              packed_seq_params is not None
              and input_ids is not None
              and input_ids.dim() == 2
@@ -9808,7 +9779,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
              input_ids,
              packed_seq_params,
              cp_size=cp_size,
-@@ -674,7 +687,21 @@
+@@ -674,7 +687,21 @@ class Qwen3VLModel(MegatronModule):
          # are indexed below only when CP is enabled.
          lm_input_ids = input_ids
          full_sequence_length = input_ids.size(1) if input_ids is not None else None
@@ -9831,7 +9802,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
              _, physical_cu_seqlens = get_packed_seq_q_cu_seqlens(packed_seq_params)
              if not isinstance(physical_cu_seqlens, torch.Tensor):
                  raise ValueError("Packed Qwen3-VL input requires physical query cu_seqlens metadata.")
-@@ -823,14 +850,6 @@
+@@ -823,14 +850,6 @@ class Qwen3VLModel(MegatronModule):
  
              if packed_seq_params is not None:
                  if legacy_packed_bshd:
@@ -9846,7 +9817,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
                      _, _, vision_mask_thd = reorganize_inputs(
                          input_ids=lm_input_ids,
                          pixel_values=pixel_values,
-@@ -854,6 +873,7 @@
+@@ -854,6 +873,7 @@ class Qwen3VLModel(MegatronModule):
                                  attention_mask,
                                  pre_process=True,
                                  pg_collection=self.pg_collection,
@@ -9854,7 +9825,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
                              )[0]
                              new_deepstack_feature_lists.append(tmp_embeddings_thd[vision_mask_thd].contiguous())
                          deepstack_feature_lists = new_deepstack_feature_lists
-@@ -865,6 +885,7 @@
+@@ -865,6 +885,7 @@ class Qwen3VLModel(MegatronModule):
                              attention_mask,
                              pre_process=True,
                              pg_collection=self.pg_collection,
@@ -9862,7 +9833,19 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
                          )[0]
                          .transpose(0, 1)
                          .contiguous()
-@@ -905,16 +926,7 @@
+@@ -893,28 +914,10 @@ class Qwen3VLModel(MegatronModule):
+                     combined_embeddings, group=self.pg_collection.tp
+                 )
+                 combined_embeddings = combined_embeddings.contiguous()
+-                if padding_mask is not None:
+-                    padding_mask = (
+-                        tensor_parallel.scatter_to_sequence_parallel_region(
+-                            padding_mask.transpose(0, 1).contiguous(),
+-                            group=self.pg_collection.tp,
+-                        )
+-                        .transpose(0, 1)
+-                        .contiguous()
+-                    )
  
          else:
              combined_embeddings = None
@@ -9880,7 +9863,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
                  lm_input_ids = _select_sequence(input_ids, packed_cp_index, seq_dim=1)
  
          visual_pos_masks = vision_mask
-@@ -969,6 +981,7 @@
+@@ -969,6 +972,7 @@ class Qwen3VLModel(MegatronModule):
                          attention_mask,
                          pre_process=True,
                          pg_collection=self.pg_collection,
@@ -9888,10 +9871,98 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
                      )[0]
                      .permute(2, 0, 1)
                      .contiguous()
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
+index b213b74..dbd55e9 100644
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
+@@ -214,8 +214,7 @@ class Qwen3VLGPTModel(GPTModel):
+             rotary_pos_sin,
+             sequence_len_offset,
+         ) = preproc_output[:5]
+-        if len(preproc_output) > 5:
+-            padding_mask = preproc_output[5]
++        router_padding_mask = preproc_output[5] if len(preproc_output) > 5 else padding_mask
+ 
+         # Per-layer (hashed n-gram) embeddings (Qwen4-Exp PLE) need the raw token ids
+         # prepared before the decoder runs — mirror the base GPTModel.forward.
+@@ -234,7 +233,7 @@ class Qwen3VLGPTModel(GPTModel):
+             # the standard components only.
+             packed_seq_params=packed_seq_params,
+             sequence_len_offset=sequence_len_offset,
+-            padding_mask=padding_mask,
++            padding_mask=router_padding_mask,
+             visual_pos_masks=visual_pos_masks,
+             deepstack_visual_embeds=deepstack_visual_embeds,
+             **(extra_block_kwargs or {}),
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py
+index 9f7c579..f97bdb9 100644
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py
+@@ -705,12 +705,15 @@ def preprocess_packed_seqs(
+     attention_mask: torch.Tensor,
+     pre_process: bool = True,
+     pg_collection: Optional[ProcessGroupCollection] = None,
++    alignment: Optional[int] = None,
+ ) -> tuple[torch.Tensor, PackedSeqParams]:
+     """
+     Preprocess packed sequences
+     CP splits sequence into CP*2 chunks, and each GPU gets 2 chunks (GPU0 gets first and last chunks, GPU1
+     gets second and second last chunks, and so on), this is for load balancing with causal masking.
+     See https://github.com/NVIDIA/TransformerEngine/issues/1368
++    ``alignment`` optionally increases each document's physical length alignment;
++    it must preserve the TP/CP zigzag layout. Valid tokens and mask are unchanged.
+     """
+     batch_size = input_ids.shape[0]
+ 
+@@ -729,6 +732,10 @@ def preprocess_packed_seqs(
+         cp_size = mpu.get_context_parallel_world_size()
+         cp_rank = mpu.get_context_parallel_rank()
+     align_size = tp_size * cp_size * 2 if cp_size > 1 else tp_size
++    if alignment is not None:
++        if alignment <= 0 or alignment % align_size != 0:
++            raise ValueError(f"alignment must be a positive multiple of {align_size}, got {alignment}")
++        align_size = alignment
+ 
+     pad_size = (align_size - seqlens_in_batch % align_size) % align_size
+     seqlens_in_batch_padded = seqlens_in_batch + pad_size
+diff --git a/megatron/bridge/training/gpt_step.py b/megatron/bridge/training/gpt_step.py
+index bb0c9aa..1e0f411 100644
+--- a/megatron/bridge/training/gpt_step.py
++++ b/megatron/bridge/training/gpt_step.py
+@@ -18,7 +18,7 @@ from typing import Iterable
+ 
+ import modelopt.torch.distill as mtd
+ import torch
+-from megatron.core import parallel_state, tensor_parallel
++from megatron.core import parallel_state
+ from megatron.core.models.gpt import GPTModel
+ from megatron.core.pipeline_parallel.utils import (
+     is_pp_first_stage,
+@@ -211,18 +211,7 @@ def _prepare_packed_padding_mask(
+     if getattr(config, "moe_router_enable_expert_bias", False):
+         _patch_mcore_expert_bias_padding_mask()
+ 
+-    # A pre-process GPT stage scatters this mask alongside its embeddings. HybridModel
+-    # scatters only its embeddings in the pinned MCore, while later PP stages already
+-    # receive SP-local activations, so both paths need the matching local mask here.
+-    needs_sp_scatter = not unwrap_model(model).pre_process or getattr(config, "is_hybrid_model", False)
+-    if getattr(config, "sequence_parallel", False) and needs_sp_scatter:
+-        padding_mask = (
+-            tensor_parallel.scatter_to_sequence_parallel_region(
+-                padding_mask.transpose(0, 1).contiguous(), group=pg_collection.tp
+-            )
+-            .transpose(0, 1)
+-            .contiguous()
+-        )
++    # Decoder and MTP each derive a router-local mask from the full CP shard.
+     return padding_mask
+ 
+ 
 diff --git a/megatron/core/distributed/distributed_data_parallel.py b/megatron/core/distributed/distributed_data_parallel.py
+index dc8dfd8..666a1ba 100644
 --- a/megatron/core/distributed/distributed_data_parallel.py
 +++ b/megatron/core/distributed/distributed_data_parallel.py
-@@ -639,6 +639,12 @@
+@@ -639,6 +639,12 @@ class DistributedDataParallel(_BaseDataParallel):
              # to True, and there will be a double-GA.
              for param in self.params_with_grad:
                  param.grad_added_to_main_grad = False
@@ -9904,88 +9975,40 @@ diff --git a/megatron/core/distributed/distributed_data_parallel.py b/megatron/c
          for buffer in self.buffers + self.expert_parallel_buffers:
              buffer.reset()
          for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
-diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-index 0c22b6f..f32bf64 100644
---- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-+++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-@@ -914,15 +914,6 @@ class Qwen3VLModel(MegatronModule):
-                     combined_embeddings, group=self.pg_collection.tp
-                 )
-                 combined_embeddings = combined_embeddings.contiguous()
--                if padding_mask is not None:
--                    padding_mask = (
--                        tensor_parallel.scatter_to_sequence_parallel_region(
--                            padding_mask.transpose(0, 1).contiguous(),
--                            group=self.pg_collection.tp,
--                        )
--                        .transpose(0, 1)
--                        .contiguous()
--                    )
- 
-         else:
-             combined_embeddings = None
-diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
-index b213b74..7662db0 100644
---- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
-+++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
-@@ -198,13 +198,24 @@ class Qwen3VLGPTModel(GPTModel):
-         # `_preprocess` can optionally return an extra fused cos/sin buffer (for
-         # flash decode). Match the upstream GPTModel handling to avoid unpack
-         # errors when six values are returned.
-+        # Token IDs and the MTP halo use the complete CP shard. The decoder
-+        # consumes an SP shard even on pipeline stages without an embedding.
-+        router_padding_mask = padding_mask
-+        if (
-+            padding_mask is not None
-+            and self.config.sequence_parallel
-+            and (decoder_input is not None or not self.pre_process)
-+        ):
-+            router_padding_mask = tensor_parallel.scatter_to_sequence_parallel_region(
-+                padding_mask.T.contiguous(), group=self.pg_collection.tp
-+            ).T.contiguous()
-         preproc_output = self._preprocess(
-             input_ids=input_ids,
-             position_ids=position_ids,
-             decoder_input=decoder_input,
-             inference_context=inference_context,
-             packed_seq_params=packed_seq_params,
--            padding_mask=padding_mask,
-+            padding_mask=router_padding_mask,
-         )
- 
-         (
-@@ -215,7 +226,7 @@ class Qwen3VLGPTModel(GPTModel):
-             sequence_len_offset,
-         ) = preproc_output[:5]
-         if len(preproc_output) > 5:
--            padding_mask = preproc_output[5]
-+            router_padding_mask = preproc_output[5]
- 
-         # Per-layer (hashed n-gram) embeddings (Qwen4-Exp PLE) need the raw token ids
-         # prepared before the decoder runs — mirror the base GPTModel.forward.
-@@ -234,7 +245,7 @@ class Qwen3VLGPTModel(GPTModel):
-             # the standard components only.
-             packed_seq_params=packed_seq_params,
-             sequence_len_offset=sequence_len_offset,
--            padding_mask=padding_mask,
-+            padding_mask=router_padding_mask,
-             visual_pos_masks=visual_pos_masks,
-             deepstack_visual_embeds=deepstack_visual_embeds,
-             **(extra_block_kwargs or {}),
 diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gpt_model.py
-index e7e480d..e34a5e9 100644
+index e7e480d..c575654 100644
 --- a/megatron/core/models/gpt/gpt_model.py
 +++ b/megatron/core/models/gpt/gpt_model.py
-@@ -369,7 +369,7 @@ class GPTModel(LanguageModule):
-             if padding_mask is not None and self.config.sequence_parallel:
-                 padding_mask = (
-                     tensor_parallel.scatter_to_sequence_parallel_region(
+@@ -366,19 +366,20 @@ class GPTModel(LanguageModule):
+                 decoder_input = tensor_parallel.scatter_to_sequence_parallel_region(
+                     decoder_input, group=self.pg_collection.tp
+                 )
+-            if padding_mask is not None and self.config.sequence_parallel:
+-                padding_mask = (
+-                    tensor_parallel.scatter_to_sequence_parallel_region(
 -                        padding_mask.transpose(0, 1).contiguous()
-+                        padding_mask.transpose(0, 1).contiguous(), group=self.pg_collection.tp
-                     )
-                     .transpose(0, 1)
-                     .contiguous()
-@@ -611,7 +611,7 @@ class GPTModel(LanguageModule):
+-                    )
+-                    .transpose(0, 1)
+-                    .contiguous()
+-                )
+         else:
+             # intermediate stage of pipeline
+             # decoder will get hidden_states from encoder.input_tensor
+             decoder_input = None
+ 
++        if padding_mask is not None and self.config.sequence_parallel:
++            padding_mask = (
++                tensor_parallel.scatter_to_sequence_parallel_region(
++                    padding_mask.transpose(0, 1).contiguous(), group=self.pg_collection.tp
++                )
++                .transpose(0, 1)
++                .contiguous()
++            )
++
+         # Rotary positional embeddings (embedding is None for PP intermediate devices)
+         rotary_pos_emb = None
+         rotary_pos_cos = None
+@@ -611,7 +612,7 @@ class GPTModel(LanguageModule):
              rotary_pos_cos,
              rotary_pos_sin,
              sequence_len_offset,
@@ -9994,7 +10017,7 @@ index e7e480d..e34a5e9 100644
          ) = preproc_output[:6]
  
          rotary_pos_cos_sin = preproc_output[6] if len(preproc_output) == 7 else None
-@@ -637,7 +637,7 @@ class GPTModel(LanguageModule):
+@@ -637,7 +638,7 @@ class GPTModel(LanguageModule):
              rotary_pos_cos_sin=rotary_pos_cos_sin,
              packed_seq_params=packed_seq_params,
              sequence_len_offset=sequence_len_offset,
@@ -10003,6 +10026,32 @@ index e7e480d..e34a5e9 100644
              **decoder_extra_block_kwargs,
          )
          # When mHC + MTP, the decoder returns (contracted, multi-stream).
+diff --git a/megatron/core/models/hybrid/hybrid_model.py b/megatron/core/models/hybrid/hybrid_model.py
+index 44024d5..64c21ae 100644
+--- a/megatron/core/models/hybrid/hybrid_model.py
++++ b/megatron/core/models/hybrid/hybrid_model.py
+@@ -630,6 +630,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
+         if self.config.moe_n_hash_layers > 0 and input_ids is not None:
+             decoder_extra_block_kwargs['input_ids'] = input_ids
+ 
++        router_padding_mask = padding_mask
++        if padding_mask is not None and self.config.sequence_parallel:
++            router_padding_mask = tensor_parallel.scatter_to_sequence_parallel_region(
++                padding_mask.T.contiguous(), group=self.pg_collection.tp
++            ).T.contiguous()
++
+         # Run decoder.
+         decoder_output = self.decoder(
+             hidden_states=decoder_input,
+@@ -637,7 +643,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
+             inference_context=inference_context,
+             rotary_pos_emb=rotary_pos_emb,
+             packed_seq_params=packed_seq_params,
+-            padding_mask=padding_mask,
++            padding_mask=router_padding_mask,
+             **decoder_extra_block_kwargs,
+         )
+         # HybridStack.forward returns a single Tensor in the common case, but a 2-tuple
 diff --git a/megatron/core/transformer/multi_token_prediction.py b/megatron/core/transformer/multi_token_prediction.py
 index a4cf771..7d4ad50 100755
 --- a/megatron/core/transformer/multi_token_prediction.py

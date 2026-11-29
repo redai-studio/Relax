@@ -147,3 +147,98 @@ def test_identity_window_sampler_backfills_lagging_dp_dummy_round() -> None:
     assert window.terminal_batch_by_dp == {0: 3, 1: 3}
     assert window.finalized_dps == {0, 1}
     assert sampler.is_window_drained("train_0", "actor_train", 0, 8, False, False)
+
+
+@pytest.mark.parametrize("ref_first", [False, True])
+def test_streaming_roles_share_logical_rows_but_use_their_own_workspace(ref_first):
+    from argparse import Namespace
+
+    from relax.utils.data.packing import streaming_mok_layout
+    from relax.utils.utils import process_args
+
+    args = Namespace(
+        qkv_format="thd",
+        moe_megakernel_backend="mok",
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        moe_megakernel_backend_config={"fixed_num_local_tokens": 768},
+        context_parallel_size=4,
+        tensor_model_parallel_size=1,
+        sequence_parallel=False,
+        log_probs_max_tokens_per_gpu=768,
+        ref_load=None,
+    )
+    ref = Namespace(**vars(args), ref_actor_config={"moe_megakernel_backend_config": {"fixed_num_local_tokens": 512}})
+    actor_fwd = Namespace(**vars(args), ref_actor_config={"fp8": None})
+    process_args(ref, "reference")
+    process_args(actor_fwd, "actor_fwd")
+    ready = list(range(18))
+    partition = _Partition(dict.fromkeys(ready, 112))
+    sampler = IdentityWindowSampler(1, "streaming")
+    roles = [("actor_train", args, 18), ("ref_log_probs", ref, 16), ("actor_log_probs", actor_fwd, 18)]
+    if ref_first:
+        roles.reverse()
+    for task, role, expected_rows in roles:
+        config = dict(
+            task_name=task,
+            partition_id="p",
+            partition=partition,
+            dp_rank=0,
+            dp_size=1,
+            token_budget=role.log_probs_max_tokens_per_gpu * role.context_parallel_size,
+            production_done=True,
+            **streaming_mok_layout(role),
+        )
+        first, _ = sampler.sample(ready, 0, batch_index=0, **config)
+        assert len(first) == expected_rows
+        restored = IdentityWindowSampler(1, "streaming")
+        restored.load_checkpoint(sampler.save_checkpoint())
+        assert restored.sample(ready, 0, batch_index=0, **config)[0] == first
+        remaining, _ = restored.sample(ready, 0, batch_index=1, **config)
+        assert sorted(first + remaining) == ready
+        sampler = restored
+    assert all(meta["total_lengths"] == 112 for meta in partition.get_custom_meta(ready).values())
+
+
+def test_initial_dummy_borrows_one_cached_row_without_consuming_it():
+    sampler = IdentityWindowSampler(2, "streaming")
+    kwargs = dict(
+        task_name="ref_log_probs",
+        partition_id="ref",
+        partition=_Partition({1: 112}),
+        dp_size=2,
+        token_budget=2048,
+        batch_index=0,
+        production_done=True,
+    )
+    assert sampler.sample([1], 0, dp_rank=1, **kwargs) == ([], [])
+    assert sampler.is_dummy_round("ref", "ref_log_probs", 1, 0)
+    assert sampler.sample([1], 0, dp_rank=1, dummy_template=True, **kwargs) == ([1], [])
+    assert sampler.window_dispatched("ref", "ref_log_probs", 0) == 0
+    assert sampler.sample([1], 0, dp_rank=0, **kwargs) == ([1], [1])
+    assert sampler.window_dispatched("ref", "ref_log_probs", 0) == 1
+
+
+def test_old_cached_slice_is_checked_before_replay_on_a_smaller_workspace():
+    from copy import deepcopy
+
+    rows = list(range(18))
+    partition = _Partition(dict.fromkeys(rows, 112))
+    kwargs = dict(
+        task_name="ref",
+        partition_id="p",
+        partition=partition,
+        dp_rank=0,
+        dp_size=1,
+        token_budget=3072,
+        batch_index=0,
+        production_done=True,
+    )
+    sampler = IdentityWindowSampler(1, "streaming")
+    assert sampler.sample(rows, 0, **kwargs)[0] == rows
+    checkpoint = deepcopy(sampler.save_checkpoint())
+    del checkpoint["partition_task_states"][("p", "ref")].streaming_layout
+    restored = IdentityWindowSampler(1, "streaming")
+    restored.load_checkpoint(checkpoint)
+    with pytest.raises(ValueError, match="Cached batch exceeds.*fixed MoK workspace"):
+        restored.sample([], 0, document_alignment=128, workspace_tokens=2048, **kwargs)

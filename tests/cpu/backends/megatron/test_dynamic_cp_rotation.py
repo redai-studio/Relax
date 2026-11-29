@@ -116,15 +116,21 @@ def test_dynamic_cp_rotation_round_trip(tmp_path):
 
 
 @pytest.mark.parametrize("prefix", ["ref_", ""])
-def test_streaming_forward_preserves_ordinals_and_full_logprobs(monkeypatch, prefix):
+@pytest.mark.parametrize("shared_ep", [False, True])
+def test_streaming_forward_preserves_ordinals_and_full_logprobs(monkeypatch, prefix, shared_ep):
     from relax.backends.megatron import actor as actor_module
 
     actor = object.__new__(actor_module.MegatronTrainRayActor)
-    actor.args = SimpleNamespace(max_tokens_per_gpu=16, dynamic_context_parallel=True, qkv_format="thd")
+    actor.args = SimpleNamespace(
+        max_tokens_per_gpu=16,
+        dynamic_context_parallel=True,
+        qkv_format="thd",
+        expert_model_parallel_size=8 if shared_ep else 1,
+    )
     actor.data_system_client = SimpleNamespace(async_put=AsyncMock(), get_meta=Mock())
     mpu = actor_module.mpu
     monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 0)
-    monkeypatch.setattr(mpu, "get_data_parallel_world_size", lambda **_: 1)
+    monkeypatch.setattr(mpu, "get_data_parallel_world_size", lambda **_: 2 if shared_ep else 1)
     monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 2)
     monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda: 0)
     monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 0)
@@ -134,11 +140,18 @@ def test_streaming_forward_preserves_ordinals_and_full_logprobs(monkeypatch, pre
     for ids in ([9, 4], [8, 3]):
         data = dict(ids=ids, total_lengths=[6, 6], response_lengths=[2, 2])
         stream.append((data, SimpleNamespace(samples=ids)))
+    if shared_ep:
+        stream.extend(
+            [
+                (None, SimpleNamespace(extra_info={"dummy_round": True})),
+                (None, SimpleNamespace(extra_info={"stream_end": True})),
+            ]
+        )
     pending = iter(stream)
     monkeypatch.setitem(
         actor_module.StreamingTQIterator.__next__.__globals__,
         "get_data_from_transfer_queue",
-        lambda *_, **__: next(pending),
+        lambda *_, **kw: stream[0] if kw["sampling_config"].get("dummy_template") else next(pending),
     )
 
     ordinals = []
@@ -151,10 +164,46 @@ def test_streaming_forward_preserves_ordinals_and_full_logprobs(monkeypatch, pre
     actor.compute_log_prob = compute_log_prob
     key = prefix + "log_probs"
     actor._streaming_fwd_putback(0, key, prefix, ["ids"])
-    assert ordinals == [0, 1]
+    assert ordinals == ([0, 1, 2] if shared_ep else [0, 1])
     written = []
     for call in actor.data_system_client.async_put.await_args_list:
         ids = call.kwargs["metadata"].samples
         for i, row in zip(ids, call.kwargs["data"][key].unbind(), strict=True):
             written.append((i, row.tolist()))
     assert sorted(written) == [(i, [i, i + 0.5]) for i in (3, 4, 8, 9)]
+
+
+def test_mok_cp_reuses_the_physical_partition_that_passed_the_workspace_check(monkeypatch):
+    from relax.backends.megatron import cp_utils
+    from relax.utils import device
+
+    lengths = [1282, 258, 130, 130, 1024, 768]
+    padded = [1408, 384, 256, 256, 1024, 768]
+    args = SimpleNamespace(
+        sequence_parallel=True,
+        moe_megakernel_backend="mok",
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        moe_megakernel_backend_config={"fixed_num_local_tokens": 512},
+    )
+    monkeypatch.setattr(device, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(cp_utils.mpu, "get_context_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(cp_utils.mpu, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(cp_utils.mpu, "get_data_parallel_world_size", lambda **_: 1)
+    orders = []
+    for step in range(2):
+        owners = []
+        for cp_rank in range(4):
+            monkeypatch.setattr(cp_utils.mpu, "get_context_parallel_rank", lambda rank=cp_rank: rank)
+            batch = dict(total_lengths=lengths.copy(), ids=list(range(len(lengths))), micro_batch_index=step)
+            assert cp_utils.dynamic_cp_split_data(batch, 1280, mok_args=args) == 2
+            indices = batch["ids"]
+            assert batch["total_lengths"] == [lengths[i] for i in indices]
+            assert sum(padded[i] for i in indices) // (2 * 2) == 512
+            owners.append(indices)
+        assert owners[0] == owners[1] and owners[2] == owners[3]
+        order = owners[0] + owners[2]
+        assert sorted(order) == list(range(len(lengths)))
+        assert batch["_dcp_partition_order"] == order
+        orders.append((owners[0], owners[2]))
+    assert orders[1] == orders[0][::-1]

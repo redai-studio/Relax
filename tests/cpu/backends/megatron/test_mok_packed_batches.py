@@ -81,7 +81,7 @@ def test_legacy_vl_cp_forward_excludes_alignment_padding_from_aux_loss(monkeypat
 
 @pytest.mark.parametrize("pre_process,has_input", [(True, True), (False, False), (True, False)])
 @pytest.mark.parametrize("tp_rank", [0, 1])
-def test_qwen_decoder_and_mtp_receive_their_own_padding_layout(monkeypatch, pre_process, has_input, tp_rank):
+def test_qwen_decoder_receives_sp_mask_and_postprocess_receives_cp_mask(monkeypatch, pre_process, has_input, tp_rank):
     text = pytest.importorskip("megatron.bridge.models.qwen_vl.modelling_qwen3_vl.text_model")
     from megatron.core.models.gpt.gpt_model import GPTModel
     from megatron.core.tensor_parallel import mappings
@@ -114,3 +114,47 @@ def test_qwen_decoder_and_mtp_receive_their_own_padding_layout(monkeypatch, pre_
     )
     torch.testing.assert_close(model.decoder.call_args.kwargs["padding_mask"], mask.chunk(2, dim=1)[tp_rank])
     torch.testing.assert_close(model._postprocess.call_args.kwargs["padding_mask"], mask)
+
+
+@pytest.mark.parametrize("family", ["gpt", "hybrid"])
+def test_bridge_later_stage_scatter_is_local_to_decoder(family, monkeypatch):
+    step = pytest.importorskip("megatron.bridge.training.gpt_step")
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+    from megatron.core.tensor_parallel import mappings
+
+    monkeypatch.setattr(mappings, "get_tensor_model_parallel_group_if_none", lambda group: group)
+    ids = torch.tensor([[1, 2, 3, 4, 13, 0, 0, 0]])
+    cp_mask = ids == 0
+    hidden = torch.zeros(4, 1, 2)
+    model = SimpleNamespace(
+        config=Namespace(
+            sequence_parallel=True,
+            ple_layer_ids=[],
+            moe_n_hash_layers=0,
+            mtp_num_layers=None,
+            fine_grained_activation_offloading=False,
+            moe_paged_stash=False,
+            is_hybrid_model=family == "hybrid",
+        ),
+        pre_process=False,
+        post_process=False,
+        mtp_process=True,
+        pg_collection=SimpleNamespace(tp=SimpleNamespace(size=lambda: 2, rank=lambda: 1), cp=None),
+        position_embedding_type="none",
+        share_embeddings_and_output_weights=False,
+        decoder=Mock(return_value=hidden),
+        mtp=Mock(return_value=hidden),
+        embedding=Mock(),
+        _postprocess=Mock(),
+    )
+    model._preprocess = MethodType(GPTModel._preprocess, model)
+    mask = step._prepare_packed_padding_mask(
+        cp_mask, config=model.config, model=model, pg_collection=model.pg_collection
+    )
+    assert mask is cp_mask
+    forward = GPTModel.forward if family == "gpt" else HybridModel.forward
+    forward(model, input_ids=ids, position_ids=None, attention_mask=None, padding_mask=mask)
+    torch.testing.assert_close(model.decoder.call_args.kwargs["padding_mask"], cp_mask[:, 4:])
+    consumer = model._postprocess if family == "gpt" else model.mtp
+    torch.testing.assert_close(consumer.call_args.kwargs["padding_mask"], cp_mask)

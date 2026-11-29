@@ -19,6 +19,31 @@ def vl_cp_document_alignment(args: Namespace, tp_size: int, cp_size: int) -> int
     return tp_size * cp_size * (32 if uses_mok_mxfp8(args) else 2)
 
 
+def fixed_mok_local_rows(args: Namespace) -> int:
+    config = getattr(args, "moe_megakernel_backend_config", None)
+    capacity = config.get("fixed_num_local_tokens") if isinstance(config, dict) else None
+    if not isinstance(capacity, int) or capacity < 512 or capacity % 256:
+        raise ValueError(
+            "MoK MXFP8 with variable microbatches or CP-packed THD requires fixed_num_local_tokens "
+            "in --moe-megakernel-backend-config to be an integer >= 512 divisible by 256"
+        )
+    return capacity
+
+
+def streaming_mok_layout(args: Namespace) -> dict[str, int | None]:
+    """Describe this consumer's packed document layout in global tokens."""
+    cp = getattr(args, "context_parallel_size", 1)
+    if uses_mok_mxfp8(args) and getattr(args, "qkv_format", None) == "thd":
+        tp = args.tensor_model_parallel_size
+        return {
+            "document_alignment": vl_cp_document_alignment(args, tp, cp) if cp > 1 else 1,
+            "workspace_tokens": fixed_mok_local_rows(args)
+            * cp
+            * (tp if getattr(args, "sequence_parallel", False) else 1),
+        }
+    return {"document_alignment": 1, "workspace_tokens": None}
+
+
 def padded_document_length(length: int, alignment: int) -> int:
     return (length + alignment - 1) // alignment * alignment
 

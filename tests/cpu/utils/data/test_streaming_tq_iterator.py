@@ -697,3 +697,41 @@ def test_known_tensor_broadcast_cpu_processes(tmp_path):
     torch.multiprocessing.spawn(
         _known_tensor_broadcast_worker, args=(str(tmp_path / "rendezvous"),), nprocs=8, join=True
     )
+
+
+def test_first_dummy_fetches_read_only_template_with_the_forward_roles_layout(monkeypatch):
+    from types import SimpleNamespace
+
+    stream = _load_stream_module(monkeypatch)
+    configs = []
+
+    def fetch(**kwargs):
+        config = kwargs["sampling_config"]
+        configs.append(config)
+        if config.get("dummy_template"):
+            return {"tokens": [torch.tensor([42])]}, SimpleNamespace(extra_info={})
+        return None, SimpleNamespace(extra_info={"stream_end" if config["batch_index"] else "dummy_round": True})
+
+    monkeypatch.setattr(stream, "get_data_from_transfer_queue", fetch)
+    iterator = _make_iterator(
+        stream,
+        get_data_fn=fetch,
+        all_consumed_fn=lambda: pytest.fail("entered late DP reduction"),
+        task_name="ref_log_probs",
+        per_round_dummy=True,
+        window_quota=None,
+        args=Namespace(
+            qkv_format="thd",
+            fp8="e4m3",
+            fp8_recipe="mxfp8",
+            moe_megakernel_backend="mok",
+            context_parallel_size=4,
+            tensor_model_parallel_size=1,
+            moe_megakernel_backend_config={"fixed_num_local_tokens": 512},
+        ),
+    )
+    [(dummy, _)] = list(iterator)
+    assert dummy["__is_dummy__"] and dummy["tokens"][0].tolist() == [42]
+    assert iterator.get_buffer() == []
+    assert [config["batch_index"] for config in configs] == [0, 0, 1]
+    assert all(config["document_alignment"] == 128 and config["workspace_tokens"] == 2048 for config in configs)

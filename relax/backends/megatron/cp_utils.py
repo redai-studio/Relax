@@ -577,10 +577,11 @@ def compute_dynamic_cp_size(max_seq_len: int, max_tokens_per_gpu: int) -> int:
     return dynamic_cp_size
 
 
-def _mok_dynamic_cp_size(
+def _mok_dynamic_cp_partitions(
     lengths: list[int], budget: int, static_cp: int, args: Namespace, pad_multiplier: int, device: torch.device
-) -> int:
-    """Choose a CP size whose actual subgroups fit on every DP replica."""
+) -> tuple[int, list[list[int]]]:
+    """Choose the smallest feasible CP size and retain its physical-row
+    assignment."""
     from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
 
     tp = mpu.get_tensor_model_parallel_world_size()
@@ -588,13 +589,15 @@ def _mok_dynamic_cp_size(
     sizes = [1 << i for i in range(static_cp.bit_length())]
     minimum = min(static_cp, compute_dynamic_cp_size(max(lengths), budget))
     feasible = []
+    partitions_by_size = {}
     for size in sizes:
         count = static_cp // size
         if size < minimum or count > len(lengths):
             feasible.append(False)
             continue
-        groups = get_seqlen_balanced_partitions(lengths, count, equal_size=False)
         physical = vl_cp_padded_lengths(lengths, args, tp, size) if size > 1 else lengths
+        groups = get_seqlen_balanced_partitions(physical, count, equal_size=False)
+        partitions_by_size[size] = groups
         fits = True
         for group in groups:
             rows = sum(physical[i] for i in group) // size
@@ -610,7 +613,7 @@ def _mok_dynamic_cp_size(
         feasible = agreed.tolist()
     for size, fits in zip(sizes, feasible, strict=True):
         if fits:
-            return size
+            return size, partitions_by_size[size]
     raise ValueError("No context-parallel layout fits this microbatch in the fixed MoK workspace")
 
 
@@ -652,8 +655,9 @@ def dynamic_cp_split_data(
     dynamic_cp_size = compute_dynamic_cp_size(max_seq, max_tokens_per_gpu)
     min_samples = num_samples
 
+    partitions = None
     if mok_args is not None:
-        dynamic_cp_size = _mok_dynamic_cp_size(
+        dynamic_cp_size, partitions = _mok_dynamic_cp_partitions(
             total_lengths, max_tokens_per_gpu, static_cp_size, mok_args, pad_multiplier, device
         )
     elif mpu.get_data_parallel_world_size(with_context_parallel=False) > 1:
@@ -678,7 +682,8 @@ def dynamic_cp_split_data(
     # (dynamic_cp_size == 1 -> pure DP, no CP slicing).
     num_sub = static_cp_size // dynamic_cp_size
     sub_idx = static_cp_rank // dynamic_cp_size
-    partitions = get_seqlen_balanced_partitions(total_lengths, num_sub, equal_size=False)
+    if partitions is None:
+        partitions = get_seqlen_balanced_partitions(total_lengths, num_sub, equal_size=False)
     # The partitioner returns the heaviest group first. Rotate physical owners
     # between microbatches, preserving the same assignment across all DP/TP peers.
     shift = batch.get("micro_batch_index", 0) % num_sub

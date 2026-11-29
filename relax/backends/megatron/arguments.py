@@ -171,20 +171,14 @@ def _validate_linear_cp_mode(args: Namespace, config: Optional[object] = None) -
 def _validate_mok_workspace(args: Namespace) -> None:
     """EP ranks must construct the same MoK workspace even when their packed
     token counts differ."""
-    from relax.utils.data.packing import uses_mok_mxfp8
+    from relax.utils.data.packing import fixed_mok_local_rows, uses_mok_mxfp8
 
     if not (
         uses_mok_mxfp8(args)
         and (args.use_dynamic_batch_size or (args.qkv_format == "thd" and args.context_parallel_size > 1))
     ):
         return
-    config = args.moe_megakernel_backend_config
-    capacity = config.get("fixed_num_local_tokens") if isinstance(config, dict) else None
-    if not isinstance(capacity, int) or capacity < 512 or capacity % 256:
-        raise ValueError(
-            "MoK MXFP8 with variable microbatches or CP-packed THD requires fixed_num_local_tokens "
-            "in --moe-megakernel-backend-config to be an integer >= 512 divisible by 256"
-        )
+    fixed_mok_local_rows(args)
 
 
 def validate_args(args):
