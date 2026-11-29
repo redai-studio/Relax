@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Run on 32 SM103 GPUs. Set MODEL_DIR, DATA_DIR, SAVE_DIR and RAY_JOBS_ADDRESS.
+# Set SAVE_INTERVAL=none for a benchmark without checkpoint writes.
 # Usage: NUM_STEPS=30 bash run-qwen38-sft-ordinal.sh {128k-text|128k-mm|256k|512k|1m} [training args...]
 set -euo pipefail
 

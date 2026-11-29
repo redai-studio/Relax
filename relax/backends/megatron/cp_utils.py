@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from argparse import Namespace
 from collections.abc import Callable
 
 import torch
@@ -120,27 +121,30 @@ def warmup_static_cp_forward_neighbor_p2p() -> None:
     )
 
 
+def vl_cp_padded_lengths(lengths: list[int], args: Namespace | None, tp_size: int, cp_size: int) -> list[int]:
+    """Physical document lengths in Bridge's unsplit THD input before CP zigzag
+    partitioning."""
+    mok_mxfp8 = (
+        getattr(args, "moe_megakernel_backend", None) == "mok"
+        and getattr(args, "fp8", None)
+        and args.fp8_recipe == "mxfp8"
+    )
+    alignment = tp_size * cp_size * (32 if mok_mxfp8 else 2)
+    return [(length + alignment - 1) // alignment * alignment for length in lengths]
+
+
 def maybe_padded_total_lengths(
     total_lengths: list[int],
     qkv_format: str,
     is_vl_model: bool,
+    args: Namespace | None = None,
 ) -> list[int] | None:
-    """Per-sample tp*cp*2 padded lengths for the bridge VL+CP+thd path.
-
-    Bridge's `preprocess_packed_seqs` (Qwen3-VL et al.) pads each sample to a
-    multiple of `tp*cp*2` before zigzag-splitting along CP, so the local logits
-    returned by the bridge index per-sample chunks at `padded_len // (2*cp)`.
-    Relax helpers that re-derive those chunks must agree.
-
-    Returns None for non-VL/non-CP/non-thd paths so callers fall back to the
-    standard `ceil(total_length / (2*cp))` formula.
-    """
+    """Reconstruct the static CP physical lengths used to slice forward
+    outputs."""
     cp_size = mpu.get_context_parallel_world_size()
     if not (is_vl_model and cp_size > 1 and qkv_format == "thd"):
         return None
-    tp_size = mpu.get_tensor_model_parallel_world_size()
-    align = tp_size * cp_size * 2
-    return [(t + align - 1) // align * align for t in total_lengths]
+    return vl_cp_padded_lengths(total_lengths, args, mpu.get_tensor_model_parallel_world_size(), cp_size)
 
 
 def get_logits_and_tokens_offset_with_cp(

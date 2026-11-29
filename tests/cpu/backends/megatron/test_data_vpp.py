@@ -123,6 +123,48 @@ def test_vl_cp_mxfp8_padding_preserves_supervised_tokens(monkeypatch, fp8, expec
     assert sorted(supervised) == expected
 
 
+def test_colocated_rollout_metrics_reassemble_mok_cp_response(monkeypatch):
+    data = _load_data_module(monkeypatch)
+    args = Namespace(
+        moe_megakernel_backend="mok",
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        qkv_format="thd",
+        is_vl_model=True,
+        rollout_batch_size=1,
+        n_samples_per_prompt=1,
+        use_opd=False,
+        ci_test=False,
+        log_multi_turn=False,
+        log_correct_samples=False,
+    )
+    monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 4, raising=False)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_rank", lambda: 0, raising=False)
+    monkeypatch.setattr(data.mpu, "is_pipeline_last_stage", lambda: True, raising=False)
+    monkeypatch.setattr(data.mpu, "get_data_parallel_world_size", lambda **_: 1, raising=False)
+    monkeypatch.setattr(data.mpu, "get_data_parallel_group", lambda **_: None, raising=False)
+    monkeypatch.setattr(data.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(data.dist, "all_reduce", lambda *_, **__: None)
+    contributions = []
+    monkeypatch.setattr(
+        data, "gather_log_data", lambda _, __, ___, metrics, *rest: contributions.append(metrics["log_probs"])
+    )
+    # 1040 tokens pad to 1152. Of the 300 response targets, these independent
+    # slices fall on each rank's pair of 144-token chunks.
+    for rank, (start, end) in enumerate(((269, 300), (125, 269), (0, 125), (0, 0))):
+        monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: rank, raising=False)
+        rows = {
+            "total_lengths": [1040],
+            "response_lengths": [300],
+            "loss_masks": [torch.ones(300)],
+            "log_probs": [torch.arange(start, end).float()],
+        }
+        data.log_rollout_data(0, args, rows)
+        assert rows["total_lengths"] == [1040]
+    assert sum(contributions) / 4 == pytest.approx(torch.arange(300).float().mean().item())
+
+
 def test_vpp_microbatch_rounding_uses_ceil_multiple(monkeypatch):
     data_module = _load_data_module(monkeypatch)
 

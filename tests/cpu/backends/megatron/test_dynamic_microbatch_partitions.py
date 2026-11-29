@@ -7,13 +7,14 @@ from unittest.mock import Mock
 
 import pytest
 
+from relax.backends.megatron.cp_utils import vl_cp_padded_lengths
 from relax.engine.sft.runtime import is_embedding_sft_mode
 
 
 @pytest.fixture
 def partitioner():
     root = Path(__file__).resolve().parents[4]
-    namespace = {"logger": Mock()}
+    namespace = {"logger": Mock(), "vl_cp_padded_lengths": vl_cp_padded_lengths}
     names = {
         "get_first_fit_partitions",
         "get_binpack_partitions",

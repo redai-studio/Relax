@@ -645,10 +645,9 @@ def get_model_provider_func(
                 provider._pg_collection = pg_collection
             model = _call_model_provider(original_provide, *p_args, **p_kwargs)
             if is_qwen38:
-                if not native_mok_mxfp8:
-                    from relax.models.qwen3_8.precision import configure_fp8
+                from relax.models.qwen3_8.precision import configure_fp8
 
-                    configure_fp8(model, args)
+                configure_fp8(model, args, native_mok_mxfp8=native_mok_mxfp8)
                 if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD:
                     from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 

@@ -9777,7 +9777,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
 @@ -635,6 +635,15 @@
-
+ 
          cp_rank = self.pg_collection.cp.rank()
          cp_size = self.pg_collection.cp.size()
 +        # MXFP8 needs a full tile of 32 rows on each TP/CP shard.
@@ -9792,15 +9792,61 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
          # A singleton BSHD row is shape-identical to THD. The legacy Qwen step
          # supplies a keep mask and lets this model construct MRoPE, while THD
          # producers supply explicit 3D MRoPE positions.
-@@ -830,6 +839,7 @@
-                         attention_mask,
-                         pre_process=True,
-                         pg_collection=self.pg_collection,
-+                        alignment=packed_seq_alignment,
-                     )[0]
+@@ -642,9 +651,13 @@
+             packed_seq_params is not None
+             and input_ids is not None
+             and input_ids.dim() == 2
+-            and (input_ids.size(0) > 1 or (attention_mask is not None and position_ids is None))
++            and (input_ids.size(0) > 1 or (
++                attention_mask is not None and attention_mask.shape == input_ids.shape and position_ids is None
++            ))
+         )
+-        packed_input_pre_sharded = _is_packed_input_pre_sharded(
++        # A full singleton with a keep mask can be as wide as one padded CP
++        # shard. Only apply the THD shape heuristic to inputs on the THD path.
++        packed_input_pre_sharded = not legacy_packed_bshd and _is_packed_input_pre_sharded(
+             input_ids,
+             packed_seq_params,
+             cp_size=cp_size,
+@@ -674,7 +687,21 @@
+         # are indexed below only when CP is enabled.
+         lm_input_ids = input_ids
+         full_sequence_length = input_ids.size(1) if input_ids is not None else None
+-        if padding_mask is None and packed_seq_params is not None and not legacy_packed_bshd:
++        if legacy_packed_bshd:
++            if attention_mask is None:
++                attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
++            # Pack IDs and their keep flags in one pass so MoE sees exactly the
++            # same document padding and CP zigzag slices as the embeddings.
++            values = input_ids if padding_mask is not None else torch.stack((input_ids, attention_mask.bool()), dim=-1)
++            packed_ids, _ = preprocess_packed_seqs(
++                values, attention_mask, pre_process=True, pg_collection=self.pg_collection, alignment=packed_seq_alignment
++            )
++            if padding_mask is None:
++                lm_input_ids = packed_ids[..., 0].contiguous()
++                padding_mask = ~packed_ids[..., 1].bool()
++            else:
++                lm_input_ids = packed_ids
++        elif padding_mask is None and packed_seq_params is not None:
+             _, physical_cu_seqlens = get_packed_seq_q_cu_seqlens(packed_seq_params)
+             if not isinstance(physical_cu_seqlens, torch.Tensor):
+                 raise ValueError("Packed Qwen3-VL input requires physical query cu_seqlens metadata.")
+@@ -823,14 +850,6 @@
+ 
+             if packed_seq_params is not None:
+                 if legacy_packed_bshd:
+-                    if attention_mask is None:
+-                        attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
+-                    lm_input_ids = preprocess_packed_seqs(
+-                        input_ids,
+-                        attention_mask,
+-                        pre_process=True,
+-                        pg_collection=self.pg_collection,
+-                    )[0]
                      _, _, vision_mask_thd = reorganize_inputs(
                          input_ids=lm_input_ids,
-@@ -854,6 +864,7 @@
+                         pixel_values=pixel_values,
+@@ -854,6 +873,7 @@
                                  attention_mask,
                                  pre_process=True,
                                  pg_collection=self.pg_collection,
@@ -9808,7 +9854,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
                              )[0]
                              new_deepstack_feature_lists.append(tmp_embeddings_thd[vision_mask_thd].contiguous())
                          deepstack_feature_lists = new_deepstack_feature_lists
-@@ -865,6 +876,7 @@
+@@ -865,6 +885,7 @@
                              attention_mask,
                              pre_process=True,
                              pg_collection=self.pg_collection,
@@ -9816,15 +9862,25 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatr
                          )[0]
                          .transpose(0, 1)
                          .contiguous()
-@@ -913,6 +925,7 @@
-                     attention_mask,
-                     pre_process=True,
-                     pg_collection=self.pg_collection,
-+                    alignment=packed_seq_alignment,
-                 )[0]
-             elif packed_cp_index is not None:
+@@ -905,16 +926,7 @@
+ 
+         else:
+             combined_embeddings = None
+-            if legacy_packed_bshd:
+-                if attention_mask is None:
+-                    attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
+-                lm_input_ids = preprocess_packed_seqs(
+-                    input_ids,
+-                    attention_mask,
+-                    pre_process=True,
+-                    pg_collection=self.pg_collection,
+-                )[0]
+-            elif packed_cp_index is not None:
++            if packed_cp_index is not None:
                  lm_input_ids = _select_sequence(input_ids, packed_cp_index, seq_dim=1)
-@@ -969,6 +982,7 @@
+ 
+         visual_pos_masks = vision_mask
+@@ -969,6 +981,7 @@
                          attention_mask,
                          pre_process=True,
                          pg_collection=self.pg_collection,

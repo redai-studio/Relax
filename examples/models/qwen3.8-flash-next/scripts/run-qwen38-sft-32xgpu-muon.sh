@@ -200,8 +200,12 @@ unset NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN
 export "${ENV_ARGS[@]}"
 TRAIN_ENV_JSON=$(python3 - "${ENV_ARGS[@]}" <<'PYENV'
 import json
+import os
 import sys
-print(json.dumps(dict(item.split("=", 1) for item in sys.argv[1:])))
+env = dict(item.split("=", 1) for item in sys.argv[1:])
+runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}")
+env["LD_LIBRARY_PATH"] = runtime.get("env_vars", {}).get("LD_LIBRARY_PATH", env["LD_LIBRARY_PATH"])
+print(json.dumps(env))
 PYENV
 )
 # The GPU-less driver needs 1 for Megatron's TP validation. GPU actors use TRAIN_ENV_JSON.
@@ -264,7 +268,7 @@ CKPT_ARGS=(
     --max-actor-ckpt-to-keep 2
 )
 
-if [[ -z "${seq_length}" ]]; then
+if [[ "${SAVE_INTERVAL:-50}" != none ]]; then
     CKPT_ARGS+=(--save "${SAVE_DIR}/${EXP_NAME}" --save-interval "${SAVE_INTERVAL:-50}")
 fi
 

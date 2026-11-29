@@ -211,7 +211,7 @@ def pack_token_rows(
     tp = mpu.get_tensor_model_parallel_world_size()
     cp = mpu.get_context_parallel_world_size()
     unsplit = has_mm_inputs or getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
-    padded = maybe_padded_total_lengths(lengths, args.qkv_format, unsplit)
+    padded = maybe_padded_total_lengths(lengths, args.qkv_format, unsplit, args)
     if padded is not None:
         rows = [pad(value, padded[i] - value.shape[0]) for i, value in enumerate(rows)]
         packed = torch.cat([slice_with_cp(value, pad) for value in rows], dim=0)

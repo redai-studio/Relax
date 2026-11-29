@@ -41,6 +41,7 @@ from .cp_utils import (
     maybe_padded_total_lengths,
     slice_log_prob_with_cp,
     slice_with_cp,
+    vl_cp_padded_lengths,
 )
 from .qsa_layout_metadata import bind_physical_layout, rebind_mapped_layout, valid_physical_layout
 
@@ -420,16 +421,6 @@ def _build_allgather_thd_metadata(
     return real_cu_seqlens, padded_cu_seqlens, max_seqlen, padding_mask
 
 
-def _vl_cp_alignment(args, tp_size: int, cp_size: int) -> int:
-    # Match the per-document packing in Bridge's Qwen VL forward and the token budget.
-    mok_mxfp8 = (
-        getattr(args, "moe_megakernel_backend", None) == "mok"
-        and getattr(args, "fp8", None)
-        and args.fp8_recipe == "mxfp8"
-    )
-    return tp_size * cp_size * (32 if mok_mxfp8 else 2)
-
-
 def get_batch(
     data_iterator: "DataIterator",
     keys: Sequence[str],
@@ -588,11 +579,10 @@ def get_batch(
         needs_unsplit_input = is_vl_model or has_mm_inputs or getattr(get_args(), "uses_unsplit_forward", False)
         if needs_unsplit_input and cp_size > 1:
             tp_size = mpu.get_tensor_model_parallel_world_size()
-            align_size = _vl_cp_alignment(get_args(), tp_size, cp_size)
             device = batch_device
 
             seqlens = [t.size(0) for t in tokens]
-            seqlens_padded = [(s + align_size - 1) // align_size * align_size for s in seqlens]
+            seqlens_padded = vl_cp_padded_lengths(seqlens, get_args(), tp_size, cp_size)
             cu_seqlens_padded = torch.zeros(len(tokens) + 1, dtype=torch.int32, device=device)
             cu_seqlens_padded[1:] = torch.cumsum(torch.tensor(seqlens_padded, dtype=torch.int32, device=device), dim=0)
             max_seqlen_padded = max(seqlens_padded)
@@ -1449,8 +1439,7 @@ def get_data_iterator(
             or rollout_data.get("multimodal_train_inputs") is not None
         )
         if args.qkv_format == "thd" and cp_size > 1 and needs_unsplit_input:
-            alignment = _vl_cp_alignment(args, mpu.get_tensor_model_parallel_world_size(), cp_size)
-            samples = [(length + alignment - 1) // alignment * alignment for length in samples]
+            samples = vl_cp_padded_lengths(samples, args, mpu.get_tensor_model_parallel_world_size(), cp_size)
         num_microbatches = []
         step_offsets = np.cumsum([0, *step_local_sample_counts]).tolist()
         for i in range(num_steps_per_rollout):
@@ -1584,6 +1573,7 @@ def log_rollout_data(
             getattr(args, "is_vl_model", False)
             or rollout_data.get("multimodal_train_inputs") is not None
             or getattr(args, "uses_unsplit_forward", False),
+            args,
         )
 
         for key, val in rollout_data.items():

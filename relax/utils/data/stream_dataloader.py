@@ -1252,8 +1252,9 @@ def post_process_rollout_data(args, rollout_data):
             rollout_data["total_lengths"],
             args.qkv_format,
             getattr(args, "is_vl_model", False)
-            or "multimodal_train_inputs" in rollout_data
+            or rollout_data.get("multimodal_train_inputs") is not None
             or getattr(args, "uses_unsplit_forward", False),
+            args,
         )
         if uses_megatron_cp
         else None

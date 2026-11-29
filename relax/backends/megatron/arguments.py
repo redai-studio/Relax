@@ -168,6 +168,25 @@ def _validate_linear_cp_mode(args: Namespace, config: Optional[object] = None) -
         )
 
 
+def _validate_mok_workspace(args: Namespace) -> None:
+    """EP ranks must construct the same MoK workspace even when their packed
+    token counts differ."""
+    if not (
+        getattr(args, "moe_megakernel_backend", None) == "mok"
+        and getattr(args, "fp8", None)
+        and args.fp8_recipe == "mxfp8"
+        and (args.use_dynamic_batch_size or (args.qkv_format == "thd" and args.context_parallel_size > 1))
+    ):
+        return
+    config = args.moe_megakernel_backend_config
+    capacity = config.get("fixed_num_local_tokens") if isinstance(config, dict) else None
+    if not isinstance(capacity, int) or capacity < 512 or capacity % 256:
+        raise ValueError(
+            "MoK MXFP8 with variable microbatches or CP-packed THD requires fixed_num_local_tokens "
+            "in --moe-megakernel-backend-config to be an integer >= 512 divisible by 256"
+        )
+
+
 def validate_args(args):
     """Run megatron's own validate_args plus slime-specific megatron
     validations."""
@@ -202,6 +221,8 @@ def validate_args(args):
     finally:
         for name, interval in epoch_intervals.items():
             setattr(args, name, interval)
+
+    _validate_mok_workspace(args)
 
     # always use varlen
     args.variable_seq_lengths = True
