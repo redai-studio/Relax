@@ -27,7 +27,6 @@ from relax.agentic.inventory import InventoryRecorder
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
-    RuntimeGroupError,
     SampleExport,
     SessionExport,
     SessionExportTransport,
@@ -65,6 +64,7 @@ from relax.utils.types import Sample
 
 logger = get_logger(__name__)
 _CLEANUP_GRACE_S = 5.0
+_CLEANUP_RETRY_S = 1.0
 
 
 # Compiler calibration messages used to measure the chat-template prefix. Their
@@ -1076,7 +1076,9 @@ class RuntimeDomain:
         except BaseException as error:
             self._inventory.record_group(group_id, group_input.samples, session_ids, started_at=prepare_started_at_utc)
             self._inventory.preparation_failed(group_id, session_ids, error, started_at=prepare_started_at)
-            raise
+            if not isinstance(error, Exception):
+                raise
+            return None
         try:
             self._start_shard_observers()
             loop = asyncio.get_running_loop()
@@ -1108,12 +1110,15 @@ class RuntimeDomain:
             # Register before the first await so concurrent Prepare calls observe
             # one Shard binding for this stable Group token.
             if group_id in shard.group_streams:
-                raise RuntimeGroupError(f"group token is already resident: {group_id}")
+                self._resident_group_permits.release()
+                return None
         except BaseException as error:
             self._resident_group_permits.release()
             self._inventory.record_group(group_id, group_input.samples, session_ids, started_at=prepare_started_at_utc)
             self._inventory.preparation_failed(group_id, session_ids, error, started_at=prepare_started_at)
-            raise
+            if not isinstance(error, Exception):
+                raise
+            return None
         self._inventory.record_group(group_id, group_input.samples, session_ids, started_at=prepare_started_at_utc)
         for spec in session_specs:
             spec.observation_stage_id = f"session:{spec.session_id}:rollout"
@@ -1133,7 +1138,7 @@ class RuntimeDomain:
             )
             raise
         try:
-            await finish_before_cancellation(
+            registered = await finish_before_cancellation(
                 registration,
                 f"start-group:{group_id}",
             )
@@ -1149,6 +1154,10 @@ class RuntimeDomain:
                     stream.stop_reason = ("prepare_cancelled", "selection", "session preparation cancelled")
                 await self._drop_prepared_group(stream, f"prepare-group-cleanup:{group_id}")
             raise
+
+        if registered is False:
+            await self._release_shard_group(stream)
+            return None
 
         return stream
 
@@ -1410,19 +1419,29 @@ class RuntimeDomain:
     def _schedule_group_cleanup(self, stream: RuntimeGroupStream, *, drop: bool) -> None:
         self._schedule_cleanup(self._cleanup_group_rpc(stream, drop=drop), f"group-cleanup:{stream.group_id}")
 
+    def schedule_replay_cleanup(self, samples: Sequence[Any], owner: str) -> None:
+        if samples:
+            self._schedule_cleanup(self._cleanup_replay(tuple(samples)), f"replay-cleanup:{owner}")
+
+    @staticmethod
+    async def _cleanup_replay(samples: Sequence[Any]) -> None:
+        while True:
+            try:
+                await replay_data_manager.discard_async(samples)
+                return
+            except Exception:
+                await asyncio.sleep(_CLEANUP_RETRY_S)
+
     async def _cleanup_group_rpc(self, stream: RuntimeGroupStream, *, drop: bool) -> None:
         """Best-effort remote retirement after releasing the local Group
         slot."""
 
-        try:
-            ref = (
-                stream.shard.handle.drop_group.remote(stream.group_id, reason=stream.stop_reason)
-                if drop
-                else stream.shard.handle.release_group.remote(stream.group_id)
-            )
-            await ref
-        except Exception as error:
-            logger.warning("Remote Group cleanup failed for group_id=%s: %s", stream.group_id, error)
+        ref = (
+            stream.shard.handle.drop_group.remote(stream.group_id, reason=stream.stop_reason)
+            if drop
+            else stream.shard.handle.release_group.remote(stream.group_id)
+        )
+        await ref
 
     async def trim_memory(self) -> None:
         """Run allocator maintenance on every borrowed SessionShard."""
@@ -1476,7 +1495,10 @@ class RuntimeDomain:
         try:
             await self._shutdown_runtime()
         finally:
-            await finish_before_cancellation(self._inventory.aclose(), "agentic-inventory-close")
+            try:
+                await finish_before_cancellation(self._inventory.aclose(), "agentic-inventory-close")
+            except Exception:
+                pass
 
     async def _shutdown_runtime(self) -> None:
         self._schedule_cleanup(self._stop_shard_observers(), "shard-observer-stop")
@@ -1536,28 +1558,10 @@ async def _take_session_results(
     try:
         session_results = await stream.shard.handle.take_session_results.remote(stream.group_id, session_ids)
         result_pairs = tuple(zip(results, session_results, strict=True))
-        group_error = next(
-            (
-                session_result
-                for _result, session_result in result_pairs
-                if isinstance(session_result, RuntimeGroupError)
-            ),
-            None,
-        )
-        export_error: Exception | None = None
         for result, session_result in result_pairs:
-            try:
-                _resolve_session_export(result, session_result)
-            except Exception as error:
-                result.completion.set_exception(error)
-                if export_error is None:
-                    export_error = error
+            _resolve_session_export(result, session_result)
         if not stream.first_request_barrier.done():
-            if group_error is not None:
-                stream.first_request_barrier.set_exception(group_error)
-            elif export_error is not None:
-                stream.first_request_barrier.set_exception(export_error)
-            elif any(session_result is None for _result, session_result in result_pairs):
+            if any(session_result is None for _result, session_result in result_pairs):
                 stream.first_request_barrier.set_result(False)
     except Exception as error:
         for result in results:
@@ -1570,15 +1574,12 @@ async def _take_session_results(
 
 def _resolve_session_export(
     result: _SessionResultRef,
-    session_result: SessionExportTransport | RuntimeGroupError | None,
+    session_result: SessionExportTransport | None,
 ) -> None:
     """Resolve one terminal result into its driver-owned ref."""
 
     completion = result.completion
     if completion.done():
-        return
-    if isinstance(session_result, RuntimeGroupError):
-        completion.set_exception(session_result)
         return
     if session_result is None:
         completion.set_result(None)
@@ -1596,4 +1597,4 @@ def _resolve_session_export(
     completion.set_result(SessionExport(exports=tuple(exports)))
 
 
-__all__ = ["RuntimeDomain", "RuntimeGroupError", "RuntimeGroupStream"]
+__all__ = ["RuntimeDomain", "RuntimeGroupStream"]

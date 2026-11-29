@@ -23,10 +23,6 @@ _TRAINING_ARTIFACT_ARRAY_FIELDS: list[tuple[str, Any]] = [
 ]
 
 
-class RuntimeGroupError(RuntimeError):
-    """Failure of one actor-local resident Group."""
-
-
 @dataclass(frozen=True)
 class SessionGroupProgress:
     """Latest barrier state for one changed resident Group."""

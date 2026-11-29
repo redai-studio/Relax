@@ -70,6 +70,7 @@ async def harness(*, mode="train", **overrides):
     shard._state_revision, shard._state_changed = 0, asyncio.Event()
     shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
     shard._pending_backend_cleanups = {}
+    shard._pending_group_replay_cleanups = {}
     shard._admission_client = None
     shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
@@ -319,11 +320,16 @@ async def test_restart_budget_exhaustion_drops_group_and_releases_capacity():
         h.processes[first.session_id].exit.set()
         await eventually(lambda: first not in first.group.sessions)
         replacement = first.group.sessions[0]
+        h.generation_gate.clear()
+        pending_chat = asyncio.create_task(h.chat(replacement))
+        await eventually(lambda: replacement.session_id in h.generated)
+        (replacement_ir,) = replacement.live_irs
         h.processes[replacement.session_id].error = AgentExecutionError("second failure", return_code=1)
         h.processes[replacement.session_id].exit.set()
+        replacement_ir.runner_task.cancel()
 
         assert await asyncio.wait_for(collector, 3) is None
-        assert not h.runtime.resident_group_count
+        assert (await asyncio.wait_for(pending_chat, 3))["error"]["code"] == "session_discarded"
         assert (await asyncio.wait_for(h.prepare("next"), 3)).group_id == "next"
 
 

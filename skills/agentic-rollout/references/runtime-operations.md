@@ -114,7 +114,7 @@ generation permit; one Session may also make concurrent model requests.
 | --- | --- |
 | Eligible agent-process failure with restart budget remaining | Start a replacement from the original input; clean the failed process in the background |
 | Agent-process failure after the restart budget is exhausted | Controlled Session failure; Group is dropped and replenished |
-| Runtime/backend/transport failure | `RuntimeGroupError` |
+| Session or Group execution failure | Drop that work item and continue training |
 | Explicit export misses committed state | Non-finalizable Session; its Runtime Group is dropped |
 | Context length exceeded | HTTP 400 in the endpoint's JSON error envelope, or terminal SSE error after streaming starts |
 | Unknown/discarded Session | HTTP 404 in the endpoint's error envelope |

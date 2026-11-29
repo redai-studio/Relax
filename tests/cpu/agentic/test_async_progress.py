@@ -187,6 +187,9 @@ class _Runtime:
     async def trim_memory(self):
         pass
 
+    def schedule_replay_cleanup(self, _samples, _owner):
+        pass
+
 
 class _Sink:
     def __init__(self, harness):
