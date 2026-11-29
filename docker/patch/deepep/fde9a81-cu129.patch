@@ -1,0 +1,39 @@
+diff --git a/sgl_deep_ep/build_sgl_deep_ep.sh b/sgl_deep_ep/build_sgl_deep_ep.sh
+--- a/sgl_deep_ep/build_sgl_deep_ep.sh
++++ b/sgl_deep_ep/build_sgl_deep_ep.sh
+@@ -24,6 +24,9 @@
+ PYTHON_BIN="${PYTHON_BIN:-python}"
+
+ case "${CUDA_VERSION}" in
++    12.9|12.9.*)
++        CUDA_TAG=cu129
++        ;;
+     13.0|13.0.*)
+         CUDA_TAG=cu130
+         ;;
+@@ -81,6 +84,7 @@
+ fi
+
+ CCCL_INCLUDE_DIR="${CUDA_HOME}/include/cccl"
++if [[ ${CUDA_TAG} == cu129 ]]; then CCCL_INCLUDE_DIR="${CUDA_HOME}/include"; fi
+ if [[ ! -d "${CCCL_INCLUDE_DIR}" ]]; then
+     echo "CUDA 13 CCCL headers were not found at ${CCCL_INCLUDE_DIR}" >&2
+     exit 1
+@@ -120,7 +124,7 @@
+ cp "${PACKAGING_DIR}/prerequisites.py" "${STAGING_DIR}/deep_ep/prerequisites.py"
+
+ cat >"${STAGING_DIR}/deep_ep/_build_info.py" <<EOF
+-EXPECTED_CUDA_MAJOR = 13
++EXPECTED_CUDA_MAJOR = ${CUDA_VERSION%%.*}
+ CUDA_TAG = "${CUDA_TAG}"
+ EOF
+
+@@ -134,7 +138,7 @@
+ export CUDA_HOME
+ export MAX_JOBS="${MAX_JOBS:-8}"
+ export SGL_DEEP_EP_VERSION="${PUBLIC_VERSION}+${CUDA_TAG}"
+-export TORCH_CUDA_ARCH_LIST="9.0;10.0;10.3"
++export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-9.0;10.0;10.3}"
+
+ rm -rf "${STAGING_DIR}/build" "${STAGING_DIR}/dist"
+ (

@@ -48,7 +48,7 @@ prepare、regen、capture 的 `python -m examples.specforge.<阶段>` 命令保�
 ## Qwen DFlash
 
 适配基于 SpecForge **0.2.0 / e8b4ea768128ab7e992de44adeec1377318b4fed** 和
-SGLang **0.5.17**。4B 和 35B-A3B 的 Draft JSON 来自该版本的
+SGLang **0.5.21**。4B 和 35B-A3B 的 Draft JSON 来自该版本的
 [官方配置](https://github.com/sgl-project/SpecForge/tree/e8b4ea768128ab7e992de44adeec1377318b4fed/configs)。
 9B 基于官方 4B 配置，调整 `hidden_size=4096`、`intermediate_size=12288` 和
 `tie_word_embeddings=false`，保留 5 层 full attention、block size 16 和相同采集层。
@@ -199,6 +199,8 @@ python -m pytest -q tests/cpu/examples/test_specforge_dflash.py
 ```
 
 ## DeepSeek-V4 DSpark 运行入口
+
+Hopper（SM90）和 Blackwell（SM100/SM103）分别提供 CUDA 12.9 和 CUDA 13.0 的 `dev` 镜像构建目标，均包含训练所需的 SpecForge 补丁。构建命令和单卡验收步骤见 [Docker 构建指南](../../docker/README.md#dspark-training-images)。
 
 推荐通过 Relax 的独立 `draft` 角色提交：
 

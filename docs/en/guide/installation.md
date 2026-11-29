@@ -40,10 +40,10 @@ Run the Make targets from the repository root. Replace `registry.example.com/tea
 cd Relax
 export REGISTRY=registry.example.com/team
 
-# Build and push CUDA 12, CUDA 13 Blackwell, and CUDA 13 Hopper train images.
+# Build and push Hopper and Blackwell train images for CUDA 12.9 and 13.0.
 make docker-train
 
-# Build and push the three dev images, building missing train images first.
+# Build and push the four dev images, building missing train images first.
 make docker-dev
 
 # Build only the Blackwell dev image locally.
@@ -56,11 +56,12 @@ DO_PUSH=0 make docker-dev-cu13-blackwell
 
 | Variant | Dockerfile | Train target | Dev target |
 | --- | --- | --- | --- |
-| CUDA 12.9 | `docker/Dockerfile` | `docker-train-cu12` | `docker-dev-cu12` |
+| CUDA 12.9 Hopper | `docker/Dockerfile` | `docker-train-cu12-hopper` | `docker-dev-cu12-hopper` |
+| CUDA 12.9 Blackwell | `docker/Dockerfile` | `docker-train-cu12-blackwell` | `docker-dev-cu12-blackwell` |
 | CUDA 13.0 Blackwell | `docker/Dockerfile.cu13` | `docker-train-cu13-blackwell` | `docker-dev-cu13-blackwell` |
 | CUDA 13.0 Hopper | `docker/Dockerfile.cu13` | `docker-train-cu13-hopper` | `docker-dev-cu13-hopper` |
 
-Blackwell uses `GPU_ARCH=blackwell`; Hopper uses `GPU_ARCH=hopper`. The suffixes in image tags are `cu12`, `cu13-blackwell`, and `cu13-hopper`. Default image names are `<REGISTRY>/<IMAGE_REPOSITORY>:train-YYYYMMDD-<hash8>-<suffix>` and `<REGISTRY>/<IMAGE_REPOSITORY>:dev-YYYYMMDD-<hash8>-<suffix>`, using the build date and the current Git commit's first eight characters.
+Blackwell uses `GPU_ARCH=blackwell`; Hopper uses `GPU_ARCH=hopper`. The suffixes in image tags are `cu12`, `cu12-blackwell`, `cu13-blackwell`, and `cu13-hopper`. Default image names are `<REGISTRY>/<IMAGE_REPOSITORY>:train-YYYYMMDD-<hash8>-<suffix>` and `<REGISTRY>/<IMAGE_REPOSITORY>:dev-YYYYMMDD-<hash8>-<suffix>`, using the build date and the current Git commit's first eight characters.
 
 `DO_PUSH=1` is the default: existing remote images are skipped, and new images are pushed. With `DO_PUSH=0`, existing local images are skipped and nothing is pushed. `REGISTRY` is required in both modes.
 
@@ -68,7 +69,8 @@ The Makefile reads these overrides from the environment or Make command-line ass
 
 | Variant | Base image override | Train image override |
 | --- | --- | --- |
-| CUDA 12 | `BASE_IMAGE` | `TRAIN_IMAGE` |
+| CUDA 12 Hopper | `BASE_IMAGE` | `TRAIN_IMAGE` |
+| CUDA 12 Blackwell | `BASE_IMAGE` | `CU12_BLACKWELL_TRAIN_IMAGE` |
 | CUDA 13 Blackwell | `CU13_BASE_IMAGE` | `CU13_BLACKWELL_TRAIN_IMAGE` |
 | CUDA 13 Hopper | `CU13_BASE_IMAGE` | `CU13_HOPPER_TRAIN_IMAGE` |
 

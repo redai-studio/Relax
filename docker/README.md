@@ -34,10 +34,10 @@ to another compatible SGLang 0.5.21 image.
 export REGISTRY=ghcr.io/redai-studio
 export IMAGE_REPOSITORY=relaxrl
 
-# Build and push all three train images.
+# Build and push all four train images.
 make docker-train
 
-# Build and push all three dev images, building missing train images first.
+# Build and push all four dev images, building missing train images first.
 make docker-dev
 
 # Build only the Blackwell dev image locally.
@@ -46,17 +46,31 @@ DO_PUSH=0 make docker-dev-cu13-blackwell
 
 `make train` is an alias for `make docker-train`. Each variant checks its own image tag, so an existing cu12 image does not skip missing cu13 images.
 
-`train` images contain the Dockerfile's `train` stage. `dev` images build the final `relax` stage with the remaining dependencies and patches. `make docker-dev` builds CUDA 12, CUDA 13 Blackwell, and CUDA 13 Hopper variants; use the individual targets below to select one.
+`train` images contain the Dockerfile's `train` stage. `dev` images build the final `relax` stage with the remaining dependencies and patches. `make docker-dev` builds Hopper and Blackwell variants for CUDA 12.9 and 13.0; use the individual targets below to select one.
 
 | Variant             | Dockerfile               | Train target                  | Dev target                  |
 | ------------------- | ------------------------ | ----------------------------- | --------------------------- |
-| CUDA 12.9           | `docker/Dockerfile`      | `docker-train-cu12`           | `docker-dev-cu12`           |
+| CUDA 12.9 Hopper    | `docker/Dockerfile`      | `docker-train-cu12-hopper`    | `docker-dev-cu12-hopper`    |
+| CUDA 12.9 Blackwell | `docker/Dockerfile`      | `docker-train-cu12-blackwell` | `docker-dev-cu12-blackwell` |
 | CUDA 13.0 Blackwell | `docker/Dockerfile.cu13` | `docker-train-cu13-blackwell` | `docker-dev-cu13-blackwell` |
 | CUDA 13.0 Hopper    | `docker/Dockerfile.cu13` | `docker-train-cu13-hopper`    | `docker-dev-cu13-hopper`    |
 
-The Blackwell targets pass `GPU_ARCH=blackwell`; the Hopper targets pass `GPU_ARCH=hopper`. `docker/Dockerfile.cu13` replaces the former `docker/Dockerfile_Blackwell`.
+The CUDA 12.9 Hopper targets retain the `docker-train-cu12` and `docker-dev-cu12` aliases and the `cu12` tag suffix. Blackwell targets select `GPU_ARCH=blackwell`. `docker/Dockerfile.cu13` replaces the former `docker/Dockerfile_Blackwell`.
 
 > CUDA 13 provides candidate compilation configurations for Hopper and Blackwell. Full image builds and GPU runtime validation, including forward/backward checks, require separate verification. These build targets alone do not establish Blackwell support in the published `latest` image.
+
+### DSpark training images
+
+The four `dev` targets install patched SpecForge 0.2.0 against SGLang 0.5.21, PyTorch 2.13.0 and Transformers 5.16.0. CUDA 12.9 Blackwell recompiles SGLang AOT kernels and DeepEP from the pinned sources for SM100/SM103. The published CUDA 12.9 training-wheel cache is for Hopper. Select a matching train image when overriding the default.
+
+For a local H800 build and a two-step, single-GPU FSDP smoke test using synthetic offline features:
+
+```bash
+make docker-dev-cu12-hopper REGISTRY=localhost DO_PUSH=0 DEV_IMAGE=relax:dspark-h800-cu129
+docker run --rm --gpus device=0 --shm-size=2g relax:dspark-h800-cu129 python /opt/relax/check_dspark_gpu.py
+```
+
+Use the corresponding image on each target GPU. The image build also runs the upstream DSpark-V4 CPU model tests.
 
 ### Image Tags and Reuse
 
@@ -64,7 +78,8 @@ Images use `<REGISTRY>/<IMAGE_REPOSITORY>:<tag>`, with these default tags:
 
 | Variant           | Train tag                               | Dev tag                               |
 | ----------------- | --------------------------------------- | ------------------------------------- |
-| CUDA 12           | `train-YYYYMMDD-<hash8>-cu12`           | `dev-YYYYMMDD-<hash8>-cu12`           |
+| CUDA 12 Hopper    | `train-YYYYMMDD-<hash8>-cu12`           | `dev-YYYYMMDD-<hash8>-cu12`           |
+| CUDA 12 Blackwell | `train-YYYYMMDD-<hash8>-cu12-blackwell` | `dev-YYYYMMDD-<hash8>-cu12-blackwell` |
 | CUDA 13 Blackwell | `train-YYYYMMDD-<hash8>-cu13-blackwell` | `dev-YYYYMMDD-<hash8>-cu13-blackwell` |
 | CUDA 13 Hopper    | `train-YYYYMMDD-<hash8>-cu13-hopper`    | `dev-YYYYMMDD-<hash8>-cu13-hopper`    |
 
@@ -76,7 +91,8 @@ The Makefile reads these variables from the environment or from command-line ass
 
 | Variant           | Base image override | Train image override         |
 | ----------------- | ------------------- | ---------------------------- |
-| CUDA 12           | `BASE_IMAGE`        | `TRAIN_IMAGE`                |
+| CUDA 12 Hopper    | `BASE_IMAGE`        | `TRAIN_IMAGE`                |
+| CUDA 12 Blackwell | `BASE_IMAGE`        | `CU12_BLACKWELL_TRAIN_IMAGE` |
 | CUDA 13 Blackwell | `CU13_BASE_IMAGE`   | `CU13_BLACKWELL_TRAIN_IMAGE` |
 | CUDA 13 Hopper    | `CU13_BASE_IMAGE`   | `CU13_HOPPER_TRAIN_IMAGE`    |
 
@@ -84,7 +100,7 @@ When a base override is unset, the corresponding Dockerfile selects its pinned b
 
 For dev builds, a nonempty train override is used directly without building the train stage. Without an override, the matching default train tag is checked and built if missing. For train targets, the same variable selects the output image tag.
 
-`DEV_IMAGE` can override the CUDA 12 dev output tag through a Make command-line assignment. For CUDA 13, set `CU13_BLACKWELL_DEV_IMAGE` or `CU13_HOPPER_DEV_IMAGE` in the environment or on the Make command line; command-line values take precedence. An unset, empty, or whitespace-only CUDA 13 dev override keeps that variant's default tag. Each override applies only to its own variant, including when using `make docker-dev`, and does not change which train image is used.
+`CU12_BLACKWELL_DEV_IMAGE` overrides the CUDA 12.9 Blackwell dev tag. `DEV_IMAGE` can override the CUDA 12 Hopper dev output tag through a Make command-line assignment. For CUDA 13, set `CU13_BLACKWELL_DEV_IMAGE` or `CU13_HOPPER_DEV_IMAGE` in the environment or on the Make command line; command-line values take precedence. An unset, empty, or whitespace-only CUDA 13 dev override keeps that variant's default tag. Each override applies only to its own variant, including when using `make docker-dev`, and does not change which train image is used.
 
 ```bash
 # Reuse an existing Blackwell train image; replace the date/hash placeholders.
