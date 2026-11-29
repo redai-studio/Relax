@@ -71,6 +71,33 @@ def test_score_centering_capture_decodes_base64_head_and_tail_sample():
     np.testing.assert_allclose(actual[3], expected[3])
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_score_centering_capture_preserves_padding_and_signed_zero(packed):
+    meta = {
+        "output_token_logprobs": [[-0.0, 2]],
+        "output_top_logprobs": [[[-np.inf, 4, None], [-0.0, 2]]],
+    }
+    response = _packed_metadata(meta) if packed else meta
+    tokens, sampled, ids, logprobs, complete = parse_score_centering_response(
+        response, 2, return_support_complete=True
+    )
+    assert tokens == [2] and len(sampled) == 1 and np.signbit(sampled[0])
+    assert ids.tolist() == [[-1, 2]] and complete.tolist() == [False]
+    assert logprobs.tobytes() == np.array([[-np.inf, -0.0]], dtype=np.float32).tobytes()
+
+    meta["output_top_logprobs"][0][0][1] = -1
+    with pytest.raises(ValueError, match="position 0: invalid candidate token ID"):
+        parse_score_centering_response(_packed_metadata(meta) if packed else meta, 2)
+
+
+@pytest.mark.parametrize("token_id", [1.5, "1", 2**32])
+def test_score_centering_capture_rejects_json_ids_before_numpy_conversion(token_id):
+    meta = _metadata()
+    meta["output_top_logprobs"][1][0][1] = token_id
+    with pytest.raises(ValueError, match="position 1: invalid candidate token ID"):
+        parse_score_centering_response(meta, 2)
+
+
 @pytest.mark.parametrize("change", ["missing_ids", "short_values", "row_lengths", "sample_alignment"])
 def test_score_centering_capture_rejects_misaligned_base64(change):
     meta = _packed_metadata(_metadata())

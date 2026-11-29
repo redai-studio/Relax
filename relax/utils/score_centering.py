@@ -110,7 +110,7 @@ def configure_score_centering_request(args: Any, payload: dict[str, Any]) -> str
     return "support" if filtered else "selected"
 
 
-def _decode_logprob_pairs(meta_info: Mapping[str, Any], prefix: str) -> list[tuple[float, int]]:
+def _decode_logprob_arrays(meta_info: Mapping[str, Any], prefix: str) -> tuple[np.ndarray, np.ndarray]:
     values = np.frombuffer(pybase64.b64decode(meta_info[f"{prefix}_val_b64"], validate=True), dtype=np.float32)
     encoded_ids = meta_info.get(f"{prefix}_idx_b64")
     if encoded_ids is None:
@@ -118,7 +118,50 @@ def _decode_logprob_pairs(meta_info: Mapping[str, Any], prefix: str) -> list[tup
     ids = np.frombuffer(pybase64.b64decode(encoded_ids, validate=True), dtype=np.int32)
     if values.size != ids.size:
         raise ValueError(f"Score Centering {prefix} encoded values and token IDs differ in length")
-    return list(zip(values.tolist(), ids.tolist(), strict=True))
+    return values, ids
+
+
+def _top_logprob_arrays(meta_info: Mapping[str, Any], n: int, k: int) -> tuple[np.ndarray, np.ndarray]:
+    rows = meta_info.get("output_top_logprobs")
+    if rows is None and "output_top_logprobs_val_b64" in meta_info:
+        values, ids = _decode_logprob_arrays(meta_info, "output_top_logprobs")
+        if values.size != n * k or meta_info.get("output_top_logprobs_k") != [k] * n:
+            raise ValueError("Score Centering encoded output_top_logprobs must contain exactly K entries per token")
+        ids = ids.reshape(n, k).copy()
+        invalid_rows = np.flatnonzero((ids < 0).any(axis=1))
+        if invalid_rows.size:
+            raise ValueError(f"Score Centering position {invalid_rows[0]}: invalid candidate token ID")
+        logprobs = values.reshape(n, k).copy()
+        ids[np.isneginf(logprobs)] = -1
+        return ids, logprobs
+
+    if n and (rows is None or len(rows) != n):
+        raise ValueError("Score Centering requires output_top_logprobs for every generated token")
+    if rows is not None and len(rows) != n:
+        raise ValueError("Score Centering output_top_logprobs row count differs from generated token count")
+    ids = np.empty((n, k), dtype=np.int32)
+    logprobs = np.empty((n, k), dtype=np.float32)
+    max_id = int(np.iinfo(np.int32).max)
+    for position, row in enumerate(rows or []):
+        if row is None or len(row) != k:
+            raise ValueError(
+                f"Score Centering position {position}: output_top_logprobs must contain exactly K entries"
+            )
+        row_ids, row_values = [], []
+        for entry in row:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                raise ValueError(f"Score Centering position {position}: malformed output_top_logprobs entry")
+            token_id, value = entry[1], float(entry[0])
+            if (
+                type(token_id) is not int and not isinstance(token_id, (int, np.integer))
+            ) or not 0 <= token_id <= max_id:
+                raise ValueError(f"Score Centering position {position}: invalid candidate token ID")
+            # Test the wire value before rounding to float32: only actual -inf is padding.
+            row_ids.append(-1 if value == -math.inf else token_id)
+            row_values.append(value)
+        ids[position] = row_ids
+        logprobs[position] = row_values
+    return ids, logprobs
 
 
 def _validate_rows(
@@ -247,7 +290,8 @@ def parse_score_centering_response(
         raise ValueError("Score Centering candidate count must lie in [1, real vocabulary size]")
     sampled_rows = meta_info.get("output_token_logprobs")
     if sampled_rows is None and "output_token_logprobs_val_b64" in meta_info:
-        sampled_rows = _decode_logprob_pairs(meta_info, "output_token_logprobs")
+        values, sampled_ids = _decode_logprob_arrays(meta_info, "output_token_logprobs")
+        sampled_rows = zip(values.tolist(), sampled_ids.tolist(), strict=True)
     if sampled_rows is None:
         if expected_tokens is not None and len(expected_tokens) == 0:
             sampled_rows = []
@@ -268,35 +312,7 @@ def parse_score_centering_response(
         result = tokens, sampled, ids, logprobs
         return (*result, complete) if return_support_complete else result
     n = len(tokens)
-    ids = np.full((n, k), -1, dtype=np.int32)
-    logprobs = np.full((n, k), -np.inf, dtype=np.float32)
-    rows = meta_info.get("output_top_logprobs")
-    if rows is None and "output_top_logprobs_val_b64" in meta_info:
-        entries = _decode_logprob_pairs(meta_info, "output_top_logprobs")
-        if len(entries) != n * k or meta_info.get("output_top_logprobs_k") != [k] * n:
-            raise ValueError("Score Centering encoded output_top_logprobs must contain exactly K entries per token")
-        rows = [entries[start : start + k] for start in range(0, len(entries), k)]
-    if n and (rows is None or len(rows) != n):
-        raise ValueError("Score Centering requires output_top_logprobs for every generated token")
-    if rows is not None and len(rows) != n:
-        raise ValueError("Score Centering output_top_logprobs row count differs from generated token count")
-    for position, row in enumerate(rows or []):
-        if row is None or len(row) != k:
-            raise ValueError(
-                f"Score Centering position {position}: output_top_logprobs must contain exactly K entries"
-            )
-        for column, entry in enumerate(row):
-            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
-                raise ValueError(f"Score Centering position {position}: malformed output_top_logprobs entry")
-            token_id, logprob = entry[1], float(entry[0])
-            if not isinstance(token_id, (int, np.integer)) or not 0 <= token_id <= np.iinfo(np.int32).max:
-                raise ValueError(f"Score Centering position {position}: invalid candidate token ID")
-            # Grammar masks may produce zero-probability entries in a full
-            # top-K response. Preserve their slots as explicit padding.
-            if math.isinf(logprob) and logprob < 0:
-                continue
-            ids[position, column] = token_id
-            logprobs[position, column] = logprob
+    ids, logprobs = _top_logprob_arrays(meta_info, n, k)
     _validate_rows(
         np.asarray(tokens, dtype=np.int64),
         np.asarray(sampled, dtype=np.float32),
@@ -307,8 +323,8 @@ def parse_score_centering_response(
         vocab_size=vocab_size,
     )
     support_complete = np.zeros(n, dtype=bool)
-    covers_reported_support = np.zeros(n, dtype=bool)
     if sampling_mode == "support":
+        covers_reported_support = np.zeros(n, dtype=bool)
         supports = meta_info.get("output_token_sampling_mask")
         probabilities = meta_info.get("output_token_sampling_logprobs")
         if n and (supports is None or probabilities is None):
@@ -379,18 +395,18 @@ def parse_score_centering_response(
                 covers_reported_support[position] = len(candidate_indices) == len(row_ids)
             sampled[position] = sampled_logprob
             support_complete[position] = native_support and covers_reported_support[position]
+        _validate_rows(
+            np.asarray(tokens, dtype=np.int64),
+            np.asarray(sampled, dtype=np.float32),
+            ids,
+            logprobs,
+            np.ones(n, dtype=bool),
+            context="Score Centering generation",
+            vocab_size=vocab_size,
+            support_complete=covers_reported_support,
+        )
     elif sampling_mode != "selected":
         raise ValueError(f"Unknown Score Centering sampling mode: {sampling_mode}")
-    _validate_rows(
-        np.asarray(tokens, dtype=np.int64),
-        np.asarray(sampled, dtype=np.float32),
-        ids,
-        logprobs,
-        np.ones(n, dtype=bool),
-        context="Score Centering generation",
-        vocab_size=vocab_size,
-        support_complete=covers_reported_support,
-    )
     result = tokens, sampled, ids, logprobs
     return (*result, support_complete) if return_support_complete else result
 
