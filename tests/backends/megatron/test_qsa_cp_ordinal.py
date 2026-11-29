@@ -2,6 +2,8 @@
 
 """Single-GPU regressions for the exact context-parallel ordinal selector."""
 
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -55,3 +57,26 @@ def test_ordinal_rank_preserves_18_bit_ids_and_refills_ties() -> None:
         expected = torch.full((512,), -1, device="cuda", dtype=torch.int32)
         expected[: len(ids_in_order)] = ids[ids_in_order].int()
         torch.testing.assert_close(result[i::4], expected.expand(rows // 4, -1), rtol=0, atol=0)
+
+
+def test_ordinal_shared_library_respects_build_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from relax.distributed.ray.kernel_cache import compute_build_fingerprint
+    from relax.models.qwen3_8.ops.qsa_cute.ordinal_rank import _rank_library
+
+    # Bypass the per-worker handle cache to exercise the on-disk cache on each load.
+    load = _rank_library.__wrapped__
+    monkeypatch.setenv("RELAX_KERNEL_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("RELAX_KERNEL_CACHE_BUILD_FINGERPRINT", raising=False)
+    monkeypatch.setenv("RELAX_KERNEL_CACHE_BUILD_KEY", "image-a")
+    first = Path(load()._name)
+    original_mtime = first.stat().st_mtime_ns
+
+    monkeypatch.setenv("RELAX_KERNEL_CACHE_BUILD_FINGERPRINT", compute_build_fingerprint())
+    assert Path(load()._name) == first
+    assert first.stat().st_mtime_ns == original_mtime
+
+    monkeypatch.delenv("RELAX_KERNEL_CACHE_BUILD_FINGERPRINT")
+    monkeypatch.setenv("RELAX_KERNEL_CACHE_BUILD_KEY", "image-b")
+    other = Path(load()._name)
+    assert first.is_relative_to(tmp_path) and other.is_relative_to(tmp_path)
+    assert other.parent != first.parent

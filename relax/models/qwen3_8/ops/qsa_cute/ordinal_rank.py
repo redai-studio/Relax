@@ -36,15 +36,19 @@ def encode_score(value):
 
 @lru_cache(maxsize=1)
 def _rank_library() -> ctypes.CDLL:
-    """Build once per toolchain and share the completed library across local
-    workers."""
+    """Load the ranker for this worker's build fingerprint."""
+    from relax.distributed.ray.kernel_cache import compute_build_fingerprint
+
     source = Path(__file__).with_suffix(".cu")
     cuda = Path(os.environ.get("CUDA_HOME") or "/usr/local/cuda")
     nvcc = str(cuda / "bin/nvcc")
     flags = ["-std=c++17", "-O3", "--shared", "-Xcompiler", "-fPIC", "-arch=sm_103", f"-I{cuda}/include/cccl"]
     version = subprocess.check_output([nvcc, "--version"])
     digest = hashlib.sha256(source.read_bytes() + version + repr(flags).encode()).hexdigest()[:24]
-    cache = Path(os.environ.get("RELAX_KERNEL_CACHE_DIR", Path.home() / ".cache" / "relax")) / "qsa-topk"
+    fingerprint = os.environ.get("RELAX_KERNEL_CACHE_BUILD_FINGERPRINT") or compute_build_fingerprint()
+    scope = hashlib.sha256(fingerprint.encode()).hexdigest()
+    cache_root = Path(os.environ.get("RELAX_KERNEL_CACHE_DIR") or Path.home() / ".cache" / "relax")
+    cache = cache_root / "qsa-topk" / scope
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     artifact = cache / f"ordinal-{digest}.so"
     with (cache / f"{digest}.lock").open("a") as lock:
