@@ -735,3 +735,15 @@ def test_first_dummy_fetches_read_only_template_with_the_forward_roles_layout(mo
     assert iterator.get_buffer() == []
     assert [config["batch_index"] for config in configs] == [0, 0, 1]
     assert all(config["document_alignment"] == 128 and config["workspace_tokens"] == 2048 for config in configs)
+
+
+def test_model_parallel_fetch_surfaces_a_peer_rejection_before_retry(monkeypatch):
+    stream = _load_stream_module(monkeypatch)
+    monkeypatch.setattr(stream.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(stream.mpu, "get_tensor_and_context_parallel_group", lambda: None, raising=False)
+    # This rank has valid metadata; its model-parallel peer received a queue rejection.
+    monkeypatch.setattr(stream.dist, "all_reduce", lambda value, **_: value.add_(value.new_tensor([0, 1, 1])))
+    with pytest.raises(RuntimeError, match="model-parallel peer.*ref"):
+        stream._agree_on_fetch(
+            [None, types.SimpleNamespace(size=1)], lambda: pytest.fail("retried rejection"), False, "ref"
+        )

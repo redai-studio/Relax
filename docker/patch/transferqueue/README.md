@@ -11,10 +11,12 @@ this version, applied once with zero fuzz:
 - Reuse one logical insert ID across client socket retries, returning the original
   indices after a lost reply. Reusing an ID with different arguments is rejected.
 - Preserve completed tasks' drain status after partition cleanup, including across
-  checkpoints. Unknown/future partitions and unfinished tasks stay incomplete.
+  checkpoints. Token-budget reads for a completed, retired task return `stream_end`.
+  Unknown/future partitions and unfinished tasks stay incomplete.
 - Return empty metadata immediately for empty token-budget polling requests, so
   the Controller request thread can acknowledge production notifications.
-  Non-polling callers retain their bounded wait.
+  Non-polling callers retain their bounded wait. A rejected sampler request returns an
+  error to its caller while the controller continues processing metadata and notifications.
 
 These incorporate the former source-branch
 `9784ad0-insert-idempotency-drain-terminal.patch` and
@@ -51,7 +53,7 @@ TQ_BUILD_PYTHON=/path/to/build-venv/bin/python \
 
 The environment needs `build`, `setuptools` and `wheel`. The script verifies
 the archive, patch and baseline source hashes, applies the single patch, and builds
-`0.1.10.dev0+relax.9784ad0.lifecycle.ack`. It verifies the wheel RECORD and
+`0.1.10.dev0+relax.9784ad0.lifecycle.ack.2`. It verifies the wheel RECORD and
 packaged source hashes, includes `_relax_build.json`, and emits a build receipt.
 Optional second and third arguments provide the patch and a downloaded archive.
 

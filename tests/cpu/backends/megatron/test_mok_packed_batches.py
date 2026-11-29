@@ -152,7 +152,7 @@ def test_bridge_later_stage_scatter_is_local_to_decoder(family, monkeypatch):
     mask = step._prepare_packed_padding_mask(
         cp_mask, config=model.config, model=model, pg_collection=model.pg_collection
     )
-    assert mask is cp_mask
+    torch.testing.assert_close(mask, cp_mask)
     forward = GPTModel.forward if family == "gpt" else HybridModel.forward
     forward(model, input_ids=ids, position_ids=None, attention_mask=None, padding_mask=mask)
     torch.testing.assert_close(model.decoder.call_args.kwargs["padding_mask"], cp_mask[:, 4:])

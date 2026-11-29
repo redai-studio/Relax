@@ -15,7 +15,7 @@ except ModuleNotFoundError as exc:
         raise
     mpu = None
 
-from relax.utils.data.packing import padded_document_length, vl_cp_padded_lengths
+from relax.utils.data.packing import vl_cp_padded_lengths
 from relax.utils.logging_utils import get_logger
 from relax.utils.reloadable_process_group import ReloadableProcessGroup
 
@@ -596,17 +596,24 @@ def _mok_dynamic_cp_partitions(
             feasible.append(False)
             continue
         physical = vl_cp_padded_lengths(lengths, args, tp, size) if size > 1 else lengths
-        groups = get_seqlen_balanced_partitions(physical, count, equal_size=False)
-        partitions_by_size[size] = groups
-        fits = True
-        for group in groups:
-            rows = sum(physical[i] for i in group) // size
-            if size == 1:
-                rows = padded_document_length(rows, tp * pad_multiplier)
-            if rows > capacity or (len(group) > 1 and rows > budget):
-                fits = False
+        # Padding can change KK's tie breaks in either direction. Try the
+        # physical balance first and retain a previously valid logical balance
+        # if that candidate overflows. Validate both against the actual rows.
+        # CP1 pads the whole subgroup. Round its limits down to integral
+        # tiles before comparing with the sum of the original document lengths.
+        unit = tp * pad_multiplier if size == 1 else 1
+        hard_limit = (capacity // unit) * unit * size
+        packed_limit = (min(budget, capacity) // unit) * unit * size
+        candidates = (physical, lengths) if count > 1 and physical != lengths else (physical,)
+        for weights in candidates:
+            groups = get_seqlen_balanced_partitions(weights, count, equal_size=False)
+            if all(
+                sum(physical[i] for i in group) <= (hard_limit if len(group) == 1 else packed_limit)
+                for group in groups
+            ):
+                partitions_by_size[size] = groups
                 break
-        feasible.append(fits)
+        feasible.append(size in partitions_by_size)
     if mpu.get_data_parallel_world_size(with_context_parallel=False) > 1:
         agreed = torch.tensor(feasible, dtype=torch.int, device=device)
         dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=mpu.get_data_parallel_group(with_context_parallel=False))

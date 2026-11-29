@@ -173,12 +173,12 @@ def test_streaming_forward_preserves_ordinals_and_full_logprobs(monkeypatch, pre
     assert sorted(written) == [(i, [i, i + 0.5]) for i in (3, 4, 8, 9)]
 
 
-def test_mok_cp_reuses_the_physical_partition_that_passed_the_workspace_check(monkeypatch):
+@pytest.mark.parametrize("lengths", [[1282, 258, 130, 130, 1024, 768], [256, 256, 384, 321, 1153, 1536]])
+def test_mok_cp_reuses_the_partition_that_fits_and_restores_response_order(monkeypatch, lengths):
     from relax.backends.megatron import cp_utils
     from relax.utils import device
 
-    lengths = [1282, 258, 130, 130, 1024, 768]
-    padded = [1408, 384, 256, 256, 1024, 768]
+    padded = [(length + 127) // 128 * 128 for length in lengths]
     args = SimpleNamespace(
         sequence_parallel=True,
         moe_megakernel_backend="mok",
@@ -190,9 +190,14 @@ def test_mok_cp_reuses_the_physical_partition_that_passed_the_workspace_check(mo
     monkeypatch.setattr(cp_utils.mpu, "get_context_parallel_world_size", lambda: 4)
     monkeypatch.setattr(cp_utils.mpu, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(cp_utils.mpu, "get_data_parallel_world_size", lambda **_: 1)
+    monkeypatch.setattr(cp_utils.mpu, "get_context_parallel_group", lambda: None)
+    monkeypatch.setattr(cp_utils.mpu, "get_dynamic_data_context_parallel_groups", lambda **_: None)
+    monkeypatch.setattr(cp_utils, "all_gather_with_cp", lambda value, *args, **kwargs: value)
     orders = []
+    responses = [torch.tensor([i, i + 0.5]) for i in range(len(lengths))]
     for step in range(2):
         owners = []
+        batches = []
         for cp_rank in range(4):
             monkeypatch.setattr(cp_utils.mpu, "get_context_parallel_rank", lambda rank=cp_rank: rank)
             batch = dict(total_lengths=lengths.copy(), ids=list(range(len(lengths))), micro_batch_index=step)
@@ -201,9 +206,24 @@ def test_mok_cp_reuses_the_physical_partition_that_passed_the_workspace_check(mo
             assert batch["total_lengths"] == [lengths[i] for i in indices]
             assert sum(padded[i] for i in indices) // (2 * 2) == 512
             owners.append(indices)
+            batches.append(batch)
         assert owners[0] == owners[1] and owners[2] == owners[3]
         order = owners[0] + owners[2]
         assert sorted(order) == list(range(len(lengths)))
-        assert batch["_dcp_partition_order"] == order
+        # Simulate the two gathers; let production code reorder the numbered responses.
+        gathered = [[responses[i] for i in group] for group in owners]
+        monkeypatch.setattr(cp_utils, "_nccl_all_gather_variable_tensors", lambda *_, result=gathered: result)
+        for cp_rank, batch in enumerate(batches):
+            fields = {
+                "dynamic_cp_size": 2,
+                "dynamic_cp_rank": cp_rank % 2,
+                "total_lengths": batch["total_lengths"],
+                "response_lengths": [2] * len(batch["ids"]),
+                "partition_order": batch["_dcp_partition_order"],
+            }
+            merged = cp_utils.dynamic_cp_merge_output(
+                [{"log_probs": gathered[cp_rank], "_dcp_meta": fields}], 4, cp_rank
+            )
+            torch.testing.assert_close(torch.stack(merged[0]["log_probs"]), torch.stack(responses))
         orders.append((owners[0], owners[2]))
     assert orders[1] == orders[0][::-1]

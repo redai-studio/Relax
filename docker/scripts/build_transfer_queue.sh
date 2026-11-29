@@ -7,7 +7,7 @@ if [[ $# -lt 1 || $# -gt 3 ]]; then
     echo "Usage: TQ_BUILD_PYTHON=<isolated-python> $0 OUTPUT_DIR [PATCH_FILE] [SOURCE_ARCHIVE]" >&2
     exit 2
 fi
-tq_patch_sha=baabe0f9a84fee210bcc4da51a844da81e21b4ac555c8da38c1f4646f9662b6d
+tq_patch_sha=45aef1b47eedd42a31ccc8140210b7cecf34c3efd3e2d5ffb8cb31abb3055253
 if [[ "${TQ_PATCH_SHA256:-${tq_patch_sha}}" != "${tq_patch_sha}" ]]; then
     echo "TQ_PATCH_SHA256 does not match the pinned TransferQueue patch" >&2
     exit 2
@@ -19,7 +19,7 @@ tq_out="$("${tq_python}" -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1])
 tq_patch="$("${tq_python}" -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "${tq_patch}")"
 tq_commit=9784ad0d8a5f0db93ff8326379ab2a6d06e640a0
 tq_archive_sha=5da896714784e4f3c03f54ef6454cc9893f6e143d447cf520e0c3bafd17aab31
-tq_version=0.1.10.dev0+relax.9784ad0.lifecycle.ack
+tq_version=0.1.10.dev0+relax.9784ad0.lifecycle.ack.2
 
 "${tq_python}" -c 'import build, setuptools, wheel' || {
     echo "Missing build tooling. Use an isolated build venv; do not install into the training environment." >&2

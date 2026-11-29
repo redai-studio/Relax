@@ -61,11 +61,33 @@ def test_completed_partition_retains_terminal_state_and_rejects_old_insert(contr
     assert not controller.check_stream_drained("train", "unknown-task")
     assert not controller.check_stream_drained("future", "actor")
 
+    def token_poll(queue, partition, task):
+        meta = queue.get_metadata(
+            ["tokens"],
+            partition_id=partition,
+            mode="fetch",
+            task_name=task,
+            token_budget=128,
+            sampling_config={
+                "dp_rank": 0,
+                "dp_size": 1,
+                "batch_index": 1,
+                "task_name": task,
+                "partition_id": partition,
+            },
+        )
+        return meta.extra_info or {}
+
+    assert token_poll(controller, "train", "actor") == {"stream_end": True}
+    assert token_poll(controller, "train", "unfinished") == {}
+    assert token_poll(controller, "future", "actor") == {}
+
     checkpoint = str(tmp_path / "queue.pkl")
     controller.save_checkpoint(checkpoint)
     restored = controller_factory()
     restored.load_checkpoint(checkpoint)
     assert restored.check_stream_drained("train", "actor")
+    assert token_poll(restored, "train", "actor") == {"stream_end": True}
     restored.create_partition("train")
     assert not restored.check_stream_drained("train", "actor")
     with pytest.raises(RuntimeError, match="retired"):
@@ -89,3 +111,30 @@ def test_partially_failed_insert_cannot_allocate_again(controller_factory, monke
     with pytest.raises(RuntimeError, match="retired"):
         _insert(controller, "partial-failure")
     assert controller.partitions["train"].actual_sample_count == 1
+
+
+def test_rejected_token_fetch_replies_and_processes_the_next_insert(controller_factory):
+    from unittest.mock import Mock
+
+    from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType
+
+    controller = controller_factory()
+    controller.create_partition("oversized")
+    controller.sampler = Mock(side_effect=ValueError("Document exceeds the fixed MoK workspace"))
+    fetch = dict(mode="fetch", partition_id="oversized", data_fields=["tokens"], task_name="ref", token_budget=2048)
+    insert = dict(mode="insert", partition_id="healthy", data_fields=["tokens"], batch_size=1, insert_request_id="ok")
+    requests = [
+        [b"client", *ZMQMessage.create(ZMQRequestType.GET_META, "client", body).serialize()]
+        for body in (fetch, insert)
+    ]
+    controller.request_handle_socket = Mock()
+    controller.request_handle_socket.recv_multipart.side_effect = requests
+    with pytest.raises(StopIteration):
+        controller._process_request()
+    replies = [
+        ZMQMessage.deserialize(call.args[0][1:]).body
+        for call in controller.request_handle_socket.send_multipart.call_args_list
+    ]
+    error, success = replies
+    assert error["error_type"] == "ValueError" and "fixed MoK workspace" in error["error"]
+    assert success["metadata"].size == 1

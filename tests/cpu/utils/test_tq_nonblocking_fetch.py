@@ -52,6 +52,7 @@ def test_token_budget_empty_fetch_returns_without_blocking_request_thread(monkey
     monkeypatch.setattr(module, "TQ_CONTROLLER_GET_METADATA_TIMEOUT", 3)
     controller_type = module.TransferQueueController.__ray_metadata__.modified_class
     controller = object.__new__(controller_type)
+    controller._init_lifecycle_state()
     controller.polling_mode = True
     partition = module.DataPartitionStatus("train_0")
     partition.production_completed = state == "drained"

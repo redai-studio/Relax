@@ -112,7 +112,7 @@ def _agree_on_fetch(
     this ``batch_index``. Empty ranks can then re-fetch the same logical request
     and converge.
 
-    The reduction sums ``[has_data, not has_data]`` over TP x CP, plus PP when
+    The reduction sums ``[has_data, not has_data, rejected]`` over TP x CP, plus PP when
     pipeline stages are in lockstep: ``missing == 0`` means everyone holds the
     batch, while ``got == 0`` is a normal empty poll. We intentionally do not
     synchronize the data-parallel group because different DP ranks consume
@@ -124,15 +124,21 @@ def _agree_on_fetch(
     max_retries = Envs.RELAX_FETCH_SPLIT_MAX_RETRIES
 
     for attempt in range(max_retries + 1):
-        has_data = rollout_data[1] is not None and rollout_data[1].size > 0
+        meta = rollout_data[1]
+        rejected = isinstance(meta, RuntimeError)
+        has_data = meta is not None and not rejected and meta.size > 0
         tally = torch.tensor(
-            [1, 0] if has_data else [0, 1],
+            [int(has_data), int(not has_data), int(rejected)],
             dtype=torch.int32,
             device=device_utils.make_current_torch_device(),
         )
         for group in groups:
             dist.all_reduce(tally, op=dist.ReduceOp.SUM, group=group)
-        got, missing = tally.tolist()
+        got, missing, rejected_count = tally.tolist()
+        if rejected_count:
+            if rejected:
+                raise meta
+            raise RuntimeError(f"TransferQueue fetch failed on a model-parallel peer for {context}")
 
         if not missing or not got:
             return rollout_data
@@ -883,17 +889,24 @@ def get_data_from_transfer_queue(
 
     def _fetch_once() -> list:
         """One get_meta (+ get_data) round-trip on this rank."""
-        rollout_data, _ = fetch_data_from_transfer_queue(
-            tq_client=tq_client,
-            data_fields=data_fields,
-            batch_size=batch_size,
-            partition_id=partition_id,
-            task_name=task_name,
-            sampling_config=sampling_config,
-            batch_index=batch_index,
-            token_budget=token_budget,
-            allow_underfill=allow_underfill,
-        )
+        try:
+            rollout_data, _ = fetch_data_from_transfer_queue(
+                tq_client=tq_client,
+                data_fields=data_fields,
+                batch_size=batch_size,
+                partition_id=partition_id,
+                task_name=task_name,
+                sampling_config=sampling_config,
+                batch_index=batch_index,
+                token_budget=token_budget,
+                allow_underfill=allow_underfill,
+            )
+        except RuntimeError as error:
+            if token_budget is None:
+                raise
+            # Carry the queue's rejection through the same TP/CP/PP agreement
+            # as a successful fetch before the reader or its peers raise.
+            return [None, RuntimeError(str(error))]
         return rollout_data
 
     if prefetched_rollout_data is not None:
@@ -1039,6 +1052,8 @@ def get_data_from_transfer_queue(
     indexer_topk_extract_error = rollout_data[3] if has_indexer_topk else None
     rollout_data, batch_meta, mm_spec = rollout_data[0], rollout_data[1], rollout_data[2]
 
+    if isinstance(batch_meta, RuntimeError):
+        raise batch_meta
     if indexer_topk_extract_error is not None:
         raise RuntimeError(f"Unable to transfer rollout indexer replay: {indexer_topk_extract_error}")
 

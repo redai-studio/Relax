@@ -62,18 +62,24 @@ diff --git a/transfer_queue/client.py b/transfer_queue/client.py
      async def async_get_meta(
          self,
          data_fields: list[str],
-@@ -174,6 +174,29 @@
+@@ -174,6 +174,35 @@
              ... ))
              >>> print(batch_meta.is_ready)  # May be False if some samples not ready
          """
 +        # Generate once OUTSIDE the socket retry wrapper. A lost insert reply
 +        # must replay the same allocation, even when retry uses a fresh DEALER.
-+        return await self._async_get_meta_rpc(
++        response = await self._async_get_meta_rpc(
 +            data_fields=data_fields, batch_size=batch_size, partition_id=partition_id,
 +            mode=mode, task_name=task_name, sampling_config=sampling_config,
 +            token_budget=token_budget, is_last=is_last,
 +            insert_request_id=uuid4().hex if mode == "insert" else None,
 +        )
++
++        # An application-level rejection was delivered successfully. Raise it
++        # outside the transport retry wrapper so it is not requested again.
++        if "error" in response:
++            raise RuntimeError(response["error"])
++        return response["metadata"]
 +
 +    @with_controller_socket
 +    async def _async_get_meta_rpc(
@@ -88,11 +94,11 @@ diff --git a/transfer_queue/client.py b/transfer_queue/client.py
 +        is_last: bool = False,
 +        insert_request_id: str | None = None,
 +        socket: zmq.asyncio.Socket | None = None,
-+    ) -> BatchMeta:
++    ) -> dict[str, Any]:
          assert socket is not None
          request_msg = ZMQMessage.create(
              request_type=ZMQRequestType.GET_META,  # type: ignore[arg-type]
-@@ -191,6 +214,7 @@
+@@ -191,6 +220,7 @@
                  # the controller can flag end-of-stream without a preset total. Only
                  # meaningful in mode="insert".
                  "is_last": is_last,
@@ -100,16 +106,16 @@ diff --git a/transfer_queue/client.py b/transfer_queue/client.py
              },
          )
 
-@@ -202,6 +226,8 @@
+@@ -202,7 +232,7 @@
          )
 
          if response_msg.request_type == ZMQRequestType.GET_META_RESPONSE:
-+            if response_msg.body.get("error"):
-+                raise RuntimeError(response_msg.body["error"])
-             return response_msg.body["metadata"]
+-            return response_msg.body["metadata"]
++            return response_msg.body
          else:
              raise RuntimeError(
-@@ -1125,6 +1151,8 @@
+                 f"[{self.client_id}]: Failed to get metadata from controller {self._controller.id}: "
+@@ -1125,6 +1155,8 @@
              )
 
              if response_msg.request_type == ZMQRequestType.KV_RETRIEVE_META_RESPONSE:
@@ -332,7 +338,19 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 
          if mode == "fetch":
              assert task_name is not None
-@@ -1580,10 +1640,12 @@
+@@ -1505,7 +1565,10 @@
+                 # know when the partition is truly done.
+                 start_time = time.time()
+                 while True:
+-                    partition = self._get_partition(partition_id)
++                    with self._lifecycle_lock:
++                        partition = self._get_partition(partition_id)
++                        if partition is None and task_name in self._retired_completed_tasks.get(partition_id, ()):
++                            return BatchMeta.empty({"stream_end": True})
+                     if partition is None:
+                         # Producer hasn't created this partition yet
+                         # (race: consumer called before any insert). Wait.
+@@ -1580,10 +1643,12 @@
                      ):
                          return BatchMeta.empty({"stream_end": True})
 
@@ -349,7 +367,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                      if time.time() - start_time > TQ_CONTROLLER_GET_METADATA_TIMEOUT:
                          return BatchMeta.empty()
                      time.sleep(TQ_CONTROLLER_GET_METADATA_CHECK_INTERVAL)
-@@ -1785,6 +1847,29 @@
+@@ -1785,6 +1850,29 @@
          return batch_meta
 
      def clear_partition(self, partition_id: str, clear_consumption: bool = True):
@@ -379,7 +397,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
          """
          Clear data for a specific partition (delete the whole partition).
 
-@@ -1835,6 +1920,10 @@
+@@ -1835,6 +1923,10 @@
          partition_ids: list[str],
          clear_consumption: bool = True,
      ):
@@ -390,7 +408,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
          """
          Clear meta for individual samples (preserving the partition).
 
-@@ -1887,6 +1976,7 @@
+@@ -1887,6 +1979,7 @@
                  continue
 
              # Clear data from partition
@@ -398,7 +416,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
              partition.clear_data(global_indexes_to_clear, clear_consumption)
 
              # Release the specific indexes from index manager
-@@ -2127,22 +2217,29 @@
+@@ -2127,22 +2220,29 @@
                  with monitor.measure(op_type="GET_META"):
                      params = request_msg.body
 
@@ -425,10 +443,10 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
 +                            insert_request_id=params.get("insert_request_id"),
 +                        )
 +                        response_body = {"metadata": metadata}
-+                    except InsertReplayError as error:
-+                        # Expected admission/replay rejections must not kill
-+                        # the single request-processing thread.
-+                        response_body = {"error": str(error)}
++                    except (ValueError, RuntimeError) as error:
++                        # Invalid requests and rejected sampler layouts are local
++                        # to this caller; the shared controller must keep serving.
++                        response_body = {"error": str(error), "error_type": type(error).__name__}
 
                      response_msg = ZMQMessage.create(
                          request_type=ZMQRequestType.GET_META_RESPONSE,
@@ -439,7 +457,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                      )
 
              elif request_msg.request_type == ZMQRequestType.NOTIFY_DATA_UPDATE:
-@@ -2382,12 +2479,18 @@
+@@ -2382,12 +2482,18 @@
                      partition_id = params["partition_id"]
                      create = params["create"]
 
@@ -460,7 +478,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                      )
 
              elif request_msg.request_type == ZMQRequestType.KV_RETRIEVE_KEYS:
-@@ -2485,17 +2588,21 @@
+@@ -2485,17 +2591,21 @@
              Exception: If serialization or file I/O fails.
          """
          try:
@@ -493,7 +511,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
              with open(path, "wb") as f:
                  pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
              logger.info(f"[{self.controller_id}]: dumped to {path}")
-@@ -2515,16 +2622,24 @@
+@@ -2515,16 +2625,24 @@
              with open(path, "rb") as f:
                  state = pickle.load(f)
 
