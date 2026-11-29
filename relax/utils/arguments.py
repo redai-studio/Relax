@@ -3495,13 +3495,13 @@ def _validate_cpt_args(args) -> None:
     if not is_sft_mode(args) or args.task_type != "causal_lm":
         raise ValueError("--sft-training-mode cpt requires --loss-type sft and --task-type causal_lm.")
     incompatible = {
-        "--label-key": getattr(args, "label_key", None),
-        "--eval-label-key": getattr(args, "eval_label_key", None),
+        "--label-key": args.label_key,
+        "--eval-label-key": args.eval_label_key,
         "--multimodal-keys": getattr(args, "multimodal_keys", None),
         "--conversation-key-map": getattr(args, "conversation_key_map", None),
         "--system-prompt": getattr(args, "system_prompt", None),
-        "--tool-key": getattr(args, "tool_key", None),
-        "--eval-tool-key": getattr(args, "eval_tool_key", None),
+        "--tool-key": args.tool_key,
+        "--eval-tool-key": args.eval_tool_key,
         "--apply-chat-template-kwargs": getattr(args, "apply_chat_template_kwargs", None),
         "--sft-loss-last-turn-only": getattr(args, "sft_loss_last_turn_only", False),
         "--sft-ignore-empty-think": getattr(args, "sft_ignore_empty_think", False),
@@ -3543,16 +3543,16 @@ def _normalize_sft_tq_timeout(args, is_offline: bool) -> None:
 def validate_save_hf_fp8_args(args) -> None:
     """Validate --save-hf-dtype and its FP8 sub-options; fill block-size
     default."""
-    dtype = getattr(args, "save_hf_dtype", "bf16")
+    dtype = args.save_hf_dtype
     if dtype != "fp8":
         return
-    if not getattr(args, "save_hf", None):
+    if not args.save_hf:
         raise ValueError("--save-hf-dtype fp8 requires --save-hf to be set.")
 
     from relax.utils.quant_cast.fp8 import validate_fp8_options
 
-    strategy = getattr(args, "save_hf_fp8_quant_mode", "block")
-    block_size = getattr(args, "save_hf_fp8_block_size", None)
+    strategy = args.save_hf_fp8_quant_mode
+    block_size = args.save_hf_fp8_block_size
     if strategy == "block" and block_size is None:
         block_size = [128, 128]
         args.save_hf_fp8_block_size = block_size
@@ -3562,10 +3562,10 @@ def validate_save_hf_fp8_args(args) -> None:
 def validate_save_hf_post_hook_args(args) -> None:
     """Validate --save-hf-post-hook-path resolves and is paired with --save-
     hf."""
-    hook_path = getattr(args, "save_hf_post_hook_path", None)
+    hook_path = args.save_hf_post_hook_path
     if not hook_path:
         return
-    if not getattr(args, "save_hf", None):
+    if not args.save_hf:
         raise ValueError("--save-hf-post-hook-path requires --save-hf to be set.")
 
     from relax.utils.misc import load_function
@@ -4675,7 +4675,7 @@ def relax_validate_args(args):
         enabled = [name for name, is_enabled in incompatible.items() if is_enabled]
         if enabled:
             raise ValueError(f"--task-type seq_cls does not support: {', '.join(enabled)}.")
-    elif getattr(args, "num_labels", None) is not None:
+    elif args.num_labels is not None:
         raise ValueError("--num-labels is only meaningful under --task-type seq_cls.")
 
     # `use_critic` is set by validate_algorithm_args for RL; offline training has no critic.
