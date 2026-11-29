@@ -24,11 +24,7 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
     ):
         unsupported.append("requires the model visual width and R4 embeddings without DeepStack")
     asynchronous = getattr(args, "fully_async", False) or getattr(args, "hybrid", False)
-    if (
-        is_offline
-        or getattr(args, "train_backend", None) != "megatron"
-        or not (getattr(args, "colocate", False) or asynchronous)
-    ):
+    if is_offline or getattr(args, "train_backend", None) != "megatron" or not (args.colocate or asynchronous):
         unsupported.append("requires online Megatron training")
     if asynchronous and (
         getattr(args, "pipeline_model_parallel_size", 1) != 1

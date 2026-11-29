@@ -3235,7 +3235,7 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     if not skip_sglang:
         sglang_validate_args(args)
 
-    if getattr(args, "colocate_expert_weight_routing", False) and (
+    if args.colocate_expert_weight_routing and (
         args.train_backend != "megatron" or not args.colocate or args.megatron_to_hf_mode != "bridge"
     ):
         raise ValueError("--colocate-expert-weight-routing requires colocated Megatron Bridge training")
@@ -3667,7 +3667,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
             f"--advantage-estimator {estimator} supports synchronous colocate training only; "
             "--fully-async and --hybrid are not supported because normalization requires a closed global batch."
         )
-    if not getattr(args, "colocate", False):
+    if not args.colocate:
         raise ValueError(f"--advantage-estimator {estimator} currently requires --colocate.")
     if getattr(args, "context_parallel_size", 1) != 1:
         raise ValueError(f"--advantage-estimator {estimator} currently requires --context-parallel-size 1.")

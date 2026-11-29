@@ -182,6 +182,7 @@ def _opd_args() -> SimpleNamespace:
         genrm_engine_config=None,
         genrm_sampling_config=None,
         colocate=False,
+        colocate_expert_weight_routing=False,
         hybrid=False,
         fully_async=False,
         sft_chunked_logits=False,
