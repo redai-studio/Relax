@@ -1,29 +1,12 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Qwen3.8 Flash Next multimodal/text SFT, 50 updates on Blackwell, TP2/PP2/CP1/EP8.
-# Set MODEL_DIR, DATA_DIR, SAVE_DIR, MEGATRON and RAY_JOBS_ADDRESS. Example:
-#   ./run-qwen38-qsa-sft-dp-comparison-50step-blackwell.sh --dp-mode mfsdp --modality multimodal
-# Run again with --dp-mode ddp for the matched control. Default: 8 nodes of 8 GPUs.
+# Qwen3.8 Flash Next SFT with Megatron FSDP on exactly 32 Blackwell GPUs (4 nodes x 8 GPUs).
+# Uses TP2/PP2/CP1/EP8 and runs 50 updates by default.
+# Export MODEL_DIR, DATA_DIR, SAVE_DIR, MEGATRON and RAY_JOBS_ADDRESS before running.
+# For text-only data, set QWEN38_SFT_MODALITY=text. The default is multimodal.
+# From the repository root, run
+#   bash examples/models/qwen3.8-flash-next/scripts/run-qwen38-qsa-sft-dp-comparison-50step-blackwell.sh
 set -eo pipefail
-
-if [[ "${1:-}" != --dp-mode || ( "${2:-}" != mfsdp && "${2:-}" != ddp ) ]]; then
-    printf 'Usage: %s --dp-mode {mfsdp|ddp} --modality {text|multimodal} [training arguments...]\n' "${0##*/}" >&2
-    exit 2
-fi
-dp_mode=$2
-shift 2
-if [[ "${1:-}" != --modality || ( "${2:-}" != text && "${2:-}" != multimodal ) ]]; then
-    printf 'Expected --modality text or --modality multimodal\n' >&2
-    exit 2
-fi
-modality=$2
-shift 2
-nodes=${ACTOR_NUM_NODES:-8}
-if [[ ! "$nodes" =~ ^[1-9][0-9]*$ ]] || (( nodes % 2 != 0 )); then
-    echo "ACTOR_NUM_NODES must be a positive even number for PP2/EP8" >&2
-    exit 2
-fi
-gpus=$((8 * nodes))
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../../.." && pwd)"
@@ -35,9 +18,13 @@ source "${RELAX_ROOT}/scripts/models/qwen38-flash-next.sh"
 : "${MEGATRON:?Set MEGATRON to the compatible Megatron-LM checkout}"
 # The patched Megatron checkout provides Bridge. HybridEP comes from the image.
 : "${RELAX_HYBRID_EP_COMMIT:?Use the unified Blackwell image with HybridEP installed}"
+case "${QWEN38_SFT_MODALITY:-multimodal}" in
+    text|multimodal) ;;
+    *) echo "QWEN38_SFT_MODALITY must be text or multimodal" >&2; exit 2 ;;
+esac
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
-export EXP_NAME="${EXP_NAME:-qwen38-qsa-${modality}-${dp_mode}-50step-${gpus}xgpu-blackwell}"
+export EXP_NAME="${EXP_NAME:-qwen38-qsa-mfsdp-32xgpu-blackwell}"
 export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-qsa}"
 # Preserve this recipe's setting when ray-job.sh resets the generic variable.
 export QWEN38_CUDA_DEVICE_MAX_CONNECTIONS="${QWEN38_CUDA_DEVICE_MAX_CONNECTIONS:-32}"
@@ -47,18 +34,9 @@ export SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}-$$}"
 # Use an exclusive Ray cluster; the operator must prevent concurrent training.
 if [[ "${DRY_RUN:-0}" != 1 && -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     : "${RAY_JOBS_ADDRESS:?Set RAY_JOBS_ADDRESS to the Ray Jobs HTTP endpoint}"
-    exec bash "${RELAX}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" --dp-mode "${dp_mode}" --modality "${modality}" "$@"
+    exec bash "${RELAX}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
 fi
 
-MODALITY_ENV=()
-MODALITY_ARGS=()
-if [[ "${modality}" == multimodal ]]; then
-    MODALITY_ENV=(RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS=1)
-    MODALITY_ARGS=(
-        --multimodal-keys '{"image":"images"}'
-        --image-max-token-num 128
-    )
-fi
 ENV_ARGS=(
     CLEARML_OFFLINE_MODE=0
     HF_HUB_OFFLINE=1
@@ -109,6 +87,7 @@ ENV_ARGS=(
     "RELAX_AUTOTUNE_LOG_DIR=${RELAX_AUTOTUNE_LOG_DIR-${SAVE_DIR}/autotune}"
     RELAX_QWEN38_HC_FUSED_MIX=1
     RELAX_SFT_SELECTIVE_LOGITS=1
+    RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS=1
     RELAX_QWEN38_QSA_TP_SELECTOR=1
     RELAX_QWEN38_QSA_FUSED_SELECTOR=0
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS=4
@@ -125,7 +104,6 @@ ENV_ARGS=(
     RELAX_SFT_MTP_ACCEPTANCE_METRICS=0
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K=32
     RELAX_QWEN38_QSA_SELECTOR_COMPILE=1
-    "${MODALITY_ENV[@]}"
     "LD_PRELOAD=${LD_PRELOAD:-}"
     RELAX_PROPAGATE_ENV_VARS=QWEN38_WORKSPACE,SAVE_DIR,RELAX_PROFILE_DIR,TENSORBOARD_DIR,CLEARML_CACHE_DIR,CLEARML_OFFLINE_MODE,PYTHONDONTWRITEBYTECODE,RELAX_HYBRID_EP_COMMIT,LD_LIBRARY_PATH,LD_PRELOAD,NVLINK_DOMAIN_SIZE,USE_MNNVL,CUDA_DEVICE_MAX_CONNECTIONS,RELAX_SKIP_NONFINITE_GRAD
     "NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM=${NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM:-0}"
@@ -178,24 +156,16 @@ PARALLEL_ARGS=(
     --no-offload-train
 )
 
-# Match FP32 local accumulation and BF16 gradient communication in both backends.
-if [[ "${dp_mode}" == mfsdp ]]; then
-    DP_ARGS=(
-        --use-megatron-fsdp
-        --data-parallel-sharding-strategy optim_grads_params
-        --megatron-fsdp-main-grads-dtype fp32
-        --megatron-fsdp-grad-comm-dtype bf16
-        --accumulate-allreduce-grads-in-fp32
-        --ckpt-format fsdp_dtensor
-    )
-else
-    DP_ARGS=(
-        --grad-reduce-in-bf16
-        --ddp-param-name-patterns-for-fp32-local-accumulation all
-        --main-grads-dtype fp32
-        --ckpt-format torch_dist
-    )
-fi
+MFSDP_ARGS=(
+    # The sharded recipe fuses expert wgrad only; dense/head grads use native hooks.
+    --no-gradient-accumulation-fusion
+    --use-megatron-fsdp
+    --data-parallel-sharding-strategy optim_grads_params
+    --megatron-fsdp-main-grads-dtype fp32
+    --megatron-fsdp-grad-comm-dtype bf16
+    --accumulate-allreduce-grads-in-fp32
+    --ckpt-format fsdp_dtensor
+)
 
 CKPT_ARGS=(
     --hf-checkpoint "${MODEL_DIR}"
@@ -216,7 +186,6 @@ SFT_ARGS=(
     --tool-key tools
     --apply-chat-template
     --apply-chat-template-kwargs '{"add_generation_prompt":false,"preserve_thinking":true}'
-    "${MODALITY_ARGS[@]}"
     --sft-invalid-multimodal-strategy skip
     --sft-oversize-strategy skip
     --calculate-per-token-loss
@@ -240,6 +209,14 @@ SFT_ARGS=(
     --mtp-detach-paths none
     --eval-interval "${EVAL_INTERVAL:-100}"
 )
+
+if [[ "${QWEN38_SFT_MODALITY:-multimodal}" == multimodal ]]; then
+    SFT_ARGS+=(
+        --multimodal-keys '{"image":"images"}'
+        --image-max-token-num 128
+    )
+fi
+
 OPTIMIZER_ARGS=(
     --optimizer adam
     --lr 2e-5
@@ -265,7 +242,6 @@ MISC_ARGS=(
     --hidden-dropout 0.0
     --attention-softmax-in-fp32
     --attention-backend flash
-    --no-gradient-accumulation-fusion
     --train-env-vars "${TRAIN_WORKER_ENV_JSON}"
     --moe-flex-dispatcher-num-sms 80
     --moe-hybridep-pad-variable-tokens
@@ -285,15 +261,14 @@ METRICS_ARGS=(
 )
 
 TRAIN_ARGS=(
-    --resource "$(printf '{"sft":[1,0],"actor":[1,%d]}' "${gpus}")"
-    --actor-num-nodes "${nodes}"
+    --resource '{"sft":[1,0],"actor":[1,32]}'
+    --actor-num-nodes 4
     --actor-num-gpus-per-node 8
     --sft-max-in-flight-steps 4
     --num-data-storage-units 2
     "${MODEL_ARGS[@]}"
     "${CKPT_ARGS[@]}"
-    "${DP_ARGS[@]}"
-    --max-global-restart 0
+    "${MFSDP_ARGS[@]}"
     "${SFT_ARGS[@]}"
     "${PARALLEL_ARGS[@]}"
     "${OPTIMIZER_ARGS[@]}"
@@ -306,7 +281,6 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
     python3 - "${TRAIN_ARGS[@]}" <<'PYARGS'
 import json
 import sys
-
 print(json.dumps(sys.argv[1:], indent=2))
 PYARGS
     exit 0
@@ -314,8 +288,7 @@ fi
 
 cd "${RELAX}"
 mkdir -p "${SAVE_DIR}/logs"
-ray job submit ${RAY_NO_WAIT:+--no-wait} \
-    --address="${RAY_JOBS_ADDRESS}" \
+ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOBS_ADDRESS}" \
     --submission-id "${SUBMISSION_ID}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
