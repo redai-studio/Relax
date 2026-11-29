@@ -76,6 +76,7 @@ from .conditional_branch_sync import disable_frozen_conditional_branch_sync
 from .data import ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY, DataIterator, get_batch
 from .loss import loss_function, normalize_reduced_loss_metrics
 from .model_provider import (
+    get_bridge_distributed_model,
     get_model_provider_func,
     validate_mtp_only_trainable_params,
     wrap_model_provider_with_freeze,
@@ -563,11 +564,14 @@ def setup_model_and_optimizer(
     assert args.load is not None or args.pretrained_checkpoint is not None
     skip_nonfinite = configure_nonfinite_guard(args)
 
-    model = get_model(
-        wrap_model_provider_with_freeze(get_model_provider_func(args, role), args),
-        ModelType.encoder_or_decoder,
-        wrap_with_ddp=role in ["actor", "critic"],
-    )
+    if getattr(args, "use_megatron_fsdp", False):
+        model = get_bridge_distributed_model(args, role, wrap_with_ddp=role in ["actor", "critic"])
+    else:
+        model = get_model(
+            wrap_model_provider_with_freeze(get_model_provider_func(args, role), args),
+            ModelType.encoder_or_decoder,
+            wrap_with_ddp=role in ["actor", "critic"],
+        )
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
     validate_mtp_only_trainable_params(args, model)
     _configure_chunked_head_grad_sync(args, model)
@@ -914,7 +918,7 @@ def force_param_sync(model_chunks: Sequence[DDP]) -> None:
     """Synchronize distributed-optimizer parameters without changing hook
     state."""
     for model_chunk in model_chunks:
-        assert isinstance(model_chunk, DDP)
+        assert isinstance(model_chunk, DDP) or getattr(model_chunk.ddp_config, "use_megatron_fsdp", False)
         model_chunk.start_param_sync(force_sync=True)
 
 
@@ -1868,12 +1872,16 @@ def train(
     # train() is invoked once per rollout in Relax (vs. once per run upstream),
     # so guard the sync-func setup to be idempotent — re-assigning would trip
     # Megatron's "no_sync_func must be None" assert on rollout 1+.
+    ddp_config = getattr(model[0], "ddp_config", None)
+    overlap_grad_reduce = getattr(ddp_config, "overlap_grad_reduce", args.overlap_grad_reduce)
     handles_grad_sync = isinstance(model[0], DDP) or getattr(args, "use_megatron_fsdp", False)
-    if handles_grad_sync and args.overlap_grad_reduce and config.no_sync_func is None:
+    if handles_grad_sync and overlap_grad_reduce and config.no_sync_func is None:
         config.no_sync_func = [model_chunk.no_sync for model_chunk in model]
         if len(model) == 1:
             config.no_sync_func = config.no_sync_func[0]
-        if args.align_grad_reduce:
+        # FSDP needs no_sync to exit BEFORE the last backward to launch DP-Outer reduction;
+        # its start_grad_sync() cannot launch that reduction afterward with overlap enabled.
+        if args.align_grad_reduce and not getattr(ddp_config, "use_megatron_fsdp", False):
             config.grad_sync_func = [model_chunk.start_grad_sync for model_chunk in model]
             if len(model) == 1:
                 config.grad_sync_func = config.grad_sync_func[0]
