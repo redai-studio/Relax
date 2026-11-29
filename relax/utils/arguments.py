@@ -744,7 +744,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--qwen38-sft-mok-packing",
                 action="store_true",
-                help="Use 32-row MoK MXFP8 tiles per CP shard for the Qwen3.8 colocated SFT recipes.",
+                help="Use the patched Qwen3.8 Megatron Bridge layout with 32-row MoK MXFP8 tiles per CP shard.",
             )
             parser.add_argument(
                 "--sft-packing-strategy",
@@ -4184,6 +4184,11 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
 
 
 def relax_validate_args(args):
+    if getattr(args, "qwen38_sft_mok_packing", False) and (
+        args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or args.custom_model_provider_path
+    ):
+        raise ValueError("--qwen38-sft-mok-packing requires the built-in patched Qwen3.8 Megatron Bridge provider")
+
     # Backward compatibility: old scripts may pass --enable-gloo-process-groups
     if not hasattr(args, "use_gloo_process_groups"):
         args.use_gloo_process_groups = getattr(args, "enable_gloo_process_groups", False)

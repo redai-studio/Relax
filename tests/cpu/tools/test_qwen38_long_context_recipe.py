@@ -46,6 +46,24 @@ def option(argv, name):
     return argv[len(argv) - 1 - argv[::-1].index(name) + 1]
 
 
+def parse_recipe_args(monkeypatch, payload):
+    # Parse actual emitted arguments. Only HF files and the GPU architecture
+    # query are bypassed: no weights, CUDA context, or cluster is needed.
+    pytest.importorskip("megatron.training.arguments")
+    import sys
+    from unittest.mock import patch
+
+    from relax.utils.arguments import parse_args
+
+    for key, value in payload["runtime_env"]["env_vars"].items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        sys, "argv", ["recipe-test", *payload["argv"][3:], "--skip-hf-validate", "--disable-s3-model-download"]
+    )
+    with patch("megatron.training.arguments.get_device_arch_version", return_value=10):
+        return parse_args()
+
+
 @pytest.mark.parametrize(
     "context,seq,cp,budget,mode",
     [
@@ -68,21 +86,9 @@ def test_recipe_cli_and_real_parser(tmp_path, monkeypatch, context, seq, cp, bud
     assert env["QWEN38_PLE_INPUT_HALO_TRANSPORT"] == mode
     assert json.loads(option(argv, "--train-env-vars"))["QWEN38_PLE_INPUT_HALO_TRANSPORT"] == mode
     assert not (tmp_path / "save").exists()
-    # Parse actual emitted arguments. Only HF files and the GPU architecture
-    # query are bypassed: no weights, CUDA context, or cluster is needed.
-    pytest.importorskip("megatron.training.arguments")
-    import sys
-    from unittest.mock import patch
-
     import torch
 
-    from relax.utils.arguments import parse_args
-
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    monkeypatch.setattr(sys, "argv", ["recipe-test", *argv[3:], "--skip-hf-validate", "--disable-s3-model-download"])
-    with patch("megatron.training.arguments.get_device_arch_version", return_value=10):
-        args = parse_args()
+    args = parse_recipe_args(monkeypatch, payload)
     assert (args.seq_length, args.context_parallel_size, args.pipeline_model_parallel_size) == (seq, cp, 2)
     assert (args.tensor_model_parallel_size, args.expert_model_parallel_size, args.global_batch_size) == (1, 8, 32)
     assert args.num_layers == 48 and args.mtp_num_layers == 1
@@ -246,26 +252,30 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path):
 
 
 @pytest.mark.parametrize("recipe,cp", [("128k-text", 4), ("128k-mm", 4), ("256k", 8), ("512k", 16), ("1m", 32)])
-def test_qwen38_ordinal_sft_recipes(tmp_path, recipe, cp):
+def test_qwen38_ordinal_sft_recipes(tmp_path, monkeypatch, recipe, cp):
     scripts = ROOT / "examples/models/qwen3.8-flash-next/scripts"
     result = run_recipe(tmp_path, script=scripts / "run-qwen38-sft-ordinal.sh", extra=[recipe], NUM_STEPS="30")
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     argv = payload["argv"]
-    assert "--qwen38-sft-mok-packing" in argv
-    assert option(argv, "--tensor-model-parallel-size") == option(argv, "--pipeline-model-parallel-size") == "1"
-    assert option(argv, "--context-parallel-size") == str(cp)
-    assert option(argv, "--seq-length") == str(cp * 32768)
-    assert option(argv, "--global-batch-size") == ("512" if cp == 4 else "32")
-    assert option(argv, "--num-rollout") == "30"
-    assert option(argv, "--optimizer") == "muon" and option(argv, "--fp8-recipe") == "mxfp8"
-    assert option(argv, "--moe-megakernel-backend") == "mok"
-    assert ("--vision-dp-when-tp" in argv) == (recipe == "256k")
-    assert (option(argv, "--multimodal-keys") == "null") == (recipe == "128k-text")
-    assert json.loads(option(argv, "--moe-megakernel-backend-config"))["fixed_num_local_tokens"] == 32768
     for env in [payload["runtime_env"]["env_vars"], json.loads(option(argv, "--train-env-vars"))]:
         assert env["RELAX_QSA_EXACT_FRESH_MODE"] == "ordinal-full"
         assert env["RELAX_QWEN38_QSA_SELECTOR_BACKEND"] == "dosa"
+    args = parse_recipe_args(monkeypatch, payload)
+    assert args.qwen38_sft_mok_packing and args.colocate and args.loss_type == "sft"
+    assert (args.tensor_model_parallel_size, args.pipeline_model_parallel_size, args.context_parallel_size) == (
+        1,
+        1,
+        cp,
+    )
+    assert args.seq_length == cp * 32768 and args.global_batch_size == (512 if cp == 4 else 32)
+    assert args.num_rollout == 30 and args.mtp_num_layers == 1
+    assert args.optimizer == "muon" and args.use_layer_wise_distributed_optimizer
+    assert args.moe_megakernel_backend == "mok" and args.fp8_recipe == "mxfp8"
+    assert args.moe_megakernel_backend_config["fixed_num_local_tokens"] == 32768
+    assert args.max_tokens_per_gpu == (16384 if recipe == "1m" else 32768)
+    assert args.vision_dp_when_tp == (recipe == "256k")
+    assert args.multimodal_keys == (None if recipe == "128k-text" else {"image": "images"})
 
 
 def test_original_qwen38_sft_launcher_keeps_existing_packing(tmp_path):

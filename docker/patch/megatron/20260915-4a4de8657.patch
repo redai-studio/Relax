@@ -9744,7 +9744,7 @@ diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimi
              for bucket_group in (
                  model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-index cfbaefe..4c50705 100644
+index cfbaefe..6ff4b9c 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
 @@ -151,6 +151,17 @@ def _split_if_full_sequence(
@@ -9765,7 +9765,16 @@ index cfbaefe..4c50705 100644
  def _is_packed_input_pre_sharded(
      input_ids: torch.Tensor | None,
      packed_seq_params: PackedSeqParams | None,
-@@ -644,7 +655,9 @@ class Qwen3VLModel(MegatronModule):
+@@ -291,6 +302,8 @@ class Qwen3VLModel(MegatronModule):
+             will live on only a subset of the pipeline stages (specifically, every stage after the first one).
+     """
+
++    supports_qwen38_sft_mok_packing = True
++
+     def __init__(
+         self,
+         language_transformer_config: Qwen3VLTransformerConfig,
+@@ -644,7 +657,9 @@ class Qwen3VLModel(MegatronModule):
              and input_ids.dim() == 2
              and (input_ids.size(0) > 1 or (attention_mask is not None and position_ids is None))
          )
@@ -9776,7 +9785,7 @@ index cfbaefe..4c50705 100644
              input_ids,
              packed_seq_params,
              cp_size=cp_size,
-@@ -825,12 +838,9 @@ class Qwen3VLModel(MegatronModule):
+@@ -825,12 +840,9 @@ class Qwen3VLModel(MegatronModule):
                  if legacy_packed_bshd:
                      if attention_mask is None:
                          attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
@@ -9792,7 +9801,7 @@ index cfbaefe..4c50705 100644
                      _, _, vision_mask_thd = reorganize_inputs(
                          input_ids=lm_input_ids,
                          pixel_values=pixel_values,
-@@ -854,6 +864,7 @@ class Qwen3VLModel(MegatronModule):
+@@ -854,6 +866,7 @@ class Qwen3VLModel(MegatronModule):
                                  attention_mask,
                                  pre_process=True,
                                  pg_collection=self.pg_collection,
@@ -9800,7 +9809,7 @@ index cfbaefe..4c50705 100644
                              )[0]
                              new_deepstack_feature_lists.append(tmp_embeddings_thd[vision_mask_thd].contiguous())
                          deepstack_feature_lists = new_deepstack_feature_lists
-@@ -865,6 +876,7 @@ class Qwen3VLModel(MegatronModule):
+@@ -865,6 +878,7 @@ class Qwen3VLModel(MegatronModule):
                              attention_mask,
                              pre_process=True,
                              pg_collection=self.pg_collection,
@@ -9808,7 +9817,7 @@ index cfbaefe..4c50705 100644
                          )[0]
                          .transpose(0, 1)
                          .contiguous()
-@@ -908,12 +920,9 @@ class Qwen3VLModel(MegatronModule):
+@@ -908,12 +922,9 @@ class Qwen3VLModel(MegatronModule):
              if legacy_packed_bshd:
                  if attention_mask is None:
                      attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
@@ -9824,7 +9833,7 @@ index cfbaefe..4c50705 100644
              elif packed_cp_index is not None:
                  lm_input_ids = _select_sequence(input_ids, packed_cp_index, seq_dim=1)
 
-@@ -969,6 +978,7 @@ class Qwen3VLModel(MegatronModule):
+@@ -969,6 +980,7 @@ class Qwen3VLModel(MegatronModule):
                          attention_mask,
                          pre_process=True,
                          pg_collection=self.pg_collection,

@@ -15,7 +15,7 @@ except ModuleNotFoundError as exc:
         raise
     mpu = None
 
-from relax.utils.data.packing import vl_cp_document_alignment
+from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
 from relax.utils.logging_utils import get_logger
 from relax.utils.reloadable_process_group import ReloadableProcessGroup
 
@@ -143,7 +143,7 @@ def maybe_padded_total_lengths(
         return None
     tp_size = mpu.get_tensor_model_parallel_world_size()
     align = vl_cp_document_alignment(args, tp_size, cp_size)
-    return [(t + align - 1) // align * align for t in total_lengths]
+    return [padded_document_length(t, align) for t in total_lengths]
 
 
 def get_logits_and_tokens_offset_with_cp(

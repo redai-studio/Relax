@@ -11,6 +11,10 @@ def vl_cp_document_alignment(args: Namespace | None, tp_size: int, cp_size: int)
     return tp_size * cp_size * local_rows
 
 
+def padded_document_length(length: int, alignment: int) -> int:
+    return (length + alignment - 1) // alignment * alignment
+
+
 def get_binpack_partitions(total_lengths: list[int], max_tokens_per_gpu: int) -> list[list[int]]:
     """Worst-fit-decreasing bin packing, matching ms-swift's
     ``packing_strategy="binpack"``.

@@ -20,7 +20,7 @@ from relax.engine.sft.runtime import is_embedding_sft_mode, is_preference_mode, 
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
 from relax.utils.data.data import get_minimum_num_micro_batch_size
-from relax.utils.data.packing import get_binpack_partitions, vl_cp_document_alignment
+from relax.utils.data.packing import get_binpack_partitions, padded_document_length, vl_cp_document_alignment
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -583,7 +583,7 @@ def get_batch(
             device = batch_device
 
             seqlens = [t.size(0) for t in tokens]
-            seqlens_padded = [(s + align_size - 1) // align_size * align_size for s in seqlens]
+            seqlens_padded = [padded_document_length(s, align_size) for s in seqlens]
             cu_seqlens_padded = torch.zeros(len(tokens) + 1, dtype=torch.int32, device=device)
             cu_seqlens_padded[1:] = torch.cumsum(torch.tensor(seqlens_padded, dtype=torch.int32, device=device), dim=0)
             max_seqlen_padded = max(seqlens_padded)
@@ -1443,7 +1443,7 @@ def get_data_iterator(
         )
         if args.qkv_format == "thd" and cp_size > 1 and needs_unsplit_input:
             alignment = vl_cp_document_alignment(args, mpu.get_tensor_model_parallel_world_size(), cp_size)
-            samples = [(length + alignment - 1) // alignment * alignment for length in samples]
+            samples = [padded_document_length(length, alignment) for length in samples]
         num_microbatches = []
         step_offsets = np.cumsum([0, *step_local_sample_counts]).tolist()
         for i in range(num_steps_per_rollout):

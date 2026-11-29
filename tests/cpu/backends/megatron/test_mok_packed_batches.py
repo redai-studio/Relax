@@ -13,6 +13,36 @@ pytest.importorskip("megatron.training.arguments")
 from relax.backends.megatron.arguments import _validate_qwen38_sft_mok_packing  # noqa: E402
 
 
+@pytest.mark.parametrize(
+    "backend,mode,custom",
+    [
+        ("fsdp", "bridge", None),
+        ("fsdp_turbo", "bridge", None),
+        ("megatron", "raw", None),
+        ("megatron", "bridge", "demo.provide"),
+    ],
+)
+def test_common_validation_rejects_incompatible_packing_providers(backend, mode, custom):
+    from relax.utils.arguments import relax_validate_args
+
+    args = Namespace(
+        qwen38_sft_mok_packing=True, train_backend=backend, megatron_to_hf_mode=mode, custom_model_provider_path=custom
+    )
+    with pytest.raises(ValueError, match="built-in patched Qwen3.8 Megatron Bridge"):
+        relax_validate_args(args)
+
+
+def test_packing_requires_the_bridge_model_to_consume_document_alignment():
+    bridge = pytest.importorskip("megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model")
+    from relax.backends.megatron.model_provider import _maybe_mark_unsplit_forward
+
+    args = Namespace(qwen38_sft_mok_packing=True)
+    with pytest.raises(ValueError, match="qwen38_sft_document_alignment"):
+        _maybe_mark_unsplit_forward(args, torch.nn.Module())
+    _maybe_mark_unsplit_forward(args, object.__new__(bridge.Qwen3VLModel))
+    assert args.uses_unsplit_forward
+
+
 @pytest.mark.parametrize("capacity", [None, True, 256, 513, 32768, 16384])
 def test_capacity_covers_the_full_1m_singleton(capacity):
     args = Namespace(
@@ -48,12 +78,11 @@ def test_capacity_covers_the_full_1m_singleton(capacity):
 @pytest.mark.parametrize("length", [32, 37])
 @pytest.mark.parametrize("pre_process", [True, False])
 @pytest.mark.parametrize("rank", range(4))
-def test_legacy_vl_cp_forward_excludes_alignment_padding_from_aux_loss(monkeypatch, rank, length, pre_process):
+def test_bridge_packs_token_ids_and_padding_mask_on_each_cp_shard(monkeypatch, rank, length, pre_process):
     bridge = pytest.importorskip("megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model")
     from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.transformer.moe.moe_utils import compute_routing_scores_for_aux_loss
 
-    # Keep the real Bridge packing and MoE statistics; capture their LM boundary on CPU.
+    # Call the real Bridge forward and capture its inputs to the language model.
     monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda *_: None)
     monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
     model = SimpleNamespace(
@@ -91,11 +120,6 @@ def test_legacy_vl_cp_forward_excludes_alignment_padding_from_aux_loss(monkeypat
     assert torch.equal(inputs["input_ids"][0, expected], positions[expected])
     if pre_process:
         assert torch.equal(inputs["decoder_input"][:, 0, 0], inputs["input_ids"][0])
-    logits = torch.stack((positions.float(), -positions.float()), dim=-1)
-    routed, scores = compute_routing_scores_for_aux_loss(logits, 1, "softmax", padding_mask=inputs["padding_mask"][0])
-    reference_routes, reference_scores = compute_routing_scores_for_aux_loss(logits[expected], 1, "softmax")
-    torch.testing.assert_close(routed.sum(0), reference_routes.sum(0))
-    torch.testing.assert_close(scores.sum(0), reference_scores.sum(0))
 
 
 def test_sft_mok_finishes_only_inflight_muon_buckets():

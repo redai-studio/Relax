@@ -1,19 +1,22 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Single-GPU regressions for the exact context-parallel ordinal selector."""
+"""Exact CP selection on SM103 and native ranker compilation."""
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
 import torch
 
 
-pytestmark = pytest.mark.skipif(
+requires_sm103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="The ordinal-full QSA fast path requires one SM103 GPU",
 )
 
 
+@requires_sm103
 @pytest.mark.parametrize(
     ("cp_size", "rank", "rows"),
     [(4, 1, 1024), (8, 0, 2048), (16, 7, 2048), (32, 15, 514), (4, 0, 8194)],
@@ -38,6 +41,7 @@ def test_cp_ordinal_matches_ordered_radix(cp_size: int, rank: int, rows: int) ->
         torch.testing.assert_close(result[part], expected, rtol=0, atol=0)
 
 
+@requires_sm103
 def test_ordinal_rank_preserves_18_bit_ids_and_refills_ties() -> None:
     from relax.models.qwen3_8.ops.qsa_cute.ordinal_rank import OrdinalOrder
 
@@ -59,24 +63,55 @@ def test_ordinal_rank_preserves_18_bit_ids_and_refills_ties() -> None:
         torch.testing.assert_close(result[i::4], expected.expand(rows // 4, -1), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("blocks", [32767, 32768, 32769, 1 << 18])
+def test_long_document_batches_bound_score_and_overflow_workspace(blocks):
+    pytest.importorskip("triton")
+    from relax.models.qwen3_8.ops.qsa_cute.cp_ordinal import _batches
+
+    # CP0's last zigzag segment sees the full document. Both buffers live
+    # together: one FP32 score and four int32 overflow entries per matrix cell.
+    cp = 32 if blocks == 1 << 18 else 4
+    rows = 4 * blocks // cp
+    rows -= rows % 2
+    batches = _batches(rows, blocks, cp_rank=0, cp_size=cp)
+    assert batches[-1].end == rows
+    assert all(b.rows > 0 and b.rows * b.padded_blocks * 20 <= 5 * (1 << 29) for b in batches)
+
+
 def test_ordinal_shared_library_respects_build_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("triton")
+    nvcc = Path(os.environ.get("CUDA_HOME") or "/usr/local/cuda") / "bin/nvcc"
+    if not os.access(nvcc, os.X_OK):
+        pytest.skip("nvcc is required to build the ordinal ranker")
+    targets = subprocess.run([str(nvcc), "--list-gpu-code"], capture_output=True, text=True)
+    if targets.returncode or "sm_103" not in targets.stdout.split():
+        pytest.skip("the installed CUDA toolkit cannot compile for SM103")
+
     from relax.distributed.ray.kernel_cache import compute_build_fingerprint
     from relax.models.qwen3_8.ops.qsa_cute.ordinal_rank import _rank_library
 
-    # Bypass the per-worker handle cache to exercise the on-disk cache on each load.
+    real_run = subprocess.run
+    builds = []
+
+    def record_build(command, *args, **kwargs):
+        if command[0] == str(nvcc) and "--shared" in command:
+            builds.append(command)
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record_build)
+    # Bypass the in-process handle cache to exercise the on-disk cache.
     load = _rank_library.__wrapped__
     monkeypatch.setenv("RELAX_KERNEL_CACHE_DIR", str(tmp_path))
     monkeypatch.delenv("RELAX_KERNEL_CACHE_BUILD_FINGERPRINT", raising=False)
     monkeypatch.setenv("RELAX_KERNEL_CACHE_BUILD_KEY", "image-a")
-    first = Path(load()._name)
-    original_mtime = first.stat().st_mtime_ns
+    load()
+    assert len(builds) == 1
 
     monkeypatch.setenv("RELAX_KERNEL_CACHE_BUILD_FINGERPRINT", compute_build_fingerprint())
-    assert Path(load()._name) == first
-    assert first.stat().st_mtime_ns == original_mtime
+    load()
+    assert len(builds) == 1
 
     monkeypatch.delenv("RELAX_KERNEL_CACHE_BUILD_FINGERPRINT")
     monkeypatch.setenv("RELAX_KERNEL_CACHE_BUILD_KEY", "image-b")
-    other = Path(load()._name)
-    assert first.is_relative_to(tmp_path) and other.is_relative_to(tmp_path)
-    assert other != first
+    load()
+    assert len(builds) == 2

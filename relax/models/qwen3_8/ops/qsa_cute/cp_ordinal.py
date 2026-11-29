@@ -42,10 +42,12 @@ def _batches(rows: int, blocks: int, cp_rank: int, cp_size: int) -> list[_Batch]
     if rows % 2 or not 0 <= cp_rank < cp_size:
         raise ValueError("CP zigzag requires two equal segments and a valid CP rank")
     batch_rows = 8192
-    if blocks > 32768:
-        # Bound scores + FlashInfer overflow to 2.5 GiB for wide documents.
-        limit = (1 << 27) // (triton.cdiv(blocks, 128) * 128)
-        batch_rows = min(batch_rows, 1 << (limit.bit_length() - 1))
+    padded_width = triton.cdiv(blocks, 128) * 128
+    # One FP32 score and four int32 overflow entries share a 2.5 GiB budget.
+    max_entries = 1 << 27
+    if batch_rows * padded_width > max_entries:
+        limit = max_entries // padded_width
+        batch_rows = 1 << (limit.bit_length() - 1)
     half = rows // 2
     back_start = (2 * cp_size - cp_rank - 1) * half
     batches = []

@@ -171,7 +171,7 @@ def _validate_linear_cp_mode(args: Namespace, config: Optional[object] = None) -
 def _validate_qwen38_sft_mok_packing(args: Namespace) -> None:
     if not getattr(args, "qwen38_sft_mok_packing", False):
         return
-    from relax.utils.data.packing import vl_cp_document_alignment
+    from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
 
     recipe = args.fp8_recipe
     cp = args.context_parallel_size
@@ -199,8 +199,8 @@ def _validate_qwen38_sft_mok_packing(args: Namespace) -> None:
     capacity = config.get("fixed_num_local_tokens") if isinstance(config, dict) else None
     alignment = vl_cp_document_alignment(args, 1, cp)
     # Single documents may exceed the microbatch budget (notably at 1M).
-    max_singleton = (args.seq_length + alignment - 1) // alignment * (alignment // cp)
-    required = max(512, args.max_tokens_per_gpu, max_singleton)
+    max_singleton_local_tokens = padded_document_length(args.seq_length, alignment) // cp
+    required = max(512, args.max_tokens_per_gpu, max_singleton_local_tokens)
     if not isinstance(capacity, int) or capacity % 256 or capacity < required:
         raise ValueError(
             f"fixed_num_local_tokens must be a multiple of 256 and at least {required} "
