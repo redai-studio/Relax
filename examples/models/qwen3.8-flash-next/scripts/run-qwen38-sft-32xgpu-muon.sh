@@ -37,6 +37,10 @@ pp_size=1
 pp_layout='Et*48mL'
 pad_multiple=4096
 image_max_tokens=128
+linear_cp_mode=headwise
+max_tokens_per_gpu=32768
+gdn_prebuild_route=0
+hc_bypass_rows=65536
 case "${seq_length}" in
     "") : "${RELAX_HYBRID_EP_COMMIT:?Use the unified Blackwell image with HybridEP installed}" ;;
     131072) cp_size=4 ;;
@@ -47,9 +51,24 @@ case "${seq_length}" in
         ;;
     524288) cp_size=16 ;;
     1048576)
-        cp_size=16
-        pp_size=2
-        pp_layout='Et*24|t*24mL'
+        export NUM_STEPS="${NUM_STEPS:-50}" GBS="${GBS:-32}"
+        export LR_DECAY_ITERS="${LR_DECAY_ITERS:-200}" SEED="${SEED:-9714}"
+        case "${QWEN38_SFT_1M_PP_SIZE:-2}" in
+            1)
+                cp_size=32
+                linear_cp_mode=chunkwise
+                # Long singletons can still use one full 1M context for MoK.
+                max_tokens_per_gpu=16384
+                gdn_prebuild_route=1
+                hc_bypass_rows=16384
+                ;;
+            2)
+                cp_size=16
+                pp_size=2
+                pp_layout='Et*24|t*24mL'
+                ;;
+            *) echo "The 1M recipe supports PP1/CP32 or PP2/CP16" >&2; exit 2 ;;
+        esac
         ;;
     *) echo "Unsupported Qwen3.8 SFT sequence length: ${seq_length}" >&2; exit 2 ;;
 esac
@@ -153,9 +172,17 @@ if [[ -n "${seq_length}" ]]; then
         'QWEN38_DOSA_INTERVAL_CONFIG={"chunk_rows":512}'
         QWEN38_PLE_INPUT_HALO_CP=1
         QWEN38_PLE_INPUT_HALO_TRANSPORT=adaptive
-        RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE=0
+        "RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE=${gdn_prebuild_route}"
         RELAX_QWEN38_PLE_CP_FUSED_CONV=0
     )
+    if [[ -n "${RELAX_QSA_EXACT_FRESH_MODE:-}" ]]; then
+        ENV_ARGS+=("RELAX_QSA_EXACT_FRESH_MODE=${RELAX_QSA_EXACT_FRESH_MODE}")
+        if [[ "${seq_length}" == 131072 ]]; then
+            ENV_ARGS+=("RELAX_FLA_CONV_NB_MODE=${RELAX_FLA_CONV_NB_MODE:-none}")
+        else
+            ENV_ARGS+=(OPENBLAS_NUM_THREADS=1)
+        fi
+    fi
     if [[ -n "${CUDA_HOME:-}" ]]; then
         ENV_ARGS+=("CUDA_HOME=${CUDA_HOME}")
     fi
@@ -163,7 +190,7 @@ if [[ -n "${seq_length}" ]]; then
         ENV_ARGS+=("CLEARML_OFFLINE_MODE=${CLEARML_OFFLINE_MODE}")
     fi
     if [[ "${QWEN38_SFT_MODALITY}" == multimodal ]]; then
-        ENV_ARGS+=(RELAX_QWEN38_HC_RECOMPUTE=1 RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS=65536)
+        ENV_ARGS+=(RELAX_QWEN38_HC_RECOMPUTE=1 "RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS=${hc_bypass_rows}")
     fi
 fi
 if [[ -n "${GLOO_SOCKET_IFNAME:-}" ]]; then
@@ -214,7 +241,7 @@ if [[ -n "${seq_length}" ]]; then
     PARALLEL_ARGS+=(
         --tensor-model-parallel-size 1 --pipeline-model-parallel-size "${pp_size}"
         --context-parallel-size "${cp_size}" --pipeline-model-parallel-layout "${pp_layout}"
-        --linear-cp-mode headwise --moe-token-dispatcher-type alltoall
+        --linear-cp-mode "${linear_cp_mode}" --moe-token-dispatcher-type alltoall
         --moe-megakernel-backend mok
         --moe-megakernel-backend-config "{\"shared_expert_mode\":\"native\",\"fixed_num_local_tokens\":${mok_local_tokens}}"
         --cuda-graph-impl none --empty-unused-memory-level 0
@@ -278,9 +305,13 @@ fi
 if [[ -z "${seq_length}" ]]; then
     SFT_ARGS+=(--global-batch-size 512 --max-tokens-per-gpu 131072 --eval-size 512 --eval-interval "${EVAL_INTERVAL:-100}")
 else
-    SFT_ARGS+=(--global-batch-size "${GBS}" --rollout-batch-size "${GBS}" --n-samples-per-prompt 1 --max-tokens-per-gpu 32768)
+    SFT_ARGS+=(--global-batch-size "${GBS}" --rollout-batch-size "${GBS}" --n-samples-per-prompt 1 --max-tokens-per-gpu "${max_tokens_per_gpu}")
     if [[ "${QWEN38_SFT_MODALITY}" == text ]]; then
-        SFT_ARGS+=(--custom-dataset-class examples.retool.sft_dataset.AuthorMaskedSFTDataset)
+        case "${QWEN38_SFT_TEXT_READER:-author-masked}" in
+            messages) SFT_ARGS+=(--multimodal-keys null) ;;
+            author-masked) SFT_ARGS+=(--custom-dataset-class examples.retool.sft_dataset.AuthorMaskedSFTDataset) ;;
+            *) echo "QWEN38_SFT_TEXT_READER must be messages or author-masked" >&2; exit 2 ;;
+        esac
     else
         SFT_ARGS+=(--sft-tq-timeout-minutes 120 --max-global-restart 0)
         if [[ "${seq_length}" == 131072 ]]; then
@@ -381,7 +412,7 @@ runtime = json.loads(sys.argv[2])
 # Only record explicitly selected training settings, not inherited credentials.
 selected = {key: value for key, value in runtime.get("env_vars", {}).items()
             if key.startswith(("RELAX_QWEN38_", "RELAX_SFT_", "QWEN38_DOSA_")) or key in
-            ("MCORE_QSA_SPARSE_BACKEND", "CUDA_DEVICE_MAX_CONNECTIONS", "RELAX_HYBRID_EP_COMMIT",
+            ("RELAX_QSA_EXACT_FRESH_MODE", "MCORE_QSA_SPARSE_BACKEND", "CUDA_DEVICE_MAX_CONNECTIONS", "RELAX_HYBRID_EP_COMMIT",
              "NVTE_USE_CUTLASS_GROUPED_GEMM")}
 Path(sys.argv[1]).write_text(json.dumps({"argv": sys.argv[3:], "env_vars": selected}, indent=2) + "\n")
 PYCONFIG
