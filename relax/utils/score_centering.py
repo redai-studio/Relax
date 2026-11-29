@@ -99,7 +99,7 @@ def configure_score_centering_request(args: Any, payload: dict[str, Any]) -> str
         # The PyTorch sampler captures its actual support. The fused FlashInfer
         # path can reconstruct it, and engine overrides can change the backend.
         if getattr(args, "sglang_sampling_backend", None) == "pytorch" and not (
-            getattr(args, "rollout_external", False)
+            args.rollout_external
             or getattr(args, "sglang_config", None)
             or getattr(args, "rollout_engine_class_path", None)
         ):

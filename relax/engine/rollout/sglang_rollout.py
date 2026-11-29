@@ -228,7 +228,7 @@ class GenerateState(metaclass=SingletonMeta):
             self.last_step_current_deficit = 0
 
     def submit_generate_tasks(self, samples: list[list[Sample]]) -> None:
-        max_aborted_count = getattr(self.args, "partial_rollout_max_aborted_count", None)
+        max_aborted_count = self.args.partial_rollout_max_aborted_count
         for group in samples:
             task = asyncio.create_task(
                 generate_and_rm_group(
