@@ -2,21 +2,18 @@
 
 """Relax configuration and rollout ownership adapter for rl_lens.
 
-Public imports remain compatible. All OTel providers, span state and
-propagation are implemented by the standalone SDK, which never imports Relax.
+All OTel providers, span state and propagation are implemented by the
+standalone SDK, which never imports Relax.
 """
 
 from __future__ import annotations
 
-import asyncio
 import os
 import tempfile
-import threading
 import time
 import uuid
 from argparse import Namespace
 from contextlib import contextmanager
-from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -24,6 +21,7 @@ from rl_lens import (
     RLTracer,
     Stage,
     TraceConfig,
+    current_headers,
     current_stage,
     flush,
     get_runtime_envs,
@@ -33,7 +31,7 @@ from rl_lens import (
     process_group,
     process_role,
     set_process_role,
-    use_stage,
+    traced,
 )
 from rl_lens import initialize_run as sdk_initialize_run
 from rl_lens.tracing import inference_headers as sdk_inference_headers
@@ -42,14 +40,11 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-_ROLLOUT_CALL: ContextVar[RolloutCall | None] = ContextVar("rl_rollout_call", default=None)
 
 # These names remain public aliases to the SDK's single process-local state.
 __all__ = [
     "Stage",
-    "RolloutCall",
-    "current_rollout",
-    "rollout_call",
+    "rollout_carrier",
     "enabled",
     "initialize_run",
     "get_runtime_envs",
@@ -57,7 +52,9 @@ __all__ = [
     "model_name",
     "stage",
     "telemetry",
+    "traced",
     "current_stage",
+    "current_headers",
     "flush",
     "inference_context",
     "inference_headers",
@@ -125,109 +122,9 @@ def inference_headers(headers: dict[str, str] | None = None) -> dict[str, str] |
     return sdk_inference_headers(headers)
 
 
-class RolloutCall:
-    """Owned by one framework rollout invocation, including top-ups and eval
-    datasets."""
-
-    def __init__(self, span: Stage) -> None:
-        self.span = span
-        self.members: dict[str, str | None] = {}
-        self._lock = threading.RLock()
-        self._closed = False
-        self._pending = 0
-        self._error: BaseException | None = None
-
-    def admit(self, identities: list[str]) -> None:
-        with self._lock:
-            for identity in identities:
-                self.members.setdefault(identity, None)
-
-    def version(self, identity: str, value: str | None) -> None:
-        with self._lock:
-            if identity in self.members:
-                self.members[identity] = value
-
-    def exported_versions(self, samples: list[Any]) -> None:
-        for sample in samples:
-            metadata = getattr(sample, "metadata", None)
-            if isinstance(metadata, dict) and "_rl_sample_id" in metadata:
-                self.version(metadata["_rl_sample_id"], metadata.get("_rl_session_model_version"))
-
-    def track_admission(self, *outcomes: asyncio.Future) -> None:
-        """Hold export until this scheduled fetch/prepare decides which
-        Sessions it admitted."""
-        with self._lock:
-            self._pending += 1
-        resolved = False
-
-        def resolve(_outcome: asyncio.Future) -> None:
-            nonlocal resolved
-            with self._lock:
-                if resolved:
-                    return
-                resolved = True
-                self._pending -= 1
-                self._export_if_ready()
-            for outcome in outcomes:
-                outcome.remove_done_callback(resolve)
-
-        for outcome in outcomes:
-            outcome.add_done_callback(resolve)
-
-    def close(self, error: BaseException | None) -> None:
-        self.span.freeze_end()
-        with self._lock:
-            self._closed = True
-            self._error = error
-            self._export_if_ready()
-
-    def _export_if_ready(self) -> None:
-        if self._closed and not self._pending:
-            self.span.set("rl.batch.size", len(self.members))
-            versions = set(self.members.values())
-            if len(versions) == 1:
-                self.span.set("rl.model.version", versions.pop())
-            self.span.end(self._error)
-            self._error = None
-
-    def carrier(self) -> dict[str, Any]:
-        return {
-            "headers": self.span.headers(),
-            "context": self.span.context(),
-            "attributes": self.span.child_attributes(),
-        }
-
-
-def current_rollout() -> RolloutCall | None:
-    return _ROLLOUT_CALL.get()
-
-
-@contextmanager
-def rollout_call(args: Any, rollout_id: int | None, evaluation: bool) -> Iterator[RolloutCall | None]:
-    if not enabled(args):
-        yield None
-        return
-    agentic = getattr(args, "use_agentic_rollout", False)
-    mode = (
-        "agentic"
-        if agentic
-        else ("multi_turn" if getattr(args, "custom_generate_function_path", None) else "single_turn")
-    )
-    span = telemetry(args).rollout_generate(
-        step=rollout_id,
-        purpose="evaluation" if evaluation else "training",
-        model_name=model_name(args),
-        mode=mode,
-    )
-    call = RolloutCall(span)
-    token = _ROLLOUT_CALL.set(call)
-    failure = None
-    try:
-        with use_stage(span):
-            yield call
-    except BaseException as error:
-        failure = error
-        raise
-    finally:
-        call.close(failure)
-        _ROLLOUT_CALL.reset(token)
+def rollout_carrier(observation: Stage) -> dict[str, Any]:
+    return {
+        "headers": observation.headers(),
+        "context": observation.context(),
+        "attributes": observation.child_attributes(),
+    }

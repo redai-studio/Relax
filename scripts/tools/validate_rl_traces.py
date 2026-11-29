@@ -225,8 +225,6 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
             rollout_parent = parent is not None and parent[0]["name"] == "rl.rollout.generate"
             if side not in (None, "training", "rollout") or (rollout_parent and side != "rollout"):
                 raise ValueError(f"Incorrect execution side for {name}")
-            if side == "rollout" and span.get("parentSpanId") and not rollout_parent:
-                raise ValueError(f"Incorrect rollout parent for {name}")
             if rollout_parent:
                 for key in ("rl.run.id", "rl.step.id", "rl.purpose"):
                     if attrs.get(key) != parent[1].get(key):
@@ -239,9 +237,9 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
                     raise ValueError(f"Missing rollout execution side for {name}")
         if name == "rl.reward.batch" and minor >= 15 and span.get("parentSpanId"):
             parent = records.get((trace_id, span["parentSpanId"]))
-            if parent is None or parent[0]["name"] != "rl.rollout.generate":
-                raise ValueError("A rollout-owned reward batch must be a direct child of rl.rollout.generate")
-            if attrs["rl.batch.id"] == parent[1]["rl.batch.id"]:
+            if parent is None:
+                raise ValueError("Missing reward batch parent")
+            if attrs["rl.batch.id"] == parent[1].get("rl.batch.id"):
                 raise ValueError("A scoring batch must have its own batch identity")
         if name == "rl.agent.run" and minor >= 14:
             parent = records.get((trace_id, span.get("parentSpanId")))
@@ -254,9 +252,12 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
             parent_name = name[:-7]
         if parent_name is not None:
             parent = records.get((trace_id, span.get("parentSpanId")))
-            if parent is None or parent[0]["name"] != parent_name:
+            standalone_sample = name == "rl.rollout.sample" and not span.get("parentSpanId")
+            if not standalone_sample and (
+                parent is None or (name != "rl.rollout.sample" and parent[0]["name"] != parent_name)
+            ):
                 raise ValueError(f"Missing or incorrect parent for {name}")
-            if attrs.get("rl.batch.id") != parent[1].get("rl.batch.id"):
+            if not standalone_sample and attrs.get("rl.batch.id") != parent[1].get("rl.batch.id"):
                 raise ValueError(f"Mismatched batch identity for {name}")
             kind = attrs.get("rl.sample.timing")
             if kind not in ("operation", "result"):
@@ -266,7 +267,8 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
             if "rl.batch.size" in attrs:
                 raise ValueError("Batch size duplicated on a member")
             timing[kind] += 1
-            children[parent_name] += 1
+            if not standalone_sample:
+                children[parent[0]["name"]] += 1
     for key, (span, attrs, minor) in records.items():
         if minor >= 18 and span["name"] in ("rl.actor.train_step", "rl.critic.train_step"):
             if rank_children.get(key, set()) != set(range(int(attrs["rl.rank.world_size"]))):

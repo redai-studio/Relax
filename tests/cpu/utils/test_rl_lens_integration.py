@@ -267,14 +267,14 @@ def test_sample_continuation_keeps_memberships_across_numeric_steps(monkeypatch,
     args = Namespace()
     tracing.initialize_run(args)
     value = SimpleNamespace(metadata={}, status=SimpleNamespace(name="ABORTED"), sample_export_id=0)
-    with tracing.iteration_context(0), tracing.rollout_call(args, 0, False) as first:
-        observation = admit_sample(args, value, first.span)
+    with tracing.iteration_context(0), RLTracer().rollout_generate(step=0) as first:
+        observation = admit_sample(args, value, first)
         assert observation is not None
         observation.finish(value, [value], None)
         assert observation.span.span.is_recording()
     value.status = SimpleNamespace(name="COMPLETED")
-    with tracing.iteration_context(1), tracing.rollout_call(args, 1, False) as second:
-        assert admit_sample(args, value, second.span) is observation
+    with tracing.iteration_context(1), RLTracer().rollout_generate(step=1) as second:
+        assert admit_sample(args, value, second) is observation
         observation.finish(value, [value], None)
     sample = next(
         row for row in read_spans(tmp_path / "rl-lens-traces" / tracing.run_id()) if row["name"] == "rl.rollout.sample"

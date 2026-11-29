@@ -11,7 +11,7 @@ from typing import Any
 
 from relax.utils.agentic_obs.source import sample_prompt_id
 from relax.utils.agentic_obs.writers import best_effort
-from relax.utils.rl_tracing import Stage, current_rollout, iteration_attributes, run_id, telemetry
+from relax.utils.rl_tracing import Stage, iteration_attributes, model_name, run_id, telemetry
 
 
 _LIVE: dict[tuple[str, str], SampleTrace] = {}
@@ -29,14 +29,16 @@ def sample_attributes(sample: Any) -> dict[str, Any]:
 
 
 class SampleTrace:
-    def __init__(self, args: Any, sample: Any, parent: Stage) -> None:
+    def __init__(self, args: Any, sample: Any, parent: Stage | None, *, evaluation: bool = False) -> None:
         if not isinstance(sample.metadata, dict):
             sample.metadata = {}
         identity = sample.metadata.setdefault("_rl_sample_id", uuid.uuid4().hex)
         self.key = (run_id(args), identity)
         self.prompt_id = sample_prompt_id(sample)
         attrs = {
-            **parent.child_attributes(),
+            "rl.model.name": model_name(args),
+            "rl.purpose": "evaluation" if evaluation else "training",
+            **(parent.child_attributes() if parent is not None else {}),
             **sample_attributes(sample),
             "rl.prompt.id": self.prompt_id,
             "rl.sample.timing": "operation",
@@ -52,17 +54,14 @@ class SampleTrace:
             self.span.data("rl.sample.input", copy.deepcopy(sample.prompt))
         self.admit(parent)
 
-    def admit(self, parent: Stage) -> None:
-        attrs = parent.child_attributes()
-        rollout = current_rollout()
-        if rollout is not None and rollout.span is parent:
-            rollout.admit([self.key[1]])
-        membership = {"batch_id": attrs.get("rl.batch.id")}
+    def admit(self, parent: Stage | None) -> None:
+        attrs = parent.child_attributes() if parent is not None else {}
+        membership = {"batch_id": attrs["rl.batch.id"]} if "rl.batch.id" in attrs else {}
         iteration = iteration_attributes()
         if iteration:
             membership.update(step_id=iteration["rl.step.id"], iteration_index=iteration["rl.step.id"])
-        if membership not in self.memberships:
-            if self.memberships:
+        if membership and membership not in self.memberships:
+            if self.memberships and parent is not None:
                 self.span.add_link(parent.context())
             self.memberships.append(membership)
 
@@ -99,9 +98,6 @@ class SampleTrace:
         versions = {str(v) for history in histories if history for v in history if v not in (None, "")}
         known = histories and all(history and all(v not in (None, "") for v in history) for history in histories)
         self.version = next(iter(versions)) if known and len(versions) == 1 else None
-        rollout = current_rollout()
-        if rollout is not None:
-            rollout.version(self.key[1], None if continuing else self.version)
         # ABORTED can be carried to a later window even with partial_rollout=False.
         if continuing:
             return
@@ -116,7 +112,7 @@ class SampleTrace:
 
 
 @best_effort
-def admit_sample(args: Any, sample: Any, parent: Stage) -> SampleTrace | None:
+def admit_sample(args: Any, sample: Any, parent: Stage | None, *, evaluation: bool = False) -> SampleTrace | None:
     metadata = getattr(sample, "metadata", None)
     identity = metadata.get("_rl_sample_id") if isinstance(metadata, dict) else None
     key = (run_id(args), identity)
@@ -124,7 +120,7 @@ def admit_sample(args: Any, sample: Any, parent: Stage) -> SampleTrace | None:
         observation = _LIVE[key]
         observation.admit(parent)
         return observation
-    observation = SampleTrace(args, sample, parent)
+    observation = SampleTrace(args, sample, parent, evaluation=evaluation)
     _LIVE[observation.key] = observation
     return observation
 

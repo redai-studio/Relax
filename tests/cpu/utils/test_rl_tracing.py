@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 from argparse import Namespace
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from types import SimpleNamespace
 
@@ -50,6 +50,16 @@ def spans(root, name=None):
                     assert scope["scope"] == {"name": "rl_lens", "version": "0.21.0"}
                     result.extend(scope["spans"])
     return [span for span in result if name is None or span["name"] == name]
+
+
+@contextmanager
+def rollout_scope(args, rollout_id):
+    with (
+        tracing.telemetry(args).rollout_generate(
+            step=rollout_id, purpose="training", execution_side="rollout"
+        ) as observation,
+    ):
+        yield observation
 
 
 def attrs(span):
@@ -264,32 +274,25 @@ def test_generation_batch_records_128_inputs_without_waiting_for_rewards(run):
                 value = sample()
                 tasks.append(hooks.track_generation_task(asyncio.create_task(pipeline(value)), [value]))
         await all_generated.wait()
-        (generation,) = spans(root, "rl.rollout.generate")
-        assert generation["name"] == "rl.rollout.generate"
-        assert attrs(generation)["rl.batch.size"] == "128"
-        assert attrs(generation)["rl.model.version"] == "snapshot-1"
+        samples = spans(root, "rl.rollout.sample")
+        assert len(samples) == 128
+        assert all(attrs(item)["rl.model.version"] == "snapshot-1" for item in samples)
+        assert not spans(root, "rl.rollout.generate")
         assert not any(task.done() for task in tasks)
         release_reward.set()
         assert await asyncio.gather(*tasks) == [0.0] * 128
-        return generation
 
-    generation = asyncio.run(execute())
+    asyncio.run(execute())
     records = spans(root)
-    assert len(records) == 258
-    assert all(s["name"] != "rl.agent.run" for s in records)
-    rewards = [s for s in records if s["name"] == "rl.reward.score"]
+    assert len(records) == 257
+    rewards = spans(root, "rl.reward.score")
     samples = spans(root, "rl.rollout.sample")
-    assert len(samples) == 128
-    assert all(s["parentSpanId"] == generation["spanId"] and s["traceId"] == generation["traceId"] for s in samples)
+    assert all(not item.get("parentSpanId") for item in samples)
     (reward_batch,) = spans(root, "rl.reward.batch")
-    assert (reward_batch["traceId"], reward_batch["parentSpanId"]) == (generation["traceId"], generation["spanId"])
+    assert not reward_batch.get("parentSpanId")
     assert attrs(reward_batch)["rl.batch.size"] == "128"
-    assert all(
-        s["parentSpanId"] == reward_batch["spanId"] and s["traceId"] == reward_batch["traceId"] for s in rewards
-    )
+    assert all(s["parentSpanId"] == reward_batch["spanId"] for s in rewards)
     assert {s["links"][0]["spanId"] for s in rewards} == {s["spanId"] for s in samples}
-    # Streaming scoring can begin before the entire generation batch closes.
-    assert int(rewards[0]["startTimeUnixNano"]) < int(generation["endTimeUnixNano"])
 
 
 @pytest.mark.parametrize("failure", ["before_dispatch", "during_generation", "during_reward", "cancel_before_start"])
@@ -334,15 +337,18 @@ def test_generation_batch_failure_keeps_running_siblings_and_native_end(run, fai
             await task
         if children:
             await started.wait()
-            assert not spans(root, "rl.rollout.generate"), "A failed group must not end a still-generating sibling"
+            assert len(spans(root, "rl.rollout.sample")) == 1, "A failed group must not end a still-generating sibling"
             release.set()
             await asyncio.gather(*children, return_exceptions=True)
         await asyncio.sleep(0)
 
     asyncio.run(execute())
-    (record,) = spans(root, "rl.rollout.generate")
-    assert attrs(record)["rl.batch.size"] == "2"
-    assert record.get("status", {}).get("code", 0) == (0 if failure == "during_reward" else 2)
+    assert not spans(root, "rl.rollout.generate")
+    records = spans(root, "rl.rollout.sample")
+    assert len(records) == 2
+    assert sum(item.get("status", {}).get("code", 0) == 2 for item in records) == (
+        0 if failure == "during_reward" else 2 if failure in ("before_dispatch", "cancel_before_start") else 1
+    )
 
 
 def test_generation_batches_keep_topups_eval_and_cached_members_distinct(run):
@@ -382,14 +388,8 @@ def test_generation_batches_keep_topups_eval_and_cached_members_distinct(run):
         await asyncio.gather(*tasks)
 
     asyncio.run(execute())
-    records = spans(root, "rl.rollout.generate")
-    assert len(records) == 3
-    assert len({attrs(s)["rl.batch.id"] for s in records}) == 3
-    assert {(attrs(s)["rl.purpose"], attrs(s)["rl.batch.size"]) for s in records} == {
-        ("training", "1"),
-        ("training", "2"),
-        ("evaluation", "3"),
-    }
+    assert not spans(root, "rl.rollout.generate")
+    assert len(spans(root, "rl.rollout.sample")) == 6
     assert cached.metadata["_rl_source"] == {"original": True}
 
 
@@ -466,40 +466,6 @@ def test_batched_reward_preserves_success_and_running_sibling_after_failure(run)
     assert "scorer failed" in results[1]["reason"]
 
 
-def test_eval_generation_is_exported_while_rewards_are_pending(run):
-    args, root = run
-
-    async def execute():
-        generated = asyncio.Event()
-        release = asyncio.Event()
-
-        @hooks.trace_generation
-        async def generate(state, args, value):
-            generated.set()
-            return value
-
-        async def pipeline(value):
-            await generate(None, args, value)
-            await release.wait()
-
-        @hooks.trace_generation_window
-        async def evaluate(args):
-            value = sample()
-            task = hooks.track_generation_task(asyncio.create_task(pipeline(value)), [value])
-            hooks.seal_generation_batch()
-            return await task
-
-        evaluation = asyncio.create_task(evaluate(args))
-        await generated.wait()
-        (record,) = spans(root, "rl.rollout.generate")
-        assert attrs(record)["rl.purpose"] == "evaluation"
-        assert not evaluation.done()
-        release.set()
-        await evaluation
-
-    asyncio.run(execute())
-
-
 def test_sglang_submission_emits_one_generation_batch_with_streaming_rewards(run, monkeypatch):
     rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
     from relax.utils.types import Sample
@@ -539,14 +505,13 @@ def test_sglang_submission_emits_one_generation_batch_with_streaming_rewards(run
         monkeypatch.setattr(rollout.opd, "is_opd_enabled", lambda *a, **kw: False)
         state.submit_generate_tasks([[Sample() for _ in range(8)] for _ in range(16)])
         await generated.wait()
-        (record,) = spans(root, "rl.rollout.generate")
-        assert attrs(record)["rl.batch.size"] == "128"
-        assert record["name"] == "rl.rollout.generate"
+        assert not spans(root, "rl.rollout.generate")
+        assert len(spans(root, "rl.rollout.sample")) == 128
         release.set()
         await asyncio.gather(*state.pendings)
 
     asyncio.run(execute())
-    assert len([s for s in spans(root) if s["name"] == "rl.rollout.generate"]) == 1
+    assert not spans(root, "rl.rollout.generate")
 
 
 def test_real_batched_reward_entrypoint_has_one_parent(run, monkeypatch):
@@ -880,30 +845,6 @@ def test_checkpoint_failure_preserves_finished_training_without_changing_excepti
     assert artifact(record, "rl.train.results")["updates"][0]["status"] == "committed"
 
 
-@pytest.mark.parametrize(
-    "versions, expected", [(["3", "3"], "3"), (["3", "4"], None), ([], None), ([None, "3"], None), (None, None)]
-)
-@pytest.mark.parametrize("batched", [False, True])
-def test_generation_reports_only_confirmed_unique_weight_version(run, versions, expected, batched):
-    args, root = run
-    value = sample()
-    value.weight_versions = versions
-
-    @hooks.trace_generation
-    async def generate(state, args, value):
-        return value
-
-    async def execute():
-        if batched:
-            with hooks.generation_batch(args):
-                task = hooks.track_generation_task(asyncio.create_task(generate(None, args, value)), [value])
-            return await task
-        return await generate(None, args, value)
-
-    assert asyncio.run(execute()) is value
-    assert attrs(spans(root)[0]).get("rl.model.version") == expected
-
-
 def test_complete_sample_continues_across_windows_and_keeps_input(run):
     import copy
 
@@ -922,7 +863,7 @@ def test_complete_sample_continues_across_windows_and_keeps_input(run):
         return value
 
     async def window(value, iteration):
-        with tracing.iteration_context(iteration), hooks.generation_batch(args):
+        with tracing.iteration_context(iteration), rollout_scope(args, iteration), hooks.generation_batch(args):
             task = hooks.track_generation_task(asyncio.create_task(generate(None, args, value)), [value])
         await task
 
@@ -940,7 +881,7 @@ def test_complete_sample_continues_across_windows_and_keeps_input(run):
         return value
 
     async def second():
-        with tracing.iteration_context(1), hooks.generation_batch(args):
+        with tracing.iteration_context(1), rollout_scope(args, 1), hooks.generation_batch(args):
             task = hooks.track_generation_task(asyncio.create_task(finish(None, args, resumed)), [resumed])
         await task
 
@@ -976,61 +917,6 @@ def test_custom_batch_reward_keeps_results_without_synthetic_children(run):
     assert rows[0]["prompt_id"] == "0"
     assert "prompt_id" not in rows[1]
     assert all(value.metadata["_rl_source"]["span_id"] == batch["spanId"] for value in values)
-
-
-@pytest.mark.parametrize("startup_failure", [False, True])
-def test_agent_group_owns_samples_and_their_agent_runs(run, startup_failure):
-    from relax.utils.rl_agent_trace import AgentTrace, trace_agentic_group
-
-    args, root = run
-    args.agent_command = "agent.py"
-    traces = []
-    original = RuntimeError("launcher failed")
-
-    @trace_agentic_group
-    async def start(owner, mode, group_id, specs):
-        for index, spec in enumerate(specs):
-            if startup_failure and index == 1:
-                traces[0].finish(original)  # start_group awaits existing cleanup before propagating.
-                raise original
-            session = SimpleNamespace(
-                session_id=spec.session_id,
-                observation=SimpleNamespace(calls={}),
-                session_sampling_params={},
-                forest=None,
-                group=SimpleNamespace(
-                    rollout_mode=mode, group_id=group_id, result_cells={s.session_id: None for s in specs}
-                ),
-            )
-            traces.append(
-                AgentTrace(
-                    args, session, SimpleNamespace(input_payload={"messages": [{"role": "user", "content": "task"}]})
-                )
-            )
-
-    specs = [SimpleNamespace(session_id="s1"), SimpleNamespace(session_id="s2")]
-    if startup_failure:
-        with pytest.raises(RuntimeError) as caught:
-            asyncio.run(start(SimpleNamespace(args=args), "train", "g", specs))
-        assert caught.value is original
-    else:
-        asyncio.run(start(SimpleNamespace(args=args), "train", "g", specs))
-        traces[0].assign(0)
-        traces[0].assign(1)
-        traces[0].finish()
-        assert not spans(root, "rl.rollout.generate")
-        traces[1].assign(1)
-        traces[1].finish()
-        traces[1].finish()  # Idempotent terminal notification.
-    (batch,) = spans(root, "rl.rollout.generate")
-    details = spans(root, "rl.rollout.sample")
-    agents = spans(root, "rl.agent.run")
-    assert len(details) == len(agents) == (1 if startup_failure else 2)
-    assert attrs(batch)["rl.batch.size"] == "2"
-    assert batch.get("status", {}).get("code", 0) == (2 if startup_failure else 0)
-    assert all(d["parentSpanId"] == batch["spanId"] and d["traceId"] == batch["traceId"] for d in details)
-    assert all(a["traceId"] == batch["traceId"] for a in agents)
-    assert {a["parentSpanId"] for a in agents} == {d["spanId"] for d in details}
 
 
 def test_bad_custom_scorer_shape_does_not_replace_business_return(run):
@@ -1137,7 +1023,7 @@ def test_validator_rejects_synthetic_result_spans_in_new_scope(run):
         validate(root)
 
 
-def test_validator_rejects_reward_batch_parented_to_sample(run):
+def test_validator_accepts_reward_batch_parented_to_sample(run):
     from scripts.tools.validate_rl_traces import validate
 
     args, root = run
@@ -1150,9 +1036,8 @@ def test_validator_rejects_reward_batch_parented_to_sample(run):
         ) as detail:
             with tracing.stage(args, "rl.reward.batch", parent=detail, attributes={"rl.batch.id": "reward"}):
                 pass
-    with pytest.raises(ValueError, match="direct child of rl.rollout.generate"):
-        tracing.flush()
-        validate(root)
+    tracing.flush()
+    validate(root)
 
 
 def test_inference_headers_use_explicit_parent_without_mutating_routing(run, monkeypatch):
@@ -1519,20 +1404,26 @@ def test_framework_rollout_owns_multiple_submissions(run, evaluation):
         assert not spans(root, "rl.rollout.generate")
         return values
 
-    call_rollout_fn(lambda *a, **k: asyncio.run(collect()), args, 3, evaluation=evaluation)
-    (batch,) = spans(root, "rl.rollout.generate")
+    with tracing.iteration_context(3), nullcontext() if evaluation else rollout_scope(args, 3):
+        call_rollout_fn(lambda *a, **k: asyncio.run(collect()), args, 3, evaluation=evaluation)
+    totals = spans(root, "rl.rollout.generate")
     details = spans(root, "rl.rollout.sample")
-    assert attrs(batch)["rl.batch.size"] == "4"
-    assert attrs(batch)["rl.model.version"] == "actor-7"
-    assert attrs(batch)["rl.step.id"] == "3"
-    assert attrs(batch)["rl.purpose"] == ("evaluation" if evaluation else "training")
     assert sorted(attrs(s)["rl.group.id"] for s in details) == ["0", "0", "1", "1"]
-    assert all(s["parentSpanId"] == batch["spanId"] and s["traceId"] == batch["traceId"] for s in details)
-    assert all(int(s["endTimeUnixNano"]) <= int(batch["endTimeUnixNano"]) for s in details)
+    if evaluation:
+        assert not totals
+        assert all(not s.get("parentSpanId") for s in details)
+    else:
+        (batch,) = totals
+        assert "rl.batch.size" not in attrs(batch)
+        assert "rl.model.version" not in attrs(batch)
+        assert attrs(batch)["rl.step.id"] == "3"
+        assert attrs(batch)["rl.purpose"] == "training"
+        assert all(s["parentSpanId"] == batch["spanId"] and s["traceId"] == batch["traceId"] for s in details)
+        assert all(int(s["endTimeUnixNano"]) <= int(batch["endTimeUnixNano"]) for s in details)
 
     rewards = spans(root, "rl.reward.batch")
     assert len(rewards) == 2
-    assert len({attrs(item)["rl.batch.id"] for item in [batch, *rewards]}) == 3
+    assert len({attrs(item)["rl.batch.id"] for item in [*totals, *rewards]}) == len(totals) + 2
     scores = spans(root, "rl.reward.score")
     assert len(scores) == 4
     answers = {attrs(s)["rl.sample.id"]: attrs(s)["rl.prompt.id"] for s in details}
@@ -1544,9 +1435,12 @@ def test_framework_rollout_owns_multiple_submissions(run, evaluation):
         assert {row["prompt_id"] for row in rows} == prompt_ids
         assert all(row["prompt_id"] == answers[row["sample_id"]] for row in rows)
         assert "rl.prompt.id" not in attrs(reward)
-        assert (reward["traceId"], reward["parentSpanId"]) == (batch["traceId"], batch["spanId"])
+        if evaluation:
+            assert not reward.get("parentSpanId")
+        else:
+            assert (reward["traceId"], reward["parentSpanId"]) == (batch["traceId"], batch["spanId"])
         assert attrs(reward)["rl.step.id"] == "3"
-        assert attrs(reward)["rl.purpose"] == attrs(batch)["rl.purpose"]
+        assert attrs(reward)["rl.purpose"] == ("evaluation" if evaluation else "training")
         assert attrs(reward)["rl.batch.size"] == "2"
         assert sum(s["parentSpanId"] == reward["spanId"] for s in scores) == 2
     assert {s["links"][0]["spanId"] for s in scores} == {s["spanId"] for s in details}
@@ -1555,7 +1449,7 @@ def test_framework_rollout_owns_multiple_submissions(run, evaluation):
 
 
 @pytest.mark.parametrize("agentic", [False, True], ids=["ordinary", "agentic-resume"])
-def test_rollout_operations_use_the_invocation_at_start(run, agentic):
+def test_rollout_operations_keep_their_task_call_context(run, agentic):
     from relax.engine.filters.base_types import call_dynamic_filter
     from relax.engine.rollout.base_types import call_rollout_fn
     from scripts.tools.validate_rl_traces import validate
@@ -1609,20 +1503,18 @@ def test_rollout_operations_use_the_invocation_at_start(run, agentic):
             resume.set()
             await work()
             return []
-        with tracing.rollout_call(args, 0, False) as first:
-            live = first.span
-            with hooks.resident_rollout_parent(lambda: live):
-                task = asyncio.create_task(work())
+        with rollout_scope(args, 0):
+            task = asyncio.create_task(work())
             await started.wait()
-        with tracing.rollout_call(args, 1, False) as second:
-            live = second.span
+        with rollout_scope(args, 1):
             resume.set()
             await task
 
     if agentic:
         asyncio.run(execute())
     else:
-        call_rollout_fn(lambda *a, **kw: asyncio.run(execute()), args, 1, evaluation=False)
+        with rollout_scope(args, 1):
+            call_rollout_fn(lambda *a, **kw: asyncio.run(execute()), args, 1, evaluation=False)
     roots = {attrs(s)["rl.step.id"]: s for s in spans(root, "rl.rollout.generate")}
     operations = [s for s in spans(root) if s["name"] != "rl.rollout.generate"]
     expected = {"rl.data.filter", "rl.data.transfer", "rl.actor.forward", "rl.teacher.forward"}
@@ -1631,7 +1523,7 @@ def test_rollout_operations_use_the_invocation_at_start(run, agentic):
     assert sorted(s["name"] for s in operations) == sorted(expected)
     for record in operations:
         name = record["name"]
-        step = "0" if agentic and name == "rl.teacher.forward" else "1"
+        step = "0" if agentic else "1"
         assert (record["traceId"], record["parentSpanId"]) == (roots[step]["traceId"], roots[step]["spanId"])
         assert attrs(record)["rl.step.id"] == step
         assert attrs(record)["rl.execution.side"] == "rollout"
@@ -1666,7 +1558,7 @@ def test_megatron_and_sglang_student_forward_keep_distinct_origins(run, monkeypa
     async def sglang_prefill(owner, sample):
         return True
 
-    with tracing.rollout_call(args, 0, False):
+    with rollout_scope(args, 0):
         assert megatron_forward(owner, [SimpleNamespace(rollout_data={"sample_indices": [0]})], 1)
         assert asyncio.run(sglang_prefill(owner, value))
     (rollout,) = spans(root, "rl.rollout.generate")
@@ -1679,7 +1571,7 @@ def test_megatron_and_sglang_student_forward_keep_distinct_origins(run, monkeypa
     validate(root)
 
 
-def test_resident_filter_without_active_step_or_in_nested_rollout(run):
+def test_resident_filter_keeps_task_context_and_nested_parent(run):
     from relax.engine.filters.base_types import call_dynamic_filter
 
     args, root = run
@@ -1689,28 +1581,29 @@ def test_resident_filter_without_active_step_or_in_nested_rollout(run):
 
         async def later():
             await released.wait()
-            with tracing.rollout_call(args, 7, True):
+            with tracing.stage(args, "custom.prepare", step=7):
                 call_dynamic_filter(lambda values: SimpleNamespace(keep=True, reason=None), [sample()])
             call_dynamic_filter(lambda values: SimpleNamespace(keep=True, reason=None), [sample()])
 
-        with tracing.iteration_context(2), tracing.rollout_call(args, 2, False) as first:
-            live = first.span
-            with hooks.resident_rollout_parent(lambda: live):
-                task = asyncio.create_task(later())
-        live = None
+        with tracing.iteration_context(2), rollout_scope(args, 2):
+            task = asyncio.create_task(later())
         released.set()
         await task
 
     asyncio.run(execute())
     nested, standalone = spans(root, "rl.data.filter")
-    nested_root = next(s for s in spans(root, "rl.rollout.generate") if attrs(s)["rl.step.id"] == "7")
+    (nested_root,) = spans(root, "custom.prepare")
     assert (nested["traceId"], nested["parentSpanId"]) == (nested_root["traceId"], nested_root["spanId"])
-    assert attrs(nested)["rl.purpose"] == "evaluation"
-    assert not standalone.get("parentSpanId")
-    assert "rl.step.id" not in attrs(standalone) and "rl.execution.side" not in attrs(standalone)
+    (original,) = spans(root, "rl.rollout.generate")
+    assert (standalone["traceId"], standalone["parentSpanId"]) == (original["traceId"], original["spanId"])
+    assert attrs(nested)["rl.step.id"] == "7"
+    assert attrs(standalone)["rl.step.id"] == "2"
+    from scripts.tools.validate_rl_traces import validate
+
+    validate(root)
 
 
-def test_agentic_resident_scoring_belongs_to_rollout_at_submission(run, monkeypatch):
+def test_agentic_resident_scoring_keeps_its_task_parent(run, monkeypatch):
     from relax.agentic.pipeline.reward import RewardDomain
     from relax.engine import rewards
     from scripts.tools.validate_rl_traces import validate
@@ -1739,13 +1632,10 @@ def test_agentic_resident_scoring_belongs_to_rollout_at_submission(run, monkeypa
             await domain._score_sample(values[0])
             await domain.score_group(SimpleNamespace(samples=values[1:]))
 
-        with tracing.rollout_call(args, 0, False) as first:
-            owner = first.span
-            with hooks.resident_reward_parent(lambda: owner):
-                task = asyncio.create_task(score_exports())
+        with rollout_scope(args, 0):
+            task = asyncio.create_task(score_exports())
             await started.wait()
-        with tracing.rollout_call(args, 1, False) as second:
-            owner = second.span
+        with rollout_scope(args, 1):
             resume.set()
             await task
             await domain._score_sample(values[0])  # An export with an existing reward skips the scorer.
@@ -1755,7 +1645,7 @@ def test_agentic_resident_scoring_belongs_to_rollout_at_submission(run, monkeypa
     roots = {attrs(s)["rl.step.id"]: s for s in spans(root, "rl.rollout.generate")}
     batches = spans(root, "rl.reward.batch")
     assert len(batches) == 2
-    for size, name in [("1", "0"), ("2", "1")]:
+    for size, name in [("1", "0"), ("2", "0")]:
         (batch,) = [s for s in batches if attrs(s)["rl.batch.size"] == size]
         assert attrs(batch)["rl.step.id"] == name
         assert (batch["traceId"], batch["parentSpanId"]) == (roots[name]["traceId"], roots[name]["spanId"])
@@ -1783,8 +1673,8 @@ def test_agent_callback_preserves_its_call_or_falls_back_to_its_session(run):
     propagator = TraceContextTextMapPropagator()
 
     async def simulate_session(sid):
-        rollout = tracing.current_rollout()
-        rollout.admit([sid])
+        rollout = tracing.current_stage()
+
         session = SimpleNamespace(
             session_id=sid,
             observation=SimpleNamespace(calls={}),
@@ -1793,7 +1683,7 @@ def test_agent_callback_preserves_its_call_or_falls_back_to_its_session(run):
             group=SimpleNamespace(rollout_mode="train", group_id="prompt", result_cells={"A": None, "B": None}),
         )
         # Ray crosses a serialization boundary, including when preparation is prefetched.
-        origin = json.loads(json.dumps(rollout.carrier()))
+        origin = json.loads(json.dumps(tracing.rollout_carrier(rollout)))
         agent = AgentTrace(args, session, SimpleNamespace(input_payload={}, rollout_trace=origin))
         launch = agent.span.headers()
         with tracer.start_as_current_span("llm.call", context=propagator.extract(launch)) as app:
@@ -1815,7 +1705,7 @@ def test_agent_callback_preserves_its_call_or_falls_back_to_its_session(run):
                     with tracer.start_as_current_span("Req", context=propagator.extract(carrier)) as req:
                         expected = app if forwarded else agent.span.span
                         assert req.parent.span_id == expected.get_span_context().span_id
-                        assert req.parent.trace_id == rollout.span.span.get_span_context().trace_id
+                        assert req.parent.trace_id == rollout.span.get_span_context().trace_id
             app.set_attribute("session", sid)
         agent.assign(0)
         agent.finish()
@@ -1825,12 +1715,13 @@ def test_agent_callback_preserves_its_call_or_falls_back_to_its_session(run):
         return []
 
     try:
-        call_rollout_fn(lambda *a, **k: asyncio.run(collect()), args, 0, evaluation=False)
+        with rollout_scope(args, 0):
+            call_rollout_fn(lambda *a, **k: asyncio.run(collect()), args, 0, evaluation=False)
         (batch,) = spans(root, "rl.rollout.generate")
         agents = {attrs(s)["rl.session.id"]: s for s in spans(root, "rl.agent.run")}
         details = {attrs(s)["rl.session.id"]: s for s in spans(root, "rl.rollout.sample")}
         calls = [s for s in exported.get_finished_spans() if s.name == "llm.call"]
-        assert len(calls) == 2 and attrs(batch)["rl.batch.size"] == "2"
+        assert len(calls) == 2
         for call in calls:
             sid = call.attributes["session"]
             assert details[sid]["parentSpanId"] == batch["spanId"]
@@ -1840,15 +1731,16 @@ def test_agent_callback_preserves_its_call_or_falls_back_to_its_session(run):
         external.shutdown()
 
 
-def test_prefetched_agent_keeps_first_parent_and_links_consumer(run):
+@pytest.mark.parametrize("batch_parent", [False, True])
+def test_prefetched_agent_keeps_first_parent_and_links_consumer(run, batch_parent):
     from relax.utils.rl_agent_trace import AgentTrace
 
     args, root = run
     args.agent_command = "agent.py"
     args.use_agentic_rollout = True
-    with tracing.rollout_call(args, 0, False):
-        origin = tracing.current_rollout()
-        origin.admit(["prefetched"])
+    with rollout_scope(args, 0) if batch_parent else tracing.stage(args, "custom.prepare", step=0):
+        origin = tracing.current_stage()
+
         session = SimpleNamespace(
             session_id="prefetched",
             session_sampling_params={},
@@ -1856,72 +1748,28 @@ def test_prefetched_agent_keeps_first_parent_and_links_consumer(run):
             forest=None,
             group=SimpleNamespace(group_id="g", result_cells={}, rollout_mode="train"),
         )
-        origin_carrier = origin.carrier()
+        origin_carrier = tracing.rollout_carrier(origin)
     agent = AgentTrace(args, session, SimpleNamespace(input_payload={}, rollout_trace=origin_carrier))
-    with tracing.rollout_call(args, 1, False):
-        consumer = tracing.current_rollout()
-        consumer.admit(["prefetched"])
-        agent.assign(1, consumer.carrier())
-        agent.assign(1, consumer.carrier())
+    with rollout_scope(args, 1) if batch_parent else tracing.stage(args, "custom.prepare", step=1):
+        consumer = tracing.current_stage()
+
+        agent.assign(1, tracing.rollout_carrier(consumer))
+        agent.assign(1, tracing.rollout_carrier(consumer))
         agent.finish()
-    roots = {attrs(s)["rl.step.id"]: s for s in spans(root, "rl.rollout.generate")}
+    parent_name = "rl.rollout.generate" if batch_parent else "custom.prepare"
+    roots = {attrs(s)["rl.step.id"]: s for s in spans(root, parent_name)}
     (detail,) = spans(root, "rl.rollout.sample")
     assert detail["parentSpanId"] == roots["0"]["spanId"]
     assert len(detail["links"]) == 1 and detail["links"][0]["spanId"] == roots["1"]["spanId"]
     memberships = artifact(detail, "rl.sample.memberships")
-    assert memberships == [
-        {"batch_id": attrs(roots["0"])["rl.batch.id"]},
-        {"batch_id": attrs(roots["1"])["rl.batch.id"], "step_id": "iteration:1"},
-    ]
-
-
-def test_rollout_prefetch_counts_late_admission_without_extending_duration(run, monkeypatch):
-    args, root = run
-    now = {"ns": 100}
-    monkeypatch.setattr(sdk_tracing.time, "time_ns", lambda: now["ns"])
-
-    async def exercise():
-        loop = asyncio.get_running_loop()
-        fetch, decision, cleanup = [loop.create_future() for _ in range(3)]
-        with tracing.rollout_call(args, 0, False) as origin:
-            origin.track_admission(fetch)
-            now["ns"] = 200
-        assert not spans(root, "rl.rollout.generate")
-        now["ns"] = 300
-        origin.track_admission(decision, cleanup)
-        fetch.set_result(None)
-        await asyncio.sleep(0)
-        assert not spans(root, "rl.rollout.generate")
-        decision.set_result(True)
-        origin.admit(["late"])
-        await asyncio.sleep(0)
-        cleanup.cancel()
-        await asyncio.sleep(0)
-
-    asyncio.run(exercise())
-    (record,) = spans(root, "rl.rollout.generate")
-    assert int(record["endTimeUnixNano"]) == 200
-    assert attrs(record)["rl.batch.size"] == "1"
-
-
-def test_resumed_group_attributes_model_version_to_consuming_rollout(run):
-    from relax.engine.rollout.base_types import RolloutFnTrainOutput, call_rollout_fn
-
-    args, root = run
-    args.use_agentic_rollout = True
-    member = sample()
-    member.metadata = {"_rl_sample_id": "resumed", "_rl_session_model_version": "actor-4"}
-    with tracing.rollout_call(args, 0, False) as origin:
-        origin.admit(["resumed"])
-
-    def consume(*args, **kwargs):
-        tracing.current_rollout().admit(["resumed"])
-        return RolloutFnTrainOutput(samples=[[member]])
-
-    call_rollout_fn(consume, args, 1, evaluation=False)
-    roots = {attrs(s)["rl.step.id"]: attrs(s) for s in spans(root, "rl.rollout.generate")}
-    assert "rl.model.version" not in roots["0"]
-    assert roots["1"]["rl.model.version"] == "actor-4"
+    assert memberships == (
+        [
+            {"batch_id": attrs(roots["0"])["rl.batch.id"]},
+            {"batch_id": attrs(roots["1"])["rl.batch.id"], "step_id": "iteration:1"},
+        ]
+        if batch_parent
+        else [{"step_id": "iteration:1"}]
+    )
 
 
 def test_role_startup_across_threads_and_replacement_processes(run):

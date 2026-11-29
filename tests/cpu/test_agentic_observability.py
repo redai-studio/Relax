@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import threading
 from argparse import Namespace
@@ -630,16 +631,12 @@ def rollout_module(monkeypatch):
     sys.modules.pop("relax.agentic.rollout", None)
 
 
-def test_resident_step_rebinds_a_surviving_group_and_clears_owner_on_failure(tmp_path, rollout_module, monkeypatch):
+def test_resident_task_keeps_call_context_across_steps_and_failure(tmp_path, rollout_module, monkeypatch, otel_trace):
     from relax.engine.filters.base_types import call_dynamic_filter
-    from relax.utils.rl_tracing import initialize_run, rollout_call
+    from relax.utils.rl_tracing import flush, initialize_run, telemetry
     from scripts.tools.validate_rl_traces import attributes
 
     args = _obs_args(tmp_path, use_agentic_rollout=True)
-    monkeypatch.setenv("RELAX_OTEL_ENABLED", "1")
-    monkeypatch.setenv("RELAX_OTEL_DIR", str(tmp_path))
-    monkeypatch.delenv("RELAX_OTEL_RUN_ID", raising=False)
-    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
     initialize_run(args)
     pipeline = object.__new__(rollout_module.AgenticResidentPipeline)
 
@@ -660,31 +657,33 @@ def test_resident_step_rebinds_a_surviving_group_and_clears_owner_on_failure(tmp
             raise RuntimeError("step failed")
 
         monkeypatch.setattr(pipeline, "_run_step", body)
-        with rollout_call(args, 0, False):
+        with telemetry().rollout_generate(step=0):
             task = await pipeline.run_step(0)
-        with pytest.raises(RuntimeError, match="step failed"), rollout_call(args, 1, False):
+        with (
+            pytest.raises(RuntimeError, match="step failed"),
+            telemetry().rollout_generate(step=1),
+        ):
             await pipeline.run_step(1)
         after_failure.set()
         await task
 
     asyncio.run(scenario())
+    flush()
     records = [
         span
-        for path in (tmp_path / args.rl_trace_run_id).glob("*.jsonl")
+        for path in otel_trace.rglob("*.jsonl")
         for payload in _read_jsonl(path)
         for resource in payload["resourceSpans"]
         for scope in resource["scopeSpans"]
         for span in scope["spans"]
     ]
-    second = next(
-        s
-        for s in records
-        if s["name"] == "rl.rollout.generate" and attributes(s["attributes"])["rl.step.id"] == "iteration:1"
+    first = next(
+        s for s in records if s["name"] == "rl.rollout.generate" and attributes(s["attributes"])["rl.step.id"] == "0"
     )
-    during, after = [s for s in records if s["name"] == "rl.data.filter"]
-    assert (during["traceId"], during["parentSpanId"]) == (second["traceId"], second["spanId"])
-    assert attributes(during["attributes"])["rl.step.id"] == "iteration:1"
-    assert not after.get("parentSpanId") and "rl.step.id" not in attributes(after["attributes"])
+    filters = [s for s in records if s["name"] == "rl.data.filter"]
+    assert len(filters) == 2
+    assert all((s["traceId"], s["parentSpanId"]) == (first["traceId"], first["spanId"]) for s in filters)
+    assert all(attributes(s["attributes"])["rl.step.id"] == "0" for s in filters)
 
 
 def _obs_pipeline(module, args):
@@ -1863,6 +1862,25 @@ def test_runtime_sample_messages_validates_each_prompt(prompt, expected):
         assert _sample_messages(Sample(prompt=prompt)) == expected
 
 
+@pytest.fixture
+def otel_trace(tmp_path, monkeypatch):
+    from rl_lens import tracing as sdk_tracing
+
+    for name in list(os.environ):
+        if name.startswith(("RL_LENS_", "OTEL_")):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    monkeypatch.setenv("OTEL_EXPORTER_FILE_DIR", str(tmp_path / "otel"))
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PID", None)
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PROVIDER", None)
+    monkeypatch.setattr(sdk_tracing, "_TRACER", None)
+    monkeypatch.setattr(sdk_tracing, "_TRACER_INITIALIZATION_FAILED", False)
+    yield tmp_path / "otel"
+    if sdk_tracing._TRACER_PROVIDER is not None:
+        sdk_tracing._TRACER_PROVIDER.shutdown()
+
+
 def _session_observation_fixture(tmp_path):
     from relax.agentic.observability import SessionObservation
     from relax.agentic.session import service
@@ -1892,14 +1910,9 @@ def _session_observation_fixture(tmp_path):
 
 
 @pytest.mark.parametrize("outcome", ["completed", "failed", "pause_resume"])
-def test_session_lifecycle_exports_one_otel_agent_span(tmp_path, rollout_module, monkeypatch, outcome):
+def test_session_lifecycle_exports_one_otel_agent_span(tmp_path, rollout_module, otel_trace, outcome):
     from relax.agentic.runner import AgentExecutionError
-    from relax.utils.rl_tracing import initialize_run
-
-    monkeypatch.setenv("RELAX_OTEL_DIR", str(tmp_path / "otel"))
-    monkeypatch.setenv("RELAX_OTEL_ENABLED", "1")
-    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
-    monkeypatch.delenv("RELAX_OTEL_RUN_ID", raising=False)
+    from relax.utils.rl_tracing import flush, initialize_run
 
     async def scenario():
         shard, session = _session_observation_fixture(tmp_path)
@@ -1936,7 +1949,8 @@ def test_session_lifecycle_exports_one_otel_agent_span(tmp_path, rollout_module,
         original_context = session.observation.rl_trace.span.context()
         if outcome == "pause_resume":
             await shard.pause_generation()
-            assert not list((tmp_path / "otel").rglob("*.jsonl"))
+            assert session.observation.rl_trace.sample.span.is_recording()
+            assert session.observation.rl_trace.span.span.is_recording()
             await shard.resume_generation(1)
             assert session.observation.rl_trace.span.context() == original_context
         finished.set()
@@ -1946,14 +1960,15 @@ def test_session_lifecycle_exports_one_otel_agent_span(tmp_path, rollout_module,
         await shard._trajectory_recorder.aclose()
 
     asyncio.run(scenario())
+    flush()
     records = []
-    for path in (tmp_path / "otel").rglob("*.jsonl"):
+    for path in otel_trace.rglob("*.jsonl"):
         for payload in _read_jsonl(path):
             for resource in payload["resourceSpans"]:
                 for scope in resource["scopeSpans"]:
                     records.extend(scope["spans"])
     (record,) = [span for span in records if span["name"] == "rl.agent.run"]
-    assert {span["name"] for span in records} == {"rl.agent.run", "rl.rollout.sample", "rl.rollout.generate"}
+    assert {span["name"] for span in records} == {"rl.agent.run", "rl.rollout.sample"}
     attributes = {item["key"]: next(iter(item["value"].values())) for item in record["attributes"]}
     assert attributes["rl.session.id"] == "s"
     assert attributes["rl.session.export_count"] == ("0" if outcome == "failed" else "1")
@@ -1961,7 +1976,7 @@ def test_session_lifecycle_exports_one_otel_agent_span(tmp_path, rollout_module,
     if outcome == "pause_resume":
         assert "rl.step.id" not in attributes
     else:
-        assert attributes["rl.step.id"] == "iteration:0"
+        assert attributes["rl.step.id"] == "0"
     assert "rl.trajectory.data_ref" not in attributes
     data = json.loads(attributes["rl.trajectory.data"])
     assert data["execution"]["result"] == ("failed" if outcome == "failed" else "completed")
@@ -2819,14 +2834,9 @@ def test_backend_timing_omits_missing_invalid_and_unrelated_fields():
 
 
 @pytest.mark.parametrize("startup_failure", [False, True])
-def test_real_shard_group_exports_batch_and_sample_spans(tmp_path, rollout_module, monkeypatch, startup_failure):
+def test_real_shard_group_exports_sample_spans_without_rollout(tmp_path, rollout_module, otel_trace, startup_failure):
     from relax.agentic.pipeline import SessionSpec
-    from relax.utils.rl_tracing import initialize_run
-
-    monkeypatch.setenv("RELAX_OTEL_DIR", str(tmp_path / "otel"))
-    monkeypatch.setenv("RELAX_OTEL_ENABLED", "1")
-    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
-    monkeypatch.delenv("RELAX_OTEL_RUN_ID", raising=False)
+    from relax.utils.rl_tracing import flush, initialize_run
 
     async def scenario():
         shard, _ = _session_observation_fixture(tmp_path)
@@ -2880,19 +2890,21 @@ def test_real_shard_group_exports_batch_and_sample_spans(tmp_path, rollout_modul
         await shard._trajectory_recorder.aclose()
 
     asyncio.run(scenario())
+    flush()
     records = [
         span
-        for path in (tmp_path / "otel").rglob("*.jsonl")
+        for path in otel_trace.rglob("*.jsonl")
         for payload in _read_jsonl(path)
         for resource in payload["resourceSpans"]
         for scope in resource["scopeSpans"]
         for span in scope["spans"]
     ]
-    (batch,) = [span for span in records if span["name"] == "rl.rollout.generate"]
+    assert not [span for span in records if span["name"] == "rl.rollout.generate"]
     samples = [span for span in records if span["name"] == "rl.rollout.sample"]
     agents = [span for span in records if span["name"] == "rl.agent.run"]
     assert len(samples) == len(agents) == 2
-    assert all(s["parentSpanId"] == batch["spanId"] and s["traceId"] == batch["traceId"] for s in samples)
+    assert all(not s.get("parentSpanId") for s in samples)
     assert {a["parentSpanId"] for a in agents} == {s["spanId"] for s in samples}
-    assert all(a["traceId"] == batch["traceId"] for a in agents)
-    assert batch.get("status", {}).get("code", 0) == (2 if startup_failure else 0)
+    sample_traces = {sample["spanId"]: sample["traceId"] for sample in samples}
+    assert all(a["traceId"] == sample_traces[a["parentSpanId"]] for a in agents)
+    assert all(a.get("status", {}).get("code", 0) == (2 if startup_failure else 0) for a in agents)

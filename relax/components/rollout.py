@@ -21,6 +21,7 @@ from relax.engine.rollout.base_types import DatasetStateMismatchError
 from relax.utils.env import Envs
 from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.rl_service_trace import trace_replica_init
+from relax.utils.rl_tracing import current_headers
 from relax.utils.tq.lifecycle import attach_tq_client
 
 
@@ -453,7 +454,7 @@ class Rollout(Base):
 
                 self._logger.info(f"Start rollout {local_step}/{self.config.num_rollout}")
                 try:
-                    await self.rollout_manager.generate.remote(rollout_id=local_step)
+                    await self.rollout_manager.generate.remote(rollout_id=local_step, trace_headers=current_headers())
                     if self.config.offload_rollout:
                         await self.rollout_manager.offload.remote()
                 except Exception as e:

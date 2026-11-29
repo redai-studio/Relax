@@ -6,9 +6,7 @@ from __future__ import annotations
 
 import copy
 import time
-from contextvars import ContextVar
 from datetime import datetime
-from functools import wraps
 from typing import Any
 
 from relax.utils.agentic_obs.writers import best_effort
@@ -32,78 +30,6 @@ def _timestamps(value: Any) -> Any:
     return result
 
 
-_AGENT_BATCH: ContextVar[AgentBatch | None] = ContextVar("rl_agent_batch", default=None)
-
-
-class AgentBatch:
-    def __init__(self, args: Any, group_id: str, mode: str, sessions: set[str]) -> None:
-        self.expected = sessions
-        self.finished: set[str] = set()
-        self.steps: set[int] = set()
-        self.error: BaseException | None = None
-        self.versions: dict[str, str | None] = {}
-        self.span = telemetry(args).rollout_generate(
-            inherit_step=False,
-            batch_size=len(sessions),
-            purpose="evaluation" if mode == "eval" else "training",
-            mode="agentic",
-            model_name=model_name(args),
-            backend_name="sglang",
-            attributes={"rl.group.id": group_id},
-        )
-
-    @best_effort
-    def finish(
-        self,
-        identity: str,
-        steps: set[int],
-        error: BaseException | None,
-        version: str | None = None,
-        *,
-        end_time: int | None = None,
-    ) -> None:
-        self.finished.add(identity)
-        self.versions[identity] = version
-        self.steps.update(steps)
-        self.error = self.error or error
-        if self.finished >= self.expected:
-            self.close(end_time=end_time)
-
-    @best_effort
-    def close(self, error: BaseException | None = None, *, end_time: int | None = None) -> None:
-        self.span.freeze_end(end_time)
-        versions = set(self.versions.values())
-        if len(self.versions) == len(self.expected) and len(versions) == 1 and None not in versions:
-            self.span.set("rl.model.version", next(iter(versions)))
-        if len(self.steps) == 1:
-            for key, value in iteration_attributes(next(iter(self.steps))).items():
-                self.span.set(key, value)
-        self.span.data("rl.sample.memberships", [{"step_id": f"iteration:{step}"} for step in sorted(self.steps)])
-        self.span.end(self.error or error)
-
-
-def trace_agentic_group(function: Any) -> Any:
-    @wraps(function)
-    async def call(owner: Any, rollout_mode: str, group_id: str, session_specs: Any) -> Any:
-        # Ray serializes this wrapper by value as part of the actor class.
-        from relax.utils.rl_agent_trace import _AGENT_BATCH
-
-        if not enabled(owner.args) or not session_specs or getattr(session_specs[0], "rollout_trace", None):
-            return await function(owner, rollout_mode, group_id, session_specs)
-        batch = AgentBatch(owner.args, group_id, rollout_mode, {spec.session_id for spec in session_specs})
-        token = _AGENT_BATCH.set(batch)
-        try:
-            return await function(owner, rollout_mode, group_id, session_specs)
-        except BaseException as error:
-            # start_group has already joined its failure cleanup at this point.
-            batch.close(error)
-            raise
-        finally:
-            _AGENT_BATCH.reset(token)
-
-    return call
-
-
 class AgentTrace:
     def __init__(self, args: Any, session: Any, session_input: Any) -> None:
         self.observation = session.observation
@@ -123,21 +49,18 @@ class AgentTrace:
             self.input["tools"] = copy.deepcopy(session_input.input_payload.get("tools", []))
         self.external_links = copy.deepcopy(getattr(session.forest, "static_metadata", {}).get("external_links", []))
         origin = getattr(session_input, "rollout_trace", None)
-        self.batch = None
-        if origin is None:
-            # Direct Shard calls outside a framework rollout own their standalone group.
-            self.batch = _AGENT_BATCH.get() or AgentBatch(
-                args, session.group.group_id, session.group.rollout_mode, {session.session_id}
-            )
-        attrs = origin["attributes"] if origin else self.batch.span.child_attributes()
+        self.parent_context = origin["context"] if origin else None
+        attrs = origin["attributes"] if origin else {}
         attrs = {k: v for k, v in attrs.items() if k != "rl.step.id"}
         self.batch_id = attrs.get("rl.batch.id")
-        self.memberships: list[dict[str, str]] = [{"batch_id": self.batch_id}]
+        self.memberships: list[dict[str, str]] = [{"batch_id": self.batch_id}] if self.batch_id is not None else []
         self.sample = telemetry(args).rollout_sample(
-            parent=self.batch.span if self.batch else None,
+            parent=None,
             parent_headers=origin["headers"] if origin else None,
             inherit_step=False,
             attributes={
+                "rl.model.name": model_name(args),
+                "rl.purpose": "evaluation" if session.group.rollout_mode == "eval" else "training",
                 **attrs,
                 "rl.prompt.id": self.prompt_id,
                 "rl.group.id": session.group.group_id,
@@ -164,13 +87,15 @@ class AgentTrace:
     @best_effort
     def assign(self, iteration: int, rollout_trace: dict | None = None) -> None:
         self.steps.add(iteration)
-        batch_id = rollout_trace["attributes"]["rl.batch.id"] if rollout_trace else self.batch_id
-        membership = {"batch_id": batch_id, "step_id": f"iteration:{iteration}"}
+        batch_id = rollout_trace["attributes"].get("rl.batch.id") if rollout_trace else self.batch_id
+        membership = {"step_id": f"iteration:{iteration}"}
+        if batch_id is not None:
+            membership["batch_id"] = batch_id
         if batch_id == self.batch_id and self.memberships == [{"batch_id": self.batch_id}]:
             self.memberships.clear()
         if membership not in self.memberships:
             self.memberships.append(membership)
-            if rollout_trace and batch_id != self.batch_id:
+            if rollout_trace and rollout_trace["context"] != self.parent_context:
                 self.sample.add_link(rollout_trace["context"])
 
     @best_effort
@@ -307,8 +232,6 @@ class AgentTrace:
         finally:
             self.span.end(error)
             self.sample.end(error)
-            if self.batch is not None:
-                self.batch.finish(self.session_id, self.steps, error, self.version, end_time=end_time)
 
 
 @best_effort

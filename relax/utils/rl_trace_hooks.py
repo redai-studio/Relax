@@ -10,7 +10,7 @@ import inspect
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from typing import Any, Callable
@@ -20,7 +20,6 @@ from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.rl_sample_trace import admit_sample, sample_attributes
 from relax.utils.rl_tracing import (
     Stage,
-    current_rollout,
     current_stage,
     enabled,
     inference_context,
@@ -34,51 +33,15 @@ _PURPOSE: ContextVar[str] = ContextVar("rl_purpose", default="training")
 _GENERATION_BATCH: ContextVar[GenerationBatch | None] = ContextVar("rl_generation_batch", default=None)
 _REWARD_BATCH: ContextVar[RewardBatch | None] = ContextVar("rl_reward_batch", default=None)
 
-_RESIDENT_ROLLOUT_PARENT: ContextVar[Callable[[], Stage | None] | None] = ContextVar(
-    "rl_resident_rollout_parent", default=None
-)
-
-
-@contextmanager
-def resident_rollout_parent(get_parent: Callable[[], Stage | None]) -> Iterator[None]:
-    """Look up the current invocation when a resident task starts a new
-    operation."""
-    invocation = current_rollout()
-
-    def active_parent() -> Stage | None:
-        current = current_rollout()
-        # A nested framework call establishes its own owner even inside a resident task.
-        if current is not invocation:
-            return current.span if current is not None else None
-        return get_parent()
-
-    token = _RESIDENT_ROLLOUT_PARENT.set(active_parent)
-    try:
-        yield
-    finally:
-        _RESIDENT_ROLLOUT_PARENT.reset(token)
-
-
-# Backwards compatibility with the scoring-only context manager.
-resident_reward_parent = resident_rollout_parent
-
 
 def _rollout_stage_options(attributes: dict[str, Any], parent: Stage | None = None) -> dict[str, Any]:
-    """Bind the caller at operation start; source Links and target partitions
-    have separate meanings."""
-    resident_parent = _RESIDENT_ROLLOUT_PARENT.get()
+    """Use the active caller and its operation attributes."""
+    parent = current_stage() if parent is None else parent
     if parent is None:
-        if resident_parent is not None:
-            parent = resident_parent()
-        elif (rollout := current_rollout()) is not None:
-            parent = rollout.span
-    if parent is None:
-        # Between resident invocations a long-lived task still has its launch iteration in its Context.
-        return {"parent": None, "attributes": attributes, "inherit_step": resident_parent is None}
+        return {"attributes": attributes}
     ownership = parent.child_attributes()
     return {
         "parent": parent,
-        "inherit_step": False,
         "attributes": {
             **attributes,
             **{key: ownership[key] for key in ("rl.purpose", "rl.step.id") if key in ownership},
@@ -143,19 +106,6 @@ def _publish_source(samples: list[Any], observation: Any) -> None:
             sample.metadata["_rl_source"] = carrier
 
 
-@best_effort
-def _record_generation_version(observation: Any, samples: list[Any]) -> None:
-    histories = [getattr(sample, "weight_versions", []) for sample in samples]
-    if not histories or any(not history for history in histories):
-        return
-    versions = [version for history in histories for version in history]
-    if any(version is None or version == "" for version in versions):
-        return
-    unique = {str(version) for version in versions}
-    if len(unique) == 1:
-        observation.set("rl.model.version", next(iter(unique)))
-
-
 class GenerationBatch:
     """Observe admitted tasks without waiting for their reward/transfer
     tails."""
@@ -163,14 +113,10 @@ class GenerationBatch:
     def __init__(self, args: Any, evaluation: bool) -> None:
         self.args = args
         self.evaluation = evaluation
-        self.rollout = current_rollout()
-        self.observation: Stage | None = self.rollout.span if self.rollout else None
+        self.observation = current_stage()
         self.members: dict[int, Any] = {}
         self.pending: set[int] = set()
         self.owners: dict[int, asyncio.Task] = {}
-        self.versions: set[str] = set()
-        self.unknown_version = False
-        self.error: BaseException | None = None
         self.end_time: int | None = None
         self.sealed = False
         self.pipeline_tasks: set[asyncio.Task] = set()
@@ -202,26 +148,11 @@ class GenerationBatch:
             # A child replaces its group task as owner. A failing gather must
             # not close siblings that are still generating.
             self.owners[identity] = task
-        if identities and self.observation is None:
-            self.observation = telemetry(self.args).rollout_generate(
-                purpose="evaluation" if self.evaluation else "training",
-                model_name=model_name(self.args),
-                backend_name="sglang",
-            )
-        if self.observation is not None:
-            self.observation.set("rl.backend.name", "sglang")
-            if self.rollout is None:
-                self.observation.set("rl.batch.size", len(self.members))
-            multi_turn = getattr(self.args, "custom_generate_function_path", None) or any(
-                getattr(sample, "generate_function_path", None) for sample in self.members.values()
-            )
-            if multi_turn or self.rollout is None:
-                self.observation.set("rl.rollout.mode", "multi_turn" if multi_turn else "single_turn")
-            for identity in identities:
-                if identity not in self.sample_observations:
-                    self.sample_observations[identity] = admit_sample(
-                        self.args, self.members[identity], self.observation
-                    )
+        for identity in identities:
+            if identity not in self.sample_observations:
+                self.sample_observations[identity] = admit_sample(
+                    self.args, self.members[identity], self.observation, evaluation=self.evaluation
+                )
 
         @best_effort
         def done(finished: asyncio.Task) -> None:
@@ -245,17 +176,6 @@ class GenerationBatch:
         self.end_time = time.time_ns()
         self.pending.remove(identity)
         self.owners.pop(identity, None)
-        if error is not None and self.error is None:
-            self.error = error
-        histories = [getattr(result, "weight_versions", []) for result in results]
-        if not histories or any(not history for history in histories):
-            self.unknown_version = True
-        for history in histories:
-            for version in history or []:
-                if version is None or version == "":
-                    self.unknown_version = True
-                else:
-                    self.versions.add(str(version))
         observation = self.sample_observations.pop(identity, None)
         if observation is not None:
             observation.finish(sample, results, error, end_time=self.end_time)
@@ -264,11 +184,7 @@ class GenerationBatch:
     @best_effort
     def close_if_finished(self) -> None:
         self.close_rewards()
-        if self.sealed and not self.pending and self.observation is not None:
-            if self.rollout is None:
-                if not self.unknown_version and len(self.versions) == 1:
-                    self.observation.set("rl.model.version", next(iter(self.versions)))
-                self.observation.end(self.error, end_time=self.end_time)
+        if self.sealed and not self.pending:
             self.members.clear()
             self.owners.clear()
 
@@ -329,40 +245,19 @@ def trace_generation(function: Callable) -> Callable:
                 raise
             finally:
                 batch.finish(sample, results, error)
-        # If a custom callback generates directly, retain its framework invocation.
-        rollout = current_rollout()
-        scope = (
-            nullcontext(rollout.span)
-            if rollout
-            else telemetry(args).rollout_generate(
-                batch_size=1,
-                purpose="evaluation" if kwargs.get("evaluation", False) else "training",
-                mode="multi_turn"
-                if getattr(sample, "generate_function_path", None)
-                or getattr(args, "custom_generate_function_path", None)
-                else "single_turn",
-                model_name=model_name(args),
-                backend_name="sglang",
-            )
-        )
-        with scope as observation:
-            detail = admit_sample(args, sample, observation)
-            results, error = [], None
-            try:
-                with inference_context(detail.span if detail is not None else None):
-                    result = await function(state, args, sample, *rest, **kwargs)
-                results = _samples(result)
-                if rollout is None:
-                    observation.freeze_end()
-                    _record_generation_version(observation, results)
-                return result
-            except BaseException as exc:
-                error = exc
-                raise
-            finally:
-                end_time = time.time_ns() if rollout else observation.freeze_end()
-                if detail is not None:
-                    detail.finish(sample, results, error, end_time=end_time)
+        detail = admit_sample(args, sample, current_stage(), evaluation=kwargs.get("evaluation", False))
+        results, error = [], None
+        try:
+            with inference_context(detail.span if detail is not None else None):
+                result = await function(state, args, sample, *rest, **kwargs)
+            results = _samples(result)
+            return result
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            if detail is not None:
+                detail.finish(sample, results, error, end_time=time.time_ns())
 
     return call
 

@@ -51,9 +51,9 @@ from relax.utils.agentic_obs import agentic_obs_enabled
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_utils import finalize_rollout_explicit_metric_values
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
-from relax.utils.rl_trace_hooks import resident_rollout_parent, trace_iteration
-from relax.utils.rl_tracing import Stage, current_rollout, iteration_context
+from relax.utils.rl_trace_hooks import trace_iteration
 from relax.utils.rl_tracing import enabled as rl_tracing_enabled
+from relax.utils.rl_tracing import iteration_context
 from relax.utils.training.eval_config import EvalDatasetConfig
 from relax.utils.training.train_dump_utils import save_debug_rollout_data
 from relax.utils.types import Sample
@@ -287,7 +287,6 @@ class AgenticResidentPipeline:
         self._group_observations: dict[asyncio.Task[Optional[GroupExport]], _GroupObservation] = {}
         self._finalized_groups: Deque[GroupExport] = deque()
         self._active_step: Optional[_StepContext] = None
-        self._rollout_parent: Stage | None = None
         self._stage_recorder = StageRecorder(args)
 
     def snapshot(self) -> dict[str, object]:
@@ -317,14 +316,7 @@ class AgenticResidentPipeline:
         """Generate one rollout step while resident Group refs may cross
         steps."""
 
-        rollout = current_rollout()
-        self._rollout_parent = rollout.span if rollout is not None else None
-        try:
-            # A Group task can outlive a step. Resolve its owner when each operation starts.
-            with resident_rollout_parent(lambda: self._rollout_parent):
-                return await self._run_step(rollout_id)
-        finally:
-            self._rollout_parent = None
+        return await self._run_step(rollout_id)
 
     async def _run_step(self, rollout_id: int) -> RolloutFnTrainOutput:
         started_at = time.monotonic()

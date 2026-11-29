@@ -57,7 +57,7 @@ from relax.utils.metrics.rollout_metrics import (
 )
 from relax.utils.misc import load_function
 from relax.utils.reload_utils import ReloadableMixin
-from relax.utils.rl_tracing import set_process_role
+from relax.utils.rl_tracing import set_process_role, telemetry, traced
 from relax.utils.s3_model_loader import (
     build_runai_streamer_env_for_load,
     prepare_model_maybe_update_args,
@@ -1416,7 +1416,12 @@ class RolloutManager(ReloadableMixin):
         assert self.args.rollout_global_dataset
         return ray.get(self.data_source.lengths.remote()) // self.args.rollout_batch_size
 
-    async def generate(self, rollout_id):
+    @traced(
+        telemetry().rollout_generate,
+        step="rollout_id",
+        parent_headers="trace_headers",
+    )
+    async def generate(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> None:
         self._begin_generation()
         self.rollout_id = rollout_id
         self.health_monitoring_resume()
