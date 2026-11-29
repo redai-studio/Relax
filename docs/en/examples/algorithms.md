@@ -76,7 +76,7 @@ Keep reward normalization enabled and remove `--disable-rewards-normalization`, 
 
 | Parameter | Parser default | Description |
 |---|---|---|
-| `--rollout-top-logprobs-num` | `128` | Candidate count K, from 1 to the real vocabulary size; larger values increase collection, transfer, and scoring costs without changing sampling top-k |
+| `--rollout-top-logprobs-num` | `128` | SC candidate width K (1 to the real vocabulary size), independent of sampling top-k. When `0 < top_k <= K` and native support probabilities are available, SC uses those candidates directly. Other supported configurations request top-K logprobs. |
 | `--score-centering-is` | `none` | Internal importance weighting: `none`, `tis`, or `mis`, applied to both the sampled and centering terms |
 | `--score-centering-tis-clip` | `2.0` | Positive finite weight upper bound for TIS |
 | `--score-centering-mis-low` | `0.5` | Lower bound of the MIS retained-weight interval |

@@ -225,7 +225,7 @@ bash scripts/training/text/run-qwen3-4B-8xgpu.sh
 
 | 参数                         | 默认值 | 说明                                                                                      |
 | ---------------------------- | ------ | ----------------------------------------------------------------------------------------- |
-| `--rollout-top-logprobs-num` | `128`  | 手动设置每个生成位置记录的候选数量 K，要求 `1 ≤ K ≤ 模型真实词表大小`；一次运行中保持固定 |
+| `--rollout-top-logprobs-num` | `128`  | 手动设置每个生成位置使用的候选宽度 K，范围 `1 ≤ K ≤ 模型真实词表大小`，一次运行中保持固定 |
 | `--score-centering-is`       | `none` | 内部 importance weighting：`none`、`tis` 或 `mis`，同时作用于 sampled 项与中心化修正项    |
 | `--score-centering-tis-clip` | `2.0`  | TIS 权重上限 c，须为有限正数；权重为 `min(r, c)`                                          |
 | `--score-centering-mis-low`  | `0.5`  | MIS 权重保留区间下界 l                                                                    |
@@ -233,9 +233,9 @@ bash scripts/training/text/run-qwen3-4B-8xgpu.sh
 
 这里 `r = pθ(a|h) / q(a|h)`，分母 q 始终来自实际生成调用。`none` 的 sampled weight 为 1；`mis` 在 `l ≤ r ≤ u` 时保留权重 r，否则设为 0。MIS 的 sampled weight 为 0 时仍保留中心化修正项，不删除该 token，也不改变有效 token 分母。
 
-`--rollout-top-logprobs-num` 控制 SC 的候选记录量，现有 `--rollout-top-k` 控制采样过滤，两者独立。增大 K 会增加存储、传输与评分开销，并减少依赖尾部近似的范围，不保证训练收益单调提高。尾部概率计算使用固定 `1e-6` floor，没有额外 epsilon 参数。
+`--rollout-top-k` 控制采样过滤。当 `0 < top_k <= K` 且 SGLang 提供完整原生支持集及逐候选行为概率 q 时，SC 直接使用这些候选 ID 和概率。其余受支持的配置请求 top-K logprobs，此时增大 K 会增加采集开销，也可减少对尾部近似的依赖。尾部概率计算使用固定 `1e-6` floor，没有额外 epsilon 参数。
 
-固定 K 的候选记录加尾部近似不等于完整截断 support replay。生成端的 support 信息仅用于恢复真实 behavior q；训练端仍在完整模型词表上计算 p，不按生成 support 重放过滤或重新归一化。
+候选标记为完整支持集时，SC 将全词表计算的训练侧概率在该支持集上重新归一化。
 
 SC 还需遵守以下已有参数约束：
 
