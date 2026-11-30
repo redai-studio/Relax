@@ -51,7 +51,7 @@ def _make_args(global_batch_size=4, max_tokens_per_gpu=128, num_rollout=1):
         sft_prefetch_chunk_size=32,
         sft_prefetch_num_workers=4,
         loss_type="sft",
-        tq_config=SimpleNamespace(),
+        tq_config=SimpleNamespace(eval_prompt_data=None, generation_task=None),
         hf_checkpoint="/fake/model",
         start_rollout_id=0,
         seed=42,
@@ -59,6 +59,7 @@ def _make_args(global_batch_size=4, max_tokens_per_gpu=128, num_rollout=1):
         sft_async_prepack=False,
         sft_image_preprocess_on_rank=False,
         custom_dataset_class_path=None,
+        generation_task=None,
     )
 
 
@@ -71,7 +72,7 @@ def _patch_pipeline_dependencies(monkeypatch, n_samples: int = 8):
     fake_ds.restrict_training_size = MagicMock(return_value=None)
     fake_ds.restrict_training_indices = MagicMock(return_value=None)
     fake_ds.stop = MagicMock(return_value=None)
-    fake_ds.index_manager = SimpleNamespace(current_epoch=0)
+    fake_ds.index_manager = SimpleNamespace(current_epoch=0, eval_prompt_data=None, generation_task=None)
 
     async def _get_batch_async(n):
         return fake_processed[:n], False
@@ -844,6 +845,8 @@ async def test_classification_eval_pads_without_dropping_real_samples(n_real, im
         multimodal_keys={"image": "images"} if image_preprocess_on_rank else None,
         sft_image_preprocess_on_rank=image_preprocess_on_rank,
         sft_eval_chunk_drain_timeout_sec=1,
+        eval_prompt_data=None,
+        generation_task=None,
     )
     sft.step = 0
     sft.data_system_client = fake_client
@@ -898,9 +901,11 @@ async def test_preference_eval_preserves_pairs_and_partial_batches(loss_type, n_
         global_batch_size=4,
         data_parallel_size=dp_size,
         multimodal_keys=None,
+        eval_prompt_data=None,
+        generation_task=None,
     )
     sft.step = 20
-    sft.data_system_client = SimpleNamespace(async_put=AsyncMock())
+    sft.data_system_client = SimpleNamespace(async_put=AsyncMock(), eval_prompt_data=None, generation_task=None)
     sft._logger_instance = MagicMock()
     sft._build_eval_batches = MagicMock(return_value=pairs)
     sft._wait_for_partition_drained = AsyncMock(return_value=True)
@@ -1067,6 +1072,8 @@ async def test_causal_eval_keeps_every_real_sample_and_zero_masks_padding(n_real
         global_batch_size=4,
         task_type="causal_lm",
         multimodal_keys=None,
+        eval_prompt_data=None,
+        generation_task=None,
     )
     sft.step = 0
     sft._logger_instance = MagicMock()

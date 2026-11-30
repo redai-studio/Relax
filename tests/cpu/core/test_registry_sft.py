@@ -24,7 +24,7 @@ def _cfg(**kwargs):
         advantage_estimator="grpo",
     )
     defaults.update(kwargs)
-    return SimpleNamespace(**defaults)
+    return SimpleNamespace(**defaults, generation_task=None)
 
 
 def _registry_module():

@@ -108,6 +108,7 @@ def test_forward_offload_preserves_adam_updates_and_releases_master_memory(
         decoder_seq_length=None,
         reuse_grad_buf_for_mxfp8_param_ag=False,
         overlap_param_gather=False,
+        mtp_only_training=False,
     )
     monkeypatch.setattr(module, "get_args", lambda: args)
     monkeypatch.setattr(module.capture_hooks, "begin_step_for", Mock())

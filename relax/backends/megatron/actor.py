@@ -818,7 +818,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and getattr(self, "rollout_manager", None) is None
             and getattr(self, "_active_model_tag", None) == "actor"
             and set(self.weights_backuper.backup_tags) == {"actor"}
-            and getattr(self.args, "sft_predict_interval", None) is None
+            and self.args.sft_predict_interval is None
             and not any(
                 getattr(self.args, flag, False)
                 for flag in (

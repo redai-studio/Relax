@@ -28,6 +28,7 @@ def _args(**overrides) -> Namespace:
         "use_gloo_process_groups": True,
         "sft_chunked_logits": False,
         "enable_mtp_training": False,
+        "mtp_only_training": False,
         "calculate_per_token_loss": False,
         "lora_rank": 0,
         "hidden_dropout": 0.0,
