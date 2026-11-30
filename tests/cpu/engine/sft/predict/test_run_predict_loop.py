@@ -452,8 +452,11 @@ async def test_predict_workload_uses_managed_admission_and_returns_permits(monke
     async def observe(*args):
         return snapshot
 
-    async def admit(role, model, trace):
-        return ledger.admit(model)
+    batch_sizes = []
+
+    async def admit(role, requests):
+        batch_sizes.append(len(requests))
+        return [("default", "http://engine", False, ledger.admit("default")) for _ in requests]
 
     async def complete(permit, *args):
         await ledger.complete(permit)
@@ -466,7 +469,7 @@ async def test_predict_workload_uses_managed_admission_and_returns_permits(monke
             name: SimpleNamespace(remote=method)
             for name, method in {
                 "snapshot": observe,
-                "admit_request": admit,
+                "route_and_admit_batch": admit,
                 "complete_request": complete,
                 "wait_ready": ready,
             }.items()
@@ -508,6 +511,7 @@ async def test_predict_workload_uses_managed_admission_and_returns_permits(monke
         workload.inference = SimpleNamespace(resume_health_monitoring=ready)
         samples = [Sample(index=i, tokens=[10]) for i in range(2)] if scoring else None
         assert await workload.generate_predict(["one", "two"], samples=samples) == ["one done", "two done"]
+        assert batch_sizes == [2]
         if scoring:
             assert all(sample.tokens == [10, 42] and sample.rollout_tokens == [10, 42] for sample in samples)
             assert all(sample.response_length == 1 and sample.rollout_log_probs == [-0.5] for sample in samples)

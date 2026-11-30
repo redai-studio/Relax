@@ -13,6 +13,7 @@ from starlette.requests import Request
 
 from relax.components.inference_gateway import InferenceGateway
 from relax.engine.inference.executor import AdmittedRequest
+from relax.engine.inference.routing import AdmissionRoutes
 from relax.engine.inference.types import (
     LifecycleState,
     ModelSnapshot,
@@ -50,11 +51,12 @@ class _Owner:
         async def snapshot(role):
             return provider()
 
-        async def admit_request(role, model_id, trace_id):
+        async def route_and_admit(role, trace_id, model, route_key, cursor, target):
+            selected, target, via_router = AdmissionRoutes(provider()).select(model, route_key, cursor, target)
             permit = f"permit-{len(self.traces)}"
             self.traces.append(trace_id)
             self.inflight.add(permit)
-            return permit
+            return selected.model_id, target, via_router, permit
 
         async def complete_request(permit):
             self.inflight.discard(permit)
@@ -68,7 +70,13 @@ class _Owner:
 
         self.pool_call = SimpleNamespace(remote=pool_call)
         self.snapshot = SimpleNamespace(remote=snapshot)
-        self.admit_request = SimpleNamespace(remote=admit_request)
+
+        async def route_and_admit_batch(role, requests):
+            return await asyncio.gather(
+                *(route_and_admit(role, *request) for request in requests), return_exceptions=True
+            )
+
+        self.route_and_admit_batch = SimpleNamespace(remote=route_and_admit_batch)
         self.complete_request = SimpleNamespace(remote=complete_request)
 
 
@@ -173,7 +181,7 @@ async def test_gateway_admission_race_returns_retryable_503_without_forwarding()
     async def reject(*_args):
         raise RuntimeError("model offloaded after snapshot")
 
-    owner.admit_request.remote = reject
+    owner.route_and_admit_batch.remote = reject
     gateway = InferenceGateway(Role.TEACHER, manager_handle=owner)
 
     def upstream(_request):

@@ -413,24 +413,11 @@ class _InferenceGatewayService(InferenceGateway):
         return await self._workload.is_eval_done()
 
     async def prepare_generate_payload(self, model: str, messages: list, sampling: dict | None) -> dict:
-        spec = self.config._genrm_instances_resolved[model]
-        defaults = spec.get("sampling_config", {})
-        tokens = await asyncio.to_thread(
-            self._tokenizers[model].apply_chat_template,
-            messages,
-            return_dict=False,
-            tokenize=True,
-            add_generation_prompt=True,
-            **(defaults.get("chat_template_kwargs") or {}),
+        from relax.utils.genrm_client import prepare_genrm_payload
+
+        return await prepare_genrm_payload(
+            self._tokenizers[model], self.config._genrm_instances_resolved[model], messages, sampling
         )
-        params = {
-            "temperature": defaults.get("temperature", 0.2),
-            "top_p": defaults.get("top_p", 1.0),
-            "top_k": defaults.get("top_k", -1),
-            "max_new_tokens": defaults.get("max_response_len", 1024),
-        }
-        params.update(sampling or {})
-        return {"input_ids": list(tokens), "sampling_params": params}
 
     async def run(self) -> Any:
         if self._workload is not None:

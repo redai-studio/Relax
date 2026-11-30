@@ -28,7 +28,8 @@ from typing import List
 
 import httpx
 
-from relax.utils.genrm_client import get_genrm_client
+from relax.engine.inference.routing import RoutingError
+from relax.utils.genrm_client import get_task_genrm_client
 from relax.utils.logging_utils import get_logger
 
 
@@ -168,7 +169,7 @@ async def reward_func(args, sample, **kwargs) -> dict:
         ground_truth = metadata.get("label", sample.label if hasattr(sample, "label") else "")
         predict_str = sample.response
 
-        genrm_client = get_genrm_client()
+        genrm_client = get_task_genrm_client(args)
 
         # --- Quality: format check short-circuits before wasting a judge call ---
         answer_text = _extract_answer(predict_str)
@@ -184,7 +185,7 @@ async def reward_func(args, sample, **kwargs) -> dict:
                 )
                 quality_score, quality_acc = _parse_judgement(quality_response)
                 format_error = ""
-            except httpx.HTTPError as e:
+            except (httpx.HTTPError, RoutingError, TimeoutError) as e:
                 logger.error(f"Quality GenRM call failed after client retries, degrading to score=0: {e}")
                 quality_score, quality_acc, quality_response, format_error = 0.0, 0, "", "judge_transient_error"
 
@@ -195,7 +196,7 @@ async def reward_func(args, sample, **kwargs) -> dict:
                 route_key="safety",
             )
             safety_score, _safety_acc = _parse_judgement(safety_response)
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, RoutingError, TimeoutError) as e:
             logger.error(f"Safety GenRM call failed after client retries, degrading to score=0: {e}")
             safety_score, safety_response = 0.0, ""
 

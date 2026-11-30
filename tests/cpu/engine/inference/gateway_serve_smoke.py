@@ -86,10 +86,13 @@ class Owner:
             routing=RoutingSpec(default_model="judge"),
         )
 
-    def admit_request(self, role, model, trace):
-        self.roles.append(str(role))
-        self.pending.add(trace)
-        return trace
+    def route_and_admit_batch(self, role, requests):
+        results = []
+        for trace, *_ in requests:
+            self.roles.append(str(role))
+            self.pending.add(trace)
+            results.append(("judge", self.upstream, False, trace))
+        return results
 
     def complete_request(self, permit):
         self.pending.discard(permit)

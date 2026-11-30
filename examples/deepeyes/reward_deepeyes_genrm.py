@@ -8,7 +8,7 @@ DeepEyes multi-turn VLM tool use tasks.
 
 from typing import Dict, List
 
-from relax.utils.genrm_client import get_genrm_client
+from relax.utils.genrm_client import get_task_genrm_client
 from relax.utils.logging_utils import get_logger
 from relax.utils.types import Sample
 
@@ -197,8 +197,7 @@ async def async_compute_score_genrm(
             - judge_response: str raw judge response
     """
     try:
-        # Get singleton GenRM client
-        genrm_client = get_genrm_client()
+        genrm_client = get_task_genrm_client(args)
 
         # Extract data from sample
         metadata = sample.metadata if isinstance(sample.metadata, dict) else {}

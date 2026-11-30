@@ -4,6 +4,7 @@ import asyncio
 import copy
 import pickle
 import sys
+from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -390,10 +391,71 @@ def native_generate(monkeypatch):
 
     monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: state)
     monkeypatch.setattr(sglang_rollout, "_run_image_processor", process)
+    state.original_post_generation = sglang_rollout._post_generation
     monkeypatch.setattr(sglang_rollout, "_post_generation", post)
     sample = Sample(prompt="image prompt", multimodal_inputs={"images": [object()]})
     sample._pre_encoded_mm = {"image_data": ["student-image"]}
     return sglang_rollout, args, sample, state, output, requests
+
+
+@pytest.mark.asyncio
+async def test_managed_native_group_submits_one_admission_batch(native_generate, monkeypatch):
+    import httpx
+
+    from relax.engine.rollout.request_permit import InferencePermitManager
+    from relax.utils import http_utils
+    from tests.cpu.engine.inference.test_managed_rollout import manager
+
+    rollout, args, sample, state, output, _ = native_generate
+    owner = manager()
+    admission_sizes = []
+
+    async def admit(role, requests):
+        admission_sizes.append(len(requests))
+        return await owner.route_and_admit_batch(role, requests)
+
+    args._inference_manager_handle = SimpleNamespace(
+        route_and_admit_batch=SimpleNamespace(remote=admit),
+        complete_request=SimpleNamespace(remote=owner.complete_request),
+    )
+    args.group_rm = True
+    args.partial_rollout = False
+    args.custom_generate_function_path = None
+    args.fully_async = False
+    state.aborted = False
+    state.abort_event = asyncio.Event()
+    state.permit_manager = InferencePermitManager(2)
+    state.semaphore = state.permit_manager.semaphore
+    state._batch_reservation = asyncio.Lock()
+    state.dp_rank_context = nullcontext
+    monkeypatch.setattr(rollout, "_post_generation", state.original_post_generation)
+
+    async def process(*args):
+        return [1, 99, 99, 99, 2], {"image_grid_thw": [[1, 2, 6]]}, 0.0
+
+    async def encode(*args):
+        return {"image_data": ["student-image"]}, 0.0
+
+    async def rewards(*args, **kwargs):
+        return [1.0, 1.0]
+
+    async def prefill(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(rollout, "_run_image_processor", process)
+    monkeypatch.setattr(rollout, "_encode_multimodal_inputs", encode)
+    monkeypatch.setattr(rollout, "batched_async_rm", rewards)
+    monkeypatch.setattr(state.opd_manager, "prefill", prefill)
+    second = copy.deepcopy(sample)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=output))
+    ) as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        samples = await rollout.generate_and_rm_group(args, [sample, second], {"max_new_tokens": 2})
+    assert admission_sizes == [2]
+    assert [item.reward for item in samples] == [1.0, 1.0]
+    assert all(item.tokens[-2:] == [10, 11] for item in samples)
+    assert not owner.requests.permits
 
 
 @pytest.mark.asyncio
@@ -598,7 +660,7 @@ async def test_managed_student_revisit_waits_for_weight_fence_and_resolves_curre
     remote = SimpleNamespace(
         **{
             name: SimpleNamespace(remote=getattr(owner, name))
-            for name in ("snapshot", "admit_request", "complete_request")
+            for name in ("snapshot", "route_and_admit_batch", "complete_request")
         }
     )
     remote.wait_ready = SimpleNamespace(remote=wait_ready)
@@ -634,6 +696,43 @@ async def test_managed_student_revisit_waits_for_weight_fence_and_resolves_curre
 
 
 @pytest.mark.asyncio
+async def test_managed_student_scoring_admits_prepared_samples_together(monkeypatch):
+    import httpx
+
+    from relax.utils import http_utils
+    from tests.cpu.engine.inference.test_managed_rollout import manager
+
+    owner = manager()
+    admission_sizes = []
+
+    async def admit(role, requests):
+        admission_sizes.append(len(requests))
+        return await owner.route_and_admit_batch(role, requests)
+
+    remote = SimpleNamespace(
+        route_and_admit_batch=SimpleNamespace(remote=admit),
+        complete_request=SimpleNamespace(remote=owner.complete_request),
+    )
+    worker = _manager(opd_token_selection="teacher_topk", opd_teacher_timeout_s=2, _inference_manager_handle=remote)
+    samples = [
+        Sample(tokens=[1, 2], response_length=1, teacher_topk_token_ids=np.array([[4, 5]], dtype=np.int32))
+        for _ in range(2)
+    ]
+
+    def respond(request):
+        assert owner.requests.permits
+        return httpx.Response(200, json={"meta_info": {"input_token_ids_logprobs": [None, [[-0.1, 4], [-0.2, 5]]]}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        await worker.score_student_at_teacher(samples)
+    assert admission_sizes == [2]
+    for sample in samples:
+        np.testing.assert_allclose(sample.student_at_teacher_topk_log_probs, [[-0.1, -0.2]])
+    assert not owner.requests.permits
+
+
+@pytest.mark.asyncio
 async def test_managed_student_revisit_cancellation_aborts_and_returns_permit(monkeypatch):
     import httpx
 
@@ -644,7 +743,7 @@ async def test_managed_student_revisit_cancellation_aborts_and_returns_permit(mo
     remote = SimpleNamespace(
         **{
             name: SimpleNamespace(remote=getattr(owner, name))
-            for name in ("snapshot", "admit_request", "complete_request", "wait_ready")
+            for name in ("snapshot", "route_and_admit_batch", "complete_request", "wait_ready")
         }
     )
     worker = _manager(opd_token_selection="teacher_topk", opd_teacher_timeout_s=2, _inference_manager_handle=remote)

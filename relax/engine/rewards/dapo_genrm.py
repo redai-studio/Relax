@@ -6,12 +6,14 @@ This module implements a reward model using GenRM (Generative Reward Model) for
 DAPO-style math question answering tasks.
 """
 
+import asyncio
 import re
 from typing import List
 
 import httpx
 
-from relax.utils.genrm_client import get_genrm_client
+from relax.engine.inference.routing import RoutingError
+from relax.utils.genrm_client import ManagedGenRMClient, get_genrm_client, get_task_genrm_client
 from relax.utils.logging_utils import get_logger
 
 
@@ -105,74 +107,62 @@ def _format_messages(question: str, ground_truth: str, predict_str: str) -> List
     return [{"role": "user", "content": prompt}]
 
 
+def _prepare_judge(sample) -> list[dict] | str:
+    metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
+    question = metadata.get("question", getattr(sample, "prompt", ""))
+    ground_truth = metadata.get("label", getattr(sample, "label", ""))
+    answer = _extract_answer(sample.response)
+    if answer is None:
+        return "answer_missing"
+    if len(answer) > MAX_ANSWER_LEN:
+        return "answer_too_long"
+    return _format_messages(question, ground_truth, answer)
+
+
+def _judge_result(response: str = "", *, error: str = "") -> dict:
+    if error:
+        return {"score": 0.0, "acc": 0, "pred": "", "judge_response": "", "format_error": error}
+    prediction = response.strip().split("Judgement:")[-1].strip()
+    head = prediction[:16]
+    if "1" not in head and "0" not in head:
+        logger.warning("GenRM response format unrecognized: %r", prediction)
+    acc = int("1" in head)
+    return {"score": float(acc), "acc": acc, "pred": prediction, "judge_response": response, "format_error": ""}
+
+
+def _score_response(response: str | BaseException) -> dict:
+    if isinstance(response, (httpx.HTTPError, RoutingError, asyncio.TimeoutError)):
+        logger.error("GenRM judge call failed, degrading to score=0: %s", response)
+        return _judge_result(error="judge_transient_error")
+    if isinstance(response, BaseException):
+        raise response
+    return _judge_result(response)
+
+
 async def async_compute_score_genrm(args, sample) -> dict:
-    """Compute reward score using GenRM service (async).
-
-    Format check short-circuits before calling GenRM: if the actor did not emit
-    a parseable answer (`\\boxed{...}` or `Answer: ...`), or the answer is
-    absurdly long, reward is 0 and no judge call is issued.
-
-    Returns dict with:
-        - score: float (0.0 or 1.0)
-        - acc:   int (0 or 1)
-        - pred:  str — parsed judgement token (empty on format error)
-        - judge_response: str — raw judge output (empty on format error)
-        - format_error: str — reason tag ("" when no error)
-    """
+    """Score a single valid answer through the configured GenRM."""
+    messages = _prepare_judge(sample)
+    if isinstance(messages, str):
+        return _judge_result(error=messages)
+    client = get_task_genrm_client(args) if getattr(args, "_genrm_managers", None) else get_genrm_client()
     try:
-        metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
-        question = metadata.get("question", sample.prompt if hasattr(sample, "prompt") else "")
-        ground_truth = metadata.get("label", sample.label if hasattr(sample, "label") else "")
-        predict_str = sample.response
+        response = await client.generate(messages)
+    except (httpx.HTTPError, RoutingError, asyncio.TimeoutError) as exc:
+        return _score_response(exc)
+    return _score_response(response)
 
-        # --- Format check: short-circuit before wasting a judge call ---
-        answer_text = _extract_answer(predict_str)
-        if answer_text is None:
-            return {"score": 0.0, "acc": 0, "pred": "", "judge_response": "", "format_error": "answer_missing"}
-        if len(answer_text) > MAX_ANSWER_LEN:
-            return {"score": 0.0, "acc": 0, "pred": "", "judge_response": "", "format_error": "answer_too_long"}
 
-        # --- Judge call ---
-        # Client already retried transient failures (see genrm_client.py).
-        # If it still failed, degrade to score=0 rather than aborting the
-        # whole rollout batch — one flaky judge call must not kill training.
-        genrm_client = get_genrm_client()
-        messages = _format_messages(question, ground_truth, answer_text)
-        try:
-            judge_response = await genrm_client.generate(messages)
-        except httpx.HTTPError as e:
-            logger.error(f"GenRM judge call failed after client retries, degrading to score=0: {e}")
-            return {
-                "score": 0.0,
-                "acc": 0,
-                "pred": "",
-                "judge_response": "",
-                "format_error": "judge_transient_error",
-            }
-
-        # --- Loose parse: peel off any "Judgement:" prefix, then look for
-        # 1 or 0 in the head. Judge sampling is capped short (max_new_tokens
-        # ~32), so head=first 16 chars is enough context.
-        prediction = judge_response.strip()
-        if "Judgement:" in prediction:
-            prediction = prediction.split("Judgement:")[-1].strip()
-        head = prediction[:16]
-        if "1" in head:
-            score, acc = 1.0, 1
-        elif "0" in head:
-            score, acc = 0.0, 0
-        else:
-            logger.warning(f"GenRM response format unrecognized: {prediction!r}")
-            score, acc = 0.0, 0
-
-        return {
-            "score": score,
-            "acc": acc,
-            "pred": prediction,
-            "judge_response": judge_response,
-            "format_error": "",
-        }
-
-    except Exception as e:
-        logger.error(f"GenRM async_compute_score_genrm failed: {e}")
-        raise
+async def async_compute_scores_genrm(args, samples: list) -> list[dict]:
+    """Submit the valid answers together through the managed GenRM owner."""
+    prepared = [_prepare_judge(sample) for sample in samples]
+    messages = [item for item in prepared if not isinstance(item, str)]
+    client = get_task_genrm_client(args)
+    assert isinstance(client, ManagedGenRMClient)
+    try:
+        responses = await client.generate_batch(messages)
+    except (httpx.HTTPError, RoutingError, asyncio.TimeoutError) as exc:
+        responses = [exc] * len(messages)
+    results = iter(responses)
+    return [
+        _judge_result(error=item) if isinstance(item, str) else _score_response(next(results)) for item in prepared
+    ]

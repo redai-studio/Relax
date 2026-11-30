@@ -32,10 +32,75 @@ def _owner(role):
     remote = SimpleNamespace(
         **{
             name: SimpleNamespace(remote=getattr(owner, name))
-            for name in ("snapshot", "admit_request", "complete_request", "wait_ready")
+            for name in ("snapshot", "route_and_admit_batch", "complete_request", "wait_ready")
         }
     )
     return owner, remote
+
+
+@pytest.mark.asyncio
+async def test_dapo_genrm_scores_managed_batch_without_gateway(monkeypatch):
+    import json
+
+    from relax.engine.rewards import RewardExecutor
+    from relax.utils import genrm_client, http_utils
+    from relax.utils.types import Sample
+
+    owner, remote = _owner(Role.GENRM)
+    batch_sizes = []
+    forwarded = []
+
+    async def admit(role, requests):
+        batch_sizes.append(len(requests))
+        return await owner.route_and_admit_batch(role, requests)
+
+    def apply_template(messages, **kwargs):
+        assert kwargs["enable_thinking"] is False
+        return [42, 43]
+
+    def respond(request):
+        assert request.url == "http://router:3000/generate"
+        assert owner.requests.permits
+        forwarded.append(json.loads(request.content))
+        return httpx.Response(200, json={"text": "  Judgement: 1  "})
+
+    def reject_gateway():
+        pytest.fail("Managed rewards must not construct a Gateway client")
+
+    remote.route_and_admit_batch.remote = admit
+    monkeypatch.setattr(
+        genrm_client, "_managed_tokenizer", lambda path: SimpleNamespace(apply_chat_template=apply_template)
+    )
+    monkeypatch.setattr(genrm_client, "get_genrm_client", reject_gateway)
+    args = SimpleNamespace(
+        custom_rm_path=None,
+        rm_type="dapo-genrm",
+        _genrm_managers={"judge": remote},
+        _genrm_instances_resolved={
+            "judge": {
+                "model_path": "judge",
+                "sampling_config": {
+                    "max_response_len": 16,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+            },
+        },
+    )
+    valid = Sample(prompt="What is 6 times 7?", response="Answer: 42")
+    missing = Sample(prompt="What is 6 times 7?", response="No final answer")
+    scorer = RewardExecutor(max_concurrency=4, num_workers=1)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        scores = await scorer.execute_batch(args, [valid, missing, valid])
+        assert [item["score"] for item in scores] == [1.0, 0.0, 1.0]
+        assert scores[1]["format_error"] == "answer_missing"
+        assert (await scorer.execute(args, valid))["score"] == 1.0
+
+    assert batch_sizes == [2, 1]
+    assert all(item["input_ids"] == [42, 43] for item in forwarded)
+    assert all(item["sampling_params"]["max_new_tokens"] == 16 for item in forwarded)
+    assert len({item["rid"] for item in forwarded}) == 3
+    assert not owner.requests.permits
 
 
 @pytest.mark.asyncio
@@ -204,7 +269,8 @@ def test_dedicated_genrm_engine_placement_matches_recorded_slices(fully_async, s
 
 
 @pytest.mark.asyncio
-async def test_managed_teacher_groups_use_current_model_router(monkeypatch):
+@pytest.mark.parametrize("limit, expected_batches", [(8, [3]), (2, [2, 1])])
+async def test_managed_teacher_groups_use_current_model_router(monkeypatch, limit, expected_batches):
     from relax.engine.rollout.on_policy_distillation import OpdManager
     from relax.utils import http_utils
     from relax.utils.types import Sample
@@ -212,19 +278,39 @@ async def test_managed_teacher_groups_use_current_model_router(monkeypatch):
     owner, remote = _owner(Role.TEACHER)
     owner.pool.backend.nodes_per_engine = 1
     owner.pool.backend._engine_addr_and_ports[1] = {"host": "other", "port": 16001}
-    worker = OpdManager.__new__(OpdManager)
-    worker.args = SimpleNamespace(opd_teacher_timeout_s=2)
+    worker = OpdManager(
+        SimpleNamespace(
+            _teacher_inference_manager_handle=remote,
+            opd_teacher_timeout_s=2,
+            opd_teacher_connector_limit=limit,
+            opd_teacher_routes_map=None,
+            opd_token_selection="student_sampled",
+            opd_kl_coef=1.0,
+            opd_loss_coef=0.0,
+            sglang_router_ip="student",
+            sglang_router_port=80,
+        )
+    )
+    samples = [Sample(index=i, group_index=i % 2, tokens=[10, 11], response_length=1) for i in range(3)]
     sent = []
+    batch_sizes = []
+
+    async def admit_batch(role, requests):
+        batch_sizes.append(len(requests))
+        return await owner.route_and_admit_batch(role, requests)
+
+    remote.route_and_admit_batch = SimpleNamespace(remote=admit_batch)
 
     def respond(request):
         sent.append(request.url.host)
-        return httpx.Response(200, json={})
+        return httpx.Response(200, json={"meta_info": {"input_token_logprobs": [[None, 10], [-0.2, 11]]}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         monkeypatch.setattr(http_utils, "_http_client", client)
-        await worker._post_managed_teacher(remote, {}, Sample(index=1, group_index=1))
-        await worker._post_managed_teacher(remote, {}, Sample(index=2, group_index=1))
-        await worker._post_managed_teacher(remote, {}, Sample(index=3, group_index=0))
+        await worker.prepare_teacher_inputs(samples)
+        assert await worker.score_teacher(samples) == [True, True, True]
+    assert batch_sizes == expected_batches
+    assert all(sample.teacher_log_probs == pytest.approx([-0.2]) for sample in samples)
     assert sent == ["router", "router", "router"]
     assert not owner.ledger.permits
 

@@ -7,7 +7,9 @@ generative reward model evaluations.
 """
 
 import asyncio
-from typing import Dict, List, Optional
+from functools import lru_cache
+from threading import Lock
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -27,6 +29,105 @@ logger = get_logger(__name__)
 
 # Module-level singleton to avoid creating a new client per request
 _genrm_client: Optional["GenRMClient"] = None
+
+
+async def prepare_genrm_payload(tokenizer: Any, spec: dict, messages: list, sampling: dict | None) -> dict:
+    defaults = spec.get("sampling_config", {})
+    tokens = await asyncio.to_thread(
+        tokenizer.apply_chat_template,
+        messages,
+        return_dict=False,
+        tokenize=True,
+        add_generation_prompt=True,
+        **(defaults.get("chat_template_kwargs") or {}),
+    )
+    params = {
+        "temperature": defaults.get("temperature", 0.2),
+        "top_p": defaults.get("top_p", 1.0),
+        "top_k": defaults.get("top_k", -1),
+        "max_new_tokens": defaults.get("max_response_len", 1024),
+    }
+    params.update(sampling or {})
+    return {"input_ids": list(tokens), "sampling_params": params}
+
+
+_tokenizer_lock = Lock()
+
+
+@lru_cache(maxsize=16)
+def _load_managed_tokenizer(model_path: str) -> Any:
+    from relax.utils.data.processing_utils import load_tokenizer
+
+    return load_tokenizer(model_path, trust_remote_code=True)
+
+
+def _managed_tokenizer(model_path: str) -> Any:
+    with _tokenizer_lock:
+        return _load_managed_tokenizer(model_path)
+
+
+class ManagedGenRMClient:
+    """Score through the task's model-scoped handles."""
+
+    def __init__(self, args: Any, http_client: httpx.AsyncClient | None = None) -> None:
+        self._managers = args._genrm_managers
+        self._specs = args._genrm_instances_resolved
+        self._http_client = http_client
+
+    def _model(self, route_key: str | None) -> str:
+        from relax.engine.inference.routing import RoutingError
+
+        if route_key is None:
+            if len(self._managers) == 1:
+                return next(iter(self._managers))
+            raise RoutingError("model_required", "Select a GenRM model or route_key", status_code=400)
+        if not isinstance(route_key, str) or route_key not in self._managers:
+            raise RoutingError(
+                "unknown_route", f"No GenRM model configured for route key {route_key!r}", status_code=400
+            )
+        return route_key
+
+    async def _generate(
+        self, client: httpx.AsyncClient, model: str, messages: list[list[dict]], sampling_params: dict | None
+    ) -> list[dict[str, Any] | BaseException]:
+        from relax.engine.inference.executor import InferenceRequestExecutor
+
+        spec = self._specs[model]
+        tokenizer = await asyncio.to_thread(_managed_tokenizer, spec["model_path"])
+        payloads = await asyncio.gather(
+            *(prepare_genrm_payload(tokenizer, spec, item, sampling_params) for item in messages)
+        )
+        executor = InferenceRequestExecutor("genrm", self._managers[model], client)
+        return await executor.generate_json_batch(list(payloads), timeout=1800.0, wait_for_ready=False)
+
+    async def generate_batch(
+        self, messages: list[list[dict]], *, route_key: str | None = None, sampling_params: dict | None = None
+    ) -> list[str | BaseException]:
+        if not messages:
+            return []
+        model = self._model(route_key)
+        if self._http_client is not None:
+            outputs = await self._generate(self._http_client, model, messages, sampling_params)
+        else:
+            async with httpx.AsyncClient(timeout=1800.0) as client:
+                outputs = await self._generate(client, model, messages, sampling_params)
+        return [item if isinstance(item, BaseException) else item.get("text", "").strip() for item in outputs]
+
+    async def generate(
+        self, messages: list[dict], sampling_params: dict | None = None, route_key: str | None = None
+    ) -> str:
+        (result,) = await self.generate_batch([messages], route_key=route_key, sampling_params=sampling_params)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+def get_task_genrm_client(args: Any) -> "ManagedGenRMClient | GenRMClient":
+    if getattr(args, "_genrm_managers", None):
+        from relax.utils import http_utils
+
+        return ManagedGenRMClient(args, http_client=http_utils._http_client)
+    return get_genrm_client()
 
 
 class GenRMClient:

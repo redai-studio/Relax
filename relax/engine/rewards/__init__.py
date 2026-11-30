@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import random
+from contextlib import AsyncExitStack
 from typing import Any, Callable
 
 import aiohttp
@@ -14,9 +15,9 @@ from relax.utils.misc import load_function
 from relax.utils.types import Sample
 
 from .async_eval import collect_eval_rewards, defer_eval_reward, eval_reward_deferral_enabled
-from .dapo_genrm import async_compute_score_genrm
+from .dapo_genrm import async_compute_score_genrm, async_compute_scores_genrm
 from .math_utils import extract_answer as extract_boxed_answer
-from .registry import get_reward_spec, list_reward_types, register_reward, resolve_rm_type
+from .registry import ResolvedRoute, get_reward_spec, list_reward_types, register_reward, resolve_rm_type
 
 
 logger = get_logger(__name__)
@@ -231,6 +232,7 @@ class RewardExecutor:
         self._num_workers = num_workers
         self._worker_name_prefix = worker_name_prefix
         self._semaphore: asyncio.Semaphore | None = None
+        self._genrm_batch_reservation = asyncio.Lock()
         self._workers: list = []
         self._worker_init_lock = None
         self._worker_index = 0
@@ -391,9 +393,77 @@ class RewardExecutor:
         """Score a complete custom batch or fan out built-in rewards."""
         if args.custom_rm_path is not None and not kwargs.get("ignore_custom", False):
             return await self._execute_custom_with_concurrency(args, samples, **kwargs)
+        if len(samples) > 1 and getattr(args, "_genrm_managers", None):
+            routes = [self._resolve_reward_route(args, sample) for sample in samples]
+            genrm_indices = [index for index, route in enumerate(routes) if route.rm_type == "dapo-genrm"]
+            if len(genrm_indices) > 1:
+                return await self._execute_with_genrm_batch(
+                    args, samples, routes, genrm_indices, inline_generation, **kwargs
+                )
         return await asyncio.gather(
             *(self.execute(args, sample, inline_generation=inline_generation, **kwargs) for sample in samples)
         )
+
+    async def _execute_with_genrm_batch(
+        self,
+        args: Any,
+        samples: list[Sample],
+        routes: list[ResolvedRoute],
+        genrm_indices: list[int],
+        inline_generation: bool,
+        **kwargs: Any,
+    ) -> list[int | float | dict[str, Any]]:
+        self._check_genrm_placement(args, samples[genrm_indices[0]], inline_generation)
+        self._ensure_semaphore()
+        semaphore = self._semaphore
+        assert semaphore is not None
+        results = [None] * len(samples)
+
+        async def score_genrm() -> None:
+            for start in range(0, len(genrm_indices), self._max_concurrency):
+                indices = genrm_indices[start : start + self._max_concurrency]
+                async with AsyncExitStack() as slots:
+                    # Two callers cannot each hold just part of their batch's slots.
+                    async with self._genrm_batch_reservation:
+                        for _ in indices:
+                            await slots.enter_async_context(semaphore)
+                    scores = await async_compute_scores_genrm(args, [samples[index] for index in indices])
+                for index, score in zip(indices, scores, strict=True):
+                    results[index] = score
+
+        async def score_other(index: int) -> None:
+            results[index] = await self.execute(
+                args, samples[index], _resolved_route=routes[index], inline_generation=inline_generation, **kwargs
+            )
+
+        selected = set(genrm_indices)
+        await asyncio.gather(
+            score_genrm(), *(score_other(index) for index in range(len(samples)) if index not in selected)
+        )
+        return results
+
+    @staticmethod
+    def _resolve_reward_route(args: Any, sample: Sample) -> ResolvedRoute:
+        metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
+        return resolve_rm_type(
+            metadata_rm_type=metadata.get("rm_type"),
+            args_rm_type=args.rm_type,
+            label=sample.label,
+            infer=getattr(args, "rm_type_infer", False),
+            fallback=getattr(args, "rm_type_fallback", None),
+            sample_index=getattr(sample, "index", None),
+        )
+
+    @staticmethod
+    def _check_genrm_placement(args: Any, sample: Sample, inline_generation: bool) -> None:
+        if inline_generation:
+            from relax.engine.inference.phase_plans import genrm_shares_rollout_bundles
+
+            if genrm_shares_rollout_bundles(args):
+                raise ValueError(
+                    f"Sample {sample.index} routes to inline dapo-genrm while GenRM shares the rollout GPUs. "
+                    "Use split GenRM bundles or route this sample to a score computed without the shared GenRM."
+                )
 
     async def _execute_custom_with_concurrency(self, args, sample: Sample | list[Sample], **kwargs):
         """Execute one custom reward call with concurrency control."""
@@ -428,22 +498,9 @@ class RewardExecutor:
             return await self._execute_custom_with_concurrency(args, sample, **kwargs)
 
         metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
-        route = _resolved_route or resolve_rm_type(
-            metadata_rm_type=metadata.get("rm_type"),
-            args_rm_type=args.rm_type,
-            label=sample.label,
-            infer=getattr(args, "rm_type_infer", False),
-            fallback=getattr(args, "rm_type_fallback", None),
-            sample_index=getattr(sample, "index", None),
-        )
-        if inline_generation and route.rm_type == "dapo-genrm":
-            from relax.engine.inference.phase_plans import genrm_shares_rollout_bundles
-
-            if genrm_shares_rollout_bundles(args):
-                raise ValueError(
-                    f"Sample {sample.index} routes to inline dapo-genrm while GenRM shares the rollout GPUs. "
-                    "Use split GenRM bundles or route this sample to a score computed without the shared GenRM."
-                )
+        route = _resolved_route or self._resolve_reward_route(args, sample)
+        if route.rm_type == "dapo-genrm":
+            self._check_genrm_placement(args, sample, inline_generation)
         # Managed GenRM may share/offload policy GPUs; only independent
         # HTTP judges are safe to detach automatically. Capture before taking
         # a training-pool permit, and pin the resolved route for later scoring.

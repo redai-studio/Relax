@@ -2,9 +2,10 @@
 
 import asyncio
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from typing import Any
+from contextlib import AsyncExitStack
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import numpy as np
@@ -18,6 +19,10 @@ from relax.utils.opd.opd_multimodal import (
     validate_image_input_ids,
 )
 from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from relax.engine.inference.executor import AdmittedRequest, InferenceRequestExecutor
 
 
 try:
@@ -360,10 +365,96 @@ class OpdManager:
         stage inside the teacher's activation phase and the student stage in
         another, instead of holding both models resident at once.
         """
+        if getattr(self.args, "_teacher_inference_manager_handle", None) is not None or getattr(
+            self.args, "_teacher_inference_managers", None
+        ):
+            return await self._score_managed_teachers(samples)
         if session is not None:
             return list(await asyncio.gather(*[self._teacher_prefill(s, session) for s in samples]))
         async with _create_teacher_client_session(self.args) as owned:
             return list(await asyncio.gather(*[self._teacher_prefill(s, owned) for s in samples]))
+
+    async def _score_managed_teachers(self, samples: Sequence[Sample]) -> list[bool]:
+        prepared = await asyncio.gather(*(self._prepare_teacher_prefill(sample) for sample in samples))
+        groups: dict[str, list[tuple[int, Sample, dict, list[int] | None]]] = defaultdict(list)
+        managers = {}
+        results = [True] * len(samples)
+        for index, (sample, request) in enumerate(zip(samples, prepared, strict=True)):
+            if request is None:
+                continue
+            payload, expected_ids = request
+            try:
+                manager, source = self._managed_teacher_route(sample)
+            except Exception as exc:
+                results[index] = self._decode_logprob(exc, sample, "teacher prefill", expected_ids) is not None
+                continue
+            managers[source] = manager
+            groups[source].append((index, sample, payload, expected_ids))
+
+        async def score_group(source: str) -> None:
+            group = groups[source]
+            executor = self._teacher_executor(managers[source], source)
+            batch_size = self._teacher_limit or len(group)
+            for start in range(0, len(group), batch_size):
+                batch = group[start : start + batch_size]
+                try:
+                    responses = await self._post_teacher_batch(
+                        executor, [(sample, payload) for _, sample, payload, _ in batch]
+                    )
+                except asyncio.TimeoutError as exc:
+                    responses = [exc] * len(batch)
+                for (index, sample, _, expected_ids), data in zip(batch, responses, strict=True):
+                    response = self._decode_logprob(data, sample, "teacher prefill", expected_ids)
+                    results[index] = self._apply_teacher_response(sample, response, expected_ids is not None)
+
+        outcomes = await asyncio.gather(*(score_group(source) for source in groups), return_exceptions=True)
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        return results
+
+    async def _post_teacher_batch(
+        self, executor: "InferenceRequestExecutor", entries: list[tuple[Sample, dict]]
+    ) -> list[Any]:
+        from relax.engine.inference.routing import RoutingError
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + float(self.args.opd_teacher_timeout_s)
+
+        async def admit(slots: AsyncExitStack) -> list["AdmittedRequest | Exception"]:
+            if self._teacher_slots is not None:
+                # Avoid interleaving partial reservations for concurrent batches.
+                async with self._teacher_batch_reservation:
+                    for _ in entries:
+                        await slots.enter_async_context(self._teacher_slots)
+            requests = [
+                (executor.payload_trace_id(payload), None, None, sample.group_index or 0, None)
+                for sample, payload in entries
+            ]
+            return await executor.admit(requests)
+
+        async with AsyncExitStack() as slots:
+            admitted = await asyncio.wait_for(admit(slots), timeout=max(0, deadline - loop.time()))
+
+            async def send(result: "AdmittedRequest | Exception", sample: Sample, payload: dict) -> Any:
+                if isinstance(result, RoutingError) and result.code == "unavailable":
+                    await executor.manager_call("wait_ready", executor.role, result.model_id)
+                    return await executor.generate_json(payload, replica_cursor=sample.group_index)
+                if isinstance(result, Exception):
+                    return result
+                return await executor.send_admitted_json(result, payload)
+
+            try:
+                remaining = max(0, deadline - loop.time())
+                return await asyncio.gather(
+                    *(
+                        asyncio.wait_for(send(result, sample, payload), remaining)
+                        for result, (sample, payload) in zip(admitted, entries, strict=True)
+                    ),
+                    return_exceptions=True,
+                )
+            finally:
+                await executor.release_admitted_batch(admitted)
 
     async def score_student_at_teacher(
         self,
@@ -373,6 +464,24 @@ class OpdManager:
     ) -> None:
         """Second pass on the student, for token selections that need it."""
         if not self.needs_student_prefill:
+            return
+        manager = getattr(self.args, "_inference_manager_handle", None)
+        if manager is not None:
+            prepared = await asyncio.gather(*(self._prepare_student_prefill(sample) for sample in samples))
+            pending = [
+                (sample, request) for sample, request in zip(samples, prepared, strict=True) if request is not None
+            ]
+            executor = self._student_inference_executor(manager)
+            outcomes = await executor.generate_json_batch(
+                [payload for _, (payload, _) in pending],
+                replica_cursors=[sample.group_index for sample, _ in pending],
+                timeout=float(self.args.opd_teacher_timeout_s),
+            )
+            for (sample, (_, native)), data in zip(pending, outcomes, strict=True):
+                response = self._decode_logprob(
+                    data, sample, "student-at-teacher-topk", sample.tokens if native else None
+                )
+                self._apply_student_response(sample, response, native)
             return
         if session is not None:
             await asyncio.gather(*[self._student_prefill(s, session, encode_multimodal_inputs) for s in samples])
@@ -400,21 +509,26 @@ class OpdManager:
 
         self._assemble_transfer(sample_list)
 
-    async def _post_managed_teacher(
-        self, manager: Any, payload: dict, sample: Sample, source: str = "__single__"
-    ) -> dict:
+    def _teacher_executor(self, manager: Any, source: str) -> "InferenceRequestExecutor":
         from relax.engine.inference.executor import InferenceRequestExecutor
         from relax.utils import http_utils
 
         if not hasattr(self, "_teacher_executors"):
             self._teacher_executors = {}
-            limit = int(getattr(self.args, "opd_teacher_connector_limit", 256))
-            self._teacher_slots = asyncio.Semaphore(limit) if limit > 0 else None
+            self._teacher_limit = max(0, int(getattr(self.args, "opd_teacher_connector_limit", 256)))
+            self._teacher_slots = asyncio.Semaphore(self._teacher_limit) if self._teacher_limit else None
+            self._teacher_batch_reservation = asyncio.Lock()
 
         cached = self._teacher_executors.get(source)
         if cached is None or cached.manager_handle is not manager:
             cached = InferenceRequestExecutor("teacher", manager, http_utils._http_client)
             self._teacher_executors[source] = cached
+        return cached
+
+    async def _post_managed_teacher(
+        self, manager: Any, payload: dict, sample: Sample, source: str = "__single__"
+    ) -> dict:
+        cached = self._teacher_executor(manager, source)
 
         async def generate() -> dict:
             if self._teacher_slots is None:
@@ -424,7 +538,7 @@ class OpdManager:
 
         return await asyncio.wait_for(generate(), timeout=float(self.args.opd_teacher_timeout_s))
 
-    async def _post_managed_student(self, manager: Any, payload: dict, sample: Sample) -> dict:
+    def _student_inference_executor(self, manager: Any) -> "InferenceRequestExecutor":
         from relax.engine.inference.executor import InferenceRequestExecutor
         from relax.utils import http_utils
 
@@ -432,10 +546,25 @@ class OpdManager:
         if executor is None or executor.manager_handle is not manager:
             executor = InferenceRequestExecutor("rollout", manager, http_utils._http_client)
             self._student_executor = executor
+        return executor
+
+    async def _post_managed_student(self, manager: Any, payload: dict, sample: Sample) -> dict:
+        executor = self._student_inference_executor(manager)
         return await asyncio.wait_for(
             executor.generate_json(payload, replica_cursor=sample.group_index),
             timeout=float(self.args.opd_teacher_timeout_s),
         )
+
+    def _managed_teacher_route(self, sample: Sample) -> tuple[Any, str]:
+        manager = getattr(self.args, "_teacher_inference_manager_handle", None)
+        managers = getattr(self.args, "_teacher_inference_managers", None)
+        if manager is not None or not managers:
+            return manager, "__single__"
+        metadata = sample.metadata or {}
+        source = metadata.get("teacher_id", metadata.get(getattr(self.args, "opd_teacher_key", "data_source")))
+        if source not in managers:
+            raise KeyError(f"MOPD routing: no managed teacher for source={source!r}")
+        return managers[source], source
 
     async def _post_logprob(
         self,
@@ -447,15 +576,7 @@ class OpdManager:
         expected_input_ids: list[int] | None = None,
     ) -> opd_main_worker.LogprobResponse | None:
         try:
-            manager = getattr(self.args, "_teacher_inference_manager_handle", None)
-            source = "__single__"
-            managers = getattr(self.args, "_teacher_inference_managers", None)
-            if managers and manager is None and err_tag == "teacher prefill":
-                metadata = sample.metadata or {}
-                source = metadata.get("teacher_id", metadata.get(getattr(self.args, "opd_teacher_key", "data_source")))
-                if source not in managers:
-                    raise KeyError(f"MOPD routing: no managed teacher for source={source!r}")
-                manager = managers[source]
+            manager, source = self._managed_teacher_route(sample) if err_tag == "teacher prefill" else (None, None)
             student_manager = getattr(self.args, "_inference_manager_handle", None)
             if manager is not None and err_tag == "teacher prefill":
                 data = await self._post_managed_teacher(manager, payload, sample, source)
@@ -471,6 +592,16 @@ class OpdManager:
                         resp.raise_for_status()
                     data = await resp.json()
         except Exception as exc:
+            data = exc
+        return self._decode_logprob(data, sample, err_tag, expected_input_ids)
+
+    def _decode_logprob(
+        self, data: Any, sample: Sample, err_tag: str, expected_input_ids: list[int] | None
+    ) -> opd_main_worker.LogprobResponse | None:
+        if isinstance(data, BaseException):
+            if not isinstance(data, Exception):
+                raise data
+            exc = data
             logger.error(
                 "OPD %s fetch failed for sample_index=%s, error=%s",
                 err_tag,
@@ -507,12 +638,22 @@ class OpdManager:
             raise ValueError("Native image OPD requires complete R x K query IDs before cross-topk prefill.")
 
     async def _teacher_prefill(self, sample: Sample, session: aiohttp.ClientSession) -> bool:
+        prepared = await self._prepare_teacher_prefill(sample)
+        if prepared is None:
+            return True
+        payload, expected_ids = prepared
+        response = await self._post_logprob(
+            session, _pick_teacher_url(self.args, sample), payload, sample, "teacher prefill", expected_ids
+        )
+        return self._apply_teacher_response(sample, response, expected_ids is not None)
+
+    async def _prepare_teacher_prefill(self, sample: Sample) -> tuple[dict, list[int] | None] | None:
         if self.response_stats is not None:
             self.response_stats.finish(sample.response_key)
 
         response_length = int(sample.response_length or 0)
         if response_length <= 0:
-            return True
+            return None
 
         teacher_mm = sample.teacher_multimodal_inputs
         if teacher_mm is None:
@@ -570,10 +711,12 @@ class OpdManager:
         if native:
             payload["return_prompt_token_ids"] = True
 
-        teacher_url = _pick_teacher_url(self.args, sample)
-        resp_obj = await self._post_logprob(
-            session, teacher_url, payload, sample, "teacher prefill", expanded_ids if native else None
-        )
+        return payload, expanded_ids if native else None
+
+    def _apply_teacher_response(
+        self, sample: Sample, resp_obj: opd_main_worker.LogprobResponse | None, native: bool
+    ) -> bool:
+        response_length = int(sample.response_length or 0)
         if resp_obj is None:
             return False
 
@@ -626,9 +769,20 @@ class OpdManager:
         self, sample: Sample, session: aiohttp.ClientSession, encode_mm_fn: EncodeMultimodalInputs | None
     ) -> None:
 
+        prepared = await self._prepare_student_prefill(sample)
+        if prepared is None:
+            return
+        payload, native = prepared
+        student_url = f"http://{self.args.sglang_router_ip}:{self.args.sglang_router_port}/generate"
+        response = await self._post_logprob(
+            session, student_url, payload, sample, "student-at-teacher-topk", sample.tokens if native else None
+        )
+        self._apply_student_response(sample, response, native)
+
+    async def _prepare_student_prefill(self, sample: Sample) -> tuple[dict, bool] | None:
         response_length = int(sample.response_length or 0)
         if response_length <= 0:
-            return
+            return None
         teacher_topk_ids = sample.teacher_topk_token_ids
 
         prompt_length = len(sample.tokens) - response_length
@@ -652,10 +806,13 @@ class OpdManager:
         if native:
             payload["return_prompt_token_ids"] = True
 
-        student_url = f"http://{self.args.sglang_router_ip}:{self.args.sglang_router_port}/generate"
-        resp_obj = await self._post_logprob(
-            session, student_url, payload, sample, "student-at-teacher-topk", sample.tokens if native else None
-        )
+        return payload, native
+
+    def _apply_student_response(
+        self, sample: Sample, resp_obj: opd_main_worker.LogprobResponse | None, native: bool
+    ) -> None:
+        response_length = int(sample.response_length or 0)
+        teacher_topk_ids = sample.teacher_topk_token_ids
         if resp_obj is None:
             return
         sample.student_at_teacher_topk_log_probs = (

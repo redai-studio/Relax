@@ -26,6 +26,8 @@ from relax.engine.rewards.dapo_genrm import (
     _extract_answer,
     _format_messages,
 )
+from relax.utils.env import Envs
+from relax.utils.genrm_client import ManagedGenRMClient
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_serve_url
 
@@ -63,6 +65,10 @@ async def _score_one(client, url, question, ground_truth, predict_str):
         judge_response = resp.json().get("response", "")
     except Exception as e:
         raise RuntimeError("GenRM judge call failed") from e
+    return _score_response(judge_response)
+
+
+def _score_response(judge_response: str) -> float:
     prediction = judge_response.strip()
     if "Judgement:" in prediction:
         prediction = prediction.split("Judgement:")[-1].strip()
@@ -70,6 +76,33 @@ async def _score_one(client, url, question, ground_truth, predict_str):
     if "1" in head:
         return 1.0
     return 0.0
+
+
+async def _score_managed(args, samples) -> list[float]:
+    scores = [0.0] * len(samples)
+    requests = []
+    for index, sample in enumerate(samples):
+        answer = _extract_answer(sample.response)
+        if answer is None or len(answer) > MAX_ANSWER_LEN:
+            continue
+        metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
+        question = metadata.get("question", getattr(sample, "prompt", ""))
+        ground_truth = metadata.get("label", getattr(sample, "label", ""))
+        requests.append((index, _format_messages(question, ground_truth, answer)))
+
+    async with httpx.AsyncClient(timeout=1800.0) as client:
+        scorer = ManagedGenRMClient(args, http_client=client)
+        capacity = Envs.GENRM_SERVE_MAX_ONGOING_REQUESTS
+        for start in range(0, len(requests), capacity):
+            batch = requests[start : start + capacity]
+            responses = await scorer.generate_batch([messages for _, messages in batch])
+            for (index, _), response in zip(batch, responses, strict=True):
+                if isinstance(response, BaseException):
+                    if isinstance(response, Exception):
+                        raise RuntimeError("GenRM judge call failed") from response
+                    raise response
+                scores[index] = _score_response(response)
+    return scores
 
 
 async def _score_all(samples):
@@ -134,7 +167,10 @@ def custom_reward_post_process(args, samples):
 
     if not getattr(args, "_managed_genrm_scoring_phase", False):
         raise RuntimeError("GenRM batch scoring must run inside the task inference scoring phase")
-    raw_rewards = _run_async(_score_all(flat_samples))
+    if getattr(args, "_genrm_managers", None):
+        raw_rewards = _run_async(_score_managed(args, flat_samples))
+    else:
+        raw_rewards = _run_async(_score_all(flat_samples))
 
     reward_key = getattr(args, "reward_key", None)
     for sample, score in zip(flat_samples, raw_rewards, strict=True):

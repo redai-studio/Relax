@@ -204,16 +204,17 @@ async def test_managed_rollout_http_routes_use_admission(handler, path):
             routing=RoutingSpec(default_model="default"),
         )
 
-    async def admit(*args):
+    async def admit(role, requests):
+        assert len(requests) == 1
         inflight.add("permit")
-        return "permit"
+        return [("default", "http://router", True, "permit")]
 
     async def complete(permit):
         inflight.remove(permit)
 
     owner = SimpleNamespace(
         snapshot=SimpleNamespace(remote=snapshot),
-        admit_request=SimpleNamespace(remote=admit),
+        route_and_admit_batch=SimpleNamespace(remote=admit),
         complete_request=SimpleNamespace(remote=complete),
     )
     gateway = InferenceGateway(Role.ROLLOUT, manager_handle=owner)

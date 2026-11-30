@@ -14,7 +14,8 @@ import ray
 from relax.engine.inference.discovery import new_manager_epoch
 from relax.engine.inference.lifecycle import AdmissionLedger, AdmissionScope
 from relax.engine.inference.placement import PlacementPlanner
-from relax.engine.inference.types import LifecycleState, Role, RoleSnapshot, RoutingSpec
+from relax.engine.inference.routing import AdmissionRequest, AdmissionResult, AdmissionRoutes, RoutingError
+from relax.engine.inference.types import LifecycleState, ModelSnapshot, Role, RoleSnapshot, RoutingSpec
 from relax.engine.rollout.base_types import RolloutCleanupUnconfirmed
 from relax.utils.http_utils import DistributedPostUnconfirmed, stop_distributed_poster
 from relax.utils.logging_utils import get_logger
@@ -271,8 +272,8 @@ class _ModelRuntime:
                 )
         return result
 
-    async def snapshot(self, role: Role | str = Role.ROLLOUT) -> RoleSnapshot:
-        if Role(role) is not self.role or self.pool is None:
+    async def _prepare_observation(self, role: Role) -> None:
+        if role is not self.role or self.pool is None:
             raise RuntimeError("Inference role is not registered")
         if getattr(self.pool.backend, "_scale_out_cleanup_failed", False):
             self.state = LifecycleState.DEAD
@@ -290,14 +291,22 @@ class _ModelRuntime:
             if now - self._last_scaled_version_check >= 5:
                 self._last_scaled_version_check = now
                 await self._confirm_scaled_out_versions()
+
+    def _admission_open(self) -> bool:
         root_fences = getattr(getattr(self.ledger, "root", None), "fences", set())
-        ready = self.memory_ready and not self.ledger.fences and not root_fences
+        return self.memory_ready and not self.ledger.fences and not root_fences
+
+    def _observe_models(self) -> tuple[ModelSnapshot, ...]:
+        ready = self._admission_open()
         if self.role is Role.ROLLOUT and getattr(self.pool, "requires_weight_confirmation", False):
-            models = self.pool.observe(
+            return self.pool.observe(
                 ready=ready, state=self.state, required_weight_version=self.required_weight_version
             )
-        else:
-            models = self.pool.observe(ready=ready, state=self.state)
+        return self.pool.observe(ready=ready, state=self.state)
+
+    async def snapshot(self, role: Role | str = Role.ROLLOUT) -> RoleSnapshot:
+        await self._prepare_observation(Role(role))
+        models = self._observe_models()
         stable = not any(reason == "topology_busy" for model in models for _, reason in model.issues)
         if stable:
             generations = self._process_generations()
@@ -333,32 +342,15 @@ class _ModelRuntime:
             RoutingSpec(default_model=names[0] if names else None, route_key_to_model=tuple((n, n) for n in names)),
         )
 
-    async def admit_request(self, role: Role | str, model_id: str, trace_id: str | None = None) -> str:
-        # No await between the final observation and recording the permit.
-        snapshot = await self.snapshot(role)
-        model = next((model for model in snapshot.models if model.model_id == model_id), None)
-        if model is None or not model.admission:
-            raise RuntimeError("Inference model is not ready")
-        return self.ledger.admit(model_id)
-
-    async def wait_ready(self, role: Role | str, model_id: str | None = None) -> None:
-        """Internal generation pauses across normal weight/memory
-        transitions."""
-        while True:
-            if self._closing or self._disposed:
-                raise RuntimeError("Inference manager is closing")
-            if self.state is LifecycleState.DEAD:
-                if "unconfirmed_dispatch" in self.ledger.fences:
-                    raise RuntimeError("Inference manager cannot confirm distributed POST dispatch has stopped")
-                if self.pool is not None and getattr(self.pool.backend, "_scale_out_cleanup_failed", False):
-                    raise RuntimeError("Inference manager cannot confirm scale-out rollback")
-                raise RuntimeError("Inference manager cannot restore engine residency")
-            if any(
-                model.admission and (model_id is None or model.model_id == model_id)
-                for model in (await self.snapshot(role)).models
-            ):
-                return
-            await asyncio.sleep(0.05)
+    def _check_wait_ready(self) -> None:
+        if self._closing or self._disposed:
+            raise RuntimeError("Inference manager is closing")
+        if self.state is LifecycleState.DEAD:
+            if "unconfirmed_dispatch" in self.ledger.fences:
+                raise RuntimeError("Inference manager cannot confirm distributed POST dispatch has stopped")
+            if self.pool is not None and getattr(self.pool.backend, "_scale_out_cleanup_failed", False):
+                raise RuntimeError("Inference manager cannot confirm scale-out rollback")
+            raise RuntimeError("Inference manager cannot restore engine residency")
 
     async def complete_request(self, permit: str) -> None:
         await self.ledger.complete(permit)
@@ -822,6 +814,7 @@ class InferenceManager(_ModelRuntime):
         allowed = {
             "snapshot",
             "admit_request",
+            "route_and_admit_batch",
             "complete_request",
             "wait_ready",
             "onload",
@@ -839,6 +832,18 @@ class InferenceManager(_ModelRuntime):
         if self._closing and method not in {"complete_request", "dispose", "shutdown"}:
             raise RuntimeError("Task inference manager is closing")
         runtime = self.models[(Role(role), model_id)]
+        if method == "route_and_admit_batch":
+            requested_role, requests = args
+            if Role(requested_role) is not runtime.role:
+                raise ValueError("Role routing handle cannot request another inference role")
+            return await self._route_and_admit_batch(runtime.role, model_id, requests)
+        if method == "admit_request":
+            return await self._admit_bound(runtime, *args, **kwargs)
+        if method == "wait_ready":
+            requested_role = Role(args[0] if args else kwargs.get("role", role))
+            if requested_role is not runtime.role:
+                raise ValueError("Role routing handle cannot request another inference role")
+            return await self.wait_ready(runtime.role, model_id)
         if method == "snapshot":
             requested_role = Role(args[0] if args else kwargs.get("role", role))
             if requested_role is not Role(role):
@@ -886,18 +891,89 @@ class InferenceManager(_ModelRuntime):
             ),
         )
 
+    def _admission_runtimes(self, role: Role, model_id: str | None) -> dict[str | None, _ModelRuntime]:
+        if model_id is not None:
+            return {model_id: self.models[role, model_id]}
+        if role is self.role and self.pool is not None:
+            return {None: self}
+        return {name: runtime for (item_role, name), runtime in self.models.items() if item_role is role}
+
+    async def route_and_admit_batch(
+        self, role: Role | str, requests: tuple[AdmissionRequest, ...]
+    ) -> list[AdmissionResult | Exception]:
+        return await self._route_and_admit_batch(Role(role), None, requests)
+
+    async def _route_and_admit_batch(
+        self, role: Role, bound_model: str | None, requests: tuple[AdmissionRequest, ...]
+    ) -> list[AdmissionResult | Exception]:
+        if not requests:
+            return []
+        runtimes = self._admission_runtimes(role, bound_model)
+        if not runtimes:
+            raise RuntimeError("Inference role is not registered")
+        for runtime in runtimes.values():
+            await runtime._prepare_observation(role)
+
+        # Readiness and permit issuance share one uninterrupted actor-loop turn.
+        models = tuple(model for runtime in runtimes.values() for model in runtime._observe_models())
+        names = tuple(model.model_id for model in models)
+        routes = AdmissionRoutes(
+            RoleSnapshot(
+                role,
+                self.epoch,
+                models=models,
+                routing=RoutingSpec(
+                    default_model=names[0] if names else None,
+                    route_key_to_model=tuple((name, name) for name in names),
+                ),
+            )
+        )
+        results: list[AdmissionResult | Exception] = []
+        for _, model, route_key, cursor, target in requests:
+            try:
+                selected, base_url, via_router = routes.select(model, route_key, cursor, target)
+                runtime = runtimes[None] if None in runtimes else runtimes[selected.model_id]
+                try:
+                    permit = runtime.ledger.admit(selected.model_id)
+                except RuntimeError as exc:
+                    raise RoutingError(
+                        "unavailable", "Inference request is not admitted", status_code=503, model_id=selected.model_id
+                    ) from exc
+                results.append((selected.model_id, base_url, via_router, permit))
+            except Exception as exc:
+                results.append(exc)
+        return results
+
     async def admit_request(self, role: Role | str, model_id: str, trace_id: str | None = None) -> str:
-        runtime = self if Role(role) is self.role and self.pool is not None else self.models[(Role(role), model_id)]
-        return await _ModelRuntime.admit_request(runtime, role, model_id, trace_id)
+        role = Role(role)
+        runtime = self if role is self.role and self.pool is not None else self.models[role, model_id]
+        return await self._admit_bound(runtime, role, model_id, trace_id)
+
+    async def _admit_bound(
+        self, runtime: _ModelRuntime, role: Role | str, model_id: str, trace_id: str | None = None
+    ) -> str:
+        await runtime._prepare_observation(Role(role))
+        if not any(model.model_id == model_id and model.admission for model in runtime._observe_models()):
+            raise RuntimeError("Inference model is not ready")
+        return runtime.ledger.admit(model_id)
 
     async def complete_request(self, permit: str) -> None:
         await _ModelRuntime.complete_request(self, permit)
 
     async def wait_ready(self, role: Role | str, model_id: str | None = None) -> None:
-        if Role(role) is self.role and self.pool is not None:
-            return await _ModelRuntime.wait_ready(self, role, model_id)
-        runtime = self.models[(Role(role), model_id or "default")]
-        await runtime.wait_ready(role, model_id)
+        role = Role(role)
+        runtime = self if role is self.role and self.pool is not None else self.models[role, model_id or "default"]
+        while True:
+            runtime._check_wait_ready()
+            if runtime._admission_open():
+                await runtime._prepare_observation(role)
+                runtime._check_wait_ready()
+                if any(
+                    model.admission and (model_id is None or model.model_id == model_id)
+                    for model in runtime._observe_models()
+                ):
+                    return
+            await asyncio.sleep(0.05)
 
     async def pool_call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         if self._phase_coordinator is not None and getattr(self, "shared_memory", False):

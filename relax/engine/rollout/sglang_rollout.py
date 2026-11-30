@@ -7,10 +7,11 @@ import inspect
 import uuid
 from argparse import Namespace
 from collections.abc import Callable, Iterable
-from contextlib import AbstractAsyncContextManager, contextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, contextmanager
+from dataclasses import dataclass
 from itertools import groupby
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import numpy as np
@@ -69,6 +70,10 @@ from relax.utils.training.eval_config import EvalDatasetConfig
 from relax.utils.training.train_dump_utils import save_debug_rollout_data
 from relax.utils.types import Sample
 from relax.utils.utils import CURRENT_ROLLOUT_BATCH, compute_dp_size, transfer_batch_to_data_system
+
+
+if TYPE_CHECKING:
+    from relax.engine.inference.executor import AdmittedRequest, InferenceRequestExecutor
 
 
 __all__ = ["generate_rollout"]
@@ -136,6 +141,7 @@ class GenerateState(metaclass=SingletonMeta):
         # lock path behaves exactly as before. Custom multi-turn rollouts should use
         # inference_permit()/post_generate() instead (see docs customize-training).
         self.semaphore = self.permit_manager.semaphore
+        self._batch_reservation = asyncio.Lock()
         self.sampling_params: dict[str, Any] = dict(
             temperature=args.rollout_temperature,
             top_p=args.rollout_top_p,
@@ -411,7 +417,15 @@ async def _cancel_rollout_tasks(tasks: list[asyncio.Task]) -> None:
 
 
 async def _post_generation(
-    args: Namespace, state: "GenerateState", url: str, payload: dict, headers: dict | None, evaluation: bool
+    args: Namespace,
+    state: "GenerateState",
+    url: str,
+    payload: dict,
+    headers: dict | None,
+    evaluation: bool,
+    *,
+    executor: "InferenceRequestExecutor | None" = None,
+    admission: "AdmittedRequest | Exception | None" = None,
 ) -> Any:
     router_recovery_enabled = not evaluation and args.fully_async and not args.use_slime_router
     for attempt in range(2):
@@ -420,22 +434,33 @@ async def _post_generation(
         try:
             manager = getattr(args, "_inference_manager_handle", None)
             if manager is not None:
-                from relax.engine.inference.executor import InferenceRequestExecutor
+                from relax.engine.inference.executor import AdmittedRequest, InferenceRequestExecutor
+                from relax.engine.inference.routing import RoutingError
                 from relax.utils import http_utils
 
-                executor = InferenceRequestExecutor(
-                    "rollout",
-                    manager,
-                    http_utils._http_client,
-                    send_request=http_utils.send_distributed_request
-                    if getattr(args, "use_distributed_post", False)
-                    else None,
-                )
-                if evaluation:
-                    return await executor.generate_json(payload, headers)
-                if state.abort_event.is_set():
+                if executor is None:
+                    executor = InferenceRequestExecutor(
+                        "rollout",
+                        manager,
+                        http_utils._http_client,
+                        send_request=http_utils.send_distributed_request
+                        if getattr(args, "use_distributed_post", False)
+                        else None,
+                    )
+                if not evaluation and state.abort_event.is_set():
                     raise GenerationAborted
-                generation = asyncio.create_task(executor.generate_json(payload, headers))
+                if isinstance(admission, Exception) and (
+                    not isinstance(admission, RoutingError) or admission.code != "unavailable"
+                ):
+                    raise admission
+                if isinstance(admission, AdmittedRequest):
+                    send = executor.send_admitted_json(admission, payload, headers)
+                else:
+                    send = executor.generate_json(payload, headers)
+                admission = None
+                if evaluation:
+                    return await send
+                generation = asyncio.create_task(send)
                 aborted = asyncio.create_task(state.abort_event.wait())
                 try:
                     await asyncio.wait((generation, aborted), return_when=asyncio.FIRST_COMPLETED)
@@ -464,16 +489,37 @@ async def _post_generation(
                 raise GenerationAborted from error
 
 
+@dataclass
+class _PreparedGeneration:
+    payload: dict
+    headers: dict | None
+    opd_enabled: bool
+    native_image_opd: bool
+    sampling_mode: str | None
+    processor_time: float | None
+    media_time: float | None
+
+
 async def generate(
     args: Namespace, sample: Sample, sampling_params: dict[str, Any], evaluation: bool = False
 ) -> Sample:
-    """Generate using traditional SGLang router with token-based workflow."""
+    state = GenerateState(args)
+    prepared = await _prepare_generation(args, state, sample, sampling_params, evaluation)
+    if prepared is None:
+        return sample
+    start = monotonic()
+    url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
+    output = await _post_generation(args, state, url, prepared.payload, prepared.headers, evaluation)
+    return await _finish_generation(args, state, sample, prepared, output, monotonic() - start, evaluation)
+
+
+async def _prepare_generation(
+    args: Namespace, state: "GenerateState", sample: Sample, sampling_params: dict[str, Any], evaluation: bool
+) -> _PreparedGeneration | None:
     if args.ci_test:
         assert isinstance(sample.prompt, str)
 
-    state = GenerateState(args)
     opd_enabled = opd.is_opd_enabled(args, evaluation=evaluation)
-    url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
 
     assert sample.status == Sample.Status.PENDING or sample.status == Sample.Status.ABORTED, (
         f"Sample status is {sample.status}"
@@ -521,7 +567,7 @@ async def generate(
     )
     if sampling_params["max_new_tokens"] == 0:
         sample.status = Sample.Status.TRUNCATED
-        return sample
+        return None
 
     # Prepare payload for sglang server
     payload = {
@@ -590,10 +636,23 @@ async def generate(
         # prefix is prefilled once and reused across the group.
         headers = {"X-SMG-Routing-Key": str(sample.group_index)}
 
-    _t_generate_start = monotonic()
-    output = await _post_generation(args, state, url, payload, headers, evaluation)
-    _t_generate = monotonic() - _t_generate_start
+    return _PreparedGeneration(
+        payload, headers, opd_enabled, native_image_opd, sc_sampling_mode, _t_image_processor, _t_mm_encode
+    )
 
+
+async def _finish_generation(
+    args: Namespace,
+    state: "GenerateState",
+    sample: Sample,
+    prepared: _PreparedGeneration,
+    output: dict,
+    generation_time: float,
+    evaluation: bool,
+) -> Sample:
+    opd_enabled = prepared.opd_enabled
+    native_image_opd = prepared.native_image_opd
+    sc_sampling_mode = prepared.sampling_mode
     sc_result = None
     if sc_sampling_mode is not None:
         sc_result = parse_score_centering_response(
@@ -734,11 +793,11 @@ async def generate(
     sample.update_from_meta_info(args, output["meta_info"])
     _t_post_generate = monotonic() - _t_post_generate_start
 
-    _timing: dict[str, float] = {"generate": _t_generate, "post_generate": _t_post_generate}
-    if _t_image_processor is not None:
-        _timing["image_processor"] = _t_image_processor
-    if _t_mm_encode is not None:
-        _timing["mm_encode"] = _t_mm_encode
+    _timing: dict[str, float] = {"generate": generation_time, "post_generate": _t_post_generate}
+    if prepared.processor_time is not None:
+        _timing["image_processor"] = prepared.processor_time
+    if prepared.media_time is not None:
+        _timing["mm_encode"] = prepared.media_time
     sample.metadata["_timing"] = _timing
 
     return sample
@@ -809,6 +868,17 @@ async def generate_and_rm(
         state.opd_manager.response_stats.admit(sample.response_key, sample.metadata["teacher_id"])
 
     generated = await _dispatch_generate(state, args, sample, sampling_params, evaluation=evaluation)
+    return await _reward_generated(args, state, sample, generated, teacher_routing_enabled, evaluation)
+
+
+async def _reward_generated(
+    args: Namespace,
+    state: "GenerateState",
+    sample: Sample,
+    generated: Sample | list[Sample],
+    teacher_routing_enabled: bool,
+    evaluation: bool,
+) -> Sample | list[Sample]:
     # Group reward and Teacher scoring run in generate_and_rm_group.
     if args.group_rm:
         return generated
@@ -867,13 +937,142 @@ def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list
     return metrics
 
 
+async def _generate_managed_group(
+    args: Namespace,
+    state: "GenerateState",
+    group: list[Sample],
+    sampling: list[dict[str, Any]],
+    teacher_routing_enabled: bool,
+    evaluation: bool,
+) -> list[Sample]:
+    from relax.engine.inference.executor import AdmittedRequest, InferenceRequestExecutor
+    from relax.utils import http_utils
+
+    executor = InferenceRequestExecutor(
+        "rollout",
+        args._inference_manager_handle,
+        http_utils._http_client,
+        send_request=http_utils.send_distributed_request if getattr(args, "use_distributed_post", False) else None,
+    )
+    url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
+    rewards = []
+    capacity = state.permit_manager.capacity
+    try:
+        for start in range(0, len(group), capacity):
+            samples = group[start : start + capacity]
+            params = sampling[start : start + capacity]
+            already_scored = [
+                sample.status in (Sample.Status.COMPLETED, Sample.Status.TRUNCATED) for sample in samples
+            ]
+
+            async def prepare(sample: Sample, sampling_params: dict) -> _PreparedGeneration | None:
+                if args.partial_rollout and args.mask_offpolicy_in_partial_rollout and sample.response_length > 0:
+                    sample.loss_mask = [0] * sample.response_length
+                if sample.status in (Sample.Status.COMPLETED, Sample.Status.TRUNCATED):
+                    assert sample.response is not None
+                    if not args.group_rm:
+                        assert sample.reward is not None
+                    return None
+                if teacher_routing_enabled and not args.group_rm:
+                    state.opd_manager.response_stats.admit(sample.response_key, sample.metadata["teacher_id"])
+                if state.aborted:
+                    sample.status = Sample.Status.ABORTED
+                    return None
+                with state.dp_rank_context():
+                    return await _prepare_generation(args, state, sample, sampling_params, evaluation)
+
+            prepare_tasks = [
+                asyncio.create_task(prepare(sample, p)) for sample, p in zip(samples, params, strict=True)
+            ]
+            try:
+                prepared = await asyncio.gather(*prepare_tasks)
+            except BaseException:
+                await _cancel_rollout_tasks(prepare_tasks)
+                raise
+            pending = [(i, item) for i, item in enumerate(prepared, start) if item is not None]
+            async with AsyncExitStack() as slots:
+                async with state._batch_reservation:
+                    for _ in pending:
+                        await slots.enter_async_context(state.semaphore)
+                if state.aborted and not evaluation:
+                    for index, _ in pending:
+                        group[index].status = Sample.Status.ABORTED
+                else:
+                    admitted = await executor.admit(
+                        [(executor.payload_trace_id(item.payload), None, None, 0, None) for _, item in pending]
+                    )
+
+                    async def send(index: int, item: _PreparedGeneration, result: AdmittedRequest | Exception) -> None:
+                        sample = group[index]
+                        if isinstance(result, AdmittedRequest):
+                            result.replica_cursor = None
+                        started = monotonic()
+                        try:
+                            output = await _post_generation(
+                                args,
+                                state,
+                                url,
+                                item.payload,
+                                item.headers,
+                                evaluation,
+                                executor=executor,
+                                admission=result,
+                            )
+                        except GenerationAborted:
+                            sample.status = Sample.Status.ABORTED
+                            return
+                        group[index] = await _finish_generation(
+                            args, state, sample, item, output, monotonic() - started, evaluation
+                        )
+
+                    tasks = [
+                        asyncio.create_task(send(index, item, result))
+                        for (index, item), result in zip(pending, admitted, strict=True)
+                    ]
+                    try:
+                        await asyncio.gather(*tasks)
+                    finally:
+                        try:
+                            await _cancel_rollout_tasks(tasks)
+                        finally:
+                            done = []
+                            unfinished = []
+                            for task, result in zip(tasks, admitted, strict=True):
+                                if task.done():
+                                    done.append(result)
+                                else:
+                                    unfinished.append((task, result))
+                            await executor.release_admitted_batch(done)
+                            if unfinished:
+
+                                async def release_after_send() -> None:
+                                    await asyncio.gather(*(task for task, _ in unfinished), return_exceptions=True)
+                                    await executor.release_admitted_batch([result for _, result in unfinished])
+
+                                _track_rollout_cleanup([asyncio.create_task(release_after_send())])
+
+            if not args.group_rm:
+                rewards.extend(
+                    asyncio.create_task(
+                        _reward_generated(args, state, sample, sample, teacher_routing_enabled, evaluation)
+                    )
+                    for sample, skipped in zip(group[start : start + capacity], already_scored, strict=True)
+                    if not skipped
+                )
+        await asyncio.gather(*rewards)
+    except BaseException:
+        await _cancel_rollout_tasks(rewards)
+        raise
+    return group
+
+
 async def generate_and_rm_group(
     args: Namespace, group: list[Sample], sampling_params: dict[str, Any], evaluation: bool = False
 ) -> list[Sample]:
     state = GenerateState(args)
 
     # eval requests should not be affected by abort state; only skip for training rollout
-    if state.aborted and not evaluation:
+    if not group or (state.aborted and not evaluation):
         return group
 
     # Generate a unique session_id for each sample in the group
@@ -901,24 +1100,33 @@ async def generate_and_rm_group(
         for sample in group:
             state.opd_manager.response_stats.admit(sample.response_key, sample.metadata["teacher_id"])
 
-    tasks = []
-    for idx, sample in enumerate(group):
+    sampling = []
+    for idx in range(len(group)):
         current_sampling_params = sampling_params.copy()
         if getattr(args, "sglang_enable_deterministic_inference", False):
-            seed = state.group_sampling_seeds[idx]
-            current_sampling_params["sampling_seed"] = seed
-        tasks.append(
-            asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
-        )
+            current_sampling_params["sampling_seed"] = state.group_sampling_seeds[idx]
+        sampling.append(current_sampling_params)
 
-    try:
-        # Waiting for completed tasks leaves child cancellation to the cleanup path.
-        for completed in asyncio.as_completed(tasks):
-            await completed
-    except BaseException:
-        await _cancel_rollout_tasks(tasks)
-        raise
-    group = [task.result() for task in tasks]
+    if (
+        len(group) > 1
+        and getattr(args, "_inference_manager_handle", None) is not None
+        and getattr(state, "permit_manager", None) is not None
+        and not args.custom_generate_function_path
+        and all(not getattr(sample, "generate_function_path", None) for sample in group)
+    ):
+        group = await _generate_managed_group(args, state, group, sampling, teacher_routing_enabled, evaluation)
+    else:
+        tasks = [
+            asyncio.create_task(generate_and_rm(args, sample, params, evaluation=evaluation))
+            for sample, params in zip(group, sampling, strict=True)
+        ]
+        try:
+            for completed in asyncio.as_completed(tasks):
+                await completed
+        except BaseException:
+            await _cancel_rollout_tasks(tasks)
+            raise
+        group = [task.result() for task in tasks]
 
     # Group rewards require complete trajectories, including during evaluation.
     group_aborted = any(sample.status == Sample.Status.ABORTED for sample in group)

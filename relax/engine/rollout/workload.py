@@ -252,7 +252,7 @@ class RolloutWorkload(ReloadableMixin):
         params = {key: defaults[key] if value is None else value for key, value in params.items()}
         media = multimodal_inputs_list if multimodal_inputs_list is not None else [None] * len(prompts)
 
-        async def one(index: int, prompt: str, multimodal: dict | None) -> str:
+        async def prepare(prompt: str, multimodal: dict | None) -> dict[str, Any]:
             payload: dict[str, Any] = {"text": prompt, "sampling_params": params}
             if getattr(self.args, "lora_rank", 0) > 0 and getattr(self.args, "lora_adapter_mode", False):
                 from relax.utils.megatron_peft_utils import LORA_ADAPTER_NAME
@@ -264,7 +264,17 @@ class RolloutWorkload(ReloadableMixin):
             if multimodal:
                 encoded, _ = await _encode_multimodal_inputs(multimodal)
                 payload.update(encoded)
-            output = await executor.generate_json(payload)
+            return payload
+
+        payloads = await asyncio.gather(*(prepare(prompt, mm) for prompt, mm in zip(prompts, media, strict=True)))
+        outputs = await executor.generate_json_batch(payloads)
+        for output in outputs:
+            if isinstance(output, http_utils.DistributedPostUnconfirmed):
+                raise output
+        results = []
+        for index, output in enumerate(outputs):
+            if isinstance(output, BaseException):
+                raise output
             if samples is not None:
                 sample = samples[index]
                 sample.response = output["text"]
@@ -281,21 +291,8 @@ class RolloutWorkload(ReloadableMixin):
                 sample.update_from_meta_info(self.args, meta_info)
                 if sample.status not in (Sample.Status.COMPLETED, Sample.Status.TRUNCATED):
                     raise RuntimeError(f"SFT predict sample {sample.index} did not complete: {sample.status}")
-            return output["text"] if isinstance(output, dict) and "text" in output else str(output)
-
-        tasks = [
-            asyncio.create_task(one(index, prompt, mm))
-            for index, (prompt, mm) in enumerate(zip(prompts, media, strict=True))
-        ]
-        try:
-            return await asyncio.gather(*tasks)
-        finally:
-            for task in tasks:
-                task.cancel()
-            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-            for outcome in outcomes:
-                if isinstance(outcome, http_utils.DistributedPostUnconfirmed):
-                    raise outcome
+            results.append(output["text"] if isinstance(output, dict) and "text" in output else str(output))
+        return results
 
     # ------------------------------ debug dump -----------------------------
 

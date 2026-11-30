@@ -273,6 +273,63 @@ async def test_snapshot_rereads_background_generation_changes():
     assert replace(after, models=before.models, topology_revision=before.topology_revision) == before
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", list(Role))
+async def test_explicit_batch_shares_observation_and_keeps_individual_permits(monkeypatch, role):
+    from relax.engine.inference.routing import RoutingError
+
+    owner = manager()
+    owner.role = role
+    owner._last_health = float("inf")
+    pool = owner.pool
+    observe = pool.observe
+    observations = 0
+    router_url = "http://router"
+
+    def current_observation(**kwargs):
+        nonlocal observations
+        observations += 1
+        (model,) = observe(**kwargs)
+        return (replace(model, router_url=router_url),)
+
+    monkeypatch.setattr(pool, "observe", current_observation)
+    import httpx
+
+    from relax.engine.inference.executor import InferenceRequestExecutor
+
+    batch_sizes = []
+
+    async def admit_batch(role, requests):
+        batch_sizes.append(len(requests))
+        return await owner.route_and_admit_batch(role, requests)
+
+    handle = SimpleNamespace(route_and_admit_batch=SimpleNamespace(remote=admit_batch))
+    async with httpx.AsyncClient() as client:
+        executor = InferenceRequestExecutor(role, handle, client)
+        requests = [(str(i), "default", None, 0, None) for i in range(12)]
+        requests.append(("bad-cursor", None, None, -1, None))
+        accepted = await executor.admit(requests)
+
+    assert batch_sizes == [13]
+    assert observations == 1
+    assert isinstance(accepted[-1], RoutingError) and accepted[-1].code == "invalid_cursor"
+    assert all(
+        (result.model_id, result.target, result.via_router) == ("default", "http://router", True)
+        for result in accepted[:-1]
+    )
+    permits = {result.permit for result in accepted[:-1]}
+    assert len(permits) == 12 and set(owner.requests.permits) == permits
+
+    router_url = "http://replacement"
+    async with httpx.AsyncClient() as client:
+        later = await InferenceRequestExecutor(role, handle, client).admit("later")
+    assert (later.model_id, later.target, later.via_router) == ("default", router_url, True)
+    assert batch_sizes == [13, 1]
+    assert observations == 2
+    await asyncio.gather(*(owner.complete_request(token) for token in permits | {later.permit}))
+    assert not owner.requests.permits
+
+
 @pytest.mark.parametrize("role", list(Role))
 def test_real_cpu_ray_drain_can_receive_permit_completions(role):
     # Runs the actual production actor API; only the GPU pool is synthetic.
@@ -299,6 +356,13 @@ def test_real_cpu_ray_drain_can_receive_permit_completions(role):
     actor = ray.remote(num_cpus=1, max_concurrency=4096)(Harness).remote()
     try:
         permits = ray.get([actor.admit_request.remote(role, "default") for _ in range(64)], timeout=20)
+        from relax.engine.inference.routing import RoutingError
+
+        (error,) = ray.get(
+            actor.route_and_admit_batch.remote(role, (("bad-cursor", None, None, -1, None),)), timeout=10
+        )
+        assert isinstance(error, RoutingError) and error.code == "invalid_cursor" and error.status_code == 400
+
         drain = actor.pool_call.remote("offload")
         # Async Ray methods are deliberately unordered; observe the fence
         # before releasing permits, without relying on submission order.
@@ -393,7 +457,7 @@ async def test_disconnected_poster_requires_stop_receipt_before_returning_permit
     remote = SimpleNamespace(
         **{
             name: SimpleNamespace(remote=getattr(owner, name))
-            for name in ("snapshot", "admit_request", "fail_request_transport")
+            for name in ("snapshot", "route_and_admit_batch", "fail_request_transport")
         },
         complete_request=SimpleNamespace(remote=complete),
     )
@@ -537,7 +601,7 @@ async def test_custom_generation_retries_only_unsent_at_original_url(monkeypatch
     remote = SimpleNamespace(
         **{
             name: SimpleNamespace(remote=getattr(owner, name))
-            for name in ("snapshot", "admit_request", "complete_request")
+            for name in ("snapshot", "route_and_admit_batch", "complete_request")
         }
     )
     state = object.__new__(sglang_rollout.GenerateState)
@@ -608,7 +672,7 @@ async def test_internal_generation_waits_for_weight_update_then_resumes():
     remote = SimpleNamespace(
         **{
             name: SimpleNamespace(remote=getattr(owner, name))
-            for name in ("snapshot", "admit_request", "complete_request", "wait_ready")
+            for name in ("snapshot", "route_and_admit_batch", "complete_request", "wait_ready")
         }
     )
     sent = []

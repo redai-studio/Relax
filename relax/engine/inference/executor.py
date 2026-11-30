@@ -2,8 +2,7 @@
 
 """Request execution shared by every inference entry point.
 
-One request runs as: resolve its model and target from the Manager snapshot ->
-take a Manager permit -> send -> release (abort what the engine may still run,
+One request runs as: resolve its route and take a Manager permit -> send -> release (abort what the engine may still run,
 then return the permit exactly once). The Gateway and the GenRM backend
 ``/generate`` both run their requests through :class:`InferenceRequestExecutor`;
 only their payload adaptation differs.
@@ -21,12 +20,17 @@ import itertools
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, overload
 
 import httpx
 import ray
 
-from relax.engine.inference.routing import RoutingError, resolve_model, select_target
+from relax.engine.inference.routing import (
+    AdmissionRequest,
+    RoutingError,
+    resolve_model,
+    select_target,
+)
 from relax.engine.inference.types import Role, RoleSnapshot
 from relax.engine.rollout.request_permit import GenerationAborted, wait_for_generation_retry
 from relax.utils.env import Envs
@@ -117,11 +121,16 @@ class InferenceRequestExecutor:
     """Runs admitted requests of one role against the Manager's targets.
 
     The Manager behind ``manager_handle`` is the only state source; the
-    executor keeps none besides a round-robin cursor.
+    executor keeps a round-robin cursor.
     """
 
     def __init__(
-        self, role: str | Role, manager_handle: Any, client: httpx.AsyncClient, *, send_request: Any = None
+        self,
+        role: str | Role,
+        manager_handle: Any,
+        client: httpx.AsyncClient,
+        *,
+        send_request: Any = None,
     ) -> None:
         self.role = Role(role)
         self.manager_handle = manager_handle
@@ -156,6 +165,10 @@ class InferenceRequestExecutor:
         ).base_url.rstrip("/")
         return target, selected.model_id, target == (selected.router_url or "").rstrip("/")
 
+    @overload
+    async def admit(self, trace_id: list[AdmissionRequest]) -> list[AdmittedRequest | Exception]: ...
+
+    @overload
     async def admit(
         self,
         trace_id: str,
@@ -164,86 +177,100 @@ class InferenceRequestExecutor:
         route_key: str | None = None,
         replica_cursor: int | None = None,
         target: str | None = None,
-    ) -> AdmittedRequest:
-        """Resolve a target and take a permit for it.
+    ) -> AdmittedRequest: ...
 
-        Raises :class:`RoutingError` when no target resolves or the Manager
-        refuses the admission (503, e.g. the model is draining).
+    async def admit(
+        self,
+        trace_id: str | list[AdmissionRequest],
+        *,
+        model: str | None = None,
+        route_key: str | None = None,
+        replica_cursor: int | None = None,
+        target: str | None = None,
+    ) -> AdmittedRequest | list[AdmittedRequest | Exception]:
+        """Admit a single request or submit an explicit batch in one RPC.
+
+        A single request raises :class:`RoutingError` on refusal. A batch
+        returns one admission or error per request in input order.
         """
-        if target is None:
-            target, model_id, via_router = await self.resolve(
-                model=model, route_key=route_key, advance=self.role is Role.ROLLOUT, replica_cursor=replica_cursor
-            )
-        else:
-            snapshot = await self.snapshot()
-            selected = next(
-                (
-                    item
-                    for item in snapshot.models
-                    if target == (item.router_url or "").rstrip("/")
-                    or any(target == (replica.base_url or "").rstrip("/") for replica in item.replicas)
-                ),
-                None,
-            ) or resolve_model(snapshot, model=model, route_key=route_key)
-            model_id = selected.model_id
-            via_router = target == (selected.router_url or "").rstrip("/")
-        call = asyncio.ensure_future(self.manager_call("admit_request", self.role, model_id, trace_id))
+        if isinstance(trace_id, list):
+            return await self._admit_batch(trace_id)
+        cursor = self._admission_cursor(replica_cursor, target)
+        (result,) = await self._admit_batch([(trace_id, model, route_key, cursor, target)])
+        if isinstance(result, Exception):
+            raise result
+        # An implicit cursor advances again when retrying an unsent request.
+        result.replica_cursor = replica_cursor
+        return result
+
+    def _admission_cursor(self, cursor: int | None, target: str | None) -> int:
+        if cursor is not None:
+            return cursor
+        return next(self._cursor) if self.role is Role.ROLLOUT and target is None else 0
+
+    async def _admit_batch(self, requests: list[AdmissionRequest]) -> list[AdmittedRequest | Exception]:
+        if not requests:
+            return []
+        call = asyncio.create_task(self.manager_call("route_and_admit_batch", self.role, tuple(requests)))
         try:
-            permit = await asyncio.shield(call)
+            results = await asyncio.shield(call)
         except asyncio.CancelledError:
-            # The Manager may already hold the permit while its reply is in
-            # flight; no caller cleanup sees it yet, so return it here.
-            await self._return_unclaimed_permit(call, trace_id)
+            await self._finish_cleanup(self._return_batch_permits(call))
             raise
         except Exception as exc:
-            logger.warning("Inference request %s admission failed: %s", trace_id, exc)
-            raise RoutingError(
-                "unavailable", "Inference request is not admitted", status_code=503, model_id=model_id
-            ) from exc
-        if self.role is not Role.ROLLOUT:
-            try:
-                # Recovery may move a replica before admission. Its permit now
-                # prevents replacement: select once from the current snapshot.
-                target, _, via_router = await self.resolve(model=model_id, replica_cursor=replica_cursor)
-            except BaseException:
-                await self._return_unclaimed_permit(call, trace_id)
-                raise
-        return AdmittedRequest(
-            model_id=model_id,
-            target=target,
-            via_router=via_router,
-            permit=permit,
-            rid=new_backend_rid(),
-            trace_id=trace_id,
-            replica_cursor=replica_cursor,
+            results = [exc] * len(requests)
+
+        admitted: list[AdmittedRequest | Exception] = []
+        for (trace_id, model, _, cursor, _), result in zip(requests, results, strict=True):
+            if isinstance(result, RoutingError):
+                admitted.append(result)
+            elif isinstance(result, Exception):
+                logger.warning("Inference request %s admission failed: %s", trace_id, result)
+                error = RoutingError(
+                    "unavailable", "Inference request is not admitted", status_code=503, model_id=model
+                )
+                error.__cause__ = result
+                admitted.append(error)
+            else:
+                model_id, target, via_router, permit = result
+                admitted.append(
+                    AdmittedRequest(
+                        model_id,
+                        target,
+                        via_router,
+                        permit,
+                        new_backend_rid(),
+                        trace_id=trace_id,
+                        replica_cursor=cursor,
+                    )
+                )
+        return admitted
+
+    async def _return_batch_permits(self, call: asyncio.Task) -> None:
+        try:
+            results = await call
+        except Exception:
+            return
+        await asyncio.gather(
+            *(
+                self.manager_call("complete_request", result[3])
+                for result in results
+                if not isinstance(result, Exception)
+            ),
+            return_exceptions=True,
         )
 
-    async def _return_unclaimed_permit(self, call: asyncio.Future, trace_id: str) -> None:
-        """Wait for an admission its caller abandoned, then return its permit.
-
-        Further cancellations are absorbed: the caller re-raises its own once
-        the permit is back, so a drain never waits on a leaked admission.
-        """
+    async def _finish_cleanup(self, cleanup: Any) -> bool:
+        task = asyncio.create_task(cleanup)
+        cancelled = False
         while True:
             try:
-                permit = await asyncio.shield(call)
-                break
+                await asyncio.shield(task)
+                return cancelled
             except asyncio.CancelledError:
-                if call.cancelled():
-                    return  # Cancelled before the Manager was called.
-            except Exception:
-                return  # Refused: no permit was recorded.
-        complete = asyncio.ensure_future(self.manager_call("complete_request", permit))
-        while True:
-            try:
-                await asyncio.shield(complete)
-                return
-            except asyncio.CancelledError:
-                if complete.cancelled():
-                    return
-            except Exception as exc:
-                logger.warning("Failed to return abandoned permit %s of request %s: %s", permit, trace_id, exc)
-                return
+                if task.cancelled():
+                    raise
+                cancelled = True
 
     async def send(
         self,
@@ -319,6 +346,73 @@ class InferenceRequestExecutor:
         await self.read(request, response)
         return response
 
+    @staticmethod
+    def payload_trace_id(payload: Mapping[str, Any]) -> str:
+        return str(payload.get("rid") or uuid.uuid4().hex)
+
+    async def release_admitted_batch(self, batch: list[AdmittedRequest | Exception]) -> None:
+        async def release() -> None:
+            await asyncio.gather(*(self.release(request) for request in batch if isinstance(request, AdmittedRequest)))
+
+        if await self._finish_cleanup(release()):
+            raise asyncio.CancelledError
+
+    async def generate_json_batch(
+        self,
+        payloads: list[dict[str, Any]],
+        *,
+        replica_cursors: list[int | None] | None = None,
+        timeout: float | None = None,
+        wait_for_ready: bool = True,
+    ) -> list[dict[str, Any] | BaseException]:
+        """Admit a caller-owned batch and send each generation
+        independently."""
+        cursors = [None] * len(payloads) if replica_cursors is None else replica_cursors
+        requests = [
+            (self.payload_trace_id(payload), None, None, self._admission_cursor(cursor, None), None)
+            for payload, cursor in zip(payloads, cursors, strict=True)
+        ]
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        try:
+            admitted = await asyncio.wait_for(self.admit(requests), timeout)
+        except asyncio.TimeoutError as exc:
+            return [exc] * len(requests)
+
+        async def send(result: AdmittedRequest | Exception, payload: dict[str, Any], cursor: int | None) -> Any:
+            if wait_for_ready and isinstance(result, RoutingError) and result.code == "unavailable":
+                await self.manager_call("wait_ready", self.role, result.model_id)
+                return await self.generate_json(payload, replica_cursor=cursor)
+            if isinstance(result, Exception):
+                raise result
+            result.replica_cursor = cursor
+            return await self.send_admitted_json(result, payload)
+
+        remaining = None if deadline is None else max(0, deadline - loop.time())
+        tasks = [
+            asyncio.create_task(asyncio.wait_for(send(result, payload, cursor), remaining))
+            for result, payload, cursor in zip(admitted, payloads, cursors, strict=True)
+        ]
+        completed = False
+        try:
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            completed = True
+            return outcomes
+        finally:
+
+            async def cleanup() -> None:
+                for task in tasks:
+                    task.cancel()
+                outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                await self.release_admitted_batch(admitted)
+                for outcome in outcomes:
+                    if not completed and isinstance(outcome, DistributedPostUnconfirmed):
+                        raise outcome
+
+            cancelled = await self._finish_cleanup(cleanup())
+            if cancelled:
+                raise asyncio.CancelledError
+
     async def generate_json(
         self,
         payload: dict[str, Any],
@@ -330,7 +424,7 @@ class InferenceRequestExecutor:
     ) -> Any:
         """Execute internal rollout directly, without re-entering its Serve
         deployment."""
-        trace_id = str(payload.get("rid") or uuid.uuid4().hex)
+        trace_id = self.payload_trace_id(payload)
         target = None
         if url is not None:
             upstream = httpx.URL(url)
@@ -346,6 +440,17 @@ class InferenceRequestExecutor:
                 # External HTTP remains fail-fast; internal fully-async work
                 # must pause rather than fail during an ordinary weight update.
                 await self.manager_call("wait_ready", self.role, exc.model_id)
+        return await self.send_admitted_json(request, payload, headers, url=url, abort_event=abort_event)
+
+    async def send_admitted_json(
+        self,
+        request: AdmittedRequest,
+        payload: dict[str, Any],
+        headers: dict[str, str] | None = None,
+        *,
+        url: str | None = None,
+        abort_event: asyncio.Event | None = None,
+    ) -> Any:
         try:
             payload = dict(payload)
             assign_backend_rids(request, payload)
@@ -361,16 +466,7 @@ class InferenceRequestExecutor:
             response.raise_for_status()
             return response.json()
         finally:
-            cleanup = asyncio.create_task(self.release(request))
-            cancelled = False
-            while True:
-                try:
-                    await asyncio.shield(cleanup)
-                    break
-                except asyncio.CancelledError:
-                    if cleanup.cancelled():
-                        raise
-                    cancelled = True
+            cancelled = await self._finish_cleanup(self.release(request))
             if cancelled and not request.transport_unconfirmed:
                 raise asyncio.CancelledError
 
