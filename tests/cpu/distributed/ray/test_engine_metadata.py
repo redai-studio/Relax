@@ -103,6 +103,27 @@ def engine_rows(result, model_name="actor", group_index=0):
     return result["models"][model_name]["engine_groups"][group_index]["engines"]
 
 
+@pytest.mark.asyncio
+async def test_retire_exited_worker_fences_replacement_at_the_same_url():
+    engine, replacement = make_engine(), make_engine()
+    manager, group = make_manager([engine], [InitResult()])
+    manager.args.rollout_external = False
+    router_url, worker_url = "http://127.0.0.1:3000", "http://worker:8000"
+    group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
+
+    async def replace_during_retirement(_url):
+        group.all_engines[0] = replacement
+        group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
+        return True
+
+    engine.retire_exited_server.remote = AsyncMock(side_effect=replace_during_retirement)
+    replacement.retire_exited_server.remote = AsyncMock(return_value=False)
+    assert not await manager.retire_exited_agentic_worker(router_url, worker_url)
+    engine.retire_exited_server.remote.assert_awaited_once_with(worker_url)
+    assert not await manager.retire_exited_agentic_worker(router_url, worker_url)
+    replacement.retire_exited_server.remote.assert_awaited_once_with(worker_url)
+
+
 def test_get_engines_info_never_submits_getters_while_init_pending(zero_wait_get):
     engine = make_engine()
     manager, _ = make_manager([engine], [InitResult(pending=True)])

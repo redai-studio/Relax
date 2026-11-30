@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from threading import RLock, Thread, current_thread
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
+from relax.utils.logging_utils import get_logger
+
 from .codecs import replay_codec
 from .ref_data import ReplayRef
 
@@ -33,6 +35,7 @@ _NAMESPACE = "relax-replay"
 _BASE_READ_BATCH_BYTES = 64 << 20
 _SIMPLE_STORAGE_PUBLICATION_WORKERS = 4
 BODY_PARTITION_PREFIX = "__replay_body__:"
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -539,7 +542,13 @@ def _registry_type() -> type:
                 result = getattr(self, method)(*(() if finishing else args), **kwargs)
             except BaseException as error:
                 primary = error
-            retry_capacity = method == "reserve_layers" and isinstance(primary, BufferError) and bool(self._reclaims)
+            if method == "reserve_layers" and isinstance(primary, BufferError):
+                # A failed background delete returns its records to the
+                # inventory with their capacity still charged.
+                self._collect(self.state)
+                retry_capacity = bool(self._reclaims)
+            else:
+                retry_capacity = False
             if retry_capacity:
                 primary = None
             tasks = tuple(
@@ -547,6 +556,12 @@ def _registry_type() -> type:
                 if finishing or method == "retire_partition" or retry_capacity
                 else self._reclaims - before
             )
+            if primary is None and method in {"open_response_attempt", "finish_response_attempt"}:
+                # The attempt transition has fenced the discarded records.
+                # Keep physical deletion off the generation response path.
+                for task in tasks:
+                    task.add_done_callback(self._report_reclaim_failure)
+                return result
             if tasks:
                 # A cancelled caller cannot cancel acknowledged deletion work.
                 from relax.utils.async_utils import finish_before_cancellation
@@ -581,6 +596,11 @@ def _registry_type() -> type:
                 )
                 self._reclaim_executor.shutdown(wait=True)
             return result
+
+        @staticmethod
+        def _report_reclaim_failure(task: asyncio.Task) -> None:
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logger.warning("Replay response body deletion failed and remains retryable: %s", error)
 
         def configure(self, connection: Any) -> None:
             identity = _connection_identity(connection)

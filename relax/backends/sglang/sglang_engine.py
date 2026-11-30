@@ -1176,6 +1176,13 @@ class SGLangEngine(RayActor):
             return None
         return f"http://{self.server_host}:{self.server_port}"
 
+    def retire_exited_server(self, url: str) -> bool:
+        """Stop routing to this managed generation after its server exits."""
+        process = getattr(self, "process", None)
+        if self.args.rollout_external or self.get_url() != url or process is None or process.exitcode is None:
+            return False
+        return self.unregister_from_router(timeout=1.0)
+
     def get_pd_router_worker_spec(self) -> dict | None:
         """Describe a healthy node-0 engine for managed static PD startup."""
         if self.node_rank != 0:

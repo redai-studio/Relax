@@ -91,6 +91,49 @@ async def test_abort_empty_worker_discovery_keeps_request_owner(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exited", [False, True])
+async def test_abort_retires_only_confirmed_exited_worker(monkeypatch, exited):
+    from ray import serve
+
+    calls = []
+    retirements = []
+
+    async def retire(router_url, worker_url):
+        retirements.append((router_url, worker_url))
+        return exited
+
+    async def get_rollout_manager():
+        return SimpleNamespace(retire_exited_agentic_worker=SimpleNamespace(remote=retire))
+
+    def handle(request):
+        if request.url.path == "/workers":
+            return httpx.Response(
+                200, json={"workers": [{"url": "http://live:8000@0"}, {"url": "http://stopped:8000@1"}]}
+            )
+        calls.append(request.url.host)
+        if request.url.host == "stopped":
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(
+        serve,
+        "get_app_handle",
+        lambda _: SimpleNamespace(get_rollout_manager=SimpleNamespace(remote=get_rollout_manager)),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        backend = adapter(monkeypatch, client)
+        if exited:
+            await backend.abort_request("request")
+            assert not backend._requests
+        else:
+            with pytest.raises(httpx.ConnectError, match="connection refused"):
+                await backend.abort_request("request")
+            assert backend._requests["request"].targets == {"http://stopped:8000"}
+    assert calls == ["live", "stopped"]
+    assert retirements == [("http://router:80", "http://stopped:8000")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("lifecycle", [False, True])
 async def test_session_close_retains_managed_endpoint_until_abort_ack(monkeypatch, lifecycle):
     calls = []

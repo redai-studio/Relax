@@ -275,6 +275,7 @@ class _EngineInitRecord:
     router_cleanup: RouterWorkerCleanup | None = None
     router_removed: bool = False
     dcs_unregistered: bool = False
+    generation_server_retired: bool = False
 
     @property
     def actor_confirmed_dead(self) -> bool:
@@ -1896,6 +1897,39 @@ class RolloutManager(ReloadableMixin):
 
     def get_status(self):
         return self.status
+
+    @ray.method(concurrency_group="health_monitoring")
+    async def retire_exited_agentic_worker(self, router_url: str, worker_url: str) -> bool:
+        """Confirm that an abort target belongs to a retired managed server."""
+        server = self.server
+        if (
+            self.args.rollout_external
+            or server is None
+            or router_url != f"http://{server.router_ip}:{server.router_port}"
+        ):
+            return False
+        for group in server.engine_groups:
+            if group.nodes_per_engine != 1 or group.worker_type != "regular":
+                continue
+            for slot, record in tuple(group.engine_init_records.items()):
+                if record.router_url != worker_url:
+                    continue
+                engine = group.all_engines[slot]
+                if engine is None:
+                    return False
+                if record.generation_server_retired:
+                    return True
+                retired = await engine.retire_exited_server.remote(worker_url)
+                if (
+                    self.server is not server
+                    or slot >= len(group.all_engines)
+                    or group.all_engines[slot] is not engine
+                    or group.engine_init_records.get(slot) is not record
+                ):
+                    return False
+                record.generation_server_retired = retired
+                return retired
+        return False
 
     @ray.method(concurrency_group="recover_rollout_engines")
     def recover_rollout_engines(self, model_name: str | None = None):

@@ -744,7 +744,12 @@ class SGLangBackendAdapter:
                 raise RuntimeError("Cannot confirm backend abort without any worker targets")
 
         async def abort(url: str, *, final: bool) -> None:
-            await post(f"{url}/abort_request", {"rid": attempt.wire_id}, client=self._managed_http)
+            try:
+                await post(f"{url}/abort_request", {"rid": attempt.wire_id}, client=self._managed_http, max_retries=1)
+            except httpx.ConnectError:
+                if not await self._retire_exited_worker(url):
+                    raise
+                targets.discard(url)
             if final:
                 targets.discard(url)
 
@@ -769,6 +774,19 @@ class SGLangBackendAdapter:
                 await asyncio.wait_for(attempt.send_done.wait(), timeout=0.25)
             except asyncio.TimeoutError:
                 pass
+
+    async def _retire_exited_worker(self, url: str) -> bool:
+        if getattr(self._args, "rollout_external", False):
+            return False
+        from ray import serve
+
+        try:
+            rollout = serve.get_app_handle("rollout")
+            manager = await rollout.get_rollout_manager.remote()
+            return await manager.retire_exited_agentic_worker.remote(self._router_url, url)
+        except Exception:
+            logger.debug("Failed to confirm retirement of SGLang worker %s", url, exc_info=True)
+            return False
 
     async def close_session(self, session_id: str, *, timeout_s: float) -> bool:
         """Release one terminal Session from every engine radix cache."""
