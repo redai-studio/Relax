@@ -38,6 +38,11 @@ class _FakeProvider:
         self.bf16 = False
         self.params_dtype = None
         self.vision_dp_when_cp = False
+        self.activation_func = torch.nn.functional.gelu
+        self.gated_linear_unit = False
+        self.glu_linear_offset = 0.0
+        self.use_te_activation_func = False
+        self.bias_activation_fusion = False
 
     def finalize(self):
         self.finalized = True
@@ -168,6 +173,7 @@ def _bridge_args(**overrides):
         "dsa_indexer_use_sparse_loss": None,
         "attention_softmax_in_fp32": True,
         "bias_dropout_fusion": True,
+        "bias_swiglu_fusion": True,
         "apply_rope_fusion": False,
         "recompute_granularity": None,
         "recompute_method": None,
@@ -194,6 +200,8 @@ def _bridge_args(**overrides):
         "fp16": False,
         "bf16": True,
         "save": None,
+        "custom_model_provider_path": None,
+        "lora_scope": "all",
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -208,6 +216,28 @@ def test_bridge_provider_receives_virtual_pipeline_size(monkeypatch):
     assert provider.virtual_pipeline_model_parallel_size == 2
     assert provider.finalized
     assert provider.calls == [{"pre_process": True, "post_process": False, "vp_stage": 1}]
+
+
+@pytest.mark.parametrize(
+    "provider_overrides,fusion_flag,expected",
+    [
+        pytest.param({}, True, True, id="enable-swiglu"),
+        pytest.param({}, False, False, id="disable-swiglu"),
+        pytest.param({"use_te_activation_func": True}, True, False, id="te-activation"),
+        pytest.param({"gated_linear_unit": False}, True, False, id="ungated-silu"),
+        pytest.param({"activation_func": torch.nn.functional.gelu}, False, True, id="geglu"),
+        pytest.param({"glu_linear_offset": 1.0}, True, False, id="offset-glu"),
+    ],
+)
+def test_bridge_swiglu_fusion(monkeypatch, provider_overrides, fusion_flag, expected):
+    provider = _FakeProvider()
+    provider.activation_func = torch.nn.functional.silu
+    provider.gated_linear_unit = True
+    provider.bias_activation_fusion = not fusion_flag
+    vars(provider).update(provider_overrides)
+    module, provider = _load_model_provider(monkeypatch, provider)
+    module.get_model_provider_func(_bridge_args(bias_swiglu_fusion=fusion_flag))
+    assert provider.bias_activation_fusion is expected
 
 
 @pytest.mark.parametrize("inherited_backend", ["none", "cudnn"])
@@ -560,7 +590,7 @@ def test_wrapper_derives_vp_stage_from_parallel_state(monkeypatch):
 
     wrapped_provider = module.wrap_model_provider_with_freeze(
         original_provider,
-        SimpleNamespace(only_train_params_name_list=None, freeze_params_name_list=None),
+        _bridge_args(only_train_params_name_list=None, freeze_params_name_list=None),
     )
     wrapped_provider(pre_process=True, post_process=False)
 
@@ -578,7 +608,7 @@ def test_freeze_wrapper_forwards_post_process_to_classification_head(monkeypatch
 
     wrapped_provider = module.wrap_model_provider_with_freeze(
         lambda **kwargs: SimpleNamespace(named_parameters=lambda: []),
-        SimpleNamespace(only_train_params_name_list=None, freeze_params_name_list=None),
+        _bridge_args(only_train_params_name_list=None, freeze_params_name_list=None),
     )
     wrapped_provider(post_process=False)
 
@@ -612,7 +642,7 @@ def test_wrapper_passes_vp_stage_through_bridge_provider(monkeypatch):
     bridge_provider = module.get_model_provider_func(_bridge_args(), role="actor")
     wrapped_provider = module.wrap_model_provider_with_freeze(
         bridge_provider,
-        SimpleNamespace(only_train_params_name_list=None, freeze_params_name_list=None),
+        _bridge_args(only_train_params_name_list=None, freeze_params_name_list=None),
     )
     wrapped_provider(pre_process=True, post_process=False)
 
@@ -674,7 +704,7 @@ def test_provider_wrappers_forward_supported_mcore_arguments(monkeypatch, wrappe
 
     monkeypatch.setattr(module, "is_lora_enabled", lambda args: True)
     monkeypatch.setattr(module, "build_lora_peft", lambda args: _FakePEFT())
-    args = SimpleNamespace(only_train_params_name_list=None, freeze_params_name_list=None)
+    args = _bridge_args(only_train_params_name_list=None, freeze_params_name_list=None)
     provider = {"modern": modern_provider, "kwargs": kwargs_provider, "legacy": legacy_provider}[signature]
     if "lora" in wrapper:
         provider = module.wrap_model_provider_with_lora(provider, args)
