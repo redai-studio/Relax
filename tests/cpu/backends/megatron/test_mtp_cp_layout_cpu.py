@@ -271,7 +271,7 @@ def test_mtp_process_rejects_mismatch_before_distributed_roll():
         pytest.fail("Invalid mask reached a distributed roll")
 
     namespace["_roll_mtp_labels_and_mask"] = forbidden_roll
-    config = Namespace(cross_entropy_loss_fusion=False, mtp_num_layers=1)
+    config = Namespace(cross_entropy_loss_fusion=False, mtp_num_layers=1, megatron_to_hf_mode="raw")
     with pytest.raises(ValueError, match="same CP-local layout before rolling"):
         namespace["process_mtp_loss"](
             torch.zeros(2216, 1, 3),
@@ -314,7 +314,9 @@ def test_zero_supervision_singleton_keeps_local_mask_and_zero_gradient(rank):
 def test_mtp_metrics_preserve_objective_and_recover_raw_ce(per_token, microbatches, values):
     namespace = {}
     load_functions(ROOT / "relax/backends/megatron/model.py", ["_mtp_metric_scales"], namespace)
-    args = Namespace(calculate_per_token_loss=per_token, mtp_num_layers=2, mtp_loss_scaling_factor=0.2)
+    args = Namespace(
+        calculate_per_token_loss=per_token, mtp_num_layers=2, mtp_loss_scaling_factor=0.2, megatron_to_hf_mode="raw"
+    )
     objective, raw = namespace["_mtp_metric_scales"](args, microbatches, token_tracker=True)
     torch.testing.assert_close(torch.tensor(values) * objective, torch.tensor([0.2, 0.4]))
     torch.testing.assert_close(torch.tensor(values) * raw, torch.tensor([2.0, 4.0]))
@@ -323,7 +325,9 @@ def test_mtp_metrics_preserve_objective_and_recover_raw_ce(per_token, microbatch
 def test_mtp_metrics_keep_legacy_normalization_and_handle_zero_scale():
     namespace = {}
     load_functions(ROOT / "relax/backends/megatron/model.py", ["_mtp_metric_scales"], namespace)
-    args = Namespace(calculate_per_token_loss=True, mtp_num_layers=2, mtp_loss_scaling_factor=0.2)
+    args = Namespace(
+        calculate_per_token_loss=True, mtp_num_layers=2, mtp_loss_scaling_factor=0.2, megatron_to_hf_mode="raw"
+    )
     assert namespace["_mtp_metric_scales"](args, 4, token_tracker=False) == (0.25, None)
     args.mtp_loss_scaling_factor = 0
     assert namespace["_mtp_metric_scales"](args, 4, token_tracker=True) == (1.0, None)

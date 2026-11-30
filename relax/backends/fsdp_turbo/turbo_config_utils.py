@@ -238,7 +238,7 @@ def validate_fsdp_turbo_args(args) -> None:
         problems.append("--hybrid is not supported")
     if getattr(args, "sft_predict_interval", None) is not None:
         problems.append("--sft-predict-interval is not supported (SFT on fsdp_turbo runs no rollout service)")
-    if getattr(args, "kl_coef", 0.0) != 0:
+    if args.kl_coef != 0:
         problems.append("--kl-coef must be 0 (reference model is not supported)")
     if args.use_kl_loss:
         problems.append("--use-kl-loss is not supported")

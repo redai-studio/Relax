@@ -392,6 +392,7 @@ def test_failed_weight_sync_does_not_commit_training_step(monkeypatch, failure):
         num_rollout=6,
         debug_train_only=False,
         debug_rollout_only=False,
+        true_on_policy_mode=False,
         inference_recovery=True,
         use_fault_tolerance=False,
         rollout_http_timeout=2,

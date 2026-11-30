@@ -24,6 +24,9 @@ def _mk_actor_args(loss_type: str):
         global_batch_size=2,
         use_rollout_routing_replay=False,
         use_rollout_indexer_replay=False,
+        true_on_policy_mode=False,
+        use_rollout_logprobs=False,
+        kl_coef=0.0,
         multimodal_keys=None,
         use_opd=False,
         opd_type=None,
@@ -84,7 +87,15 @@ def test_preference_rows_expand_before_generic_rollout_post_processing(monkeypat
         "chosen_total_lengths": [3],
         "rejected_total_lengths": [2],
     }
-    args = Namespace(qkv_format="thd", is_vl_model=False, uses_unsplit_forward=False, use_opd=False)
+    args = Namespace(
+        qkv_format="thd",
+        is_vl_model=False,
+        uses_unsplit_forward=False,
+        use_opd=False,
+        kl_coef=0.0,
+        true_on_policy_mode=False,
+        use_rollout_logprobs=False,
+    )
     monkeypatch.setattr(stream_dataloader.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
 
     stream_dataloader.post_process_rollout_data(args, rollout_data)

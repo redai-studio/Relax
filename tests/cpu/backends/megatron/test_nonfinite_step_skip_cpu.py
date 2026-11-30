@@ -230,7 +230,7 @@ def test_one_bad_rank_causes_all_ranks_to_skip_and_continue(tmp_path):
 def test_generic_guard_defaults_off_without_changing_bucket_checks(monkeypatch):
     monkeypatch.delenv("RELAX_SKIP_NONFINITE_GRAD", raising=False)
     monkeypatch.delenv("RELAX_QWEN35_SKIP_NONFINITE_GRAD", raising=False)
-    args = SimpleNamespace(check_for_nan_in_loss_and_grad=True)
+    args = SimpleNamespace(check_for_nan_in_loss_and_grad=True, only_load_weight=False)
     assert configure_nonfinite_guard(args) is False
     assert args.check_for_nan_in_loss_and_grad is True
 
@@ -240,6 +240,7 @@ def test_generic_guard_configuration_does_not_restrict_topology(monkeypatch, tp,
     monkeypatch.setenv("RELAX_SKIP_NONFINITE_GRAD", "1")
     args = SimpleNamespace(
         bf16=True,
+        only_load_weight=False,
         fp16=False,
         check_for_nan_in_loss_and_grad=True,
         tensor_model_parallel_size=tp,
@@ -254,7 +255,7 @@ def test_generic_guard_configuration_does_not_restrict_topology(monkeypatch, tp,
 @pytest.mark.parametrize("option", ["fp8", "use_megatron_fsdp", "chunked_optimizer_state_offload"])
 def test_unvalidated_storage_modes_fail_explicitly(monkeypatch, option):
     monkeypatch.setenv("RELAX_SKIP_NONFINITE_GRAD", "1")
-    args = SimpleNamespace(bf16=True, fp16=False, check_for_nan_in_loss_and_grad=True)
+    args = SimpleNamespace(bf16=True, fp16=False, check_for_nan_in_loss_and_grad=True, only_load_weight=False)
     setattr(args, option, True)
     with pytest.raises(ValueError, match=option):
         configure_nonfinite_guard(args)
@@ -270,6 +271,7 @@ def test_real_mcore_chain_guard_survives_checkpoint_and_skips_all_children(tmp_p
     mcore = pytest.importorskip("megatron.core.optimizer.optimizer")
     config = SimpleNamespace(
         clip_grad=0.0,
+        only_load_weight=False,
         grad_norm_skip_threshold=float("inf"),
         log_num_zeros_in_grad=False,
         reuse_grad_buf_for_mxfp8_param_ag=False,

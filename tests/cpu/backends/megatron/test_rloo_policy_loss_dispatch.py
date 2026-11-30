@@ -300,6 +300,7 @@ def test_rloo_unequal_lengths_use_global_token_scalar_and_gradient_oracle(monkey
 def test_get_responses_cp1_returns_matching_empty_chunks_for_empty_response():
     args = SimpleNamespace(
         qkv_format="thd",
+        true_on_policy_mode=False,
         allgather_cp=False,
         rollout_temperature=1.0,
         loss_type="policy_loss",
@@ -340,6 +341,7 @@ def test_loss_function_exports_effective_tokens_independent_of_metric_denominato
     monkeypatch.setattr(loss_module.mpu, "get_data_parallel_world_size", lambda **kwargs: 1, raising=False)
     args = SimpleNamespace(
         task_type="causal_lm",
+        true_on_policy_mode=False,
         advantage_estimator=None,
         mtp_only_training=True,
         calculate_per_token_loss=calculate_per_token_loss,

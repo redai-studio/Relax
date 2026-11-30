@@ -3508,7 +3508,7 @@ def _validate_cpt_args(args) -> None:
         "--sft-mask-reasoning": args.sft_mask_reasoning,
         "--sft-predict-interval": getattr(args, "sft_predict_interval", None),
         "--custom-dataset-class": getattr(args, "custom_dataset_class_path", None),
-        "--sft-oversize-strategy custom": getattr(args, "sft_oversize_strategy", None) == "custom",
+        "--sft-oversize-strategy custom": args.sft_oversize_strategy == "custom",
     }
     if args.sft_cpt_template == "multimodal":
         for name in ("--multimodal-keys", "--conversation-key-map", "--apply-chat-template-kwargs"):
@@ -3677,7 +3677,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
             "--calculate-per-token-loss is not supported."
         )
 
-    kl_coef = getattr(args, "kl_coef", 0.0)
+    kl_coef = args.kl_coef
     kl_loss_coef = args.kl_loss_coef
     kl_loss_type = args.kl_loss_type
     use_kl_loss = args.use_kl_loss
@@ -3794,7 +3794,7 @@ def validate_kl_coefficients(args: argparse.Namespace) -> None:
 def _normalize_sync_ppo_kl_args(args) -> bool:
     """Disable KL options that have no ref-logprob producer in sync PPO."""
     is_sync_ppo = getattr(args, "use_critic", False) and not args.fully_async and not args.hybrid
-    if not is_sync_ppo or (not args.use_kl_loss and getattr(args, "kl_coef", 0.0) == 0):
+    if not is_sync_ppo or (not args.use_kl_loss and args.kl_coef == 0):
         return False
 
     args.use_kl_loss = False
@@ -4014,7 +4014,7 @@ def derive_global_batch_size(args, *, enforce_consistency: bool = True) -> None:
     ``1`` should get a global batch of ``rollout * n``, but the validator saw
     the stale value derived from 4 and refused it.
     """
-    if getattr(args, "num_steps_per_rollout", None) is None:
+    if args.num_steps_per_rollout is None:
         return
     global_batch_size = args.rollout_batch_size * args.n_samples_per_prompt // args.num_steps_per_rollout
     if enforce_consistency and args.global_batch_size is not None:
@@ -4532,7 +4532,7 @@ def relax_validate_args(args):
         if args.log_probs_max_tokens_per_gpu is None:
             args.log_probs_max_tokens_per_gpu = args.max_tokens_per_gpu
 
-        data_pad_size_multiplier = getattr(args, "data_pad_size_multiplier", 128)
+        data_pad_size_multiplier = args.data_pad_size_multiplier
         assert data_pad_size_multiplier > 0, "--data-pad-size-multiplier must be positive."
         tp_size = getattr(args, "tensor_model_parallel_size", 1)
         local_pad_size = tp_size * data_pad_size_multiplier

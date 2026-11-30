@@ -78,6 +78,7 @@ def test_mtp_only_freeze_exposes_only_mtp_parameters(arguments_module, monkeypat
     model = _MtpOnlyModel()
     args = Namespace(
         mtp_only_training=True,
+        megatron_to_hf_mode="raw",
         loss_type="sft",
         only_train_params_name_list=None,
         freeze_params_name_list=None,
@@ -155,6 +156,7 @@ def test_mtp_only_trainable_validation_allows_pp_rank_without_local_mtp(monkeypa
 def test_mtp_only_or_chunked_sft_bypasses_main_output_layer(mtp_only, loss_type, sft_chunked, expected):
     args = Namespace(
         mtp_only_training=mtp_only,
+        megatron_to_hf_mode="raw",
         loss_type=loss_type,
         task_type="causal_lm",
         sft_chunked_logits=sft_chunked,
@@ -197,6 +199,7 @@ def _actor_args(**overrides) -> Namespace:
         "sft_predict_interval": None,
         "offload_train": False,
         "keep_old_actor": False,
+        "megatron_to_hf_mode": "raw",
     }
     defaults.update(overrides)
     return Namespace(**defaults)
