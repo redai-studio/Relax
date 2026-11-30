@@ -1,10 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
 import os
 import threading
 import time
 from argparse import Namespace
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import ray
 import requests
@@ -16,6 +17,8 @@ from relax.distributed.ray.placement_group import (
     _require_node_group_markers,
     create_placement_group,
 )
+from relax.utils.fault_events.models import RecoveryEvidence
+from relax.utils.fault_events.recovery import observe_recovery
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_serve_url, recovery_load_path
 
@@ -250,18 +253,51 @@ class Service:
         """
         await self.handle.train.remote(step, clear_data=clear_data)
 
-    async def update_weights_fully_async(self, rollout_only: bool = False, actor_fwd_only: bool = False):
+    async def update_weights_fully_async(
+        self,
+        rollout_only: bool = False,
+        actor_fwd_only: bool = False,
+        recovery_token: dict | None = None,
+    ):
         """Trigger a fully asynchronous weight update for Actor service."""
         return await self.handle.update_weights_fully_async.remote(
-            rollout_only=rollout_only, actor_fwd_only=actor_fwd_only
+            rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, recovery_token=recovery_token
         )
 
-    async def recv_weight_fully_async(self):
+    async def recv_weight_fully_async(self, recovery_token: dict | None = None):
         """Trigger a fully asynchronous weight receive for Actor FWD
         service."""
-        return await self.handle.recv_weight_fully_async.remote()
+        return await self.handle.recv_weight_fully_async.remote(recovery_token=recovery_token)
 
-    def restart(self) -> None:
+    def rebuild_for_recovery(self, check_current: Callable[[], None]) -> None:
+        """Replace only an idle inference role, preserving its placement
+        group."""
+        from ray.util.state import get_actor
+
+        from relax.utils.async_utils import run
+
+        check_current()
+        self._stop_heartbeat_thread()
+        children = run(asyncio.wait_for(self.handle.stop_for_recovery.remote(), timeout=90))
+        identities = [child._actor_id.hex() for child in children]
+        for child in children:
+            ray.kill(child, no_restart=True)
+        deadline = time.monotonic() + 30
+        while identities:
+            identities = [
+                identity for identity in identities if (actor := get_actor(identity)) is None or actor.state != "DEAD"
+            ]
+            if identities and time.monotonic() >= deadline:
+                raise RuntimeError(f"Old inference actors have not exited: {identities}")
+            if identities:
+                time.sleep(0.1)
+        check_current()
+        serve.delete(self.role)
+        check_current()
+        self._deploy(self.pgs)
+        self._task_ref = None
+
+    def restart(self, fault_observer: Callable[..., None] | None = None) -> None:
         """Restart this service in-place: reuse placement groups and dynamic
         state.
 
@@ -279,6 +315,8 @@ class Service:
         logger.info(f"[{self.role}] Starting in-place restart...")
 
         self._stop_heartbeat_thread()
+        # Mark the task stopped during redeploy/wiring so stale heartbeats cannot trigger another restart.
+        self.healthy.set_task_status.remote(self.role, False)
 
         try:
             self._http_call(self.role, "/stop_service", method="POST")
@@ -299,6 +337,7 @@ class Service:
 
         recovery_load_path(self.config)  # Ensure config has the correct checkpoint paths after restart
         self._deploy(pgs)
+        observe_recovery(fault_observer, observed=RecoveryEvidence.DEPLOYED)
         logger.info(f"[{self.role}] Service redeployed successfully")
 
         current_step = 0
@@ -312,11 +351,15 @@ class Service:
         try:
             self._http_call(self.role, "/set_step", method="POST", params={"step": current_step})
             logger.info(f"[{self.role}] Restored step to {current_step}")
+            observe_recovery(fault_observer, observed=RecoveryEvidence.STEP_RESTORED)
         except Exception as e:
+            observe_recovery(fault_observer, failed=RecoveryEvidence.STEP_RESTORED)
             logger.warning(f"[{self.role}] Failed to restore step: {e}")
 
         self._task_ref = None
         task_ref = self.run()
+        if task_ref is not None:
+            observe_recovery(fault_observer, observed=RecoveryEvidence.TASK_SUBMITTED)
         logger.info(f"[{self.role}] Service task re-launched after restart, task_ref={task_ref}")
 
     def _ensure_placement_group(self) -> Optional[Any]:

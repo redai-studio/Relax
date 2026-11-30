@@ -35,7 +35,14 @@ from relax.agentic.pipeline.runtime import BackendGenerateResult, EncodedMessage
 from relax.agentic.runner import SessionOutput
 from relax.agentic.session.admission_coordinator import AdmissionCoordinator
 from relax.agentic.session.service import AgenticChatAPIService, AgenticSessionShard, SessionPhase
-from scripts.benchmarks.benchmark_session_export import ReplayTokenizer, content_digest, distribution, make_shard
+from scripts.benchmarks.benchmark_session_export import (
+    ReplayTokenizer,
+    comparable_sample_fields,
+    content_digest,
+    distribution,
+    drain_cleanups,
+    make_shard,
+)
 
 
 SHARD_NAME = "agentic_session_shard_0"
@@ -178,6 +185,7 @@ class SmokeShard(AgenticSessionShard.__ray_metadata__.modified_class):
         self._materializations = 0
         self._rpc_tasks: dict[str, asyncio.Task[Any]] = {}
         self._exited_rpcs: set[str] = set()
+        self._cancel_requested_rpcs: set[str] = set()
 
     async def create(self, number: int, length: int) -> tuple[str, str]:
         session_id = f"{SHARD_NAME}.session-{number}"
@@ -214,6 +222,9 @@ class SmokeShard(AgenticSessionShard.__ray_metadata__.modified_class):
             outcomes.extend(await self.take_session_results(group_id, (session_id,)))
         return tuple(outcomes)
 
+    async def wait_cleanups(self) -> None:
+        await drain_cleanups(self)
+
     async def direct_export(self, session_id: str) -> None:
         await self._observe_rpc("export", self._finalize_terminal_session(self._session_records[session_id]))
 
@@ -225,14 +236,27 @@ class SmokeShard(AgenticSessionShard.__ray_metadata__.modified_class):
         assert task is not None
         self._rpc_tasks[name] = task
         self._exited_rpcs.discard(name)
+        self._cancel_requested_rpcs.discard(name)
+        original_cancel = task.cancel
+
+        def observe_cancel(*args: Any, **kwargs: Any) -> bool:
+            accepted = original_cancel(*args, **kwargs)
+            if accepted:
+                self._cancel_requested_rpcs.add(name)
+            return accepted
+
+        # Observe the real task API without requiring Task.cancelling(),
+        # which was added in Python 3.11. Forward arguments and result intact.
+        task.cancel = observe_cancel
         try:
             await work
         finally:
+            task.cancel = original_cancel
             self._exited_rpcs.add(name)
 
     async def cancellation_checkpoint(self, name: str) -> dict[str, Any] | None:
         task = self._rpc_tasks.get(name)
-        if task is None or not task.cancelling():
+        if task is None or name not in self._cancel_requested_rpcs:
             return None
         # Task.cancel() queues its wakeup before this checkpoint yields. Let
         # that wakeup run so an ordinary shield can expose premature return.
@@ -297,6 +321,8 @@ class SmokeShard(AgenticSessionShard.__ray_metadata__.modified_class):
             "closed": dict(Counter(self._generation_backend.closed)),
             "terminated": {key: process.terminations for key, process in self._agent_launcher.processes.items()},
             "backend_stopped": self._generation_backend.stopped,
+            "agent_cleanup_task_count": len(self._agent_cleanup_tasks),
+            "pending_backend_cleanup_count": len(self._pending_backend_cleanups),
         }
 
 
@@ -343,6 +369,7 @@ def check_export(outcome: Any, length: int, turns: int) -> str:
     assert payload["loss_mask"].dtype == np.uint8
     assert payload["rollout_log_probs"].dtype == np.float64
     sample = TrainingFieldArtifact(payload).to_sample()
+    assert sample.sample_export_id == payload["sample_export_id"]
     tokens, logprobs = response_tokens(length), response_logprobs(length)
     assert sample.tokens == ([31] * 32 + tokens) * turns
     assert sample.loss_mask == [1] * length + ([0] * 32 + [1] * length) * (turns - 1)
@@ -358,8 +385,9 @@ def check_export(outcome: Any, length: int, turns: int) -> str:
     trace = sample.metadata["agentic_trace"]
     assert trace["turn_count"] == turns
     assert all("chat_service_http_return_at" in turn["events"] for turn in trace["turns"])
-    # Timings vary across real HTTP/Ray requests; every other Sample field is compared.
-    training = sample.to_dict()
+    # Trace/timings and scheduling-dependent export IDs vary across runs;
+    # identity is checked separately and all training content is compared.
+    training = comparable_sample_fields(sample.to_dict())
     training.pop("non_generation_time")
     training["metadata"] = {key: value for key, value in sample.metadata.items() if key != "agentic_trace"}
     return content_digest(training)
@@ -371,6 +399,7 @@ async def release_groups(shard: Any, groups: list[tuple[str, str]]) -> None:
 
 
 async def assert_empty(shard: Any, coordinator: Any, *, stopped: bool = False) -> dict[str, Any]:
+    await shard.wait_cleanups.remote()
     state = await shard.diagnostics.remote()
     for key in (
         "group_count",
@@ -379,6 +408,8 @@ async def assert_empty(shard: Any, coordinator: Any, *, stopped: bool = False) -
         "backend_request_count",
         "live_process_count",
         "permit_cleanup_task_count",
+        "agent_cleanup_task_count",
+        "pending_backend_cleanup_count",
     ):
         assert state[key] == 0, state
     assert not state["owned_tasks"], state
@@ -438,6 +469,9 @@ async def exercise(client: httpx.AsyncClient, shard: Any, coordinator: Any, mode
     await asyncio.gather(*probes)
     assert len(short_latencies) == len(health_latencies) == 40
     digests = [check_export(outcome, 16352, 8) for outcome in outcomes]
+    export_ids = [outcome.exports[0]["sample_payload"]["sample_export_id"] for outcome in outcomes]
+    assert len(set(export_ids)) == len(outcomes)
+    assert all(isinstance(export_id, int) and export_id >= 0 for export_id in export_ids)
     await release_groups(shard, groups)
     await shard.drop_group.remote(short[0])
     await assert_empty(shard, coordinator)
@@ -466,6 +500,8 @@ async def exercise(client: httpx.AsyncClient, shard: Any, coordinator: Any, mode
             "backend_request_count",
             "live_process_count",
             "permit_cleanup_task_count",
+            "agent_cleanup_task_count",
+            "pending_backend_cleanup_count",
             "export_threads",
         )
     }

@@ -15,12 +15,12 @@
 
 ### Prerequisites
 
-- Training must use **Fully Async mode**, i.e., the `--fully-async` flag is set
+- Training uses **Fully Async mode (`--fully-async`)** or **Hybrid mode (`--hybrid`)**; Hybrid mode uses DCS by default, so that every weight update reaches scaled-out engines through the DCS broadcast
 - Rollout engines use **SGLang** as the inference backend
 - Training backend uses **Megatron**
 
 ::: tip
-Elastic scaling is only available in Fully Async mode. In this mode, Rollout occupies dedicated GPU resources and runs as an independent service, making it naturally suited for elastic scaling. For more information about Fully Async mode, see [Fully Async Training Pipeline](./fully-async-training.md).
+Elastic scaling is available in Fully Async mode and in Hybrid mode (with the DCS weight-sync backend). In these modes, Rollout occupies dedicated GPU resources and runs as an independent service, making it naturally suited for elastic scaling; engines added by scale-out register with DCS and then receive the latest weights on every broadcast. For more information about Fully Async mode, see [Fully Async Training Pipeline](./fully-async-training.md); for Hybrid mode, see [Hybrid Training](./hybrid-training.md).
 :::
 
 For a runnable Qwen3-4B setup with Autoscaler-based scaling and external
@@ -727,17 +727,40 @@ ray job submit -- python3 relax/entrypoints/train.py \
 #### Baseline Node-Group Affinity
 
 When the autoscaler configuration is enabled, Relax pins baseline actor, critic, reference, rollout-seed, and
-colocated placement groups to the initial node group. Elastic rollout engines remain unpinned. The node-group prefix
+colocated placement groups to the initial node group. The node-group prefix
 comes from `RELAX_INITIAL_NODE_GROUP` and defaults to `stable`; the cluster must publish matching `<prefix>_gpu` and
 `<prefix>_cpu` Ray custom resources. For example, `RELAX_INITIAL_NODE_GROUP=baseline` requires `baseline_gpu` and
 `baseline_cpu`. Relax fails fast if either marker is unavailable. Use `--no-enable-affinity` to disable this
 constraint on clusters without marker resources.
 
-The purpose of this affinity is to keep the fixed training baseline on a worker group that the platform treats as
-stable and non-preemptible. Placement groups created for elastic Rollout engines do not request the node-group
-markers, so they can use any eligible capacity and may be scheduled on preemptible workers. The environment variable
-only selects the baseline group; it does not make that group non-preemptible. The Ray cluster, Kubernetes setup, or
-external resource platform must enforce the group's availability and preemption policy.
+#### Scale-Out Node-Group Affinity
+
+This constraint applies only to placement groups created by Ray-native rollout scale-out in jobs launched with an
+enabled autoscaler config. With baseline affinity enabled and `RELAX_ELASTIC_NODE_GROUP` unset, each bundle in
+these new groups also requests `elastic_gpu: 1`. A nonempty `RELAX_ELASTIC_NODE_GROUP` selects a prefix even when
+baseline affinity is disabled. The target Ray Worker Group must declare `<prefix>_gpu` in its configuration,
+including when it starts with zero replicas. Initial and existing placement groups retain their original resource
+requests. The Ray cluster, Kubernetes setup, or resource platform enforces worker-group availability and preemption
+policy.
+
+For clusters that publish only the baseline markers, explicitly set `RELAX_ELASTIC_NODE_GROUP` to an empty string.
+Scale-out then requests generic GPU and CPU resources while baseline affinity continues to apply.
+
+When submitting directly with Ray Jobs, pass the prefix to the remote driver in `env_vars`. This example selects
+`overflow_gpu`. Use `""` instead of `"overflow"` for generic scale-out.
+
+```bash
+ray job submit \
+    --runtime-env-json '{"env_vars":{"RELAX_ELASTIC_NODE_GROUP":"overflow","RAY_OVERRIDE_JOB_RUNTIME_ENV":"1"}}' \
+    -- python3 relax/entrypoints/train.py \
+    --fully-async \
+    --autoscaler-config relax/utils/autoscaler/autoscaler.yaml \
+    ... # other training arguments
+```
+
+`RAY_OVERRIDE_JOB_RUNTIME_ENV=1` lets Ray merge the job and driver runtime environments when Relax forwards
+the same variable to workers. The repository launcher `scripts/entrypoint/ray-job.sh` sets this flag and forwards
+the shell variable, including an explicitly empty value.
 
 #### Configuration File Format
 

@@ -3,6 +3,10 @@
 基线：Relax `ea3f0cee94b9400cfe1591beb4f2dbfe712d362c`。测试日期：2026-10-30。
 对应 [official task 14](https://github.com/redai-studio/community/blob/main/contributor-program/2026-cohort-2/official-task.md#task-14)。
 
+原始矩阵、profile 和 reference 文件保留 2026-10-30 的历史测量。分支现已同步主分支 `809b27cd`；
+主分支新增轨迹记录、回放校验及“先发布结果、再异步物理清理”的生命周期。兼容性验证使用当前代码，
+原始文件不改写；同步后的回归和重放结果单独记录。
+
 ## 结论与实现
 
 长轨迹导出会在 SessionShard 的事件循环上同步执行 `SessionForest.build_sample()`、token 解码和
@@ -17,8 +21,9 @@
   和迟到的响应 trace 更新因此仍按原有锁顺序串行化；其他 Session 使用各自的锁。
 - 原有 finalization 的 `finish_before_cancellation()` 边界移入 finalizer，使直接调用也具有相同的取消语义。
   已接受的终态导出会完成，再转发取消；取消 asyncio Future 不会提前释放仍在执行的线程槽位。
-- drop 和 shutdown 通过原有 `finish_task` 只清理和发布一次。服务先收尾所有 Group，再关闭导出 worker，
-  最后关闭后端；executor 仅在已无运行作业时 join。
+- 保留主分支的单次逻辑发布和后台物理清理所有权：结果发布后，清理任务仍由 Shard 跟踪。
+  shutdown 收尾 Group 并等待后台清理，再关闭导出 worker，最后关闭后端和记录器；
+  executor 仅在已无运行作业时 join，后端清理未确认时保留其所有权并允许重试关闭。
 - 保留原有训练字段组装、拷贝隔离、错误映射、API 和 Ray 资源配置。
 
 采用持锁的终态所有权边界，是因为仅检查 `FINALIZING` 不足以冻结状态：
@@ -157,10 +162,12 @@ python -m scripts.benchmarks.benchmark_session_export \
 
 ```bash
 PYTHONPATH=. PYTHONNOUSERSITE=1 python -m pytest \
-  tests/test_agentic_rollout.py tests/agentic/ -q
+  tests/cpu/test_agentic_rollout.py tests/cpu/agentic/ \
+  tests/cpu/test_agentic_observability.py -q
 ```
 
-本机常规回归结果：132 passed、1 skipped；新增 HTTP/Ray 烟测默认按需启用，显式运行结果见下节。
+2026-10-30 的历史回归结果：132 passed、1 skipped。当前主分支同步结果见末节；
+新增 HTTP/Ray 烟测默认按需启用，显式运行结果见下节。
 新增 18 个 CPU 用例涵盖：
 
 - 同步和后台路径的全部训练字段及 trace 精确相等：隐式导出、observation 终点、多分支显式导出；普通与
@@ -189,7 +196,7 @@ Ray 每 Shard 的 0.25 CPU 预约未调整；这仍是调度预约而非硬 CPU 
 
 ```bash
 RUN_AGENTIC_HTTP_RAY_SMOKE=1 PYTHONPATH=. PYTHONNOUSERSITE=1 \
-python -m pytest tests/agentic/test_session_export_http_ray.py -q
+python -m pytest tests/cpu/agentic/test_session_export_http_ray.py -q
 ```
 
 也可直接运行工具，保存本次结果：
@@ -214,7 +221,7 @@ python -m scripts.benchmarks.smoke_session_export_http_ray \
 随后同时结束这 4 个模拟 Agent，触发生产 watcher 导出；客户端按 25 ms 的计划间隔发送 40 次短聊天
 和 40 次健康请求。所有请求完成后才结束检查，延迟从计划发送时刻计算，包含排队和传输。
 
-本机显式烟测结果：**1 passed in 36.25s**。以下是该次同步/后台方案的一对观察值；每类请求 N=40，
+历史显式烟测结果：**1 passed in 36.25s**（2026-10-30）。以下是该次同步/后台方案的一对观察值；每类请求 N=40，
 最近秩 P99 等于最大值。这是集成烟测，未进行重复测量，性能验收仍使用前文的重复 CPU 基准。
 
 | 指标 | 同步导出 | 后台导出 |
@@ -254,6 +261,47 @@ drop 和 shutdown 场景均在实际 HTTP 健康响应完成后，再检查 gate
 自然重叠值为 false，烟测仍通过，受控 HTTP 重叠检查也通过。这些变体没有修改生产文件。
 
 每个清理阶段均检查 Group、Session、IR、后端请求、模拟 Agent、permit cleanup task 和在途 permit 数量为零，
+并等待及检查主分支新增的 agent cleanup task、pending backend cleanup 集合为零，避免把逻辑发布当作物理清理完成。
 每个 Session 的后端 close 与模拟 Agent terminate 恰好一次。关闭 Shard 后专用导出线程为零；最后对本烟测
 拥有的 Ray 子进程逐一等待退出，结果为 **0 个残留进程**。pytest 外层超时保护也只清理该子进程的后代。
 本次原始 JSON 为临时运行产物；仓库保留可复现工具、断言及此处摘要。
+
+## 主分支同步验证（2026-11-30）
+
+同步主分支 `809b27cd` 后保留其结果发布、后台清理、轨迹记录及回放引用校验，再执行上述 CPU 回归和
+HTTP/Ray 烟测。测试入口迁移至 `tests/cpu/agentic/`，构造 fixture 初始化真实轨迹记录器及后台清理集合。
+检查物理资源前等待 Shard 拥有的清理任务完成，不修改主分支的逻辑发布时机。
+
+主分支新增的 `sample_export_id` 按导出执行顺序分配，跨调度变体允许不同。当前工具只在已知 Sample
+顶层比较视图中排除该身份字段，并单独检查非负整数、运行内唯一性及 Artifact 重建后的 ID 保留；
+用户训练元数据中的同名字段继续参与散列。其他训练字段和用户元数据均保留原有一致性检查。
+
+- 导出 worker 和 eager Session 针对性测试：**32 passed**。
+- 包含 Agentic、协议、进度和可观测性的较大回归：**369 passed、1 skipped、5 failed**。
+  在未修改的 `809b27cd` 独立 checkout、相同环境和命令下为 **351 passed、5 failed**，失败用例集合完全相同。
+  其中 1 项缺少 SGLang Router，3 项缺少 Megatron，1 项为 native-command 日志 JSON 解析失败；
+  不将这些环境受限用例计为通过，也不修改它们的产品断言。
+- 显式 HTTP/Ray 烟测：**1 passed in 41.28s**。每个变体完成 4 条 128K 导出、40 次 chat 和 40 次 health，
+  包含已交付取消的 gate 检查和受控 HTTP 重叠检查；所有清理计数及残留自有 Ray 进程数为零。
+- Python 3.10 兼容性修复：测试 Actor 临时观察并原样转发实际 RPC Task 的 `cancel()`，在退出时恢复原方法，
+  不再调用 Python 3.11 才提供的 `Task.cancelling()`。Python 3.10.12 的局部 Task API 探针确认参数、返回值和
+  取消传播与未包装任务一致；完整 HTTP/Ray 烟测在 Python 3.12.13 运行，未声明完整 Python 3.10 链路已验证。
+  当前代码下，直接 finalizer 和 shutdown 的普通 `shield` 错误变体均在 gate 释放前被准确检出。
+
+重新运行固定至少 6 秒窗口的 128K / 并发 8 / 16 exports / rich 示例，三对进程均完成全部导出，
+payload 与重建 Sample 内容散列匹配，导出 ID 均合法且唯一。三次中位数如下：
+
+| 指标 | 同步导出 | 后台导出 |
+|---|---:|---:|
+| 事件循环 P99 ms | 4771.61 | 11.62 |
+| 短请求 P99 ms | 4771.61 | 11.67 |
+| 导出请求 P99 ms（含排队及物理清理） | 4886.29 | 4977.45 |
+| 导出总耗时 s | 4.886 | 4.978 |
+| 导出吞吐 /s | 3.27 | 3.21 |
+| CPU s | 4.923 | 5.017 |
+| 峰值 RSS MiB | 987.00 | 968.68 |
+
+事件循环 P99 降低 **99.76%**。同步三次各完成 1,200 个短请求，后台三次分别完成 1,412、1,200、1,200 个；
+第一条后台运行的导出超过最短窗口，工具按既有规则延长窗口并完整排空探针。每次均完成 16 条完整轨迹，
+没有截断导出或丢弃短请求。测量仍来自共享 CPU 开发机，不代表 GPU 训练吞吐。
+本轮 JSON 写入临时目录，2026-10-30 的四份原始证据文件保持不变。

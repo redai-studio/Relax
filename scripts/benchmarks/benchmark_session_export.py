@@ -32,6 +32,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from relax.agentic.observability import ShardTrajectoryRecorder
 from relax.agentic.pipeline import RuntimeGroupError, SessionExportTransport
 from relax.agentic.session.export import SessionExportWorker
 from relax.agentic.session.service import (
@@ -99,7 +100,11 @@ def make_shard(mode: str = "thread") -> Any:
     )
     shard._groups = {}
     shard._session_records = {}
+    shard._closed = False
     shard._train_generation_open = False
+    shard._generation_gate_lock = asyncio.Lock()
+    shard._agent_cleanup_tasks = set()
+    shard._pending_backend_cleanups = {}
     shard._state_revision = 0
     shard._state_changed = asyncio.Event()
     shard._permit_cleanup_tasks = set()
@@ -107,7 +112,14 @@ def make_shard(mode: str = "thread") -> Any:
     shard._lifecycle_close_failure_count = 0
     shard._generation_backend = MockBackend()
     shard._export_worker = InlineWorker() if mode == "inline" else SessionExportWorker()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
     return shard
+
+
+async def drain_cleanups(shard: Any) -> None:
+    while shard._agent_cleanup_tasks:
+        await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks)), timeout=5)
+    assert not shard._pending_backend_cleanups
 
 
 async def make_session(shard: Any, number: int, tokens: int, turns: int = 8, rich: bool = False) -> Any:
@@ -167,6 +179,8 @@ async def make_session(shard: Any, number: int, tokens: int, turns: int = 8, ric
     cell = _SessionResultCell()
     group = ResidentGroup("train", f"group-{number}", {session_id: cell}, [])
     session = _SessionRecord(group, session_id, {}, cell, forest=forest)
+    session.first_ir_ready.set()
+    group.first_ir_seen_session_ids.add(session_id)
     process = CompletedProcess(SimpleNamespace(reward={"score": 1.0}, metadata={"source": "agent"}, records=()))
     process_wait = asyncio.create_task(asyncio.sleep(0))
     watcher = asyncio.create_task(asyncio.sleep(0))
@@ -175,6 +189,11 @@ async def make_session(shard: Any, number: int, tokens: int, turns: int = 8, ric
     shard._groups[group.group_id] = group
     shard._session_records[session_id] = session
     return session
+
+
+def comparable_sample_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep training fields while excluding a scheduling-dependent identity."""
+    return {key: value for key, value in payload.items() if key != "sample_export_id"}
 
 
 def content_digest(value: Any) -> str:
@@ -221,6 +240,7 @@ async def run_case(args: argparse.Namespace) -> dict[str, Any]:
     # One full-sized export warms assembly, NumPy and the worker thread.
     warmup = await make_session(shard, -1, args.tokens, rich=args.rich)
     await shard._finalize_terminal_session(warmup)
+    await drain_cleanups(shard)
     shard._groups.clear()
     del warmup
     sessions = [await make_session(shard, n, args.tokens, rich=args.rich) for n in range(args.exports)]
@@ -260,6 +280,8 @@ async def run_case(args: argparse.Namespace) -> dict[str, Any]:
         await asyncio.sleep(max(0, due - loop.time()))
         async with limit:
             await shard._finalize_terminal_session(session)
+            if session.cleanup_task is not None:
+                await session.cleanup_task
         if not isinstance(session.result_cell.payload, SessionExportTransport):
             raise RuntimeError(f"Export failed: {session.result_cell.payload}")
         export_latencies.append(loop.time() - due)
@@ -315,10 +337,22 @@ async def run_case(args: argparse.Namespace) -> dict[str, Any]:
     # Outside the measured window, include reconstruction in correctness checks.
     from relax.agentic.pipeline import TrainingFieldArtifact
 
-    digests = [content_digest(payload) for payload in payloads]
-    reconstructed_digests = [
-        content_digest([TrainingFieldArtifact(item["sample_payload"]).to_sample().to_dict() for item in payload])
+    export_ids = [item["sample_payload"]["sample_export_id"] for payload in payloads for item in payload]
+    assert len(set(export_ids)) == len(export_ids)
+    assert all(isinstance(export_id, int) and export_id >= 0 for export_id in export_ids)
+    reconstructed = [
+        [TrainingFieldArtifact(item["sample_payload"]).to_sample().to_dict() for item in payload]
         for payload in payloads
+    ]
+    assert [sample["sample_export_id"] for samples in reconstructed for sample in samples] == export_ids
+    digests = [
+        content_digest(
+            [{**item, "sample_payload": comparable_sample_fields(item["sample_payload"])} for item in payload]
+        )
+        for payload in payloads
+    ]
+    reconstructed_digests = [
+        content_digest([comparable_sample_fields(sample) for sample in samples]) for samples in reconstructed
     ]
     await shard.shutdown()
     assert not shard._groups and not shard._session_records
@@ -343,6 +377,7 @@ async def run_case(args: argparse.Namespace) -> dict[str, Any]:
         "export_request": distribution(export_latencies),
         "digests": digests,
         "reconstructed_digests": reconstructed_digests,
+        "sample_export_ids": export_ids,
     }
 
 
