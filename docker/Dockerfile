@@ -229,9 +229,29 @@ RUN rm -rf /root/Megatron-LM && git clone https://github.com/NVIDIA-NeMo/Megatro
     rsync -avP /root/Megatron-Bridge/3rdparty/Megatron-LM/megatron/ /root/Megatron-LM/megatron/ && \
     rm -rf /root/Megatron-Bridge
 
-RUN wget -q https://github.com/apptainer/apptainer/releases/download/v1.4.1/apptainer_1.4.1_amd64.deb \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends ./apptainer_1.4.1_amd64.deb \
+ARG UBUNTU_APT_FALLBACK_MIRROR=https://mirrors.edge.kernel.org/ubuntu
+# Fetch all packages before running dpkg so a proxy failure can retry on a mirror.
+RUN rewrite_ubuntu_sources() { \
+        for sources in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do \
+            [ -f "$sources" ] || continue; \
+            sed -i "$1" "$sources" || return 1; \
+        done; \
+    }; \
+    fetch_runtime_packages() { \
+        apt-get -o Acquire::Retries="$1" -o Acquire::https::Timeout=15 -o APT::Update::Error-Mode=any update && \
+        apt-get -o Acquire::Retries="$1" -o Acquire::https::Timeout=15 install \
+            -y --download-only --no-install-recommends jq ./apptainer_1.4.1_amd64.deb; \
+    }; \
+    rewrite_ubuntu_sources 's#http://\(archive\|security\)\.ubuntu\.com/#https://\1.ubuntu.com/#g' \
+    && curl -fL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 180 \
+        -o apptainer_1.4.1_amd64.deb https://github.com/apptainer/apptainer/releases/download/v1.4.1/apptainer_1.4.1_amd64.deb \
+    && if ! fetch_runtime_packages 1; then \
+        echo "Ubuntu apt fetch failed, retrying with the configured fallback mirror" >&2; \
+        fallback="$(printf '%s' "${UBUNTU_APT_FALLBACK_MIRROR%/}" | sed 's/[#&\\]/\\&/g')" && \
+        rewrite_ubuntu_sources "s#https://\(archive\|security\)\.ubuntu\.com/ubuntu\([/[:space:]]\|$\)#${fallback}\2#g" && \
+        fetch_runtime_packages 3; \
+    fi \
+    && apt-get install -y --no-download --no-install-recommends jq ./apptainer_1.4.1_amd64.deb \
     && rm apptainer_1.4.1_amd64.deb \
     && rm -rf /var/lib/apt/lists/*
 
@@ -280,8 +300,7 @@ RUN cd /root/Megatron-LM && \
         sed -n "/^# BEGIN $profile\$/,/^# END $profile\$/p" megatron.patch | git apply - || exit 1; \
     done && \
     sha256sum megatron.patch > /etc/relax-megatron-patch.sha256 && \
-    python -m compileall -q megatron && \
-    apt update && apt install -y jq
+    python -m compileall -q megatron
 
 COPY docker/patch/${PATCH_VERSION}/sglang.patch /sgl-workspace/sglang/
 RUN cd /sgl-workspace/sglang && \
