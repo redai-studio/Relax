@@ -1132,7 +1132,10 @@ def shutdown_agentic_resident_pipeline() -> None:
 
 def bind_agentic_router(router_ip: str, router_port: int) -> None:
     """Publish the ready router on the resident Pipeline's event loop."""
-    _run_on_resident_async_loop(get_agentic_resident_pipeline().runtime_domain.bind_router(router_ip, router_port))
+    import ray
+
+    runtime = get_agentic_resident_pipeline().runtime_domain
+    _run_on_resident_async_loop(runtime.bind_router(router_ip, router_port, ray.get_runtime_context().current_actor))
 
 
 def bind_agentic_lora_runtime(handle: Any) -> None:

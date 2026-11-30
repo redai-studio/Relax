@@ -1558,12 +1558,14 @@ class AgenticSessionShard:
             resolve_chat_api_base_url(),
         )
 
-    async def set_router_address(self, router_ip: str, router_port: int) -> None:
+    async def set_router_address(self, router_ip: str, router_port: int, rollout_manager: Any = None) -> None:
         """Bind the ready managed router before any Session is launched."""
         endpoint = (self.args.sglang_router_ip, self.args.sglang_router_port)
         if endpoint[0] is not None and endpoint != (router_ip, router_port):
             raise RuntimeError("Cannot replace a SessionShard router within its lifecycle")
         self.args.sglang_router_ip, self.args.sglang_router_port = router_ip, router_port
+        if rollout_manager is not None:
+            self._generation_backend.rollout_manager = rollout_manager
 
     async def set_lora_runtime(self, runtime: Any, shard_id: str) -> None:
         if self._closed or self._lora_configuring:

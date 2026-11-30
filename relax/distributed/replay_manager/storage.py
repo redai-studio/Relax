@@ -523,7 +523,7 @@ def _registry_type() -> type:
 
             task = asyncio.create_task(reclaim(), name="replay-reclaim")
             self._reclaims.add(task)
-            task.add_done_callback(self._reclaims.discard)
+            task.add_done_callback(self._reclaim_done)
 
         async def invoke(self, method: str, args: tuple, kwargs: dict) -> Any:
             # No await in a metadata transition: the async actor still serializes
@@ -540,15 +540,13 @@ def _registry_type() -> type:
             primary = None
             try:
                 result = getattr(self, method)(*(() if finishing else args), **kwargs)
+                if method in {"open_response_attempt", "finish_response_attempt"}:
+                    return result  # Ownership is settled. Body deletion continues on the executor.
             except BaseException as error:
                 primary = error
-            if method == "reserve_layers" and isinstance(primary, BufferError):
-                # A failed background delete returns its records to the
-                # inventory with their capacity still charged.
-                self._collect(self.state)
-                retry_capacity = bool(self._reclaims)
-            else:
-                retry_capacity = False
+                if method == "reserve_layers" and isinstance(error, BufferError):
+                    self._collect(self.state)  # Retry failed deletions still charged to capacity.
+            retry_capacity = method == "reserve_layers" and isinstance(primary, BufferError) and bool(self._reclaims)
             if retry_capacity:
                 primary = None
             tasks = tuple(
@@ -556,12 +554,6 @@ def _registry_type() -> type:
                 if finishing or method == "retire_partition" or retry_capacity
                 else self._reclaims - before
             )
-            if primary is None and method in {"open_response_attempt", "finish_response_attempt"}:
-                # The attempt transition has fenced the discarded records.
-                # Keep physical deletion off the generation response path.
-                for task in tasks:
-                    task.add_done_callback(self._report_reclaim_failure)
-                return result
             if tasks:
                 # A cancelled caller cannot cancel acknowledged deletion work.
                 from relax.utils.async_utils import finish_before_cancellation
@@ -597,10 +589,10 @@ def _registry_type() -> type:
                 self._reclaim_executor.shutdown(wait=True)
             return result
 
-        @staticmethod
-        def _report_reclaim_failure(task: asyncio.Task) -> None:
+        def _reclaim_done(self, task: asyncio.Task) -> None:
+            self._reclaims.discard(task)
             if not task.cancelled() and (error := task.exception()) is not None:
-                logger.warning("Replay response body deletion failed and remains retryable: %s", error)
+                logger.warning("Replay body deletion failed and remains retryable: %s", error)
 
         def configure(self, connection: Any) -> None:
             identity = _connection_identity(connection)

@@ -117,10 +117,11 @@ async def test_worker_exit_status_fences_replacement_at_the_same_url():
         return True
 
     engine.generation_server_has_exited.remote = AsyncMock(side_effect=replace_during_exit_check)
+    replacement._actor_id.hex.return_value = "replacement-actor"
     replacement.generation_server_has_exited.remote = AsyncMock(return_value=False)
-    assert await manager.agentic_worker_exit_status(router_url, worker_url) == (rollout.WorkerExitStatus.PRESENT, None)
+    assert await manager.agentic_worker_exit_status(router_url, worker_url) == {"replacement-actor": False}
     engine.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
-    assert await manager.agentic_worker_exit_status(router_url, worker_url) == (rollout.WorkerExitStatus.PRESENT, None)
+    assert await manager.agentic_worker_exit_status(router_url, worker_url) == {"replacement-actor": False}
     replacement.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
 
 
@@ -139,9 +140,8 @@ async def test_worker_exit_status_fences_replacement_at_the_same_url():
         "failed-before-registration",
     ],
 )
-async def test_pause_and_final_abort_follow_the_current_engine_generation(monkeypatch, change):
+async def test_pause_and_final_abort_follow_the_current_engine_generation(change):
     import httpx
-    from ray import serve
 
     from relax.agentic.pipeline.runtime import SGLangBackendAdapter, _BackendAttempt
 
@@ -161,17 +161,11 @@ async def test_pause_and_final_abort_follow_the_current_engine_generation(monkey
     engine.generation_server_has_exited.remote = AsyncMock(return_value=True)
     replacement.generation_server_has_exited.remote = AsyncMock(return_value=False)
 
-    async def manager_handle():
-        return SimpleNamespace(agentic_worker_exit_status=SimpleNamespace(remote=manager.agentic_worker_exit_status))
-
-    monkeypatch.setattr(
-        serve,
-        "get_app_handle",
-        lambda _: SimpleNamespace(get_rollout_manager=SimpleNamespace(remote=manager_handle)),
-    )
     backend = object.__new__(SGLangBackendAdapter)
     backend._args = SimpleNamespace(sglang_router_ip="127.0.0.1", sglang_router_port=3000)
-    backend._rollout_handle_lookup = None
+    backend.rollout_manager = SimpleNamespace(
+        agentic_worker_exit_status=SimpleNamespace(remote=manager.agentic_worker_exit_status)
+    )
     attempt = _BackendAttempt("wire-rid", set())
     backend._requests = {"request": attempt}
     phase = "pause"
@@ -824,10 +818,9 @@ def test_external_partial_success_publishes_matching_compressed_refs(monkeypatch
     assert new_group.engine_init_records[1].value is refs[2]
     assert new_group.engine_init_records[0].router_url == request.engine_urls[0]
     assert new_group.engine_init_records[1].router_url == request.engine_urls[2]
-    assert asyncio.run(manager.agentic_worker_exit_status("http://127.0.0.1:3000", managed_url)) == (
-        rollout.WorkerExitStatus.EXITED,
-        "managed-actor",
-    )
+    assert asyncio.run(manager.agentic_worker_exit_status("http://127.0.0.1:3000", managed_url)) == {
+        "managed-actor": True
+    }
     manager._rollback_engines.assert_awaited_once_with([engines[1]])
     observed = manager.get_engines_info()
     assert observed["observation"]["complete"] is True

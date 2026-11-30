@@ -7,6 +7,7 @@ import multiprocessing
 import random
 import re
 import socket
+import time
 from argparse import Namespace
 from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
@@ -322,19 +323,16 @@ async def _post(
             if retry_count >= max_retries:
                 logger.info(f"Max retries ({max_retries}) reached, failing... (url={url})")
                 raise e
-            retry_delay = 1.0
+            retry_at = time.monotonic() + 1
             if on_connect_error is not None and isinstance(e, httpx.ConnectError):
                 # Fit the owner check into the existing backoff. A slow check
                 # must not postpone the next attempt to a live worker.
-                loop = asyncio.get_running_loop()
-                retry_at = loop.time() + retry_delay
                 try:
-                    if await asyncio.wait_for(on_connect_error(), timeout=retry_delay):
+                    if await asyncio.wait_for(on_connect_error(), timeout=1):
                         return None
-                except asyncio.TimeoutError:
-                    pass
-                retry_delay = max(0.0, retry_at - loop.time())
-            await asyncio.sleep(retry_delay)
+                except Exception:
+                    logger.debug("Connection recovery failed for %s", url, exc_info=True)
+            await asyncio.sleep(max(0.0, retry_at - time.monotonic()))
             continue
         finally:
             if response is not None:
@@ -429,30 +427,9 @@ def _init_ray_distributed_post(args):
     _post_actors = created
 
 
-async def post(
-    url,
-    payload,
-    max_retries=MAX_RETRIES,
-    headers=None,
-    fail_fast_no_workers=False,
-    *,
-    client=None,
-    on_connect_error: Callable[[], Awaitable[bool]] | None = None,
-):
-    """POST with retries.
-
-    A local connection recovery callback can settle the request.
-    """
-    if client is not None or on_connect_error is not None:
-        return await _post(
-            client if client is not None else _http_client,
-            url,
-            payload,
-            max_retries,
-            headers,
-            fail_fast_no_workers,
-            on_connect_error=on_connect_error,
-        )
+async def post(url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no_workers=False, *, client=None):
+    if client is not None:
+        return await _post(client, url, payload, max_retries, headers, fail_fast_no_workers)
     # If distributed mode is enabled and actors exist, dispatch via Ray.
     if _distributed_post_enabled and _post_actors:
         observation = post_observation.get()

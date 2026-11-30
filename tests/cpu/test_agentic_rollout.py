@@ -923,6 +923,15 @@ async def test_transfer_preserves_original_sample_refs_and_training_fields() -> 
     assert transferred.custom_advantage == [[0.3], [0.7, 0.9]]
 
 
+def _mock_generation_and_abort(monkeypatch, send):
+    monkeypatch.setattr(runtime_mod, "post", send)
+    monkeypatch.setattr(
+        runtime_mod,
+        "post_with_client",
+        lambda client, url, payload, **options: send(url, payload, client=client, **options),
+    )
+
+
 def _backend_adapter(*, lifecycle_enabled: bool) -> SGLangBackendAdapter:
     adapter = object.__new__(SGLangBackendAdapter)
     adapter._args = SimpleNamespace(
@@ -1146,7 +1155,7 @@ async def test_agentic_r3_handoff_by_wire_id(monkeypatch, agentic_replay_store, 
         }
 
     monkeypatch.setattr(adapter, "_managed_post", send)
-    monkeypatch.setattr(runtime_mod, "post", send)
+    _mock_generation_and_abort(monkeypatch, send)
     result = adapter.generate(
         input_ids=[1], sampling_params={}, session_id="s", request_id="r", lora_path="v", engine_url="http://worker"
     )
@@ -1540,7 +1549,7 @@ async def test_admission_waits_for_router_before_starting_polling() -> None:
 async def test_runtime_router_publication_waits_for_every_owner(fails) -> None:
     gates = [asyncio.Event() for _ in range(3)]
 
-    async def bind(index, _ip, _port):
+    async def bind(index, _ip, _port, *args):
         await gates[index].wait()
         if fails and index == 2:
             raise RuntimeError("owner unavailable")
@@ -1556,7 +1565,8 @@ async def test_runtime_router_publication_waits_for_every_owner(fails) -> None:
         concurrency=1,
         admission_coordinator=handles[2],
     )
-    task = asyncio.create_task(runtime.bind_router("ready-router", 3000))
+    manager = object()
+    task = asyncio.create_task(runtime.bind_router("ready-router", 3000, manager))
     try:
         await _wait_until(lambda: all(handle.set_router_address.remote.await_count for handle in handles))
         gates[0].set()
@@ -1569,8 +1579,9 @@ async def test_runtime_router_publication_waits_for_every_owner(fails) -> None:
                 await task
         else:
             await task
-        for handle in handles:
-            handle.set_router_address.remote.assert_awaited_once_with("ready-router", 3000)
+        for shard in handles[:2]:
+            shard.set_router_address.remote.assert_awaited_once_with("ready-router", 3000, manager)
+        handles[2].set_router_address.remote.assert_awaited_once_with("ready-router", 3000)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -2201,7 +2212,7 @@ async def test_generation_failure_aborts_only_potentially_dispatched_requests(mo
         response = httpx.Response(503, request=request, text="Service unavailable")
         raise httpx.HTTPStatusError("unclassified failure", request=request, response=response)
 
-    monkeypatch.setattr(runtime_mod, "post", post)
+    _mock_generation_and_abort(monkeypatch, post)
     error_type = httpx.ConnectError if failure == "transport" else httpx.HTTPStatusError
     with pytest.raises(error_type):
         await adapter.generate(input_ids=[1, 2], sampling_params={}, session_id=None, request_id="ambiguous")
@@ -2275,7 +2286,7 @@ async def test_shard_response_loss_aborts_original_wire_id_and_retains_failed_cl
             raise ConnectionError("abort acknowledgement unavailable")
         return {}
 
-    monkeypatch.setattr(runtime_mod, "post", post)
+    _mock_generation_and_abort(monkeypatch, post)
     runner = asyncio.create_task(shard._run_ir(session, ir))
     ir.runner_task = runner
     await asyncio.wait_for(runner, 2)
@@ -2324,7 +2335,7 @@ async def test_shard_failed_request_cleanup_survives_finish_and_cancellation(mon
                     task.cancel()
         return {}
 
-    monkeypatch.setattr(runtime_mod, "post", post)
+    _mock_generation_and_abort(monkeypatch, post)
     runner = asyncio.create_task(shard._run_ir(session, ir))
     ir.runner_task = runner
     await asyncio.wait_for(entered.wait(), 2)
@@ -2367,7 +2378,7 @@ async def test_unresponsive_abort_does_not_block_group_after_agent_timeout(monke
         await acknowledge.wait()
         return {}
 
-    monkeypatch.setattr(runtime_mod, "post", post)
+    _mock_generation_and_abort(monkeypatch, post)
     monkeypatch.setattr(service_mod, "_SESSION_CLOSE_TIMEOUT_S", 0.05)
     runner = asyncio.create_task(shard._run_ir(session, ir))
     ir.runner_task = runner
@@ -2417,7 +2428,7 @@ async def test_terminal_cleanup_aborts_generation_registered_after_first_ack(mon
         first_abort.set()
         return {}
 
-    monkeypatch.setattr(runtime_mod, "post", post)
+    _mock_generation_and_abort(monkeypatch, post)
     if timeout_before_registration:
         monkeypatch.setattr(service_mod, "_SESSION_CLOSE_TIMEOUT_S", 0.05)
     ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
@@ -2458,7 +2469,7 @@ async def test_pause_abort_keeps_wire_id_until_ambiguous_generation_is_cleaned_u
         acknowledged.set()
         return {}
 
-    monkeypatch.setattr(runtime_mod, "post", post)
+    _mock_generation_and_abort(monkeypatch, post)
     ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
     await asyncio.wait_for(entered.wait(), 2)
     pause = asyncio.create_task(shard._interrupt_running_requests())
@@ -2867,7 +2878,7 @@ async def test_managed_backend_direct_transport_never_resends_and_cleans_endpoin
         assert json.loads(requests[0].content)["lora_path"] == "version"
         assert str(requests[0].url) == "http://managed/generate"
         cleanup = AsyncMock(side_effect=TimeoutError("cleanup unavailable"))
-        monkeypatch.setattr(runtime_mod, "post", cleanup)
+        _mock_generation_and_abort(monkeypatch, cleanup)
         with pytest.raises(TimeoutError):
             await adapter.abort_request("r")
         assert cleanup.call_args.args[0] == "http://managed/abort_request"
@@ -3322,7 +3333,7 @@ async def test_agentic_combined_media_routing_capture_keeps_eval_and_abort_ids(
         finish.set()
         return {}
 
-    monkeypatch.setattr(runtime_mod, "post", post)
+    _mock_generation_and_abort(monkeypatch, post)
     task = asyncio.create_task(
         adapter.generate(
             input_ids=[1, 2, 3], sampling_params={}, session_id="s", request_id="r", evaluation=evaluation

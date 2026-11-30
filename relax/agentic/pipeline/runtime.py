@@ -40,9 +40,9 @@ from relax.agentic.session.state import check_messages
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import post_generation_request
 from relax.engine.rollout import on_policy_distillation as opd
-from relax.engine.rollout.base_types import WorkerExitStatus
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.async_utils import finish_before_cancellation
+from relax.utils.http_utils import _post as post_with_client
 from relax.utils.http_utils import (
     get,
     init_http_client,
@@ -555,11 +555,20 @@ def _is_context_length_error(error: httpx.HTTPStatusError) -> bool:
 
 
 @dataclass
+class _WorkerOwners:
+    observed: set[str | None] = field(default_factory=set)
+    exited: set[str] = field(default_factory=set)
+
+    def all_exited(self) -> bool:
+        return bool(self.exited) and self.observed.issubset(self.exited)
+
+
+@dataclass
 class _BackendAttempt:
     wire_id: str
     targets: set[str]
     send_done: asyncio.Event = field(default_factory=asyncio.Event)
-    exited_targets: dict[str, str] = field(default_factory=dict)
+    owners: dict[str, _WorkerOwners] = field(default_factory=dict)
 
 
 class SGLangBackendAdapter:
@@ -573,7 +582,7 @@ class SGLangBackendAdapter:
             resolve_score_centering_vocab_size(args)
         self._session_lifecycle = args.agentic_session_lifecycle
         self._requests: dict[str, _BackendAttempt] = {}
-        self._rollout_handle_lookup: asyncio.Task[Any] | None = None
+        self.rollout_manager: Any = None
         self._session_endpoints: dict[str, set[str]] = {}
         # Worker discovery and cleanup must not queue behind routed generation.
         # Managed generation also uses this client and is already bounded by request permits.
@@ -747,57 +756,63 @@ class SGLangBackendAdapter:
             if not targets:
                 raise RuntimeError("Cannot confirm backend abort without any worker targets")
 
-        async def abort(url: str, *, final: bool) -> None:
+        async def abort(url: str, *, final: bool) -> bool:
+            owners = attempt.owners.setdefault(url, _WorkerOwners())
             exit_confirmed = False
 
             async def confirm_exit() -> bool:
                 nonlocal exit_confirmed
-                status, actor_id = await self._worker_exit_status(url)
-                if status is WorkerExitStatus.PRESENT:
-                    attempt.exited_targets.pop(url, None)
-                if status is WorkerExitStatus.EXITED and actor_id is not None:
-                    attempt.exited_targets[url] = actor_id
-                if status not in (WorkerExitStatus.EXITED, WorkerExitStatus.ABSENT):
+                if self.rollout_manager is None:
                     return False
-                confirmed_actor = attempt.exited_targets.get(url)
-                if confirmed_actor is None:
+                snapshot = await self.rollout_manager.agentic_worker_exit_status.remote(self._router_url, url)
+                if snapshot is None:
                     return False
-                try:
-                    response = await get(f"{self._router_url}/workers", client=self._managed_http)
-                    # A replacement may be routed before its group is published.
-                    workers = response["workers"]
-                    exit_confirmed = isinstance(workers, list) and all(
-                        router_worker_base_url(worker["url"]) != url
-                        or worker.get("metadata", {}).get("relax_actor_id") == confirmed_actor
-                        for worker in workers
-                    )
-                except Exception:
+                owners.observed.update(snapshot)
+                owners.exited.difference_update(snapshot)
+                owners.exited.update(actor for actor, exited in snapshot.items() if exited)
+                if not owners.exited or not all(snapshot.values()):
                     return False
+                response = await get(f"{self._router_url}/workers", client=self._managed_http)
+                if not isinstance(response["workers"], list):
+                    return False
+                # Dropping a Router entry cannot stop work already accepted by that actor.
+                owners.observed.update(
+                    worker.get("metadata", {}).get("relax_actor_id")
+                    for worker in response["workers"]
+                    if router_worker_base_url(worker["url"]) == url
+                )
+                exit_confirmed = owners.all_exited()
                 return exit_confirmed
 
-            await post(
+            await post_with_client(
+                self._managed_http,
                 f"{url}/abort_request",
                 {"rid": attempt.wire_id},
-                client=self._managed_http,
                 on_connect_error=confirm_exit,
             )
-            if not exit_confirmed or final:
-                attempt.exited_targets.pop(url, None)
-            if final:
-                targets.discard(url)
+            if not exit_confirmed:
+                if final:
+                    targets.discard(url)
+                elif owners.all_exited():
+                    owners.observed.add(None)  # An unidentified successor needs a final HTTP ACK.
+            return exit_confirmed
 
         while self._requests.get(request_id) is attempt:
             # The worker also ACKs an unknown RID. An ACK sent before /generate settled
             # cannot rule out later dispatch, even when every discovered worker replied.
             final = attempt.send_done.is_set() and not retain_request
-            outcomes = await asyncio.gather(
-                *(abort(url, final=final) for url in sorted(targets)), return_exceptions=True
-            )
+            urls = sorted(targets)
+            outcomes = await asyncio.gather(*(abort(url, final=final) for url in urls), return_exceptions=True)
             if self._requests.get(request_id) is not attempt:
                 return
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):
                     raise outcome
+            # Another pause may have observed a new owner while the HTTP requests were in flight.
+            if any(
+                by_exit and not attempt.owners[url].all_exited() for url, by_exit in zip(urls, outcomes, strict=True)
+            ):
+                continue
             if retain_request:
                 return
             if final:
@@ -807,34 +822,6 @@ class SGLangBackendAdapter:
                 await asyncio.wait_for(attempt.send_done.wait(), timeout=0.25)
             except asyncio.TimeoutError:
                 pass
-
-    async def _worker_exit_status(self, url: str) -> tuple[WorkerExitStatus, str | None]:
-        if getattr(self._args, "rollout_external", False):
-            return WorkerExitStatus.UNKNOWN, None
-
-        def lookup_handle() -> Any:
-            from ray import serve
-
-            try:
-                return serve.get_app_handle("rollout")
-            except Exception:
-                logger.debug("Failed to find the rollout application", exc_info=True)
-                return None
-
-        try:
-            lookup = self._rollout_handle_lookup
-            if lookup is None or lookup.done():
-                # Serve does a synchronous ray.get. Share one lookup so a
-                # timeout cannot leave a blocked thread for every worker.
-                lookup = self._rollout_handle_lookup = asyncio.create_task(asyncio.to_thread(lookup_handle))
-            rollout = await asyncio.shield(lookup)
-            if rollout is None:
-                return WorkerExitStatus.UNKNOWN, None
-            manager = await rollout.get_rollout_manager.remote()
-            return await manager.agentic_worker_exit_status.remote(self._router_url, url)
-        except Exception:
-            logger.debug("Failed to confirm exit of SGLang worker %s", url, exc_info=True)
-            return WorkerExitStatus.UNKNOWN, None
 
     async def close_session(self, session_id: str, *, timeout_s: float) -> bool:
         """Release one terminal Session from every engine radix cache."""
@@ -1087,13 +1074,15 @@ class RuntimeDomain:
 
         return sum(len(shard.group_streams) for shard in self._shards)
 
-    async def bind_router(self, router_ip: str, router_port: int) -> None:
+    async def bind_router(self, router_ip: str, router_port: int, rollout_manager: Any) -> None:
         """Wait until all Session owners can use the verified endpoint."""
-        handles = [shard.handle for shard in self._shards]
+        bindings = [
+            shard.handle.set_router_address.remote(router_ip, router_port, rollout_manager) for shard in self._shards
+        ]
         if self._admission_coordinator is not None:
-            handles.append(self._admission_coordinator)
+            bindings.append(self._admission_coordinator.set_router_address.remote(router_ip, router_port))
         await asyncio.wait_for(
-            asyncio.gather(*(handle.set_router_address.remote(router_ip, router_port) for handle in handles)),
+            asyncio.gather(*bindings),
             timeout=self.args.rollout_engine_init_timeout,
         )
 

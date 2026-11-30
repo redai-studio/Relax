@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -23,7 +22,7 @@ def adapter(client: httpx.AsyncClient, *, lifecycle: bool = False):
     attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
     attempt.send_done.set()  # The generate response was lost before cleanup began.
     backend._requests = {"request": attempt}
-    backend._rollout_handle_lookup = None
+    backend.rollout_manager = None
     backend._session_endpoints = {}
     backend._session_lifecycle = lifecycle
 
@@ -100,54 +99,38 @@ async def test_abort_retries_transient_http_error(external):
 
 
 @pytest.mark.asyncio
-async def test_abort_retries_connect_error_during_blocked_serve_lookup(monkeypatch):
-    from ray import serve
+async def test_live_worker_retried_while_exit_probe_is_unavailable():
+    probed = asyncio.Event()
+    attempts = []
 
-    calls = []
-    lookup_started = threading.Event()
-    release_lookup = threading.Event()
-    lookup_finished = threading.Event()
-    lookup_blocked_on_retry = []
-
-    def get_app_handle(_name):
-        lookup_started.set()
-        release_lookup.wait(timeout=3)
-        lookup_finished.set()
-        raise RuntimeError("Serve controller did not return a handle")
+    async def slow_probe(*_args):
+        probed.set()
+        await asyncio.Future()
 
     def handle(request):
-        if request.url.path == "/workers":
-            return httpx.Response(200, json={"workers": [{"url": "http://live:8000"}]})
-        calls.append(json.loads(request.content)["rid"])
-        if len(calls) == 1:
-            raise httpx.ConnectError("connection refused", request=request)
-        lookup_blocked_on_retry.append(lookup_started.is_set() and not lookup_finished.is_set())
+        attempts.append(probed.is_set())
+        if len(attempts) == 1:
+            raise httpx.ConnectError("refused", request=request)
         return httpx.Response(200, json={})
 
-    monkeypatch.setattr(serve, "get_app_handle", get_app_handle)
-    try:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-            await asyncio.wait_for(adapter(client).abort_request("request"), timeout=2)
-        assert lookup_blocked_on_retry == [True]
-        assert calls == ["relax-agentic-r3-mm-exact-wire-id"] * 2
-    finally:
-        release_lookup.set()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        backend = adapter(client)
+        backend._requests["request"].targets.add("http://worker")
+        backend.rollout_manager = SimpleNamespace(agentic_worker_exit_status=SimpleNamespace(remote=slow_probe))
+        await asyncio.wait_for(backend.abort_request("request"), timeout=2)
+    assert attempts == [False, True]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exited", [False, True])
-async def test_abort_retires_only_confirmed_exited_worker(monkeypatch, exited):
-    from ray import serve
+async def test_abort_retires_only_confirmed_exited_worker(exited):
 
     calls = []
     retirements = []
 
     async def retire(router_url, worker_url):
         retirements.append((router_url, worker_url))
-        return (runtime.WorkerExitStatus.EXITED, "actor") if exited else (runtime.WorkerExitStatus.PRESENT, None)
-
-    async def get_rollout_manager():
-        return SimpleNamespace(agentic_worker_exit_status=SimpleNamespace(remote=retire))
+        return {"actor": exited}
 
     def handle(request):
         if request.url.path == "/workers":
@@ -165,13 +148,9 @@ async def test_abort_retires_only_confirmed_exited_worker(monkeypatch, exited):
             raise httpx.ConnectError("connection refused", request=request)
         return httpx.Response(200, json={})
 
-    monkeypatch.setattr(
-        serve,
-        "get_app_handle",
-        lambda _: SimpleNamespace(get_rollout_manager=SimpleNamespace(remote=get_rollout_manager)),
-    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         backend = adapter(client)
+        backend.rollout_manager = SimpleNamespace(agentic_worker_exit_status=SimpleNamespace(remote=retire))
         if exited:
             await asyncio.wait_for(backend.abort_request("request"), timeout=0.5)
             await backend.abort_request("request")
@@ -187,15 +166,15 @@ async def test_abort_retires_only_confirmed_exited_worker(monkeypatch, exited):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replacement", [False, True], ids=["only-worker-retired", "same-url-replacement"])
-async def test_abort_retains_retired_target_until_final_abort(monkeypatch, replacement):
+async def test_abort_retains_retired_target_until_final_abort(replacement):
     retired = False
     posts = []
 
-    async def retire(url):
+    async def retire(_router_url, url):
         nonlocal retired
         assert url == "http://stopped:8000"
         retired = True
-        return runtime.WorkerExitStatus.EXITED, "actor"
+        return {"actor": True}
 
     def handle(request):
         if request.url.path == "/workers":
@@ -210,7 +189,7 @@ async def test_abort_retains_retired_target_until_final_abort(monkeypatch, repla
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         backend = adapter(client)
-        monkeypatch.setattr(backend, "_worker_exit_status", retire)
+        backend.rollout_manager = SimpleNamespace(agentic_worker_exit_status=SimpleNamespace(remote=retire))
         await backend.abort_request("request", retain_request=True)
         assert retired
         posts.clear()
@@ -220,6 +199,87 @@ async def test_abort_retains_retired_target_until_final_abort(monkeypatch, repla
 
     hosts = ["live", "stopped"] if replacement else ["stopped"]
     assert posts == [(host, "relax-agentic-r3-mm-exact-wire-id") for host in hosts]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("successor", ["B", None], ids=["labelled", "unlabelled"])
+async def test_removed_router_replacement_needs_its_own_abort_or_exit(successor):
+    url = "http://worker:8000"
+    rows = [{"url": url, "metadata": {"relax_actor_id": "A"}}]
+    exited = "A"
+    acknowledged = False
+
+    async def probe(*_args):
+        return {exited: True}
+
+    def handle(request):
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": rows})
+        if not acknowledged:
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        backend = adapter(client)
+        backend.rollout_manager = SimpleNamespace(agentic_worker_exit_status=SimpleNamespace(remote=probe))
+        await backend.abort_request("request", retain_request=True)
+        rows[0]["metadata"] = {"relax_actor_id": successor} if successor else {}
+        for _ in range(2):  # The Router first lists the successor, then removes it.
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(backend.abort_request("request"), timeout=0.15)
+            rows.clear()
+        if successor is not None:
+            exited = successor
+        else:
+            acknowledged = True
+        await asyncio.wait_for(backend.abort_request("request"), timeout=0.5)
+        assert "request" not in backend._requests
+
+
+@pytest.mark.asyncio
+async def test_overlapping_pause_invalidates_stale_final_exit():
+    url = "http://worker:8000"
+    pause_read, release = asyncio.Event(), asyncio.Event()
+    actor = "A"
+    acknowledged = False
+    block_next_read = False
+
+    async def probe(*_args):
+        return {"A": True}
+
+    async def handle(request):
+        nonlocal block_next_read
+        if request.url.path == "/workers":
+            snapshot = [{"url": url, "metadata": {"relax_actor_id": actor}}]
+            if block_next_read:
+                block_next_read = False
+                pause_read.set()
+                await release.wait()
+            return httpx.Response(200, json={"workers": snapshot})
+        if not acknowledged:
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        backend = adapter(client)
+        backend.rollout_manager = SimpleNamespace(agentic_worker_exit_status=SimpleNamespace(remote=probe))
+        await backend.abort_request("request", retain_request=True)
+        block_next_read = True
+        final = asyncio.create_task(backend.abort_request("request"))
+        try:
+            await asyncio.wait_for(pause_read.wait(), 1)
+            actor = "B"
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(backend.abort_request("request", retain_request=True), 0.15)
+            release.set()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(final), 0.15)
+            acknowledged = True
+            await asyncio.wait_for(final, 2)
+        finally:
+            release.set()
+            final.cancel()
+            await asyncio.gather(final, return_exceptions=True)
 
 
 @pytest.mark.asyncio

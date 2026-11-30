@@ -45,7 +45,7 @@ from relax.engine.rewards.async_eval import (
     call_eval_with_deferred_rewards,
     eval_judge_errors,
 )
-from relax.engine.rollout.base_types import DatasetStateMismatchError, WorkerExitStatus, call_rollout_fn
+from relax.engine.rollout.base_types import DatasetStateMismatchError, call_rollout_fn
 from relax.utils import device as device_utils
 from relax.utils import scale_utils, tracking_utils
 from relax.utils.env import Envs
@@ -1897,23 +1897,21 @@ class RolloutManager(ReloadableMixin):
     def get_status(self):
         return self.status
 
-    async def agentic_worker_exit_status(
-        self, router_url: str, worker_url: str
-    ) -> tuple[WorkerExitStatus, str | None]:
-        """Check the current owner without mutating the Router."""
+    async def agentic_worker_exit_status(self, router_url: str, worker_url: str) -> dict[str, bool] | None:
+        """Map current actor IDs to confirmed process exit.
+
+        None means ownership is unknown.
+        """
         server = self.server
-        unknown = (WorkerExitStatus.UNKNOWN, None)
-        present = (WorkerExitStatus.PRESENT, None)
         if (
             self.args.rollout_external
             or server is None
             or router_url != f"http://{server.router_ip}:{server.router_port}"
         ):
-            return unknown
+            return None
 
-        def matching_owners() -> tuple[list, bool]:
-            matches = []
-            complete = True
+        def matching_owners() -> list[tuple[EngineGroup, int, _EngineInitRecord, ActorHandle]] | None:
+            owners = []
             for group in tuple(server.engine_groups):
                 for index, engine in enumerate(group.engines):
                     if engine is None:
@@ -1921,41 +1919,33 @@ class RolloutManager(ReloadableMixin):
                     slot = index * group.nodes_per_engine
                     record = group.engine_init_records.get(slot)
                     if record is None or record.router_url is None:
-                        complete = False
-                    elif record.router_url == worker_url:
-                        matches.append((group, slot, record, engine))
-            return matches, complete
+                        return None
+                    if record.router_url == worker_url:
+                        owners.append((group, slot, record, engine))
+            return owners if self.server is server else None
 
-        live, complete = matching_owners()
-        if not complete or self.server is not server:
-            return unknown
-        if not live:
-            return WorkerExitStatus.ABSENT, None
-        if len(live) != 1:
-            return present
-        group, slot, record, engine = live[0]
-        actor_id = engine._actor_id.hex()
+        owners = matching_owners()
+        if owners is None:
+            return None
+        if len(owners) != 1:
+            return {engine._actor_id.hex(): False for _, _, _, engine in owners}
+        group, slot, record, engine = owners[0]
+        actor = engine._actor_id.hex()
         if (
             group.nodes_per_engine != 1
             or group.worker_type != "regular"
-            or group.engine_init_records.get(slot) is not record
-            or (record.router_cleanup is not None and record.router_cleanup.actor_id != actor_id)
+            or (record.router_cleanup is not None and record.router_cleanup.actor_id != actor)
         ):
-            return present
-        try:
-            exited = await asyncio.wait_for(engine.generation_server_has_exited.remote(worker_url), timeout=0.5)
-        except (asyncio.TimeoutError, ray.exceptions.RayError):
-            return unknown
-        current, complete = matching_owners()
-        if self.server is not server or not complete:
-            return unknown
-        if group.engine_init_records.get(slot) is record and all(
-            owner is engine and owner_record is record for _, _, owner_record, owner in current
+            return {actor: False}
+        exited = await asyncio.wait_for(engine.generation_server_has_exited.remote(worker_url), timeout=0.5)
+        current = matching_owners()
+        if current is None:
+            return None
+        if group.engine_init_records.get(slot) is not record or any(
+            owner is not engine or owner_record is not record for _, _, owner_record, owner in current
         ):
-            if exited is None:
-                return unknown  # Keep the old proof while unregistered init rolls back.
-            return (WorkerExitStatus.EXITED, actor_id) if exited else present
-        return present if current else unknown
+            return {owner._actor_id.hex(): False for _, _, _, owner in current} if current else None
+        return None if exited is None else {actor: exited}
 
     @ray.method(concurrency_group="recover_rollout_engines")
     def recover_rollout_engines(self, model_name: str | None = None):
