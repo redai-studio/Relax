@@ -1640,7 +1640,11 @@ class RolloutManager(ReloadableMixin):
             ):
                 raise
 
-    async def offload(self):
+    @traced(
+        "relax.rollout.offload",
+        parent_headers="trace_headers",
+    )
+    async def offload(self, *, trace_headers: dict[str, str] | None = None):
         self._offload_local()
 
     def _offload_local(self):

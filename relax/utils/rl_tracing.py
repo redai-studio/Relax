@@ -30,6 +30,7 @@ from rl_lens import (
     iteration_context,
     process_group,
     process_role,
+    set_process_attribute,
     set_process_role,
     traced,
 )
@@ -62,6 +63,7 @@ __all__ = [
     "iteration_context",
     "process_group",
     "process_role",
+    "set_process_attribute",
     "set_process_role",
 ]
 
