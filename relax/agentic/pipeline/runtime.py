@@ -558,7 +558,7 @@ class _BackendAttempt:
     wire_id: str
     targets: set[str]
     send_done: asyncio.Event = field(default_factory=asyncio.Event)
-    exited_targets: set[str] = field(default_factory=set)
+    exited_targets: dict[str, str] = field(default_factory=dict)
 
 
 class SGLangBackendAdapter:
@@ -751,13 +751,14 @@ class SGLangBackendAdapter:
 
             async def confirm_exit() -> bool:
                 nonlocal exit_confirmed
-                status = await self._worker_exit_status(url)
-                if status is WorkerExitStatus.EXITED:
-                    attempt.exited_targets.add(url)
+                previous_actor = attempt.exited_targets.get(url)
+                status, actor_id = await self._worker_exit_status(url, previous_actor)
+                if status is WorkerExitStatus.EXITED and actor_id is not None:
+                    attempt.exited_targets[url] = actor_id
                     exit_confirmed = True
                 elif status is WorkerExitStatus.PRESENT:
-                    attempt.exited_targets.discard(url)
-                elif status is WorkerExitStatus.ABSENT and url in attempt.exited_targets:
+                    attempt.exited_targets.pop(url, None)
+                elif status is WorkerExitStatus.ABSENT and previous_actor is not None:
                     # A prior exit belongs to this attempt. If the actor is
                     # no longer tracked, also rule out an active Router entry.
                     try:
@@ -773,7 +774,7 @@ class SGLangBackendAdapter:
                 on_connect_error=confirm_exit,
             )
             if not exit_confirmed or final:
-                attempt.exited_targets.discard(url)
+                attempt.exited_targets.pop(url, None)
             if final:
                 targets.discard(url)
 
@@ -799,9 +800,9 @@ class SGLangBackendAdapter:
             except asyncio.TimeoutError:
                 pass
 
-    async def _worker_exit_status(self, url: str) -> WorkerExitStatus:
+    async def _worker_exit_status(self, url: str, previous_actor: str | None) -> tuple[WorkerExitStatus, str | None]:
         if getattr(self._args, "rollout_external", False):
-            return WorkerExitStatus.UNKNOWN
+            return WorkerExitStatus.UNKNOWN, None
 
         def lookup_handle() -> Any:
             from ray import serve
@@ -820,12 +821,12 @@ class SGLangBackendAdapter:
                 lookup = self._rollout_handle_lookup = asyncio.create_task(asyncio.to_thread(lookup_handle))
             rollout = await asyncio.shield(lookup)
             if rollout is None:
-                return WorkerExitStatus.UNKNOWN
+                return WorkerExitStatus.UNKNOWN, None
             manager = await rollout.get_rollout_manager.remote()
-            return await manager.agentic_worker_exit_status.remote(self._router_url, url)
+            return await manager.agentic_worker_exit_status.remote(self._router_url, url, previous_actor)
         except Exception:
             logger.debug("Failed to confirm exit of SGLang worker %s", url, exc_info=True)
-            return WorkerExitStatus.UNKNOWN
+            return WorkerExitStatus.UNKNOWN, None
 
     async def close_session(self, session_id: str, *, timeout_s: float) -> bool:
         """Release one terminal Session from every engine radix cache."""

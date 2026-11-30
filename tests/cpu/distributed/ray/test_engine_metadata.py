@@ -118,16 +118,24 @@ async def test_worker_exit_status_fences_replacement_at_the_same_url():
 
     engine.generation_server_has_exited.remote = AsyncMock(side_effect=replace_during_exit_check)
     replacement.generation_server_has_exited.remote = AsyncMock(return_value=False)
-    assert await manager.agentic_worker_exit_status(router_url, worker_url) is rollout.WorkerExitStatus.PRESENT
+    assert await manager.agentic_worker_exit_status(router_url, worker_url) == (rollout.WorkerExitStatus.PRESENT, None)
     engine.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
-    assert await manager.agentic_worker_exit_status(router_url, worker_url) is rollout.WorkerExitStatus.PRESENT
+    assert await manager.agentic_worker_exit_status(router_url, worker_url) == (rollout.WorkerExitStatus.PRESENT, None)
     replacement.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
-    ["empty-slot", "removed-group", "replacement", "still-routed", "replacement-removed", "replacement-unreachable"],
+    [
+        "empty-slot",
+        "removed-group",
+        "replacement",
+        "still-routed",
+        "unowned-still-routed",
+        "replacement-removed",
+        "replacement-unreachable",
+    ],
 )
 async def test_pause_and_final_abort_follow_the_current_engine_generation(monkeypatch, change):
     import httpx
@@ -139,7 +147,15 @@ async def test_pause_and_final_abort_follow_the_current_engine_generation(monkey
     manager, group = make_manager([engine], [InitResult()])
     manager.args.rollout_external = False
     worker_url = "http://old:8000"
-    group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
+
+    def record_for(actor_id):
+        return rollout._EngineInitRecord(
+            {}, router_url=worker_url, router_cleanup=rollout.RouterWorkerCleanup(actor_id)
+        )
+
+    engine._actor_id.hex.return_value = "original-actor"
+    replacement._actor_id.hex.return_value = "replacement-actor"
+    group.engine_init_records[0] = record_for("original-actor")
     engine.generation_server_has_exited.remote = AsyncMock(return_value=True)
     replacement.generation_server_has_exited.remote = AsyncMock(return_value=False)
 
@@ -162,7 +178,7 @@ async def test_pause_and_final_abort_follow_the_current_engine_generation(monkey
     def handle(request):
         if request.url.path == "/workers":
             urls = ["http://live:8000"]
-            if phase == "pause" or change == "still-routed":
+            if phase == "pause" or change in {"still-routed", "unowned-still-routed"}:
                 urls.append(worker_url)
             return httpx.Response(200, json={"workers": [{"url": url} for url in urls]})
         if request.url.host == "old" and phase != "replacement":
@@ -176,7 +192,7 @@ async def test_pause_and_final_abort_follow_the_current_engine_generation(monkey
         if change in {"replacement", "replacement-removed"}:
             phase = "replacement"
             group.all_engines[0] = replacement
-            group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
+            group.engine_init_records[0] = record_for("replacement-actor")
             if change == "replacement-removed":
                 await backend.abort_request("request", retain_request=True)
                 assert ("old", "wire-rid") in acknowledgements
@@ -185,16 +201,16 @@ async def test_pause_and_final_abort_follow_the_current_engine_generation(monkey
         else:
             phase = "final"
             group.all_engines[0] = None
-            if change == "removed-group":
+            if change in {"removed-group", "unowned-still-routed"}:
                 manager.server.engine_groups.clear()
             elif change == "replacement-unreachable":
                 _, new_group = make_manager([replacement], [InitResult()])
-                new_group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
+                new_group.engine_init_records[0] = record_for("replacement-actor")
                 manager.server.engine_groups.append(new_group)
 
         acknowledgements.clear()
         attempt.send_done.set()
-        if change in {"still-routed", "replacement-removed", "replacement-unreachable"}:
+        if change in {"unowned-still-routed", "replacement-removed", "replacement-unreachable"}:
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(backend.abort_request("request"), timeout=0.5)
         else:

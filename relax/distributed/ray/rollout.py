@@ -1897,57 +1897,73 @@ class RolloutManager(ReloadableMixin):
     def get_status(self):
         return self.status
 
-    async def agentic_worker_exit_status(self, router_url: str, worker_url: str) -> WorkerExitStatus:
-        """Check an owned generation without mutating Router state."""
+    async def agentic_worker_exit_status(
+        self, router_url: str, worker_url: str, previous_actor: str | None = None
+    ) -> tuple[WorkerExitStatus, str | None]:
+        """Check the current owner, or validate prior exit proof against its
+        empty slot."""
         server = self.server
+        unknown = (WorkerExitStatus.UNKNOWN, None)
+        present = (WorkerExitStatus.PRESENT, None)
         if (
             self.args.rollout_external
             or server is None
             or router_url != f"http://{server.router_ip}:{server.router_port}"
         ):
-            return WorkerExitStatus.UNKNOWN
+            return unknown
 
-        def live_generations() -> list:
+        def matching_slots() -> tuple[list, bool]:
             matches = []
+            complete = True
             for group in tuple(server.engine_groups):
-                for slot, record in tuple(group.engine_init_records.items()):
-                    if record.router_url != worker_url or slot >= len(group.all_engines):
+                for slot, engine in enumerate(group.all_engines):
+                    if slot % group.nodes_per_engine:
                         continue
-                    engine = group.all_engines[slot]
-                    if engine is not None:
+                    record = group.engine_init_records.get(slot)
+                    if record is not None and record.router_url == worker_url:
                         matches.append((group, slot, record, engine))
-            return matches
+                    elif engine is not None and (record is None or record.router_url is None):
+                        complete = False
+            return matches, complete
 
-        live = live_generations()
+        slots, complete = matching_slots()
+        if not complete or self.server is not server:
+            return unknown
+        live = [match for match in slots if match[3] is not None]
         if not live:
-            return WorkerExitStatus.ABSENT if self.server is server else WorkerExitStatus.UNKNOWN
+            if previous_actor is not None and slots:
+                if len(slots) == 1:
+                    _, _, record, _ = slots[0]
+                    if record.router_cleanup is not None and record.router_cleanup.actor_id == previous_actor:
+                        return WorkerExitStatus.EXITED, previous_actor
+                return present
+            return WorkerExitStatus.ABSENT, None
         if len(live) != 1:
-            return WorkerExitStatus.PRESENT
+            return present
         group, slot, record, engine = live[0]
+        actor_id = engine._actor_id.hex()
         if (
             group.nodes_per_engine != 1
             or group.worker_type != "regular"
             or group.engine_init_records.get(slot) is not record
-            or (record.router_cleanup is not None and record.router_cleanup.actor_id != engine._actor_id.hex())
+            or (record.router_cleanup is not None and record.router_cleanup.actor_id != actor_id)
         ):
-            return WorkerExitStatus.PRESENT
+            return present
         try:
             exited = await asyncio.wait_for(engine.generation_server_has_exited.remote(worker_url), timeout=0.5)
         except (asyncio.TimeoutError, ray.exceptions.RayError):
-            return WorkerExitStatus.UNKNOWN
-        if (
-            self.server is server
-            and any(current is group for current in server.engine_groups)
-            and slot < len(group.all_engines)
-            and group.engine_init_records.get(slot) is record
-            and (group.all_engines[slot] is engine or group.all_engines[slot] is None)
-            and all(
-                current_record is record and current_engine is engine
-                for _, _, current_record, current_engine in live_generations()
-            )
+            return unknown
+        current, complete = matching_slots()
+        if self.server is not server or not complete:
+            return unknown
+        if any(
+            owner_group is group and owner_slot == slot and owner_record is record
+            for owner_group, owner_slot, owner_record, _ in current
+        ) and all(
+            owner is None or (owner is engine and owner_record is record) for _, _, owner_record, owner in current
         ):
-            return WorkerExitStatus.EXITED if exited else WorkerExitStatus.PRESENT
-        return WorkerExitStatus.PRESENT if self.server is server and live_generations() else WorkerExitStatus.UNKNOWN
+            return (WorkerExitStatus.EXITED, actor_id) if exited else present
+        return present if current else unknown
 
     @ray.method(concurrency_group="recover_rollout_engines")
     def recover_rollout_engines(self, model_name: str | None = None):
