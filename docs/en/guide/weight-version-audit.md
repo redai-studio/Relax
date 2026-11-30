@@ -47,6 +47,7 @@ Let V be the set of known versions among a sample's spans, token counts by **how
 | Consumption lag (oldest) `oldest_lag` | `current − min(V)` |
 | Consumption lag (newest) `newest_lag` | `current − max(V)` |
 | Token-weighted lag `token_weighted_lag` | `Σ((current − v_i) × len_i) / Σ len_i`, known-version spans only, `len_i` the effective token count |
+| Run-level token-weighted mean `token_weighted_lag_mean` | Sum every sample's numerator and denominator first, then divide: `Σ lag_token_sum / Σ lag_token_count`. The run is weighted by token, not by averaging the per-sample ratios |
 | Post-generation lag `post_generation_lag` | Equal to `newest_lag` (the aging after generation completed); reported separately from the generation span |
 | Effective tokens `effective_token_count` | Span tokens that fall inside the loss mask |
 | Missing rate (span) | Unknown-version spans / total spans |
@@ -57,7 +58,7 @@ Reading the numbers:
 
 - **Unknown versions stay explicit**: `null` (engine did not report) and non-numeric version strings are both unknown — never guessed as version 0 or the newest version. Lag means/medians/maxima cover **only samples with known versions**; missing data is quantified separately through the three missing rates.
 - **Only trained tokens count**: `--rollout-sample-filter-path` can zero a sample's loss mask while the sample still goes through GRPO group processing, and the train record keeps such rows. Token-weighted lag and token missing rate count only tokens inside the mask; otherwise a zeroed sample would dilute the lag with tokens training never used. Version-level metrics (`oldest_lag` / `newest_lag` / `generation_span`) still cover all known spans.
-- **Zero-effective samples are separate**: when a sample keeps no token (all-zero mask), its `token_weighted_lag` and `token_missing_rate` are `null`, it is counted in the summary's `zero_effective_sample_count`, and it does not enter the token-weighted mean.
+- **Zero-effective samples are separate**: when a sample keeps no token (all-zero mask), its `token_weighted_lag` and `token_missing_rate` are `null`, it is counted in the summary's `zero_effective_sample_count`, and it contributes no `lag_token_count`, so it does not move the token-weighted mean.
 - **Interpretation**: a large generation span means generation itself crossed several releases (e.g., multiple `update_weights` during tool waits); a large post-generation lag means the sample queued a long time after completion before consumption.
 - Detail-line token intervals are in response coordinates and compare directly against the training loss mask; `Sample.weight_version_spans` uses the same coordinates.
 

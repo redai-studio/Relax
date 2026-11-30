@@ -47,6 +47,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 | 消费滞后（oldest）`oldest_lag` | `current − min(V)` |
 | 消费滞后（newest）`newest_lag` | `current − max(V)` |
 | token 加权滞后 `token_weighted_lag` | `Σ((current − v_i) × len_i) / Σ len_i`，仅已知版本的 span，`len_i` 为有效 token 数 |
+| run 级 token 加权均值 `token_weighted_lag_mean` | 把所有样本的分子与分母分别求和后再相除：`Σ lag_token_sum / Σ lag_token_count`，即整次运行按 token 加权，而不是对每个样本的加权值再取算术平均 |
 | 等待滞后 `post_generation_lag` | 等于 `newest_lag`（生成完成后老化的部分），与生成期跨度分列呈现 |
 | 有效 token 数 `effective_token_count` | 所有 span 落在 loss mask 内的 token 数 |
 | 缺失率（span 级） | 未知版本 span 数 / 总 span 数 |
@@ -57,7 +58,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 
 - **未知版本显式呈现**：引擎未上报（`null`）或非数字版本字符串均按未知处理，绝不按版本 0 或最新版本猜测；lag 均值/中位数/最大值**只计入有已知版本的样本**，缺失不进分子分母，由三种缺失率单独量化。
 - **只统计实际参与训练的 token**：`--rollout-sample-filter-path` 可以把样本的 loss mask 清零但样本仍照常进入 GRPO 组处理，训练记录也保留这类行。token 加权滞后与 token 缺失率只按 mask 内的 token 计，否则被清零的样本会用从未训练的 token 稀释滞后；版本级指标（`oldest_lag` / `newest_lag` / `generation_span`）仍覆盖该样本全部已知 span。
-- **无有效 token 的样本单列**：若某样本的有效 token 数为 0（全零 mask），其 `token_weighted_lag` 与 `token_missing_rate` 为 `null`，并计入汇总的 `zero_effective_sample_count`，不参与 token 加权均值。
+- **无有效 token 的样本单列**：若某样本的有效 token 数为 0（全零 mask），其 `token_weighted_lag` 与 `token_missing_rate` 为 `null`，并计入汇总的 `zero_effective_sample_count`，不贡献 `lag_token_count`，因此也不影响 token 加权均值。
 - **读法**：生成期跨度大说明生成过程跨越了多次发布（如工具等待期间被多次 update_weights 超过）；等待滞后大说明样本在生成完成后排队过久才被消费。
 - 明细行的 token 区间是 response 坐标，可直接与训练 loss mask 对照；`Sample.weight_version_spans` 使用同一坐标系。
 

@@ -122,6 +122,8 @@ class TestRunSummary:
                 "oldest_lag": 6,
                 "newest_lag": 4,
                 "token_weighted_lag": 5.0,
+                "lag_token_sum": 20.0,
+                "lag_token_count": 4,
                 "generation_span": 2,
                 "known_token_count": 4,
                 "unknown_token_count": 0,
@@ -133,6 +135,8 @@ class TestRunSummary:
                 "oldest_lag": None,
                 "newest_lag": None,
                 "token_weighted_lag": None,
+                "lag_token_sum": None,
+                "lag_token_count": 0,
                 "generation_span": 2,
                 "known_token_count": 4,
                 "unknown_token_count": 0,
@@ -144,6 +148,8 @@ class TestRunSummary:
                 "oldest_lag": None,
                 "newest_lag": None,
                 "token_weighted_lag": None,
+                "lag_token_sum": None,
+                "lag_token_count": 0,
                 "generation_span": None,
                 "known_token_count": 0,
                 "unknown_token_count": 3,
@@ -171,6 +177,8 @@ class TestRunSummary:
                 "oldest_lag": 2,
                 "newest_lag": 2,
                 "token_weighted_lag": None,
+                "lag_token_sum": None,
+                "lag_token_count": 0,
                 "generation_span": 0,
                 "known_token_count": 0,
                 "unknown_token_count": 0,
@@ -192,6 +200,8 @@ class TestRunSummary:
                 "oldest_lag": None,
                 "newest_lag": None,
                 "token_weighted_lag": None,
+                "lag_token_sum": None,
+                "lag_token_count": 0,
                 "generation_span": None,
                 "known_token_count": 0,
                 "unknown_token_count": 0,
@@ -211,6 +221,8 @@ class TestRunSummary:
                 "oldest_lag": 1,
                 "newest_lag": 1,
                 "token_weighted_lag": 1.0,
+                "lag_token_sum": 1.0,
+                "lag_token_count": 1,
                 "generation_span": 0,
                 "known_token_count": 1,
                 "unknown_token_count": 0,
@@ -222,6 +234,8 @@ class TestRunSummary:
                 "oldest_lag": 3,
                 "newest_lag": 2,
                 "token_weighted_lag": 2.5,
+                "lag_token_sum": 5.0,
+                "lag_token_count": 2,
                 "generation_span": 1,
                 "known_token_count": 2,
                 "unknown_token_count": 0,
@@ -233,6 +247,8 @@ class TestRunSummary:
                 "oldest_lag": 10,
                 "newest_lag": 5,
                 "token_weighted_lag": 8.0,
+                "lag_token_sum": 24.0,
+                "lag_token_count": 3,
                 "generation_span": 4,
                 "known_token_count": 3,
                 "unknown_token_count": 0,
@@ -246,6 +262,19 @@ class TestRunSummary:
         assert summary["oldest_lag_max"] == 10
         assert summary["newest_lag_median"] == 2
         assert summary["newest_lag_max"] == 5
+
+    def test_token_weighted_mean_weights_by_token_not_by_sample(self):
+        # One 1-token sample aged 10 and one 99-token sample aged 0. Averaging
+        # the per-sample ratios would weigh the two samples equally and report
+        # 5.0; the token-level mean is (10*1 + 0*99) / 100.
+        rows = [
+            compute_sample_stats([_span("0", 0, 1)], consumed_weight_version="10"),
+            compute_sample_stats([_span("10", 0, 99)], consumed_weight_version="10"),
+        ]
+        summary = compute_run_summary(rows)
+        assert [row["token_weighted_lag"] for row in rows] == [10.0, 0.0]
+        assert summary["token_weighted_lag_mean"] == pytest.approx(0.1)
+        assert summary["lag_sample_count"] == 2
 
 
 def _write_jsonl(path, rows):

@@ -139,13 +139,18 @@ def compute_sample_stats(
         # Zero-effective known spans (fully masked out, or token_start ==
         # token_end) leave nothing to weight: undefined, reported as None
         # rather than a division crash.
-        stats["token_weighted_lag"] = (
-            sum((current - version) * tokens for version, _, tokens in known) / known_tokens if known_tokens else None
-        )
+        lag_token_sum = sum((current - version) * tokens for version, _, tokens in known)
+        stats["lag_token_sum"] = lag_token_sum
+        stats["lag_token_count"] = known_tokens
+        stats["token_weighted_lag"] = lag_token_sum / known_tokens if known_tokens else None
     else:
         stats["oldest_lag"] = None
         stats["newest_lag"] = None
         stats["post_generation_lag"] = None
+        # The numerator and its denominator travel with the lag so a run-level
+        # mean can weight by tokens instead of by sample.
+        stats["lag_token_sum"] = None
+        stats["lag_token_count"] = 0
         stats["token_weighted_lag"] = None
     return stats
 
@@ -175,10 +180,14 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     ``sample_count`` counts the rows handed in, which the CLI restricts to
     samples training actually consumed. Samples that carry spans but whose loss
     mask keeps no token are counted separately in
-    ``zero_effective_sample_count`` and excluded from the token-weighted lag
-    mean, whose denominator is ``effective_token_count``. A row with no spans
-    at all (an export predating span capture) is not zero-effective — it is
-    simply unmeasured.
+    ``zero_effective_sample_count`` and contribute no lag tokens. A row with no
+    spans at all (an export predating span capture) is not zero-effective — it
+    is simply unmeasured.
+
+    ``token_weighted_lag_mean`` aggregates the per-sample numerators and
+    denominators (``lag_token_sum`` / ``lag_token_count``) rather than averaging
+    the per-sample ratios, so it is a token-level mean over the whole run: a
+    1-token sample cannot weigh as much as a 99-token one.
     """
 
     def values(key: str) -> list[Any]:
@@ -190,6 +199,8 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     unknown_spans = sum(row.get("unknown_spans", 0) for row in rows)
     known_tokens = sum(row.get("known_token_count", 0) for row in rows)
     unknown_tokens = sum(row.get("unknown_token_count", 0) for row in rows)
+    lag_token_sum = sum(row.get("lag_token_sum") or 0 for row in rows)
+    lag_token_count = sum(row.get("lag_token_count", 0) for row in rows)
     all_unknown = [
         row for row in rows if row.get("spans_count", 0) > 0 and row.get("unknown_spans", 0) == row.get("spans_count")
     ]
@@ -206,7 +217,7 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "newest_lag_mean": _mean(newest_lags),
         "newest_lag_median": _median(newest_lags),
         "newest_lag_max": max(newest_lags) if newest_lags else None,
-        "token_weighted_lag_mean": _mean(values("token_weighted_lag")),
+        "token_weighted_lag_mean": lag_token_sum / lag_token_count if lag_token_count else None,
         "generation_span_mean": _mean(values("generation_span")),
         "effective_token_count": tokens_total,
         "zero_effective_sample_count": len(zero_effective),
