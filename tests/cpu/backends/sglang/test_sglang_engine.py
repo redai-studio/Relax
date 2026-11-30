@@ -12,7 +12,7 @@ import pytest
 pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
 
 
-def test_engine_retires_matching_exited_server(sglang_engine_module, monkeypatch):
+def test_engine_confirms_exit_without_unregistering(sglang_engine_module, monkeypatch):
     engine = object.__new__(sglang_engine_module.SGLangEngine)
     engine.args = SimpleNamespace(rollout_external=False)
     engine.node_rank, engine.server_host, engine.server_port = 0, "worker", 8000
@@ -20,12 +20,12 @@ def test_engine_retires_matching_exited_server(sglang_engine_module, monkeypatch
     unregister = Mock(return_value=True)
     monkeypatch.setattr(engine, "unregister_from_router", unregister)
 
-    assert not engine.retire_exited_server("http://worker:8000")
+    assert not engine.generation_server_has_exited("http://worker:8000")
     engine.process.exitcode = 1
-    assert not engine.retire_exited_server("http://replacement:8000")
+    assert not engine.generation_server_has_exited("http://replacement:8000")
     unregister.assert_not_called()
-    assert engine.retire_exited_server("http://worker:8000")
-    unregister.assert_called_once()
+    assert engine.generation_server_has_exited("http://worker:8000")
+    unregister.assert_not_called()
 
 
 @pytest.mark.parametrize("node_rank", [0, 1])

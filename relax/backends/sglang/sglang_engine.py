@@ -21,7 +21,7 @@ import requests
 import sglang_router
 from packaging.version import parse
 from requests.exceptions import ConnectionError as RequestsConnectionError
-from requests.exceptions import ConnectTimeout
+from requests.exceptions import ConnectTimeout, RequestException
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
 from urllib3.exceptions import MaxRetryError, NewConnectionError
@@ -1199,12 +1199,15 @@ class SGLangEngine(RayActor):
             return None
         return f"http://{self.server_host}:{self.server_port}"
 
-    def retire_exited_server(self, url: str) -> bool:
-        """Stop routing to this managed generation after its server exits."""
+    def generation_server_has_exited(self, url: str) -> bool:
+        """Check the owned process without changing its Router registration."""
         process = getattr(self, "process", None)
-        if self.args.rollout_external or self.get_url() != url or process is None or process.exitcode is None:
-            return False
-        return self.unregister_from_router(timeout=1.0)
+        return (
+            not self.args.rollout_external
+            and self.get_url() == url
+            and process is not None
+            and process.exitcode is not None
+        )
 
     def get_pd_router_worker_spec(self) -> dict | None:
         """Describe a healthy node-0 engine for managed static PD startup."""
@@ -1287,6 +1290,57 @@ class SGLangEngine(RayActor):
             pass
         return {"pid": os.getpid(), "node_id": node_id}
 
+    def _checks_scaled_out_router_registration(self) -> bool:
+        return (
+            getattr(self, "_is_scaled_out", False)
+            and self.worker_type == "regular"
+            and not getattr(self.args, "router_dp_aware", False)
+            and parse(sglang_router.__version__) >= parse("0.3.0")
+        )
+
+    def _wait_for_scaled_out_router_registration(self, worker_url: str, deadline: float) -> None:
+        router_url = f"http://{self.router_ip}:{self.router_port}/workers"
+        actor_id = ray.get_runtime_context().get_actor_id()
+        while (remaining := deadline - time.monotonic()) > 0:
+            worker_id = self._router_worker_id
+            try:
+                if worker_id is None:
+                    response = requests.get(router_url, timeout=min(remaining, 3.0))
+                    response.raise_for_status()
+                    workers = response.json()["workers"]
+                else:
+                    response = requests.get(f"{router_url}/{quote(worker_id, safe='')}", timeout=min(remaining, 3.0))
+                    response.raise_for_status()
+                    workers = [response.json()]
+                for worker in workers:
+                    if worker.get("url") != worker_url:
+                        continue
+                    if (
+                        worker.get("metadata", {}).get("relax_actor_id") == actor_id
+                        and worker.get("is_healthy") is True
+                        and worker.get("id")
+                        and (worker_id is None or worker["id"] == worker_id)
+                    ):
+                        self._router_worker_id = worker["id"]
+                        return
+                    job = worker.get("job_status") or {}
+                    if (
+                        worker_id is not None
+                        and worker.get("id") == worker_id
+                        and worker.get("worker_type") == "unknown"
+                        and job.get("job_type") == "AddWorker"
+                        and job.get("worker_url") == worker_url
+                        and job.get("status") == "failed"
+                        and (job.get("message") or "").startswith("Workflow failed at step ")
+                    ):
+                        self._router_registration_pending = False
+                        self._router_worker_id = None
+                        raise RuntimeError(job["message"])
+            except requests.RequestException:
+                pass
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+        raise TimeoutError("Scaled-out SGLang worker did not become ready in the Router")
+
     def register_to_router(self, bootstrap_port: int | None = None, strict: bool = True) -> bool:
         required = getattr(self, "_require_router_registration", False)
         if self.node_rank != 0:
@@ -1297,15 +1351,26 @@ class SGLangEngine(RayActor):
             return False
 
         worker_url = f"http://{self.server_host}:{self.server_port}"
+        scaled_out = self._checks_scaled_out_router_registration()
+        confirm_registration = required or scaled_out
+        # Leave time for the manager's 30-second registration RPC budget.
+        deadline = time.monotonic() + 25.0 if scaled_out else None
+
+        def wait_for_registration() -> None:
+            if deadline is not None:
+                self._wait_for_scaled_out_router_registration(worker_url, deadline)
+            else:
+                self._wait_for_registered_pd_worker()
+            self._router_registration_pending = False
+
         try:
-            if required and (
+            if confirm_registration and (
                 getattr(self, "_router_registration_pending", False)
                 or (self._router_worker_id is not None and not self._router_unregister_submitted)
             ):
                 # A POST may be accepted before health registration completes.
                 # Retry its readiness check, not the mutation that creates a worker.
-                self._wait_for_registered_pd_worker()
-                self._router_registration_pending = False
+                wait_for_registration()
                 return True
             if required and self.worker_type == "prefill" and bootstrap_port is None:
                 bootstrap_port = self._router_bootstrap_port
@@ -1319,7 +1384,7 @@ class SGLangEngine(RayActor):
                 payload["labels"] = {"relax_actor_id": ray.get_runtime_context().get_actor_id()}
             if self.worker_type == "prefill" and bootstrap_port is not None:
                 payload["bootstrap_port"] = bootstrap_port
-            if required:
+            if confirm_registration:
                 # The router may accept the worker before its HTTP response
                 # is lost. Reconcile that mutation instead of posting twice.
                 self._router_registration_pending = True
@@ -1328,13 +1393,18 @@ class SGLangEngine(RayActor):
                 response = requests.post(
                     f"http://{self.router_ip}:{self.router_port}/workers",
                     json=payload,
-                    timeout=30,
+                    timeout=25 if scaled_out else 30,
                 )
-            except ConnectTimeout:
-                if required:
-                    self._router_registration_pending = False
-                raise
-            if required and response.status_code >= 400:
+            except RequestException as error:
+                if isinstance(error, RequestsConnectionError) and _router_connection_not_established(error):
+                    if confirm_registration:
+                        self._router_registration_pending = False
+                    raise
+                if not scaled_out:
+                    raise
+                wait_for_registration()
+                return True
+            if confirm_registration and response.status_code >= 400:
                 # Client rejections and the router's queue errors prove
                 # that no registration was submitted. A gateway timeout
                 # or an unrecognized server error can still hide acceptance.
@@ -1342,6 +1412,9 @@ class SGLangEngine(RayActor):
                     400 <= response.status_code < 500 and response.status_code != 408
                 ) or _router_rejected_worker_mutation(response):
                     self._router_registration_pending = False
+                elif scaled_out:
+                    wait_for_registration()
+                    return True
             response.raise_for_status()
             self._router_worker_id = None
             try:
@@ -1366,10 +1439,8 @@ class SGLangEngine(RayActor):
             if self._router_worker_id is None:
                 logger.warning(f"Router did not return a worker_id while registering engine {worker_url}.")
             self._router_unregister_submitted = False
-            if required:
-                self._router_registration_pending = True
-                self._wait_for_registered_pd_worker()
-                self._router_registration_pending = False
+            if confirm_registration:
+                wait_for_registration()
             logger.info(f"Registered engine {worker_url} to router {self.router_ip}:{self.router_port}")
             return True
         except Exception as e:
@@ -1411,9 +1482,8 @@ class SGLangEngine(RayActor):
             timeout=min(timeout, 3.0),
         )
         if response.status_code == 404:
-            # Before DELETE, an absent row can still be a pending registration.
-            # After acceptance, the caller will also check that the URL is gone.
-            return self._router_unregister_submitted is True
+            # The caller will also check that the URL is no longer routed.
+            return True
         response.raise_for_status()
         worker = response.json()
         if (
@@ -1445,11 +1515,9 @@ class SGLangEngine(RayActor):
             if (
                 async_removal
                 and wait_for_removal
-                and self._router_unregister_submitted is not None
+                and self._router_unregister_submitted is True
                 and self._router_worker_id is not None
-                and getattr(self, "_is_scaled_out", False)
-                and self.worker_type == "regular"
-                and not getattr(self.args, "router_dp_aware", False)
+                and self._checks_scaled_out_router_registration()
                 and not self._reconcile_scale_in_router_removal(self._router_worker_id, worker_url, timeout)
             ):
                 return False

@@ -2,10 +2,20 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 from relax.utils.misc import load_function
 from relax.utils.types import Sample
+
+
+class WorkerExitStatus(str, Enum):
+    """Result of checking the worker currently assigned to a Router URL."""
+
+    EXITED = "exited"
+    PRESENT = "present"
+    ABSENT = "absent"
+    UNKNOWN = "unknown"
 
 
 class DatasetStateMismatchError(ValueError):

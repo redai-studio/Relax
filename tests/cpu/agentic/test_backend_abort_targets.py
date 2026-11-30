@@ -144,10 +144,10 @@ async def test_abort_retires_only_confirmed_exited_worker(monkeypatch, exited):
 
     async def retire(router_url, worker_url):
         retirements.append((router_url, worker_url))
-        return exited
+        return runtime.WorkerExitStatus.EXITED if exited else runtime.WorkerExitStatus.PRESENT
 
     async def get_rollout_manager():
-        return SimpleNamespace(retire_exited_agentic_worker=SimpleNamespace(remote=retire))
+        return SimpleNamespace(agentic_worker_exit_status=SimpleNamespace(remote=retire))
 
     def handle(request):
         if request.url.path == "/workers":
@@ -190,7 +190,7 @@ async def test_abort_retains_retired_target_until_final_abort(monkeypatch, repla
         nonlocal retired
         assert url == "http://stopped:8000"
         retired = True
-        return True
+        return runtime.WorkerExitStatus.EXITED
 
     def handle(request):
         nonlocal discoveries
@@ -207,7 +207,7 @@ async def test_abort_retains_retired_target_until_final_abort(monkeypatch, repla
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         backend = adapter(client)
-        monkeypatch.setattr(backend, "_retire_exited_worker", retire)
+        monkeypatch.setattr(backend, "_worker_exit_status", retire)
         await backend.abort_request("request", retain_request=True)
         assert retired
         posts.clear()

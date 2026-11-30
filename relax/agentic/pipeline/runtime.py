@@ -40,6 +40,7 @@ from relax.agentic.session.state import check_messages
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import post_generation_request
 from relax.engine.rollout import on_policy_distillation as opd
+from relax.engine.rollout.base_types import WorkerExitStatus
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.async_utils import finish_before_cancellation
 from relax.utils.http_utils import (
@@ -557,6 +558,7 @@ class _BackendAttempt:
     wire_id: str
     targets: set[str]
     send_done: asyncio.Event = field(default_factory=asyncio.Event)
+    exited_targets: set[str] = field(default_factory=set)
 
 
 class SGLangBackendAdapter:
@@ -745,12 +747,33 @@ class SGLangBackendAdapter:
                 raise RuntimeError("Cannot confirm backend abort without any worker targets")
 
         async def abort(url: str, *, final: bool) -> None:
-            async def retire() -> bool:
-                return await self._retire_exited_worker(url)
+            exit_confirmed = False
+
+            async def confirm_exit() -> bool:
+                nonlocal exit_confirmed
+                status = await self._worker_exit_status(url)
+                if status is WorkerExitStatus.EXITED:
+                    attempt.exited_targets.add(url)
+                    exit_confirmed = True
+                elif status is WorkerExitStatus.PRESENT:
+                    attempt.exited_targets.discard(url)
+                elif status is WorkerExitStatus.ABSENT and url in attempt.exited_targets:
+                    # A prior exit belongs to this attempt. If the actor is
+                    # no longer tracked, also rule out an active Router entry.
+                    try:
+                        exit_confirmed = url not in await self._worker_urls()
+                    except Exception:
+                        pass
+                return exit_confirmed
 
             await post(
-                f"{url}/abort_request", {"rid": attempt.wire_id}, client=self._managed_http, on_connect_error=retire
+                f"{url}/abort_request",
+                {"rid": attempt.wire_id},
+                client=self._managed_http,
+                on_connect_error=confirm_exit,
             )
+            if not exit_confirmed or final:
+                attempt.exited_targets.discard(url)
             if final:
                 targets.discard(url)
 
@@ -776,9 +799,9 @@ class SGLangBackendAdapter:
             except asyncio.TimeoutError:
                 pass
 
-    async def _retire_exited_worker(self, url: str) -> bool:
+    async def _worker_exit_status(self, url: str) -> WorkerExitStatus:
         if getattr(self._args, "rollout_external", False):
-            return False
+            return WorkerExitStatus.UNKNOWN
 
         def lookup_handle() -> Any:
             from ray import serve
@@ -797,12 +820,12 @@ class SGLangBackendAdapter:
                 lookup = self._rollout_handle_lookup = asyncio.create_task(asyncio.to_thread(lookup_handle))
             rollout = await asyncio.shield(lookup)
             if rollout is None:
-                return False
+                return WorkerExitStatus.UNKNOWN
             manager = await rollout.get_rollout_manager.remote()
-            return await manager.retire_exited_agentic_worker.remote(self._router_url, url)
+            return await manager.agentic_worker_exit_status.remote(self._router_url, url)
         except Exception:
-            logger.debug("Failed to confirm retirement of SGLang worker %s", url, exc_info=True)
-            return False
+            logger.debug("Failed to confirm exit of SGLang worker %s", url, exc_info=True)
+            return WorkerExitStatus.UNKNOWN
 
     async def close_session(self, session_id: str, *, timeout_s: float) -> bool:
         """Release one terminal Session from every engine radix cache."""

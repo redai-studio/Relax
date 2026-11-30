@@ -104,24 +104,109 @@ def engine_rows(result, model_name="actor", group_index=0):
 
 
 @pytest.mark.asyncio
-async def test_retire_exited_worker_fences_replacement_at_the_same_url():
+async def test_worker_exit_status_fences_replacement_at_the_same_url():
     engine, replacement = make_engine(), make_engine()
     manager, group = make_manager([engine], [InitResult()])
     manager.args.rollout_external = False
     router_url, worker_url = "http://127.0.0.1:3000", "http://worker:8000"
     group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
 
-    async def replace_during_retirement(_url):
+    async def replace_during_exit_check(_url):
         group.all_engines[0] = replacement
         group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
         return True
 
-    engine.retire_exited_server.remote = AsyncMock(side_effect=replace_during_retirement)
-    replacement.retire_exited_server.remote = AsyncMock(return_value=False)
-    assert not await manager.retire_exited_agentic_worker(router_url, worker_url)
-    engine.retire_exited_server.remote.assert_awaited_once_with(worker_url)
-    assert not await manager.retire_exited_agentic_worker(router_url, worker_url)
-    replacement.retire_exited_server.remote.assert_awaited_once_with(worker_url)
+    engine.generation_server_has_exited.remote = AsyncMock(side_effect=replace_during_exit_check)
+    replacement.generation_server_has_exited.remote = AsyncMock(return_value=False)
+    assert await manager.agentic_worker_exit_status(router_url, worker_url) is rollout.WorkerExitStatus.PRESENT
+    engine.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
+    assert await manager.agentic_worker_exit_status(router_url, worker_url) is rollout.WorkerExitStatus.PRESENT
+    replacement.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["empty-slot", "removed-group", "replacement", "still-routed", "replacement-removed", "replacement-unreachable"],
+)
+async def test_pause_and_final_abort_follow_the_current_engine_generation(monkeypatch, change):
+    import httpx
+    from ray import serve
+
+    from relax.agentic.pipeline.runtime import SGLangBackendAdapter, _BackendAttempt
+
+    engine, replacement = make_engine(), make_engine()
+    manager, group = make_manager([engine], [InitResult()])
+    manager.args.rollout_external = False
+    worker_url = "http://old:8000"
+    group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
+    engine.generation_server_has_exited.remote = AsyncMock(return_value=True)
+    replacement.generation_server_has_exited.remote = AsyncMock(return_value=False)
+
+    async def manager_handle():
+        return SimpleNamespace(agentic_worker_exit_status=SimpleNamespace(remote=manager.agentic_worker_exit_status))
+
+    monkeypatch.setattr(
+        serve,
+        "get_app_handle",
+        lambda _: SimpleNamespace(get_rollout_manager=SimpleNamespace(remote=manager_handle)),
+    )
+    backend = object.__new__(SGLangBackendAdapter)
+    backend._args = SimpleNamespace(sglang_router_ip="127.0.0.1", sglang_router_port=3000)
+    backend._rollout_handle_lookup = None
+    attempt = _BackendAttempt("wire-rid", set())
+    backend._requests = {"request": attempt}
+    phase = "pause"
+    acknowledgements = []
+
+    def handle(request):
+        if request.url.path == "/workers":
+            urls = ["http://live:8000"]
+            if phase == "pause" or change == "still-routed":
+                urls.append(worker_url)
+            return httpx.Response(200, json={"workers": [{"url": url} for url in urls]})
+        if request.url.host == "old" and phase != "replacement":
+            raise httpx.ConnectError("connection refused", request=request)
+        acknowledgements.append((request.url.host, json.loads(request.content)["rid"]))
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as backend._managed_http:
+        await backend.abort_request("request", retain_request=True)
+        engine.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
+        if change in {"replacement", "replacement-removed"}:
+            phase = "replacement"
+            group.all_engines[0] = replacement
+            group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
+            if change == "replacement-removed":
+                await backend.abort_request("request", retain_request=True)
+                assert ("old", "wire-rid") in acknowledgements
+                phase = "final"
+                manager.server.engine_groups.clear()
+        else:
+            phase = "final"
+            group.all_engines[0] = None
+            if change == "removed-group":
+                manager.server.engine_groups.clear()
+            elif change == "replacement-unreachable":
+                _, new_group = make_manager([replacement], [InitResult()])
+                new_group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
+                manager.server.engine_groups.append(new_group)
+
+        acknowledgements.clear()
+        attempt.send_done.set()
+        if change in {"still-routed", "replacement-removed", "replacement-unreachable"}:
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(backend.abort_request("request"), timeout=0.5)
+        else:
+            await asyncio.wait_for(backend.abort_request("request"), timeout=2)
+            await backend.abort_request("request")
+
+    expected = [("live", "wire-rid")]
+    if change == "replacement":
+        expected.append(("old", "wire-rid"))
+    assert acknowledgements == expected
+    if change == "replacement-unreachable":
+        replacement.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
 
 
 def test_get_engines_info_never_submits_getters_while_init_pending(zero_wait_get):
