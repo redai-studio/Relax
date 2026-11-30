@@ -50,6 +50,7 @@ from relax.utils.http_utils import (
     is_router_no_available_workers,
     post,
     router_routing_policies,
+    router_worker_base_url,
     router_worker_base_urls,
 )
 from relax.utils.logging_utils import get_logger
@@ -751,20 +752,27 @@ class SGLangBackendAdapter:
 
             async def confirm_exit() -> bool:
                 nonlocal exit_confirmed
-                previous_actor = attempt.exited_targets.get(url)
-                status, actor_id = await self._worker_exit_status(url, previous_actor)
+                status, actor_id = await self._worker_exit_status(url)
+                if status is WorkerExitStatus.PRESENT:
+                    attempt.exited_targets.pop(url, None)
                 if status is WorkerExitStatus.EXITED and actor_id is not None:
                     attempt.exited_targets[url] = actor_id
-                    exit_confirmed = True
-                elif status is WorkerExitStatus.PRESENT:
-                    attempt.exited_targets.pop(url, None)
-                elif status is WorkerExitStatus.ABSENT and previous_actor is not None:
-                    # A prior exit belongs to this attempt. If the actor is
-                    # no longer tracked, also rule out an active Router entry.
-                    try:
-                        exit_confirmed = url not in await self._worker_urls()
-                    except Exception:
-                        pass
+                if status not in (WorkerExitStatus.EXITED, WorkerExitStatus.ABSENT):
+                    return False
+                confirmed_actor = attempt.exited_targets.get(url)
+                if confirmed_actor is None:
+                    return False
+                try:
+                    response = await get(f"{self._router_url}/workers", client=self._managed_http)
+                    # A replacement may be routed before its group is published.
+                    workers = response["workers"]
+                    exit_confirmed = isinstance(workers, list) and all(
+                        router_worker_base_url(worker["url"]) != url
+                        or worker.get("metadata", {}).get("relax_actor_id") == confirmed_actor
+                        for worker in workers
+                    )
+                except Exception:
+                    return False
                 return exit_confirmed
 
             await post(
@@ -800,7 +808,7 @@ class SGLangBackendAdapter:
             except asyncio.TimeoutError:
                 pass
 
-    async def _worker_exit_status(self, url: str, previous_actor: str | None) -> tuple[WorkerExitStatus, str | None]:
+    async def _worker_exit_status(self, url: str) -> tuple[WorkerExitStatus, str | None]:
         if getattr(self._args, "rollout_external", False):
             return WorkerExitStatus.UNKNOWN, None
 
@@ -823,7 +831,7 @@ class SGLangBackendAdapter:
             if rollout is None:
                 return WorkerExitStatus.UNKNOWN, None
             manager = await rollout.get_rollout_manager.remote()
-            return await manager.agentic_worker_exit_status.remote(self._router_url, url, previous_actor)
+            return await manager.agentic_worker_exit_status.remote(self._router_url, url)
         except Exception:
             logger.debug("Failed to confirm exit of SGLang worker %s", url, exc_info=True)
             return WorkerExitStatus.UNKNOWN, None

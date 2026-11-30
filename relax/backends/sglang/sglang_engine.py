@@ -1293,10 +1293,10 @@ class SGLangEngine(RayActor):
                 "url": worker_url,
                 "worker_type": self.worker_type,
             }
-            if (required or getattr(self, "_is_scaled_out", False)) and parse(sglang_router.__version__) >= parse(
-                "0.3.0"
-            ):
-                payload["labels"] = {"relax_actor_id": ray.get_runtime_context().get_actor_id()}
+            if parse(sglang_router.__version__) >= parse("0.3.0"):
+                actor_id = ray.get_runtime_context().get_actor_id()
+                if actor_id is not None:
+                    payload["labels"] = {"relax_actor_id": actor_id}
             if self.worker_type == "prefill" and bootstrap_port is not None:
                 payload["bootstrap_port"] = bootstrap_port
             if required:

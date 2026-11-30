@@ -135,6 +135,8 @@ async def test_worker_exit_status_fences_replacement_at_the_same_url():
         "unowned-still-routed",
         "replacement-removed",
         "replacement-unreachable",
+        "router-first-replacement",
+        "failed-before-registration",
     ],
 )
 async def test_pause_and_final_abort_follow_the_current_engine_generation(monkeypatch, change):
@@ -174,15 +176,24 @@ async def test_pause_and_final_abort_follow_the_current_engine_generation(monkey
     backend._requests = {"request": attempt}
     phase = "pause"
     acknowledgements = []
+    replacement_posts = 0
 
     def handle(request):
+        nonlocal replacement_posts
         if request.url.path == "/workers":
-            urls = ["http://live:8000"]
-            if phase == "pause" or change in {"still-routed", "unowned-still-routed"}:
-                urls.append(worker_url)
-            return httpx.Response(200, json={"workers": [{"url": url} for url in urls]})
+            workers = [{"url": "http://live:8000"}]
+            if phase == "pause" or change == "still-routed":
+                workers.append({"url": worker_url, "metadata": {"relax_actor_id": "original-actor"}})
+            elif change == "router-first-replacement":
+                workers.append({"url": worker_url, "metadata": {"relax_actor_id": "replacement-actor"}})
+            elif change == "unowned-still-routed":
+                workers.append({"url": worker_url})
+            return httpx.Response(200, json={"workers": workers})
         if request.url.host == "old" and phase != "replacement":
-            raise httpx.ConnectError("connection refused", request=request)
+            if phase == "final" and change == "router-first-replacement":
+                replacement_posts += 1
+            if replacement_posts < 2:
+                raise httpx.ConnectError("connection refused", request=request)
         acknowledgements.append((request.url.host, json.loads(request.content)["rid"]))
         return httpx.Response(200, json={})
 
@@ -203,6 +214,8 @@ async def test_pause_and_final_abort_follow_the_current_engine_generation(monkey
             group.all_engines[0] = None
             if change in {"removed-group", "unowned-still-routed"}:
                 manager.server.engine_groups.clear()
+            elif change == "failed-before-registration":
+                group.engine_init_records[0] = record_for("replacement-actor")
             elif change == "replacement-unreachable":
                 _, new_group = make_manager([replacement], [InitResult()])
                 new_group.engine_init_records[0] = record_for("replacement-actor")
@@ -218,7 +231,7 @@ async def test_pause_and_final_abort_follow_the_current_engine_generation(monkey
             await backend.abort_request("request")
 
     expected = [("live", "wire-rid")]
-    if change == "replacement":
+    if change in {"replacement", "router-first-replacement"}:
         expected.append(("old", "wire-rid"))
     assert acknowledgements == expected
     if change == "replacement-unreachable":

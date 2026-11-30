@@ -142,7 +142,7 @@ async def test_abort_retires_only_confirmed_exited_worker(monkeypatch, exited):
     calls = []
     retirements = []
 
-    async def retire(router_url, worker_url, _previous_actor):
+    async def retire(router_url, worker_url):
         retirements.append((router_url, worker_url))
         return (runtime.WorkerExitStatus.EXITED, "actor") if exited else (runtime.WorkerExitStatus.PRESENT, None)
 
@@ -152,7 +152,13 @@ async def test_abort_retires_only_confirmed_exited_worker(monkeypatch, exited):
     def handle(request):
         if request.url.path == "/workers":
             return httpx.Response(
-                200, json={"workers": [{"url": "http://live:8000@0"}, {"url": "http://stopped:8000@1"}]}
+                200,
+                json={
+                    "workers": [
+                        {"url": "http://live:8000@0"},
+                        {"url": "http://stopped:8000@1", "metadata": {"relax_actor_id": "actor"}},
+                    ]
+                },
             )
         calls.append(request.url.host)
         if request.url.host == "stopped":
@@ -184,21 +190,18 @@ async def test_abort_retires_only_confirmed_exited_worker(monkeypatch, exited):
 async def test_abort_retains_retired_target_until_final_abort(monkeypatch, replacement):
     retired = False
     posts = []
-    discoveries = 0
 
-    async def retire(url, _previous_actor):
+    async def retire(url):
         nonlocal retired
         assert url == "http://stopped:8000"
         retired = True
         return runtime.WorkerExitStatus.EXITED, "actor"
 
     def handle(request):
-        nonlocal discoveries
         if request.url.path == "/workers":
-            discoveries += 1
             workers = [{"url": "http://live:8000"}] if replacement else []
             if not retired:
-                workers.append({"url": "http://stopped:8000"})
+                workers.append({"url": "http://stopped:8000", "metadata": {"relax_actor_id": "actor"}})
             return httpx.Response(200, json={"workers": workers})
         posts.append((request.url.host, json.loads(request.content)["rid"]))
         if request.url.host == "stopped" and not (retired and replacement):
@@ -217,7 +220,6 @@ async def test_abort_retains_retired_target_until_final_abort(monkeypatch, repla
 
     hosts = ["live", "stopped"] if replacement else ["stopped"]
     assert posts == [(host, "relax-agentic-r3-mm-exact-wire-id") for host in hosts]
-    assert discoveries == 1
 
 
 @pytest.mark.asyncio

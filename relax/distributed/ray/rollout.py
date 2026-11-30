@@ -1898,10 +1898,9 @@ class RolloutManager(ReloadableMixin):
         return self.status
 
     async def agentic_worker_exit_status(
-        self, router_url: str, worker_url: str, previous_actor: str | None = None
+        self, router_url: str, worker_url: str
     ) -> tuple[WorkerExitStatus, str | None]:
-        """Check the current owner, or validate prior exit proof against its
-        empty slot."""
+        """Check the current owner without mutating the Router."""
         server = self.server
         unknown = (WorkerExitStatus.UNKNOWN, None)
         present = (WorkerExitStatus.PRESENT, None)
@@ -1912,31 +1911,25 @@ class RolloutManager(ReloadableMixin):
         ):
             return unknown
 
-        def matching_slots() -> tuple[list, bool]:
+        def matching_owners() -> tuple[list, bool]:
             matches = []
             complete = True
             for group in tuple(server.engine_groups):
-                for slot, engine in enumerate(group.all_engines):
-                    if slot % group.nodes_per_engine:
+                for index, engine in enumerate(group.engines):
+                    if engine is None:
                         continue
+                    slot = index * group.nodes_per_engine
                     record = group.engine_init_records.get(slot)
-                    if record is not None and record.router_url == worker_url:
-                        matches.append((group, slot, record, engine))
-                    elif engine is not None and (record is None or record.router_url is None):
+                    if record is None or record.router_url is None:
                         complete = False
+                    elif record.router_url == worker_url:
+                        matches.append((group, slot, record, engine))
             return matches, complete
 
-        slots, complete = matching_slots()
+        live, complete = matching_owners()
         if not complete or self.server is not server:
             return unknown
-        live = [match for match in slots if match[3] is not None]
         if not live:
-            if previous_actor is not None and slots:
-                if len(slots) == 1:
-                    _, _, record, _ = slots[0]
-                    if record.router_cleanup is not None and record.router_cleanup.actor_id == previous_actor:
-                        return WorkerExitStatus.EXITED, previous_actor
-                return present
             return WorkerExitStatus.ABSENT, None
         if len(live) != 1:
             return present
@@ -1953,14 +1946,11 @@ class RolloutManager(ReloadableMixin):
             exited = await asyncio.wait_for(engine.generation_server_has_exited.remote(worker_url), timeout=0.5)
         except (asyncio.TimeoutError, ray.exceptions.RayError):
             return unknown
-        current, complete = matching_slots()
+        current, complete = matching_owners()
         if self.server is not server or not complete:
             return unknown
-        if any(
-            owner_group is group and owner_slot == slot and owner_record is record
-            for owner_group, owner_slot, owner_record, _ in current
-        ) and all(
-            owner is None or (owner is engine and owner_record is record) for _, _, owner_record, owner in current
+        if group.engine_init_records.get(slot) is record and all(
+            owner is engine and owner_record is record for _, _, owner_record, owner in current
         ):
             return (WorkerExitStatus.EXITED, actor_id) if exited else present
         return present if current else unknown
