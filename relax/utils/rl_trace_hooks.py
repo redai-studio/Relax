@@ -541,45 +541,6 @@ def callable_name(function: Any) -> str:
     return f"{module}.{name}"
 
 
-@best_effort
-def _record_filter_results(observation: Stage, samples: list[Any], result: Any) -> None:
-    rows = [
-        {
-            "export_id": export_id(sample),
-            "decision": "keep" if result.keep else "drop",
-            **({"reason": result.reason or "filter rejected sample"} if not result.keep else {}),
-            **({"sample_index": str(sample.index)} if getattr(sample, "index", None) is not None else {}),
-        }
-        for sample in samples
-    ]
-    observation.data("rl.filter.results", rows)
-    _publish_source(samples, observation)
-
-
-def trace_filter(function: Callable) -> Callable:
-    @wraps(function)
-    def call(fn: Callable | None, *args: Any, **kwargs: Any) -> Any:
-        if fn is None or not enabled():
-            return function(fn, *args, **kwargs)
-        samples = _samples(args[1] if len(args) > 1 else args[0])
-        with stages.data_filter(
-            links=_sources(samples),
-            **_rollout_stage_options(
-                {
-                    "rl.filter.name": callable_name(fn),
-                    "rl.batch.id": uuid.uuid4().hex,
-                    "rl.batch.size": len(samples),
-                }
-            ),
-        ) as observation:
-            result = function(fn, *args, **kwargs)
-            observation.freeze_end()
-            _record_filter_results(observation, samples, result)
-            return result
-
-    return call
-
-
 def _main_rank() -> bool:
     from relax.backends.megatron.initialize import is_megatron_main_rank
 

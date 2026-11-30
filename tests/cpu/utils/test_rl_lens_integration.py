@@ -208,21 +208,24 @@ def test_generation_reward_hooks_keep_source_links(monkeypatch, tmp_path):
 
 
 def test_filter_hook_retains_business_result_and_inline_members(monkeypatch, tmp_path):
-    from relax.utils import rl_trace_hooks as hooks
+    from relax.engine.filters.base_types import DynamicFilterOutput, call_dynamic_filter
+    from relax.utils.rl_decorators import trace_filter_function
 
     monkeypatch.setenv("RL_LENS_ENABLED", "true")
     monkeypatch.setenv("RL_LENS_EXPORTER", "file")
-    tracing.initialize_run(Namespace())
-    result = SimpleNamespace(keep=False, reason="constant group reward")
+    args = Namespace(dynamic_sampling_filter_path="custom.filter")
+    tracing.initialize_run(args)
+    result = DynamicFilterOutput(keep=False, reason="constant group reward")
     values = [SimpleNamespace(metadata={}, sample_export_id=-1) for _ in range(2)]
 
-    @hooks.trace_filter
-    def call(fn, samples):
-        return fn(samples)
+    @trace_filter_function
+    def filter_function(args, samples):
+        return result
 
-    assert call(lambda samples: result, values) is result
+    assert call_dynamic_filter(filter_function, args, values) is result
     root = tmp_path / "rl-lens-traces" / tracing.run_id()
     records = read_spans(root)
+    assert len(records) == 1
     span = next(record for record in records if record["name"] == "rl.data.filter")
     members = json.loads(span["attributes"]["rl.filter.results"])
     assert len(members) == 2

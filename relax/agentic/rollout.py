@@ -51,6 +51,7 @@ from relax.utils.agentic_obs import agentic_obs_enabled
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_utils import finalize_rollout_explicit_metric_values
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
+from relax.utils.rl_decorators import trace_filter_function
 from relax.utils.rl_trace_hooks import trace_iteration
 from relax.utils.rl_tracing import enabled as rl_tracing_enabled
 from relax.utils.rl_tracing import iteration_context
@@ -903,7 +904,7 @@ async def _init_agentic_resident_pipeline_async(
     else:
         from relax.utils.utils import load_function
 
-        filter_function = load_function(filter_path)
+        filter_function = trace_filter_function(load_function(filter_path))
 
         def group_filter(samples: list[Sample]) -> Any:
             return filter_function(args, samples)

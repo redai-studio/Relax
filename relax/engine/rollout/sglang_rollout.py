@@ -56,6 +56,7 @@ from relax.utils.opd.opd_multimodal import (
     validate_prompt_token_ids,
 )
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
+from relax.utils.rl_decorators import trace_filter_function
 from relax.utils.rl_trace_hooks import (
     generation_batch,
     seal_generation_batch,
@@ -1016,7 +1017,9 @@ async def _generate_rollout_async(
 
     # instantiate data filters
     dynamic_filter = (
-        load_function(args.dynamic_sampling_filter_path) if args.dynamic_sampling_filter_path is not None else None
+        trace_filter_function(load_function(args.dynamic_sampling_filter_path))
+        if args.dynamic_sampling_filter_path is not None
+        else None
     )
 
     metric_gatherer = MetricGatherer()

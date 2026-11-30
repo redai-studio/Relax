@@ -16,6 +16,7 @@ import pytest
 from rl_lens import RLTracer, current_stage, iteration_context
 from rl_lens import tracing as sdk_tracing
 
+from relax.utils import rl_decorators as decorators
 from relax.utils import rl_trace_hooks as hooks
 from relax.utils import rl_tracing as tracing
 
@@ -33,7 +34,13 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(sdk_tracing, "_TRACER_PROVIDER", None)
     monkeypatch.setattr(sdk_tracing, "_TRACER", None)
     monkeypatch.setattr(sdk_tracing, "_TRACER_INITIALIZATION_FAILED", False)
-    args = Namespace(hf_checkpoint="models/policy", rm_type="math", custom_rm_path=None, reward_key=None)
+    args = Namespace(
+        hf_checkpoint="models/policy",
+        rm_type="math",
+        custom_rm_path=None,
+        reward_key=None,
+        dynamic_sampling_filter_path="custom.filter",
+    )
     tracing.initialize_run(args)
     yield args, tmp_path / tracing.run_id()
     if sdk_tracing._TRACER_PROVIDER is not None:
@@ -529,26 +536,82 @@ def test_real_batched_reward_entrypoint_has_one_parent(run, monkeypatch):
     assert len(artifact(record, "rl.reward.results")) == 2
 
 
-def test_filter_callable_and_normal_drop(run):
-    args, root = run
+@pytest.mark.parametrize("structured", [False, True])
+def test_filter_callable_and_normal_drop(run, structured):
+    import inspect
 
-    @hooks.trace_filter
-    def call(fn, *args):
-        return fn(*args)
+    from relax.engine.filters.base_types import DynamicFilterOutput
+
+    args, root = run
+    output = DynamicFilterOutput(keep=False, reason="constant group reward") if structured else False
 
     class Filter:
-        def __call__(self, values):
-            return SimpleNamespace(keep=False, reason="constant group reward")
+        def __call__(self, args, values):
+            return output
 
+    functions = [Filter(), partial(lambda args, values: output)]
+    wrapped = [decorators.trace_filter_function(function) for function in functions]
+    assert spans(root) == []
     values = [sample(), sample()]
-    assert not call(Filter(), values).keep
-    assert not call(partial(lambda args, values: Filter()(values)), args, values).keep
+    with tracing.stage(args, "filter.source") as source:
+        source_context = source.context()
+        for value in values:
+            value.metadata["_rl_source"] = source_context
+    for function, traced in zip(functions, wrapped, strict=True):
+        assert inspect.signature(traced) == inspect.signature(function)
+        assert traced(args, values) is output
+    assert all(value.metadata["_rl_source"] == source_context for value in values)
     assert not spans(root, "rl.data.filter.sample")
-    for record in spans(root, "rl.data.filter"):
+    records = spans(root, "rl.data.filter")
+    assert len(records) == 2
+    for record in records:
         assert record.get("status", {}).get("code", 0) == 0
+        assert not record.get("links")
+        assert attrs(record)["rl.filter.name"] == args.dynamic_sampling_filter_path
+        assert "rl.execution.side" not in attrs(record)
+        assert "rl.batch.id" not in attrs(record)
+        assert "rl.batch.size" not in attrs(record)
         results = artifact(record, "rl.filter.results")
         assert len({r["export_id"] for r in results}) == 2
         assert all(r["decision"] == "drop" for r in results)
+        assert {r["reason"] for r in results} == {"constant group reward" if structured else None}
+
+
+def test_builtin_filter_kept_results_are_json_serializable(run):
+    from relax.engine.filters.dynamic_sampling_filters import check_reward_nonzero_std
+    from relax.utils.types import Sample
+
+    args, root = run
+    values = [Sample(reward=0.0), Sample(reward=1.0)]
+    result = decorators.trace_filter_function(check_reward_nonzero_std)(args, values)
+    assert result.keep
+    (record,) = spans(root, "rl.data.filter")
+    rows = artifact(record, "rl.filter.results")
+    assert len(rows) == 2
+    assert all(row["keep"] is True and row["decision"] == "keep" for row in rows)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_loaded_filter_preserves_failure(run, monkeypatch, enabled):
+    args, root = run
+    monkeypatch.setenv("RL_LENS_ENABLED", str(enabled).lower())
+    error = RuntimeError("filter failed")
+    calls = []
+
+    @decorators.trace_filter_function
+    def fail(args, values):
+        calls.append(values)
+        raise error
+
+    values = [sample()]
+    with pytest.raises(RuntimeError) as raised:
+        fail(args, values)
+    assert raised.value is error
+    assert calls == [values]
+    records = spans(root, "rl.data.filter")
+    assert len(records) == int(enabled)
+    if enabled:
+        assert records[0]["status"]["code"] == 2
 
 
 def test_transfer_backfill_keeps_source_iteration_and_real_ack(run):
@@ -1327,20 +1390,20 @@ def test_filter_excludes_result_serialization_time(run, monkeypatch):
     args, root = run
     clock = {"now": 100}
     monkeypatch.setattr(sdk_tracing.time, "time_ns", lambda: clock["now"])
-    original = hooks._record_filter_results
+    original = decorators._record_filter_results
 
     def record(*args):
         clock["now"] = 900
         return original(*args)
 
-    monkeypatch.setattr(hooks, "_record_filter_results", record)
+    monkeypatch.setattr(decorators, "_record_filter_results", record)
 
-    @hooks.trace_filter
-    def apply(fn, args, values):
+    @decorators.trace_filter_function
+    def apply(args, values):
         clock["now"] = 200
-        return SimpleNamespace(keep=True, reason=None)
+        return True
 
-    apply(lambda: None, args, [sample()])
+    assert apply(args, [sample()]) is True
     (record,) = spans(root)
     assert int(record["endTimeUnixNano"]) == 200
     assert len(artifact(record, "rl.filter.results")) == 1
@@ -1478,8 +1541,9 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
     owner = SimpleNamespace(args=args, custom_advantage_func=sum, topk_worker=None)
     group = SimpleNamespace(samples=[value])
 
-    def accept(*args):
-        return SimpleNamespace(keep=True, reason=None)
+    @decorators.trace_filter_function
+    def accept(args, values):
+        return True
 
     @hooks.trace_custom_advantage
     async def advantage(owner, group):
@@ -1507,7 +1571,7 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
 
         async def work():
             await teacher(owner, value)
-            assert call_dynamic_filter(accept, [value]).keep
+            assert call_dynamic_filter(accept, args, [value]).keep
             if agentic:
                 assert await advantage(owner, group)
             assert await hooks.trace_opd_forward("actor")(prefill)(owner, value)
@@ -1543,8 +1607,9 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
         step = "0" if agentic else "1"
         assert (record["traceId"], record["parentSpanId"]) == (roots[step]["traceId"], roots[step]["spanId"])
         assert attrs(record)["rl.step.id"] == step
-        assert attrs(record)["rl.execution.side"] == "rollout"
-        assert attrs(record)["rl.batch.id"] != attrs(roots[step])["rl.batch.id"]
+        if name != "rl.data.filter":
+            assert attrs(record)["rl.execution.side"] == "rollout"
+            assert attrs(record)["rl.batch.id"] != attrs(roots[step])["rl.batch.id"]
         if name == "rl.data.transfer":
             assert attrs(record)["rl.transfer.target.step_id"] == "iteration:0"
     tracing.flush()
@@ -1593,14 +1658,22 @@ def test_resident_filter_keeps_task_context_and_nested_parent(run):
 
     args, root = run
 
+    @decorators.trace_filter_function
+    def accept(args, values):
+        return True
+
+    # Agentic binds args after wrapping the loaded filter.
+    def group_filter(values):
+        return accept(args, values)
+
     async def execute():
         released = asyncio.Event()
 
         async def later():
             await released.wait()
             with tracing.stage(args, "custom.prepare", step=7):
-                call_dynamic_filter(lambda values: SimpleNamespace(keep=True, reason=None), [sample()])
-            call_dynamic_filter(lambda values: SimpleNamespace(keep=True, reason=None), [sample()])
+                call_dynamic_filter(group_filter, [sample()])
+            call_dynamic_filter(group_filter, [sample()])
 
         with tracing.iteration_context(2), rollout_scope(args, 2):
             task = asyncio.create_task(later())
@@ -1615,6 +1688,7 @@ def test_resident_filter_keeps_task_context_and_nested_parent(run):
     assert (standalone["traceId"], standalone["parentSpanId"]) == (original["traceId"], original["spanId"])
     assert attrs(nested)["rl.step.id"] == "7"
     assert attrs(standalone)["rl.step.id"] == "2"
+    assert all(attrs(span)["rl.filter.name"] == args.dynamic_sampling_filter_path for span in (nested, standalone))
     from scripts.tools.validate_rl_traces import validate
 
     validate(root)

@@ -633,12 +633,20 @@ def rollout_module(monkeypatch):
 
 def test_resident_task_keeps_call_context_across_steps_and_failure(tmp_path, rollout_module, monkeypatch, otel_trace):
     from relax.engine.filters.base_types import call_dynamic_filter
+    from relax.utils.rl_decorators import trace_filter_function
     from relax.utils.rl_tracing import flush, initialize_run, stages
     from scripts.tools.validate_rl_traces import attributes
 
-    args = _obs_args(tmp_path, use_agentic_rollout=True)
+    args = _obs_args(tmp_path, use_agentic_rollout=True, dynamic_sampling_filter_path="custom.filter")
     initialize_run(args)
     pipeline = object.__new__(rollout_module.AgenticResidentPipeline)
+
+    @trace_filter_function
+    def accept(args, values):
+        return True
+
+    def group_filter(values):
+        return accept(args, values)
 
     async def scenario():
         resume, filtered, after_failure = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -646,7 +654,7 @@ def test_resident_task_keeps_call_context_across_steps_and_failure(tmp_path, rol
         async def group():
             for release in (resume, after_failure):
                 await release.wait()
-                call_dynamic_filter(lambda values: SimpleNamespace(keep=True, reason=None), [])
+                call_dynamic_filter(group_filter, [])
                 filtered.set()
 
         async def body(step):

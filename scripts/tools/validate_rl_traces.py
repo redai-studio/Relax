@@ -223,7 +223,8 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
             side = attrs.get("rl.execution.side")
             parent = records.get((trace_id, span.get("parentSpanId")))
             rollout_parent = parent is not None and parent[0]["name"] == "rl.rollout.generate"
-            if side not in (None, "training", "rollout") or (rollout_parent and side != "rollout"):
+            rollout_sides = (None, "rollout") if name == "rl.data.filter" else ("rollout",)
+            if side not in (None, "training", "rollout") or (rollout_parent and side not in rollout_sides):
                 raise ValueError(f"Incorrect execution side for {name}")
             if rollout_parent:
                 for key in ("rl.run.id", "rl.step.id", "rl.purpose"):
