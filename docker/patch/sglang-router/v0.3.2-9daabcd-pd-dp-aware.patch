@@ -1,17 +1,15 @@
 diff --git a/src/app_context.rs b/src/app_context.rs
-index c429162..7c16e07 100644
+index c429162..2d7e800 100644
 --- a/src/app_context.rs
 +++ b/src/app_context.rs
-@@ -328,8 +328,11 @@ impl AppContextBuilder {
+@@ -328,8 +328,9 @@ impl AppContextBuilder {
          // backend to avoid unnecessary TLS initialization overhead.
          let has_tls_config = config.client_identity.is_some() || !config.ca_certificates.is_empty();
  
-+        // Retire PD connections before SGLang's default five-second keep-alive.
-+        // Reusing a closing prefill connection can leave decode waiting for KV.
-+        let pool_idle_secs = if config.mode.is_pd_mode() { 4 } else { 50 };
++        // Retire upstream connections before SGLang's default five-second keep-alive.
          let mut client_builder = Client::builder()
 -            .pool_idle_timeout(Some(Duration::from_secs(50)))
-+            .pool_idle_timeout(Some(Duration::from_secs(pool_idle_secs)))
++            .pool_idle_timeout(Some(Duration::from_secs(4)))
              .pool_max_idle_per_host(500)
              .timeout(Duration::from_secs(timeout_secs))
              .connect_timeout(Duration::from_secs(10))
