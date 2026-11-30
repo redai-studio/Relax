@@ -130,7 +130,7 @@ def _compute_zero_std_metrics(args: Namespace, all_samples: list[Sample]) -> dic
 def _compute_spec_metrics(args: Namespace, all_samples: list[Sample]) -> dict[str, int | float]:
     return compute_speculative_log_metrics(
         all_samples,
-        enabled=getattr(args, "sglang_speculative_algorithm", None) is not None,
+        enabled=args.sglang_speculative_algorithm is not None,
     )
 
 

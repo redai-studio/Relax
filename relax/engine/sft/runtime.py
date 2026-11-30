@@ -9,10 +9,12 @@ here keeps the dispatchers in those files to one-line calls.
 
 import math
 from argparse import Namespace
+from collections.abc import Mapping
 
 import numpy as np
 
-from relax.utils.env import Envs
+from relax.utils.env import Envs, resolve_in
+from relax.utils.training.intervals import interval_is_due
 
 
 def resolve_sft_eval_split(total_size: int, eval_size: float | int | None) -> tuple[int, int]:
@@ -64,6 +66,16 @@ def is_sft_mode(args: Namespace) -> bool:
     return getattr(args, "loss_type", None) == "sft"
 
 
+def is_embedding_task(args: Namespace) -> bool:
+    """Return whether the model produces a pooled sequence representation."""
+    return args.task_type == "embedding"
+
+
+def is_embedding_sft_mode(args: Namespace) -> bool:
+    """Return whether the offline trainer should consume embedding pairs."""
+    return is_sft_mode(args) and is_embedding_task(args)
+
+
 def is_i2i_sft(args: Namespace) -> bool:
     """Image-edit supervision uses its own data contract within SFT."""
     return is_sft_mode(args) and getattr(args, "generation_task", None) == "i2i"
@@ -101,7 +113,7 @@ def validate_preference_args(args: Namespace) -> None:
 
     if getattr(args, "sft_async_prepack", False):
         raise ValueError("preference objectives v1 do not support --sft-async-prepack")
-    if getattr(args, "task_type", "causal_lm") != "causal_lm":
+    if args.task_type != "causal_lm":
         raise ValueError("preference objectives require --task-type causal_lm")
     if getattr(args, "mtp_only_training", False):
         raise ValueError("preference objectives v1 do not support MTP-only training")
@@ -123,15 +135,15 @@ def validate_preference_args(args: Namespace) -> None:
         raise ValueError("preference objectives v1 do not support dynamic context parallelism")
     if getattr(args, "qkv_format", "thd") != "thd":
         raise ValueError("preference objectives v1 require --qkv-format thd")
-    if getattr(args, "fully_async", False) or getattr(args, "hybrid", False):
+    if args.fully_async or args.hybrid:
         raise ValueError("preference objectives v1 support synchronous offline training only")
     if not getattr(args, "use_gloo_process_groups", False):
         raise ValueError("preference objectives require --use-gloo-process-groups for DP iterator control data")
-    if getattr(args, "sft_chunked_logits", False) or getattr(args, "enable_mtp_training", False):
+    if args.sft_chunked_logits or getattr(args, "enable_mtp_training", False):
         raise ValueError("preference objectives v1 do not support SFT chunked logits or MTP")
     if getattr(args, "calculate_per_token_loss", False):
         raise ValueError("preference objectives use pair reduction and reject --calculate-per-token-loss")
-    if int(getattr(args, "lora_rank", 0) or 0) > 0:
+    if int(args.lora_rank or 0) > 0:
         raise ValueError("preference objectives v1 do not support LoRA")
     if (
         float(getattr(args, "hidden_dropout", 0.0) or 0.0) != 0.0
@@ -149,10 +161,10 @@ def validate_preference_args(args: Namespace) -> None:
     seq_length = int(getattr(args, "seq_length", max_length) or max_length)
     if max_length > seq_length:
         raise ValueError("--preference-max-length must not exceed --seq-length")
-    if not is_dpo_mode(args) and getattr(args, "dpo_reference_free", False):
+    if not is_dpo_mode(args) and args.dpo_reference_free:
         raise ValueError("--dpo-reference-free is valid only with --loss-type dpo")
     if is_dpo_mode(args):
-        beta = float(getattr(args, "dpo_beta", 0.1))
+        beta = float(args.dpo_beta)
         if not math.isfinite(beta) or beta <= 0:
             raise ValueError(f"--dpo-beta must be finite and positive, got {beta}")
         likelihood_temperature = float(getattr(args, "rollout_temperature", 1.0))
@@ -161,9 +173,9 @@ def validate_preference_args(args: Namespace) -> None:
                 "DPO requires --rollout-temperature 1.0 so sampling temperature does not scale "
                 "policy/reference likelihood logits"
             )
-        if not getattr(args, "dpo_reference_free", False) and getattr(args, "ref_update_interval", None) is not None:
+        if not args.dpo_reference_free and getattr(args, "ref_update_interval", None) is not None:
             raise ValueError("standard DPO requires a frozen reference and rejects --ref-update-interval")
-        if not getattr(args, "dpo_reference_free", False) and not getattr(args, "enable_weights_backuper", False):
+        if not args.dpo_reference_free and not getattr(args, "enable_weights_backuper", False):
             raise ValueError("standard DPO requires --enable-weights-backuper for actor/ref snapshots")
 
 
@@ -185,20 +197,20 @@ def should_skip_sft_weight_management(
         and not getattr(args, "offload_train", False)
         and not with_ref
         and not with_opd_teacher
-        and not getattr(args, "keep_old_actor", False)
+        and not args.keep_old_actor
     )
 
 
 def should_bypass_main_output_layer(args: Namespace) -> bool:
     """Return whether training needs hidden states instead of main language-
     model logits."""
-    return getattr(args, "mtp_only_training", False) or should_use_sft_chunked(args)
+    return getattr(args, "mtp_only_training", False) or should_use_sft_chunked(args) or is_embedding_sft_mode(args)
 
 
 def should_use_sft_chunked(args: Namespace) -> bool:
     """Return whether regular SFT explicitly enabled chunked language-model
     logits."""
-    return is_sft_mode(args) and getattr(args, "sft_chunked_logits", False)
+    return is_sft_mode(args) and args.sft_chunked_logits
 
 
 def sft_partition_prefix(args: Namespace) -> str:
@@ -215,7 +227,7 @@ def sft_partition_id(args: Namespace, step: int) -> str:
     return f"{sft_partition_prefix(args)}{step}"
 
 
-def sft_tq_num_shards(args: Namespace) -> int:
+def sft_tq_num_shards(args: Namespace, *, runtime_env: Mapping[str, str] | None = None) -> int:
     """Number of TQ shard partitions per SFT step.
 
     Kept as an env knob while this path is experimental so launch scripts can
@@ -223,6 +235,8 @@ def sft_tq_num_shards(args: Namespace) -> int:
     """
     if not is_sft_mode(args) or not getattr(args, "sft_async_prepack", False):
         return 1
+    if runtime_env is not None and "RELAX_SFT_TQ_SHARDS" in runtime_env:
+        return max(1, resolve_in("RELAX_SFT_TQ_SHARDS", runtime_env))
     return max(1, Envs.RELAX_SFT_TQ_SHARDS)
 
 
@@ -255,10 +269,27 @@ def sft_task_name(args: Namespace, *, component: str = "actor") -> str:
     return "train"
 
 
+def overlaps_sft_step_tail(args: Namespace) -> bool:
+    """Use a bounded overlapped tail for synchronous SFT without inference
+    readers."""
+    return (
+        is_sft_mode(args)
+        and getattr(args, "train_backend", None) == "megatron"
+        and getattr(args, "sft_async_prepack", False)
+        and not args.fully_async
+        and not args.hybrid
+        and not getattr(args, "inference_recovery", False)
+        and not getattr(args, "debug_train_only", False)
+        and not getattr(args, "eval_prompt_data", None)
+        and getattr(args, "eval_size", None) is None
+        and not getattr(args, "sft_predict_interval", None)
+    )
+
+
 def should_run_sft_eval(args: Namespace, completed_steps: int) -> bool:
     """Return whether eval is due after ``completed_steps`` optimizer steps.
 
-    Offline eval triggers every ``--eval-interval`` steps
+    Offline eval triggers at ``--eval-interval`` steps or epoch boundaries
     when an eval source is configured (either ``--eval-prompt-data`` or
     ``--eval-size``, mutually exclusive — see ``utils/arguments.py``).
 
@@ -270,9 +301,9 @@ def should_run_sft_eval(args: Namespace, completed_steps: int) -> bool:
     if not has_eval_source:
         return False
     interval = getattr(args, "eval_interval", None)
-    if interval is None or interval <= 0:
+    if interval is None:
         return False
-    return completed_steps > 0 and completed_steps % interval == 0
+    return interval_is_due(args, interval, completed_steps)
 
 
 def should_run_sft_predict(args: Namespace, completed_steps: int) -> bool:

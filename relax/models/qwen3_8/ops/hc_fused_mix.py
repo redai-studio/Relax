@@ -2,11 +2,12 @@
 """Default-on compilation of Qwen3.8 gated-residual HC reads and write gates.
 
 Only the tensor math is compiled. Parameter publication stays outside the
-graph; parameter objects, residual writes and checkpoint policy stay native.
+graph; optional inner recomputation bounds the saved HC activations.
 """
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from typing import Any, Callable
 
@@ -98,7 +99,9 @@ def compiled_mix(fixed_width: bool) -> Callable:
     return torch.compile(
         _qwen38_mix if fixed_width else gated_residual_mix,
         dynamic=True,
-        fullgraph=True,
+        # The fused graph has several valid training, replay and output-mixer
+        # signatures. Dynamo can run eager for unseen signatures at its cache limit.
+        fullgraph=False,
         options=options,
     )
 
@@ -108,11 +111,22 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
 
     ensure_ready = getattr(mcore_utils, "ensure_params_ready", None)
     weights = [self.hc_norm.weight, self.input_mix_weight_down.weight, self.input_mix_weight_up.weight]
-    inject = self.block_inject_weight.weight if self.block_inject_weight is not None else None
-    if inject is not None:
-        weights.append(inject)
+    if self.block_inject_weight is not None:
+        weights.append(self.block_inject_weight.weight)
     if ensure_ready is not None:
         ensure_ready(weights)
+    # Inductor assumes static parameter inputs are 16-byte aligned. A sharded
+    # backend can republish the same Parameter at a different flat-buffer offset.
+    # Clone the affected views after publication so gradients reach their owners.
+    # Give Dynamo ordinary tensor inputs for every layout. During the initial
+    # checkpoint forward, detach all of them so layout-dependent clones do not
+    # introduce additional requires_grad signatures.
+    if torch.is_grad_enabled():
+        weights = [weight.view_as(weight) for weight in weights]
+    else:
+        weights = [weight.detach() for weight in weights]
+    weights = [weight.clone() if weight.data_ptr() % 16 else weight for weight in weights]
+    inject = weights[3] if len(weights) == 4 else None
     fixed_width = (
         hidden_states.shape[1:] == (1, 10240)
         and weights[0].shape == (10240,)
@@ -121,6 +135,24 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
         and (inject is None or inject.shape == (4, 10240))
     )
     fn = compiled_mix(fixed_width)
+    if os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1" and torch.is_grad_enabled():
+        from megatron.core.tensor_parallel.random import is_checkpointing
+        from torch.utils.checkpoint import checkpoint
+
+        max_local_rows = int(os.environ.get("RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS", "0"))
+        # Small decoder/MTP inputs covered by the outer uniform checkpoint
+        # can retain intermediates during replay to avoid another recomputation.
+        # Heads and longer inputs keep the inner non-reentrant checkpoint.
+        outer_covers_mix = (
+            fixed_width
+            and inject is not None
+            and self.config.recompute_granularity == "full"
+            and self.config.recompute_method == "uniform"
+            and is_checkpointing()
+            and hidden_states.shape[0] <= max_local_rows
+        )
+        if not outer_covers_mix:
+            return checkpoint(fn, hidden_states, *weights[:3], inject, self.n, self.norm_eps, use_reentrant=False)
     return fn(hidden_states, *weights[:3], inject, self.n, self.norm_eps)
 
 

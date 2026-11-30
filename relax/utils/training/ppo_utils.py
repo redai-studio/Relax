@@ -1288,9 +1288,11 @@ def calculate_log_probs_and_entropy(
                 log_prob_keep_mask=log_prob_keep_mask,
             )
     else:
-        log_prob = logits.new_zeros((0,))
+        # Empty CP response shards still participate in differentiable
+        # redistribution; keep the zero-size result connected to logits.
+        log_prob = logits.sum(dim=-1)
         if with_entropy:
-            entropy = logits.new_zeros((0,))
+            entropy = log_prob if with_entropy_grad else log_prob.detach()
 
     return log_prob, entropy
 
@@ -1382,6 +1384,20 @@ def _find_output_layer_owner(model: torch.nn.Module) -> torch.nn.Module | None:
     return None
 
 
+def update_task_head_master_weights(model: list[torch.nn.Module], original_weights: dict) -> None:
+    """Use the restored task head's initialization in Bridge's per-chunk HF
+    capture."""
+    for index, chunk in enumerate(model):
+        owner = _find_output_layer_owner(chunk)
+        if owner is None or not isinstance(owner.output_layer, LinearForLastLayer):
+            continue
+        prefix = next(name for name, module in chunk.named_modules() if module is owner.output_layer)
+        while prefix.startswith("module."):
+            prefix = prefix.removeprefix("module.")
+        key = "model" if len(model) == 1 else f"model{index}"
+        original_weights[key].update(owner.output_layer.state_dict(prefix=f"{prefix}."))
+
+
 def install_critic_value_head_in_provider(
     model: torch.nn.Module,
     role: str,
@@ -1435,7 +1451,7 @@ def install_sequence_classification_head_in_provider(
     models stash their vocabulary head under an unregistered attribute so HF
     CausalLM loading can temporarily restore it.
     """
-    if getattr(args, "task_type", "causal_lm") != "seq_cls" or role != "actor" or not post_process:
+    if args.task_type != "seq_cls" or role != "actor" or not post_process:
         return
 
     owner = _find_output_layer_owner(model)
@@ -1464,7 +1480,7 @@ def ensure_sequence_classification_head_trainable(
     post_process: bool,
 ) -> None:
     """Undo PEFT/freeze wrappers that would otherwise freeze the task head."""
-    if getattr(args, "task_type", "causal_lm") != "seq_cls" or role != "actor" or not post_process:
+    if args.task_type != "seq_cls" or role != "actor" or not post_process:
         return
     owner = _find_output_layer_owner(model)
     if owner is None:
