@@ -55,6 +55,7 @@ def _args():
         global_batch_size=1536,
         num_rollout=3,
         _relax_resident_sft_actor_verified=True,
+        keep_old_actor=False,
     )
 
 

@@ -217,7 +217,7 @@ async def test_builtin_mm_generation_transfers_only_delivered_response_leases(ca
             raise httpx.ReadError("response lost after capture completes")
         return httpx.Response(200, json={"meta_info": {META_FIELD: entries}})
 
-    args = SimpleNamespace(fully_async=True, use_slime_router=False)
+    args = SimpleNamespace(fully_async=True)
     async with httpx.AsyncClient(transport=httpx.MockTransport(worker)) as client:
         monkeypatch.setattr(http_utils, "_http_client", client)
         monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
@@ -694,7 +694,7 @@ def test_scheduler_pause_preserves_mm_until_response_but_hard_abort_releases(cap
             multimodal_train_inputs={"image_grid_thw": image.image_grid_thw},
             rollout_replay_refs={"mm_embedding": producer.response_media({META_FIELD: entries}, required=True)},
         )
-        prepare_replay_export(sample, SimpleNamespace())
+        prepare_replay_export(sample, SimpleNamespace(use_kl_loss=False))
         inventory.finish_response_attempt(rid, [entry["lease"] for entry in entries])
         runtime.flush()
         runtime._worker.submit(lambda: None).result(timeout=10)
