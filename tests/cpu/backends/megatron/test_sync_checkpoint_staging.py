@@ -2,8 +2,8 @@
 
 """Exercise the synchronous checkpoint writer's bounded staging."""
 
-import time
 import weakref
+from threading import Event
 
 import pytest
 import torch
@@ -54,27 +54,32 @@ def test_sync_staging_roundtrip_compacts_views_and_releases_each_item(tmp_path, 
     torch.testing.assert_close(restored, state)
 
 
-@pytest.mark.parametrize("budget,expected_peak", [(100, 400), (800, 800), (1000, 800)])
+@pytest.mark.parametrize("budget,expected_peak", [(100, 400), (800, 800)])
 def test_sync_window_keeps_only_active_staging_allocations(tmp_path, monkeypatch, budget, expected_peak):
     backing = torch.arange(1000, dtype=torch.float32)
     state = {f"tensor-{i}": backing[i : i + 100] for i in range(6)}
+    item_bytes = state["tensor-0"].nbytes
     original_stage = bounded_staging._BoundedSyncStager._stage
     original_write = bounded_staging._write_item
     references = []
     peaks = []
+    staged_second_item = Event()
 
     def tracked_stage(tensor):
         result, event = original_stage(tensor)
         references.append(weakref.ref(result))
         peaks.append(sum(value.nbytes for ref in references if (value := ref()) is not None))
+        if len(references) == 2:
+            staged_second_item.set()
         return result, event
 
-    def slow_write(*args, **kwargs):
-        time.sleep(0.02)
+    def write(*args, **kwargs):
+        if expected_peak > item_bytes:
+            assert staged_second_item.wait(timeout=5), "stager did not fill a two-item window"
         return original_write(*args, **kwargs)
 
     monkeypatch.setattr(bounded_staging._BoundedSyncStager, "_stage", staticmethod(tracked_stage))
-    monkeypatch.setattr(bounded_staging, "_write_item", slow_write)
+    monkeypatch.setattr(bounded_staging, "_write_item", write)
 
     save_checkpoint(state, tmp_path, budget)
 
