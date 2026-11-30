@@ -78,7 +78,7 @@ description: 为 Relax 起草或更新中英文对照的 GitHub Release Notes（
 - 在 `## English` 和 `## 中文` 下，按本版实际交付的核心特性分组。每组直接用 H3 命名，例如 `### Models and supervised training` 与 `### 模型与监督训练`。核心依赖升级和关键修复也各用独立的 H3，省略空节和重复条目。
 - 当已有用户升级时需要调整配置、命令或数据，在靠前的 `### Upgrade Guide` 和 `### 升级指南` 中说明受影响的用户和具体迁移步骤。新 recipe 的运行条件写在对应特性下。其他需要发布者判断的事实（如尚未公开的已知限制）集中向用户询问。
 - 在完整变更链接前加入 `Acknowledgements` 和「致谢」。结合本版的具体工作表达感谢，也写出问题反馈、复现验证、评审或经验分享等社区贡献。按本次发布区间的提交和已合入 PR 核实作者与共同作者，按 GitHub 账号去重并剔除已确认的自动化账号。两版共用按用户名排序的折叠名单，标题写为 `Contributors (N)` 和「贡献者（N）」。
-- `Container Images` 按已确认的变体逐行给出平台和拉取命令或链接。结尾附官方 `https://github.com/redai-studio/Relax/compare/<previous>...<current>` 完整变更链接。首版链接目标版本的提交历史。
+- `Container Images` 表的第一列写「适用环境」（`Runtime environment`），按实际情况标明运行时版本和 GPU 架构，例如 `CUDA 13 Hopper`。第二列给出对应的拉取命令或链接。结尾附官方 `https://github.com/redai-studio/Relax/compare/<previous>...<current>` 完整变更链接。首版链接目标版本的提交历史。
 
 参考 Relax v0.1.0 的 Highlights 和版本化 recipe 链接，以及 v0.2.0 草稿的双语特性分组、升级指南和镜像表。[Relax v0.1.0 发布说明](https://github.com/redai-studio/Relax/releases/tag/v0.1.0) · [Relax v0.2.0 双语草稿（展开 PR 描述中的示例）](https://github.com/redai-studio/Relax/pull/798)
 
