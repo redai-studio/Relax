@@ -149,24 +149,13 @@ class TestMetricsServiceAdapter(unittest.TestCase):
         mock_get_client.return_value = self.mock_client
         self.mock_client.health_check.return_value = {"status": "healthy"}
 
-        _ = MetricsServiceAdapter(self.args)
+        adapter = MetricsServiceAdapter(self.args)
+
+        self.assertFalse(adapter._timeline_enabled)
 
         mock_get_serve_url.assert_called_once_with(route_prefix="/metrics")
         mock_get_client.assert_called_once_with("http://test:8000/metrics")
         self.mock_client.health_check.assert_called_once()
-
-    @patch("relax.utils.metrics.metrics_service_adapter.get_serve_url")
-    @patch("relax.utils.metrics.metrics_service_adapter.get_metrics_client")
-    def test_adapter_tolerates_missing_timeline_dump_dir(self, mock_get_client, mock_get_serve_url):
-        mock_get_serve_url.return_value = "http://test:8000/metrics"
-        mock_get_client.return_value = self.mock_client
-        self.mock_client.health_check.return_value = {"status": "healthy"}
-        args = create_namespace({"use_metrics_service": True})
-
-        adapter = MetricsServiceAdapter(args)
-
-        self.assertIsNone(args.timeline_dump_dir)
-        self.assertFalse(adapter._timeline_enabled)
 
     @patch("relax.utils.metrics.metrics_service_adapter.get_serve_url")
     @patch("relax.utils.metrics.metrics_service_adapter.get_metrics_client")
