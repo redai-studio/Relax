@@ -20,9 +20,11 @@ import ray
 import requests
 import sglang_router
 from packaging.version import parse
+from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ConnectTimeout
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 
 try:
@@ -64,7 +66,16 @@ class RouterWorkerCleanup:
     actor_confirmed_dead: bool = False
 
 
-def _router_rejected_worker_removal(response: requests.Response) -> bool:
+def _router_connection_not_established(error: RequestsConnectionError) -> bool:
+    if isinstance(error, ConnectTimeout):
+        return True
+    # Requests wraps urllib3 connection failures. A dropped reply may also
+    # be a ConnectionError, so only accept failures to open a new connection.
+    cause = error.args[0] if error.args else None
+    return isinstance(cause, MaxRetryError) and isinstance(cause.reason, NewConnectionError)
+
+
+def _router_rejected_worker_mutation(response: requests.Response) -> bool:
     if response.status_code not in (400, 500):
         return False
     try:
@@ -156,13 +167,14 @@ def remove_dead_router_worker(
                     response = requests.delete(
                         f"{router_url}/workers/{quote(cleanup.worker_id, safe='')}", timeout=request_timeout
                     )
-                except ConnectTimeout:
-                    cleanup.delete_requested = False  # Connection was never established.
+                except RequestsConnectionError as error:
+                    if _router_connection_not_established(error):
+                        cleanup.delete_requested = False
                     raise
                 if response.status_code not in (202, 404):
                     # Only a structured Router rejection proves no removal was
                     # queued. A proxy error or lost response remains uncertain.
-                    if _router_rejected_worker_removal(response):
+                    if _router_rejected_worker_mutation(response):
                         cleanup.delete_requested = False
                     response.raise_for_status()
         while True:
@@ -1326,18 +1338,9 @@ class SGLangEngine(RayActor):
                 # Client rejections and the router's queue errors prove
                 # that no registration was submitted. A gateway timeout
                 # or an unrecognized server error can still hide acceptance.
-                rejected = 400 <= response.status_code < 500 and response.status_code != 408
-                if response.status_code == 500:
-                    try:
-                        body = response.json()
-                    except ValueError:
-                        body = None
-                    rejected = (
-                        isinstance(body, dict)
-                        and body.get("code") == "INTERNAL_SERVER_ERROR"
-                        and isinstance(body.get("error"), str)
-                    )
-                if rejected:
+                if (
+                    400 <= response.status_code < 500 and response.status_code != 408
+                ) or _router_rejected_worker_mutation(response):
                     self._router_registration_pending = False
             response.raise_for_status()
             self._router_worker_id = None
@@ -1460,11 +1463,12 @@ class SGLangEngine(RayActor):
                     f"http://{self.router_ip}:{self.router_port}/workers/{quote(str(worker_id), safe='')}",
                     timeout=timeout,
                 )
-            except ConnectTimeout:
-                self._router_unregister_submitted = False  # The request was never sent.
+            except RequestsConnectionError as error:
+                if _router_connection_not_established(error):
+                    self._router_unregister_submitted = False
                 raise
             if response.status_code != 404:
-                if async_removal and _router_rejected_worker_removal(response):
+                if async_removal and _router_rejected_worker_mutation(response):
                     self._router_unregister_submitted = False
                 response.raise_for_status()
             self._router_unregister_submitted = True

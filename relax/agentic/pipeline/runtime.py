@@ -570,6 +570,7 @@ class SGLangBackendAdapter:
             resolve_score_centering_vocab_size(args)
         self._session_lifecycle = args.agentic_session_lifecycle
         self._requests: dict[str, _BackendAttempt] = {}
+        self._rollout_handle_lookup: asyncio.Task[Any] | None = None
         self._session_endpoints: dict[str, set[str]] = {}
         # Worker discovery and cleanup must not queue behind routed generation.
         # Managed generation also uses this client and is already bounded by request permits.
@@ -781,10 +782,25 @@ class SGLangBackendAdapter:
     async def _retire_exited_worker(self, url: str) -> bool:
         if getattr(self._args, "rollout_external", False):
             return False
-        from ray import serve
+
+        def lookup_handle() -> Any:
+            from ray import serve
+
+            try:
+                return serve.get_app_handle("rollout")
+            except Exception:
+                logger.debug("Failed to find the rollout application", exc_info=True)
+                return None
 
         try:
-            rollout = serve.get_app_handle("rollout")
+            lookup = self._rollout_handle_lookup
+            if lookup is None or lookup.done():
+                # Serve does a synchronous ray.get. Share one lookup so a
+                # timeout cannot leave a blocked thread for every worker.
+                lookup = self._rollout_handle_lookup = asyncio.create_task(asyncio.to_thread(lookup_handle))
+            rollout = await asyncio.shield(lookup)
+            if rollout is None:
+                return False
             manager = await rollout.get_rollout_manager.remote()
             return await manager.retire_exited_agentic_worker.remote(self._router_url, url)
         except Exception:

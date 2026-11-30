@@ -4,6 +4,7 @@ import importlib
 import logging
 import sys
 import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -562,6 +563,41 @@ def test_unregister_can_retry_a_delete_that_was_not_queued(monkeypatch, sglang_e
     assert not engine.unregister_from_router()
     assert engine.unregister_from_router()
     assert requests.deletes == ["http://router:30000/workers/physical-worker-id"] * 2
+
+
+def test_unregister_retries_after_router_refused_the_connection(monkeypatch, sglang_engine_module):
+    calls = []
+
+    class Router(BaseHTTPRequestHandler):
+        def do_DELETE(self):
+            calls.append(("DELETE", self.path))
+            self.send_response(202)
+            self.end_headers()
+
+        def do_GET(self):
+            calls.append(("GET", self.path))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"workers": [{"url": "http://worker:8000"}]}')
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    engine = _make_engine(sglang_engine_module)
+    engine._router_worker_id = "physical-worker-id"
+
+    with HTTPServer(("127.0.0.1", 0), Router, bind_and_activate=False) as server:
+        server.server_bind()
+        engine.router_ip, engine.router_port = server.server_address
+        assert not engine.unregister_from_router(timeout=1.0)
+
+        server.server_activate()
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        worker.start()
+        try:
+            assert engine.unregister_from_router(timeout=1.0)
+            assert calls == [("DELETE", "/workers/physical-worker-id")]
+        finally:
+            server.shutdown()
+            worker.join(timeout=2)
 
 
 def _pd_engine(module, worker_type="prefill"):

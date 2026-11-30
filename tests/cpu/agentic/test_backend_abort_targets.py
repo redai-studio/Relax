@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -22,6 +23,7 @@ def adapter(client: httpx.AsyncClient, *, lifecycle: bool = False):
     attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
     attempt.send_done.set()  # The generate response was lost before cleanup began.
     backend._requests = {"request": attempt}
+    backend._rollout_handle_lookup = None
     backend._session_endpoints = {}
     backend._session_lifecycle = lifecycle
 
@@ -98,13 +100,17 @@ async def test_abort_retries_transient_http_error(external):
 
 
 @pytest.mark.asyncio
-async def test_abort_retries_connect_error_with_slow_exit_confirmation(monkeypatch):
-    calls = []
-    retirement_started = asyncio.Event()
+async def test_abort_retries_connect_error_during_blocked_serve_lookup(monkeypatch):
+    from ray import serve
 
-    async def retire(_url):
-        retirement_started.set()
-        await asyncio.Future()
+    calls = []
+    lookup_started = threading.Event()
+    release_lookup = threading.Event()
+
+    def get_app_handle(_name):
+        lookup_started.set()
+        release_lookup.wait(timeout=3)
+        raise RuntimeError("Serve controller did not return a handle")
 
     def handle(request):
         if request.url.path == "/workers":
@@ -114,13 +120,14 @@ async def test_abort_retries_connect_error_with_slow_exit_confirmation(monkeypat
             raise httpx.ConnectError("connection refused", request=request)
         return httpx.Response(200, json={})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(client)
-        monkeypatch.setattr(backend, "_retire_exited_worker", retire)
-        await asyncio.wait_for(backend.abort_request("request"), timeout=2)
-
-    assert retirement_started.is_set()
-    assert calls == ["relax-agentic-r3-mm-exact-wire-id"] * 2
+    monkeypatch.setattr(serve, "get_app_handle", get_app_handle)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            await asyncio.wait_for(adapter(client).abort_request("request"), timeout=2)
+        assert lookup_started.is_set()
+        assert calls == ["relax-agentic-r3-mm-exact-wire-id"] * 2
+    finally:
+        release_lookup.set()
 
 
 @pytest.mark.asyncio
