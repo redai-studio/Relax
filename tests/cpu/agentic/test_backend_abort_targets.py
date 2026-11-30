@@ -11,7 +11,7 @@ import pytest
 from relax.agentic.pipeline import runtime
 
 
-def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
+def adapter(client: httpx.AsyncClient, *, lifecycle: bool = False):
     backend = object.__new__(runtime.SGLangBackendAdapter)
     backend._args = SimpleNamespace(
         sglang_router_ip="router",
@@ -27,23 +27,11 @@ def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
 
     backend._managed_http = client
 
-    async def get(url, **_kwargs):
-        response = await client.get(url)
-        response.raise_for_status()
-        return response.json()
-
-    async def post(url, payload, **_kwargs):
-        response = await client.post(url, json=payload)
-        response.raise_for_status()
-        return response.json()
-
-    monkeypatch.setattr(runtime, "get", get)
-    monkeypatch.setattr(runtime, "post", post)
     return backend
 
 
 @pytest.mark.asyncio
-async def test_abort_includes_unhealthy_worker_and_preserves_failed_target_for_retry(monkeypatch):
+async def test_abort_includes_unhealthy_worker_and_preserves_failed_target_for_retry():
     calls = []
     discovered = 0
     failed = False
@@ -60,11 +48,11 @@ async def test_abort_includes_unhealthy_worker_and_preserves_failed_target_for_r
         calls.append((request.url.host, request.content))
         if request.url.host == "unhealthy" and not failed:
             failed = True
-            return httpx.Response(503, json={"error": "temporarily unreachable"})
+            return httpx.Response(400, json={"error": "abort rejected"})
         return httpx.Response(200, json={})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(monkeypatch, client)
+        backend = adapter(client)
         with pytest.raises(httpx.HTTPStatusError):
             await backend.abort_request("request")
         assert backend._requests["request"].wire_id == "relax-agentic-r3-mm-exact-wire-id"
@@ -75,7 +63,7 @@ async def test_abort_includes_unhealthy_worker_and_preserves_failed_target_for_r
 
 
 @pytest.mark.asyncio
-async def test_abort_empty_worker_discovery_keeps_request_owner(monkeypatch):
+async def test_abort_empty_worker_discovery_keeps_request_owner():
     calls = []
 
     def handle(request):
@@ -83,11 +71,56 @@ async def test_abort_empty_worker_discovery_keeps_request_owner(monkeypatch):
         return httpx.Response(200, json={"workers": []})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(monkeypatch, client)
+        backend = adapter(client)
         with pytest.raises(RuntimeError, match="without any worker targets"):
             await backend.abort_request("request")
         assert backend._requests["request"].wire_id == "relax-agentic-r3-mm-exact-wire-id"
     assert calls == ["/workers"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("external", [False, True])
+async def test_abort_retries_transient_http_error(external):
+    calls = []
+
+    def handle(request):
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": [{"url": "http://live:8000"}]})
+        calls.append(json.loads(request.content)["rid"])
+        return httpx.Response(503 if len(calls) == 1 else 200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        backend = adapter(client)
+        backend._args.rollout_external = external
+        await asyncio.wait_for(backend.abort_request("request"), timeout=2)
+
+    assert calls == ["relax-agentic-r3-mm-exact-wire-id"] * 2
+
+
+@pytest.mark.asyncio
+async def test_abort_retries_connect_error_with_slow_exit_confirmation(monkeypatch):
+    calls = []
+    retirement_started = asyncio.Event()
+
+    async def retire(_url):
+        retirement_started.set()
+        await asyncio.Future()
+
+    def handle(request):
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": [{"url": "http://live:8000"}]})
+        calls.append(json.loads(request.content)["rid"])
+        if len(calls) == 1:
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        backend = adapter(client)
+        monkeypatch.setattr(backend, "_retire_exited_worker", retire)
+        await asyncio.wait_for(backend.abort_request("request"), timeout=2)
+
+    assert retirement_started.is_set()
+    assert calls == ["relax-agentic-r3-mm-exact-wire-id"] * 2
 
 
 @pytest.mark.asyncio
@@ -121,21 +154,23 @@ async def test_abort_retires_only_confirmed_exited_worker(monkeypatch, exited):
         lambda _: SimpleNamespace(get_rollout_manager=SimpleNamespace(remote=get_rollout_manager)),
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(monkeypatch, client)
+        backend = adapter(client)
         if exited:
+            await asyncio.wait_for(backend.abort_request("request"), timeout=0.5)
             await backend.abort_request("request")
-            assert not backend._requests
         else:
-            with pytest.raises(httpx.ConnectError, match="connection refused"):
-                await backend.abort_request("request")
-            assert backend._requests["request"].targets == {"http://stopped:8000"}
-    assert calls == ["live", "stopped"]
-    assert retirements == [("http://router:80", "http://stopped:8000")]
+            # The worker remains unreachable and the owner cannot confirm its
+            # exit. Let each caller time out before the next HTTP retry.
+            for _ in range(2):
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(backend.abort_request("request"), timeout=0.5)
+    assert calls == (["live", "stopped"] if exited else ["live", "stopped", "stopped"])
+    assert retirements == [("http://router:80", "http://stopped:8000")] * (1 if exited else 2)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lifecycle", [False, True])
-async def test_session_close_retains_managed_endpoint_until_abort_ack(monkeypatch, lifecycle):
+async def test_session_close_retains_managed_endpoint_until_abort_ack(lifecycle):
     calls = []
 
     def handle(request):
@@ -143,7 +178,7 @@ async def test_session_close_retains_managed_endpoint_until_abort_ack(monkeypatc
         return httpx.Response(200, json={})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(monkeypatch, client, lifecycle=lifecycle)
+        backend = adapter(client, lifecycle=lifecycle)
         backend._requests["request"].targets.add("http://original-engine")
         backend._session_endpoints["session"] = {"http://original-engine"}
         assert await backend.close_session("session", timeout_s=1)
@@ -157,12 +192,16 @@ async def test_session_close_retains_managed_endpoint_until_abort_ack(monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize("context_error", [False, True])
 async def test_rejected_generate_400_releases_wire_owner(monkeypatch, context_error):
+    from relax.utils import http_utils
+
     def handle(request):
         detail = "maximum context length" if context_error else "invalid sampling parameter"
         return httpx.Response(400, json={"error": detail})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(monkeypatch, client)
+        backend = adapter(client)
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
         error_type = runtime.BackendContextLengthExceededError if context_error else httpx.HTTPStatusError
         with pytest.raises(error_type):
             await backend.generate(

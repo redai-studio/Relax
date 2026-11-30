@@ -64,6 +64,20 @@ class RouterWorkerCleanup:
     actor_confirmed_dead: bool = False
 
 
+def _router_rejected_worker_removal(response: requests.Response) -> bool:
+    if response.status_code not in (400, 500):
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    return (
+        isinstance(body, dict)
+        and (response.status_code, body.get("code")) in ((400, "BAD_REQUEST"), (500, "INTERNAL_SERVER_ERROR"))
+        and isinstance(body.get("error"), str)
+    )
+
+
 def remove_dead_router_worker(
     router_url: str, worker_url: str, cleanup: RouterWorkerCleanup, timeout: float = 10.0
 ) -> bool:
@@ -148,11 +162,7 @@ def remove_dead_router_worker(
                 if response.status_code not in (202, 404):
                     # Only a structured Router rejection proves no removal was
                     # queued. A proxy error or lost response remains uncertain.
-                    body = response.json()
-                    if (response.status_code, body.get("code")) in (
-                        (400, "BAD_REQUEST"),
-                        (500, "INTERNAL_SERVER_ERROR"),
-                    ) and isinstance(body.get("error"), str):
+                    if _router_rejected_worker_removal(response):
                         cleanup.delete_requested = False
                     response.raise_for_status()
         while True:
@@ -534,7 +544,8 @@ class SGLangEngine(RayActor):
         self._is_scaled_out = register_sigterm_handler
         self._evicted = threading.Event()
         self._router_worker_id: str | None = None
-        self._router_unregister_submitted = False
+        # None means an asynchronous DELETE may have reached the Router.
+        self._router_unregister_submitted: bool | None = False
         self._sync_nextn_draft = False
         if register_sigterm_handler:
             self._register_sigterm_handler()
@@ -1362,7 +1373,7 @@ class SGLangEngine(RayActor):
             logger.warning(f"Failed to register engine to router: {e}")
             return False
 
-    def _wait_for_router_removal(self, worker_url: str, timeout: float) -> bool:
+    def _wait_for_router_removal(self, worker_url: str, timeout: float, *, wait: bool = True) -> bool:
         deadline = time.monotonic() + timeout
         last_error = None
         while True:
@@ -1372,16 +1383,19 @@ class SGLangEngine(RayActor):
                     timeout=min(5.0, max(1.0, deadline - time.monotonic())),
                 )
                 response.raise_for_status()
-                workers = response.json().get("workers", [])
-                if not any(
-                    isinstance(worker, dict) and router_worker_base_url(worker.get("url", "")) == worker_url
-                    for worker in workers
+                workers = response.json()["workers"]
+                if not isinstance(workers, list) or any(
+                    not isinstance(worker, dict) or not isinstance(worker.get("url"), str) for worker in workers
                 ):
+                    raise ValueError("invalid Router worker list")
+                if not any(router_worker_base_url(worker["url"]) == worker_url for worker in workers):
                     return True
                 last_error = None
             except Exception as e:
                 last_error = e
 
+            if not wait:
+                return False
             if time.monotonic() >= deadline:
                 error_suffix = f": {last_error}" if last_error is not None else ""
                 logger.warning(f"Timed out waiting for worker {worker_url} to leave the router{error_suffix}")
@@ -1392,27 +1406,18 @@ class SGLangEngine(RayActor):
         if self.node_rank != 0 or not self.router_ip or not self.router_port:
             return True
         worker_url = f"http://{self.server_host}:{self.server_port}"
-        router_version = parse(sglang_router.__version__)
-        if self._router_unregister_submitted:
-            if not wait_for_removal or router_version < parse("0.3.0"):
-                return True
-            removed = self._wait_for_router_removal(worker_url, timeout)
-            if not removed:
-                self._router_unregister_submitted = False
+        async_removal = parse(sglang_router.__version__) >= parse("0.3.0")
+        if self._router_unregister_submitted is True:
+            return not wait_for_removal or not async_removal or self._wait_for_router_removal(worker_url, timeout)
+        if self._router_unregister_submitted is None:
+            removed = self._wait_for_router_removal(worker_url, timeout, wait=wait_for_removal)
+            if removed:
+                self._router_unregister_submitted = True
             return removed
 
         try:
-            if router_version < parse("0.3.0"):
-                response = requests.delete(
-                    f"http://{self.router_ip}:{self.router_port}/workers/{quote(worker_url, safe='')}",
-                    timeout=timeout,
-                )
-            elif self._router_worker_id is not None:
-                response = requests.delete(
-                    f"http://{self.router_ip}:{self.router_port}/workers/{quote(self._router_worker_id, safe='')}",
-                    timeout=timeout,
-                )
-            else:
+            worker_id = self._router_worker_id if async_removal else worker_url
+            if worker_id is None:
                 workers_response = requests.get(
                     f"http://{self.router_ip}:{self.router_port}/workers",
                     timeout=timeout,
@@ -1445,18 +1450,26 @@ class SGLangEngine(RayActor):
                 if worker_id is None or str(worker_id) == "":
                     logger.warning(f"Router worker {worker_url} did not have a worker ID during unregister.")
                     return False
+            # Router 0.3+ queues DELETE by URL, even at the ID endpoint.
+            # Record the possible submission before sending it so another
+            # caller cannot enqueue a duplicate after an ambiguous failure.
+            if async_removal:
+                self._router_unregister_submitted = None
+            try:
                 response = requests.delete(
                     f"http://{self.router_ip}:{self.router_port}/workers/{quote(str(worker_id), safe='')}",
                     timeout=timeout,
                 )
+            except ConnectTimeout:
+                self._router_unregister_submitted = False  # The request was never sent.
+                raise
             if response.status_code != 404:
+                if async_removal and _router_rejected_worker_removal(response):
+                    self._router_unregister_submitted = False
                 response.raise_for_status()
             self._router_unregister_submitted = True
-            if wait_for_removal and router_version >= parse("0.3.0"):
-                removed = self._wait_for_router_removal(worker_url, timeout)
-                if not removed:
-                    self._router_unregister_submitted = False
-                    return False
+            if wait_for_removal and async_removal and not self._wait_for_router_removal(worker_url, timeout):
+                return False
             logger.info(f"Unregistered engine {worker_url} from router {self.router_ip}:{self.router_port}")
             return True
         except Exception as e:

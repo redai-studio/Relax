@@ -744,12 +744,15 @@ class SGLangBackendAdapter:
                 raise RuntimeError("Cannot confirm backend abort without any worker targets")
 
         async def abort(url: str, *, final: bool) -> None:
-            try:
-                await post(f"{url}/abort_request", {"rid": attempt.wire_id}, client=self._managed_http, max_retries=1)
-            except httpx.ConnectError:
+            async def retire() -> bool:
                 if not await self._retire_exited_worker(url):
-                    raise
+                    return False
                 targets.discard(url)
+                return True
+
+            await post(
+                f"{url}/abort_request", {"rid": attempt.wire_id}, client=self._managed_http, on_connect_error=retire
+            )
             if final:
                 targets.discard(url)
 

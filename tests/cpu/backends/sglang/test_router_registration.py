@@ -504,7 +504,7 @@ def test_unregister_waits_for_all_dp_rank_workers_to_leave(monkeypatch, sglang_e
     ]
 
 
-def test_unregister_timeout_allows_a_later_retry(monkeypatch, sglang_engine_module):
+def test_unregister_wait_timeout_continues_polling_without_another_delete(monkeypatch, sglang_engine_module):
     requests = _RouterRequests(worker_lists=[[{"url": "http://worker:8000@0"}]])
     monkeypatch.setattr(sglang_engine_module, "requests", requests)
     monkeypatch.setattr(sglang_engine_module, "time", _Clock())
@@ -512,7 +512,56 @@ def test_unregister_timeout_allows_a_later_retry(monkeypatch, sglang_engine_modu
     engine._router_worker_id = "physical-worker-id"
 
     assert not engine.unregister_from_router(wait_for_removal=True, timeout=1.0)
-    assert engine._router_unregister_submitted is False
+    requests.worker_lists = [[]]
+    assert engine.unregister_from_router(wait_for_removal=True, timeout=1.0)
+    assert requests.deletes == ["http://router:30000/workers/physical-worker-id"]
+
+
+def test_retire_exited_worker_lost_delete_response_is_polled_across_shutdown(monkeypatch, sglang_engine_module):
+    requests = _RouterRequests(worker_lists=[[{"url": "http://worker:8000@0"}, {"url": "http://worker:8000@1"}]])
+    delete = requests.delete
+
+    def lose_reply(url, timeout):
+        response = delete(url, timeout)
+        if len(requests.deletes) == 1:
+            raise ReadTimeout("Router queued the removal but the client did not receive the reply")
+        return response
+
+    monkeypatch.setattr(requests, "delete", lose_reply)
+    monkeypatch.setattr(sglang_engine_module, "requests", requests)
+    engine = _make_engine(sglang_engine_module)
+    engine.args.rollout_external = False
+    engine.process = SimpleNamespace(exitcode=1, pid=123, is_alive=lambda: False)
+    engine._router_worker_id = "physical-worker-id"
+
+    assert not engine.retire_exited_server(engine.get_url())
+    engine.shutdown()
+    assert not engine.retire_exited_server(engine.get_url())
+    requests.worker_lists = [[]]
+    assert engine.retire_exited_server(engine.get_url())
+    assert requests.deletes == ["http://router:30000/workers/physical-worker-id"]
+
+
+@pytest.mark.parametrize("connect_timeout", [True, False])
+def test_unregister_can_retry_a_delete_that_was_not_queued(monkeypatch, sglang_engine_module, connect_timeout):
+    requests = _RouterRequests()
+
+    def delete(url, timeout):
+        requests.deletes.append(url)
+        if len(requests.deletes) == 1:
+            if connect_timeout:
+                raise ConnectTimeout("Router connection was not established")
+            return _Response(500, {"code": "INTERNAL_SERVER_ERROR", "error": "Job queue shut down"})
+        return _Response(202)
+
+    monkeypatch.setattr(requests, "delete", delete)
+    monkeypatch.setattr(sglang_engine_module, "requests", requests)
+    engine = _make_engine(sglang_engine_module)
+    engine._router_worker_id = "physical-worker-id"
+
+    assert not engine.unregister_from_router()
+    assert engine.unregister_from_router()
+    assert requests.deletes == ["http://router:30000/workers/physical-worker-id"] * 2
 
 
 def _pd_engine(module, worker_type="prefill"):
