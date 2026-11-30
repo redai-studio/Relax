@@ -333,6 +333,8 @@ TRAIN_ARGS=(
     --actor-num-nodes 16
     --actor-num-gpus-per-node 8
     --sft-max-in-flight-steps 2
+    # Leave room for a cold first update without buffering an extra batch.
+    --sft-tq-timeout-minutes 60
     --num-data-storage-units 2
     "${MODEL_ARGS[@]}"
     "${CKPT_ARGS[@]}"
