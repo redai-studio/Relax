@@ -2927,7 +2927,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         dist.barrier(group=get_gloo_group())
 
-        save_options: dict[str, Any] = {}
+        checkpointing_context = None
         if (
             self.args.async_save
             and getattr(self.args, "ckpt_assume_constant_structure", False)
@@ -2935,14 +2935,14 @@ class MegatronTrainRayActor(TrainRayActor):
         ):
             if not hasattr(self, "_checkpoint_save_context"):
                 self._checkpoint_save_context: dict[str, Any] = {}
-            save_options["checkpointing_context"] = self._checkpoint_save_context
+            checkpointing_context = self._checkpoint_save_context
         save(
             rollout_id,
             self.model,
             self.optimizer,
             self.opt_param_scheduler,
             lora_only=self.role == "actor" and self.args.save_lora_only,
-            **save_options,
+            checkpointing_context=checkpointing_context,
         )
 
         if (force_sync or self._is_standard_dpo()) and self.args.async_save:

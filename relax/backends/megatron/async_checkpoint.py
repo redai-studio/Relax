@@ -9,7 +9,7 @@ from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import partial
+from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Queue
 from threading import Event
@@ -32,8 +32,16 @@ _GIB = 2**30
 _PINNED_BLOCK_BYTES = _GIB
 
 _WriteTensor = tuple[WriteItem, torch.Tensor]
-_checkpoint_source: ContextVar[Any] = ContextVar("checkpoint_source", default=None)
+_checkpoint_source: ContextVar["_SaveScope | None"] = ContextVar("checkpoint_source", default=None)
 _installed = False
+
+
+@dataclass
+class _SaveScope:
+    optimizer: Any
+    snapshots: list["_SnapshotWrite"] = field(default_factory=list)
+    prepared_group: dist.ProcessGroup | None = None
+    scheduling: bool = False
 
 
 def is_installed() -> bool:
@@ -46,9 +54,20 @@ def is_installed() -> bool:
 def checkpoint_source(optimizer: Any) -> Iterator[None]:
     """Expose optimizer storage eligibility while resolving a checkpoint
     plan."""
-    token = _checkpoint_source.set(optimizer)
+    scope = _SaveScope(optimizer)
+    token = _checkpoint_source.set(scope)
     try:
         yield
+    except BaseException as exc:
+        try:
+            if scope.prepared_group is not None and not scope.scheduling:
+                scope.scheduling = True
+                # Peers arrive here through the queue's pre-submit check.
+                _any_rank(True, scope.prepared_group)
+        finally:
+            for snapshot in scope.snapshots:
+                snapshot.cancel(exc)
+        raise
     finally:
         _checkpoint_source.reset(token)
 
@@ -74,6 +93,10 @@ class _DeferredCopy:
         self._copies: list[tuple[torch.Tensor, torch.Tensor]] = []
         self._state_storage: dict[int, list[tuple[int, int]]] = defaultdict(list)
         for part in getattr(optimizer, "chained_optimizers", (optimizer,)):
+            # Unrecognized nested wrappers must take the foreground path,
+            # without accessing a multi-optimizer wrapper's .optimizer property.
+            if hasattr(part, "chained_optimizers"):
+                continue
             config = getattr(part, "config", None)
             unsupported_config = any(
                 getattr(config, flag, False)
@@ -169,6 +192,12 @@ class _DeferredCopy:
         self._finished.wait()
         if self._error is not None:
             raise RuntimeError(f"Checkpoint D2H failed: {self._error}")
+
+    def cancel(self, error: BaseException) -> None:
+        """Release sources when their writer could not be started."""
+        self._error = f"{type(error).__name__}: {error}"
+        self._copies.clear()
+        self._finished.set()
 
 
 def wait_for_checkpoint_copy(optimizer: Any) -> None:
@@ -347,9 +376,23 @@ class _ThreadCaller:
         if self._future is not None or request.preload_fn is not None:
             raise RuntimeError("Async checkpoint requires a frozen snapshot and one in-flight request")
         if request.async_fn is not None:
-            self._future = self._executor.submit(
-                request.async_fn, *request.async_fn_args, **(request.async_fn_kwargs or {})
-            )
+            try:
+                self._future = self._executor.submit(
+                    request.async_fn, *request.async_fn_args, **(request.async_fn_kwargs or {})
+                )
+            except BaseException as exc:
+                # submit() can enqueue work before starting its first thread.
+                # Drain/cancel it before returning staging storage to the pool.
+                self._executor.shutdown(wait=True, cancel_futures=True)
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="relax-async-checkpoint")
+                if not isinstance(request.async_fn, _SnapshotWrite):
+                    raise
+                request.async_fn.cancel(exc)
+                # Keep NVRx's request queue aligned across ranks. Its normal
+                # finalizer propagates the queued error and rejects the save.
+            else:
+                if isinstance(request.async_fn, _SnapshotWrite):
+                    request.async_fn.submitted = True
 
     def is_current_async_call_done(self, blocking: bool = False, no_dist: bool = False) -> bool:
         if blocking and self._future is not None:
@@ -390,6 +433,78 @@ def _write_snapshot(
             pool.release()
 
 
+class _SnapshotWrite:
+    """Own staging resources until submission transfers them to the writer."""
+
+    def __init__(
+        self,
+        write: Callable[..., None],
+        pool: _PinnedBufferPool | None,
+        deferred: _DeferredCopy | None,
+        buckets: list[Any],
+        results: Queue,
+    ) -> None:
+        self.submitted = False
+        self._cancelled = False
+        self._write = write
+        self._pool = pool
+        self._deferred = deferred
+        self._buckets = buckets
+        self._results = results
+
+    def __call__(self, *args: Any) -> None:
+        _write_snapshot(self._write, *args, pool=self._pool, deferred=self._deferred)
+
+    def cancel(self, error: BaseException) -> None:
+        if self.submitted or self._cancelled:
+            return
+        self._cancelled = True
+        if self._deferred is not None:
+            self._deferred.cancel(error)
+        self._results.put(error if isinstance(error, Exception) else RuntimeError(str(error)))
+        self._buckets.clear()
+        if self._pool is not None:
+            self._pool.release()
+
+
+def _create_pinned_pool(group: dist.ProcessGroup) -> _PinnedBufferPool | None:
+    """Validate and reserve rank-local budgets with matching collectives."""
+    error = None
+    try:
+        budget_gib = int(os.getenv("RELAX_CHECKPOINT_PINNED_POOL_GIB", "0"))
+        warm_gib = int(os.getenv("RELAX_CHECKPOINT_PINNED_WARM_GIB", str(budget_gib)))
+        pack_pinned = os.getenv("RELAX_CHECKPOINT_PINNED_PACK") == "1"
+        if not 0 <= warm_gib <= budget_gib:
+            raise ValueError("Pinned checkpoint memory requires 0 <= warm GiB <= pool GiB")
+        if warm_gib != budget_gib and not pack_pinned:
+            raise ValueError("Growing a checkpoint pool after prewarm requires pinned block packing")
+    except ValueError as exc:
+        error = exc
+    if _any_rank(error is not None, group):
+        if error is not None:
+            raise error
+        raise ValueError("Invalid pinned checkpoint configuration on another rank")
+
+    pool = None
+    failed = False
+    if budget_gib:
+        try:
+            pool = _PinnedBufferPool(budget_gib * _GIB, warm_gib * _GIB, pack_pinned)
+        except RuntimeError:
+            failed = True
+            logger.warning("Could not reserve %d GiB of pinned checkpoint memory", budget_gib)
+    if _any_rank(failed, group):
+        pool = None
+        from relax.utils.memory_utils import clear_memory
+
+        clear_memory(clear_host_memory=True)
+        logger.warning("Using pageable checkpoint staging after pinned buffer reservation failed")
+        return _PinnedBufferPool(0, 0, False)
+    if pool is not None:
+        logger.info("Prewarmed %d/%d GiB of pinned checkpoint memory", warm_gib, budget_gib)
+    return pool
+
+
 def install(args: Namespace) -> None:
     """Install with --custom-megatron-init-path on every training rank."""
     global _installed
@@ -404,8 +519,6 @@ def install(args: Namespace) -> None:
         and not getattr(args, "async_ckpt_use_cpu_shm", False)
     ):
         raise ValueError("Async checkpoint requires torch_dist, NVRx async save, and CPU SHM disabled")
-    if os.getenv("RELAX_CHECKPOINT_SNAPSHOT_MODE", "overlap") != "overlap":
-        raise ValueError("RELAX_CHECKPOINT_SNAPSHOT_MODE must be overlap or unset")
     defer_optimizer = not any(
         getattr(args, name, False)
         for name in (
@@ -440,27 +553,7 @@ def install(args: Namespace) -> None:
     rank = dist.get_rank(group=group)
     device = torch.device("cuda", torch.cuda.current_device())
     copy_stream = torch.cuda.Stream(device=device)
-    budget_gib = int(os.getenv("RELAX_CHECKPOINT_PINNED_POOL_GIB", "0"))
-    warm_gib = int(os.getenv("RELAX_CHECKPOINT_PINNED_WARM_GIB", str(budget_gib)))
-    pack_pinned = os.getenv("RELAX_CHECKPOINT_PINNED_PACK") == "1"
-    if not 0 <= warm_gib <= budget_gib:
-        raise ValueError("Pinned checkpoint memory requires 0 <= warm GiB <= pool GiB")
-    if warm_gib != budget_gib and not pack_pinned:
-        raise ValueError("Growing a checkpoint pool after prewarm requires pinned block packing")
-    pool = None
-    if budget_gib:
-        try:
-            pool = _PinnedBufferPool(budget_gib * _GIB, warm_gib * _GIB, pack_pinned)
-        except RuntimeError:
-            logger.warning("Could not reserve %d GiB of pinned checkpoint memory on rank %d", budget_gib, rank)
-        if _any_rank(pool is None, group):
-            pool = _PinnedBufferPool(0, 0, False)
-            from relax.utils.memory_utils import clear_memory
-
-            clear_memory(clear_host_memory=True)
-            logger.warning("Using pageable checkpoint staging after pinned buffer reservation failed")
-        else:
-            logger.info("Prewarmed %d/%d GiB of pinned checkpoint memory on rank %d", warm_gib, budget_gib, rank)
+    pool = _create_pinned_pool(group)
     bounded_write = MCoreWriter.write_data_synchronously
     original_strategy = megatron_dcp.get_async_strategy
 
@@ -469,7 +562,8 @@ def install(args: Namespace) -> None:
             error = None
             self._pool_acquired = False
             self._deferred = None
-            source = _checkpoint_source.get()
+            scope = _checkpoint_source.get()
+            source = scope.optimizer if scope is not None else None
             try:
                 if defer_optimizer and source is not None:
                     prior = getattr(source, "_relax_checkpoint_copy", None)
@@ -495,8 +589,17 @@ def install(args: Namespace) -> None:
                 if error is not None:
                     raise error
                 raise RuntimeError("Async checkpoint could not prepare a snapshot on another rank")
+            if scope is not None:
+                scope.prepared_group = group
+                scope.scheduling = False
             if self._deferred is not None:
                 source._relax_checkpoint_copy = self._deferred
+            if self.has_data_to_write:
+                self._snapshot_write = _SnapshotWrite(
+                    bounded_write, pool, self._deferred, self._snapshot_buckets, self.results_queue
+                )
+                if scope is not None:
+                    scope.snapshots.append(self._snapshot_write)
 
         def _prepare_snapshot(self, plan: SavePlan, planner: SavePlanner) -> None:
             if (
@@ -536,16 +639,17 @@ def install(args: Namespace) -> None:
             if not self.has_data_to_write:
                 return None, None, []
             transforms = [self.transforms] if hasattr(self, "transforms") else []
-            write = partial(
-                _write_snapshot,
-                bounded_write,
-                transforms,
-                pool=pool,
-                deferred=self._deferred,
-            )
-            return write, None, [rank, self._snapshot_buckets, self.results_queue]
+            return self._snapshot_write, None, [transforms, rank, self._snapshot_buckets, self.results_queue]
 
     class SnapshotAsyncCallsQueue(AsyncCallsQueue):
+        def schedule_async_request(self, request: "AsyncRequest") -> int:
+            scope = _checkpoint_source.get()
+            if scope is not None and scope.prepared_group is not None:
+                scope.scheduling = True
+                if _any_rank(False, group):
+                    raise RuntimeError("Checkpoint preparation failed on another rank before writer submission")
+            return super().schedule_async_request(request)
+
         def _get_async_caller(self) -> _ThreadCaller:
             if self.persistent_caller is None:
                 self.persistent_caller = _ThreadCaller(group)
