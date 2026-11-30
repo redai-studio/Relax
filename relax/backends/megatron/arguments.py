@@ -398,7 +398,7 @@ def _derive_cluster_args_from_resource(args):
     if args.resource is None:
         return
 
-    num_gpus_per_node = getattr(args, "num_gpus_per_node", 8)
+    num_gpus_per_node = args.num_gpus_per_node
 
     # --- actor ---
     if "actor" in args.resource:

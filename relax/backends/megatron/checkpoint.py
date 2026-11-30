@@ -888,7 +888,7 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
         f"Load checkpoint from HuggingFace model into Megatron (requested_path={load_path}, source_path={source_path})"
     )
 
-    if getattr(args, "warm_hf_checkpoint_page_cache", False):
+    if args.warm_hf_checkpoint_page_cache:
         warm_hf_checkpoint_page_cache(source_path)
 
     with use_critic_lm_head_for_hf_load(ddp_model):

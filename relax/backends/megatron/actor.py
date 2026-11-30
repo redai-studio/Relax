@@ -1056,7 +1056,7 @@ class MegatronTrainRayActor(TrainRayActor):
         global_overrides = getattr(args, "sglang_json_model_override_args", None)
         global_quantization = getattr(args, "sglang_quantization", None)
         recipients = [("default", default_path, global_overrides, global_quantization)]
-        if getattr(args, "sglang_config", None) is not None:
+        if args.sglang_config is not None:
             from relax.distributed.ray.rollout import _resolve_sglang_config
 
             config = _resolve_sglang_config(args)
