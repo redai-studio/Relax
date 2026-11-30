@@ -40,6 +40,27 @@ logger = get_logger(__name__)
 EncodeMultimodalInputs = Callable[[dict], Awaitable[tuple[dict, float]]]
 
 
+async def _acquire_teacher_slot(slots: asyncio.Semaphore, timeout: float) -> None:
+    if timeout <= 0:
+        raise asyncio.TimeoutError
+    if not slots.locked():
+        await slots.acquire()
+        return
+    acquire = asyncio.create_task(slots.acquire())
+    try:
+        # wait_for can swallow an external cancellation racing with completion on Python 3.10/3.11.
+        done, _ = await asyncio.wait((acquire,), timeout=timeout)
+        if not done:
+            raise asyncio.TimeoutError
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        if acquire.cancel():
+            await asyncio.gather(acquire, return_exceptions=True)
+        elif not acquire.cancelled() and acquire.result():
+            slots.release()
+        raise
+    acquire.result()
+
+
 def _replace_response_eos_for_teacher(
     input_ids: Sequence[int],
     *,
@@ -415,7 +436,7 @@ class OpdManager:
                     if slots is not None:
                         remaining = max(0, deadline - loop.time())
                         try:
-                            await asyncio.wait_for(slots.acquire(), remaining)
+                            await _acquire_teacher_slot(slots, remaining)
                         except asyncio.TimeoutError as exc:
                             for index, sample, _, expected_ids in group[start:]:
                                 results[index] = (

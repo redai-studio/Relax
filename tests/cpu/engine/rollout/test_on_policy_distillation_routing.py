@@ -19,6 +19,7 @@ index and every one of its groups maps to the same replica.
 Run with: pytest tests/cpu/engine/rollout/test_on_policy_distillation_routing.py -v
 """
 
+import asyncio
 from argparse import Namespace
 from collections import Counter
 
@@ -232,3 +233,25 @@ async def test_managed_single_teacher_uses_default_handle_without_source(monkeyp
         monkeypatch.setattr(http_utils, "_http_client", client)
         assert await opd.OpdManager(args).score_teacher([sample]) == [True]
     assert sample.teacher_log_probs == [-0.25]
+
+
+@pytest.mark.asyncio
+async def test_teacher_slot_is_returned_when_acquire_races_with_cancellation(monkeypatch):
+    slots = asyncio.BoundedSemaphore(1)
+    await slots.acquire()
+    acquire = slots.acquire
+    waiting = asyncio.Event()
+
+    async def acquire_and_cancel_waiter():
+        waiting.set()
+        acquired = await acquire()
+        waiter.cancel()
+        return acquired
+
+    monkeypatch.setattr(slots, "acquire", acquire_and_cancel_waiter)
+    waiter = asyncio.create_task(opd._acquire_teacher_slot(slots, timeout=2))
+    await asyncio.wait_for(waiting.wait(), timeout=2)
+    slots.release()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert not slots.locked()

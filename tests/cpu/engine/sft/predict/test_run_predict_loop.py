@@ -532,11 +532,16 @@ async def test_predict_workload_uses_managed_admission_and_returns_permits(monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unconfirmed", [None, "first", "pending"])
 async def test_predict_batch_cancels_sibling_and_prioritizes_unconfirmed_dispatch(monkeypatch, unconfirmed):
+    from importlib import import_module
+
     import httpx
 
     from relax.engine.inference.executor import InferenceRequestExecutor
     from relax.engine.rollout.workload import RolloutWorkload
     from relax.utils import http_utils
+
+    # Exclude the first lazy import from the prediction deadline.
+    import_module("relax.engine.rollout.sglang_rollout")
 
     started = asyncio.Event()
     cancelled = asyncio.Event()
@@ -588,8 +593,16 @@ async def test_predict_batch_cancels_sibling_and_prioritizes_unconfirmed_dispatc
     async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
         monkeypatch.setattr(http_utils, "_http_client", client)
         error = DistributedPostUnconfirmed if unconfirmed else httpx.ConnectError
-        with pytest.raises(error):
-            await asyncio.wait_for(workload.generate_predict(["failed", "pending"]), timeout=2)
+        prediction = asyncio.create_task(workload.generate_predict(["failed", "pending"]))
+        try:
+            done, _ = await asyncio.wait((prediction,), timeout=2)
+            assert prediction in done, "predict did not cancel the pending request after its sibling failed"
+            with pytest.raises(error):
+                prediction.result()
+        finally:
+            if not prediction.done():
+                prediction.cancel()
+                await asyncio.gather(prediction, return_exceptions=True)
 
     assert cancelled.is_set()
     assert batch_sizes == [2]
