@@ -346,3 +346,64 @@ async def test_policy_abort_cancels_managed_admission_wait(monkeypatch):
             await asyncio.wait_for(task, 2)
     assert not sent
     assert not owner.ledger.permits
+
+
+@pytest.mark.asyncio
+async def test_teacher_reuses_freed_slot_while_another_teacher_is_running(monkeypatch):
+    import json
+
+    from relax.engine.rollout.on_policy_distillation import OpdManager
+    from relax.utils import http_utils
+    from relax.utils.types import Sample
+
+    teacher_a, remote_a = _owner(Role.TEACHER)
+    teacher_b, remote_b = _owner(Role.TEACHER)
+    teacher_a.pool.backend.router.url = "http://teacher-a"
+    teacher_b.pool.backend.router.url = "http://teacher-b"
+    slow_started = asyncio.Event()
+    allow_slow = asyncio.Event()
+    batch_sizes = {"a": [], "b": []}
+
+    def record_batch(key, owner, remote):
+        async def admit(role, requests):
+            batch_sizes[key].append(len(requests))
+            return await owner.route_and_admit_batch(role, requests)
+
+        remote.route_and_admit_batch.remote = admit
+
+    record_batch("a", teacher_a, remote_a)
+    record_batch("b", teacher_b, remote_b)
+    worker = OpdManager(
+        SimpleNamespace(
+            _teacher_inference_managers={"a": remote_a, "b": remote_b},
+            opd_teacher_timeout_s=2,
+            opd_teacher_connector_limit=2,
+            opd_teacher_routes_map=None,
+            opd_token_selection="student_sampled",
+            opd_kl_coef=1.0,
+            opd_loss_coef=0.0,
+        )
+    )
+    samples = [
+        Sample(tokens=[10, token], response_length=1, metadata={"teacher_id": teacher})
+        for teacher, token in [("a", 11), ("a", 12), ("b", 13), ("b", 14)]
+    ]
+
+    async def respond(request):
+        token = json.loads(request.content)["input_ids"][-1]
+        if token == 12:
+            slow_started.set()
+            await allow_slow.wait()
+        elif token == 11:
+            await slow_started.wait()
+        elif token == 14:
+            allow_slow.set()
+        return httpx.Response(200, json={"meta_info": {"input_token_logprobs": [[None, 10], [-0.2, token]]}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        assert await asyncio.wait_for(worker.score_teacher(samples), timeout=3) == [True] * 4
+
+    assert batch_sizes == {"a": [2], "b": [1, 1]}
+    assert all(sample.teacher_log_probs == pytest.approx([-0.2]) for sample in samples)
+    assert not teacher_a.requests.permits and not teacher_b.requests.permits

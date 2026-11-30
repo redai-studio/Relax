@@ -267,14 +267,8 @@ class RolloutWorkload(ReloadableMixin):
             return payload
 
         payloads = await asyncio.gather(*(prepare(prompt, mm) for prompt, mm in zip(prompts, media, strict=True)))
-        outputs = await executor.generate_json_batch(payloads)
-        for output in outputs:
-            if isinstance(output, http_utils.DistributedPostUnconfirmed):
-                raise output
-        results = []
-        for index, output in enumerate(outputs):
-            if isinstance(output, BaseException):
-                raise output
+
+        def process_response(index: int, output: Any) -> str:
             if samples is not None:
                 sample = samples[index]
                 sample.response = output["text"]
@@ -291,8 +285,9 @@ class RolloutWorkload(ReloadableMixin):
                 sample.update_from_meta_info(self.args, meta_info)
                 if sample.status not in (Sample.Status.COMPLETED, Sample.Status.TRUNCATED):
                     raise RuntimeError(f"SFT predict sample {sample.index} did not complete: {sample.status}")
-            results.append(output["text"] if isinstance(output, dict) and "text" in output else str(output))
-        return results
+            return output["text"] if isinstance(output, dict) and "text" in output else str(output)
+
+        return await executor.generate_json_batch(payloads, fail_fast=True, process_response=process_response)
 
     # ------------------------------ debug dump -----------------------------
 

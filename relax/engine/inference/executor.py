@@ -364,7 +364,9 @@ class InferenceRequestExecutor:
         replica_cursors: list[int | None] | None = None,
         timeout: float | None = None,
         wait_for_ready: bool = True,
-    ) -> list[dict[str, Any] | BaseException]:
+        fail_fast: bool = False,
+        process_response: Callable[[int, Any], Any] | None = None,
+    ) -> list[Any]:
         """Admit a caller-owned batch and send each generation
         independently."""
         cursors = [None] * len(payloads) if replica_cursors is None else replica_cursors
@@ -377,25 +379,31 @@ class InferenceRequestExecutor:
         try:
             admitted = await asyncio.wait_for(self.admit(requests), timeout)
         except asyncio.TimeoutError as exc:
+            if fail_fast:
+                raise
             return [exc] * len(requests)
 
-        async def send(result: AdmittedRequest | Exception, payload: dict[str, Any], cursor: int | None) -> Any:
+        async def send(
+            index: int, result: AdmittedRequest | Exception, payload: dict[str, Any], cursor: int | None
+        ) -> Any:
             if wait_for_ready and isinstance(result, RoutingError) and result.code == "unavailable":
                 await self.manager_call("wait_ready", self.role, result.model_id)
-                return await self.generate_json(payload, replica_cursor=cursor)
-            if isinstance(result, Exception):
+                output = await self.generate_json(payload, replica_cursor=cursor)
+            elif isinstance(result, Exception):
                 raise result
-            result.replica_cursor = cursor
-            return await self.send_admitted_json(result, payload)
+            else:
+                result.replica_cursor = cursor
+                output = await self.send_admitted_json(result, payload)
+            return output if process_response is None else process_response(index, output)
 
         remaining = None if deadline is None else max(0, deadline - loop.time())
         tasks = [
-            asyncio.create_task(asyncio.wait_for(send(result, payload, cursor), remaining))
-            for result, payload, cursor in zip(admitted, payloads, cursors, strict=True)
+            asyncio.create_task(asyncio.wait_for(send(index, result, payload, cursor), remaining))
+            for index, (result, payload, cursor) in enumerate(zip(admitted, payloads, cursors, strict=True))
         ]
         completed = False
         try:
-            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            outcomes = await asyncio.gather(*tasks, return_exceptions=not fail_fast)
             completed = True
             return outcomes
         finally:

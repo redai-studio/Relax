@@ -4,7 +4,6 @@ import asyncio
 import json
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -394,18 +393,58 @@ class OpdManager:
         async def score_group(source: str) -> None:
             group = groups[source]
             executor = self._teacher_executor(managers[source], source)
-            batch_size = self._teacher_limit or len(group)
-            for start in range(0, len(group), batch_size):
-                batch = group[start : start + batch_size]
-                try:
-                    responses = await self._post_teacher_batch(
-                        executor, [(sample, payload) for _, sample, payload, _ in batch]
-                    )
-                except asyncio.TimeoutError as exc:
-                    responses = [exc] * len(batch)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + float(self.args.opd_teacher_timeout_s)
+            slots = self._teacher_slots
+            batches: list[asyncio.Task] = []
+            unstarted: dict[asyncio.Task, int] = {}
+
+            async def score_batch(batch: list[tuple[int, Sample, dict, list[int] | None]]) -> None:
+                unstarted.pop(asyncio.current_task())
+                responses = await self._post_teacher_batch(
+                    executor, [(sample, payload) for _, sample, payload, _ in batch], deadline
+                )
                 for (index, sample, _, expected_ids), data in zip(batch, responses, strict=True):
                     response = self._decode_logprob(data, sample, "teacher prefill", expected_ids)
                     results[index] = self._apply_teacher_response(sample, response, expected_ids is not None)
+
+            try:
+                start = 0
+                while start < len(group):
+                    end = len(group)
+                    if slots is not None:
+                        remaining = max(0, deadline - loop.time())
+                        try:
+                            await asyncio.wait_for(slots.acquire(), remaining)
+                        except asyncio.TimeoutError as exc:
+                            for index, sample, _, expected_ids in group[start:]:
+                                results[index] = (
+                                    self._decode_logprob(exc, sample, "teacher prefill", expected_ids) is not None
+                                )
+                            break
+                        end = start + 1
+                        # Further acquires cannot suspend while a slot is available.
+                        while end < len(group) and not slots.locked():
+                            await slots.acquire()
+                            end += 1
+                    task = asyncio.create_task(score_batch(group[start:end]))
+                    unstarted[task] = end - start
+                    batches.append(task)
+                    start = end
+                outcomes = await asyncio.gather(*batches, return_exceptions=True)
+            finally:
+                for batch in batches:
+                    if not batch.done():
+                        batch.cancel()
+                try:
+                    await asyncio.gather(*batches, return_exceptions=True)
+                finally:
+                    if slots is not None:
+                        for _ in range(sum(unstarted.values())):
+                            slots.release()
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
 
         outcomes = await asyncio.gather(*(score_group(source) for source in groups), return_exceptions=True)
         for outcome in outcomes:
@@ -414,47 +453,48 @@ class OpdManager:
         return results
 
     async def _post_teacher_batch(
-        self, executor: "InferenceRequestExecutor", entries: list[tuple[Sample, dict]]
+        self, executor: "InferenceRequestExecutor", entries: list[tuple[Sample, dict]], deadline: float
     ) -> list[Any]:
         from relax.engine.inference.routing import RoutingError
 
+        slots = self._teacher_slots
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + float(self.args.opd_teacher_timeout_s)
+        tasks = []
+        admitted = []
 
-        async def admit(slots: AsyncExitStack) -> list["AdmittedRequest | Exception"]:
-            if self._teacher_slots is not None:
-                # Avoid interleaving partial reservations for concurrent batches.
-                async with self._teacher_batch_reservation:
-                    for _ in entries:
-                        await slots.enter_async_context(self._teacher_slots)
+        async def send(result: "AdmittedRequest | Exception", sample: Sample, payload: dict) -> Any:
+            if isinstance(result, RoutingError) and result.code == "unavailable":
+                await executor.manager_call("wait_ready", executor.role, result.model_id)
+                return await executor.generate_json(payload, replica_cursor=sample.group_index)
+            if isinstance(result, Exception):
+                raise result
+            return await executor.send_admitted_json(result, payload)
+
+        def release_slot(task: asyncio.Task) -> None:
+            if slots is not None:
+                slots.release()
+
+        try:
             requests = [
                 (executor.payload_trace_id(payload), None, None, sample.group_index or 0, None)
                 for sample, payload in entries
             ]
-            return await executor.admit(requests)
-
-        async with AsyncExitStack() as slots:
-            admitted = await asyncio.wait_for(admit(slots), timeout=max(0, deadline - loop.time()))
-
-            async def send(result: "AdmittedRequest | Exception", sample: Sample, payload: dict) -> Any:
-                if isinstance(result, RoutingError) and result.code == "unavailable":
-                    await executor.manager_call("wait_ready", executor.role, result.model_id)
-                    return await executor.generate_json(payload, replica_cursor=sample.group_index)
-                if isinstance(result, Exception):
-                    return result
-                return await executor.send_admitted_json(result, payload)
-
             try:
-                remaining = max(0, deadline - loop.time())
-                return await asyncio.gather(
-                    *(
-                        asyncio.wait_for(send(result, sample, payload), remaining)
-                        for result, (sample, payload) in zip(admitted, entries, strict=True)
-                    ),
-                    return_exceptions=True,
-                )
-            finally:
-                await executor.release_admitted_batch(admitted)
+                admitted = await asyncio.wait_for(executor.admit(requests), max(0, deadline - loop.time()))
+            except asyncio.TimeoutError as exc:
+                return [exc] * len(entries)
+            remaining = max(0, deadline - loop.time())
+            for result, (sample, payload) in zip(admitted, entries, strict=True):
+                task = asyncio.create_task(asyncio.wait_for(send(result, sample, payload), remaining))
+                if slots is not None:
+                    task.add_done_callback(release_slot)
+                tasks.append(task)
+            return await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            if slots is not None:
+                for _ in range(len(entries) - len(tasks)):
+                    slots.release()
+            await executor.release_admitted_batch(admitted)
 
     async def score_student_at_teacher(
         self,
@@ -515,9 +555,8 @@ class OpdManager:
 
         if not hasattr(self, "_teacher_executors"):
             self._teacher_executors = {}
-            self._teacher_limit = max(0, int(getattr(self.args, "opd_teacher_connector_limit", 256)))
-            self._teacher_slots = asyncio.Semaphore(self._teacher_limit) if self._teacher_limit else None
-            self._teacher_batch_reservation = asyncio.Lock()
+            limit = int(getattr(self.args, "opd_teacher_connector_limit", 256))
+            self._teacher_slots = asyncio.Semaphore(limit) if limit > 0 else None
 
         cached = self._teacher_executors.get(source)
         if cached is None or cached.manager_handle is not manager:

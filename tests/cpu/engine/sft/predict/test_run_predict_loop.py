@@ -527,3 +527,70 @@ async def test_predict_workload_uses_managed_admission_and_returns_permits(monke
     assert not ledger.permits
     assert all(request["sampling_params"]["max_new_tokens"] == 512 for request in requests[:2])
     assert all(request["lora_path"] == "relax_policy_lora" for request in requests[:2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unconfirmed", [None, "first", "pending"])
+async def test_predict_batch_cancels_sibling_and_prioritizes_unconfirmed_dispatch(monkeypatch, unconfirmed):
+    import httpx
+
+    from relax.engine.inference.executor import InferenceRequestExecutor
+    from relax.engine.rollout.workload import RolloutWorkload
+    from relax.utils import http_utils
+
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    batch_sizes = []
+    permits = set()
+    fenced = set()
+
+    async def admit(role, requests):
+        batch_sizes.append(len(requests))
+        permits.update({"failed", "pending"})
+        return [("default", "http://engine", False, name) for name in ("failed", "pending")]
+
+    async def complete(permit):
+        permits.remove(permit)
+
+    async def fence(permit, poster):
+        fenced.add(permit)
+
+    async def ready():
+        pass
+
+    async def send(request):
+        if request.url.path == "/abort_request":
+            return httpx.Response(200)
+        if json.loads(request.content)["text"] == "failed":
+            await started.wait()
+            if unconfirmed == "first":
+                raise DistributedPostUnconfirmed("failed dispatch could not be stopped")
+            raise httpx.ConnectError("request was not sent", request=request)
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            if unconfirmed == "pending":
+                raise DistributedPostUnconfirmed("pending dispatch could not be stopped")
+            raise
+
+    owner = SimpleNamespace(
+        route_and_admit_batch=SimpleNamespace(remote=admit),
+        complete_request=SimpleNamespace(remote=complete),
+        fail_request_transport=SimpleNamespace(remote=fence),
+    )
+    workload = RolloutWorkload.__new__(RolloutWorkload)
+    workload.args = SimpleNamespace(_inference_manager_handle=owner, use_distributed_post=True)
+    workload.inference = SimpleNamespace(resume_health_monitoring=ready)
+    monkeypatch.setattr(http_utils, "send_distributed_request", send)
+    monkeypatch.setattr(InferenceRequestExecutor, "_connect_attempts", lambda self: 1)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        error = DistributedPostUnconfirmed if unconfirmed else httpx.ConnectError
+        with pytest.raises(error):
+            await asyncio.wait_for(workload.generate_predict(["failed", "pending"]), timeout=2)
+
+    assert cancelled.is_set()
+    assert batch_sizes == [2]
+    assert fenced == permits == {None: set(), "first": {"failed"}, "pending": {"pending"}}[unconfirmed]
