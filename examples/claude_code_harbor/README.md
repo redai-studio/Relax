@@ -98,9 +98,9 @@ sysctl -w user.max_user_namespaces=65536
 
 `config.yaml` 的 `claude_code.max_context_tokens` 设为 131072，脚本读取该值并统一设置训练 sequence length、rollout 和 SGLang context length。默认每轮 64 个 prompt group、每组 8 个 session，共 512 个逻辑训练样本；SC 拒绝零方差组（全成功或全失败），由现有流水线继续补采，直到凑齐 64 个有效组、512 个逻辑 Session；被拒绝的组不占训练批次名额。混合奖励组只减组内均值，不除以标准差。
 
-默认 `AGENTIC_RUNTIME_GROUPS=80`、`AGENTIC_PREPARE_GROUPS=16`、`AGENTIC_CONCURRENCY=96`。Runtime 只计算已放行且尚未完成的组，Prepare、Reward 和完成缓冲不计入 80 组目标。组完成或受控失败后补位；每个训练 batch 仍收集 64 个完整组、512 个逻辑 Session，未完成组和 FIFO 完成缓冲交给后续 batch。
+默认 `AGENTIC_RUNTIME_GROUPS=120`、`AGENTIC_PREPARE_GROUPS=16`、`AGENTIC_CONCURRENCY=136`。Runtime 只计算已放行且尚未完成的组，Prepare、Reward 和完成缓冲不计入 120 组目标。组完成或受控失败后补位；每个训练 batch 仍收集 64 个完整组、512 个逻辑 Session，未完成组和 FIFO 完成缓冲交给后续 batch。
 
-Runtime、Reward、完成缓冲和在途交付共同使用有界输出预算，默认最多持有 `80 + 64 = 144` 个尚未交付的组；驻留上限仍为 96。普通 batch 边界在 TQ 和 staleness 条件允许时保持生成开启；权重更新、`max_staleness=2`、下游背压和最终收尾仍会限制补位或暂停。最后一个 batch 和 final backfill 只补足训练欠账。未设置 `--agentic-runtime-groups` 的其他 recipe 保持原调度行为。
+Runtime、Reward、完成缓冲和在途交付共同使用有界输出预算，默认最多持有 `120 + 64 = 184` 个尚未交付的组；驻留上限仍为 136。普通 batch 边界在 TQ 和 staleness 条件允许时保持生成开启；权重更新、`max_staleness=2`、下游背压和最终收尾仍会限制补位或暂停。最后一个 batch 和 final backfill 只补足训练欠账。未设置 `--agentic-runtime-groups` 的其他 recipe 保持原调度行为。
 
 `agentic/scheduler/` 指标分别记录 Runtime、Prepare、Reward、完成缓冲、TQ 在途组及驻留上限；`refill_blocked/` 区分权重更新、staleness、交付背压、完成缓冲压力和准备未就绪等原因。
 
@@ -144,6 +144,42 @@ bash scripts/entrypoint/ray-job.sh \
 `--load` 和 `--save` 都使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，重启时保持这两个变量即可从已有 checkpoint 恢复；实验日志名带时间戳，但 checkpoint 路径不变。默认阻塞提交时，提交与 driver 输出位于 `examples/claude_code_harbor/scripts/log/${EXP_NAME}-<timestamp>.log`；设置 `RAY_NO_WAIT=1` 时该文件只保留提交输出，driver 日志用 `ray job logs --address="$RAY_DASHBOARD_ADDRESS" <job-id>` 查看。训练使用 ClearML 和 metrics service。ClearML 配置和凭证需要对 Ray worker 可见。
 
 脚本不管理 GPU 占卡进程。本次验收由 `tmp` 内的外部监督器负责运行前释放占卡，以及结束或失败后恢复占卡。
+
+### 每节点物理 Session 池
+
+公共 Agentic Runtime 已包含 [PR #628](https://github.com/redai-studio/Relax/pull/628)
+的成员独立生成和结果／清理解耦。逻辑并发仍按完整 Group 计数：
+组内已完成的 Session 不会单独触发逻辑 Group 补位。参考 Mini SWE 的执行器配额，
+可保留较大的逻辑 Group 窗口，同时单独限制每节点实际运行的 Harbor trial。
+
+7P9D 脚本默认 `HARBOR_SESSION_CAPACITY_PER_NODE=48`，通过 `session_command.py`
+限制每节点最多 48 个物理 Session。任务先在节点本地 FIFO 中等候，获得槽位后才启动原有
+Harbor agent。设为 0 可关闭物理池并使用原入口；逻辑 Group 窗口由上述参数单独控制。
+每个 Session 物理资源释放后即可归还槽位，不等待其同组其他 Session 结束。Train 和 Eval
+共享同一节点池，Prepare 中已启动的 trial 也占物理槽位；排队时间计入 Runtime 现有的
+1800 秒首请求期限。
+
+以下显式配置与 7P9D 脚本默认值相同，Runtime 为 120 组、Prepare 为 16 组：
+
+```bash
+HARBOR_SESSION_CAPACITY_PER_NODE=48 \
+AGENTIC_RUNTIME_GROUPS=120 AGENTIC_PREPARE_GROUPS=16 AGENTIC_CONCURRENCY=136 \
+bash scripts/entrypoint/ray-job.sh \
+  examples/claude_code_harbor/scripts/run-qwen38-flash-next-192xgpu-7p9d-async-muon-sc.sh
+```
+
+48 是本 recipe 的配额，尚未证明适合任意节点和任务。当前 SessionShard 可能只分布在部分 Ray 节点；
+先核对实际宿主数量、每节点 CPU／祖先 cgroup 内存余量、任务峰值及 P/D HiCache。
+预启动的 Prepare 也会等待首个模型请求，不能让它耗尽某个宿主的全部物理槽位。
+此例不改变每组 8 个样本、GBS512、SC、128K、decode FP8 KV、7P9D 或 L3 的配置。
+
+池状态位于节点本地 `${HARBOR_SIF_CACHE_ROOT}/session-pools/<run-scope-hash>/`，
+作用域由本轮 submission ID 传入；所有参与进程必须使用相同配额。
+槽位复用要求现有 `ResourceReleaseGuard` 对精确 Session/nonce 发布 `released`：
+已确认 supervisor 退出、后代回收且任务 cgroup 为空。根进程退出、超时或逻辑完成不能替代证明。
+清理不确定时槽位保持隔离，不因 TTL 自动回收，也不撤销已成功导出的结果；应检查相应
+资源证明和诊断文件，而不是删除活跃池状态。新代码应先在真实 Harbor 沙箱验证该释放链，
+再验收完整训练步、权重同步和有效组吞吐；CPU 槽位测试不代表端到端提速。
 
 ### 可选的 Prefill Mooncake L3
 

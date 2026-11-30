@@ -502,6 +502,9 @@ def run_supervised(parent_pid: int, command: list[str]) -> None:
                 break
             time.sleep(0.2)
     finally:
+        # Reuse the existing 5 + 3 + 1.5s inner budget, without extending the
+        # adapter or launcher grace when the direct child is reaped early.
+        shutdown_deadline = time.monotonic() + 9.5 if release_profile else None
         _supervisor_shutdown_stage("terminate-child-group")
 
         def signal_owned_group(sig: int) -> None:
@@ -542,7 +545,11 @@ def run_supervised(parent_pid: int, command: list[str]) -> None:
             # poll() already reaped this child; never signal a recycled PGID.
             returncode = process.returncode
         _supervisor_shutdown_stage("join-adopted-children")
-        if not _join_adopted_children():
+        if release_profile:
+            children_reaped = _join_adopted_children(max(0.0, shutdown_deadline - time.monotonic()))
+        else:
+            children_reaped = _join_adopted_children()
+        if not children_reaped:
             raise RuntimeError("Apptainer supervisor still owns live descendants after cleanup")
         _supervisor_shutdown_stage("publish-proof")
         _publish_supervisor_cleanup()

@@ -1261,6 +1261,16 @@ class RuntimeDomain:
         standalone_eager_session_generation: bool = False,
     ) -> None:
         self.args = args
+        # This per-agent release contract is independent of SessionCapacity.
+        # Read only explicit command settings, never ambient process environment.
+        release_intent = "0"
+        for setting in getattr(args, "agent_env", ()):
+            key, separator, value = setting.partition("=")
+            if key.strip() == "AGENT_REQUIRE_RESOURCE_RELEASE":
+                if not separator or value not in ("0", "1"):
+                    raise ValueError("AGENT_REQUIRE_RESOURCE_RELEASE must be 0 or 1")
+                release_intent = value
+        self._require_resource_release = release_intent == "1"
         self.rollout_mode = rollout_mode
         self.teacher_routing_enabled = rollout_mode == "train" and opd.is_teacher_routing_enabled(args)
         self._shards = shards
@@ -1443,7 +1453,7 @@ class RuntimeDomain:
                     include_input_payload=self.args.rollout_global_dataset,
                 ),
             )
-            if self._session_capacity is not None:
+            if self._session_capacity is not None or self._require_resource_release:
                 for spec in session_specs:
                     spec.require_resource_release = True
             if launch_decision is not None:
@@ -1980,7 +1990,7 @@ class RuntimeDomain:
                 if reservation is not None and reservation.shard is stream.shard:
                     self._confirm_session_resources(stream, receipt or ())
                     self._release_group_reservation(stream.group_id, reservation)
-                if self._session_capacity is not None:
+                if self._session_capacity is not None or self._require_resource_release:
                     # The local credit may already be retired when this ACK is retried.
                     await stream.shard.handle.forget_resource_receipt.remote(stream.group_id)
                 self._pending_capacity_cleanup.pop(stream.group_id, None)

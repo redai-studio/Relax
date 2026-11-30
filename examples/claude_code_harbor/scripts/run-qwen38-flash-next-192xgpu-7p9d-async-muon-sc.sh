@@ -47,9 +47,14 @@ NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
 N_SAMPLES="${N_SAMPLES:-8}"
 ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-64}"
 OVER_SAMPLING_BATCH_SIZE="${OVER_SAMPLING_BATCH_SIZE:-$((ROLLOUT_BATCH_SIZE + (ROLLOUT_BATCH_SIZE + 3) / 4))}"
-AGENTIC_RUNTIME_GROUPS="${AGENTIC_RUNTIME_GROUPS:-80}"
+AGENTIC_RUNTIME_GROUPS="${AGENTIC_RUNTIME_GROUPS:-120}"
 AGENTIC_PREPARE_GROUPS="${AGENTIC_PREPARE_GROUPS:-16}"
 AGENTIC_CONCURRENCY="${AGENTIC_CONCURRENCY:-$((AGENTIC_RUNTIME_GROUPS + AGENTIC_PREPARE_GROUPS))}"
+# Logical Groups may queue above this node-local physical execution limit.
+HARBOR_SESSION_CAPACITY_PER_NODE="${HARBOR_SESSION_CAPACITY_PER_NODE:-48}"
+[[ "${HARBOR_SESSION_CAPACITY_PER_NODE}" =~ ^(0|[1-9][0-9]*)$ ]] || {
+    echo "HARBOR_SESSION_CAPACITY_PER_NODE must be a nonnegative integer" >&2; exit 1;
+}
 MAX_OUTPUT_TOKENS="${MAX_OUTPUT_TOKENS:-32768}"
 MAX_CONTEXT_TOKENS="$(python3 - "${EXAMPLE_DIR}/config.yaml" <<'PY'
 import sys
@@ -83,7 +88,12 @@ if [[ "${ENABLE_MOONCAKE_L3}" == "1" ]]; then
 else
     unset MOONCAKE_L3_CONFIG RELAX_HICACHE_ADMIN_KEY_FILE
 fi
+AGENT_REQUIRE_RESOURCE_RELEASE=0
 printf -v AGENT_COMMAND '%q -m examples.claude_code_harbor.agent' "${HARBOR_PYTHON}"
+if [[ "${HARBOR_SESSION_CAPACITY_PER_NODE}" != 0 ]]; then
+    AGENT_REQUIRE_RESOURCE_RELEASE=1
+    printf -v AGENT_COMMAND '%q -m examples.claude_code_harbor.session_command' "${HARBOR_PYTHON}"
+fi
 
 # Checkpoint PLE by HC stream while keeping its projection, norm, and convolution
 # weights trainable. The ngram table remains frozen for CPU offload.
@@ -229,9 +239,12 @@ AGENTIC_ARGS=(
     --agentic-tool-call-parser qwen3_coder
     --agentic-custom-advantage-path examples.claude_code_harbor.advantage.score_centering_advantage
     --agent-env
+    "AGENT_REQUIRE_RESOURCE_RELEASE=${AGENT_REQUIRE_RESOURCE_RELEASE}"
     "MAX_OUTPUT_TOKENS=${MAX_OUTPUT_TOKENS}"
     "HARBOR_TASK_ROOT=${DATA_DIR}"
     "HARBOR_SIF_CACHE_ROOT=${HARBOR_SIF_CACHE_ROOT}"
+    "HARBOR_SESSION_CAPACITY_PER_NODE=${HARBOR_SESSION_CAPACITY_PER_NODE}"
+    "HARBOR_SESSION_POOL_SCOPE=${SUBMISSION_ID}"
 )
 
 SCORE_CENTERING_ARGS=(
