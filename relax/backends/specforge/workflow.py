@@ -1,48 +1,28 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Node-local stages for SpecForge DeepSeek-V4 DSpark draft training.
+"""Node-local stages for the Relax offline draft backend."""
 
-Combines configuration validation, optional initialization, resolved-config
-generation and subprocess supervision. `train_offline.py` drives
-`prepare()/run()/stop()` directly; `offline_backend.py` drives the same
-per-node prepare/train/export stages through Ray launchers.
-
-`prepare()` writes input/resolved YAML and runs the SpecForge plan. `run()`
-trains and exports, with an optional official bundle. RuntimeManifest and
-snapshot-provenance verification are not invoked here. SGLang accept-length
-validation remains a separate operation. Task status is
-owned by the cluster backend and service status by `Draft`; this object
-propagates stage failures rather than maintaining another service state.
-"""
-
-import json
 import os
 import threading
-import time
 from typing import Optional
 
 import yaml
 
-from examples.specforge.common.draft_config import normalize_dflash_export, validate_draft_compatibility
-from examples.specforge.train.config_builder import DeepSeekV4DSparkConfigBuilder
-from examples.specforge.train.runner import SpecForgeRunner
-from examples.specforge.train.schema import SpecforgeWorkflowConfig
+from relax.backends.specforge.config_builder import DeepSeekV4DSparkConfigBuilder
+from relax.backends.specforge.draft_config import normalize_dflash_export, validate_draft_compatibility
+from relax.backends.specforge.runner import SpecForgeRunner
+from relax.backends.specforge.schema import SpecforgeWorkflowConfig
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-
-# Building the warm start copies three target layers (~37 GB) out of a 48-shard
-# checkpoint, so a worker may legitimately wait a long time for node 0.
-_DRAFT_INIT_WAIT_TIMEOUT_S = 3600.0
-_DRAFT_INIT_POLL_INTERVAL_S = 5.0
 
 
 class SpecForgeWorkflow:
     def __init__(self, config: SpecforgeWorkflowConfig):
         self.config = config
         self.control_dir = os.path.join(config.run.output_dir, "control")
-        # Ray launchers and manual CLI fan-out both share one control dir, so
+        # Ray launchers share one control dir, so
         # anything written there must be either node-scoped or primary-only.
         self.nnodes = config.topology.nnodes
         self.node_rank = config.topology.node_rank
@@ -57,8 +37,7 @@ class SpecForgeWorkflow:
         self._stop_event = threading.Event()
 
     def prepare(self) -> None:
-        """Validate draft compatibility, generate the SpecForge config, dry-run
-        `--plan`."""
+        """Validate the resolved recipe before any rank starts training."""
         self._resolved_config_path = None
         if self._stop_event.is_set():
             raise RuntimeError("SpecForge workflow has been stopped")
@@ -80,14 +59,24 @@ class SpecForgeWorkflow:
             with open(os.path.join(self.control_dir, "relax_input.yaml"), "w") as f:
                 yaml.safe_dump(self.config.model_dump(), f, sort_keys=False)
 
-        # Node-scoped: identical in content across nodes, but concurrent writes
-        # to one path can be observed half-written by a peer's `specforge` CLI.
+        # Node-scoped: each node has a different node_rank; concurrent writes
+        # to one path can be observed half-written by a peer.
         suffix = f".node{self.node_rank}" if self.is_multinode else ""
         resolved_config_path = os.path.join(self.control_dir, f"specforge_resolved{suffix}.yaml")
         with open(resolved_config_path, "w") as f:
             yaml.safe_dump(resolved, f, sort_keys=False)
-        self.runner.plan(resolved_config_path)  # `specforge train --plan`: real dry-run, no side effects
+        self._validate_recipe(resolved)
         self._resolved_config_path = resolved_config_path
+
+    @staticmethod
+    def _validate_recipe(recipe: dict) -> None:
+        from specforge.application import resolve_run
+        from specforge.config import Config
+
+        config = Config.model_validate(recipe)
+        resolve_run(config)
+        topology = config.deployment.trainer
+        config.validate_world_size(topology.nnodes * topology.nproc_per_node)
 
     def _resolve_offline_max_steps(self) -> Optional[int]:
         """Stop finite offline training at its last complete accumulation
@@ -171,21 +160,11 @@ class SpecForgeWorkflow:
 
         init_dir = os.path.join(self.config.run.output_dir, "draft_init")
         if not self.is_primary:
-            # Every node runs this same code against one shared filesystem. If
-            # the workers also ran init_dspark_v4_from_target.py they would all
-            # write the same ~37 GB directory concurrently and corrupt it, so
-            # they wait for the primary's completion marker instead. Existence
-            # of the directory is not a usable signal: a partially written
-            # model.safetensors looks identical to a finished one.
-            self._await_draft_init(init_dir)
+            # The backend awaits node 0's prepare before dispatching peer prepares.
             return init_dir
+        from relax.backends.specforge.vendor.init_dspark_v4_from_target import initialize_draft
 
-        marker = self._draft_init_marker(init_dir)
-        # Drop any marker left by a previous attempt before rebuilding, so a
-        # worker cannot mistake the old run's warm start for this one's.
-        if os.path.exists(marker):
-            os.remove(marker)
-        self.runner.init_draft(
+        initialize_draft(
             output_dir=init_dir,
             target_snapshot=self.config.target.model_path,
             draft_config=self.config.draft.config_path,
@@ -193,50 +172,8 @@ class SpecForgeWorkflow:
             main_proj_init=draft.main_proj_init,
             seed=draft.seed,
         )
-        if self.is_multinode:
-            with open(marker, "w") as f:
-                json.dump({"init_dir": init_dir, "completed_at": time.time()}, f)
         logger.info(f"draft warm start ({draft.init}) written to {init_dir}")
         return init_dir
-
-    @staticmethod
-    def _draft_init_marker(init_dir: str) -> str:
-        return f"{init_dir}.done"
-
-    def _await_draft_init(self, init_dir: str) -> None:
-        """Block until the primary signals the warm start is complete.
-
-        Assumes node 0 is started first (or at least within the timeout). The
-        primary clears a stale marker before rebuilding, so the only way to
-        observe a previous attempt's marker is to start a worker before the
-        primary has begun — hence the ordering requirement documented in
-        `train_offline.py`.
-        """
-        marker = self._draft_init_marker(init_dir)
-        logger.info(
-            f"node_rank={self.node_rank} waiting up to {_DRAFT_INIT_WAIT_TIMEOUT_S:.0f}s for the "
-            f"primary's draft warm start at {init_dir}"
-        )
-        deadline = time.monotonic() + _DRAFT_INIT_WAIT_TIMEOUT_S
-        while not os.path.exists(marker):
-            if self._stop_event.is_set():
-                raise RuntimeError("SpecForge workflow stopped while waiting for draft init")
-            if time.monotonic() >= deadline:
-                raise RuntimeError(
-                    f"node_rank={self.node_rank} timed out after {_DRAFT_INIT_WAIT_TIMEOUT_S:.0f}s waiting "
-                    f"for {marker}. Node 0 builds the draft warm start and signals completion with that "
-                    "file; start node 0 first, or drop 'init' from run.stages and set draft.checkpoint_path "
-                    "to an already-built warm start."
-                )
-            self._stop_event.wait(_DRAFT_INIT_POLL_INTERVAL_S)
-        logger.info(f"node_rank={self.node_rank} observed the draft warm start at {init_dir}")
-
-    def run(self) -> None:
-        """Drive the direct CLI; errors propagate to its caller unchanged."""
-        if self._resolved_config_path is None:
-            raise RuntimeError("run() called before prepare()")
-        self.train()
-        self.export()
 
     def train(self) -> None:
         """Run this node's trainer; the Ray backend waits for all nodes."""
@@ -244,12 +181,7 @@ class SpecForgeWorkflow:
             raise RuntimeError("train() called before prepare()")
         if "train" in self.config.run.stages:
             self._checkpoint_before_train = self._latest_checkpoint_signature()
-            role = self.config.training.role if self.config.mode == "online" else None
-            self.runner.train(
-                self._resolved_config_path,
-                role=role,
-                node_rank=self.node_rank if self.is_multinode else None,
-            )
+            self.runner.train(self._resolved_config_path, topology=self.config.topology)
 
     def export(self) -> None:
         """Export once, after the caller has joined every trainer."""
@@ -278,11 +210,15 @@ class SpecForgeWorkflow:
         hf_export_dir = os.path.join(self.config.export.output_dir, "sglang" if serving else "hf")
         bundle_dir = os.path.join(self.config.export.output_dir, "bundle")
 
-        self.runner.export_to_hf(checkpoint, self.config.draft.config_path, hf_export_dir)
+        from specforge.export.to_hf import export_to_hf
+
+        export_to_hf(checkpoint, self.config.draft.config_path, hf_export_dir)
         if serving:
             normalize_dflash_export(hf_export_dir, self.config.draft.config_path)
         if self.config.export.format == "official_bundle":
-            self.runner.bundle_official(hf_export_dir, bundle_dir, self.config.target.model_path)
+            from relax.backends.specforge.vendor.bundle_dspark_v4_official import bundle
+
+            bundle(hf_export_dir, bundle_dir, self.config.target.model_path)
 
     def stop(self) -> None:
         self._stop_event.set()

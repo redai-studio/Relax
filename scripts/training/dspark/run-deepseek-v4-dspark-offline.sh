@@ -10,7 +10,7 @@
 # Extra Relax arguments can be appended after the script path.
 # The submit host, Ray driver and workers must share model/features/output paths.
 # Grouped arguments travel with the Ray job; no intermediate workflow YAML is written.
-# DRAFT_GPUS defaults to 32; nodes follow the RL/SFT convention of 8 GPUs per node.
+# DRAFT_GPUS defaults to 8; nodes follow the RL/SFT convention of 8 GPUs per node.
 # Ray selects the rendezvous address and port and validates the actual GPU placement.
 
 set -ex
@@ -29,19 +29,24 @@ MODEL_DIR="${MODEL_DIR:-${EXP_DIR}/pc_agent/models/090315_iter0299}"
 DATA_DIR="${DATA_DIR:-${EXP_DIR}/pc_agent}"
 HIDDEN_STATES_PATH="${HIDDEN_STATES_PATH:-${DATA_DIR}/features}"
 DRAFT_CONFIG="${DRAFT_CONFIG:-${SCRIPT_DIR}/../../../examples/specforge/configs/deepseek-v4-flash-dspark-official.json}"
-# Preserve exact resume by default. Set RESUME_FROM="" to start a fresh run.
-RESUME_FROM="${RESUME_FROM-${EXP_DIR}/${RUN_ID}-latest}"
+RUN_ID="${RUN_ID:-deepseek-v4-dspark-offline}"
+if [ -z "${RESUME_FROM+x}" ] && [ -e "${EXP_DIR}/${RUN_ID}-latest" ]; then
+    RESUME_FROM="${EXP_DIR}/${RUN_ID}-latest"
+fi
 
 CKPT_ARGS=(
-    --hf-checkpoint ${MODEL_DIR}/DeepSeek-V4-Flash-0731
+    --hf-checkpoint "${MODEL_DIR}/DeepSeek-V4-Flash-0731"
     --run-id "${RUN_ID}"
     --export-format official_bundle
     --stages init train export
-    #--resume-from "${RESUME_FROM}"
     --output-dir "${EXP_DIR}"
     --max-checkpoints 2
     --save-interval 200
 )
+
+if [ -n "${RESUME_FROM:-}" ]; then
+    CKPT_ARGS+=(--resume-from "${RESUME_FROM}")
+fi
 
 MODEL_ARGS=(
     --target-dtype bfloat16
@@ -51,7 +56,7 @@ MODEL_ARGS=(
     --trust-remote-code
     --draft-config "${DRAFT_CONFIG}"
     # random supports custom depth/FFN width; from_target/from_official require matching weights.
-    --draft-init from_official
+    --draft-init "${DRAFT_INIT:-from_official}"
     --main-proj-init identity-last
     --seed 42
     --draft-num-hidden-layers 3
@@ -60,7 +65,7 @@ MODEL_ARGS=(
 )
 
 DATA_ARGS=(
-    --hidden-states-path ${HIDDEN_STATES_PATH}/data
+    --hidden-states-path "${HIDDEN_STATES_PATH}/data"
     --is-preformatted
     # Compact feature record limit, not capture query length. Must cover the
     # maximum compact record length reported by capture (225008 for this corpus).
@@ -100,29 +105,47 @@ MISC_ARGS=(
     --log-interval 1
 )
 
-DRAFT_GPUS="${DRAFT_GPUS:-32}"
-
 DRAFT_ARGS=(
     --aux-layer-ids 40 41 42
     --context-length 4096
 )
 
+if [ -n "${DSPARK_CONFIG:-}" ]; then
+    CONFIG_ARGS=(--custom-config-path "${DSPARK_CONFIG}")
+    if [ -z "${DRAFT_GPUS+x}" ]; then
+        DRAFT_GPUS=$(python3 - "${DSPARK_CONFIG}" <<'PYTHON'
+import sys
+import yaml
+
+with open(sys.argv[1]) as stream:
+    topology = yaml.safe_load(stream)["specforge_workflow"]["topology"]
+print(topology.get("nnodes", 1) * topology["nproc_per_node"])
+PYTHON
+        )
+    fi
+else
+    CONFIG_ARGS=(
+        --custom-config-factory relax.backends.specforge.build_offline_config.build_config
+        --path-base-dir "${PWD}"
+        "${MODEL_ARGS[@]}"
+        "${CKPT_ARGS[@]}"
+        "${DATA_ARGS[@]}"
+        "${TRAIN_ARGS[@]}"
+        "${OPTIMIZER_ARGS[@]}"
+        "${PERF_ARGS[@]}"
+        "${MISC_ARGS[@]}"
+        "${DRAFT_ARGS[@]}"
+    )
+fi
+DRAFT_GPUS="${DRAFT_GPUS:-8}"
+
 mkdir -p log
-stdbuf -oL -eL ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
+stdbuf -oL -eL ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOB_ADDRESS:-http://127.0.0.1:8265}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \
-    --resource '{"draft": [1, 8]}' \
-    --draft-backend-factory-path examples.specforge.train.offline_backend.create_backend \
-    --custom-config-factory examples.specforge.train.build_offline_config.build_config \
-    --path-base-dir "${PWD}" \
-    "${MODEL_ARGS[@]}" \
-    "${CKPT_ARGS[@]}" \
-    "${DATA_ARGS[@]}" \
-    "${TRAIN_ARGS[@]}" \
-    "${OPTIMIZER_ARGS[@]}" \
-    "${PERF_ARGS[@]}" \
-    "${MISC_ARGS[@]}" \
-    "${DRAFT_ARGS[@]}" \
+    --resource "{\"draft\": [1, ${DRAFT_GPUS}]}" \
+    --draft-backend-factory-path relax.backends.specforge.offline_backend.create_backend \
+    "${CONFIG_ARGS[@]}" \
     "$@" \
     2>&1 | tee "log/deepseek-v4-dspark-offline-${now}.log"

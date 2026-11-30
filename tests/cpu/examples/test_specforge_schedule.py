@@ -1,13 +1,17 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
 
-from examples.specforge import workflow as workflow_module
-from examples.specforge.schema import SpecforgeWorkflowConfig
+from relax.backends.specforge import workflow as workflow_module
+from relax.backends.specforge.schema import SpecforgeWorkflowConfig
+from relax.backends.specforge.worker import train_rank
 
 
 @pytest.fixture
@@ -15,7 +19,7 @@ def make_workflow(tmp_path, monkeypatch):
     def make(
         num_samples=10, *, nnodes=1, nproc_per_node=2, batch_size=1, num_epochs=3, accumulation_steps=4, max_steps=None
     ):
-        template = Path(__file__).resolve().parents[3] / "examples/specforge/configs/deepseek-v4-dspark-offline.yaml"
+        template = Path(__file__).resolve().parents[3] / "configs/specforge/deepseek-v4-dspark-offline.yaml"
         raw = yaml.safe_load(template.read_text())["specforge_workflow"]
         features = tmp_path / "features"
         records = features / "rows_0"
@@ -36,8 +40,8 @@ def make_workflow(tmp_path, monkeypatch):
         monkeypatch.setattr(workflow_module, "validate_draft_compatibility", lambda config: None)
         monkeypatch.setattr(workflow, "_maybe_init_draft", lambda: None)
         planned, trained = [], []
+        monkeypatch.setattr(workflow, "_validate_recipe", planned.append)
         workflow.runner = SimpleNamespace(
-            plan=lambda path: planned.append(yaml.safe_load(Path(path).read_text())),
             train=lambda path, **kwargs: trained.append(yaml.safe_load(Path(path).read_text())),
             planned=planned,
             trained=trained,
@@ -132,7 +136,9 @@ def test_specforge_schedule_rejects_nonpositive_settings(make_workflow, field):
 
 
 @pytest.mark.parametrize("existing_latest,new_save", [(False, None), (True, None), (True, "new"), (True, "same")])
-def test_specforge_resume_exports_the_checkpoint_used_by_this_run(make_workflow, tmp_path, existing_latest, new_save):
+def test_specforge_resume_exports_the_checkpoint_used_by_this_run(
+    make_workflow, tmp_path, monkeypatch, existing_latest, new_save
+):
     workflow = make_workflow()
     workflow.config.run.stages = ["train", "export"]
     workflow.config.export.format = "hf"
@@ -162,10 +168,47 @@ def test_specforge_resume_exports_the_checkpoint_used_by_this_run(make_workflow,
 
     exported = []
     workflow.runner.train = train
-    workflow.runner.export_to_hf = lambda checkpoint, *args: exported.append(
-        (Path(checkpoint) / "training_state.pt").read_bytes()
-    )
+
+    def export(checkpoint, *args):
+        exported.append((Path(checkpoint) / "training_state.pt").read_bytes())
+
+    monkeypatch.setitem(sys.modules, "specforge.export.to_hf", SimpleNamespace(export_to_hf=export))
     workflow.prepare()
     workflow.train()
     workflow.export()
     assert exported == [b"trained" if new_save else b"resumed"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_training_rank_runs_and_releases_distributed_state(make_workflow, tmp_path, monkeypatch, fails):
+    application = pytest.importorskip("specforge.application")
+    from accelerate import utils
+    from specforge import distributed
+
+    workflow = make_workflow(max_steps=2)
+    workflow.prepare()
+    recipe = tmp_path / "output/control/specforge_resolved.yaml"
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("FSDP_SHARDING", "")
+    monkeypatch.setenv("FSDP_NO_SYNC_ACCUM", "")
+
+    seed, init, destroy = Mock(), Mock(), Mock()
+    monkeypatch.setattr(utils, "set_seed", seed)
+    monkeypatch.setattr(distributed, "init_distributed", init)
+    monkeypatch.setattr(distributed, "destroy_distributed", destroy)
+    run = Mock(return_value=2, side_effect=RuntimeError("rank failed") if fails else None)
+    monkeypatch.setattr(application, "build_application_run", lambda resolved: SimpleNamespace(run=run))
+
+    if fails:
+        with pytest.raises(RuntimeError, match="rank failed"):
+            train_rank(str(recipe))
+    else:
+        # SpecForge returns the completed step count. torchrun expects success.
+        assert train_rank(str(recipe)) is None
+    training = workflow.runner.planned[0]["training"]
+    seed.assert_called_once_with(training["seed"])
+    init.assert_called_once()
+    run.assert_called_once_with()
+    destroy.assert_called_once_with()
+    assert os.environ["FSDP_SHARDING"] == training["fsdp_sharding"]
+    assert os.environ["FSDP_NO_SYNC_ACCUM"] == ("1" if training["fsdp_no_sync_grad_accum"] else "0")

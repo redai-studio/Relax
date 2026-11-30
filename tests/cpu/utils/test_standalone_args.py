@@ -322,7 +322,7 @@ def dspark_script_argv(tmp_path, request):
 
 
 def test_dspark_script_uses_unified_parser(arguments_module, monkeypatch, dspark_script_argv):
-    from examples.specforge import build_offline_config
+    from relax.backends.specforge import build_offline_config
 
     received = []
 
@@ -336,7 +336,7 @@ def test_dspark_script_uses_unified_parser(arguments_module, monkeypatch, dspark
     assert "--" not in dspark_script_argv
     args = arguments_module.parse_args()
     assert received == [args]
-    assert args.resource == {"draft": [1, 8]}
+    assert args.resource == {"draft": [1, 16]}
     assert args.debug_train_only is True
     assert args.skip_hf_validate is True
     assert args.num_epoch == 6
@@ -374,7 +374,7 @@ def test_dspark_unknown_option_is_rejected(arguments_module, monkeypatch, dspark
 
 def test_dspark_workflow_mapping_from_shared_args(arguments_module, monkeypatch, dspark_script_argv):
     # Isolate field mapping from optional Pydantic schema validation.
-    schema = ModuleType("examples.specforge.train.schema")
+    schema = ModuleType("relax.backends.specforge.schema")
     validated = []
     schema.SpecforgeWorkflowConfig = SimpleNamespace(model_validate=lambda config, **kwargs: validated.append(config))
     monkeypatch.setitem(sys.modules, schema.__name__, schema)
@@ -391,13 +391,13 @@ def test_dspark_workflow_mapping_from_shared_args(arguments_module, monkeypatch,
     assert workflow["training"]["num_anchors"] == 2048
     assert workflow["training"]["loss_decay_gamma"] == 4.0
     assert workflow["draft"]["seed"] == 42
-    assert workflow["topology"] == {"nnodes": 1, "nproc_per_node": 8}
+    assert workflow["topology"] == {"nnodes": 2, "nproc_per_node": 8}
     assert "resource" not in workflow
     assert "custom_config_factory" not in workflow
     assert args.path_base_dir is not None
     assert Path(workflow["draft"]["config_path"]).is_file()
 
-    path = Path(__file__).resolve().parents[3] / "examples/specforge/train/config_builder.py"
+    path = Path(__file__).resolve().parents[3] / "relax/backends/specforge/config_builder.py"
     spec = importlib.util.spec_from_file_location("dspark_config_builder_under_test", path)
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
@@ -409,7 +409,7 @@ def test_dspark_workflow_mapping_from_shared_args(arguments_module, monkeypatch,
     assert training["num_anchors"] == 2048
     assert training["loss_decay_gamma"] == 4.0
 
-    from examples.specforge.build_offline_config import build_config
+    from relax.backends.specforge.build_offline_config import build_config
 
     factory_argv = dspark_script_argv[dspark_script_argv.index("--path-base-dir") :]
     assert build_config(factory_argv, role_args=args)["specforge_workflow"] == workflow
@@ -422,9 +422,9 @@ def test_dspark_workflow_mapping_from_shared_args(arguments_module, monkeypatch,
 )
 def test_dspark_script_workflow_schema(arguments_module, monkeypatch, dspark_script_argv, max_steps):
     pytest.importorskip("pydantic")
-    from examples.specforge.build_offline_config import build_config
-    from examples.specforge.config_builder import DeepSeekV4DSparkConfigBuilder
-    from examples.specforge.schema import SpecforgeWorkflowConfig
+    from relax.backends.specforge.build_offline_config import build_config
+    from relax.backends.specforge.config_builder import DeepSeekV4DSparkConfigBuilder
+    from relax.backends.specforge.schema import SpecforgeWorkflowConfig
 
     monkeypatch.setattr(sys, "argv", dspark_script_argv)
     args = arguments_module.parse_args()
@@ -433,7 +433,9 @@ def test_dspark_script_workflow_schema(arguments_module, monkeypatch, dspark_scr
     assert args.max_steps == max_steps
     assert workflow["training"].get("max_steps") == max_steps
 
-    resolved = DeepSeekV4DSparkConfigBuilder(SpecforgeWorkflowConfig.model_validate(workflow)).build()
+    resolved = DeepSeekV4DSparkConfigBuilder(
+        SpecforgeWorkflowConfig.model_validate(workflow, context={"ray_managed": True})
+    ).build()
     assert resolved["training"].get("max_steps") == max_steps
     if max_steps is None:
         assert "max_steps" not in workflow["training"]
@@ -444,7 +446,7 @@ def test_dspark_script_workflow_schema(arguments_module, monkeypatch, dspark_scr
 
 
 def test_dspark_registration_does_not_affect_yaml(arguments_module, monkeypatch, tmp_path):
-    from examples.specforge.build_offline_config import add_dspark_arguments
+    from relax.backends.specforge.build_offline_config import add_dspark_arguments
 
     parser = arguments_module.get_slime_extra_args_provider()(argparse.ArgumentParser(allow_abbrev=False))
     add_dspark_arguments(parser)

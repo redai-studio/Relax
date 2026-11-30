@@ -13,9 +13,9 @@ from typing import Any, Dict, Optional
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from examples.specforge.common.draft_config import validate_draft_compatibility
-from examples.specforge.train.schema import SpecforgeWorkflowConfig
-from examples.specforge.train.workflow import SpecForgeWorkflow
+from relax.backends.specforge.draft_config import validate_draft_compatibility
+from relax.backends.specforge.schema import SpecforgeWorkflowConfig
+from relax.backends.specforge.workflow import SpecForgeWorkflow
 from relax.utils.logging_utils import get_logger
 
 
@@ -56,8 +56,8 @@ class SpecForgeOfflineLauncher:
         workflow = self._get_workflow()
         validate_draft_compatibility(workflow.config)
         features = workflow.config.data.hidden_states_path
-        if not os.path.isdir(features):
-            raise ValueError(f"offline hidden states directory is not accessible on this node: {features}")
+        if "train" in workflow.config.run.stages and not os.path.exists(features):
+            raise ValueError(f"offline hidden states path is not accessible on this node: {features}")
         os.makedirs(workflow.control_dir, exist_ok=True)
 
     def prepare(self) -> None:
@@ -67,7 +67,7 @@ class SpecForgeOfflineLauncher:
         workflow = self._get_workflow()
         with self._lock:
             # torchrun must bind this port itself. Keep it reserved throughout
-            # init/plan, then release immediately before starting its CLI.
+            # init/plan, then release immediately before starting torchrun.
             if self._socket is not None:
                 self._socket.close()
                 self._socket = None
@@ -236,8 +236,8 @@ class SpecForgeOfflineBackend:
             ranks = list(self._launchers)
             self._state = "running"
         try:
-            # Completing primary init before preparing peers prevents stale
-            # .done markers from a previous attempt being accepted by workers.
+            # Completing primary init before preparing peers ensures every peer sees
+            # the fully written shared warm start.
             self._wait(self._submit([0], "prepare"), "init")
             self._wait(self._submit(ranks[1:], "prepare"), "prepare")
             self._wait(self._submit(ranks, "train"), "train")

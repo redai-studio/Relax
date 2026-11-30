@@ -34,7 +34,7 @@ and chat template are used for regeneration.
 
 Keep 9B generation output and captured features in separate directories from
 other models. Set `FEATURE_DIR` to `${DATA_DIR}/qwen3.5-9b/data` when using the
-training script `examples/specforge/train/scripts/run-qwen3.5-9b-dflash-offline.sh`.
+training script `scripts/training/dflash/run-qwen3.5-9b-dflash-offline.sh`.
 That script defaults to 4096 tokens: use `--max-length 4096 --max-new-tokens auto` for regeneration
 and `--max-length 4096` for capture, or increase the training limit to cover the complete saved
 records. The general example below uses a maximum of 32768 new tokens. The 9B recipe

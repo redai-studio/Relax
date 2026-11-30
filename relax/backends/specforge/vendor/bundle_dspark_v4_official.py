@@ -1,36 +1,9 @@
-#!/usr/bin/env python3
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Bundle a trained DSparkV4 drafter into the official checkpoint layout.
-
-Vendored from SpecForge ``scripts/bundle_dspark_v4_official.py`` @ e8b4ea7;
-see ``vendor/README.md`` for why and for the sync procedure.
-
-Takes a SpecForge-trained DSparkV4DraftModel (an ``specforge export --to hf``
-directory, or a training checkpoint dir/``training_state.pt``) and produces a
-directory laid out exactly like ``deepseek-ai/DeepSeek-V4-Flash-0731``:
-
-  - shards 1-45 (target weights), config.json, tokenizer files, index, and
-    the encoding/ dir are HARD-LINKED from the official snapshot (config is
-    byte-identical by construction: the DSpark params in it describe our
-    drafter too);
-  - shards 46-48 are rewritten with our trained ``mtp.*`` tensors quantized
-    to the official dtypes: FP8 E4M3 + 128x128 ue8m0 block scales for
-    attention/shared-expert/main_proj, packed FP4 e2m1 + per-32 ue8m0 scales
-    for routed experts, bf16/fp32 for the rest.
-
-The result serves with the exact official command:
-  sglang serve <bundle> --tp 4 --speculative-algorithm DSPARK ...
-
-Self-test (run BEFORE trusting any bundle): dequantize the official mtp
-weights, requantize with this script's quantizers, and verify the dequantized
-round trip matches the official values exactly:
-  python3 examples/specforge/vendor/bundle_dspark_v4_official.py --self-test \
-      --official-snapshot /path/to/DeepSeek-V4-Flash-0731
-"""
+"""Bundle a trained drafter in the official DSpark-V4 layout (SpecForge
+e8b4ea7)."""
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import shutil
@@ -39,20 +12,17 @@ from typing import Dict
 
 import torch
 
-# RELAX CHANGE: upstream inserted its repo root and `scripts/` onto sys.path
-# here. Not carried over: this file's parent is `examples/specforge`, a package
-# named `specforge`, so putting `examples/` on sys.path would shadow the real
-# SpecForge package that resolve_training_state is imported from below. The
-# sibling import resolves off sys.path[0] (this script's own dir).
-from dspark_v4_official_weights import (
-    DEFAULT_SNAPSHOT,
+from relax.backends.specforge.vendor.dspark_v4_official_weights import (
     FP4_GROUP,
     FP8_BLOCK,
     dequant_fp4_packed,
     dequant_fp8_block,
     iter_official_tensors,
 )
+from relax.utils.logging_utils import get_logger
 
+
+logger = get_logger(__name__)
 
 FP4_POS = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
@@ -194,7 +164,7 @@ def _normalize_head_keys(state: Dict[str, torch.Tensor]) -> Dict[str, torch.Tens
 
 
 def self_test(snapshot: str) -> None:
-    print("quantizer round-trip self-test on official weights ...")
+    logger.info("quantizer round-trip self-test on official weights ...")
     headers = _official_headers(snapshot)
     raw = dict(iter_official_tensors(snapshot))
     checked = 0
@@ -217,7 +187,7 @@ def self_test(snapshot: str) -> None:
             diff = (rt.float() - deq.float()).abs()
             raise AssertionError(f"{key}: round-trip mismatch, max abs diff {diff.max().item()}")
         checked += 1
-    print(f"self-test PASS: {checked} quantized tensors round-trip exactly")
+    logger.info(f"self-test PASS: {checked} quantized tensors round-trip exactly")
 
 
 _LINK_FILES = (
@@ -231,7 +201,7 @@ _LINK_FILES = (
 
 def bundle(draft_source: str, output_dir: str, snapshot: str) -> None:
     headers = _official_headers(snapshot)
-    print(f"loading trained drafter state from {draft_source} ...")
+    logger.info(f"loading trained drafter state from {draft_source} ...")
     state = _normalize_head_keys(load_draft_state(draft_source))
     expected_keys = {k for k in headers if not k.endswith(".scale")}
     missing = sorted(expected_keys - set(state))
@@ -239,7 +209,7 @@ def bundle(draft_source: str, output_dir: str, snapshot: str) -> None:
     assert not missing, f"drafter state missing tensors: {missing[:8]}"
     assert not extra, f"drafter state has unexpected tensors: {extra[:8]}"
 
-    print("quantizing to official layout ...")
+    logger.info("quantizing to official layout ...")
     quantized = quantize_state(state, headers)
     verify_against_official(quantized, headers)
 
@@ -276,7 +246,7 @@ def bundle(draft_source: str, output_dir: str, snapshot: str) -> None:
     for shard in mtp_shards:
         tensors = {k: quantized[k].contiguous() for k in sorted(headers) if headers[k]["shard"] == shard}
         out_path = os.path.join(output_dir, shard)
-        print(f"writing {shard} ({len(tensors)} tensors) ...")
+        logger.info(f"writing {shard} ({len(tensors)} tensors) ...")
         save_file(tensors, out_path)
 
     # Final verification: identical key set + dtype/shape per tensor.
@@ -292,37 +262,4 @@ def bundle(draft_source: str, output_dir: str, snapshot: str) -> None:
         os.path.join(snapshot, "config.json"),
         shallow=False,
     ), "config.json differs from official"
-    print(f"bundle complete: {output_dir}")
-    print("serve with:")
-    print(
-        f"  sglang serve {output_dir} --trust-remote-code --tp 4 "
-        "--speculative-algorithm DSPARK --moe-runner-backend marlin "
-        "--mem-fraction-static 0.90 --chunked-prefill-size 4096"
-    )
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--draft", help="HF export dir or training checkpoint")
-    parser.add_argument("--output-dir")
-    parser.add_argument("--official-snapshot", default=DEFAULT_SNAPSHOT)
-    parser.add_argument("--self-test", action="store_true")
-    args = parser.parse_args()
-    # RELAX CHANGE: upstream's default was a hardcoded cluster path; with that
-    # gone the only fallback is DSPARK_OFFICIAL_SNAPSHOT, so require it here
-    # rather than let None reach the shard index.
-    if not args.official_snapshot:
-        parser.error(
-            "--official-snapshot is required (or set DSPARK_OFFICIAL_SNAPSHOT): "
-            "the DeepSeek-V4-Flash-0731 snapshot the bundle hard-links from"
-        )
-    if args.self_test:
-        self_test(args.official_snapshot)
-        return
-    if not args.draft or not args.output_dir:
-        parser.error("--draft and --output-dir are required (or use --self-test)")
-    bundle(args.draft, args.output_dir, args.official_snapshot)
-
-
-if __name__ == "__main__":
-    main()
+    logger.info(f"bundle complete: {output_dir}")

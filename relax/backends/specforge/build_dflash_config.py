@@ -6,7 +6,7 @@ import argparse
 from collections.abc import Sequence
 from typing import Any
 
-from examples.specforge.train.build_offline_config import add_dspark_arguments, build_dspark_config_from_args
+from relax.backends.specforge.build_offline_config import add_dspark_arguments, build_dspark_config_from_args
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:

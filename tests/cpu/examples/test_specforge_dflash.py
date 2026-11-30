@@ -14,22 +14,25 @@ import pytest
 import torch
 import yaml
 
-from examples.specforge.build_dflash_config import build_config
 from examples.specforge.capture import build_compact_capture_plan, load_draft_sliding_window
 from examples.specforge.capture.config import capture_engine_options, validate_capture_server
-from examples.specforge.config_builder import DeepSeekV4DSparkConfigBuilder
-from examples.specforge.draft_config import (
+from relax.backends.specforge.build_dflash_config import build_config
+from relax.backends.specforge.config_builder import DeepSeekV4DSparkConfigBuilder
+from relax.backends.specforge.draft_config import (
     load_draft_config,
     normalize_dflash_export,
     resolve_draft_config,
     validate_dflash_config,
     validate_draft_compatibility,
 )
-from examples.specforge.schema import SpecforgeWorkflowConfig
-from examples.specforge.workflow import SpecForgeWorkflow
+from relax.backends.specforge.schema import SpecforgeWorkflowConfig
+from relax.backends.specforge.workflow import SpecForgeWorkflow
 
 
-CONFIG_DIR = Path(__file__).resolve().parents[3] / "examples" / "specforge" / "configs"
+ROOT = Path(__file__).resolve().parents[3]
+CONFIG_DIR = ROOT / "examples/specforge/configs"
+RECIPES = ROOT / "configs/specforge"
+SCRIPTS = ROOT / "scripts/training/dflash"
 MODELS = ("qwen3.5-4b", "qwen3.5-9b", "qwen3.5-35b-a3b")
 # Independent target metadata from the official Qwen config.json files linked
 # in the README; do not derive targets from the draft we are testing.
@@ -41,7 +44,7 @@ TARGET_TEXT_DIMENSIONS = {
 
 
 def make_config(tmp_path, model="qwen3.5-4b"):
-    raw = yaml.safe_load((CONFIG_DIR / f"{model}-dflash-offline.yaml").read_text())["specforge_workflow"]
+    raw = yaml.safe_load((RECIPES / f"{model}-dflash-offline.yaml").read_text())["specforge_workflow"]
     draft_path = (CONFIG_DIR / f"{model}-dflash.json").resolve()
     target = tmp_path / model
     target.mkdir(exist_ok=True)
@@ -91,11 +94,9 @@ def test_dflash_recipe_resolves_on_installed_specforge(tmp_path, model):
         draft = AutoDraftModel.from_config(draft_config)
     assert len(draft.layers) == draft_config.num_hidden_layers
     assert draft.fc.in_features == len(config.capture.aux_layer_ids) * draft_config.hidden_size
-    if shutil.which("specforge") is None:
-        pytest.skip("SpecForge CLI not installed; real launch-plan check requires it")
     workflow = SpecForgeWorkflow(config)
     try:
-        workflow.prepare()  # Real installed CLI --plan; no GPU, no target weights.
+        workflow.prepare()  # Validate against the installed Python API without loading target weights.
     finally:
         workflow.stop()
 
@@ -120,7 +121,7 @@ def test_dflash_rejects_dspark_options(tmp_path, section, field, value, match):
 def test_dflash_rejects_online_and_conflicting_resume(tmp_path):
     raw = make_config(tmp_path)
     raw["mode"] = "online"
-    with pytest.raises(ValueError, match="offline mode only"):
+    with pytest.raises(ValueError, match="offline"):
         SpecforgeWorkflowConfig.model_validate(raw)
     raw["mode"] = "offline"
     raw["training"]["resume_from"] = "checkpoint"
@@ -423,7 +424,7 @@ def test_dflash_hook_captures_multiple_requests_chunks_once(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("model", MODELS)
-def test_dflash_workflow_train_resume_and_export_without_dspark_init(tmp_path, resume, model):
+def test_dflash_workflow_train_resume_and_export_without_dspark_init(tmp_path, monkeypatch, resume, model):
     raw = make_config(tmp_path, model)
     raw["run"]["stages"] = ["init", "train", "export"]
     raw["export"]["format"] = "sglang"
@@ -438,11 +439,9 @@ def test_dflash_workflow_train_resume_and_export_without_dspark_init(tmp_path, r
         Path(destination).mkdir(parents=True)
         shutil.copyfile(draft_config, Path(destination) / "config.json")
 
-    workflow.runner = SimpleNamespace(
-        plan=lambda path: calls.append(("plan", yaml.safe_load(Path(path).read_text()))),
-        train=lambda path, **kwargs: calls.append(("train", path)),
-        export_to_hf=export,
-    )
+    monkeypatch.setattr(workflow, "_validate_recipe", lambda recipe: calls.append(("plan", recipe)))
+    monkeypatch.setattr(workflow.runner, "train", lambda path, **kwargs: calls.append(("train", path)))
+    monkeypatch.setitem(sys.modules, "specforge.export.to_hf", SimpleNamespace(export_to_hf=export))
     workflow.prepare()
     workflow.train()
     workflow.export()
@@ -466,7 +465,7 @@ def test_dflash_export_rejects_different_capture_layers(tmp_path):
 
 
 def test_dspark_recipe_mapping_is_preserved():
-    raw = yaml.safe_load((CONFIG_DIR / "deepseek-v4-dspark-offline.yaml").read_text())["specforge_workflow"]
+    raw = yaml.safe_load((RECIPES / "deepseek-v4-dspark-offline.yaml").read_text())["specforge_workflow"]
     original = copy.deepcopy(raw)
     config = SpecforgeWorkflowConfig.model_validate(raw, context={"ray_managed": True})
     resolved = DeepSeekV4DSparkConfigBuilder(config).build()
@@ -494,10 +493,9 @@ def test_dflash_record_with_installed_offline_loader():
 @pytest.mark.parametrize("slug", ["qwen3.5-4b", "qwen3.5-9b"])
 def test_dflash_cpu_update_checkpoint_and_real_hf_export(tmp_path, slug):
     pytest.importorskip("specforge")
+    from specforge.export.to_hf import export_to_hf
     from specforge.modeling.auto import AutoDraftModel, AutoDraftModelConfig
     from specforge.training.checkpoint import CheckpointManager
-
-    from examples.specforge.runner import SpecForgeRunner
 
     # Small architecture exercises the real backend and export without model
     # downloads or CUDA. This does not stand in for FSDP/GPU training validation.
@@ -555,12 +553,8 @@ def test_dflash_cpu_update_checkpoint_and_real_hf_export(tmp_path, slug):
     manager.save(
         {"draft_state_dict": second.state_dict(), "optimizer_state_dict": second_optimizer.state_dict()}, step=2
     )
-    runner = SpecForgeRunner(str(tmp_path / "logs"))
     exported = tmp_path / "exported"
-    try:
-        runner.export_to_hf(str(tmp_path / "run" / "tiny-latest"), str(path), str(exported))
-    finally:
-        runner.stop()
+    export_to_hf(str(tmp_path / "run" / "tiny-latest"), str(path), str(exported))
     normalize_dflash_export(str(exported), str(path))
     reloaded = AutoDraftModel.from_pretrained(str(exported))
     torch.testing.assert_close(reloaded.fc.weight.float(), model.fc.weight.float(), rtol=0.01, atol=0.001)
@@ -574,18 +568,14 @@ def test_dflash_cpu_update_checkpoint_and_real_hf_export(tmp_path, slug):
         ("qwen3.5-35b-a3b", "Qwen3.5-35B-A3B"),
     ],
 )
-@pytest.mark.parametrize("legacy_path", [False, True])
 @pytest.mark.parametrize("compatibility_entrypoint", [False, True])
 def test_dflash_submission_script_blocks_and_resumes_stable_experiment(
-    tmp_path, slug, target, compatibility_entrypoint, legacy_path
+    tmp_path, slug, target, compatibility_entrypoint
 ):
     name = "run-qwen-dflash-offline.sh" if compatibility_entrypoint else f"run-{slug}-dflash-offline.sh"
-    package = tmp_path / "repo/examples/specforge"
-    script = package / ("scripts" if legacy_path else "train/scripts") / name
-    for relative in ("scripts", "train/scripts"):
-        (package / relative).mkdir(parents=True)
-        for source in (CONFIG_DIR.parent / relative).glob("run-*-dflash-offline.sh"):
-            shutil.copyfile(source, package / relative / source.name)
+    directory = tmp_path / "repo/scripts/training/dflash"
+    shutil.copytree(SCRIPTS, directory, ignore=shutil.ignore_patterns("log"))
+    script = directory / name
     binary_dir = tmp_path / "bin"
     binary_dir.mkdir()
     fake_ray = binary_dir / "ray"
@@ -648,14 +638,14 @@ def test_dflash_submission_script_blocks_and_resumes_stable_experiment(
 
 @pytest.mark.parametrize("model,hidden_size", [("qwen3-4b", 2560), ("qwen3-8b", 4096)])
 def test_dflash_rejects_removed_qwen3_targets(tmp_path, model, hidden_size):
-    from examples.specforge.draft_config import validate_dflash_target
+    from relax.backends.specforge.draft_config import validate_dflash_target
 
     draft = load_draft_config(str(CONFIG_DIR / "qwen3.5-4b-dflash.json"))
     target = {"model_type": "qwen3", "hidden_size": hidden_size, "vocab_size": 151936, "num_hidden_layers": 36}
     with pytest.raises(ValueError, match="supports Qwen3.5"):
         validate_dflash_target(draft, target)
     result = subprocess.run(
-        ["bash", str(CONFIG_DIR.parent / "scripts/run-qwen-dflash-offline.sh")],
+        ["bash", str(SCRIPTS / "run-qwen-dflash-offline.sh")],
         env={**os.environ, "DFLASH_MODEL": model},
         capture_output=True,
         text=True,
@@ -676,7 +666,7 @@ def test_dflash_capture_rejects_removed_qwen3_target(monkeypatch):
 
 
 def test_dflash_compatibility_script_defaults_to_qwen35_4b(tmp_path):
-    script = CONFIG_DIR.parent / "train/scripts/run-qwen-dflash-offline.sh"
+    script = SCRIPTS / "run-qwen-dflash-offline.sh"
     shutil.copyfile(script, tmp_path / script.name)
     (tmp_path / "run-qwen3.5-4b-dflash-offline.sh").write_text('printf "%s\\n" "$@"\n')
     env = dict(os.environ)
@@ -800,11 +790,10 @@ def test_dflash_hybrid_export_preserves_attention(tmp_path, hybrid_dflash_config
 def test_dflash_hybrid_cpu_warmup_update_and_export(tmp_path, hybrid_dflash_config, attention_backend):
     pytest.importorskip("specforge")
     from specforge.algorithms.common.dflash_family_model import OnlineDFlashModel
+    from specforge.export.to_hf import export_to_hf
     from specforge.modeling.auto import AutoDraftModel, AutoDraftModelConfig
     from specforge.training.checkpoint import CheckpointManager
     from specforge.training.model_loading import warm_start_draft_model
-
-    from examples.specforge.runner import SpecForgeRunner
 
     # Keep the real six-layer layout/window and eight feature layers, reducing
     # tensor widths only. Context longer than 4096 exercises distinct masks.
@@ -876,12 +865,8 @@ def test_dflash_hybrid_cpu_warmup_update_and_export(tmp_path, hybrid_dflash_conf
     assert not torch.equal(before, model.fc.weight)
     manager = CheckpointManager(str(tmp_path / "run"), "hybrid", max_checkpoints=1)
     manager.save({"draft_state_dict": model.state_dict()}, step=1)
-    runner = SpecForgeRunner(str(tmp_path / "logs"))
     exported = tmp_path / "exported"
-    try:
-        runner.export_to_hf(str(tmp_path / "run/hybrid-latest"), str(path), str(exported))
-    finally:
-        runner.stop()
+    export_to_hf(str(tmp_path / "run/hybrid-latest"), str(path), str(exported))
     normalize_dflash_export(str(exported), str(path))
     reloaded = AutoDraftModel.from_pretrained(str(exported))
     for key in ("layer_types", "sliding_window", "use_sliding_window", "max_window_layers"):

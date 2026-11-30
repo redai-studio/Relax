@@ -256,7 +256,7 @@ def load_draft_sliding_window(draft_config_path: str) -> Optional[int]:
         config = json.load(f)
     architectures = config.get("architectures") or []
     if architectures == ["DFlashDraftModel"]:
-        from examples.specforge.common.draft_config import validate_dflash_config
+        from relax.backends.specforge.draft_config import validate_dflash_config
 
         validate_dflash_config(config)
         return None
@@ -661,7 +661,7 @@ def _capture(args: argparse.Namespace, tokenizer) -> None:
     args.capture_algorithm = "dflash" if sliding_window is None else "dspark"
     args.capture_model_type = target_config.model_type
     if args.capture_algorithm == "dflash":
-        from examples.specforge.common.draft_config import load_draft_config, validate_dflash_target
+        from relax.backends.specforge.draft_config import load_draft_config, validate_dflash_target
 
         validate_dflash_target(load_draft_config(args.draft_model_config), target_config.to_dict())
     hidden_size = getattr(target_config, "text_config", target_config).hidden_size

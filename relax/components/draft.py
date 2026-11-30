@@ -27,7 +27,7 @@ exposes ``degraded`` and ``degraded_reason`` precisely so that is monitorable.
 
 The actual trainer is injected: ``draft_backend_factory_path`` names a factory
 returning a ``relax.core.draft_backend.DraftTrainerBackend``. Relax owns the
-role; SpecForge (under ``examples/specforge``) owns the training.
+role and its offline backend drives the installed SpecForge training library.
 
 The factory can be supplied through ``--draft-backend-factory-path`` or custom
 configuration. Draft-only jobs use the shared Relax parser without importing
@@ -91,7 +91,7 @@ class Draft(Base):
             if not factory_path:
                 raise ValueError(
                     "draft role requires --draft-backend-factory-path (dotted path to a "
-                    "DraftBackendFactory, e.g. examples.specforge.online.backend.create_backend)"
+                    "DraftBackendFactory, e.g. relax.backends.specforge.offline_backend.create_backend)"
                 )
             self._backend = load_function(factory_path)(config, runtime_env)
             self._logger.info(f"[draft] backend built from {factory_path}")

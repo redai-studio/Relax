@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 
 
 if TYPE_CHECKING:
-    from examples.specforge.train.schema import SpecforgeWorkflowConfig
+    from relax.backends.specforge.schema import SpecforgeWorkflowConfig
 
 
 def load_draft_config(path: str) -> dict[str, Any]:

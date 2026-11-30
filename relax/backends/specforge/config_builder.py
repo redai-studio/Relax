@@ -2,10 +2,6 @@
 
 """Translate Relax workflow configuration into SpecForge's run-config layout.
 
-Offline configuration and the shared model/training fields live here. Online
-deployment mapping is loaded only for online runs, so offline training does not
-depend on capture transports or their implementation modules.
-
 SpecForge keeps dataloader workers under ``data`` and resume/warmup settings
 under ``training``. Draft architecture and initialization are described by the
 HF-style draft config file, rather than additional run-config fields.
@@ -13,7 +9,7 @@ HF-style draft config file, rather than additional run-config fields.
 
 from typing import Any, Dict, Optional
 
-from examples.specforge.train.schema import SpecforgeWorkflowConfig
+from relax.backends.specforge.schema import SpecforgeWorkflowConfig
 
 
 class DeepSeekV4DSparkConfigBuilder:
@@ -28,28 +24,6 @@ class DeepSeekV4DSparkConfigBuilder:
         self.draft_checkpoint_override = draft_checkpoint_override
 
     def build(self) -> Dict[str, Any]:
-        if self.config.mode == "offline":
-            return self._build_offline()
-        from examples.specforge.online.config_builder import build_online_config
-
-        return build_online_config(self.config, self._build_common())
-
-    def _build_offline(self) -> Dict[str, Any]:
-        """Offline (v1): `local_colocated`, no producer/consumer split.
-
-        `deployment.disaggregated` must be absent entirely — SpecForge rejects
-        it unless `deployment.mode == "disaggregated"`. `training.role` is
-        deliberately omitted too: a before-validator fills in "all" for
-        colocated runs, and any explicit producer/consumer/both value would be
-        rejected outside disaggregated mode.
-        """
-        resolved = self._build_common()
-        resolved["data"]["hidden_states_path"] = self.config.data.hidden_states_path
-        resolved["deployment"]["mode"] = "local_colocated"
-        return resolved
-
-    def _build_common(self) -> Dict[str, Any]:
-        """Map fields shared by offline and online training adapters."""
         c = self.config
         resolved = {
             "run_id": c.run.id,
@@ -58,6 +32,7 @@ class DeepSeekV4DSparkConfigBuilder:
             "data": self._build_data(),
             "training": self._build_training(),
             "deployment": {
+                "mode": "local_colocated",
                 "trainer": self._build_trainer(),
             },
         }
@@ -102,6 +77,7 @@ class DeepSeekV4DSparkConfigBuilder:
     def _build_data(self) -> Dict[str, Any]:
         c = self.config
         data: Dict[str, Any] = {
+            "hidden_states_path": c.data.hidden_states_path,
             "max_length": c.data.max_length,
             "chat_template": c.data.chat_template,
             "is_preformatted": c.data.is_preformatted,

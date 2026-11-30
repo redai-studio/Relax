@@ -1,9 +1,7 @@
-#!/usr/bin/env python3
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Build a warm-start checkpoint for DSparkV4DraftModel.
 
-Vendored from SpecForge ``scripts/init_dspark_v4_from_target.py`` @ e8b4ea7;
-see ``vendor/README.md`` for why and for the sync procedure.
+Vendored from SpecForge ``scripts/init_dspark_v4_from_target.py`` @ e8b4ea7.
 
 Two modes:
   --from-target (default): initialize the three mtp stages from the TARGET
@@ -16,44 +14,26 @@ Two modes:
 
 Output: an HF-style draft dir (config.json + model.safetensors) consumable via
 ``model.draft_checkpoint_path``.
-
-Example:
-    python3 examples/specforge/vendor/init_dspark_v4_from_target.py \
-        --output-dir outputs/dspark-v4-official-init \
-        --target-snapshot /path/to/DeepSeek-V4-Flash-0731
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import shutil
 
 import torch
 
-# RELAX CHANGE: upstream inserted its repo root and `scripts/` onto sys.path
-# here. Not carried over: this file's parent is `examples/specforge`, a package
-# literally named `specforge`, so putting `examples/` on sys.path shadows the
-# real SpecForge package and the AutoDraftModel import in main() dies with a
-# misleading `No module named 'specforge.modeling'`. Nothing replaces it — the
-# sibling import below resolves off sys.path[0] (this script's own dir) and
-# `specforge` resolves from the installed package.
-from dspark_v4_official_weights import (
+from relax.backends.specforge.vendor.dspark_v4_official_weights import (
     dequant_fp4_packed,
     dequant_fp8_block,
     iter_official_tensors,
     load_official_mtp_state,
 )
+from relax.utils.logging_utils import get_logger
 
 
-# RELAX CHANGE: upstream hardcoded a /cluster-storage TARGET_SNAPSHOT default;
-# --target-snapshot is required instead. DRAFT_CONFIG now resolves to Relax's
-# own copy of the draft config rather than the SpecForge repo's.
-DRAFT_CONFIG = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    "configs/deepseek-v4-flash-dspark-official.json",
-)
+logger = get_logger(__name__)
 
 # Per-stage tensors copied verbatim from target layer (40 + stage).
 _STAGE_SUFFIXES = (
@@ -114,7 +94,7 @@ def build_target_init_state(
         "hc_head_base",
         "hc_head_scale",
     )
-    print(f"reading target tensors for layers {layer_ids} ...")
+    logger.info(f"reading target tensors for layers {layer_ids} ...")
     raw = _load_target_tensors(snapshot, prefixes)
 
     state = {}
@@ -130,7 +110,7 @@ def build_target_init_state(
         for w in ("w1", "w2", "w3"):
             suffix = f"ffn.shared_experts.{w}.weight"
             state[dst + suffix] = _dequant(raw, src + suffix)
-        print(f"  stage {stage} <- target layer {lid}")
+        logger.info(f"  stage {stage} <- target layer {lid}")
 
     last = f"mtp.{n_stages - 1}."
     state[last + "norm.weight"] = raw["norm.weight"]
@@ -157,42 +137,23 @@ def build_target_init_state(
     return state
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--target-snapshot", required=True)
-    parser.add_argument("--draft-config", default=DRAFT_CONFIG)
-    parser.add_argument(
-        "--from-official",
-        action="store_true",
-        help="use the official drafter weights (validation gates only)",
-    )
-    # RELAX CHANGE: upstream read the official snapshot from a hardcoded
-    # cluster path. Removing that left --from-official with no way to name the
-    # snapshot at all, so it always died in load_official_mtp_state(). The
-    # official `mtp.*` weights ship inside the DeepSeek-V4-Flash-0731 target
-    # snapshot itself, so --target-snapshot is the right default; the flag
-    # stays for a drafter published as a separate directory.
-    parser.add_argument(
-        "--official-snapshot",
-        default=None,
-        help="snapshot holding the official mtp.* weights (default: --target-snapshot)",
-    )
-    parser.add_argument(
-        "--main-proj-init",
-        choices=("identity-last", "average"),
-        default="identity-last",
-    )
-    parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
-
-    with open(args.draft_config) as stream:
+def initialize_draft(
+    *,
+    output_dir: str,
+    target_snapshot: str,
+    draft_config: str,
+    from_official: bool,
+    main_proj_init: str = "identity-last",
+    seed: int = 42,
+    official_snapshot: str | None = None,
+) -> None:
+    with open(draft_config) as stream:
         cfg = json.load(stream)
     layer_ids = list(cfg["dflash_config"]["target_layer_ids"])
 
-    if args.from_official:
-        print("loading official drafter weights ...")
-        state = load_official_mtp_state(args.official_snapshot or args.target_snapshot)
+    if from_official:
+        logger.info("loading official drafter weights ...")
+        state = load_official_mtp_state(official_snapshot or target_snapshot)
         # The model owns the heads at its root (tree naming); official
         # checkpoints keep them under the last stage.
         last = int(cfg["num_hidden_layers"]) - 1
@@ -202,24 +163,24 @@ def main():
                 state[key[len(f"mtp.{last}.") :]] = state.pop(key)
     else:
         state = build_target_init_state(
-            snapshot=args.target_snapshot,
+            snapshot=target_snapshot,
             layer_ids=layer_ids,
             n_experts=int(cfg["n_routed_experts"]),
             hidden_size=int(cfg["hidden_size"]),
             markov_rank=int(cfg["dflash_config"]["markov_rank"]),
             vocab_size=int(cfg["vocab_size"]),
-            main_proj_init=args.main_proj_init,
-            seed=args.seed,
+            main_proj_init=main_proj_init,
+            seed=seed,
         )
 
     # Validate against the actual model skeleton before writing anything.
-    print("validating against DSparkV4DraftModel ...")
+    logger.info("validating against DSparkV4DraftModel ...")
     from specforge.modeling.auto import AutoDraftModel
     from specforge.training.model_loading import load_draft_config_source
 
-    draft_config = load_draft_config_source(args.draft_config)
+    model_config = load_draft_config_source(draft_config)
     with torch.device("meta"):
-        model = AutoDraftModel.from_config(draft_config)
+        model = AutoDraftModel.from_config(model_config)
     expected = model.state_dict()  # official naming (state-dict hooks)
     missing = sorted(set(expected) - set(state))
     unexpected = sorted(set(state) - set(expected))
@@ -232,16 +193,27 @@ def main():
             tuple(expected[key].shape),
         )
 
-    os.makedirs(args.output_dir, exist_ok=True)
-    shutil.copyfile(args.draft_config, os.path.join(args.output_dir, "config.json"))
+    os.makedirs(output_dir, exist_ok=True)
+    shutil.copyfile(draft_config, os.path.join(output_dir, "config.json"))
     from safetensors.torch import save_file
 
-    out = os.path.join(args.output_dir, "model.safetensors")
-    print(f"writing {out} ...")
+    out = os.path.join(output_dir, "model.safetensors")
+    logger.info(f"writing {out} ...")
     save_file({k: v.contiguous() for k, v in state.items()}, out)
     total = sum(v.numel() for v in state.values())
-    print(f"done: {len(state)} tensors, {total / 1e9:.2f}B params")
+    logger.info(f"done: {len(state)} tensors, {total / 1e9:.2f}B params")
 
 
 if __name__ == "__main__":
-    main()
+    # External artifact preparation can extract a separately supplied official snapshot.
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--target-snapshot", required=True)
+    parser.add_argument("--draft-config", required=True)
+    parser.add_argument("--official-snapshot")
+    parser.add_argument("--from-official", action="store_true")
+    parser.add_argument("--main-proj-init", choices=("identity-last", "average"), default="identity-last")
+    parser.add_argument("--seed", type=int, default=42)
+    initialize_draft(**vars(parser.parse_args()))

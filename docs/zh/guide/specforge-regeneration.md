@@ -32,7 +32,7 @@ size 为 12288，target 的 embedding/head 使用独立权重。重生成使用 
 tokenizer 和 chat template。
 
 9B 的生成输出和特征目录应与其他模型分开。使用训练脚本
-`examples/specforge/train/scripts/run-qwen3.5-9b-dflash-offline.sh` 时，将 `FEATURE_DIR`
+`scripts/training/dflash/run-qwen3.5-9b-dflash-offline.sh` 时，将 `FEATURE_DIR`
 设为 `${DATA_DIR}/qwen3.5-9b/data`。该脚本默认训练长度为 4096，因此重生成和采集
 重生成可设置 `--max-length 4096 --max-new-tokens auto`、采集设置 `--max-length 4096`，或增大训练长度以覆盖完整记录；下方通用示例使用
 最多新增 32768 token。9B 配方保留完整上下文特征，权重 warm start 需要匹配的 5 层

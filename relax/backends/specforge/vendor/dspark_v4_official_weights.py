@@ -1,9 +1,7 @@
-#!/usr/bin/env python3
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Load / dequantize the official DeepSeek-V4-Flash DSpark ``mtp.*`` weights.
 
-Vendored from SpecForge ``scripts/dspark_v4_official_weights.py`` @ e8b4ea7;
-see ``vendor/README.md`` for why and for the sync procedure.
+Vendored from SpecForge ``scripts/dspark_v4_official_weights.py`` @ e8b4ea7.
 
 The official checkpoint stores the drafter quantized: attention/shared-expert/
 main_proj linears as FP8 E4M3 with 128x128-block ue8m0 scales, routed experts
@@ -117,18 +115,3 @@ def load_official_mtp_state(
             value = tensor
         state[name] = value.to(dtype) if value.is_floating_point() else value
     return state
-
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshot", default=None)
-    parser.add_argument("--summary", action="store_true")
-    args = parser.parse_args()
-    state = load_official_mtp_state(args.snapshot)
-    total = sum(v.numel() for v in state.values())
-    print(f"{len(state)} tensors, {total / 1e9:.2f}B params")
-    if args.summary:
-        for name in sorted(state)[:40]:
-            print(name, tuple(state[name].shape), state[name].dtype)

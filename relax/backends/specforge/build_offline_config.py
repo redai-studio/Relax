@@ -3,13 +3,9 @@
 """Build the offline training configuration from the script's CLI groups."""
 
 import argparse
-import sys
-import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-
-import yaml
 
 
 _CONFIG_FIELDS = {
@@ -189,8 +185,8 @@ def build_dspark_config_from_args(
     args: argparse.Namespace, *, role_args: argparse.Namespace | None = None, algorithm: str = "dspark"
 ) -> dict[str, Any]:
     """Map only DSpark fields from the shared Namespace into its workflow."""
-    from examples.specforge.common.draft_config import load_draft_config, resolve_draft_config
-    from examples.specforge.train.schema import SpecforgeWorkflowConfig
+    from relax.backends.specforge.draft_config import load_draft_config, resolve_draft_config
+    from relax.backends.specforge.schema import SpecforgeWorkflowConfig
 
     path_base_dir = Path(args.path_base_dir or Path.cwd()).expanduser().resolve()
 
@@ -260,18 +256,3 @@ def build_dspark_config_from_args(
         config["draft"]["config_path"], config["run"]["output_dir"], overrides
     )
     return {"specforge_workflow": config}
-
-
-def main() -> None:
-    config = build_config()
-    config_dir = Path(config["specforge_workflow"]["run"]["output_dir"]) / "configs"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    # Keep unique snapshots on shared storage after --no-wait submission exits.
-    with tempfile.NamedTemporaryFile(mode="w", prefix="dspark-", suffix=".yaml", dir=config_dir, delete=False) as file:
-        yaml.safe_dump(config, file, sort_keys=False)
-        config_path = file.name
-    sys.stdout.write(f"{config_path}\n")
-
-
-if __name__ == "__main__":
-    main()

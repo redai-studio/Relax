@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Submit Qwen3.5-9B DFlash offline training as Relax's standalone draft role.
 # Set MODEL_DIR, DATA_DIR, SAVE_DIR and RAY_JOB_ADDRESS (Ray Jobs HTTP URL), then:
-# bash scripts/entrypoint/ray-job.sh examples/specforge/train/scripts/run-qwen3.5-9b-dflash-offline.sh
+# bash scripts/entrypoint/ray-job.sh scripts/training/dflash/run-qwen3.5-9b-dflash-offline.sh
 # Edit the grouped *_ARGS below; append extra Relax arguments after the script path.
 # Target: MODEL_DIR/Qwen3.5-9B; features: DATA_DIR/qwen3.5-9b/data.
 # Checkpoints: SAVE_DIR/EXP_NAME. All nodes must share these paths.
@@ -10,7 +10,7 @@
 
 set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
-RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../../.." && pwd)"
+RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
 if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
     source "${RELAX_ROOT}/scripts/entrypoint/ray-job.sh"
 fi
@@ -119,8 +119,8 @@ stdbuf -oL -eL ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOB_ADD
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \
     --resource "{\"draft\": [1, ${DRAFT_GPUS}]}" \
-    --draft-backend-factory-path examples.specforge.train.offline_backend.create_backend \
-    --custom-config-factory examples.specforge.train.build_dflash_config.build_config \
+    --draft-backend-factory-path relax.backends.specforge.offline_backend.create_backend \
+    --custom-config-factory relax.backends.specforge.build_dflash_config.build_config \
     --path-base-dir "${PWD}" \
     "${MODEL_ARGS[@]}" \
     "${CKPT_ARGS[@]}" \

@@ -2,21 +2,9 @@
 
 """Backend contract for the optional ``draft`` role.
 
-The ``draft`` role trains a speculative-decoding draft model independently or alongside RL. Relax
-owns the *role* (placement, lifecycle, health, non-fatal semantics) but not the
-*trainer*: DSpark/EAGLE3/dflash draft training lives in SpecForge, and the
-integration that wires it up lives under ``examples/specforge``.
-
-So this module defines only the seam. ``relax/components/draft.py`` loads a
-factory by dotted path (``--draft-backend-factory-path``, mirroring
-``--rollout-function-path``) and drives it through the four methods below.
-Relax therefore never imports ``examples.specforge``; the dependency runs one
-way, and a different draft trainer can be substituted without touching Relax.
-
-Why a Protocol and not a base class: the backend runs inside a Ray Serve
-replica and owns its own Ray actors, so inheriting from anything Relax-side
-would drag import-time dependencies into the backend's process. Duck typing
-keeps ``examples/`` importable on a CPU-only box.
+The draft role owns placement, health and lifecycle. Backends provide training
+through the factory selected by ``--draft-backend-factory-path``. The built-in
+offline backend lives in ``relax.backends.specforge``.
 """
 
 from argparse import Namespace

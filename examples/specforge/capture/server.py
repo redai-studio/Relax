@@ -52,7 +52,7 @@ def parse_args() -> argparse.Namespace:
     if args.draft_model_config:
         from transformers import AutoConfig
 
-        from examples.specforge.common.draft_config import load_draft_config, validate_dflash_target
+        from relax.backends.specforge.draft_config import load_draft_config, validate_dflash_target
 
         draft = load_draft_config(args.draft_model_config)
         layers = draft["dflash_config"]["target_layer_ids"]
