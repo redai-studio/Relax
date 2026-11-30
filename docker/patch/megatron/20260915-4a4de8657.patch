@@ -9746,10 +9746,12 @@ diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimi
 diff --git a/megatron/core/transformer/transformer_layer.py b/megatron/core/transformer/transformer_layer.py
 --- a/megatron/core/transformer/transformer_layer.py
 +++ b/megatron/core/transformer/transformer_layer.py
-@@ -2642,4 +2642,5 @@
+@@ -2642,4 +2642,6 @@
 
-         hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
-+        self.mlp_norm_manager = None
+-        hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
++        if self.mlp_norm_manager is not None:
++            hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
++            self.mlp_norm_manager = None
 
          output = make_viewless_tensor(
 # END common
