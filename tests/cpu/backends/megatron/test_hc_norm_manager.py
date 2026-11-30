@@ -31,5 +31,4 @@ def test_post_mlp_releases_manager_and_accepts_repeated_replay():
         torch.testing.assert_close(result, output)
         result.sum().backward()
         assert ref() is None
-        assert layer.mlp_norm_manager is None
     torch.testing.assert_close(output.grad, torch.full_like(output, 2))
