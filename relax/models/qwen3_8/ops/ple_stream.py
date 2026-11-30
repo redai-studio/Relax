@@ -26,6 +26,43 @@ _STREAM_CHUNK_ROWS = 8192
 _CONV_CHUNK_CHANNELS = 256
 
 
+class _ChunkedSiluAdd(torch.autograd.Function):
+    """Bound FP32 SiLU temporaries while preserving the original cast/add
+    order.
+
+    Inputs are sequence-first [rows, batch, channels]. Only the original
+    convolution output is saved; first-order backward uses the same ATen FP32
+    SiLU derivative and casts once back to the convolution input dtype.
+    """
+
+    @staticmethod
+    def forward(ctx, gated_value, conv_out, output_dtype):
+        if ctx.needs_input_grad[1]:
+            ctx.save_for_backward(conv_out)
+        output = torch.empty_like(gated_value, dtype=output_dtype)
+        for begin in range(0, conv_out.shape[0], _STREAM_CHUNK_ROWS):
+            end = begin + _STREAM_CHUNK_ROWS
+            output[begin:end].copy_(gated_value[begin:end] + F.silu(conv_out[begin:end].float()).to(output_dtype))
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_gated = grad_output if ctx.needs_input_grad[0] else None
+        grad_conv = None
+        if ctx.needs_input_grad[1]:
+            (conv_out,) = ctx.saved_tensors
+            grad_conv = torch.empty_like(conv_out)
+            for begin in range(0, conv_out.shape[0], _STREAM_CHUNK_ROWS):
+                end = begin + _STREAM_CHUNK_ROWS
+                grad_conv[begin:end].copy_(
+                    torch.ops.aten.silu_backward.default(
+                        grad_output[begin:end].float(),
+                        conv_out[begin:end].float(),
+                    ).to(conv_out.dtype)
+                )
+        return grad_gated, grad_conv, None
+
+
 def _stream_conv_channels(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -91,7 +128,7 @@ def _stream_forward(
     gated_value = (torch.sigmoid(gate) * value.float()).to(hidden.dtype)
     normed = gated_residual_group_rmsnorm(gated_value, ple.norm_conv.weight[start:stop], 1, ple.norm_eps)
     conv_out = _stream_conv(ple, normed, positions, stream)
-    return gated_value + F.silu(conv_out.float()).to(hidden.dtype)
+    return _ChunkedSiluAdd.apply(gated_value, conv_out, hidden.dtype)
 
 
 def _streamed_forward(self: PerLayerEmbedding, hidden_states: torch.Tensor) -> torch.Tensor:

@@ -3754,3 +3754,120 @@ async def test_agentic_combined_media_routing_capture_keeps_eval_and_abort_ids(
         if not task.cancelled():
             await task
     assert not adapter._requests
+
+
+def _output_ids_contract_response(raw_ids, sampled_ids, encoding, *, finish_type="stop"):
+    import base64
+
+    meta = {
+        "finish_reason": {"type": finish_type},
+        "output_top_logprobs": [[[-1.0, token, None], [-2.0, 101, None]] for token in sampled_ids],
+        "output_token_sampling_mask": [[token, 101] for token in sampled_ids],
+        "output_token_sampling_logprobs": [[float(np.log(0.75)), float(np.log(0.25))] for _ in sampled_ids],
+    }
+    if encoding == "json":
+        meta["output_token_logprobs"] = [[-1.0, token, None] for token in sampled_ids]
+    else:
+        meta["output_token_logprobs_val_b64"] = base64.b64encode(
+            np.full(len(sampled_ids), -1.0, dtype=np.float32).tobytes()
+        ).decode("ascii")
+        meta["output_token_logprobs_idx_b64"] = base64.b64encode(
+            np.asarray(sampled_ids, dtype=np.int32).tobytes()
+        ).decode("ascii")
+    return {"output_ids": list(raw_ids), "meta_info": meta}
+
+
+async def _generate_output_ids_contract(monkeypatch, response, mode):
+    async def fake_post(_url, _payload, **_kwargs):
+        return response
+
+    monkeypatch.setattr(runtime_mod, "post", fake_post)
+    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter._args.advantage_estimator = "score_centering" if mode != "none" else "grpo"
+    adapter._args.rollout_top_logprobs_num = 2
+    adapter._args.rollout_temperature = 1.0
+    adapter._args.score_centering_vocab_size = 256
+    adapter._args.sglang_sampling_backend = "pytorch"
+    return await adapter.generate(
+        input_ids=[10, 11],
+        sampling_params={"top_k": 2 if mode == "support" else -1},
+        session_id="output-ids-contract",
+        request_id="output-ids-contract:0",
+    )
+
+
+@pytest.mark.parametrize("mode", ["none", "selected", "support"])
+@pytest.mark.parametrize("encoding", ["json", "b64"])
+@pytest.mark.parametrize(
+    "sampled_ids", [[97, 99], [97], [], [97, 98, 99]], ids=["same_length", "short", "empty", "long"]
+)
+async def test_output_ids_contract_rejects_misaligned_tokens(monkeypatch, mode, encoding, sampled_ids):
+    response = _output_ids_contract_response([97, 98], sampled_ids, encoding)
+    with pytest.raises(ValueError, match="token IDs do not match generated output IDs"):
+        await _generate_output_ids_contract(monkeypatch, response, mode)
+    assert response["output_ids"] == [97, 98]
+
+
+@pytest.mark.parametrize("mode", ["none", "selected", "support"])
+@pytest.mark.parametrize("encoding", ["json", "b64"])
+@pytest.mark.parametrize("raw_ids,finish_type", [([97, 98], "stop"), ([], "abort"), ([97], "abort")])
+async def test_output_ids_contract_accepts_normal_zero_partial_abort(
+    monkeypatch, mode, encoding, raw_ids, finish_type
+):
+    response = _output_ids_contract_response(raw_ids, raw_ids, encoding, finish_type=finish_type)
+    result = await _generate_output_ids_contract(monkeypatch, response, mode)
+    assert result.finish_type == finish_type
+    assert result.new_tokens == result.raw_output_ids == raw_ids
+    expected_logprob = float(np.log(0.75)) if mode == "support" else -1.0
+    assert result.new_log_probs == pytest.approx([expected_logprob] * len(raw_ids))
+    if mode == "support":
+        np.testing.assert_array_equal(result.new_topk_support_complete, [True] * len(raw_ids))
+    assert result.raw_output_ids is not result.new_tokens
+    assert result.raw_output_ids is not response["output_ids"]
+    result.new_tokens.append(104)
+    assert result.raw_output_ids == response["output_ids"] == raw_ids
+
+
+@pytest.mark.parametrize("mode", ["none", "selected", "support"])
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "null"])
+async def test_output_ids_contract_requires_independent_ids(monkeypatch, mode, missing):
+    response = _output_ids_contract_response([97], [97], "json")
+    if missing:
+        response.pop("output_ids")
+    else:
+        response["output_ids"] = None
+    with pytest.raises(ValueError, match="requires independent output_ids"):
+        await _generate_output_ids_contract(monkeypatch, response, mode)
+
+
+@pytest.mark.parametrize("raw_ids", [[], [97]])
+@pytest.mark.parametrize("field_state", ["absent", "null"])
+async def test_output_ids_contract_preserves_optional_absent_logprobs(monkeypatch, raw_ids, field_state):
+    response = {"output_ids": raw_ids.copy(), "meta_info": {"finish_reason": {"type": "stop"}}}
+    if field_state == "null":
+        response["meta_info"]["output_token_logprobs"] = None
+    result = await _generate_output_ids_contract(monkeypatch, response, "none")
+    assert result.new_tokens == result.raw_output_ids == raw_ids
+    assert result.new_log_probs == []
+    assert result.new_tokens is not result.raw_output_ids
+
+
+@pytest.mark.parametrize("sampled_id", [97.5, "97"])
+async def test_output_ids_contract_does_not_coerce_json_ids(monkeypatch, sampled_id):
+    response = _output_ids_contract_response([97], [sampled_id], "json")
+    with pytest.raises(ValueError, match="malformed token row"):
+        await _generate_output_ids_contract(monkeypatch, response, "none")
+
+
+@pytest.mark.parametrize("malformed", ["missing_ids", "unequal_arrays", "idx_only"])
+async def test_output_ids_contract_rejects_incomplete_probabilities(monkeypatch, malformed):
+    response = _output_ids_contract_response([97], [97], "b64")
+    meta = response["meta_info"]
+    if malformed == "missing_ids":
+        meta.pop("output_token_logprobs_idx_b64")
+    elif malformed == "unequal_arrays":
+        meta["output_token_logprobs_idx_b64"] = ""
+    else:
+        meta.pop("output_token_logprobs_val_b64")
+    with pytest.raises(ValueError):
+        await _generate_output_ids_contract(monkeypatch, response, "none")

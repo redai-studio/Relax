@@ -56,6 +56,7 @@ from relax.utils.logging_utils import get_logger
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.score_centering import (
+    _decode_logprob_arrays,
     configure_score_centering_request,
     parse_score_centering_response,
     resolve_score_centering_vocab_size,
@@ -82,6 +83,10 @@ def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
             value = detail.get("code") if isinstance(detail, dict) else None
             if value in ("decode_server_error", "prefill_internal_error", "no_available_workers"):
                 code = value
+            elif error.response.status_code == 424 and value == "pd_cancellation_unconfirmed":
+                # This router response does not carry the cleanup header.
+                code = value
+                cleanup = "unconfirmed"
     except Exception:
         # Diagnostics must not replace the original HTTP error.
         pass
@@ -760,20 +765,42 @@ class SGLangBackendAdapter:
         *,
         has_multimodal_inputs: bool,
     ) -> BackendGenerateResult:
-        token_logprobs = list(meta_info.get("output_token_logprobs") or ())
-        tokens = [int(item[1]) for item in token_logprobs] if token_logprobs else list(output["output_ids"])
-        sampled_logprobs = [float(item[0]) for item in token_logprobs]
+        if output.get("output_ids") is None:
+            raise ValueError("SGLang generation response requires independent output_ids")
+        raw_output_ids = list(output["output_ids"])
+        tokens = raw_output_ids.copy()
+        sampled_logprobs = []
         topk_token_ids = topk_log_probs = support_complete = None
         if sc_sampling_mode is not None:
             sc_result = parse_score_centering_response(
                 meta_info,
                 self._args.rollout_top_logprobs_num,
                 sampling_mode=sc_sampling_mode,
-                expected_tokens=tokens,
+                expected_tokens=raw_output_ids,
                 vocab_size=self._args.score_centering_vocab_size,
                 return_support_complete=True,
             )
             tokens, sampled_logprobs, topk_token_ids, topk_log_probs, support_complete = sc_result
+        elif meta_info.get("output_token_logprobs") is not None:
+            token_logprobs = list(meta_info["output_token_logprobs"])
+            if any(
+                not isinstance(row, (list, tuple))
+                or len(row) < 2
+                or not isinstance(row[1], (int, np.integer))
+                or row[1] < 0
+                for row in token_logprobs
+            ):
+                raise ValueError("SGLang output_token_logprobs contains a malformed token row")
+            if [row[1] for row in token_logprobs] != raw_output_ids:
+                raise ValueError("SGLang output_token_logprobs token IDs do not match generated output IDs")
+            sampled_logprobs = [float(row[0]) for row in token_logprobs]
+        elif "output_token_logprobs_val_b64" in meta_info:
+            values, sampled_ids = _decode_logprob_arrays(meta_info, "output_token_logprobs")
+            if sampled_ids.tolist() != raw_output_ids:
+                raise ValueError("SGLang output_token_logprobs token IDs do not match generated output IDs")
+            sampled_logprobs = values.tolist()
+        elif "output_token_logprobs_idx_b64" in meta_info:
+            raise ValueError("SGLang output_token_logprobs is present without probabilities")
         # Reserved vocabulary IDs are ordinary sampled text tokens when this
         # request has no media. Keep their behavior probabilities aligned with
         # the original IDs; processor presence alone does not imply media input.
@@ -795,7 +822,7 @@ class SGLangBackendAdapter:
             new_topk_token_ids=topk_token_ids,
             new_topk_log_probs=topk_log_probs,
             new_topk_support_complete=support_complete,
-            raw_output_ids=tokens,
+            raw_output_ids=raw_output_ids,
         )
 
     async def _managed_post(self, url: str, payload: dict, *, headers: dict | None, **_kwargs: Any) -> dict:

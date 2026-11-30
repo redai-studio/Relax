@@ -1,11 +1,11 @@
-# 64 rollout GPUs, with two Prefill and six Decode engines.
+# 80 rollout GPUs, with four Prefill and six Decode engines.
 # Keep host-memory headroom for model loading and runtime overhead.
 sglang:
   - name: default
     num_gpus_per_engine: 8
     engine_groups:
       - worker_type: prefill
-        num_gpus: 16
+        num_gpus: 32
         overrides:
           chunked_prefill_size: 32768  # 16384 per Attention DP rank.
           page_size: 64

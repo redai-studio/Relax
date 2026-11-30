@@ -959,7 +959,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              )
          } else {
              // Handle non-streaming error response
-@@ -557,6 +643,520 @@
+@@ -557,6 +643,542 @@
          }
      }
  
@@ -1072,51 +1072,73 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
 +        headers: Option<&HeaderMap>,
 +        deadline: tokio::time::Instant,
 +    ) -> bool {
-+        // All control requests share the cancellation deadline, including their
-+        // response bodies. A slow acknowledgement must not fail after just 1s.
++        // Retry only this idempotent control for the same peer/RID. Keep all
++        // attempts inside the original cleanup deadline; never replay generate.
++        const MAX_CONTROL_ATTEMPTS: usize = 3;
 +        let outcomes = futures_util::future::join_all(rids.iter().map(|rid| async move {
-+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-+            if remaining.is_zero() {
-+                warn!(peer = peer.url(), rid, "PD abort deadline expired before dispatch");
-+                return false;
-+            }
 +            let attempt = async {
-+                let mut request = self
-+                    .build_post_with_headers(
-+                        &self.client,
-+                        peer.base_url(),
-+                        "/abort_request",
-+                        &json!({"rid": rid, "abort_all": false}),
-+                        headers,
-+                        false,
-+                    );
-+                // Only the selected registered prefill peer receives this
-+                // control credential. Never add it to generation or D traffic.
-+                if matches!(peer.worker_type(), WorkerType::Prefill { .. }) {
-+                    if let Some(header) = &self.prefill_admin_header {
-+                        let mut control_headers = HeaderMap::new();
-+                        control_headers.insert("Authorization", header.clone());
-+                        request = request.headers(control_headers);
++                for control_attempt in 1..=MAX_CONTROL_ATTEMPTS {
++                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
++                    if remaining.is_zero() {
++                        warn!(peer = peer.url(), rid, "PD abort deadline expired before dispatch");
++                        return false;
 +                    }
-+                }
-+                let result = request.timeout(remaining).send().await;
-+                match result {
-+                    Ok(response) if response.status().is_success() => match response.bytes().await {
-+                        Ok(_) => true,
-+                        Err(error) => {
-+                            warn!(peer = peer.url(), rid, error_source = ?std::error::Error::source(&error), is_timeout = error.is_timeout(), is_body = error.is_body(), "PD sibling abort response failed");
-+                            false
++                    let mut request = self
++                        .build_post_with_headers(
++                            &self.client,
++                            peer.base_url(),
++                            "/abort_request",
++                            &json!({"rid": rid, "abort_all": false}),
++                            headers,
++                            false,
++                        );
++                    // Only the selected registered prefill peer receives this
++                    // control credential. Never add it to generation or D traffic.
++                    if matches!(peer.worker_type(), WorkerType::Prefill { .. }) {
++                        if let Some(header) = &self.prefill_admin_header {
++                            let mut control_headers = HeaderMap::new();
++                            control_headers.insert("Authorization", header.clone());
++                            request = request.headers(control_headers);
 +                        }
-+                    },
-+                    Ok(response) => {
-+                        warn!(peer = peer.url(), rid, status = %response.status(), "PD sibling abort failed");
-+                        false
 +                    }
-+                    Err(error) => {
-+                        warn!(peer = peer.url(), rid, error_source = ?std::error::Error::source(&error), is_connect = error.is_connect(), is_timeout = error.is_timeout(), "PD sibling abort request failed");
-+                        false
++                    let retryable = match request.timeout(remaining).send().await {
++                        Ok(response) if response.status().is_success() => match response.bytes().await {
++                            Ok(_) => return true,
++                            Err(error) => {
++                                warn!(peer = peer.url(), rid, control_attempt, error_source = ?std::error::Error::source(&error), is_timeout = error.is_timeout(), is_body = error.is_body(), "PD sibling abort response failed");
++                                // reqwest0.12.28 bytes() wraps raw BodyExt::collect
++                                // failures in Decode. Admit only its nested Body
++                                // error here, not arbitrary decode/JSON failures.
++                                let wrapped_body_read = error.is_decode()
++                                    && std::error::Error::source(&error)
++                                        .and_then(|source| source.downcast_ref::<reqwest::Error>())
++                                        .is_some_and(reqwest::Error::is_body);
++                                error.is_body() || error.is_timeout() || wrapped_body_read
++                            }
++                        },
++                        Ok(response) => {
++                            // A definite HTTP rejection is not a lost ACK.
++                            warn!(peer = peer.url(), rid, status = %response.status(), "PD sibling abort failed");
++                            return false;
++                        }
++                        Err(error) => {
++                            warn!(peer = peer.url(), rid, control_attempt, error_source = ?std::error::Error::source(&error), is_connect = error.is_connect(), is_timeout = error.is_timeout(), "PD sibling abort request failed");
++                            !error.is_builder() && !error.is_redirect() && !error.is_status() && !error.is_decode()
++                                && (error.is_connect() || error.is_request() || error.is_body() || error.is_timeout())
++                        }
++                    };
++                    if !retryable || control_attempt == MAX_CONTROL_ATTEMPTS {
++                        return false;
 +                    }
++                    let backoff = Duration::from_millis(25 * control_attempt as u64);
++                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
++                    if remaining <= backoff {
++                        return false;
++                    }
++                    warn!(peer = peer.url(), rid, control_attempt, "Retrying PD sibling abort control after transport failure");
++                    tokio::time::sleep(backoff).await;
 +                }
++                false
 +            };
 +            match tokio::time::timeout_at(deadline, attempt).await {
 +                Ok(confirmed) => confirmed,
@@ -1480,7 +1502,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      // Internal method that performs the actual dual dispatch (without retry logic)
      async fn execute_dual_dispatch_internal(
          &self,
-@@ -566,32 +1166,43 @@
+@@ -566,32 +1188,43 @@
          prefill: Arc<dyn Worker>,
          decode: Arc<dyn Worker>,
          _start_time: Instant,
@@ -1530,7 +1552,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              headers,
              false,
          );
-@@ -604,10 +1215,110 @@
+@@ -604,10 +1237,110 @@
          }
          .emit();
  
@@ -1643,7 +1665,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
          // Process decode response
          match decode_result {
-@@ -628,23 +1339,13 @@
+@@ -628,23 +1361,13 @@
                          .await;
                  }
  
@@ -1668,7 +1690,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                      } else {
                          None
                      };
-@@ -657,10 +1358,12 @@
+@@ -657,10 +1380,12 @@
                          prefill_meta,
                          context.return_logprob,
                          merge_prefill_meta,
@@ -1681,7 +1703,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                      )
                  } else {
                      // Non-streaming response
-@@ -669,6 +1372,7 @@
+@@ -669,6 +1394,7 @@
                          status,
                          context.return_logprob,
                          merge_prefill_meta,
@@ -1689,7 +1711,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                          prefill_body,
                      )
                      .await
-@@ -694,9 +1398,10 @@
+@@ -694,9 +1420,10 @@
      async fn select_pd_pair(
          &self,
          request_text: Option<&str>,
@@ -1701,7 +1723,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          let effective_model_id = if !self.enable_igw { None } else { model_id };
  
          debug!(
-@@ -738,21 +1443,34 @@
+@@ -738,21 +1465,34 @@
              &prefill_workers,
              &*prefill_policy,
              request_text,
@@ -1736,7 +1758,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
          // Record worker selection metrics (Layer 3)
          let model = model_id.unwrap_or(UNKNOWN_MODEL_ID);
-@@ -769,13 +1487,14 @@
+@@ -769,13 +1509,14 @@
              decode_policy.name(),
          );
  
@@ -1752,7 +1774,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          headers: Option<&HeaderMap>,
          hash_ring: Option<Arc<HashRing>>,
          worker_type: &str,
-@@ -805,7 +1524,7 @@
+@@ -805,7 +1546,7 @@
                  &available_workers,
                  &SelectWorkerInfo {
                      request_text,
@@ -1761,7 +1783,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                      headers,
                      hash_ring,
                  },
-@@ -830,10 +1549,12 @@
+@@ -830,10 +1571,12 @@
          prefill_meta: Option<Value>,
          return_logprob: bool,
          merge_prefill_meta: bool,
@@ -1774,7 +1796,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      ) -> Response {
          use crate::core::AttachedBody;
  
-@@ -841,49 +1562,56 @@
+@@ -841,49 +1584,56 @@
  
          tokio::spawn(async move {
              futures_util::pin_mut!(stream);
@@ -1860,7 +1882,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
          let mut response = Response::new(body);
          *response.status_mut() = status;
-@@ -914,6 +1642,7 @@
+@@ -914,6 +1664,7 @@
          status: StatusCode,
          return_logprob: bool,
          merge_prefill_meta: bool,
@@ -1868,7 +1890,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          prefill_body: Option<bytes::Bytes>,
      ) -> Response {
          let response_headers = header_utils::preserve_response_headers(res.headers());
-@@ -934,6 +1663,9 @@
+@@ -934,6 +1685,9 @@
          }
  
          let Ok(mut decode_json) = serde_json::from_slice::<Value>(&decode_body) else {
@@ -1878,7 +1900,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              warn!("Failed to parse decode response for PD meta normalization");
              let mut response = Response::new(Body::from(decode_body));
              *response.status_mut() = status;
-@@ -951,14 +1683,18 @@
+@@ -951,14 +1705,18 @@
                          None
                      }
                  });
@@ -1901,7 +1923,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          if !changed {
              let mut response = Response::new(Body::from(decode_body));
              *response.status_mut() = status;
-@@ -991,24 +1727,24 @@
+@@ -991,24 +1749,24 @@
          prefill_result: Result<reqwest::Response, reqwest::Error>,
          prefill_url: &str,
          capture_body: bool,
@@ -1933,7 +1955,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                  ));
              }
          };
-@@ -1018,11 +1754,33 @@
+@@ -1018,11 +1776,33 @@
  
          // Check if prefill succeeded
          if !prefill_status.is_success() {
@@ -1971,7 +1993,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
              error!(
                  "Prefill server returned error status prefill_url={} status={} body={}",
-@@ -1061,18 +1819,31 @@
+@@ -1061,18 +1841,31 @@
  
          let prefill_body = if capture_body {
              match prefill_response.bytes().await {
@@ -2008,7 +2030,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              }
              None
          };
-@@ -1111,6 +1882,18 @@
+@@ -1111,6 +1904,18 @@
          return_logprob: bool,
          merge_prefill_meta: bool,
      ) -> bool {
@@ -2027,7 +2049,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          let Some(decode_meta) = decode_json
              .get_mut("meta_info")
              .and_then(Value::as_object_mut)
-@@ -1140,27 +1923,6 @@
+@@ -1140,27 +1945,6 @@
              }
          }
  
@@ -2055,7 +2077,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          if merge_prefill_meta {
              if let Some(prefill_meta) = prefill_meta.and_then(Value::as_object) {
                  for (key, value) in prefill_meta {
-@@ -1175,44 +1937,6 @@
+@@ -1175,44 +1959,6 @@
          changed
      }
  
@@ -2100,7 +2122,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      fn should_merge_prefill_meta_key(key: &str) -> bool {
          key.starts_with("pd_prefill_") || key.starts_with("pd_transfer_")
      }
-@@ -1223,31 +1947,19 @@
+@@ -1223,31 +1969,19 @@
          merge_prefill_meta: bool,
          decode_chunk: &[u8],
      ) -> Result<bytes::Bytes, ()> {
@@ -2142,7 +2164,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      }
  }
  
-@@ -1261,7 +1973,7 @@
+@@ -1261,7 +1995,7 @@
          // Note: This endpoint actually causes the model to generate tokens, so we only test one pair
  
          // Select a random worker pair using the policy
@@ -2151,7 +2173,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              Ok(pair) => pair,
              Err(e) => {
                  return error::service_unavailable(
-@@ -1271,11 +1983,11 @@
+@@ -1271,11 +2005,11 @@
              }
          };
  
@@ -2165,7 +2187,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                  .send()
          );
  
-@@ -1418,6 +2130,7 @@
+@@ -1418,6 +2152,7 @@
              is_stream,
              return_logprob,
              request_text,
@@ -2173,7 +2195,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              model_id,
              headers: headers.cloned(),
          };
-@@ -1452,6 +2165,7 @@
+@@ -1452,6 +2187,7 @@
              is_stream,
              return_logprob,
              request_text,
@@ -2181,7 +2203,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              model_id,
              headers: headers.cloned(),
          };
-@@ -1478,6 +2192,7 @@
+@@ -1478,6 +2214,7 @@
              is_stream: false,
              return_logprob: false,
              request_text: req_text,
@@ -2189,7 +2211,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              model_id,
              headers: headers.cloned(),
          };
-@@ -1523,6 +2238,36 @@
+@@ -1523,6 +2260,36 @@
      use super::*;
      use crate::core::{BasicWorkerBuilder, WorkerType};
  
@@ -2226,7 +2248,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      fn create_test_pd_router() -> PDRouter {
          let worker_registry = Arc::new(WorkerRegistry::new());
          let policy_registry =
-@@ -1534,8 +2279,196 @@
+@@ -1534,8 +2301,196 @@
              client: Client::new(),
              retry_config: RetryConfig::default(),
              api_key: Some("test_api_key".to_string()),
@@ -2423,7 +2445,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      }
  
      fn create_test_worker(url: String, worker_type: WorkerType, healthy: bool) -> Box<dyn Worker> {
-@@ -1585,10 +2518,10 @@
+@@ -1585,10 +2540,10 @@
          router.worker_registry.register(Arc::from(healthy_worker));
          router.worker_registry.register(Arc::from(decode_worker));
  
@@ -2436,7 +2458,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
          assert_eq!(prefill.url(), "http://healthy");
          assert!(prefill.is_healthy());
-@@ -1598,10 +2531,10 @@
+@@ -1598,10 +2553,10 @@
      async fn test_empty_worker_lists() {
          let router = create_test_pd_router();
  
@@ -2449,7 +2471,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      }
  
      #[test]
-@@ -1635,7 +2568,6 @@
+@@ -1635,7 +2590,6 @@
      #[test]
      fn test_merge_prefill_pd_meta_whitelist_and_logprobs() {
          let prefill_routed = b64_i32(&[1, 2, 3, 4]);
@@ -2457,7 +2479,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          let prefill_meta = json!({
              "pd_prefill_bootstrap_queue_duration": 0.011,
              "pd_prefill_bootstrap_duration": 0.012,
-@@ -1649,6 +2581,8 @@
+@@ -1649,6 +2603,8 @@
              "queue_time": 99.0,
              "finish_reason": {"type": "length"},
              "input_token_logprobs": [[-0.3, 10]],
@@ -2466,7 +2488,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              "routed_experts": prefill_routed,
          });
          let mut decode_json = json!({
-@@ -1659,7 +2593,9 @@
+@@ -1659,7 +2615,9 @@
                  "pd_decode_bootstrap_duration": 0.2,
                  "pd_decode_forward_duration": 0.75,
                  "input_token_logprobs": [[-0.2, 20]],
@@ -2477,7 +2499,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              }
          });
  
-@@ -1670,6 +2606,7 @@
+@@ -1670,6 +2628,7 @@
              true,
          ));
  
@@ -2485,7 +2507,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          let meta = &decode_json["meta_info"];
          assert_eq!(meta["pd_prefill_bootstrap_queue_duration"], 0.011);
          assert_eq!(meta["pd_prefill_bootstrap_duration"], 0.012);
-@@ -1708,21 +2645,24 @@
+@@ -1708,21 +2667,24 @@
      fn test_merge_prefill_routed_experts_when_decode_has_no_decode_rows() {
          let prefill_routed = b64_i32(&[1, 2, 3, 4]);
          let prefill_meta = json!({
@@ -2514,7 +2536,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
          let meta = &decode_json["meta_info"];
          assert_eq!(
-@@ -1785,7 +2725,7 @@
+@@ -1785,7 +2747,7 @@
          assert_eq!(meta["queue_time"], 0.1);
          assert_eq!(
              decode_b64_i32(meta["routed_experts"].as_str().unwrap()),
@@ -2523,7 +2545,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          );
      }
  
-@@ -1817,9 +2757,11 @@
+@@ -1817,9 +2779,11 @@
              false,
              false,
              None,
@@ -2535,7 +2557,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          );
  
          assert!(response.headers().get(CONTENT_LENGTH).is_none());
-@@ -1870,8 +2812,10 @@
+@@ -1870,8 +2834,10 @@
                  false,
                  None,
                  None,

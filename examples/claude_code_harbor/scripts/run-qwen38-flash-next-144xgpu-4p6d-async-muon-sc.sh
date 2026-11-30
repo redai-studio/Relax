@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 #
-# Qwen3.8-Flash-Next Harbor RL: 64 actor + 64 rollout GPUs, fully async, SC + Muon.
+# Qwen3.8-Flash-Next Harbor RL: 64 actor + 80 rollout GPUs (144 total), 4P6D, fully async, SC + Muon.
 # From the repository root, after preparing Harbor runtimes on all workers:
 #   MODEL_DIR=<model-root> DATA_DIR=<harbor-materialized> SAVE_DIR=<checkpoint-root> \
 #   HARBOR_PYTHON=<worker-python> HARBOR_SIF_CACHE_ROOT=<worker-local-cache> \
 #   RAY_DASHBOARD_ADDRESS=http://<head>:8265 RELAX_SKIP_CLUSTER_CLEANUP=1 \
 #     bash scripts/entrypoint/ray-job.sh \
-#       examples/claude_code_harbor/scripts/run-qwen38-flash-next-128xgpu-async-muon-sc.sh
+#       examples/claude_code_harbor/scripts/run-qwen38-flash-next-144xgpu-4p6d-async-muon-sc.sh
 #
 # Defaults: 64 prompt groups x 8 Sessions = 512 logical samples per update.
 # L3 is disabled by default. Enable it explicitly with ENABLE_MOONCAKE_L3=1
@@ -42,7 +42,7 @@ fi
 set +x
 
 PROJECT_NAME="${PROJECT_NAME:-Relax/agentic/claude-code-harbor}"
-EXP_NAME="${EXP_NAME:-qwen38-flash-next-cc-harness-harbor-128xgpu-async-muon-sc}"
+EXP_NAME="${EXP_NAME:-qwen38-flash-next-cc-harness-harbor-144xgpu-4p6d-async-muon-sc}"
 NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
 N_SAMPLES="${N_SAMPLES:-8}"
 ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-64}"
@@ -68,14 +68,14 @@ PY
 now="$(date +%Y%m%d-%H%M%S)"
 SUBMISSION_ID="${RELAX_SUBMISSION_ID:-${EXP_NAME}-${now}-${BASHPID}}"
 ENABLE_MOONCAKE_L3="${ENABLE_MOONCAKE_L3:-0}"
-SGLANG_CONFIG="${SCRIPT_DIR}/pd-hicache-cpu-2p6d-tp8.yaml"
+SGLANG_CONFIG="${SCRIPT_DIR}/pd-hicache-cpu-4p6d-tp8.yaml"
 if [[ "${ENABLE_MOONCAKE_L3}" == "1" ]]; then
     : "${MOONCAKE_L3_CONFIG:?Set MOONCAKE_L3_CONFIG when enabling L3}"
     L3_RUN_DIR="${EXAMPLE_DIR}/tmp/mooncake-l3/${SUBMISSION_ID}"
     export RELAX_HICACHE_ADMIN_KEY_FILE="${L3_RUN_DIR}/admin.key"
     SGLANG_CONFIG="${L3_RUN_DIR}/pd.yaml"
     PYTHONPATH="${RELAX_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m examples.claude_code_harbor.scripts.mooncake_l3 \
-        --base-config "${SCRIPT_DIR}/pd-hicache-cpu-2p6d-tp8.yaml" \
+        --base-config "${SCRIPT_DIR}/pd-hicache-cpu-4p6d-tp8.yaml" \
         --storage-config "${MOONCAKE_L3_CONFIG}" \
         --namespace "${SUBMISSION_ID}" \
         --output "${SGLANG_CONFIG}" \
@@ -104,11 +104,15 @@ export NCCL_P2P_PXN_LEVEL=0
 export NCCL_NVLS_ENABLE=0
 export SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM=0
 export SGLANG_RETURN_ORIGINAL_LOGPROB=0
+export SGLANG_TIMEOUT_KEEP_ALIVE=60
 export SGLANG_QSA_DETERMINISTIC_TOPK="${SGLANG_QSA_DETERMINISTIC_TOPK:-1}"
 # Numerical alignment measured on the current Qwen3.8 runtime.
 export RELAX_QWEN38_GDN_BF16_EXP="${RELAX_QWEN38_GDN_BF16_EXP:-1}"
 export RELAX_QWEN38_FP32_ROUTER="${RELAX_QWEN38_FP32_ROUTER:-1}"
+export RELAX_QWEN_ROUTED_FP32_REDUCE="${RELAX_QWEN_ROUTED_FP32_REDUCE:-1}"
+export RELAX_SG_ATTN_TP_FP32_REDUCE="${RELAX_SG_ATTN_TP_FP32_REDUCE:-1}"
 export RELAX_GDN_PREFILL_FP32_PRODUCT="${RELAX_GDN_PREFILL_FP32_PRODUCT:-1}"
+export RELAX_GDN_DECODE_FP32_PRODUCT="${RELAX_GDN_DECODE_FP32_PRODUCT:-1}"
 export RELAX_GDN_NORM_BF16_ROUND="${RELAX_GDN_NORM_BF16_ROUND:-1}"
 export RELAX_HC_MCORE_PRECISION="${RELAX_HC_MCORE_PRECISION:-1}"
 export RELAX_HC_MCORE_PRECISION_SCOPE="${RELAX_HC_MCORE_PRECISION_SCOPE:-both}"
@@ -143,9 +147,12 @@ for name in (
     "NVTE_FLASH_ATTN_V4", "EP_DISABLE_GIN", "NVSHMEM_DISABLE_NCCL",
     "NCCL_P2P_PXN_LEVEL", "NCCL_NVLS_ENABLE",
     "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM", "SGLANG_RETURN_ORIGINAL_LOGPROB",
+    "SGLANG_TIMEOUT_KEEP_ALIVE",
     "SGLANG_QSA_DETERMINISTIC_TOPK",
     "SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE",
+    "RELAX_QWEN_ROUTED_FP32_REDUCE", "RELAX_SG_ATTN_TP_FP32_REDUCE",
     "RELAX_GDN_PREFILL_FP32_PRODUCT", "RELAX_GDN_NORM_BF16_ROUND",
+    "RELAX_GDN_DECODE_FP32_PRODUCT",
     "RELAX_HC_MCORE_PRECISION", "RELAX_HC_MCORE_PRECISION_SCOPE",
     "RELAX_GDN_MATCH_TRAINING_CONV", "RELAX_HC_MATCH_TRAINING",
     "RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT", "RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT",
@@ -164,7 +171,7 @@ PY
 )"
 
 RESOURCE_ARGS=(
-    --resource '{"actor":[1,64],"rollout":[1,64],"advantages":[1,0]}'
+    --resource '{"actor":[1,64],"rollout":[1,80],"advantages":[1,0]}'
     --actor-num-nodes 8
     --actor-num-gpus-per-node 8
     --fully-async
