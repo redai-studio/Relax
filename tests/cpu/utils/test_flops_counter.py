@@ -28,7 +28,7 @@ class Config:
     "device_name, expected_raw_flops",
     [
         ("NVIDIA H100 80GB HBM3", 989e12),  # gitleaks:allow
-        ("NVIDIA H100 PCIe", 756e12),
+        ("NVIDIA H100 PCIe", 756e12),  # gitleaks:allow
         ("NVIDIA H800", 989e12),
         ("NVIDIA A100-SXM4-80GB", 312e12),
         ("NVIDIA A800-SXM4-80GB", 312e12),

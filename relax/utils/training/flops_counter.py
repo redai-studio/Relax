@@ -26,7 +26,7 @@ _DEVICE_FLOPS = {
     "MI300X": 1307e12,
     "MI350X": 2300e12,
     "MI355X": 2500e12,
-    "H100 PCIe": 756e12,
+    "H100 PCIe": 756e12,  # gitleaks:allow
     "H100": 989e12,  # gitleaks:allow
     "H800": 989e12,
     "H200": 989e12,

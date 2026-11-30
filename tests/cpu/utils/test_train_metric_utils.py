@@ -115,10 +115,11 @@ def test_log_perf_data_raw_reports_baseline_per_card_throughput(monkeypatch):
 
 def collect_model_perf_metrics(monkeypatch, config, *, lora_rank=0, **policy):
     logged_metrics = {}
+    # Use a public GPU model as a fixture without probing the test host.
     monkeypatch.setattr(
         flops_counter,
         "get_device_peak_flops",
-        partial(flops_counter.get_device_peak_flops, device_name="NVIDIA H100 PCIe"),
+        partial(flops_counter.get_device_peak_flops, device_name="NVIDIA H100 PCIe"),  # gitleaks:allow
     )
     monkeypatch.setattr(train_metric_utils, "Timer", FakeTimer)
     monkeypatch.setattr(
