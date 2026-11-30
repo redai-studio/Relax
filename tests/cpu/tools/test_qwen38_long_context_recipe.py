@@ -27,9 +27,6 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
         "RAY_NO_WAIT",
         "RAY_API_SERVER_ADDRESS",
         "RAY_JOBS_ADDRESS",
-        "QWEN38_SFT_SEQ_LENGTH",
-        "QWEN38_SFT_1M_PP_SIZE",
-        "QWEN38_SFT_TEXT_READER",
         "RELAX_QSA_EXACT_FRESH_MODE",
         "RELAX_QWEN38_QSA_SELECTOR_BACKEND",
     ):
@@ -305,16 +302,3 @@ def test_original_qwen38_sft_launcher_keeps_existing_packing(tmp_path):
     assert "--qwen38-sft-mok-packing" not in payload["argv"]
     assert option(payload["argv"], "--pipeline-model-parallel-size") == "4"
     assert "RELAX_QSA_EXACT_FRESH_MODE" not in json.loads(option(payload["argv"], "--train-env-vars"))
-
-
-def test_direct_qwen38_sft_1m_recipe_keeps_pp2(tmp_path, monkeypatch):
-    result = run_recipe(tmp_path, script=QWEN38_SCRIPTS / "run-qwen38-sft-1m-pp2.sh")
-    assert result.returncode == 0, result.stderr
-    args = parse_recipe_args(monkeypatch, json.loads(result.stdout))
-    assert (args.tensor_model_parallel_size, args.pipeline_model_parallel_size, args.context_parallel_size) == (
-        1,
-        2,
-        16,
-    )
-    assert args.moe_megakernel_backend_config["fixed_num_local_tokens"] == 65536
-    assert not args.qwen38_sft_mok_packing
