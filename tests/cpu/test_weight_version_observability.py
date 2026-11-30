@@ -30,6 +30,7 @@ from relax.agentic.stage_recorder import STATUS_QUEUED, StageRecorder
 from relax.utils.agentic_obs import merge_train_updates, resolve_agentic_obs_config
 from relax.utils.agentic_obs.writers import close_observation_writers
 from relax.utils.types import Sample, WeightVersionSpan
+from tests.utils.agentic_obs.helpers import read_jsonl
 
 
 class _FakeTokenizer:
@@ -44,10 +45,6 @@ class _FakeTokenizer:
 
 def _chars(text: str) -> list[int]:
     return [ord(ch) for ch in text]
-
-
-def _read_jsonl(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
@@ -372,7 +369,7 @@ def test_trajectory_stream_carries_weight_version_spans(tmp_path, rollout_module
     assert not config.stage_path(6).exists()
     assert json.loads(config.manifest_path.read_text())["cp_size"] == 1
     rows = {
-        stream: [row for path in (root / stream).glob("*.jsonl") for row in _read_jsonl(path)]
+        stream: [row for path in (root / stream).glob("*.jsonl") for row in read_jsonl(path)]
         for stream in ("prompts", "groups", "sessions", "trajectories", "stages", "train")
     }
     assert all(rows.values())

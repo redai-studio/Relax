@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -17,10 +16,7 @@ import torch
 from relax.utils.agentic_obs import train_hooks
 from relax.utils.agentic_obs.config import resolve_agentic_obs_config
 from relax.utils.agentic_obs.writers import close_observation_writers
-
-
-def _read_jsonl(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+from tests.utils.agentic_obs.helpers import read_jsonl
 
 
 class _FakeMpu:
@@ -117,7 +113,7 @@ def _emit(args, rollout_id, data, step_id=0, consumed_weight_version=None):
 
 
 def _read_train_samples(path):
-    return [sample for record in _read_jsonl(path) for sample in record["samples"]]
+    return [sample for record in read_jsonl(path) for sample in record["samples"]]
 
 
 def test_train_record_stamps_consumed_weight_version_per_sample(tmp_path, fake_mpu):

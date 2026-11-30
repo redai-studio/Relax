@@ -23,6 +23,7 @@ from relax.utils.agentic_obs import (
 )
 from relax.utils.agentic_obs.records import encode_group_ids
 from relax.utils.agentic_obs.writers import close_observation_writers
+from tests.utils.agentic_obs.helpers import read_jsonl
 
 
 @pytest.mark.parametrize("groups", [[], [""], ["group-a", "组-b"]])
@@ -30,10 +31,6 @@ def test_group_ids_encode_utf8_with_a_terminator(groups):
     rows = encode_group_ids(groups)
     assert all(row[-1] == 0 for row in rows)
     assert [bytes(row[:-1]).decode("utf-8") for row in rows] == groups
-
-
-def _read_jsonl(path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def test_pack_sample_export_id_roundtrips_per_shard():
@@ -163,7 +160,7 @@ def test_async_appender_drops_when_queue_is_full(tmp_path):
     finally:
         release.set()
         appender.close()
-    assert _read_jsonl(tmp_path / "full.jsonl") == [{"sample_export_id": "1"}]
+    assert read_jsonl(tmp_path / "full.jsonl") == [{"sample_export_id": "1"}]
 
 
 @pytest.mark.parametrize("cancel_waiter", [False, True])
@@ -205,7 +202,7 @@ def test_async_appender_close_waits_for_inflight_write_once(tmp_path, monkeypatc
 
     asyncio.run(scenario())
     assert [row["sample_export_id"] for row in writes] == ([1] if cancel_waiter else [1, 2])
-    assert _read_jsonl(path) == [{"sample_export_id": str(value)} for value in ([1] if cancel_waiter else [1, 2])]
+    assert read_jsonl(path) == [{"sample_export_id": str(value)} for value in ([1] if cancel_waiter else [1, 2])]
 
 
 def test_train_jsonl_preserves_nested_ids_and_strict_numbers(tmp_path):
@@ -223,7 +220,7 @@ def test_train_jsonl_preserves_nested_ids_and_strict_numbers(tmp_path):
         )
     )
     writer.close()
-    (row,) = _read_jsonl(path)
+    (row,) = read_jsonl(path)
     assert row["schema_version"] == "3.2.0"
     assert row["samples"] == [{"sample_export_id": str(2**60 + 1), "advantage_mean": None, "returns_mean": None}]
     assert "NaN" not in path.read_text()
@@ -246,7 +243,7 @@ def test_startup_preserves_unknown_epochs_and_configured_resume(tmp_path, steps_
     record_run_startup(args)  # Service reinitialization creates a new interval.
     close_observation_writers()
     path = tmp_path / "run-1/stages/startup.jsonl"
-    first, second, restart, _ = _read_jsonl(path)
+    first, second, restart, _ = read_jsonl(path)
     assert first["stage_id"] == second["stage_id"] != restart["stage_id"]
     assert first["record_id"] != second["record_id"]
     assert first["status"] == "start" and second["status"] == "completed"
