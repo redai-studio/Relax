@@ -24,11 +24,7 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
     ):
         unsupported.append("requires the model visual width and R4 embeddings without DeepStack")
     asynchronous = getattr(args, "fully_async", False) or getattr(args, "hybrid", False)
-    if (
-        is_offline
-        or getattr(args, "train_backend", None) != "megatron"
-        or not (getattr(args, "colocate", False) or asynchronous)
-    ):
+    if is_offline or getattr(args, "train_backend", None) != "megatron" or not (args.colocate or asynchronous):
         unsupported.append("requires online Megatron training")
     if asynchronous and (
         getattr(args, "pipeline_model_parallel_size", 1) != 1
@@ -44,7 +40,7 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
         )
         if not inline_forward:
             unsupported.append("fully-async MM replay requires inline actor log-probabilities")
-        if getattr(args, "kl_coef", 0.0) != 0 or getattr(args, "use_kl_loss", False):
+        if getattr(args, "kl_coef", 0.0) != 0 or args.use_kl_loss:
             unsupported.append("fully-async MM replay does not support a separate reference policy")
     if getattr(args, "context_parallel_size", 1) != 1 or getattr(args, "dynamic_context_parallel", False):
         unsupported.append("requires CP1 without dynamic CP")
@@ -63,7 +59,6 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
         "enable_mtp_training",
         "sglang_speculative_algorithm",
         "sglang_enable_hierarchical_cache",
-        "use_slime_router",
         "use_opd",
     ):
         if getattr(args, field, False):
