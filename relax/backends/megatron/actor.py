@@ -844,7 +844,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self.weights_backuper.backup("actor", on_device=getattr(self, "_weights_backup_on_device", False))
 
     @timer
-    def sleep(self, *, keep_process_groups: bool = False) -> None:
+    def sleep(self, keep_process_groups: bool = False) -> None:
         assert self.args.offload_train
         self._flush_resident_sft_parameters()
 
@@ -873,7 +873,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 for module in model_chunk.modules():
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
-        if not (keep_process_groups and self._keep_train_process_groups):
+        if not keep_process_groups:
             destroy_process_groups()
 
         self._train_state_offloader.offload()
