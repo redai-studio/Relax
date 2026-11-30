@@ -3387,7 +3387,7 @@ index ec35367..da3c32c 100644
                  "mlp.0.weight": "mlp.linear_fc1.layer_norm_weight",
                  "mlp.0.bias": "mlp.linear_fc1.layer_norm_bias",
 diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gpt_model.py
-index 6680aab..66a4a11 100644
+index 6680aab..16066d2 100644
 --- a/megatron/core/models/gpt/gpt_model.py
 +++ b/megatron/core/models/gpt/gpt_model.py
 @@ -3,7 +3,7 @@
@@ -3589,7 +3589,12 @@ index 6680aab..66a4a11 100644
              hidden_states = self.mtp(
                  input_ids=input_ids,
                  position_ids=position_ids,
-@@ -906,7 +990,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -902,11 +986,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+                     )
+                 else:
+                     inference_context.mtp_decoder_hidden_states = hidden_states
+-            elif not in_inference_mode:
++            elif not in_inference_mode and mtp_labels is not None:
                  # In training/eval, use the utility function for processing MTP loss/scaling.
                  hidden_states = process_mtp_loss(
                      hidden_states=hidden_states,
@@ -7854,19 +7859,20 @@ index eae1da2..6d61de8 100644
                  weight.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NN", grad=True
              )
 diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
-index 929c5e7..ac96342 100644
+index 929c5e7..4278909 100644
 --- a/megatron/core/transformer/moe/router.py
 +++ b/megatron/core/transformer/moe/router.py
-@@ -399,6 +399,9 @@ class TopKRouter(Router):
-         self.qb_beta_accum = None
-         self.qb_beta_count = None
+@@ -349,6 +349,10 @@ class TopKRouter(Router):
+         if layer_number is not None:
+             self.set_layer_number(layer_number)
  
 +        from relax.distributed.replay_manager.backend.megatron import register_routing_replay
++
 +        register_routing_replay(self)
 +
-     def _maintain_float32_expert_bias(self):
-         """
-         Maintain the expert bias in float32.
+     def set_layer_number(self, layer_number: int):
+         """Set the layer number and initialize hash routing for eligible layers."""
+         super().set_layer_number(layer_number)
 diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/transformer/moe/shared_experts.py
 index cc4f833..773e0dd 100644
 --- a/megatron/core/transformer/moe/shared_experts.py
@@ -9439,7 +9445,7 @@ index 6f16f80..725fec3 100644
              mtp_was_standalone = self.mtp_standalone
              self.mtp_standalone = self.pipeline_model_parallel_layout.validate_layer_layout(
 diff --git a/megatron/core/transformer/transformer_layer.py b/megatron/core/transformer/transformer_layer.py
-index 6083044..958ab70 100644
+index 6083044..03f845a 100644
 --- a/megatron/core/transformer/transformer_layer.py
 +++ b/megatron/core/transformer/transformer_layer.py
 @@ -297,10 +297,14 @@ class TransformerLayerSubmodules:
@@ -9532,8 +9538,8 @@ index 6083044..958ab70 100644
 +                self, hidden_states, inference_context, padding_mask, input_ids, packed_seq_params,
 +                native_forward=TransformerLayer._relax_native_forward_mlp,
 +            )
-+        return self._relax_native_forward_mlp(
-+            hidden_states, inference_context, padding_mask, input_ids, packed_seq_params,
++        return TransformerLayer._relax_native_forward_mlp(
++            self, hidden_states, inference_context, padding_mask, input_ids, packed_seq_params,
 +            residual_stream_recompute_context,
 +        )
 +

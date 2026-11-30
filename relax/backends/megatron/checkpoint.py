@@ -680,6 +680,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
         release = iter_dir is not None and Path(iter_dir).name == "release"
         load_optimizer = load_optimizer and not release
         resume_kwargs = {}
+        # ROCm Core 4a4de865 lacks this keyword. Remove the probe when all supported loaders accept it.
         if "restore_training_state" in inspect.signature(_load_checkpoint_megatron).parameters:
             resume_kwargs["restore_training_state"] = load_optimizer
         if not state["valid_iteration"]:

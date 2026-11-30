@@ -68,6 +68,7 @@ def test_forward_offload_preserves_adam_updates_and_cpu_residency(
     )
     te_optimizers = pytest.importorskip("transformer_engine.pytorch.optimizers", exc_type=ImportError)
     from megatron.core.optimizer.optimizer import MegatronOptimizer
+    from torch.multiprocessing.reductions import StorageWeakRef
 
     from relax.backends.megatron import model as module
 
@@ -148,7 +149,23 @@ def test_forward_offload_preserves_adam_updates_and_cpu_residency(
         return []
 
     def optimizer_step() -> tuple[bool, float, int]:
-        offloader.step()
+        master_storages = {}
+
+        def record_masters(optimizer, _args, _kwargs) -> None:
+            for group in optimizer.param_groups:
+                for parameter in group["params"]:
+                    master = optimizer.state[parameter]["master_param"]
+                    assert master.is_cuda
+                    master_storages[id(parameter)] = StorageWeakRef(master.untyped_storage())
+
+        hook = inner.register_step_post_hook(record_masters)
+        try:
+            offloader.step()
+        finally:
+            hook.remove()
+        torch.cuda.synchronize()
+        assert set(master_storages) == {id(parameter) for parameter in parameters}
+        assert all(storage.expired() for storage in master_storages.values())
         for parameter in parameters:
             assert_offloaded(parameter)
         return True, 1.0, 0

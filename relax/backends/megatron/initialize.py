@@ -128,6 +128,7 @@ def init(args):
         global_vars._set_train_state()
         global_vars._build_tokenizer(run_config, args)
     else:
+        # ROCm Core 4a4de865 has no run config. Remove this when all supported images expose it.
         global_vars._build_tokenizer(args)
     # We won't use this. initialize to pass some validation in megatron.
     init_num_microbatches_calculator(
