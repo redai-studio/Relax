@@ -111,6 +111,52 @@ def test_v41_document_boundaries_and_elapsed_time_are_preserved():
     assert FlopsCounter(cfg).estimate([3, 5], 2.0)[0] * 1e12 == pytest.approx(separate / 2)
 
 
+@pytest.fixture
+def vision_config():
+    vision = dict(
+        hidden_size=8,
+        num_attention_heads=1,
+        intermediate_size=12,
+        num_hidden_layers=2,
+        patch_size=2,
+        downsample_ratio=3,
+    )
+    return SimpleNamespace(model_type="deepseek_v41", text_config=config(), vision_config=vision)
+
+
+def test_v41_image_batch_logs_frozen_vision_flops_and_mfu(monkeypatch, vision_config):
+    from relax.utils.training import train_metric_utils
+
+    timer = SimpleNamespace(
+        # Both lengths already include the downsampled image spans and delimiters.
+        seq_lens=[11, 9],
+        has_image_inputs=True,
+        image_grid_thw=[(1, 4, 5), (1, 2, 5)],
+        images_seqlens=[20, 10],
+        log_dict=lambda: {"actor_train": 2.0, "log_probs": 1.0, "ref_log_probs": 4.0},
+        reset=lambda: None,
+    )
+    logs = {}
+    monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
+    monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda _, metrics, **kw: logs.update(metrics))
+    train_metric_utils.log_perf_data_raw(
+        0, SimpleNamespace(wandb_always_use_train_step=False), True, FlopsCounter(vision_config), world_size=2
+    )
+
+    # Separate VisionInput forwards use 20² and 10² attention pairs. Padding the
+    # aligner to 3x3 blocks gives 4 and 2 rows respectively, excluding delimiters.
+    vision_forward = 75_392 + 31_296
+    train = flops(vision_config.text_config, timer.seq_lens) + vision_forward
+    forward = flops(vision_config.text_config, timer.seq_lens, forward_only=True) + vision_forward
+    for rate_key, mfu_key, expected in (
+        ("actor_train_tflops", "actor_train", train / 2 / 2),
+        ("log_probs_tflops", "actor_infer", forward / 2),
+        ("ref_log_probs_tflops", "ref_infer", forward / 2 / 4),
+    ):
+        assert logs[f"perf/{rate_key}"] * 1e12 == pytest.approx(expected)
+        assert logs[f"perf/mfu/{mfu_key}"] * 989 * 1e12 == pytest.approx(expected)
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -122,6 +168,11 @@ def test_v41_document_boundaries_and_elapsed_time_are_preserved():
 )
 def test_v41_unsupported_training_policies_do_not_report_fake_mfu(kwargs):
     assert math.isnan(flops(config(), **kwargs))
+
+
+def test_v41_patch_count_without_grid_cannot_determine_aligner_flops(vision_config):
+    # A 1x12 grid produces four projector rows, while a 3x4 grid produces two.
+    assert math.isnan(flops(vision_config, has_image_inputs=True, images_seqlens=[12]))
 
 
 def test_v41_rejects_insufficient_candidate_budget():

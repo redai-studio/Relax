@@ -622,9 +622,9 @@ class FlopsCounter:
         if func is estimate_deepseek_v41_flops and not math.isfinite(estimated_tflops):
             if not self._warned_unsupported_trainability:
                 logger.warning(
-                    "DeepSeek V4.1 FLOPs/MFU omitted: requires the text-only backbone with frozen routers, "
-                    "indexers and Engram tables, without LoRA, custom parameter masks or MTP; "
-                    "check the compression/source schedule and candidate budget."
+                    "DeepSeek V4.1 FLOPs/MFU omitted for unsupported inputs, architecture or training policy. "
+                    "Image batches require the frozen vision configuration and a patch grid per image. "
+                    "Check the compression schedule, candidate budget, LoRA, parameter masks and MTP settings."
                 )
                 self._warned_unsupported_trainability = True
         if forward_only and func not in (estimate_kimi_k3_flops, estimate_deepseek_v41_flops):

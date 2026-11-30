@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Useful model FLOPs for Relax's DeepSeek V4.1 text-training implementation.
+"""Useful model FLOPs for Relax's DeepSeek V4.1 text and vision-language
+models.
 
 Count GEMMs and attention/mHC contractions, with two FLOPs per multiply-add.
 Use original document lengths, excluding padding, recompute, communication,
@@ -9,6 +10,7 @@ These are model FLOPs, not a count of the hardware instructions executed.
 
 The model freezes router weights (but propagates dX), the retrieval indexer
 (no_grad), and Engram lookup tables. Engram projections need dW but no dX.
+The vision encoder and its aligner both run under no_grad.
 Consequently training is NOT uniformly three times the forward estimate.
 Compressed KV and retrieval scores are only built at their source layers;
 candidate masking follows indexer scoring and does not reduce that work.
@@ -34,7 +36,7 @@ def _key_pairs(length: int, ratio: int, cap: int | None = None) -> int:
     return pairs + (length - end) * cap if cap is not None else pairs
 
 
-def _forward_flops(config: Any, lengths: Sequence[int]) -> tuple[float, float, float]:
+def _text_forward_flops(config: Any, lengths: Sequence[int]) -> tuple[float, float, float]:
     """Return (trainable fwd+dX+dW, fwd+one backward, no_grad) forward work."""
     text = _get(config, "text_config") or config
     fields = (
@@ -140,6 +142,34 @@ def _forward_flops(config: Any, lengths: Sequence[int]) -> tuple[float, float, f
     return trainable, partial, frozen
 
 
+def _vision_forward_flops(config: Any, grids: Sequence[Sequence[int]], images_seqlens: Sequence[int] | None) -> int:
+    vision = _get(config, "vision_config")
+    fields = ("hidden_size", "intermediate_size", "num_hidden_layers", "patch_size", "downsample_ratio")
+    hidden, intermediate, layers, patch, ratio = (_get(vision, key) for key in fields)
+    if any(not isinstance(value, Integral) or value <= 0 for value in (hidden, intermediate, layers, patch, ratio)):
+        raise ValueError("V4.1 image FLOPs require positive vision architecture dimensions")
+
+    patch_counts = []
+    merged_tokens = 0
+    for t, h, w in grids:
+        if t != 1 or any(not isinstance(size, Integral) or size <= 0 for size in (h, w)):
+            raise ValueError("V4.1 requires a positive spatial patch grid per image")
+        patch_counts.append(h * w)
+        # VisionAligner pads each spatial axis before unfolding into ratio x ratio tiles.
+        merged_tokens += ((h + ratio - 1) // ratio) * ((w + ratio - 1) // ratio)
+    if images_seqlens is not None and len(images_seqlens) > 0 and list(images_seqlens) != patch_counts:
+        raise ValueError("V4.1 image patch counts disagree with the spatial grids")
+
+    patches = sum(patch_counts)
+    patch_embed = 2 * patches * (3 * patch**2) * hidden
+    # Each block has QKV and output projections, a gated MLP, and full attention within each image.
+    projections = 2 * patches * (4 * hidden**2 + 3 * hidden * intermediate)
+    attention = 4 * hidden * sum(count**2 for count in patch_counts)
+    language_width = _get(_get(config, "text_config") or config, "hidden_size")
+    aligner = 2 * merged_tokens * (ratio**2 * hidden * language_width + language_width**2)
+    return patch_embed + layers * (projections + attention) + aligner
+
+
 def estimate_deepseek_v41_flops(
     config: Any,
     tokens_sum: int,
@@ -147,22 +177,21 @@ def estimate_deepseek_v41_flops(
     delta_time: float,
     *,
     forward_only: bool = False,
+    image_grid_thw: Sequence[Sequence[int]] | None = None,
+    images_seqlens: Sequence[int] | None = None,
     **kwargs: Any,
 ) -> float:
-    """Global TFLOPS/s for the text recipe; unsupported policies return NaN."""
+    """Global TFLOPS/s for the text backbone and optional frozen vision
+    tower."""
     if (
-        kwargs.get("has_image_inputs", False)
-        or kwargs.get("lora_rank", 0)
+        kwargs.get("lora_rank", 0)
         or kwargs.get("freeze_language_model", False)
         or kwargs.get("freeze_params_name_list")
         or kwargs.get("only_train_params_name_list")
         or kwargs.get("enable_mtp_training", False)
         or kwargs.get("mtp_num_layers")
         or kwargs.get("mtp_only_training", False)
-        or any(
-            kwargs.get(name) is not None and len(kwargs[name]) > 0
-            for name in ("images_seqlens", "audio_seqlens", "image_grid_thw")
-        )
+        or (kwargs.get("audio_seqlens") is not None and len(kwargs["audio_seqlens"]) > 0)
     ):
         return float("nan")
     if (
@@ -176,7 +205,11 @@ def estimate_deepseek_v41_flops(
     ):
         return float("nan")
     try:
-        trainable, partial, frozen = _forward_flops(config, batch_seqlens)
+        trainable, partial, frozen = _text_forward_flops(config, batch_seqlens)
+        if image_grid_thw is not None and len(image_grid_thw) > 0:
+            frozen += _vision_forward_flops(config, image_grid_thw, images_seqlens)
+        elif kwargs.get("has_image_inputs") or (images_seqlens is not None and len(images_seqlens) > 0):
+            return float("nan")
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
         return float("nan")
     flops = trainable + partial + frozen if forward_only else 3 * trainable + 2 * partial + frozen
