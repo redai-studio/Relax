@@ -77,6 +77,7 @@ def test_mtp_only_freeze_exposes_only_mtp_parameters(arguments_module, monkeypat
     _install_megatron_mtp_backend(monkeypatch, supports_repeated_layer=True)
     model = _MtpOnlyModel()
     args = Namespace(
+        train_backend="megatron",
         mtp_only_training=True,
         loss_type="sft",
         only_train_params_name_list=None,

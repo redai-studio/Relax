@@ -37,6 +37,7 @@ def _args(**overrides):
         use_opd=False,
     )
     values.update(overrides)
+    values.setdefault("train_backend", "megatron")
     return Namespace(**values)
 
 

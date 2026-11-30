@@ -43,6 +43,8 @@ def _args(**overrides):
         "rollout_external": False,
     }
     values.update(overrides)
+    values.setdefault("debug_train_only", False)
+    values.setdefault("load_debug_rollout_data", None)
     return SimpleNamespace(**values)
 
 

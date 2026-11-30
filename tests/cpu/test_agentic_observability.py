@@ -100,6 +100,9 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "sglang_enable_deterministic_inference": False,
     }
     args.update(overrides)
+    args.setdefault("advantage_estimator", "grpo")
+    args.setdefault("debug_train_only", False)
+    args.setdefault("train_backend", "megatron")
     return Namespace(**args)
 
 
@@ -346,7 +349,7 @@ def test_export_id_column_is_gated_on_the_flag(tmp_path) -> None:
         for i, export_id in enumerate(export_ids)
     ]
 
-    off = Namespace(**base, dump_agentic_obs=None)
+    off = Namespace(**base, dump_agentic_obs=None, train_backend="megatron")
     assert agentic_obs_enabled(off) is False
     assert "sample_export_ids" not in convert_samples_to_train_data(off, samples)
     assert "sample_export_ids" not in build_data_fields(off)
@@ -357,7 +360,7 @@ def test_export_id_column_is_gated_on_the_flag(tmp_path) -> None:
     _emit_update(off, 8, _rollout_data([5]))
     assert not list(tmp_path.iterdir())
 
-    on = Namespace(**base, dump_agentic_obs=str(tmp_path))
+    on = Namespace(**base, dump_agentic_obs=str(tmp_path), train_backend="megatron")
     assert agentic_obs_enabled(on) is True
     converted = convert_samples_to_train_data(on, samples)
     assert converted["sample_export_ids"] == export_ids

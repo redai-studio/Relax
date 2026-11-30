@@ -933,6 +933,7 @@ async def test_transfer_preserves_original_sample_refs_and_training_fields() -> 
 def _backend_adapter(*, lifecycle_enabled: bool) -> SGLangBackendAdapter:
     adapter = object.__new__(SGLangBackendAdapter)
     adapter._args = SimpleNamespace(
+        advantage_estimator="grpo",
         sglang_router_ip="10.0.0.1",
         sglang_router_port=8000,
         use_rollout_routing_replay=False,
@@ -3128,6 +3129,8 @@ async def test_agentic_reference_r3_resumes_and_transfers_original_routes(monkey
 
         await transfer_mod._transfer_batch_to_data_system(
             args=Namespace(
+                train_backend="megatron",
+                advantage_estimator="grpo",
                 use_rollout_routing_replay=True,
                 use_rollout_indexer_replay=False,
                 custom_convert_samples_to_train_data_path=None,

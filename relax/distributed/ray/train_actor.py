@@ -77,7 +77,7 @@ class TrainRayActor(RayActor):
         args.rank = dist.get_rank()
         args.world_size = dist.get_world_size()
 
-        if getattr(args, "train_backend", None) == "fsdp_turbo":
+        if args.train_backend == "fsdp_turbo":
             # PLE n-gram sharing requires LOCAL_WORLD_SIZE for node-local /dev/shm collectives.
             os.environ.setdefault("LOCAL_WORLD_SIZE", str(args.num_gpus_per_node))
 

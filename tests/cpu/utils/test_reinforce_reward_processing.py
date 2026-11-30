@@ -48,6 +48,8 @@ def _args(**overrides):
         grpo_std_normalization=True,
     )
     defaults.update(overrides)
+    defaults.setdefault("debug_train_only", False)
+    defaults.setdefault("train_backend", "megatron")
     return SimpleNamespace(**defaults)
 
 

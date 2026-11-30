@@ -332,8 +332,8 @@ def validate_router_replay_support() -> None:
 def validate_args(args):
     if (
         getattr(args, "use_rollout_routing_replay", False)
-        and not getattr(args, "debug_train_only", False)
-        and not getattr(args, "load_debug_rollout_data", None)
+        and not args.debug_train_only
+        and not args.load_debug_rollout_data
         and not getattr(args, "sglang_router_ip", None)
     ):
         validate_router_replay_support()

@@ -103,6 +103,7 @@ def test_removed_mtp_detach_flags_fail_fast_even_when_unknown_args_are_ignored(a
 
 def _args(arguments_module, **overrides) -> SimpleNamespace:
     defaults = {
+        "train_backend": "megatron",
         "mtp_only_training": True,
         "loss_type": "sft",
         "only_train_params_name_list": None,

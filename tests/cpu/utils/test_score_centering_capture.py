@@ -36,6 +36,8 @@ def _args(**overrides):
         rollout_external=False,
     )
     values.update(overrides)
+    values.setdefault("debug_train_only", False)
+    values.setdefault("train_backend", "megatron")
     return SimpleNamespace(**values)
 
 
