@@ -143,7 +143,7 @@ def validate_preference_args(args: Namespace) -> None:
         raise ValueError("preference objectives v1 do not support SFT chunked logits or MTP")
     if getattr(args, "calculate_per_token_loss", False):
         raise ValueError("preference objectives use pair reduction and reject --calculate-per-token-loss")
-    if int(getattr(args, "lora_rank", 0) or 0) > 0:
+    if int(args.lora_rank or 0) > 0:
         raise ValueError("preference objectives v1 do not support LoRA")
     if (
         float(getattr(args, "hidden_dropout", 0.0) or 0.0) != 0.0
@@ -161,10 +161,10 @@ def validate_preference_args(args: Namespace) -> None:
     seq_length = int(getattr(args, "seq_length", max_length) or max_length)
     if max_length > seq_length:
         raise ValueError("--preference-max-length must not exceed --seq-length")
-    if not is_dpo_mode(args) and getattr(args, "dpo_reference_free", False):
+    if not is_dpo_mode(args) and args.dpo_reference_free:
         raise ValueError("--dpo-reference-free is valid only with --loss-type dpo")
     if is_dpo_mode(args):
-        beta = float(getattr(args, "dpo_beta", 0.1))
+        beta = float(args.dpo_beta)
         if not math.isfinite(beta) or beta <= 0:
             raise ValueError(f"--dpo-beta must be finite and positive, got {beta}")
         likelihood_temperature = float(getattr(args, "rollout_temperature", 1.0))
@@ -173,9 +173,9 @@ def validate_preference_args(args: Namespace) -> None:
                 "DPO requires --rollout-temperature 1.0 so sampling temperature does not scale "
                 "policy/reference likelihood logits"
             )
-        if not getattr(args, "dpo_reference_free", False) and getattr(args, "ref_update_interval", None) is not None:
+        if not args.dpo_reference_free and getattr(args, "ref_update_interval", None) is not None:
             raise ValueError("standard DPO requires a frozen reference and rejects --ref-update-interval")
-        if not getattr(args, "dpo_reference_free", False) and not getattr(args, "enable_weights_backuper", False):
+        if not args.dpo_reference_free and not getattr(args, "enable_weights_backuper", False):
             raise ValueError("standard DPO requires --enable-weights-backuper for actor/ref snapshots")
 
 
@@ -197,7 +197,7 @@ def should_skip_sft_weight_management(
         and not getattr(args, "offload_train", False)
         and not with_ref
         and not with_opd_teacher
-        and not getattr(args, "keep_old_actor", False)
+        and not args.keep_old_actor
     )
 
 

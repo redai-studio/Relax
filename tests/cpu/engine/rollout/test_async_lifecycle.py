@@ -28,6 +28,7 @@ def harness(monkeypatch):
         global_batch_size=2,
         num_iters_per_train_update=2,
         partial_rollout=False,
+        partial_rollout_max_aborted_count=None,
         use_dynamic_global_batch_size=False,
         debug_rollout_only=False,
         sglang_enable_deterministic_inference=False,

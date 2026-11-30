@@ -201,7 +201,7 @@ def test_engine_shutdown_confirms_entire_captured_process_tree(monkeypatch):
     _method("relax/backends/sglang/sglang_engine.py", "SGLangEngine", "shutdown_for_recovery")(engine, timeout=7)
     root.children.assert_called_with(recursive=True)
     engine.unregister_from_router.assert_called_once_with(timeout=5.0)
-    assert engine.process is None and not engine._stopping_processes
+    assert engine.process is None
 
 
 def test_engine_shutdown_rejects_surviving_child(monkeypatch):

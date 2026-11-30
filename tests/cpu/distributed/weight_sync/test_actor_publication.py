@@ -311,7 +311,9 @@ class PublicationRoutingTests(unittest.TestCase):
         )
         update(actor, 0, rollout_only=True)
         client.init_process_groups_for_actor_fwd_ref.assert_not_called()
-        update(actor, 1, rollout_only=True)
+        self.assertEqual(
+            update(actor, 1, rollout_only=True, expected_rollout_actor_ids=["replacement"]), {"version": 1}
+        )
         client.init_process_groups_for_actor_fwd_ref.assert_called_once_with(1)
         client.update_weights_for_rollout.assert_called_once_with(False, True)
 
