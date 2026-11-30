@@ -462,7 +462,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         Timer().start("actor_train")
 
         device = make_current_torch_device()
-        max_tokens = getattr(self.args, "max_tokens_per_gpu", None)
+        max_tokens = self.args.max_tokens_per_gpu
         microbatches = self._aligned_microbatches(rollout_data["total_lengths"], max_tokens)
         # Token counts for the perf logger (perf/actor_train_tokens, tok_per_s).
         Timer().seq_lens = [int(length) for length in rollout_data["total_lengths"]]
@@ -844,7 +844,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         )
         n_chunks = int(pattern.fullmatch(first_partition).group(1))
 
-        max_tokens = getattr(args, "max_tokens_per_gpu", None)
+        max_tokens = args.max_tokens_per_gpu
         local_neg_log_prob = 0.0
         local_num_tokens = 0
         self.turbo.eval()

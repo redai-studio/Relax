@@ -81,7 +81,7 @@ def get_turbo_dp_size(args) -> int:
     use the actor's DP size for TQ samplers, or unfetched logical slots can
     deadlock the fetch loop.
     """
-    source = getattr(args, "turbo_config", None)
+    source = args.turbo_config
     if not source:
         return 1
     is_path = source.endswith(_YAML_SUFFIXES) or os.path.exists(source)
@@ -266,9 +266,9 @@ def validate_fsdp_turbo_args(args) -> None:
                 problems.append(f"--{name.replace('_', '-')} is not implemented for fsdp_turbo RL")
         if args.entropy_coef != 0:
             problems.append("--entropy-coef must be 0 (entropy regularization is not implemented)")
-        if float(getattr(args, "rollout_temperature", 1.0)) <= 0:
+        if float(args.rollout_temperature) <= 0:
             problems.append("--rollout-temperature must be positive for RL log-probabilities")
-    if not getattr(args, "turbo_config", None):
+    if not args.turbo_config:
         problems.append("--turbo-config is required (path to a FSDPTurbo YAML, see configs/turbo_config/)")
 
     if problems:
