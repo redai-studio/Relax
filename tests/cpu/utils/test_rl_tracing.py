@@ -775,7 +775,7 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
     assert session_input.to_agent_payload() == {"messages": [{"role": "user", "content": "task"}]}
     trace = SessionTrace(args, group=session.group, spec=SessionSpec(session_id="session", label=forest.label))
     trace.record_config(input_payload=session_input.input_payload, sampling_params=session.session_sampling_params)
-    trace.finish()
+    trace.finish(success=True)
     assert spans(root) == []
     trace.start()
     trace.start()
@@ -804,7 +804,7 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
         ),
     ]
     trace.record_exports(exports, 1.0)
-    trace.finish(observation=session.observation)
+    trace.finish(success=True, observation=session.observation)
 
     @hooks.trace_reward
     async def score(args, sample):
@@ -1848,7 +1848,7 @@ def test_agent_callback_preserves_its_call_or_falls_back_to_its_session(run):
                         assert req.parent.trace_id == rollout.span.get_span_context().trace_id
             app.set_attribute("session", sid)
         agent.record_step(0)
-        agent.finish(observation=session.observation)
+        agent.finish(success=True, observation=session.observation)
 
     async def collect():
         await asyncio.gather(simulate_session("A"), simulate_session("B"))
@@ -1897,7 +1897,7 @@ def test_prefetched_agent_keeps_first_parent_when_consumed_later(run, batch_pare
     with rollout_scope(args, 1) if batch_parent else tracing.stage(args, "custom.prepare", step=1):
         agent.record_step(1)
         agent.record_step(1)
-        agent.finish(observation=session.observation)
+        agent.finish(success=True, observation=session.observation)
     parent_name = "rl.rollout.generate" if batch_parent else "custom.prepare"
     roots = {attrs(s)["rl.step.id"]: s for s in spans(root, parent_name)}
     (detail,) = spans(root, "rl.rollout.sample")

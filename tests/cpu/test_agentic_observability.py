@@ -1931,7 +1931,7 @@ def _session_observation_fixture(tmp_path):
 
 
 @pytest.mark.parametrize("with_observation", [False, True])
-@pytest.mark.parametrize("outcome", ["completed", "failed", "pause_resume"])
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled", "pause_resume"])
 def test_session_lifecycle_exports_one_otel_agent_span(
     tmp_path, rollout_module, otel_trace, outcome, with_observation
 ):
@@ -1979,8 +1979,11 @@ def test_session_lifecycle_exports_one_otel_agent_span(
             assert session.trace.agent_span.span.is_recording()
             await shard.resume_generation(1)
             assert session.trace.agent_span.context() == original_context
-        finished.set()
-        await asyncio.wait_for(watcher, timeout=5)
+        if outcome == "cancelled":
+            await shard.drop_group("g", reason=("oversampling", "selection", "group no longer needed"))
+        else:
+            finished.set()
+            await asyncio.wait_for(watcher, timeout=5)
         assert session.result_cell.terminal and not shard._session_records
         process.terminate_and_join.assert_awaited_once()
         await shard._trajectory_recorder.aclose()
@@ -1994,21 +1997,37 @@ def test_session_lifecycle_exports_one_otel_agent_span(
                 for scope in resource["scopeSpans"]:
                     records.extend(scope["spans"])
     (record,) = [span for span in records if span["name"] == "rl.agent.run"]
+    (sample_record,) = [span for span in records if span["name"] == "rl.rollout.sample"]
+    sample_attributes = {item["key"]: next(iter(item["value"].values())) for item in sample_record["attributes"]}
+    expected_status = "completed" if outcome == "pause_resume" else outcome
+    assert sample_attributes["rl.sample.status"] == expected_status
+    assert sample_record.get("status", {}).get("code", 0) == (2 if outcome == "failed" else 0)
+    if with_observation:
+        terminal = [
+            row
+            for path in tmp_path.rglob("shard_00.jsonl")
+            if path.parent.name == "stages"
+            for row in _read_jsonl(path)
+            if row.get("scope") == "session" and row.get("is_terminal")
+        ]
+        assert len(terminal) == 1
+        assert sample_attributes["rl.sample.status"] == terminal[0]["status"]
     assert {span["name"] for span in records} == {"rl.agent.run", "rl.rollout.sample"}
     attributes = {item["key"]: next(iter(item["value"].values())) for item in record["attributes"]}
     assert attributes["rl.session.id"] == "s"
-    assert attributes["rl.session.export_count"] == ("0" if outcome == "failed" else "1")
+    assert attributes["rl.session.export_count"] == ("0" if outcome in ("failed", "cancelled") else "1")
     if not with_observation:
         assert "rl.session.turn_count" not in attributes
         assert "rl.session.output_tokens" not in attributes
-    assert record.get("status", {}).get("code", 0) == (2 if outcome == "failed" else 0)
+    assert record.get("status", {}).get("code", 0) == 0
     if outcome == "pause_resume":
         assert "rl.step.id" not in attributes
     else:
         assert attributes["rl.step.id"] == "0"
     assert "rl.trajectory.data_ref" not in attributes
     data = json.loads(attributes["rl.trajectory.data"])
-    assert data["execution"]["result"] == ("failed" if outcome == "failed" else "completed")
+    if outcome != "cancelled":
+        assert data["execution"]["result"] == ("failed" if outcome == "failed" else "completed")
 
 
 @pytest.mark.parametrize("failure_code", ["agent_timeout", "agent_exit_nonzero", "agent_output_invalid"])
@@ -2936,4 +2955,5 @@ def test_real_shard_group_exports_sample_spans_without_rollout(tmp_path, rollout
     assert {a["parentSpanId"] for a in agents} == {s["spanId"] for s in samples}
     sample_traces = {sample["spanId"]: sample["traceId"] for sample in samples}
     assert all(a["traceId"] == sample_traces[a["parentSpanId"]] for a in agents)
-    assert all(a.get("status", {}).get("code", 0) == (2 if startup_failure else 0) for a in agents)
+    assert all(a.get("status", {}).get("code", 0) == 0 for a in agents)
+    assert all(s.get("status", {}).get("code", 0) == (2 if startup_failure else 0) for s in samples)

@@ -1765,7 +1765,7 @@ class AgenticSessionShard:
         except BaseException as error:
             failure = ("session_prepare_failed", "infra", f"{type(error).__name__}: {error}")
             for session in tuple(group.sessions):
-                session.trace.record_failure(failure)
+                session.trace.record_failure(failure, replace=True)
                 if session.observation is not None:
                     session.observation.failure = failure
             await self.drop_group(group_id)
@@ -3588,9 +3588,10 @@ class AgenticSessionShard:
             if resources is not None and session.observation is not None:
                 session.observation.active_ms = getattr(resources.process, "active_ms", 0.0)
                 session.observation.log_ref = getattr(resources.process, "observation_log_ref", None)
-            failure = session.observation.failure if session.observation is not None else None
+            failure = session.observation.failure if session.observation is not None else session.trace.failure
             if isinstance(outcome, SessionExportTransport):
                 self._observe_session(session, "rollout", "completed", is_terminal=True)
+                session.trace.finish(success=True, observation=session.observation)
             else:
                 if failure is None:
                     failure = (
@@ -3607,10 +3608,8 @@ class AgenticSessionShard:
                     category=failure[1],
                     reason=failure[2],
                 )
-            session.trace.finish(
-                error=outcome if isinstance(outcome, BaseException) else None,
-                observation=session.observation,
-            )
+                session.trace.record_failure(failure, replace=True)
+                session.trace.finish(success=False, error=outcome, observation=session.observation)
 
     async def _drop_group(self, group: ResidentGroup) -> None:
         """Discard a group and release every Session owner."""

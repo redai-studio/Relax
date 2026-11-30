@@ -56,6 +56,7 @@ class SessionTrace:
         self._spec = spec
         self.sample_span: Stage | None = None
         self.agent_span: Stage | None = None
+        self._failure: tuple[str, str, str] | None = None
 
     @best_effort
     def start(self) -> None:
@@ -77,7 +78,6 @@ class SessionTrace:
         self.execution = {"start_time": time.time()}
         self.input: dict[str, Any] = {}
         self._label = spec.label
-        self._failure: tuple[str, str, str] | None = None
         purpose = "evaluation" if group.rollout_mode == "eval" else "training"
         self.sample_span = stages.rollout_sample(
             sample_id=self.session_id,
@@ -122,9 +122,13 @@ class SessionTrace:
     def inference_context(self, headers: dict[str, str] | None = None) -> AbstractContextManager[None]:
         return inference_context(self.agent_span, headers)
 
+    @property
+    def failure(self) -> tuple[str, str, str] | None:
+        return self._failure
+
     @best_effort
-    def record_failure(self, failure: tuple[str, str, str] | None) -> None:
-        if self.sample_span is not None and self._failure is None:
+    def record_failure(self, failure: tuple[str, str, str] | None, *, replace: bool = False) -> None:
+        if failure is not None and (replace or self._failure is None):
             self._failure = failure
 
     @best_effort
@@ -242,15 +246,28 @@ class SessionTrace:
         self.agent_span.data("rl.trajectory.data", data)
 
     @best_effort
-    def finish(self, error: BaseException | None = None, *, observation: SessionObservation | None = None) -> None:
+    def finish(
+        self,
+        success: bool,
+        error: RuntimeError | None = None,
+        observation: SessionObservation | None = None,
+    ) -> None:
         if self.sample_span is None:
             return
-        if error is None and self._failure is not None and self._failure[1] in ("execution", "infra"):
-            error = RuntimeError(f"{self._failure[0]}: {self._failure[2]}")
+        if success:
+            status = "completed"
+        elif (self.failure and self.failure[1] == "selection") or (self.failure is None and error is None):
+            status = "cancelled"
+        else:
+            status = "failed"
+            if error is None and self._failure is not None:
+                error = RuntimeError(f"{self._failure[0]}: {self._failure[2]}")
+
         end_time = self.sample_span.freeze_end()
         if self.agent_span is not None:
             self.agent_span.freeze_end(end_time)
         try:
+            self.sample_span.set("rl.sample.status", status)
             self._finish_data(observation)
             nodes = {node["hash"]: node for node in self.states}
             responses = []
@@ -277,5 +294,5 @@ class SessionTrace:
                     self.sample_span.set(key, value)
         finally:
             if self.agent_span is not None:
-                self.agent_span.end(error)
+                self.agent_span.end()
             self.sample_span.end(error)
