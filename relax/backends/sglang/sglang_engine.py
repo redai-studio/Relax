@@ -579,6 +579,7 @@ class SGLangEngine(RayActor):
                 before accepting requests. The caller must call register_to_router()
                 after weight sync completes.
         """
+        self._managed_init_started = not (self.args.rollout_external or init_external_kwargs)
         self.router_ip = router_ip if router_ip is not None else self.args.sglang_router_ip
         self.router_port = router_port if router_port is not None else self.args.sglang_router_port
         self._skip_router_registration = skip_router_registration
@@ -1176,13 +1177,16 @@ class SGLangEngine(RayActor):
             return None
         return f"http://{self.server_host}:{self.server_port}"
 
-    def generation_server_has_exited(self, url: str) -> bool:
-        """Check the owned process without changing its Router registration."""
+    def generation_server_has_exited(self, url: str) -> bool | None:
+        """Return None if managed init failed before assigning a process."""
         process = getattr(self, "process", None)
+        # This synchronous actor serializes init and the exit check.
+        if process is None and getattr(self, "_managed_init_started", False):
+            return None
         return (
             not self.args.rollout_external
-            and self.get_url() == url
             and process is not None
+            and self.get_url() == url
             and process.exitcode is not None
         )
 

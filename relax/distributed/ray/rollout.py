@@ -1952,6 +1952,8 @@ class RolloutManager(ReloadableMixin):
         if group.engine_init_records.get(slot) is record and all(
             owner is engine and owner_record is record for _, _, owner_record, owner in current
         ):
+            if exited is None:
+                return unknown  # Keep the old proof while unregistered init rolls back.
             return (WorkerExitStatus.EXITED, actor_id) if exited else present
         return present if current else unknown
 
