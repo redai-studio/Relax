@@ -642,9 +642,7 @@ class UpdateWeightFromTensor:
 
         # int4/fp4 post_process
         defer_generation = (
-            getattr(self.args, "inference_recovery", False)
-            and self.args.colocate
-            and not getattr(self.args, "hybrid", False)
+            getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
         )
         if retained and not self._route_experts:
             # Fence receiver reads before repacking or releasing the Actor GPU source.

@@ -57,7 +57,7 @@ class PartialGenRM:
             raise ValueError("Partial GenRM requires a configured local GenRM")
         if (
             getattr(args, "group_rm", False)
-            or getattr(args, "custom_generate_function_path", None)
+            or args.custom_generate_function_path
             or args.defer_reward_to_post_process
             or getattr(reward, "supports_async_eval", False)
         ):
