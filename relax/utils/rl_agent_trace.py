@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from relax.utils.agentic_obs.writers import best_effort
-from relax.utils.rl_tracing import Stage, enabled, inference_context, iteration_attributes, model_name, telemetry
+from relax.utils.rl_tracing import Stage, enabled, inference_context, iteration_attributes, model_name, stages
 
 
 if TYPE_CHECKING:
@@ -79,7 +79,7 @@ class SessionTrace:
         self._label = spec.label
         self._failure: tuple[str, str, str] | None = None
         purpose = "evaluation" if group.rollout_mode == "eval" else "training"
-        self.sample_span = telemetry().rollout_sample(
+        self.sample_span = stages.rollout_sample(
             sample_id=self.session_id,
             group_id=group.group_id,
             model_name=model_name(self._args),
@@ -88,7 +88,7 @@ class SessionTrace:
             parent_headers=spec.trace_headers,
             attributes={"rl.session.id": self.session_id},
         )
-        self.agent_span = telemetry().agent_run(
+        self.agent_span = stages.agent_run(
             agent_name=self._args.agent_command,
             parent=self.sample_span,
             inherit_step=False,

@@ -10,7 +10,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from relax.utils.agentic_obs.writers import best_effort
-from relax.utils.rl_tracing import current_stage, enabled, model_name, telemetry
+from relax.utils.rl_tracing import current_stage, enabled, model_name, stages
 from relax.utils.rl_train_trace import current_rank_span
 
 
@@ -33,7 +33,7 @@ def trace_weight_sync(function: Callable) -> Callable:
         elif getattr(owner.args, "debug_train_only", False) or getattr(owner.args, "debug_rollout_only", False):
             return function(owner, *args, **kwargs)
         attrs = {"rl.execution.side": "training", "rl.rank.global": owner._rank, "rl.backend.name": "megatron"}
-        with telemetry(owner.args).weight_sync(parent=rank, attributes=attrs):
+        with stages.weight_sync(parent=rank, attributes=attrs):
             return function(owner, *args, **kwargs)
 
     return call
@@ -83,9 +83,7 @@ def begin_weights(owner: Any) -> None:
     }
     sync = current_stage()
     parent = sync if sync is not None and sync.name == "rl.weight.sync" else None
-    publication = telemetry(owner.args).actor_publish_weights(
-        parent=parent, attributes={**attrs, "rl.backend.name": "megatron"}
-    )
+    publication = stages.actor_publish_weights(parent=parent, attributes={**attrs, "rl.backend.name": "megatron"})
     owner._rl_weight_publication = publication
 
 

@@ -633,7 +633,7 @@ def rollout_module(monkeypatch):
 
 def test_resident_task_keeps_call_context_across_steps_and_failure(tmp_path, rollout_module, monkeypatch, otel_trace):
     from relax.engine.filters.base_types import call_dynamic_filter
-    from relax.utils.rl_tracing import flush, initialize_run, telemetry
+    from relax.utils.rl_tracing import flush, initialize_run, stages
     from scripts.tools.validate_rl_traces import attributes
 
     args = _obs_args(tmp_path, use_agentic_rollout=True)
@@ -657,11 +657,11 @@ def test_resident_task_keeps_call_context_across_steps_and_failure(tmp_path, rol
             raise RuntimeError("step failed")
 
         monkeypatch.setattr(pipeline, "_run_step", body)
-        with telemetry().rollout_generate(step=0):
+        with stages.rollout_generate(step=0):
             task = await pipeline.run_step(0)
         with (
             pytest.raises(RuntimeError, match="step failed"),
-            telemetry().rollout_generate(step=1),
+            stages.rollout_generate(step=1),
         ):
             await pipeline.run_step(1)
         after_failure.set()

@@ -117,7 +117,7 @@ def test_worker_uses_propagated_configuration_and_parent(monkeypatch, tmp_path):
     monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "team=rl")
     args = Namespace()
     tracing.initialize_run(args)
-    with tracing.telemetry(args).rollout_generate(step=3) as parent:
+    with tracing.stages.rollout_generate(step=3) as parent:
         assert parent.span is not None
         headers = parent.headers()
     repo = Path(__file__).resolve().parents[3]

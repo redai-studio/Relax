@@ -40,6 +40,7 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+stages = RLTracer()
 
 # These names remain public aliases to the SDK's single process-local state.
 __all__ = [
@@ -50,7 +51,7 @@ __all__ = [
     "run_id",
     "model_name",
     "stage",
-    "telemetry",
+    "stages",
     "traced",
     "current_stage",
     "current_headers",
@@ -101,11 +102,6 @@ def model_name(args: Namespace, role: str = "actor") -> str | None:
         if value:
             return Path(str(value).rstrip("/")).name
     return None
-
-
-def telemetry(args: Namespace | None = None) -> RLTracer:
-    """Keep framework helpers while the SDK reads process configuration."""
-    return RLTracer()
 
 
 @contextmanager

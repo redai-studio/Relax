@@ -55,9 +55,7 @@ def spans(root, name=None):
 @contextmanager
 def rollout_scope(args, rollout_id):
     with (
-        tracing.telemetry(args).rollout_generate(
-            step=rollout_id, purpose="training", execution_side="rollout"
-        ) as observation,
+        tracing.stages.rollout_generate(step=rollout_id, purpose="training", execution_side="rollout") as observation,
     ):
         yield observation
 
@@ -112,7 +110,7 @@ def test_stage_level_is_explicit_and_does_not_inherit_from_parent(run):
             pass
         with tracing.stage(args, "level_three", level=3, parent=parent):
             pass
-        with tracing.telemetry(args).data_filter(parent=parent):
+        with tracing.stages.data_filter(parent=parent):
             pass
         with tracing.stage(args, "attribute_level", attributes={"rl.level": 3}):
             pass
@@ -1975,7 +1973,7 @@ def test_installed_sdk_and_relax_share_context_and_implicit_parentage(run):
     tracer = RLTracer()
     with iteration_context(7), tracer.rollout_generate() as outer:
         assert tracing.current_stage() is outer
-        with tracing.telemetry(args).actor_train(algorithm="grpo") as child:
+        with tracing.stages.actor_train(algorithm="grpo") as child:
             assert current_stage() is child
             assert tracing.iteration_attributes()["rl.step.id"] == 7
         assert current_stage() is outer

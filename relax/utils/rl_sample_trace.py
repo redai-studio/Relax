@@ -11,7 +11,7 @@ from typing import Any
 
 from relax.utils.agentic_obs.source import sample_prompt_id
 from relax.utils.agentic_obs.writers import best_effort
-from relax.utils.rl_tracing import Stage, iteration_attributes, model_name, run_id, telemetry
+from relax.utils.rl_tracing import Stage, iteration_attributes, model_name, run_id, stages
 
 
 _LIVE: dict[tuple[str, str], SampleTrace] = {}
@@ -47,7 +47,7 @@ class SampleTrace:
         if group is not None:
             attrs["rl.group.id"] = str(group)
         attrs.pop("rl.step.id", None)
-        self.span = telemetry(args).rollout_sample(parent=parent, attributes=attrs, inherit_step=False)
+        self.span = stages.rollout_sample(parent=parent, attributes=attrs, inherit_step=False)
         self.memberships: list[dict[str, Any]] = []
         self.version: str | None = None
         if getattr(sample, "prompt", None) is not None:

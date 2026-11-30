@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator
 
 from relax.utils.agentic_obs.writers import BoundedWorker, best_effort
 from relax.utils.logging_utils import get_logger
-from relax.utils.rl_tracing import Stage, enabled, iteration_attributes, model_name, telemetry
+from relax.utils.rl_tracing import Stage, enabled, iteration_attributes, model_name, stages
 
 
 logger = get_logger(__name__)
@@ -76,7 +76,7 @@ def dispatch_training(group: Any, method: str, rollout_id: int) -> list:
     if getattr(group.args, "train_backend", "megatron") != "megatron" or not enabled(group.args):
         return [getattr(worker, method).remote(rollout_id) for worker in workers]
 
-    parent = telemetry(group.args).train_step(
+    parent = stages.train_step(
         group.role,
         role=f"{group.role}_service",
         group=group.role,
@@ -148,7 +148,7 @@ def training_rpc(function: Callable) -> Callable:
         if not trace_headers or not enabled(owner.args):
             return function(owner, rollout_id, *args, **kwargs)
 
-        with telemetry(owner.args).train_rank(
+        with stages.train_rank(
             owner.role,
             step=rollout_id,
             execution_side="training",

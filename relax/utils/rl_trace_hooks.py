@@ -25,7 +25,7 @@ from relax.utils.rl_tracing import (
     inference_context,
     iteration_context,
     model_name,
-    telemetry,
+    stages,
 )
 
 
@@ -301,7 +301,7 @@ def trace_reward(function: Callable) -> Callable:
         }
         value, error = None, None
         token = _REWARD_BATCH.set(batch)
-        with telemetry(args).reward_score(parent=batch.observation, attributes=attrs, links=source) as observation:
+        with stages.reward_score(parent=batch.observation, attributes=attrs, links=source) as observation:
             try:
                 value = await function(args, sample, **kwargs)
                 return value
@@ -340,7 +340,7 @@ class RewardBatch:
         self.sealed = False
         self.error: BaseException | None = None
         self.end_time: int | None = None
-        self.observation = telemetry(args).reward_batch(
+        self.observation = stages.reward_batch(
             **_rollout_stage_options({**reward_attributes(args, evaluation), "rl.batch.id": uuid.uuid4().hex}, parent),
         )
         for sample in samples:
@@ -511,7 +511,7 @@ def trace_transfer(function: Callable) -> Callable:
             return await function(args, batch_samples, batch_count, rollout_id, *rest, **kwargs)
         samples = _samples(batch_samples)
         data = {"export_ids": [export_id(sample) for sample in samples], "send_start_time": time.time()}
-        with telemetry(args).data_transfer(
+        with stages.data_transfer(
             links=_sources(samples),
             **_rollout_stage_options(
                 {
@@ -561,9 +561,8 @@ def trace_filter(function: Callable) -> Callable:
     def call(fn: Callable | None, *args: Any, **kwargs: Any) -> Any:
         if fn is None or not enabled():
             return function(fn, *args, **kwargs)
-        config = args[0] if len(args) > 1 else None
         samples = _samples(args[1] if len(args) > 1 else args[0])
-        with telemetry(config).data_filter(
+        with stages.data_filter(
             links=_sources(samples),
             **_rollout_stage_options(
                 {
@@ -637,7 +636,7 @@ def trace_forward(function: Callable) -> Callable:
                 "rl.execution.side": "training",
             }
         )
-        with telemetry(owner.args).forward(role, parent=None, attributes=attrs, active=active) as observation:
+        with stages.forward(role, parent=None, attributes=attrs, active=active) as observation:
             result = function(
                 owner, data_iterator, num_microbatches, store_prefix=store_prefix, collect_topk=collect_topk
             )
@@ -706,7 +705,7 @@ def trace_agentic_transfer(function: Callable) -> Callable:
             return await function(args=args, batch_samples=batch_samples, partition_id=partition_id, **kwargs)
         samples = _samples(batch_samples)
         data = {"export_ids": [export_id(sample) for sample in samples], "send_start_time": time.time()}
-        with telemetry(args).data_transfer(
+        with stages.data_transfer(
             links=_sources(samples),
             **_rollout_stage_options(
                 {
@@ -752,7 +751,7 @@ def trace_custom_advantage(function: Callable) -> Callable:
     async def call(owner: Any, group: Any) -> Any:
         if not enabled(owner.args):
             return await function(owner, group)
-        with telemetry(owner.args).advantage_compute(
+        with stages.advantage_compute(
             **_rollout_stage_options(
                 {"rl.advantage.estimator": callable_name(owner.custom_advantage_func), "rl.execution.side": "rollout"}
             ),
@@ -786,7 +785,7 @@ def trace_opd_forward(role: str) -> Callable:
                 )
             else:
                 attrs["rl.forward.purpose"] = "distillation"
-            with telemetry(owner.args).forward(
+            with stages.forward(
                 role, level=3, links=_sources([sample]), **_rollout_stage_options(attrs)
             ) as observation:
                 result = await function(owner, sample, *args, **kwargs)
