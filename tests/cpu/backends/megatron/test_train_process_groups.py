@@ -2,7 +2,6 @@
 
 """Independent communication-group policy and per-step offload contracts."""
 
-import os
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -19,22 +18,20 @@ from relax.backends.megatron.train_process_groups import configure_train_process
 def _agreement_worker(rank: int, rendezvous: str) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
-        flag = "RELAX_COLOCATE_KEEP_TRAIN_PROCESS_GROUPS"
-        args = SimpleNamespace(colocate=True, offload_train=True)
+        args = SimpleNamespace(colocate=True, offload_train=True, keep_train_process_groups=False)
         offloader = SimpleNamespace(uses_tms=rank == 0)
         group = dist.group.WORLD
 
-        os.environ.pop(flag, None)
         assert configure_train_process_group_retention(args, offloader, group) is False
 
-        os.environ[flag] = "1"
+        args.keep_train_process_groups = True
         # A rejection on just one rank must reach both ranks.
         with pytest.raises(ValueError, match="--selective-offload"):
             configure_train_process_group_retention(args, offloader, group)
         offloader.uses_tms = False
         assert configure_train_process_group_retention(args, offloader, group) is True
 
-        os.environ[flag] = str(int(rank == 0))
+        args.keep_train_process_groups = rank == 0
         with pytest.raises(ValueError, match="Actor ranks disagree"):
             configure_train_process_group_retention(args, offloader, group)
     finally:

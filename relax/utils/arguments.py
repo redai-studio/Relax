@@ -470,6 +470,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--keep-train-process-groups",
+                action="store_true",
+                help="Keep Actor training communication groups across Colocate steps with selective offload.",
+            )
+            parser.add_argument(
                 "--disable-weights-backuper",
                 action="store_false",
                 dest="enable_weights_backuper",

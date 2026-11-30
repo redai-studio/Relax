@@ -4,7 +4,6 @@
 
 from typing import Any
 
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
@@ -20,7 +19,7 @@ def configure_train_process_group_retention(args: Any, offloader: Any, group: An
     """
     import torch.distributed as dist
 
-    requested = Envs.RELAX_COLOCATE_KEEP_TRAIN_PROCESS_GROUPS
+    requested = args.keep_train_process_groups
     reason = None
     if requested:
         if not args.colocate or not args.offload_train:
@@ -28,13 +27,13 @@ def configure_train_process_group_retention(args: Any, offloader: Any, group: An
         elif getattr(args, "fully_async", False) or getattr(args, "hybrid", False):
             reason = "requires the synchronous Actor lifecycle"
         elif getattr(args, "moe_megakernel_backend", None) == "mok":
-            reason = "MoK is unsupported; disable RELAX_COLOCATE_KEEP_TRAIN_PROCESS_GROUPS to keep MoK enabled"
+            reason = "MoK is unsupported with --keep-train-process-groups"
         elif offloader.uses_tms:
             reason = "requires --selective-offload; retaining training communicators across TMS pause is unsupported"
     records = [None] * dist.get_world_size(group)
     dist.all_gather_object(records, (requested, reason), group=group)
     if any(record[0] != requested for record in records):
-        raise ValueError("Actor ranks disagree on RELAX_COLOCATE_KEEP_TRAIN_PROCESS_GROUPS")
+        raise ValueError("Actor ranks disagree on --keep-train-process-groups")
     reasons = sorted({record[1] for record in records if record[1] is not None})
     if reasons:
         raise ValueError("Cannot retain training process groups: " + "; ".join(reasons))
