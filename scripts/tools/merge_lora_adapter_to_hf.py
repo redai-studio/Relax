@@ -341,12 +341,10 @@ def dequantize_base(weight: Any, scale: Any | None) -> Any:
         return weight
     if scale is None:
         raise ValueError("FP8 matrix requires its block scale companion")
-    nr, nc = _fp8_grid(weight.shape, scale.shape)
-    rows, cols = weight.shape
-    values = torch.nn.functional.pad(weight.float(), (0, nc * 128 - cols, 0, nr * 128 - rows))
-    values = values.view(nr, 128, nc, 128)
-    values.mul_(scale.float()[:, None, :, None])
-    return values.view(nr * 128, nc * 128)[:rows, :cols].to(torch.bfloat16).contiguous()
+    from relax.utils.quant_cast.fp8 import dequantize_block_fp8
+
+    _fp8_grid(weight.shape, scale.shape)
+    return dequantize_block_fp8(weight, scale)
 
 
 def _read_scale(key: str, shard: str, source: Any, weight_map: dict[str, str], base_dir: Path) -> Any:

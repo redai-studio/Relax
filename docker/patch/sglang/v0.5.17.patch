@@ -4763,7 +4763,7 @@ diff --git a/python/sglang/srt/layers/attention/dsa_backend.py b/python/sglang/s
 +        # FA3 can read physical V padding even when cu_seqlens_k excludes it.
 +        # In BF16 dense MHA, 0 * NaN from those rows contaminates valid output.
 +        # Use KV lengths (including cached prefixes), and keep the mask on GPU.
-+        if self.device_sm_major == 9 and v.dtype == torch.bfloat16:
++        if is_cuda() and self.device_sm_major == 9 and v.dtype == torch.bfloat16:
 +            invalid_v = torch.arange(v.shape[0], device=v.device) >= cu_seqlens_k[-1]
 +            v.masked_fill_(invalid_v[:, None, None], 0)
 +

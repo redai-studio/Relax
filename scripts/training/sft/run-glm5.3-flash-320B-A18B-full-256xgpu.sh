@@ -13,10 +13,9 @@ set -eo pipefail
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
-MODEL_DIR="${MODEL_DIR:-${RELAX_ROOT}/../../ckpt}"
-DATA_DIR="${DATA_DIR:-${RELAX_ROOT}/../../dataset}"
-SAVE_DIR="${SAVE_DIR:-${RELAX_ROOT}/../../ckpt/relax-sft}"
+: "${MODEL_DIR:?Set MODEL_DIR to the model root}"
+: "${DATA_DIR:?Set DATA_DIR to the dataset root}"
+: "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
 MODEL_NAME="${MODEL_NAME:-GLM-5.3-Flash}"
 HF_CHECKPOINT="${MODEL_DIR}/${MODEL_NAME}"
 ACTOR_GPUS="${ACTOR_GPUS:-256}"

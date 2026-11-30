@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import itertools
 from argparse import Namespace
+from collections.abc import Callable, Iterator
 from functools import wraps
 from typing import Any
 
@@ -28,22 +30,64 @@ def configure_runtime(provider: Any, args: Namespace) -> None:
         raise ValueError("GLM-5.3-Flash SFT and CP require packed THD batches.")
     if getattr(args, "dynamic_context_parallel", False):
         raise ValueError("GLM-5.3-Flash Bridge requires static context parallelism.")
+    if getattr(args, "enable_mtp_training", False):
+        raise ValueError("GLM-5.3-Flash Bridge requires MTP training to be disabled.")
     if packed_cp:
         if getattr(args, "allgather_cp", False) or getattr(args, "cp_partition_mode", "zigzag") != "zigzag":
             raise ValueError("GLM-5.3-Flash Bridge requires per-document zigzag CP packing.")
         if provider.cp_comm_type != "allgather":
             raise ValueError("GLM-5.3-Flash DSA requires --cp-comm-type allgather with CP > 1.")
-        if getattr(args, "enable_mtp_training", False):
-            raise ValueError("GLM-5.3-Flash Bridge CP currently requires MTP training to be disabled.")
         args.global_packed_thd_cp = True
         args.uses_unsplit_forward = True
 
-    if is_sft and not getattr(args, "enable_mtp_training", False):
+    if is_sft:
         # The HF checkpoint contains a draft block, but ordinary SFT
         # consumes only the main model logits and supplies no MTP labels.
         provider.mtp_num_layers = None
         provider.mtp_hybrid_override_pattern = None
         provider.mtp_use_repeated_layer = False
+
+
+def supplement_draft_weights(
+    bridge: Any, bf16_weight: Callable[[str], torch.Tensor] | None
+) -> Callable[[], None] | None:
+    """Supply untrained Flash draft layers while keeping Bridge's strict
+    save."""
+    hf_pretrained = bridge.hf_pretrained
+    config = hf_pretrained.config.text_config
+    count = getattr(config, "num_nextn_predict_layers", 0) or 0
+    if not count:
+        return None
+    state = hf_pretrained.state
+    source = state.source
+    prefixes = tuple(
+        f"model.language_model.layers.{index}."
+        for index in range(config.num_hidden_layers, config.num_hidden_layers + count)
+    )
+    keys = sorted(
+        key
+        for key in source.get_all_keys()
+        if key.startswith(prefixes) and not (bf16_weight and key.endswith("_scale_inv"))
+    )
+    if not keys:
+        raise ValueError("The GLM-5.3-Flash reference declares draft layers but has no draft weights.")
+    original_save_generator = source.save_generator
+
+    def reference_draft() -> Iterator[tuple[str, torch.Tensor]]:
+        if torch.distributed.is_initialized() and torch.distributed.get_rank(group=torch.distributed.group.WORLD) != 0:
+            return
+        for key in keys:
+            yield key, bf16_weight(key) if bf16_weight else state[key]
+
+    def save_generator(generator, *args, **kwargs):
+        return original_save_generator(itertools.chain(generator, reference_draft()), *args, **kwargs)
+
+    source.save_generator = save_generator
+
+    def restore() -> None:
+        source.save_generator = original_save_generator
+
+    return restore
 
 
 def configure_dsa_selection_reuse(model: torch.nn.Module) -> None:

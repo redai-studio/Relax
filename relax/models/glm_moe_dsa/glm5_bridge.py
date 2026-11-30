@@ -16,6 +16,7 @@ from megatron.core.models.gpt.gpt_model import GPTModel
 from transformers import GlmMoeDsaForCausalLM
 
 from relax.utils.logging_utils import get_logger
+from relax.utils.quant_cast.fp8 import dequantize_block_fp8
 
 from .index_sharing import index_sources
 
@@ -46,6 +47,8 @@ class GLM5Bridge(MegatronModelBridge):
         >>> provider = bridge.to_megatron_provider()
     """
 
+    DEQUANTIZED_SOURCE_KEY_SUFFIXES = ("_scale_inv",)
+
     def maybe_modify_loaded_hf_weight(
         self, hf_param: str | dict[str, str], hf_state_dict: Mapping[str, torch.Tensor]
     ) -> torch.Tensor | dict[str, torch.Tensor]:
@@ -70,12 +73,7 @@ class GLM5Bridge(MegatronModelBridge):
         grid_rows, grid_cols = (rows + 127) // 128, (cols + 127) // 128
         if tuple(scale.shape) != (grid_rows, grid_cols):
             raise ValueError(f"Invalid FP8 scale shape for {hf_param}: {tuple(scale.shape)}")
-        # A full tensor is loaded lazily on the import rank. Broadcast scales
-        # over blocks without materializing a second full-size scale matrix.
-        values = torch.nn.functional.pad(weight.float(), (0, grid_cols * 128 - cols, 0, grid_rows * 128 - rows))
-        values = values.view(grid_rows, 128, grid_cols, 128)
-        values.mul_(scale.to(device=values.device, dtype=torch.float32)[:, None, :, None])
-        return values.view(grid_rows * 128, grid_cols * 128)[:rows, :cols].to(torch.bfloat16).contiguous()
+        return dequantize_block_fp8(weight, scale.to(device=weight.device))
 
     def provider_bridge(self, hf_pretrained: PreTrainedCausalLM) -> MLAModelProvider:
         provider = super().provider_bridge(hf_pretrained)

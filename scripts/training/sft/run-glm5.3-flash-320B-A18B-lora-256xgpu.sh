@@ -13,10 +13,16 @@ set -eo pipefail
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
-MODEL_DIR="${MODEL_DIR:-${RELAX_ROOT}/../../ckpt}"
-DATA_DIR="${DATA_DIR:-${RELAX_ROOT}/../../dataset}"
-SAVE_DIR="${SAVE_DIR:-${RELAX_ROOT}/../../ckpt/relax-sft}"
+: "${MODEL_DIR:?Set MODEL_DIR to the model root}"
+: "${DATA_DIR:?Set DATA_DIR to the dataset root}"
+: "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
+
+DSA_KERNEL_BACKEND="${DSA_KERNEL_BACKEND:-tilelang}"
+if [[ "${DSA_KERNEL_BACKEND}" == "tilelang" ]]; then
+    DEFAULT_DSA_SELECTION_REUSE=1
+else
+    DEFAULT_DSA_SELECTION_REUSE=0
+fi
 MODEL_NAME="${MODEL_NAME:-GLM-5.3-Flash}"
 HF_CHECKPOINT="${MODEL_DIR}/${MODEL_NAME}"
 ACTOR_GPUS="${ACTOR_GPUS:-256}"
@@ -153,12 +159,12 @@ PERF_ARGS=(
     --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"
     --disable-weights-backuper
     # Disable the async Inductor process pool to avoid fork deadlocks during cold compilation.
-    --train-env-vars "{\"PYTORCH_CUDA_ALLOC_CONF\":\"expandable_segments:True\",\"CUDA_MODULE_LOADING\":\"${CUDA_MODULE_LOADING:-EAGER}\",\"TORCHINDUCTOR_COMPILE_THREADS\":\"${TORCHINDUCTOR_COMPILE_THREADS:-1}\",\"RELAX_SFT_SELECTIVE_LOGITS\":\"${RELAX_SFT_SELECTIVE_LOGITS:-1}\",\"RELAX_GLM53_DSA_SELECTION_REUSE\":\"${RELAX_GLM53_DSA_SELECTION_REUSE:-1}\",\"RELAX_SFT_FUSED_LINEAR_CE\":\"${RELAX_SFT_FUSED_LINEAR_CE:-0}\",\"RELAX_QWEN38_FLA_CONV_CACHE_REUSE\":\"${RELAX_QWEN38_FLA_CONV_CACHE_REUSE:-1}\"}"
+    --train-env-vars "{\"PYTORCH_CUDA_ALLOC_CONF\":\"expandable_segments:True\",\"CUDA_MODULE_LOADING\":\"${CUDA_MODULE_LOADING:-EAGER}\",\"TORCHINDUCTOR_COMPILE_THREADS\":\"${TORCHINDUCTOR_COMPILE_THREADS:-1}\",\"RELAX_SFT_SELECTIVE_LOGITS\":\"${RELAX_SFT_SELECTIVE_LOGITS:-1}\",\"RELAX_GLM53_DSA_SELECTION_REUSE\":\"${RELAX_GLM53_DSA_SELECTION_REUSE:-${DEFAULT_DSA_SELECTION_REUSE}}\",\"RELAX_SFT_FUSED_LINEAR_CE\":\"${RELAX_SFT_FUSED_LINEAR_CE:-0}\",\"RELAX_QWEN38_FLA_CONV_CACHE_REUSE\":\"${RELAX_QWEN38_FLA_CONV_CACHE_REUSE:-1}\"}"
     --calculate-per-token-loss
     --empty-unused-memory-level "${EMPTY_UNUSED_MEMORY_LEVEL:-1}"
     --attention-backend flash
     --attention-softmax-in-fp32
-    --dsa-kernel-backend "${DSA_KERNEL_BACKEND:-tilelang}"
+    --dsa-kernel-backend "${DSA_KERNEL_BACKEND}"
     --attention-dropout 0
     --hidden-dropout 0
     --seed "${SEED:-1234}"
