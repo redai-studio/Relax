@@ -3604,7 +3604,7 @@ index 6680aab..16066d2 100644
                      output_layer=self.output_layer,
                      output_weight=output_weight,
 diff --git a/megatron/core/models/hybrid/hybrid_block.py b/megatron/core/models/hybrid/hybrid_block.py
-index deea03b..b094dfe 100644
+index deea03b..ce17d59 100644
 --- a/megatron/core/models/hybrid/hybrid_block.py
 +++ b/megatron/core/models/hybrid/hybrid_block.py
 @@ -53,7 +53,7 @@ from megatron.core.transformer.residual_recompute import (
@@ -3629,6 +3629,16 @@ index deea03b..b094dfe 100644
                  layer = HyperConnectionHybridLayer(config=layer_config, layer=layer)
              self.layers.append(layer)
  
+@@ -731,5 +735,8 @@ class HybridStack(MegatronModule):
+         with outer_fp8_context:
++            # The optimized Qwen3.5 recipe checkpoints main decoder blocks only.
++            # Its legacy full/block MTP path executed directly.
++            qwen35_mtp = self.is_mtp_layer and getattr(self.config, "_relax_qwen35_optimized", False)
+-            if self.config.recompute_granularity == 'full' and self.training:
++            if self.config.recompute_granularity == 'full' and self.training and not qwen35_mtp:
+                 hidden_states = checkpointed_forward(
+                     self,
+                     hidden_states=hidden_states,
 diff --git a/megatron/core/optimizer/clip_grads.py b/megatron/core/optimizer/clip_grads.py
 index 2e0ff0f..be550a3 100644
 --- a/megatron/core/optimizer/clip_grads.py

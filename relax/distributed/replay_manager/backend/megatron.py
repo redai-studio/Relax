@@ -293,6 +293,23 @@ def _local_layer_ranges(models: Any) -> Iterator[tuple[Any, range]]:
         yield config, range(offset, offset + get_num_layers_to_build(config, vp_stage=vp_stage))
 
 
+def _uses_split_qwen_replay_columns(model: Any, num_layers: int) -> bool:
+    while hasattr(model, "module"):
+        model = model.module
+    decoder = getattr(getattr(model, "language_model", model), "decoder", None)
+    if getattr(getattr(decoder, "config", None), "num_layers", None) != 2 * num_layers:
+        return False
+
+    # Qwen3.5 Hybrid pairs one GDN/attention and one MoE sublayer per HF block.
+    # PP/VPP stages contain whole pairs, while the capture keeps one column per HF block.
+    layer_types = getattr(decoder, "layer_type_list", ())
+    return (
+        bool(layer_types)
+        and len(layer_types) % 2 == 0
+        and all(mixer in ("G", "*") and expert == "E" for mixer, expert in zip(layer_types[::2], layer_types[1::2]))
+    )
+
+
 def local_moe_routers(models: Any, num_layers: int) -> Iterator[tuple[int, int, "RoutingReplay"]]:
     """Match captured columns to the final global layer numbers assigned by
     Megatron."""
@@ -300,6 +317,7 @@ def local_moe_routers(models: Any, num_layers: int) -> Iterator[tuple[int, int, 
 
     seen = set()
     for chunk, model in enumerate(models):
+        split_qwen = _uses_split_qwen_replay_columns(model, num_layers)
         for module in model.modules():
             replay = getattr(module, "routing_replay", None)
             if getattr(module, "is_mtp_layer", False):
@@ -309,6 +327,10 @@ def local_moe_routers(models: Any, num_layers: int) -> Iterator[tuple[int, int, 
                     raise RuntimeError("Megatron MoE router has no Relax routing replay hook")
                 continue
             layer = module.layer_number - 1
+            if split_qwen:
+                layer, sublayer = divmod(layer, 2)
+                if sublayer != 1:
+                    raise ValueError(f"Unexpected Qwen3.5 Hybrid MoE replay layer number: {module.layer_number}")
             if not 0 <= layer < num_layers or layer in seen:
                 raise ValueError(f"Invalid or duplicate MoE replay layer number: {module.layer_number}")
             seen.add(layer)
