@@ -2863,7 +2863,7 @@ class RolloutManager(ReloadableMixin):
             request.update_status(ScaleOutStatus.FAILED, f"Model '{request.model_name}' not found")
             return
 
-        new_pairs: list[tuple[Any, ray.ObjectRef]] = []
+        new_pairs: list[tuple[Any, _EngineInitRecord]] = []
         failed_engine_actors = []
         failure_reasons: list[ScaleOutFailure] = []
         try:
@@ -2916,7 +2916,9 @@ class RolloutManager(ReloadableMixin):
                         skip_router_registration=True,
                     )
                     await asyncio.wait_for(init_handle, timeout=per_engine_timeout)
-                    new_pairs.append((engine, init_handle))
+                    new_pairs.append(
+                        (engine, _EngineInitRecord(init_handle, router_url=f"http://{_wrap_ipv6(host)}:{port}"))
+                    )
                 except Exception as e:
                     request.failed_engines.append(f"engine_{i}")
                     failed_engine_actors.append(engine)
@@ -3014,7 +3016,7 @@ class RolloutManager(ReloadableMixin):
         srv: RolloutServer,
         engines: list | None = None,
         *,
-        engine_init_pairs: list[tuple[Any, ray.ObjectRef]] | None = None,
+        engine_init_pairs: list[tuple[Any, _EngineInitRecord]] | None = None,
         engine_group: EngineGroup | None = None,
         rank_offset: int = 0,
         router_ip: str | None = None,
@@ -3033,7 +3035,7 @@ class RolloutManager(ReloadableMixin):
             request: The scale-out request.
             srv: The target RolloutServer.
             engines: List of engine actors (already started/connected).
-            engine_init_pairs: Successful actor/init-ref pairs (for external mode).
+            engine_init_pairs: Successful actor and init-record pairs for external mode.
             engine_group: Pre-created EngineGroup (for ray_native mode). If None, creates one.
             rank_offset: Rank offset for new engines (used when creating EngineGroup).
             router_ip: Router IP address.
@@ -3120,7 +3122,7 @@ class RolloutManager(ReloadableMixin):
                 pg=None,  # External mode doesn't need placement group
                 is_policy_engine=srv is self.server,
                 all_engines=engines,
-                engine_init_records={i: _EngineInitRecord(ref) for i, (_, ref) in enumerate(engine_init_pairs or [])},
+                engine_init_records={i: record for i, (_, record) in enumerate(engine_init_pairs or [])},
                 num_gpus_per_engine=self.args.rollout_num_gpus_per_engine,
                 num_new_engines=len(engines),
                 worker_type="regular",

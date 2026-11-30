@@ -789,19 +789,32 @@ def test_external_partial_success_publishes_matching_compressed_refs(monkeypatch
     manager, request, initial_group, engines, refs = prepare_external_manager(monkeypatch)
     real_finalize = manager._finalize_engine_group_registration
     manager._finalize_engine_group_registration = AsyncMock(wraps=real_finalize)
+    manager.args.rollout_external = False
+    managed_url = "http://managed:30000"
+    initial_group.engine_init_records[0].router_url = managed_url
+    initial_group.engine_init_records[0].router_cleanup = rollout.RouterWorkerCleanup("managed-actor")
+    managed_engine = initial_group.all_engines[0]
+    managed_engine._actor_id.hex.return_value = "managed-actor"
+    managed_engine.generation_server_has_exited.remote = AsyncMock(return_value=True)
+    request.engine_urls[2] = "http://[2001:db8::7]:30000"
 
     asyncio.run(manager._scale_out_external(request))
 
     assert request.status == rollout.ScaleOutStatus.ACTIVE
     call = manager._finalize_engine_group_registration.call_args.kwargs
     assert "engines" not in call, "external must derive handles and records from one success sequence"
-    assert call["engine_init_pairs"] == [(engines[0], refs[0]), (engines[2], refs[2])]
     assert manager.servers["actor"].engine_groups[0] is initial_group
     new_group = manager.servers["actor"].engine_groups[1]
     assert new_group.all_engines == [engines[0], engines[2]]
     assert list(new_group.engine_init_records) == [0, 1]
     assert new_group.engine_init_records[0].value is refs[0]
     assert new_group.engine_init_records[1].value is refs[2]
+    assert new_group.engine_init_records[0].router_url == request.engine_urls[0]
+    assert new_group.engine_init_records[1].router_url == request.engine_urls[2]
+    assert asyncio.run(manager.agentic_worker_exit_status("http://127.0.0.1:3000", managed_url)) == (
+        rollout.WorkerExitStatus.EXITED,
+        "managed-actor",
+    )
     manager._rollback_engines.assert_awaited_once_with([engines[1]])
     observed = manager.get_engines_info()
     assert observed["observation"]["complete"] is True
