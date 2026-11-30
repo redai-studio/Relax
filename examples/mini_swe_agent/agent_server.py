@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
 import httpx
-import psutil
 import pyarrow.dataset as ds
 from flask import Flask, jsonify, request
 from litellm.exceptions import ContextWindowExceededError
@@ -36,6 +35,7 @@ from minisweagent.environments.singularity import SingularityEnvironment, Singul
 from minisweagent.exceptions import FormatError, Submitted
 from minisweagent.models.litellm_model import LitellmModel
 from minisweagent.utils.serialize import recursive_merge
+from session_process import direct_children
 
 
 if TYPE_CHECKING:
@@ -163,7 +163,7 @@ def _reap_orphan_children() -> int:
     ``_owned_child_pids``). Returns the number of children actually reaped.
     """
     reaped = 0
-    for child in psutil.Process().children():
+    for child in direct_children():
         with _owned_lock:
             if child.pid in _owned_child_pids:
                 continue

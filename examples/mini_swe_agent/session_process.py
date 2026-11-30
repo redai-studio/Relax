@@ -27,6 +27,24 @@ def enable_subreaper() -> None:
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
 
 
+def direct_children() -> list[psutil.Process]:
+    """Enumerate our children even when procfs hides other users' processes."""
+    parent = psutil.Process()
+    try:
+        return parent.children()
+    except psutil.AccessDenied:
+        # The bulk lookup aborts if even an unrelated PID is unreadable.
+        children = []
+        for pid in psutil.pids():
+            try:
+                process = psutil.Process(pid)
+                if process.ppid() == parent.pid:
+                    children.append(process)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return children
+
+
 def reap_exited_children(worker_pid: int) -> None:
     """Reap daemonized exits while the worker is still verifying instance stop.
 
@@ -54,7 +72,7 @@ def reap_children(deadline: float) -> bool:
         if pid:
             continue
         # WNOHANG=0 means at least one child is still alive.
-        for child in psutil.Process().children():
+        for child in direct_children():
             try:
                 child.kill()
             except (psutil.NoSuchProcess, psutil.AccessDenied):

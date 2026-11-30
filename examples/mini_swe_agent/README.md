@@ -75,6 +75,13 @@ Export the venv path when running setup or training:
 export MINI_SWE_AGENT_VENV=/local/path/mini-swe-agent-venv
 ```
 
+For an existing venv, install the process cleanup dependency before starting the
+Agent Server:
+
+```bash
+uv pip install --python "${MINI_SWE_AGENT_VENV}/bin/python" psutil
+```
+
 `setup_r2e_data_and_sifs.sh` also requires command-line tools outside Python:
 
 ```bash
