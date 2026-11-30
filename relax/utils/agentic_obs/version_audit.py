@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from relax.utils.agentic_obs.merge import merge_train_updates
 from relax.utils.logging_utils import get_logger
 
 
@@ -54,19 +55,16 @@ def _version_or_none(version: str | None) -> int | None:
         return None
 
 
-def _effective_token_count(span: dict[str, Any], effective_ranges: list[tuple[int, int]] | None) -> int:
+def _effective_token_count(span: dict[str, Any], effective_ranges: list[tuple[int, int]]) -> int:
     """Tokens of one span the train loss mask actually keeps.
 
     ``effective_ranges`` are half-open response-coordinate intervals with a
-    nonzero mask value, or ``None`` when no mask evidence exists (every token
-    the span covers then counts). A masked-out sample still occupies response
+    nonzero mask value. A masked-out sample still occupies response
     coordinates, so counting its span length would credit tokens training
     never used to the lag average.
     """
 
     start, end = span.get("token_start", 0), span.get("token_end", 0)
-    if effective_ranges is None:
-        return max(end - start, 0)
     total = 0
     for range_start, range_end in effective_ranges:
         low, high = max(start, range_start), min(end, range_end)
@@ -89,19 +87,23 @@ def compute_sample_stats(
     those whose version parses as an int; unknown spans (null or non-numeric
     version) are excluded from lags and counted in the missing rates.
 
-    Token metrics count only tokens inside ``effective_ranges`` — the train
-    loss mask — so ``effective_token_count == 0`` marks a sample that trained
-    on none of its generation, and ``token_weighted_lag`` is ``None`` rather
-    than 0 for it. Span-level counts stay structural: a masked-out span is
-    still reported by :func:`_span_rows`.
+    Token metrics count only tokens inside ``effective_ranges`` — the loss mask
+    training applied to its input — so ``effective_token_count == 0`` marks a
+    sample that trained on none of its generation, and ``token_weighted_lag``
+    is ``None`` rather than 0 for it. ``effective_ranges is None`` means the
+    train record carries no mask: that is missing evidence, not an all-token
+    mask, so every token metric is ``None`` and ``mask_known`` is False.
+    Span-level counts stay structural: a masked-out span is still reported by
+    :func:`_span_rows`.
     """
 
+    mask_known = effective_ranges is not None
     known: list[tuple[int, str, int]] = []  # (version int, original string, effective tokens)
     known_tokens = 0
     unknown_tokens = 0
     unknown_spans = 0
     for span in spans:
-        tokens = _effective_token_count(span, effective_ranges)
+        tokens = _effective_token_count(span, effective_ranges or [])
         version_int = _version_or_none(span.get("version"))
         if version_int is None:
             unknown_tokens += tokens
@@ -113,9 +115,12 @@ def compute_sample_stats(
     effective_tokens = known_tokens + unknown_tokens
 
     stats: dict[str, Any] = {
-        "known_token_count": known_tokens,
-        "unknown_token_count": unknown_tokens,
-        "effective_token_count": effective_tokens,
+        "mask_known": mask_known,
+        # Without a mask these counts are unknown, not zero: reporting 0 would
+        # claim the sample trained on nothing when the evidence is simply absent.
+        "known_token_count": known_tokens if mask_known else None,
+        "unknown_token_count": unknown_tokens if mask_known else None,
+        "effective_token_count": effective_tokens if mask_known else None,
         "spans_count": total_spans,
         "unknown_spans": unknown_spans,
     }
@@ -130,24 +135,31 @@ def compute_sample_stats(
         stats["newest_version"] = None
         stats["generation_span"] = None
     stats["span_missing_rate"] = unknown_spans / total_spans if total_spans else None
-    stats["token_missing_rate"] = unknown_tokens / effective_tokens if effective_tokens else None
+    # Without a mask the token denominators are unknown, not zero: a missing
+    # mask must not read as "this sample trained on nothing".
+    stats["token_missing_rate"] = unknown_tokens / effective_tokens if mask_known and effective_tokens else None
 
     current = _version_or_none(consumed_weight_version)
     if known and current is not None:
         stats["oldest_lag"] = current - min_version
         stats["newest_lag"] = current - max_version
-        stats["post_generation_lag"] = current - max_version
+        # Age of the newest generation segment, not of the moment generation
+        # finished: a release that landed after the last segment was produced
+        # (e.g. while the final tool call returned) is counted here.
+        stats["newest_segment_lag"] = current - max_version
         # Zero-effective known spans (fully masked out, or token_start ==
         # token_end) leave nothing to weight: undefined, reported as None
         # rather than a division crash.
-        lag_token_sum = sum((current - version) * tokens for version, _, tokens in known)
+        lag_token_sum = sum((current - version) * tokens for version, _, tokens in known) if mask_known else None
         stats["lag_token_sum"] = lag_token_sum
-        stats["lag_token_count"] = known_tokens
-        stats["token_weighted_lag"] = lag_token_sum / known_tokens if known_tokens else None
+        stats["lag_token_count"] = known_tokens if mask_known else 0
+        stats["token_weighted_lag"] = (
+            lag_token_sum / known_tokens if lag_token_sum is not None and known_tokens else None
+        )
     else:
         stats["oldest_lag"] = None
         stats["newest_lag"] = None
-        stats["post_generation_lag"] = None
+        stats["newest_segment_lag"] = None
         # The numerator and its denominator travel with the lag so a run-level
         # mean can weight by tokens instead of by sample.
         stats["lag_token_sum"] = None
@@ -183,7 +195,9 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     mask keeps no token are counted separately in
     ``zero_effective_sample_count`` and contribute no lag tokens. A row with no
     spans at all (an export predating span capture) is not zero-effective — it
-    is simply unmeasured.
+    is simply unmeasured. A row whose train record carries no mask at all is
+    counted in ``mask_missing_sample_count`` and contributes nothing to any
+    token metric.
 
     ``token_weighted_lag_mean`` aggregates the per-sample numerators and
     denominators (``lag_token_sum`` / ``lag_token_count``) rather than averaging
@@ -198,15 +212,17 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     newest_lags = values("newest_lag")
     spans_total = sum(row.get("spans_count", 0) for row in rows)
     unknown_spans = sum(row.get("unknown_spans", 0) for row in rows)
-    known_tokens = sum(row.get("known_token_count", 0) for row in rows)
-    unknown_tokens = sum(row.get("unknown_token_count", 0) for row in rows)
-    lag_token_sum = sum(row.get("lag_token_sum") or 0 for row in rows)
-    lag_token_count = sum(row.get("lag_token_count", 0) for row in rows)
+    masked = [row for row in rows if row.get("mask_known", True)]
+    unmasked_count = len(rows) - len(masked)
+    known_tokens = sum(row.get("known_token_count", 0) for row in masked)
+    unknown_tokens = sum(row.get("unknown_token_count", 0) for row in masked)
+    lag_token_sum = sum(row.get("lag_token_sum") or 0 for row in masked)
+    lag_token_count = sum(row.get("lag_token_count", 0) for row in masked)
     all_unknown = [
         row for row in rows if row.get("spans_count", 0) > 0 and row.get("unknown_spans", 0) == row.get("spans_count")
     ]
     zero_effective = [
-        row for row in rows if row.get("spans_count", 0) > 0 and row.get("effective_token_count", 0) == 0
+        row for row in masked if row.get("spans_count", 0) > 0 and row.get("effective_token_count", 0) == 0
     ]
     tokens_total = known_tokens + unknown_tokens
     return {
@@ -220,7 +236,8 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "newest_lag_max": max(newest_lags) if newest_lags else None,
         "token_weighted_lag_mean": lag_token_sum / lag_token_count if lag_token_count else None,
         "generation_span_mean": _mean(values("generation_span")),
-        "effective_token_count": tokens_total,
+        "effective_token_count": tokens_total if masked else None,
+        "mask_missing_sample_count": unmasked_count,
         "zero_effective_sample_count": len(zero_effective),
         "span_missing_rate": unknown_spans / spans_total if spans_total else None,
         "token_missing_rate": unknown_tokens / tokens_total if tokens_total else None,
@@ -344,10 +361,15 @@ class ConsumedSample:
     the version was not captured — still a confirmed training sample).
     ``effective_ranges`` is the loss mask as half-open response-coordinate
     intervals, or ``None`` when the record carries no mask (older schema).
+    ``update_id`` and ``update_status`` tie the sample to the optimizer attempt
+    that consumed it; ``update_status`` is ``"committed"`` only when every DP
+    rank finished the optimizer step successfully.
     """
 
     weight_version: str | None
     effective_ranges: list[tuple[int, int]] | None
+    update_id: str | None = None
+    update_status: str | None = None
 
 
 def _mask_ranges(loss_mask: Any) -> list[tuple[int, int]] | None:
@@ -374,13 +396,52 @@ def _mask_ranges(loss_mask: Any) -> list[tuple[int, int]] | None:
     return decoded
 
 
-def load_consumed_samples(run_dir: Path) -> dict[int, ConsumedSample]:
+def load_committed_updates(run_dir: Path) -> dict[str, str] | None:
+    """Optimizer outcome per train ``update_id``, or ``None`` when unavailable.
+
+    A train record is written whenever an update captured its inputs, including
+    a step whose optimizer was skipped or failed (see
+    :func:`relax.utils.agentic_obs.train_hooks.observe_train_step`, which
+    submits in a ``finally``). Presence in ``train/*.jsonl`` therefore means
+    "training touched this sample", not "training learned from it".
+
+    :func:`relax.utils.agentic_obs.merge.merge_train_updates` is the existing
+    reader for these boundaries and already decides ``committed`` /
+    ``failed`` / ``unknown`` from the per-DP outcomes. Reuse it so this audit
+    and the rest of the observability tooling agree on what a trained sample is.
+
+    ``None`` means the run has no stage stream at all (an older run, or one
+    whose stage writes were never enabled), so the optimizer outcome cannot be
+    judged either way. The caller must say so rather than silently reporting an
+    empty training population.
+    """
+
+    stages_paths = sorted((run_dir / "stages").glob("actor_*.jsonl"))
+    if not stages_paths:
+        return None
+    shards = [path for path in (run_dir / "train").glob("*step_*_dp_*.jsonl") if _TRAIN_SHARD_RE.match(path.name)]
+    stages = [row for path in stages_paths for row in _iter_jsonl(path) if row.get("scope") == "update_fragment"]
+    inputs = [row for path in shards for row in _iter_jsonl(path)]
+    statuses: dict[str, str] = {}
+    for update in merge_train_updates(stages, inputs):
+        update_id = update.get("update_id")
+        if update_id is not None:
+            statuses[update_id] = update.get("status")
+    return statuses
+
+
+def load_consumed_samples(run_dir: Path, update_status: dict[str, str] | None = None) -> dict[int, ConsumedSample]:
     """Latest train-stream evidence per sample across train DP shards.
 
     Presence in the returned mapping *is* the training evidence: a trajectory
     whose export id is absent was exported but never consumed (filtered,
     evaluation-only, or the update never reached disk), so it must not enter
     the training population.
+
+    ``update_status`` (from :func:`load_committed_updates`) rides along so the
+    CLI can keep only samples whose optimizer step actually committed. Passing
+    ``None`` means the run has no stage stream, so the outcome is unjudged and
+    ``update_status`` stays ``None`` on every row.
 
     Covers both regular ``step_*_dp_*.jsonl`` shards and the
     ``overflow_step_*_dp_*.jsonl`` shards train_hooks writes under backpressure
@@ -393,13 +454,24 @@ def load_consumed_samples(run_dir: Path) -> dict[int, ConsumedSample]:
     shards = [path for path in (run_dir / "train").glob("*step_*_dp_*.jsonl") if _TRAIN_SHARD_RE.match(path.name)]
     for path in sorted(shards, key=_train_shard_order):
         for row in _iter_jsonl(path):
+            update_id = row.get("update_id")
+            # None = no stage stream to judge against; "unknown" = stage stream
+            # exists but says nothing about this update.
+            status = None if update_status is None else update_status.get(update_id, "unknown")
             for sample in row.get("samples", []):
                 export_id = sample.get("sample_export_id")
                 if export_id is None:
                     continue
+                # A later step may re-record a sample after an earlier one did
+                # not commit; only a committed re-record replaces the stamp.
+                previous = consumed.get(int(export_id))
+                if previous is not None and previous.update_status == "committed" and status != "committed":
+                    continue
                 consumed[int(export_id)] = ConsumedSample(
                     weight_version=sample.get("consumed_weight_version"),
                     effective_ranges=_mask_ranges(sample.get("loss_mask")),
+                    update_id=update_id,
+                    update_status=status,
                 )
     return consumed
 
@@ -462,18 +534,21 @@ def _detail_row(trajectory: dict[str, Any], consumed: ConsumedSample) -> dict[st
         "session_id": trajectory.get("session_id"),
         "run_id": trajectory.get("run_id"),
         "consumed_weight_version": consumed.weight_version,
+        "update_id": consumed.update_id,
         "spans": spans,
         **stats,
     }
 
 
-def _unconfirmed_row(trajectory: dict[str, Any]) -> dict[str, Any]:
-    """Summary of an exported trajectory with no train-stream evidence.
+def _unconfirmed_row(trajectory: dict[str, Any], kind: str) -> dict[str, Any]:
+    """Summary of an exported trajectory outside the training population.
 
-    Reported apart from the training population: these exports were filtered,
-    evaluation-only, or never reached a written update, so their lag is not a
-    training fact. Span counts still come from :func:`compute_sample_stats`
-    (with no consumed stamp) so readers can see how much generation they carry.
+    ``kind`` says why: ``no-train-record`` (filtered, evaluation-only, or the
+    update never reached disk) or ``optimizer-not-committed`` (a train record
+    exists, but its step's optimizer did not commit). Reported apart from the
+    training population either way: their lag is not a training fact. Span
+    counts still come from :func:`compute_sample_stats` so readers can see how
+    much generation they carry.
     """
 
     spans = _span_rows(trajectory)
@@ -482,6 +557,7 @@ def _unconfirmed_row(trajectory: dict[str, Any]) -> dict[str, Any]:
         "sample_export_id": trajectory.get("sample_export_id"),
         "session_id": trajectory.get("session_id"),
         "run_id": trajectory.get("run_id"),
+        "reason": kind,
         "spans_count": stats["spans_count"],
         "unknown_spans": stats["unknown_spans"],
     }
@@ -517,7 +593,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"run directory not found: {run_dir}")
     try:
         trajectories = load_trajectories(run_dir)
-        consumed = load_consumed_samples(run_dir)
+        update_status = load_committed_updates(run_dir)
+        consumed = load_consumed_samples(run_dir, update_status)
     except CorruptStreamError as error:
         # Refuse to print a report built on a stream that lost records: the
         # missing evidence would read as "this export was never trained on".
@@ -532,11 +609,25 @@ def main(argv: list[str] | None = None) -> int:
             continue
         train_record = consumed.get(export_id)
         if train_record is None:
-            unconfirmed.append(_unconfirmed_row(trajectory))
+            unconfirmed.append(_unconfirmed_row(trajectory, "no-train-record"))
+            continue
+        # A train record only proves the sample was fed to a step. When the
+        # stage stream is available it says whether that step's optimizer
+        # committed; if it did not, the policy never learned from the sample.
+        # With no stage stream the outcome cannot be judged, so the recorded
+        # sample is kept and the summary says the filter was not applied.
+        if update_status is not None and train_record.update_status != "committed":
+            unconfirmed.append(_unconfirmed_row(trajectory, "optimizer-not-committed"))
             continue
         rows.append(_detail_row(trajectory, train_record))
     if args.missing_only:
-        rows = [row for row in rows if row["unknown_spans"] > 0 or row["unknown_token_count"] > 0]
+        # A sample with no mask evidence is missing token information too, so it
+        # belongs in the "needs a closer look" set alongside unknown versions.
+        rows = [
+            row
+            for row in rows
+            if row["unknown_spans"] > 0 or (row["unknown_token_count"] or 0) > 0 or not row["mask_known"]
+        ]
         unconfirmed = [row for row in unconfirmed if row["unknown_spans"] > 0]
 
     if args.jsonl:
@@ -548,11 +639,12 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = compute_run_summary(rows)
     summary["unconfirmed_sample_count"] = len(unconfirmed)
+    summary["optimizer_filter_applied"] = update_status is not None
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     for row in unconfirmed:
         print(
             f"sample={row['sample_export_id']} session={row['session_id']} unconfirmed=true "
-            f"reason=no-train-record spans={row['spans_count']}"
+            f"reason={row['reason']} spans={row['spans_count']}"
         )
     for row in rows:
         for span in row["spans"]:

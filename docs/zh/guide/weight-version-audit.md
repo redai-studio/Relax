@@ -16,9 +16,13 @@
 
 ## 统计总体
 
-**只有训练流中有记录的样本进入训练统计总体。** Session 在 reward/filter 之前就写 trajectory，评估导出也写同一份流，因此被过滤、仅评估、或 update 尚未落盘的导出不会出现在 `train/*.jsonl` 里。这些导出在报告里单独列为 `unconfirmed`（`unconfirmed_sample_count` 与带 `reason=no-train-record` 的明细行），不计入 `sample_count`、滞后均值或缺失率。
+样本要进入训练统计总体，必须同时满足两个条件。
 
-反过来，训练流里有记录但 `consumed_weight_version` 为 `null` 的样本仍算已确认消费，只是消费点版本未知，其 lag 报 `null`。
+**训练流里有记录。** Session 在 reward/filter 之前就写 trajectory，评估导出也写同一份流，因此被过滤、仅评估、或 update 尚未落盘的导出不会出现在 `train/*.jsonl` 里。这些导出在报告里单独列为 `unconfirmed`（`unconfirmed_sample_count` 与带 `reason=no-train-record` 的明细行），不计入 `sample_count`、滞后均值或缺失率。
+
+**对应的 optimizer step 已提交。** `train_hooks` 在 optimizer 被跳过或失败时同样会写出 train 记录，因此有记录只说明样本被送进过某个 step。审计读取 `stages/actor_*.jsonl`，复用 `merge_train_updates` 按各 DP rank 的结果判定 `committed` / `failed` / `unknown`；未提交 update 下的样本单列为 `reason=optimizer-not-committed`。整个 run 没有 stage 流时，汇总里的 `optimizer_filter_applied` 为 `false`——此时过滤无从执行，所有有记录的样本都会被保留，读数时需注意这一点。
+
+反过来，训练流里有记录、optimizer 已提交、但 `consumed_weight_version` 为 `null` 的样本仍算已确认消费，只是消费点版本未知，其 lag 报 `null`。
 
 ## 快速开始
 
@@ -39,7 +43,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 
 ## 指标口径
 
-设某样本所有 span 中已知版本的集合为 V，span 的 token 数按**落在有效 loss mask 内**的长度计，`current` 为 `consumed_weight_version`：
+设某样本所有 span 中已知版本的集合为 V，span 的 token 数按**落在训练输入所用 loss mask 内**的长度计，`current` 为 `consumed_weight_version`：
 
 | 指标 | 定义 |
 |---|---|
@@ -48,8 +52,8 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 | 消费滞后（newest）`newest_lag` | `current − max(V)` |
 | token 加权滞后 `token_weighted_lag` | `Σ((current − v_i) × len_i) / Σ len_i`，仅已知版本的 span，`len_i` 为有效 token 数 |
 | run 级 token 加权均值 `token_weighted_lag_mean` | 把所有样本的分子与分母分别求和后再相除：`Σ lag_token_sum / Σ lag_token_count`，即整次运行按 token 加权，而不是对每个样本的加权值再取算术平均 |
-| 等待滞后 `post_generation_lag` | 等于 `newest_lag`（生成完成后老化的部分），与生成期跨度分列呈现 |
-| 有效 token 数 `effective_token_count` | 所有 span 落在 loss mask 内的 token 数 |
+| 最新片段滞后 `newest_segment_lag` | 等于 `newest_lag`：**最新一个生成片段**到消费时的年龄。注意它不等于"生成完成后的等待"，见下方说明 |
+| 有效 token 数 `effective_token_count` | 所有 span 落在 loss mask 内的 token 数；无 mask 证据时为 `null` |
 | 缺失率（span 级） | 未知版本 span 数 / 总 span 数 |
 | 缺失率（token 加权） | 未知版本有效 token 数 / 有效 token 数 |
 | 缺失率（sample 级） | 全部 span 均未知的样本数 / 总样本数 |
@@ -58,8 +62,11 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 
 - **未知版本显式呈现**：引擎未上报（`null`）或非数字版本字符串均按未知处理，绝不按版本 0 或最新版本猜测；lag 均值/中位数/最大值**只计入有已知版本的样本**，缺失不进分子分母，由三种缺失率单独量化。
 - **只统计实际参与训练的 token**：`--rollout-sample-filter-path` 可以把样本的 loss mask 清零但样本仍照常进入 GRPO 组处理，训练记录也保留这类行。token 加权滞后与 token 缺失率只按 mask 内的 token 计，否则被清零的样本会用从未训练的 token 稀释滞后；版本级指标（`oldest_lag` / `newest_lag` / `generation_span`）仍覆盖该样本全部已知 span。
-- **无有效 token 的样本单列**：若某样本的有效 token 数为 0（全零 mask），其 `token_weighted_lag` 与 `token_missing_rate` 为 `null`，并计入汇总的 `zero_effective_sample_count`，不贡献 `lag_token_count`，因此也不影响 token 加权均值。
-- **读法**：生成期跨度大说明生成过程跨越了多次发布（如工具等待期间被多次 update_weights 超过）；等待滞后大说明样本在生成完成后排队过久才被消费。
+- **mask 是输入 mask，不等于最终训练目标**：train 流快照的是"采集训练输入时"生效的 mask。OPSM 与 TIS 会在该快照之后继续屏蔽 token，因此 token 类指标描述的是输入 mask，可能高估 loss 实际训练到的 token 数；版本级指标不受影响。
+- **缺失 mask 记为未知，而非按全长统计**：旧记录没有 `loss_mask` 时不参与任何 token 指标——`effective_token_count`、`token_weighted_lag`、`token_missing_rate` 均为 `null`，并在汇总的 `mask_missing_sample_count` 中计数。按 span 全长统计会把训练从未使用的 token 算进去，且缺失 mask 绝不能与全零 mask 混为一谈。
+- **无有效 token 的样本单列**：若某样本有 mask 但其中没有有效 token（全零 mask），其 `token_weighted_lag` 与 `token_missing_rate` 为 `null`，并计入汇总的 `zero_effective_sample_count`，不贡献 `lag_token_count`，因此也不影响 token 加权均值。
+- **读法**：生成期跨度大说明生成过程跨越了多次发布（如工具等待期间被多次 update_weights 超过）；`newest_segment_lag` 大说明样本在最后一段生成之后、被消费之前等待过久。
+- **等待口径的限制**：`newest_segment_lag` 从**最新片段**算起，而不是从会话生成完成的时刻算起。若某次发布正好发生在最后一次工具调用返回期间（最后一段是 v3，提交响应前 rollout 已发布 v4，训练在 v5 消费），完成后的实际等待是 1，而本指标报 2。要在完成边界记录当时的发布序号，需要在 trajectory 流中新增字段；在此之前请把 `newest_segment_lag` 视为等待时间的上界。
 - 明细行的 token 区间是 response 坐标，可直接与训练 loss mask 对照；`Sample.weight_version_spans` 使用同一坐标系。
 
 ### 示例
@@ -79,11 +86,13 @@ Agent 多轮生成，工具等待期间经历两次权重更新（v1 → v3）�
   "token_weighted_lag_mean": 2.8,
   "generation_span_mean": 2.0,
   "effective_token_count": 5,
+  "mask_missing_sample_count": 0,
   "zero_effective_sample_count": 0,
   "span_missing_rate": 0.0,
   "token_missing_rate": 0.0,
   "sample_missing_rate": 0.0,
-  "unconfirmed_sample_count": 0
+  "unconfirmed_sample_count": 0,
+  "optimizer_filter_applied": true
 }
 ```
 
@@ -92,13 +101,13 @@ sample=1001 session=sess-1 turn=1 attempt=0 tokens=[0,2) version=1 age=4
 sample=1001 session=sess-1 turn=2 attempt=0 tokens=[2,5) version=3 age=2
 ```
 
-生成期跨度 2（v1 → v3），等待滞后 2（v3 → v5），token 加权滞后 `(4×2 + 2×3) / 5 = 2.8`。示例的两轮之间没有工具观测 token，因此第 2 轮从 2 起算；若中途有观测，坐标会再后移观测长度。对应测试 `tests/cpu/test_weight_version_scenarios.py`。
+生成期跨度 2（v1 → v3），最新片段滞后 2（v3 → v5），token 加权滞后 `(4×2 + 2×3) / 5 = 2.8`。示例的两轮之间没有工具观测 token，因此第 2 轮从 2 起算；若中途有观测，坐标会再后移观测长度。对应测试 `tests/cpu/test_weight_version_scenarios.py`。
 
 ## 明细行格式
 
 ```text
 sample=<export_id> session=<session_id> turn=<resp节点序号> attempt=<attempt_seq> tokens=[<start>,<end>) version=<来源版本|None> age=<消费时年龄|None>
-sample=<export_id> session=<session_id> unconfirmed=true reason=no-train-record spans=<span数>
+sample=<export_id> session=<session_id> unconfirmed=true reason=<no-train-record|optimizer-not-committed> spans=<span数>
 ```
 
 `age = current − version`，任一侧未知则为 `None`。abort 恢复后同一轮的多次 attempt 通过 `attempt` 区分，可追溯到具体生成片段。
@@ -108,5 +117,5 @@ sample=<export_id> session=<session_id> unconfirmed=true reason=no-train-record 
 - **撕裂尾行**：writer 允许进程崩溃留下半行 JSON；读取器跳过并告警，不中断报告——崩溃后的 staleness 事后分析正是本工具的典型场景。
 - **中间坏行**：只容忍文件最后一条非空行残缺。其余位置出现无法解析的行说明审计输入已损坏，工具会报出文件与行号并以退出码 1 结束，不输出基于残缺数据的报告——否则丢失的消费证据会被误判成 `reason=no-train-record`，让训练样本数悄悄变少。
 - **overflow 分片**：训练侧背压写入的 `overflow_step_*_dp_*.jsonl` 是同 `(rollout_id, dp_rank)` 的独立 update，按数值序读取，保证较新的消费戳生效。
-- **缺失 mask**：旧记录没有 `loss_mask` 时不当作全零 mask，按 span 全长统计，避免把未知证据算作未训练。
+- **缺失 mask**：旧记录没有 `loss_mask` 时不当作全零 mask，也不按 span 全长统计——token 指标记为 `null`，并在 `mask_missing_sample_count` 中单独计数。
 - **缺失流**：`run_dir` 不是目录时 CLI 直接报错退出；目录下无流文件时汇总中各缺失率为 `null`（无分母），不按 0 处理。

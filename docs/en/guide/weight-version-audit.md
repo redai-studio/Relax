@@ -16,9 +16,13 @@ The streams join on `sample_export_id`. The audit first shifts every resp node's
 
 ## Reported Population
 
-**Only samples with a train-stream record enter the training population.** Sessions write trajectories before reward/filtering, and evaluation exports land in the same stream, so exports that were filtered out, evaluation-only, or whose update never reached disk are absent from `train/*.jsonl`. Those exports are listed separately as `unconfirmed` (`unconfirmed_sample_count` plus detail lines tagged `reason=no-train-record`) and never contribute to `sample_count`, lag means, or missing rates.
+Two things must hold before a sample enters the training population.
 
-Conversely, a sample with a train record whose `consumed_weight_version` is `null` is still confirmed consumption — only its consumption point is unknown, and its lags read as `null`.
+**It has a train record.** Sessions write trajectories before reward/filtering, and evaluation exports land in the same stream, so exports that were filtered out, evaluation-only, or whose update never reached disk are absent from `train/*.jsonl`. Those exports are listed separately as `unconfirmed` (`unconfirmed_sample_count` plus detail lines tagged `reason=no-train-record`) and never contribute to `sample_count`, lag means, or missing rates.
+
+**Its optimizer step committed.** `train_hooks` writes the train record even when the step's optimizer is skipped or fails, so a record alone only proves the sample was fed to a step. The audit reads `stages/actor_*.jsonl` and reuses `merge_train_updates` to decide `committed` / `failed` / `unknown` from the per-DP outcomes; samples under a non-committed update are listed as `reason=optimizer-not-committed`. The summary's `optimizer_filter_applied` is `false` when the run has no stage stream at all, in which case the filter could not run and every recorded sample is kept — read those numbers with that in mind.
+
+Conversely, a sample with a committed train record whose `consumed_weight_version` is `null` is still confirmed consumption — only its consumption point is unknown, and its lags read as `null`.
 
 ## Quick Start
 
@@ -39,7 +43,7 @@ The default output is a run-level summary JSON plus per-sample detail lines. `--
 
 ## Metrics
 
-Let V be the set of known versions among a sample's spans, token counts by **how many span tokens fall inside the effective loss mask**, and `current` the `consumed_weight_version`:
+Let V be the set of known versions among a sample's spans, token counts by **how many span tokens fall inside the loss mask training applied to its input**, and `current` the `consumed_weight_version`:
 
 | Metric | Definition |
 |---|---|
@@ -48,8 +52,8 @@ Let V be the set of known versions among a sample's spans, token counts by **how
 | Consumption lag (newest) `newest_lag` | `current − max(V)` |
 | Token-weighted lag `token_weighted_lag` | `Σ((current − v_i) × len_i) / Σ len_i`, known-version spans only, `len_i` the effective token count |
 | Run-level token-weighted mean `token_weighted_lag_mean` | Sum every sample's numerator and denominator first, then divide: `Σ lag_token_sum / Σ lag_token_count`. The run is weighted by token, not by averaging the per-sample ratios |
-| Post-generation lag `post_generation_lag` | Equal to `newest_lag` (the aging after generation completed); reported separately from the generation span |
-| Effective tokens `effective_token_count` | Span tokens that fall inside the loss mask |
+| Newest-segment lag `newest_segment_lag` | Equal to `newest_lag`: the age of the **most recent generation segment**. See the caveat below — this is not the post-generation wait |
+| Effective tokens `effective_token_count` | Span tokens that fall inside the loss mask; `null` when no mask evidence exists |
 | Missing rate (span) | Unknown-version spans / total spans |
 | Missing rate (token-weighted) | Unknown-version effective tokens / effective tokens |
 | Missing rate (sample) | Samples whose spans are all unknown / total samples |
@@ -58,8 +62,11 @@ Reading the numbers:
 
 - **Unknown versions stay explicit**: `null` (engine did not report) and non-numeric version strings are both unknown — never guessed as version 0 or the newest version. Lag means/medians/maxima cover **only samples with known versions**; missing data is quantified separately through the three missing rates.
 - **Only trained tokens count**: `--rollout-sample-filter-path` can zero a sample's loss mask while the sample still goes through GRPO group processing, and the train record keeps such rows. Token-weighted lag and token missing rate count only tokens inside the mask; otherwise a zeroed sample would dilute the lag with tokens training never used. Version-level metrics (`oldest_lag` / `newest_lag` / `generation_span`) still cover all known spans.
-- **Zero-effective samples are separate**: when a sample keeps no token (all-zero mask), its `token_weighted_lag` and `token_missing_rate` are `null`, it is counted in the summary's `zero_effective_sample_count`, and it contributes no `lag_token_count`, so it does not move the token-weighted mean.
-- **Interpretation**: a large generation span means generation itself crossed several releases (e.g., multiple `update_weights` during tool waits); a large post-generation lag means the sample queued a long time after completion before consumption.
+- **The mask is the input mask, not the final training objective**: the train stream snapshots the mask applied when the inputs were captured. OPSM and Truncated Importance Sampling can still zero tokens downstream of that snapshot, so token metrics describe the input mask and can over-count what the loss finally trained on. Version-level metrics are unaffected.
+- **A missing mask is unknown, not full length**: an older record without `loss_mask` contributes nothing to any token metric — `effective_token_count`, `token_weighted_lag` and `token_missing_rate` read `null`, and the summary counts it in `mask_missing_sample_count`. Counting its spans at full length would report tokens training never used, and an absent mask must never be confused with an all-zero one.
+- **Zero-effective samples are separate**: when a sample has a mask that keeps no token (all-zero mask), its `token_weighted_lag` and `token_missing_rate` are `null`, it is counted in the summary's `zero_effective_sample_count`, and it contributes no `lag_token_count`, so it does not move the token-weighted mean.
+- **Interpretation**: a large generation span means generation itself crossed several releases (e.g., multiple `update_weights` during tool waits); a large `newest_segment_lag` means the sample waited after its last segment was produced before being consumed.
+- **Caveat on the wait metric**: `newest_segment_lag` is measured from the newest *segment*, not from the moment generation finished. If a release lands while the final tool call returns (say the last segment is v3, rollout publishes v4 before the response is submitted, training consumes at v5), the wait after completion is 1 but this metric reports 2. Recording the release in force at the completion boundary needs a new field in the trajectory stream; until then treat `newest_segment_lag` as an upper bound on the post-generation wait.
 - Detail-line token intervals are in response coordinates and compare directly against the training loss mask; `Sample.weight_version_spans` uses the same coordinates.
 
 ### Example
@@ -79,11 +86,13 @@ An agent generates over several turns while two weight updates land during tool 
   "token_weighted_lag_mean": 2.8,
   "generation_span_mean": 2.0,
   "effective_token_count": 5,
+  "mask_missing_sample_count": 0,
   "zero_effective_sample_count": 0,
   "span_missing_rate": 0.0,
   "token_missing_rate": 0.0,
   "sample_missing_rate": 0.0,
-  "unconfirmed_sample_count": 0
+  "unconfirmed_sample_count": 0,
+  "optimizer_filter_applied": true
 }
 ```
 
@@ -92,13 +101,13 @@ sample=1001 session=sess-1 turn=1 attempt=0 tokens=[0,2) version=1 age=4
 sample=1001 session=sess-1 turn=2 attempt=0 tokens=[2,5) version=3 age=2
 ```
 
-The generation span is 2 (v1 → v3), the post-generation lag is 2 (v3 → v5), and the token-weighted lag is `(4×2 + 2×3) / 5 = 2.8`. The example has no tool-observation tokens between its two turns, so turn 2 starts at 2; with observations in between, the coordinates shift further by their length. Backed by the test `tests/cpu/test_weight_version_scenarios.py`.
+The generation span is 2 (v1 → v3), the newest-segment age is 2 (v3 → v5), and the token-weighted lag is `(4×2 + 2×3) / 5 = 2.8`. The example has no tool-observation tokens between its two turns, so turn 2 starts at 2; with observations in between, the coordinates shift further by their length. Backed by the test `tests/cpu/test_weight_version_scenarios.py`.
 
 ## Detail-Line Format
 
 ```text
 sample=<export_id> session=<session_id> turn=<resp node ordinal> attempt=<attempt_seq> tokens=[<start>,<end>) version=<source version|None> age=<age at consumption|None>
-sample=<export_id> session=<session_id> unconfirmed=true reason=no-train-record spans=<span count>
+sample=<export_id> session=<session_id> unconfirmed=true reason=<no-train-record|optimizer-not-committed> spans=<span count>
 ```
 
 `age = current − version`, `None` when either side is unknown. Multiple attempts of one turn after abort recovery are distinguished by `attempt`, traceable to the individual generation segment.

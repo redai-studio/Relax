@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -19,28 +20,35 @@ def _span(version, start, end, attempt=0):
     return {"version": version, "token_start": start, "token_end": end, "attempt_seq": attempt}
 
 
+def _full_mask(length):
+    """A loss mask that keeps every response token, as train records encode it."""
+    return [(0, length)] if length else []
+
+
 class TestSampleStats:
     def test_known_versions_full_metrics(self):
         # Two generation turns: v1 produced 2 tokens, v3 produced 2; consumed at v7.
         spans = [_span("1", 0, 2), _span("3", 2, 4)]
-        stats = compute_sample_stats(spans, consumed_weight_version="7")
+        stats = compute_sample_stats(spans, consumed_weight_version="7", effective_ranges=_full_mask(4))
         assert stats["oldest_version"] == "1"
         assert stats["newest_version"] == "3"
         assert stats["generation_span"] == 2  # 3 - 1
         assert stats["oldest_lag"] == 6  # 7 - 1
         assert stats["newest_lag"] == 4  # 7 - 3
         assert stats["token_weighted_lag"] == pytest.approx(5.0)  # (6*2+4*2)/4
-        assert stats["post_generation_lag"] == 4  # == newest_lag
+        # Age of the newest segment, which equals the newest lag here.
+        assert stats["newest_segment_lag"] == 4
         assert stats["known_token_count"] == 4
         assert stats["unknown_token_count"] == 0
         assert stats["effective_token_count"] == 4
+        assert stats["mask_known"] is True
         assert stats["span_missing_rate"] == 0.0
         assert stats["token_missing_rate"] == 0.0
 
     def test_unknown_versions_excluded_from_lag_means(self):
         # Half the tokens are unknown: lags cover known tokens only, the gap is a missing rate.
         spans = [_span("1", 0, 2), _span(None, 2, 4)]
-        stats = compute_sample_stats(spans, consumed_weight_version="3")
+        stats = compute_sample_stats(spans, consumed_weight_version="3", effective_ranges=_full_mask(4))
         assert stats["oldest_version"] == "1"
         assert stats["token_weighted_lag"] == 2.0  # (2*2)/2
         assert stats["known_token_count"] == 2
@@ -49,14 +57,14 @@ class TestSampleStats:
         assert stats["token_missing_rate"] == pytest.approx(0.5)
 
     def test_all_unknown_reports_null_not_zero(self):
-        stats = compute_sample_stats([_span(None, 0, 3)], consumed_weight_version="5")
+        stats = compute_sample_stats([_span(None, 0, 3)], consumed_weight_version="5", effective_ranges=_full_mask(3))
         assert stats["oldest_version"] is None
         assert stats["newest_version"] is None
         assert stats["generation_span"] is None
         assert stats["oldest_lag"] is None
         assert stats["newest_lag"] is None
         assert stats["token_weighted_lag"] is None
-        assert stats["post_generation_lag"] is None
+        assert stats["newest_segment_lag"] is None
         assert stats["known_token_count"] == 0
         assert stats["unknown_token_count"] == 3
         assert stats["span_missing_rate"] == 1.0
@@ -64,7 +72,7 @@ class TestSampleStats:
     def test_non_numeric_version_treated_as_unknown(self):
         # A non-numeric version string is unknown (counted as missing), never guessed.
         spans = [_span("v1", 0, 2)]
-        stats = compute_sample_stats(spans, consumed_weight_version="5")
+        stats = compute_sample_stats(spans, consumed_weight_version="5", effective_ranges=_full_mask(2))
         assert stats["oldest_version"] is None
         assert stats["known_token_count"] == 0
         assert stats["unknown_token_count"] == 2
@@ -72,19 +80,25 @@ class TestSampleStats:
 
     def test_missing_consumed_version_lags_null(self):
         # No consumption stamp: the generation span is still computable, every lag is None.
-        stats = compute_sample_stats([_span("1", 0, 2), _span("3", 2, 4)], consumed_weight_version=None)
+        stats = compute_sample_stats(
+            [_span("1", 0, 2), _span("3", 2, 4)], consumed_weight_version=None, effective_ranges=_full_mask(4)
+        )
         assert stats["generation_span"] == 2
         assert stats["oldest_lag"] is None
         assert stats["token_weighted_lag"] is None
 
     def test_empty_spans(self):
-        stats = compute_sample_stats([], consumed_weight_version="5")
+        stats = compute_sample_stats([], consumed_weight_version="5", effective_ranges=_full_mask(0))
         assert stats["oldest_version"] is None
         assert stats["span_missing_rate"] is None  # no spans, no denominator
 
     def test_zero_token_known_span_no_division_crash(self):
         # A known span with token_start == token_end has a zero lag denominator: None, not a crash.
-        stats = compute_sample_stats([{"version": "5", "token_start": 3, "token_end": 3}], consumed_weight_version="7")
+        stats = compute_sample_stats(
+            [{"version": "5", "token_start": 3, "token_end": 3}],
+            consumed_weight_version="7",
+            effective_ranges=_full_mask(4),
+        )
         assert stats["oldest_lag"] == 2
         assert stats["token_weighted_lag"] is None
 
@@ -107,12 +121,21 @@ class TestSampleStats:
         assert stats["token_weighted_lag"] is None
         assert stats["token_missing_rate"] is None
         assert stats["oldest_lag"] == 6
+        assert stats["mask_known"] is True  # an empty mask is evidence of zero, not absence
 
-    def test_missing_mask_counts_every_token(self):
-        # No mask evidence (older schema) must not be read as an all-zero mask.
+    def test_missing_mask_is_unknown_not_full_length(self):
+        # No mask evidence (older schema): token counts are unknown, not the
+        # span length — an old record must not read as "trained on everything".
         stats = compute_sample_stats([_span("1", 0, 3)], consumed_weight_version="7", effective_ranges=None)
-        assert stats["effective_token_count"] == 3
-        assert stats["token_weighted_lag"] == 6.0
+        assert stats["mask_known"] is False
+        assert stats["effective_token_count"] is None
+        assert stats["known_token_count"] is None
+        assert stats["unknown_token_count"] is None
+        assert stats["token_weighted_lag"] is None
+        assert stats["token_missing_rate"] is None
+        # Version-level metrics do not depend on the mask.
+        assert stats["oldest_lag"] == 6
+        assert stats["generation_span"] == 0
 
 
 class TestRunSummary:
@@ -268,8 +291,8 @@ class TestRunSummary:
         # the per-sample ratios would weigh the two samples equally and report
         # 5.0; the token-level mean is (10*1 + 0*99) / 100.
         rows = [
-            compute_sample_stats([_span("0", 0, 1)], consumed_weight_version="10"),
-            compute_sample_stats([_span("10", 0, 99)], consumed_weight_version="10"),
+            compute_sample_stats([_span("0", 0, 1)], consumed_weight_version="10", effective_ranges=[(0, 1)]),
+            compute_sample_stats([_span("10", 0, 99)], consumed_weight_version="10", effective_ranges=[(0, 99)]),
         ]
         summary = compute_run_summary(rows)
         assert [row["token_weighted_lag"] for row in rows] == [10.0, 0.0]
@@ -322,6 +345,45 @@ def _aligned_mask_ranges(response_length: int) -> dict:
     return {"ranges": [[0, response_length, 1]]}
 
 
+def _committed_stage_rows(update_id: str, *, status: str = "completed", size: int = 1) -> list[dict]:
+    """Stage rows merge_train_updates reads to call one update ``committed``.
+
+    ``committed`` requires every DP rank to have exactly one start and one
+    outcome with matching stage_id / step_id / event_seq and a boolean
+    optimizer_successful. ``failed`` flips the boolean and the status.
+    """
+    rows = []
+    for rank in range(size):
+        for index, phase in enumerate(("start", "completed"), 1):
+            successful = status == "completed"
+            rows.append(
+                {
+                    "run_id": "run-1",
+                    "train_generation_id": "generation-1",
+                    "update_id": update_id,
+                    "scope": "update_fragment",
+                    "stage": "train",
+                    "rollout_id": 3,
+                    "step_id": 2,
+                    "update_sequence": 0,
+                    "dp_rank": rank,
+                    "dp_world_size": size,
+                    "status": "start" if index == 1 else status,
+                    "stage_id": f"{update_id}:{rank}",
+                    "event_seq": index,
+                    "optimizer_successful": successful if index == 2 else None,
+                    "input_complete": index == 2,
+                    "groups_finalized": index == 2,
+                    "group_ids": ["g-1"],
+                }
+            )
+    return rows
+
+
+def _write_committed_stage(root: Path, update_id: str = "actor:3:2", *, status: str = "completed") -> None:
+    _write_jsonl(root / "stages" / "actor_00000003_dp_000.jsonl", _committed_stage_rows(update_id, status=status))
+
+
 def test_cli_joins_streams_and_emits_report(tmp_path, capsys):
     root = tmp_path / "run-1"
     _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
@@ -329,6 +391,7 @@ def test_cli_joins_streams_and_emits_report(tmp_path, capsys):
         root / "train" / "step_00000003_dp_000.jsonl",
         [{**TRAIN_ROW, "samples": [{**TRAIN_ROW["samples"][0], "loss_mask": _aligned_mask_ranges(8)}]}],
     )
+    _write_committed_stage(root)
 
     main([str(root)])
     out = capsys.readouterr().out
@@ -362,6 +425,7 @@ def test_cli_excludes_unconsumed_exports_from_training_population(tmp_path, caps
     ]
     _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW, unconsumed])
     _write_jsonl(root / "train" / "step_00000003_dp_000.jsonl", [TRAIN_ROW])
+    _write_committed_stage(root)
 
     main([str(root)])
     out = capsys.readouterr().out
@@ -379,8 +443,9 @@ def test_cli_keeps_consumed_sample_with_unknown_version(tmp_path, capsys):
     _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
     _write_jsonl(
         root / "train" / "step_00000003_dp_000.jsonl",
-        [{"samples": [{"sample_export_id": "1001", "consumed_weight_version": None}]}],
+        [{**TRAIN_ROW, "samples": [{"sample_export_id": "1001", "consumed_weight_version": None}]}],
     )
+    _write_committed_stage(root)
 
     main([str(root), "--jsonl"])
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
@@ -397,8 +462,9 @@ def test_cli_all_zero_loss_mask_reports_zero_effective_tokens(tmp_path, capsys):
     _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
     _write_jsonl(
         root / "train" / "step_00000003_dp_000.jsonl",
-        [{"samples": [{**TRAIN_ROW["samples"][0], "loss_mask": {"ranges": []}}]}],
+        [{**TRAIN_ROW, "samples": [{**TRAIN_ROW["samples"][0], "loss_mask": {"ranges": []}}]}],
     )
+    _write_committed_stage(root)
 
     main([str(root)])
     summary = json.loads(capsys.readouterr().out.split("sample=")[0])
@@ -416,8 +482,9 @@ def test_cli_partial_loss_mask_weights_only_effective_tokens(tmp_path, capsys):
     _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
     _write_jsonl(
         root / "train" / "step_00000003_dp_000.jsonl",
-        [{"samples": [{**TRAIN_ROW["samples"][0], "loss_mask": {"ranges": [[0, 2, 1]]}}]}],
+        [{**TRAIN_ROW, "samples": [{**TRAIN_ROW["samples"][0], "loss_mask": {"ranges": [[0, 2, 1]]}}]}],
     )
+    _write_committed_stage(root)
 
     main([str(root)])
     summary = json.loads(capsys.readouterr().out.split("sample=")[0])
@@ -436,13 +503,16 @@ def test_cli_missing_only_filter_and_jsonl(tmp_path, capsys):
     _write_jsonl(
         root / "train" / "step_00000003_dp_000.jsonl",
         [
-            TRAIN_ROW,
+            {**TRAIN_ROW, "samples": [{**TRAIN_ROW["samples"][0], "loss_mask": _aligned_mask_ranges(8)}]},
             {
                 **TRAIN_ROW,
-                "samples": [{"sample_export_id": "1002", "consumed_weight_version": "7"}],
+                "samples": [
+                    {"sample_export_id": "1002", "consumed_weight_version": "7", "loss_mask": _aligned_mask_ranges(8)}
+                ],
             },
         ],
     )
+    _write_committed_stage(root)
 
     main([str(root), "--missing-only", "--jsonl"])
     out = capsys.readouterr().out
@@ -467,6 +537,7 @@ def test_latest_train_step_wins_including_overflow_shards(tmp_path, capsys):
         root / "train" / "overflow_step_00000003_dp_000.jsonl",
         [TRAIN_ROW],
     )
+    _write_committed_stage(root)
 
     main([str(root), "--jsonl"])
     out = capsys.readouterr().out
@@ -489,6 +560,7 @@ def test_cli_group_filter(tmp_path, capsys):
             {**TRAIN_ROW, "samples": [{"sample_export_id": "1002", "consumed_weight_version": "7"}]},
         ],
     )
+    _write_committed_stage(root)
 
     main([str(root), "--group", "g-1", "--jsonl"])
     out = capsys.readouterr().out
@@ -527,11 +599,63 @@ def test_cli_tolerates_torn_final_jsonl_line(tmp_path, capsys, tail):
     shard.parent.mkdir(parents=True)
     shard.write_bytes(json.dumps(TRAJECTORY_ROW).encode("utf-8") + b"\n" + tail)
     _write_jsonl(root / "train" / "step_00000003_dp_000.jsonl", [TRAIN_ROW])
+    _write_committed_stage(root)
 
     main([str(root)])
     summary = json.loads(capsys.readouterr().out.split("sample=")[0])
     assert summary["lag_sample_count"] == 1  # the complete first line still joins
     assert summary["oldest_lag_max"] == 6
+
+
+def test_cli_excludes_samples_whose_optimizer_did_not_commit(tmp_path, capsys):
+    # train_hooks writes the record even when the optimizer step is skipped or
+    # fails, so a train record alone does not prove the policy learned from the
+    # sample. The stage stream says whether the step committed.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    _write_jsonl(root / "train" / "step_00000003_dp_000.jsonl", [TRAIN_ROW])
+    _write_committed_stage(root, status="failed")
+
+    main([str(root)])
+    out = capsys.readouterr().out
+    summary = json.loads(out.split("sample=")[0])
+    assert summary["optimizer_filter_applied"] is True
+    assert summary["sample_count"] == 0
+    assert summary["unconfirmed_sample_count"] == 1
+    assert "reason=optimizer-not-committed" in out
+
+
+def test_cli_without_a_stage_stream_keeps_records_and_says_so(tmp_path, capsys):
+    # No stage stream: the optimizer outcome cannot be judged. Keeping the
+    # recorded samples is the honest reading, but the summary must not look as
+    # if the filter ran.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    _write_jsonl(root / "train" / "step_00000003_dp_000.jsonl", [TRAIN_ROW])
+
+    main([str(root)])
+    summary = json.loads(capsys.readouterr().out.split("sample=")[0])
+    assert summary["optimizer_filter_applied"] is False
+    assert summary["sample_count"] == 1
+
+
+def test_cli_reports_samples_with_no_loss_mask_as_unknown(tmp_path, capsys):
+    # An older record without a mask: version metrics still work, but every
+    # token metric is unknown rather than computed from the full span length.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    _write_jsonl(root / "train" / "step_00000003_dp_000.jsonl", [TRAIN_ROW])
+    _write_committed_stage(root)
+
+    main([str(root)])
+    summary = json.loads(capsys.readouterr().out.split("sample=")[0])
+    assert summary["sample_count"] == 1
+    assert summary["mask_missing_sample_count"] == 1
+    assert summary["effective_token_count"] is None
+    assert summary["token_weighted_lag_mean"] is None
+    assert summary["token_missing_rate"] is None
+    assert summary["zero_effective_sample_count"] == 0  # unknown, not zero
+    assert summary["oldest_lag_max"] == 6  # version-level metric unaffected
 
 
 def test_cli_rejects_a_corrupt_line_that_is_not_the_tail(tmp_path, capsys):
@@ -545,6 +669,7 @@ def test_cli_rejects_a_corrupt_line_that_is_not_the_tail(tmp_path, capsys):
     train.parent.mkdir(parents=True)
     corrupt = b'{"schema_version": "4.0.0", "samples": [{"sample_ex'
     train.write_bytes(corrupt + b"\n" + json.dumps(TRAIN_ROW).encode("utf-8") + b"\n")
+    _write_committed_stage(root)
 
     assert main([str(root)]) == 1
     captured = capsys.readouterr()
@@ -561,6 +686,7 @@ def test_cli_treats_the_last_content_line_as_the_tail(tmp_path, capsys):
     train = root / "train" / "step_00000003_dp_000.jsonl"
     train.parent.mkdir(parents=True)
     train.write_bytes(b'{"samples": [{"sample_ex' + b"\n\n")
+    _write_committed_stage(root)
 
     assert main([str(root)]) == 0
     summary = json.loads(capsys.readouterr().out.split("sample=")[0])

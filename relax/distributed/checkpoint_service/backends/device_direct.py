@@ -1611,6 +1611,14 @@ class DeviceDirectBackend(CommBackend):
         if not first_sync and unchanged:
             logger.debug("LoRA adapter unchanged on all ranks, skipping adapter push")
             self._lora_sync.prev_state = new_state
+            # Nothing reaches the rollout engines, so they keep serving the
+            # adapter — and the ordinal — from the previous sync. The caller
+            # already advanced ``weight_version`` for this call; undo it, or
+            # generation would label its tokens one version newer than the
+            # adapter it actually sampled from and every consumption age would
+            # read one too high. ``weight_sync_attempts`` stays advanced: the
+            # attempt did happen, it just published nothing.
+            self.weight_version -= 1
             return
 
         # Export full HF-format adapter tensors (bridge TP-gathers internally), then gather across

@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
@@ -124,6 +124,42 @@ def test_actor_fwd_only_sync_does_not_publish_a_new_weight_version(rollout_backe
     assert backend.weight_sync_attempts == 2
     backend.update_weights_for_rollout(rollout_only=True)
     assert backend.weight_version == 2  # not 3: the actor_fwd-only attempt was not a publish
+
+
+def test_adapter_delta_skip_does_not_publish_a_new_weight_version(rollout_backend):
+    """A delta-skipped adapter push publishes nothing, so it must not advance.
+
+    The adapter push is the only transport for a LoRA update; when no adapter
+    parameter moved, nothing reaches the rollout engines and generation keeps
+    sampling the previous adapter. The call-level advance would otherwise label
+    those tokens one version newer and inflate every consumption age by one.
+
+    Runs the real ``_push_lora_adapter_distributed`` with only the collective
+    delta decision stubbed, so the skip branch under test is production code.
+    """
+    backend, events, _ = rollout_backend
+    backend._lora_adapter_mode = True
+    backend.args.update_weight_buffer_size = 1024
+    backend._megatron = SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: iter(()))
+    backend._lora_sync = SimpleNamespace(
+        base_sync_done=True,
+        adapter_loaded=True,
+        prev_state=None,
+        should_skip=lambda all_params: (True, {"unchanged": True}),
+    )
+    backend.model = []
+    broadcast_calls = []
+    backend._batch_request = lambda endpoint, payload=None: broadcast_calls.append(endpoint) or []
+    with patch.object(
+        device_direct.dist, "broadcast", side_effect=AssertionError("a skipped push must not broadcast")
+    ):
+        backend.update_weights_for_rollout(rollout_only=True)
+
+    # The rollout pause/resume control-plane calls still happen around a weight
+    # sync; what must not happen is any adapter transfer to the engines.
+    assert "/update_lora_from_distributed" not in broadcast_calls
+    assert backend.weight_version == 0  # delta-skipped: no new published ordinal
+    assert backend.weight_sync_attempts == 1  # the attempt happened and is counted
 
 
 def test_quantized_adapter_delta_does_not_restore_or_repack_frozen_base(rollout_backend):
