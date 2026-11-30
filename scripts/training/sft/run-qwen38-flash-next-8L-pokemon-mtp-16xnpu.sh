@@ -550,7 +550,7 @@ fi
 # that gradient path, so only the vision tower and the PLE table are frozen here
 # by default.
 TRAINABLE_ARGS=(
-   --freeze-params-name-list visual ple.ple_embedding.weight
+   --freeze-params-name-list visual vision_model ple.ple_embedding.weight
 )
 if [ "${FREEZE_PLE:-0}" = "1" ]; then
    TRAINABLE_ARGS+=(
@@ -679,9 +679,9 @@ import sys
 job_env = json.loads(sys.argv[1] or "{}").get("env_vars") or {}
 defaults = {
     "QWEN38_MEGA_MOE": "1",
+    "RELAX_MEGA_MOE": "1",
     "QWEN38_HC_IMPL": "npu",
-    "QWEN38_QSA_GROUP": "1",
-    "QWEN38_QSA_INDEXER_IMPL": "auto",
+    "QSA_SPARSE_IMPL": "ascendc",
     "QWEN4_EXP_PLE_TABLE_IN_DCP": "1",
     "QWEN4_EXP_MTP_INPUT_MASK": "0",
 }
