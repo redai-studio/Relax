@@ -5,11 +5,10 @@ Subject: [PATCH] fix(npu): keep Relax runtime compatibility on Qwen3.8 SGLang
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
- python/sglang/srt/entrypoints/http_server.py          | 2 +-
- python/sglang/srt/utils/auth.py                       | 6 +++---
- python/sglang/srt/utils/device.py                     | 6 +++++-
- python/sglang/srt/utils/torch_memory_saver_adapter.py | 8 +++++---
- 4 files changed, 14 insertions(+), 8 deletions(-)
+ python/sglang/srt/entrypoints/http_server.py       |  2 +-
+ python/sglang/srt/utils/auth.py                    |  6 +++---
+ .../sglang/srt/utils/torch_memory_saver_adapter.py |  8 +++++---
+ 3 files changed, 9 insertions(+), 7 deletions(-)
 
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
 index 8c55e2a35a..f42850d91d 100644
@@ -43,25 +42,8 @@ index 937b27b662..c7f41e823c 100644
          if not _check_bearer_token(authorization_header, admin_api_key):
              return AuthDecision(allowed=False)
          return AuthDecision(allowed=True)
-diff --git a/python/sglang/srt/utils/device.py b/python/sglang/srt/utils/device.py
-index bb092f913d..e361505cd7 100644
---- a/python/sglang/srt/utils/device.py
-+++ b/python/sglang/srt/utils/device.py
-@@ -191,7 +191,11 @@ def is_npu() -> bool:
-     if not hasattr(torch, "npu"):
-         return False
- 
--    if not torch.npu.is_available():
-+    try:
-+        from relax.utils.device import is_npu_available
-+    except ImportError:
-+        is_npu_available = torch.npu.is_available()
-+    if not is_npu_available:
-         raise RuntimeError(
-             "torch_npu detected, but NPU device is not available or visible."
-         )
 diff --git a/python/sglang/srt/utils/torch_memory_saver_adapter.py b/python/sglang/srt/utils/torch_memory_saver_adapter.py
-index 613fd033b8..ca51773eab 100644
+index 613fd033b8..25ad3a3227 100644
 --- a/python/sglang/srt/utils/torch_memory_saver_adapter.py
 +++ b/python/sglang/srt/utils/torch_memory_saver_adapter.py
 @@ -64,7 +64,7 @@ class TorchMemorySaverAdapter(ABC):
@@ -84,7 +66,7 @@ index 613fd033b8..ca51773eab 100644
          if is_xpu():
              # Upstream gates pauseable graph capture on hook_mode="preload" while XPU
              # requires hook_mode="torch", so the two are mutually exclusive. Unreachable
-@@ -146,7 +148,7 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
+@@ -146,7 +152,7 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
          yield
  
      @contextmanager
