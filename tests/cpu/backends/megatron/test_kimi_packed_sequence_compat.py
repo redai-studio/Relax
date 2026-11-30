@@ -42,6 +42,16 @@ def test_kimi_packed_call_preserves_sequence_first_cp_layout(
     monkeypatch.setattr(parallel_state, "get_context_parallel_world_size", lambda: cp)
     monkeypatch.setattr(parallel_state, "get_context_parallel_rank", lambda: rank)
 
+    preprocess = modeling_kimi_k25_vl.preprocess_packed_seqs
+    packed_params = []
+
+    def capture_packing(*args, **kwargs):
+        result = preprocess(*args, **kwargs)
+        packed_params.append(result[1])
+        return result
+
+    monkeypatch.setattr(modeling_kimi_k25_vl, "preprocess_packed_seqs", capture_packing)
+
     # Run Bridge's actual forward and packing helper with a decoder that echoes
     # its input. This isolates the GPU decoder and preserves the SBH contract.
     model = modeling_kimi_k25_vl.KimiK25VLModel.__new__(modeling_kimi_k25_vl.KimiK25VLModel)
@@ -72,7 +82,7 @@ def test_kimi_packed_call_preserves_sequence_first_cp_layout(
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
     assert output.is_contiguous()
     assert output.shape[0] % tp == 0
-    _, params = modeling_kimi_k25_vl.preprocess_packed_seqs(inputs, mask)
+    [params] = packed_params
     assert params.qkv_format == "thd"
     assert params.cu_seqlens_q.tolist() == [0, padded_lengths[0], sum(padded_lengths)]
     assert params.cu_seqlens_kv.tolist() == params.cu_seqlens_q.tolist()

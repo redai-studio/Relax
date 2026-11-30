@@ -205,3 +205,48 @@ def test_bshd_routing_replay_interleaves_samples_in_local_sequence_order(replay_
     }
     fill(actor, [DataIterator(batch, micro_batch_size=2)], [1], batch)
     assert layer.entries[0][:, 0].tolist() == [10, 20, 11, 21, 12, 0, 13, 1]
+
+
+def test_hybrid_qwen_replay_uses_global_hf_block_columns(replay_method):
+    from relax.distributed.replay_manager.backend.megatron import bind_full_moe_batch, local_moe_routers
+
+    _, parallel, _ = replay_method
+    parallel.get_context_parallel_world_size = lambda: 1
+    parallel.get_context_parallel_rank = lambda: 0
+    parallel.get_tensor_model_parallel_world_size = lambda: 1
+    args = SimpleNamespace(
+        num_layers=8,
+        moe_router_topk=1,
+        num_experts=32,
+        qkv_format="thd",
+        allgather_cp=False,
+        sequence_parallel=False,
+        data_pad_size_multiplier=1,
+    )
+    # PP rank 1 of PP2/VPP2 has HF blocks 2, 3 in the first chunk and
+    # blocks 6, 7 in the next. Core assigns the routers global physical IDs.
+    models = []
+    stages = [(6, 8), (14, 16)]
+    expected_columns = [(2, 3), (6, 7)]
+    all_records = []
+    for physical_ids, columns in zip(stages, expected_columns, strict=True):
+        records = [_RecordedLayer(index) for index in columns]
+        all_records.extend(records)
+        modules = [
+            SimpleNamespace(layer_number=number, routing_replay=record)
+            for number, record in zip(physical_ids, records, strict=True)
+        ]
+        decoder = SimpleNamespace(config=SimpleNamespace(num_layers=16), layer_type_list=["G", "E", "*", "E"])
+        models.append(
+            SimpleNamespace(
+                module=SimpleNamespace(language_model=SimpleNamespace(decoder=decoder)),
+                modules=lambda modules=modules: iter(modules),
+            )
+        )
+    routes = torch.arange(16, dtype=torch.int32).reshape(2, 8)
+    bindings = list(local_moe_routers(models, args.num_layers))
+    bind_full_moe_batch(args, {"rollout_routed_experts": [routes]}, bindings, [torch.arange(3)])
+
+    for record, column in zip(all_records, (2, 3, 6, 7), strict=True):
+        [packed] = record.entries
+        torch.testing.assert_close(packed[:2, 0], routes[:, column])
