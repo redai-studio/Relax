@@ -4,9 +4,13 @@ Relax 训练吞吐量最大化实践指南。本文提到的所有参数均可�
 
 ---
 
-## Kimi K3 TFLOPS 与 MFU
+## 训练 TFLOPS 与 MFU
 
 `perf/actor_train_tflops` 估算每卡每秒的有效模型 FLOPs。`perf/mfu/actor_train` 再除以设备 BF16 dense 峰值（280G Blackwell 配置为 2250 TFLOPS），记录的是比例，0.4 表示 40%。时间分母是 actor 训练耗时，不是包含 rollout/save 的整轮耗时；训练内部的 optimizer 和 offload 耗时会降低该指标。
+
+当 `--lora-rank > 0` 时，Relax 跳过 actor 训练以及 actor/reference log-prob 前向的 TFLOPS 和 MFU 估算。模型配置缺少估算所需的 adapter 维度和参数实际可训练状态。耗时和 token 吞吐仍可正常查看。
+
+## Kimi K3 TFLOPS 与 MFU
 
 K3 分别计算 KDA 投影、卷积和状态递推；MLA 低秩/输出门投影及因果注意力；latent MoE 激活专家、router 和共享专家；词表输出；以及 MoonViT-V2 和 PatchMergerMLPV2。使用每条样本的实际长度和原始图片 `(T,H,W)` 网格：视觉编码器先对所有帧做注意力，再进行时间池化。沿不包含 CP 副本的 DP 组汇总样本元数据后，只除一次训练 GPU 数量。
 
@@ -14,7 +18,7 @@ K3 分别计算 KDA 投影、卷积和状态递推；MLA 低秩/输出门投影�
 
 这是主要矩阵计算的模型估算，不是实际 CUDA 指令计数。不计入 padding、重计算、通信、embedding 查表、AttnRes 归约、归一化及逐元素运算。KDA 每 token 计算三次状态 contraction（前向 FLOPs 为 6 × heads × head_dim²），不计入具体实现的 chunk/WY 开销。硬件 profiler 的统计口径与此不同。
 
-K3 使用 LoRA 或自定义 `--freeze-params-name-list` / `--only-train-params-name-list` 时，HF 配置无法独立确定 adapter 与参数的实际可训练状态，因此暂不报告 FLOPs/MFU，并打印一次说明；耗时和 token 吞吐继续保留。其他模型的估算口径不变。
+K3 使用自定义 `--freeze-params-name-list` 或 `--only-train-params-name-list` 参数掩码时，也会跳过 TFLOPS 和 MFU 估算，因为模型配置没有记录掩码应用后的参数可训练状态。
 
 ## 性能分析
 
