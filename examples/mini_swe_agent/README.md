@@ -62,6 +62,7 @@ source /local/path/mini-swe-agent-venv/bin/activate
 uv pip install \
   mini-swe-agent==2.4.1 \
   flask \
+  psutil \
   pyarrow \
   datasets \
   swebench==4.1.0 \

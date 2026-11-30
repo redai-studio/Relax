@@ -18,22 +18,13 @@ import sys
 import time
 from pathlib import Path
 
+import psutil
+
 
 def enable_subreaper() -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
-
-
-def process_parent_pid(pid: int) -> int:
-    try:
-        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-            if line.startswith("PPid:"):
-                return int(line.split()[1])
-    except OSError:
-        # The PID may disappear between listing /proc and reading its status.
-        pass
-    return 0
 
 
 def reap_exited_children(worker_pid: int) -> None:
@@ -55,7 +46,6 @@ def reap_exited_children(worker_pid: int) -> None:
 
 def reap_children(deadline: float) -> bool:
     """Terminate only our direct, adopted children and wait for ECHILD."""
-    parent_pid = os.getpid()
     while time.monotonic() < deadline:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
@@ -64,15 +54,10 @@ def reap_children(deadline: float) -> bool:
         if pid:
             continue
         # WNOHANG=0 means at least one child is still alive.
-        for entry in os.listdir("/proc"):
-            if not entry.isdecimal():
-                continue
-            child_pid = int(entry)
-            if process_parent_pid(child_pid) != parent_pid:
-                continue
+        for child in psutil.Process().children():
             try:
-                os.kill(child_pid, signal.SIGKILL)
-            except OSError:
+                child.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
         time.sleep(0.02)
     return False

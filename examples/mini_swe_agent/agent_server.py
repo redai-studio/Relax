@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
 import httpx
+import psutil
 import pyarrow.dataset as ds
 from flask import Flask, jsonify, request
 from litellm.exceptions import ContextWindowExceededError
@@ -35,7 +36,6 @@ from minisweagent.environments.singularity import SingularityEnvironment, Singul
 from minisweagent.exceptions import FormatError, Submitted
 from minisweagent.models.litellm_model import LitellmModel
 from minisweagent.utils.serialize import recursive_merge
-from session_process import process_parent_pid
 
 
 if TYPE_CHECKING:
@@ -83,11 +83,6 @@ _owned_child_pids: set[int] = set()
 _owned_lock = threading.Lock()
 
 
-def _register_child(pid: int) -> None:
-    with _owned_lock:
-        _owned_child_pids.add(pid)
-
-
 def _unregister_child(pid: int) -> None:
     with _owned_lock:
         _owned_child_pids.discard(pid)
@@ -109,8 +104,9 @@ def _tracked_run(
     orphan reaper never reaps it out from under us (see
     ``_owned_child_pids``)."""
     kwargs.setdefault("stdout", subprocess.PIPE)
-    proc = subprocess.Popen(cmd, **kwargs)
-    _register_child(proc.pid)
+    with _owned_lock:
+        proc = subprocess.Popen(cmd, **kwargs)
+        _owned_child_pids.add(proc.pid)
     try:
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
@@ -160,33 +156,21 @@ def _install_child_subreaper_and_reaper() -> None:
 def _reap_orphan_children() -> int:
     """Reap reparented (orphaned) descendants of this process.
 
-    Enumerates our children via ``/proc`` and ``waitpid``s only those NOT in
+    Enumerates our children with psutil and ``waitpid``s only those outside
     ``_owned_child_pids`` -- i.e. daemonized apptainer ``starter`` orphans that
     no ``_tracked_run`` is waiting on. This is deliberately NOT ``waitpid(-1)``:
     an indiscriminate reap steals a live subprocess's exit status (see
     ``_owned_child_pids``). Returns the number of children actually reaped.
     """
-    my_pid = os.getpid()
     reaped = 0
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return 0
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
+    for child in psutil.Process().children():
         with _owned_lock:
-            if pid in _owned_child_pids:
+            if child.pid in _owned_child_pids:
                 continue
-        if process_parent_pid(pid) != my_pid:
-            continue
-        try:
-            waited, _status = os.waitpid(pid, os.WNOHANG)
-        except ChildProcessError:
-            continue
-        except OSError:
-            continue
+            try:
+                waited, _status = os.waitpid(child.pid, os.WNOHANG)
+            except OSError:
+                continue
         if waited:
             reaped += 1
     return reaped
