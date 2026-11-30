@@ -319,8 +319,7 @@ def test_dead_worker_cleanup_retries_only_definitely_unaccepted_delete(monkeypat
     assert cleanup("http://router:30000", old["url"], state)
 
 
-@pytest.mark.parametrize("scaled_out", [False, True])
-def test_native_registration_attaches_actual_actor_identity(monkeypatch, sglang_engine_module, scaled_out):
+def test_native_registration_attaches_actual_actor_identity(monkeypatch, sglang_engine_module):
     requests = _RouterRequests()
     payloads = []
     monkeypatch.setattr(requests, "post", lambda url, json, timeout: payloads.append(json) or _Response(202))
@@ -329,7 +328,7 @@ def test_native_registration_attaches_actual_actor_identity(monkeypatch, sglang_
         sglang_engine_module.ray, "get_runtime_context", lambda: SimpleNamespace(get_actor_id=lambda: "A")
     )
     engine = _make_engine(sglang_engine_module)
-    engine._is_scaled_out = scaled_out
+    engine._is_scaled_out = True
     assert engine.register_to_router()
     assert payloads[0]["labels"] == {"relax_actor_id": "A"}
 

@@ -1135,7 +1135,9 @@ def bind_agentic_router(router_ip: str, router_port: int) -> None:
     import ray
 
     runtime = get_agentic_resident_pipeline().runtime_domain
-    _run_on_resident_async_loop(runtime.bind_router(router_ip, router_port, ray.get_runtime_context().current_actor))
+    context = ray.get_runtime_context() if ray.is_initialized() else None
+    manager = context.current_actor if context is not None and context.get_actor_id() is not None else None
+    _run_on_resident_async_loop(runtime.bind_router(router_ip, router_port, manager))
 
 
 def bind_agentic_lora_runtime(handle: Any) -> None:

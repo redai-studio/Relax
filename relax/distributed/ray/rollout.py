@@ -1897,7 +1897,7 @@ class RolloutManager(ReloadableMixin):
     def get_status(self):
         return self.status
 
-    async def agentic_worker_exit_status(self, router_url: str, worker_url: str) -> dict[str, bool] | None:
+    async def agentic_worker_exit_status(self, router_url: str, worker_url: str) -> dict[str | None, bool] | None:
         """Map current actor IDs to confirmed process exit.
 
         None means ownership is unknown.
@@ -1924,19 +1924,29 @@ class RolloutManager(ReloadableMixin):
                         owners.append((group, slot, record, engine))
             return owners if self.server is server else None
 
+        def unconfirmed(
+            current: list[tuple[EngineGroup, int, _EngineInitRecord, ActorHandle]],
+        ) -> dict[str | None, bool]:
+            # An external engine's Ray proxy does not serve its HTTP requests.
+            return {
+                None if group.is_scaled_out and group.pg is None else engine._actor_id.hex(): False
+                for group, _, _, engine in current
+            }
+
         owners = matching_owners()
         if owners is None:
             return None
         if len(owners) != 1:
-            return {engine._actor_id.hex(): False for _, _, _, engine in owners}
+            return unconfirmed(owners)
         group, slot, record, engine = owners[0]
         actor = engine._actor_id.hex()
         if (
-            group.nodes_per_engine != 1
+            (group.is_scaled_out and group.pg is None)
+            or group.nodes_per_engine != 1
             or group.worker_type != "regular"
             or (record.router_cleanup is not None and record.router_cleanup.actor_id != actor)
         ):
-            return {actor: False}
+            return unconfirmed(owners)
         exited = await asyncio.wait_for(engine.generation_server_has_exited.remote(worker_url), timeout=0.5)
         current = matching_owners()
         if current is None:
@@ -1944,7 +1954,7 @@ class RolloutManager(ReloadableMixin):
         if group.engine_init_records.get(slot) is not record or any(
             owner is not engine or owner_record is not record for _, _, owner_record, owner in current
         ):
-            return {owner._actor_id.hex(): False for _, _, _, owner in current} if current else None
+            return unconfirmed(current) if current else None
         return None if exited is None else {actor: exited}
 
     @ray.method(concurrency_group="recover_rollout_engines")
@@ -2845,7 +2855,8 @@ class RolloutManager(ReloadableMixin):
             request.update_status(ScaleOutStatus.FAILED, f"Model '{request.model_name}' not found")
             return
 
-        new_pairs: list[tuple[Any, _EngineInitRecord]] = []
+        new_pairs: list[tuple[Any, ray.ObjectRef]] = []
+        external_urls: dict[ray.ObjectRef, str] = {}
         failed_engine_actors = []
         failure_reasons: list[ScaleOutFailure] = []
         try:
@@ -2898,9 +2909,8 @@ class RolloutManager(ReloadableMixin):
                         skip_router_registration=True,
                     )
                     await asyncio.wait_for(init_handle, timeout=per_engine_timeout)
-                    new_pairs.append(
-                        (engine, _EngineInitRecord(init_handle, router_url=f"http://{_wrap_ipv6(host)}:{port}"))
-                    )
+                    new_pairs.append((engine, init_handle))
+                    external_urls[init_handle] = f"http://{_wrap_ipv6(host)}:{port}"
                 except Exception as e:
                     request.failed_engines.append(f"engine_{i}")
                     failed_engine_actors.append(engine)
@@ -2954,6 +2964,7 @@ class RolloutManager(ReloadableMixin):
                 request=request,
                 srv=srv,
                 engine_init_pairs=new_pairs,
+                external_urls=external_urls,
                 rank_offset=total_engines,
                 router_ip=router_ip,
                 router_port=router_port,
@@ -2998,7 +3009,8 @@ class RolloutManager(ReloadableMixin):
         srv: RolloutServer,
         engines: list | None = None,
         *,
-        engine_init_pairs: list[tuple[Any, _EngineInitRecord]] | None = None,
+        engine_init_pairs: list[tuple[Any, ray.ObjectRef]] | None = None,
+        external_urls: dict[ray.ObjectRef, str] | None = None,
         engine_group: EngineGroup | None = None,
         rank_offset: int = 0,
         router_ip: str | None = None,
@@ -3017,7 +3029,8 @@ class RolloutManager(ReloadableMixin):
             request: The scale-out request.
             srv: The target RolloutServer.
             engines: List of engine actors (already started/connected).
-            engine_init_pairs: Successful actor and init-record pairs for external mode.
+            engine_init_pairs: Successful actor/init-ref pairs (for external mode).
+            external_urls: Canonical endpoints of the same successful init refs.
             engine_group: Pre-created EngineGroup (for ray_native mode). If None, creates one.
             rank_offset: Rank offset for new engines (used when creating EngineGroup).
             router_ip: Router IP address.
@@ -3104,7 +3117,10 @@ class RolloutManager(ReloadableMixin):
                 pg=None,  # External mode doesn't need placement group
                 is_policy_engine=srv is self.server,
                 all_engines=engines,
-                engine_init_records={i: record for i, (_, record) in enumerate(engine_init_pairs or [])},
+                engine_init_records={
+                    i: _EngineInitRecord(ref, router_url=(external_urls or {}).get(ref))
+                    for i, (_, ref) in enumerate(engine_init_pairs or [])
+                },
                 num_gpus_per_engine=self.args.rollout_num_gpus_per_engine,
                 num_new_engines=len(engines),
                 worker_type="regular",

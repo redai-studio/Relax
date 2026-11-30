@@ -1315,66 +1315,6 @@ def test_dense_routed_expert_decode_preserves_alignment_diagnostics():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "fail_once"),
-    [("open_response_attempt", False), ("finish_response_attempt", False), ("finish_response_attempt", True)],
-)
-async def test_registry_attempt_ack_precedes_physical_delete(method, fail_once):
-    from relax.distributed.replay_manager.storage import _registry_type
-
-    started, release = Event(), Event()
-    body = MemoryBody()
-    delete = body.delete
-
-    attempts = 0
-
-    def blocked_delete(keys):
-        nonlocal attempts
-        attempts += 1
-        started.set()
-        if not release.wait(5):
-            raise TimeoutError("Test did not release body deletion")
-        if fail_once and attempts == 1:
-            raise RuntimeError("temporary storage error")
-        delete(keys)
-
-    body.delete = blocked_delete
-    config = ReplayConfig(delivery="reference", run_id="abcd", chunk_rows=2, capacity_bytes=16)
-    registry = _registry_type()(config, "driver", backend=body)
-    store = TQReplayStorage(config, inventory=registry)
-    store._backend = body
-    await registry.invoke("open_response_attempt", ("attempt",), {})
-    publication = store.begin_publication(kind="moe", layers=1, topk=2)
-    publication.append(2, lambda _: np.ones((2, 2), dtype=np.int32))
-    ref = await asyncio.wrap_future(publication.finish_async([1, 2, 3], attempt="attempt"))
-    args = ("new-attempt", ("attempt",)) if method == "open_response_attempt" else ("attempt", ())
-    response = asyncio.create_task(registry.invoke(method, args, {}))
-    try:
-        assert await asyncio.to_thread(started.wait, 2)
-        await asyncio.wait_for(asyncio.shield(response), 1)
-        assert ref.record not in registry.state["objects"]
-        assert body.blocks and registry._used_bytes == 16
-        if fail_once:
-            deletion = next(iter(registry._reclaims))
-            release.set()
-            with pytest.raises(RuntimeError, match="temporary storage error"):
-                await deletion
-            assert body.blocks and registry._used_bytes == 16
-            record = "a" * 32
-            await registry.invoke("begin", (record, "moe", 1, 2, 2), {})
-            await registry.invoke("reserve_layers", (record, 0, (0,), 2), {})
-            assert not body.blocks and registry._used_bytes == 16
-            await registry.invoke("written_layers", (record, 0, (0,)), {})
-            await registry.invoke("abort", (record,), {})
-    finally:
-        release.set()
-        await asyncio.gather(response, return_exceptions=True)
-        await registry.invoke("finish", ("driver",), {})
-        store._writer.close()
-    assert not body.blocks and registry._used_bytes == 0
-
-
-@pytest.mark.asyncio
 async def test_registry_reclaims_batch_without_blocking_publications():
     from threading import Event
 

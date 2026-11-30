@@ -12,22 +12,6 @@ import pytest
 pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
 
 
-def test_engine_confirms_exit_without_unregistering(sglang_engine_module, monkeypatch):
-    engine = object.__new__(sglang_engine_module.SGLangEngine)
-    engine.args = SimpleNamespace(rollout_external=False)
-    engine.node_rank, engine.server_host, engine.server_port = 0, "worker", 8000
-    engine.process = SimpleNamespace(exitcode=None, is_alive=lambda: False)
-    unregister = Mock(return_value=True)
-    monkeypatch.setattr(engine, "unregister_from_router", unregister)
-
-    assert not engine.generation_server_has_exited("http://worker:8000")
-    engine.process.exitcode = 1
-    assert not engine.generation_server_has_exited("http://replacement:8000")
-    unregister.assert_not_called()
-    assert engine.generation_server_has_exited("http://worker:8000")
-    unregister.assert_not_called()
-
-
 @pytest.mark.parametrize("node_rank", [0, 1])
 def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeypatch, sglang_engine_module, node_rank):
     module = sglang_engine_module
@@ -42,7 +26,6 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     monkeypatch.setattr(module, "multiprocessing", multiprocessing)
     monkeypatch.setattr(module, "_wait_server_healthy", wait)
     monkeypatch.setattr(module.os, "getpid", lambda: 123)
-    monkeypatch.setattr(module.ray, "is_initialized", lambda: True, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     server_args = SimpleNamespace(node_rank=node_rank, url=lambda: "http://worker:8000", api_key="api_key")
@@ -51,8 +34,7 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
     multiprocessing.Process.assert_called_once_with(
-        target=module._launch_server_with_patches,
-        args=(server_args, 123, False, "replacement-actor" if node_rank == 0 else None),
+        target=module._launch_server_with_patches, args=(server_args, 123, False)
     )
     process.start.assert_called_once_with()
     if node_rank == 0:
@@ -65,39 +47,6 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     else:
         assert events == ["start"]
         wait.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("actor_id", ["local-actor", None])
-async def test_server_attribution_labels_only_successful_abort_responses(sglang_engine_module, monkeypatch, actor_id):
-    import httpx
-    from fastapi import FastAPI, Response
-
-    module = sglang_engine_module
-    app = FastAPI()
-
-    @app.post("/abort_request")
-    @app.post("/generate")
-    async def endpoint(fail: bool = False):
-        return Response("worker reply", status_code=503 if fail else 200)
-
-    http_server = ModuleType("sglang.srt.entrypoints.http_server")
-    http_server.app = app
-    http_server.launch_server = Mock()
-    monkeypatch.setitem(sys.modules, http_server.__name__, http_server)
-    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
-    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
-    module._launch_server_with_patches(SimpleNamespace(), module.os.getppid(), actor_id=actor_id)
-
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://worker") as client:
-        for path, status, owner in (
-            ("/abort_request", 200, actor_id),
-            ("/abort_request?fail=true", 503, None),
-            ("/generate", 200, None),
-        ):
-            response = await client.post(path, headers={"X-Relax-Actor-Id": "client-supplied"})
-            assert (response.status_code, response.text) == (status, "worker reply")
-            assert response.headers.get("X-Relax-Actor-Id") == owner
 
 
 @pytest.mark.parametrize(

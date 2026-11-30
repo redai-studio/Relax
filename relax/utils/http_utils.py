@@ -283,7 +283,7 @@ async def _post(
     headers=None,
     fail_fast_no_workers=False,
     *,
-    on_connect_error: Callable[[], Awaitable[bool]] | None = None,
+    recover: Callable[[Exception], Awaitable[bool]] | None = None,
     send_request: Callable[..., Awaitable[httpx.Response]] | None = None,
 ):
     send = send_request or client.post
@@ -326,14 +326,14 @@ async def _post(
                 logger.info(f"Max retries ({max_retries}) reached, failing... (url={url})")
                 raise e
             retry_at = time.monotonic() + 1
-            if on_connect_error is not None and isinstance(e, httpx.ConnectError):
+            if recover is not None:
                 # Fit the owner check into the existing backoff. A slow check
                 # must not postpone the next attempt to a live worker.
                 try:
-                    if await asyncio.wait_for(on_connect_error(), timeout=1):
+                    if await asyncio.wait_for(recover(e), timeout=1):
                         return None
                 except Exception:
-                    logger.debug("Connection recovery failed for %s", url, exc_info=True)
+                    logger.debug("POST recovery check failed for %s", url, exc_info=True)
             await asyncio.sleep(max(0.0, retry_at - time.monotonic()))
             continue
         finally:

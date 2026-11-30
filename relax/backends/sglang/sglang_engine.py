@@ -375,7 +375,7 @@ def _label_abort_response(app: Any, actor_id: str) -> None:
 
     async def abort_with_owner(scope: Scope, receive: Receive, send: Send) -> None:
         async def send_with_owner(message: Message) -> None:
-            if message["type"] == "http.response.start" and message["status"] == 200:
+            if message["type"] == "http.response.start":
                 MutableHeaders(scope=message)["X-Relax-Actor-Id"] = actor_id
             await send(message)
 
@@ -450,7 +450,9 @@ def _resolve_external_model_arch(package_name):
     return None
 
 
-def launch_server_process(server_args: ServerArgs, *, reference_publication: bool = False) -> multiprocessing.Process:
+def launch_server_process(
+    server_args: ServerArgs, *, reference_publication: bool = False, actor_id: str | None = None
+) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
     # Each SGLang patch is controlled by its own env flag and applied
@@ -465,12 +467,10 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
         f"routing_replay={optimize}, per_pos_token_ids={per_pos}"
     )
 
-    actor_id = (
-        ray.get_runtime_context().get_actor_id() if server_args.node_rank == 0 and ray.is_initialized() else None
-    )
-    p = multiprocessing.Process(
-        target=_launch_server_with_patches, args=(server_args, os.getpid(), reference_publication, actor_id)
-    )
+    target = _launch_server_with_patches
+    if actor_id is not None:
+        target = functools.partial(target, actor_id=actor_id)
+    p = multiprocessing.Process(target=target, args=(server_args, os.getpid(), reference_publication))
     p.start()
 
     if server_args.node_rank != 0:
@@ -800,7 +800,10 @@ class SGLangEngine(RayActor):
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        self.process = launch_server_process(server_args, reference_publication=reference_publication)
+        launch_options: dict[str, Any] = {"reference_publication": reference_publication}
+        if self.node_rank == 0 and getattr(self.args, "use_agentic_rollout", False):
+            launch_options["actor_id"] = ray.get_runtime_context().get_actor_id()
+        self.process = launch_server_process(server_args, **launch_options)
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
@@ -1328,7 +1331,9 @@ class SGLangEngine(RayActor):
                 "url": worker_url,
                 "worker_type": self.worker_type,
             }
-            if parse(sglang_router.__version__) >= parse("0.3.0"):
+            if (
+                required or getattr(self, "_is_scaled_out", False) or getattr(self.args, "use_agentic_rollout", False)
+            ) and parse(sglang_router.__version__) >= parse("0.3.0"):
                 actor_id = ray.get_runtime_context().get_actor_id()
                 if actor_id is not None:
                     payload["labels"] = {"relax_actor_id": actor_id}

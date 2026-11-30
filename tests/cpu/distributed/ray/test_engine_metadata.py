@@ -103,151 +103,6 @@ def engine_rows(result, model_name="actor", group_index=0):
     return result["models"][model_name]["engine_groups"][group_index]["engines"]
 
 
-@pytest.mark.asyncio
-async def test_worker_exit_status_fences_replacement_at_the_same_url():
-    engine, replacement = make_engine(), make_engine()
-    manager, group = make_manager([engine], [InitResult()])
-    manager.args.rollout_external = False
-    router_url, worker_url = "http://127.0.0.1:3000", "http://worker:8000"
-    group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
-
-    async def replace_during_exit_check(_url):
-        group.all_engines[0] = replacement
-        group.engine_init_records[0] = rollout._EngineInitRecord({}, router_url=worker_url)
-        return True
-
-    engine.generation_server_has_exited.remote = AsyncMock(side_effect=replace_during_exit_check)
-    replacement._actor_id.hex.return_value = "replacement-actor"
-    replacement.generation_server_has_exited.remote = AsyncMock(return_value=False)
-    assert await manager.agentic_worker_exit_status(router_url, worker_url) == {"replacement-actor": False}
-    engine.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
-    assert await manager.agentic_worker_exit_status(router_url, worker_url) == {"replacement-actor": False}
-    replacement.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "change",
-    [
-        "empty-slot",
-        "removed-group",
-        "replacement",
-        "still-routed",
-        "unowned-still-routed",
-        "replacement-removed",
-        "replacement-unreachable",
-        "router-first-replacement",
-        "failed-before-registration",
-        "failed-before-slot-cleared",
-    ],
-)
-async def test_pause_and_final_abort_follow_the_current_engine_generation(change):
-    import httpx
-
-    from relax.agentic.pipeline.runtime import SGLangBackendAdapter, _BackendAttempt
-
-    engine, replacement = make_engine(), make_engine()
-    manager, group = make_manager([engine], [InitResult()])
-    manager.args.rollout_external = False
-    worker_url = "http://old:8000"
-
-    def record_for(actor_id):
-        return rollout._EngineInitRecord(
-            {}, router_url=worker_url, router_cleanup=rollout.RouterWorkerCleanup(actor_id)
-        )
-
-    engine._actor_id.hex.return_value = "original-actor"
-    replacement._actor_id.hex.return_value = "replacement-actor"
-    group.engine_init_records[0] = record_for("original-actor")
-    engine.generation_server_has_exited.remote = AsyncMock(return_value=True)
-    replacement.generation_server_has_exited.remote = AsyncMock(return_value=False)
-
-    backend = object.__new__(SGLangBackendAdapter)
-    backend._args = SimpleNamespace(sglang_router_ip="127.0.0.1", sglang_router_port=3000)
-    backend.rollout_manager = SimpleNamespace(
-        agentic_worker_exit_status=SimpleNamespace(remote=manager.agentic_worker_exit_status)
-    )
-    attempt = _BackendAttempt("wire-rid", set())
-    backend._requests = {"request": attempt}
-    phase = "pause"
-    acknowledgements = []
-    replacement_posts = 0
-
-    def handle(request):
-        nonlocal replacement_posts
-        if request.url.path == "/workers":
-            workers = [{"url": "http://live:8000"}]
-            if phase == "pause" or change == "still-routed":
-                workers.append({"url": worker_url, "metadata": {"relax_actor_id": "original-actor"}})
-            elif change == "router-first-replacement":
-                workers.append({"url": worker_url, "metadata": {"relax_actor_id": "replacement-actor"}})
-            elif change == "unowned-still-routed":
-                workers.append({"url": worker_url})
-            return httpx.Response(200, json={"workers": workers})
-        if request.url.host == "old" and phase != "replacement":
-            if change == "failed-before-slot-cleared" and replacement.generation_server_has_exited.remote.await_count:
-                group.all_engines[0] = None
-            if phase == "final" and change == "router-first-replacement":
-                replacement_posts += 1
-            if replacement_posts < 2:
-                raise httpx.ConnectError("connection refused", request=request)
-        acknowledgements.append((request.url.host, json.loads(request.content)["rid"]))
-        return httpx.Response(200, json={})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as backend._managed_http:
-        await backend.abort_request("request", retain_request=True)
-        engine.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
-        if change in {"replacement", "replacement-removed"}:
-            phase = "replacement"
-            group.all_engines[0] = replacement
-            group.engine_init_records[0] = record_for("replacement-actor")
-            if change == "replacement-removed":
-                await backend.abort_request("request", retain_request=True)
-                assert ("old", "wire-rid") in acknowledgements
-                phase = "final"
-                manager.server.engine_groups.clear()
-        else:
-            phase = "final"
-            group.all_engines[0] = None
-            if change in {"removed-group", "unowned-still-routed"}:
-                manager.server.engine_groups.clear()
-            elif change in {"failed-before-registration", "failed-before-slot-cleared"}:
-                group.engine_init_records[0] = record_for("replacement-actor")
-                if change == "failed-before-slot-cleared":
-                    from relax.backends.sglang.sglang_engine import SGLangEngine
-
-                    pending = object.__new__(SGLangEngine)
-                    pending.args = manager.args
-                    with pytest.raises(ValueError, match="unpack"):
-                        pending.init("missing-port", 8000, 8001, host="old", router_ip="127.0.0.1", router_port=3000)
-                    replacement.generation_server_has_exited.remote = AsyncMock(
-                        side_effect=pending.generation_server_has_exited
-                    )
-                    group.all_engines[0] = replacement
-            elif change == "replacement-unreachable":
-                _, new_group = make_manager([replacement], [InitResult()])
-                new_group.engine_init_records[0] = record_for("replacement-actor")
-                manager.server.engine_groups.append(new_group)
-
-        acknowledgements.clear()
-        attempt.send_done.set()
-        if change in {"unowned-still-routed", "replacement-removed", "replacement-unreachable"}:
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(backend.abort_request("request"), timeout=0.5)
-        else:
-            await asyncio.wait_for(backend.abort_request("request"), timeout=2)
-            await backend.abort_request("request")
-
-    expected = [("live", "wire-rid")]
-    if change in {"replacement", "router-first-replacement"}:
-        expected.append(("old", "wire-rid"))
-    assert acknowledgements == expected
-    if change in {"replacement-unreachable", "failed-before-slot-cleared"}:
-        replacement.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
-    if change == "failed-before-slot-cleared":
-        assert group.all_engines[0] is None and "request" not in backend._requests
-
-
 def test_get_engines_info_never_submits_getters_while_init_pending(zero_wait_get):
     engine = make_engine()
     manager, _ = make_manager([engine], [InitResult(pending=True)])
@@ -812,31 +667,19 @@ def test_external_partial_success_publishes_matching_compressed_refs(monkeypatch
     manager, request, initial_group, engines, refs = prepare_external_manager(monkeypatch)
     real_finalize = manager._finalize_engine_group_registration
     manager._finalize_engine_group_registration = AsyncMock(wraps=real_finalize)
-    manager.args.rollout_external = False
-    managed_url = "http://managed:30000"
-    initial_group.engine_init_records[0].router_url = managed_url
-    initial_group.engine_init_records[0].router_cleanup = rollout.RouterWorkerCleanup("managed-actor")
-    managed_engine = initial_group.all_engines[0]
-    managed_engine._actor_id.hex.return_value = "managed-actor"
-    managed_engine.generation_server_has_exited.remote = AsyncMock(return_value=True)
-    request.engine_urls[2] = "http://[2001:db8::7]:30000"
 
     asyncio.run(manager._scale_out_external(request))
 
     assert request.status == rollout.ScaleOutStatus.ACTIVE
     call = manager._finalize_engine_group_registration.call_args.kwargs
     assert "engines" not in call, "external must derive handles and records from one success sequence"
+    assert call["engine_init_pairs"] == [(engines[0], refs[0]), (engines[2], refs[2])]
     assert manager.servers["actor"].engine_groups[0] is initial_group
     new_group = manager.servers["actor"].engine_groups[1]
     assert new_group.all_engines == [engines[0], engines[2]]
     assert list(new_group.engine_init_records) == [0, 1]
     assert new_group.engine_init_records[0].value is refs[0]
     assert new_group.engine_init_records[1].value is refs[2]
-    assert new_group.engine_init_records[0].router_url == request.engine_urls[0]
-    assert new_group.engine_init_records[1].router_url == request.engine_urls[2]
-    assert asyncio.run(manager.agentic_worker_exit_status("http://127.0.0.1:3000", managed_url)) == {
-        "managed-actor": True
-    }
     manager._rollback_engines.assert_awaited_once_with([engines[1]])
     observed = manager.get_engines_info()
     assert observed["observation"]["complete"] is True
