@@ -12,6 +12,7 @@ from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.model_assets import iter_model_assets, load_model_assets
 from relax.utils.training.gemma4_flops import estimate_gemma4_flops
+from relax.utils.training.glm53_flops import estimate_glm53_flops
 from relax.utils.training.kimi_k3_flops import estimate_kimi_k3_flops
 from relax.utils.training.qwen38_flops import _estimate_qwen38_flops
 
@@ -525,6 +526,8 @@ _ESTIMATE_FUNC = {
     "gemma4_text": estimate_gemma4_flops,
     "kimi_k3": estimate_kimi_k3_flops,
     "kimi_k31": estimate_kimi_k3_flops,
+    "glm5_next": estimate_glm53_flops,
+    "glm5_next_text": estimate_glm53_flops,
     # Dense transformers (SwiGLU + GQA)
     "qwen2": _estimate_qwen2_flops,
     "qwen3": _estimate_qwen2_flops,

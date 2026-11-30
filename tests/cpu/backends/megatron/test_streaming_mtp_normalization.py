@@ -106,6 +106,7 @@ def _train_loop(monkeypatch, step, *, enable_mtp=True, per_token=False):
         "torch": torch,
         "Timer": Timer,
         "get_args": lambda: args,
+        "is_lora_enabled": lambda _: False,
         "get_model_config": lambda _: SimpleNamespace(),
         "DataIterator": type("UnusedDataIterator", (), {}),
         "DDP": type("UnusedDDP", (), {}),

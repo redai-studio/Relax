@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""CPU coverage of PEFT and native DeepSeek V4.1 LoRA checkpoint merges."""
+"""CPU coverage of PEFT (including FP8 bases) and native DeepSeek V4.1 LoRA merges."""
 
 from __future__ import annotations
 
@@ -87,18 +87,24 @@ class TestResolveBaseKeys:
             merge_lora._resolve_base_keys({"model.layers.0.self_attn.q_proj": {}}, {"model.embed_tokens.weight"})
 
 
-@pytest.mark.parametrize("dry_run", [False, True])
-def test_merge_rejects_scaled_fp8_target_before_writing(tmp_path, monkeypatch, dry_run):
-    from safetensors.torch import save_file
+@pytest.mark.parametrize(
+    ("quantized_target", "dry_run"), [(True, False), (True, True), (False, False)]
+)
+def test_merge_checks_quantization_for_peft_targets(tmp_path, monkeypatch, quantized_target, dry_run):
+    from safetensors.torch import load_file, save_file
 
-    key = "model.language_model.layers.0.mlp.experts.down_proj"
+    expert = "model.language_model.layers.0.mlp.experts.down_proj"
+    attention = "model.language_model.layers.0.self_attn.q_proj.weight"
+    key = expert if quantized_target else attention.removesuffix(".weight")
     base, adapter, output = (tmp_path / name for name in ("base", "adapter", "merged"))
     base.mkdir()
     adapter.mkdir()
-    save_file(
-        {key: torch.ones(2, 2).to(torch.float8_e4m3fn), key + "_scale_inv": torch.tensor([2.0])},
-        base / "model.safetensors",
-    )
+    weights = {
+        expert: torch.ones(2, 2).to(torch.float8_e4m3fn),
+        expert + "_scale_inv": torch.tensor([2.0]),
+        attention: torch.ones(2, 2, dtype=torch.bfloat16),
+    }
+    save_file(weights, base / "model.safetensors")
     (adapter / "adapter_config.json").write_text(json.dumps({"r": 1, "lora_alpha": 1}))
     save_file(
         {key + ".lora_A.weight": torch.ones(1, 2), key + ".lora_B.weight": torch.ones(2, 1)},
@@ -106,9 +112,16 @@ def test_merge_rejects_scaled_fp8_target_before_writing(tmp_path, monkeypatch, d
     )
     argv = ["merge", "--base-hf-dir", str(base), "--adapter-dir", str(adapter), "--output-dir", str(output)]
     monkeypatch.setattr(sys, "argv", argv + (["--dry-run"] if dry_run else []))
-    with pytest.raises(ValueError, match="unquantized"):
+    if quantized_target:
+        with pytest.raises(ValueError, match="unquantized"):
+            merge_lora.main()
+        assert not output.exists()
+    else:
         merge_lora.main()
-    assert not output.exists()
+        merged = load_file(output / "model.safetensors")
+        torch.testing.assert_close(merged[expert].view(torch.uint8), weights[expert].view(torch.uint8))
+        torch.testing.assert_close(merged[expert + "_scale_inv"], weights[expert + "_scale_inv"])
+        torch.testing.assert_close(merged[attention], torch.full((2, 2), 2, dtype=torch.bfloat16))
 
 
 class TestMergeShard:
@@ -387,3 +400,96 @@ def test_native_v41_lora_rejects_invalid_saved_weights(tmp_path, monkeypatch, v4
     with pytest.raises(ValueError, match=error):
         _run_native_merge(monkeypatch, base, iteration, output)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("layout", ["single", "sharded", "fp8", "fp8_zero", "fp8_zero_bad_shape"])
+def test_peft_cli_merges_real_shards_and_preserves_auxiliary_files(tmp_path, monkeypatch, layout):
+    """Exercise the shared writer, absent from the existing arithmetic tests.
+
+    Tiny CPU safetensors cover the old PEFT CLI and cross-shard FP8 scales; no
+    model, GPU, subprocess or distributed process is required.
+    """
+    from safetensors.torch import load_file, save_file
+
+    base, adapter, output = (tmp_path / name for name in ("base", "adapter", "output"))
+    base.mkdir()
+    adapter.mkdir()
+    weight = torch.tensor([[0.5, -0.25], [0.75, 1.0]], dtype=torch.bfloat16)
+    untouched = torch.tensor([0.125, 0.375], dtype=torch.float32)
+    a, b = torch.tensor([[0.2, -0.3]]), torch.tensor([[0.4], [-0.5]])
+    config = {"model_type": "test_vlm", "vision_config": {"hidden_size": 2}}
+    tensors = {"w.weight": weight, "vision.weight": untouched}
+    if layout.startswith("fp8"):
+        config["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+        tensors["w.weight"] = weight.to(torch.float8_e4m3fn)
+        tensors["w.weight_scale_inv"] = torch.tensor([[0.173]])
+        weight = (tensors["w.weight"].float() * 0.173).bfloat16()
+    if layout.startswith("fp8_zero"):
+        b.zero_()
+        if layout == "fp8_zero_bad_shape":
+            a = a[:, :1]
+    if layout == "single":
+        groups = {"model.safetensors": tensors}
+    else:
+        groups = {
+            "model-1.safetensors": {"w.weight": tensors["w.weight"]},
+            "model-2.safetensors": {k: v for k, v in tensors.items() if k != "w.weight"},
+        }
+        index = {"weight_map": {key: name for name, values in groups.items() for key in values}}
+        (base / "model.safetensors.index.json").write_text(json.dumps(index))
+    for name, values in groups.items():
+        save_file(values, base / name)
+    (base / "config.json").write_text(json.dumps(config))
+    (base / "tokenizer_config.json").write_text('{"chat_template": "keep exactly"}')
+    (adapter / "adapter_config.json").write_text('{"r": 1, "lora_alpha": 2}')
+    save_file({"w.lora_A.weight": a, "w.lora_B.weight": b}, adapter / "adapter_model.safetensors")
+    before = {p.name: p.read_bytes() for p in base.iterdir()}
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "merge",
+            "--base-hf-dir",
+            str(base),
+            "--adapter-dir",
+            str(adapter),
+            "--output-dir",
+            str(output),
+            "--cpu-threads",
+            "1",
+        ],
+    )
+    if layout.startswith("fp8_zero"):
+        monkeypatch.setattr("sys.argv", [*sys.argv, "--preserve-base-dtypes"])
+    if layout == "fp8_zero_bad_shape":
+        with pytest.raises(ValueError, match="LoRA shape mismatch"):
+            merge_lora.main()
+        assert not list(output.glob("*.safetensors"))
+        return
+
+    merge_lora.main()
+    if (output / "model.safetensors.index.json").exists():
+        output_map = json.loads((output / "model.safetensors.index.json").read_text())["weight_map"]
+    else:
+        output_map = dict.fromkeys(tensors, "model.safetensors")
+    actual = load_file(output / output_map["w.weight"])["w.weight"]
+    if layout == "fp8_zero":
+        for key in ("w.weight", "w.weight_scale_inv"):
+            saved = load_file(output / output_map[key])[key]
+            assert saved.dtype == tensors[key].dtype
+            assert saved.view(torch.uint8).equal(tensors[key].view(torch.uint8))
+        return
+    torch.testing.assert_close(actual, (weight.float() + 2 * (b @ a)).bfloat16(), rtol=0, atol=0)
+    torch.testing.assert_close(load_file(output / output_map["vision.weight"])["vision.weight"], untouched)
+    assert json.loads((output / "config.json").read_text())["vision_config"] == config["vision_config"]
+    assert (output / "tokenizer_config.json").read_bytes() == before["tokenizer_config.json"]
+    assert {p.name: p.read_bytes() for p in base.iterdir()} == before
+    if layout == "fp8":
+        assert "quantization_config" not in json.loads((output / "config.json").read_text())
+        assert "w.weight_scale_inv" not in output_map
+    else:
+        assert (output / "config.json").read_bytes() == before["config.json"]
+        if layout == "sharded":
+            assert (output / "model-2.safetensors").read_bytes() == before["model-2.safetensors"]
+    dry_output = tmp_path / "dry-output"
+    assert merge_lora.merge(base, dry_output, adapter_dir=adapter, dry_run=True)["dry_run"]
+    assert not dry_output.exists()
