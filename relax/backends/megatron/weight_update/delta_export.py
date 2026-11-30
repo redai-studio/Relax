@@ -158,6 +158,8 @@ class ShardDeltaExporter:
         self.snapshot_budget_bytes = snapshot_budget_bytes
         self._acknowledged: dict[str, torch.Tensor] = {}
         self._pending: dict[str, torch.Tensor] | None = None
+        self._ack_frozen: dict[str, tuple] = {}
+        self._pending_frozen: dict[str, tuple] = {}
         self._live_inputs: CudaShardInputs | None = None
         self._backup: CudaShardBackup | None = None
         self._live_read_done: torch.cuda.Event | None = None
@@ -305,6 +307,31 @@ class ShardDeltaExporter:
 
         warm_pool = warm_spare = None
         try:
+            frozen = {}
+            frozen_changed = False
+            shards = None
+            host_sources = getattr(self.sharded.iterator, "host_ple_sources", {})
+            if host_sources and not self.native_layout:
+                error = None
+                try:
+                    shards = weights_getter()
+                    frozen = self.sharded.iterator.frozen_ple_inputs(shards)
+                except Exception as exc:
+                    error = exc
+                agree(error)
+                # A PP non-owner has no local entry. If *any* owner cannot prove its
+                # selected input is the frozen buffer, keep the normal snapshot/scan.
+                states = [None] * world
+                dist.all_gather_object(
+                    states, (frozen is not None, bool(self._ack_frozen), frozen != self._ack_frozen), group=group
+                )
+                eligible = all(ok for ok, _, _ in states)
+                frozen_changed = any((changed if eligible else had_frozen) for _, had_frozen, changed in states)
+                if not eligible:
+                    frozen = {}
+                self.sharded.frozen_rows = set(host_sources.values()) if eligible else set()
+                if frozen_changed:
+                    self.sharded.index = self.sharded.native_only_reason = None
             anchor_due = self.config.anchor_interval > 0 and self._sequence % self.config.anchor_interval == 0
             if before_first_apply is not None:
                 # Seed/reconnect may allocate a communicator or a fresh arena.
@@ -316,6 +343,7 @@ class ShardDeltaExporter:
                         early_pause[0] = bool(
                             not self.config.receive_overlap
                             or force_full
+                            or frozen_changed
                             or self._force_full
                             or self.config.full_only
                             or self.sharded.native_only_reason
@@ -345,6 +373,8 @@ class ShardDeltaExporter:
                         reason = "requested_reseed"
                     elif changed:
                         reason = "recipient_reconnected"
+                    elif frozen_changed:
+                        reason = "frozen_ple_source_changed"
                     elif self._force_full:
                         reason = "snapshot_invalidated"
                     elif self.config.full_only:
@@ -391,8 +421,10 @@ class ShardDeltaExporter:
             try:
                 if seed:
                     self.invalidate()
-                shards = weights_getter()
-                live = bool(getattr(self.config, "sender_pipeline", False)) and self._can_read_live(shards)
+                if shards is None:
+                    shards = weights_getter()
+                mutable = {name: value for name, value in shards.items() if name not in frozen} if frozen else shards
+                live = bool(getattr(self.config, "sender_pipeline", False)) and self._can_read_live(mutable)
             except Exception as exc:
                 error = exc
             if getattr(self.config, "sender_pipeline", False):
@@ -403,7 +435,7 @@ class ShardDeltaExporter:
             cold_banks = self._ack_bank is None and not self._acknowledged and self._spare_bank is None
             if error is None:
                 try:
-                    self.begin(shards, live_locked=live)
+                    self.begin(shards, live_locked=live, frozen=frozen)
                     if self._force_full and not seed:
                         raise ValueError("Source shard schema changed during an acknowledged delta stream")
                 except Exception as exc:
@@ -567,6 +599,8 @@ class ShardDeltaExporter:
                 except Exception as exc:
                     error = exc
                 agree(error)
+            if host_sources:
+                self.sharded.metrics["frozen_ple_local_bytes"] = sum(shards[name].nbytes for name in frozen)
             source_peaks = [None] * world
             dist.all_gather_object(source_peaks, (workspace_peak(), self.sharded.metrics), group=group)
             status = [None]
@@ -653,33 +687,46 @@ class ShardDeltaExporter:
         else:
             self.invalidate()
 
-    def begin(self, local_shards: Mapping[str, torch.Tensor], *, live_locked: bool = False) -> None:
+    def begin(
+        self,
+        local_shards: Mapping[str, torch.Tensor],
+        *,
+        live_locked: bool = False,
+        frozen: dict[str, tuple] | None = None,
+    ) -> None:
         if self._pending is not None:
             raise RuntimeError("A delta snapshot is already pending acknowledgement")
+        self._pending_frozen = frozen or {}
+        mutable = (
+            {key: tensor for key, tensor in local_shards.items() if key not in self._pending_frozen}
+            if self._pending_frozen
+            else local_shards
+        )
         acknowledged_bytes = (
             self._ack_bank.nbytes
             if self._ack_bank is not None
-            else sum(t.numel() * t.element_size() for t in self._acknowledged.values())
+            else sum(t.nbytes for key, t in self._acknowledged.items() if key not in self._ack_frozen)
         )
         available = self.snapshot_budget_bytes - acknowledged_bytes
         if live_locked:
             # The synchronous Actor publication owns the model through commit/abort.
             # Keep the converter's mutable temporaries separate from these inputs.
-            entries, size = shard_bank_layout(local_shards.items(), self.config.bucket_bytes)
+            entries, size = shard_bank_layout(mutable.items(), self.config.bucket_bytes)
             if self._spare_bank is not None and self._spare_bank.sizes != tuple(slab.capacity for slab in entries):
                 self._spare_bank = None
             self._backup = CudaShardBackup(entries, size, self._spare_bank, available, self.config.bucket_bytes)
             self._spare_bank = None
             self._pending = self._backup.targets
-            self._live_inputs = CudaShardInputs(local_shards, next(iter(local_shards.values())).device)
+            self._live_inputs = CudaShardInputs(local_shards, next(iter(mutable.values())).device)
         else:
             self._spare_bank = None
-            if sum(t.numel() * t.element_size() for t in local_shards.values()) > available:
+            if sum(t.nbytes for t in mutable.values()) > available:
                 raise ValueError("Acknowledged and pending local shard snapshots exceed their host budget")
             self._pending = {
                 name: raw_shard(tensor).to(device="cpu", copy=True).view(tensor.dtype)
-                for name, tensor in local_shards.items()
+                for name, tensor in mutable.items()
             }
+        self._pending.update((key, local_shards[key]) for key in self._pending_frozen)
         self._attempt = object()
         self._stream = None
         self._exported = False
@@ -846,6 +893,7 @@ class ShardDeltaExporter:
             self._ack_bank = None
         self._backup = self._live_inputs = None
         self._acknowledged = self._pending
+        self._ack_frozen, self._pending_frozen = self._pending_frozen, {}
         self._pending = None
         self._exported = False
         self._force_full = self._seed_after_commit
@@ -882,6 +930,7 @@ class ShardDeltaExporter:
             self._backup = self._live_inputs = self._live_read_done = None
             self._stream = None
             self._pending = None
+            self._pending_frozen = {}
             self._exported = False
             self._force_full = True
             self._pending_version = None

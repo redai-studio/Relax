@@ -583,9 +583,28 @@ def test_steady_intervals_and_recovery_run_through_the_receiver(options, expecte
         assert publish(7, force=True) == "requested_reseed"
         assert source._committed_deltas == sum(label.startswith("delta") for label in expected)
         if not options:
+            # Exercise the same ACK/receiver lifecycle with one immutable selected
+            # input. Only its owner can observe a checkpoint copy into the buffer.
+            source.sharded.iterator.host_ple_sources = {"derived": "derived"}
+            source.sharded.iterator.frozen_ple_inputs = lambda shards: {
+                "derived": (id(shards["derived"]), shards["derived"]._version)
+            }
+            source.snapshot_budget_bytes = 2 * live["weight"].nbytes + live["derived"].nbytes
+            assert publish(8) == "frozen_ple_source_changed"
+            source.snapshot_budget_bytes = 2 * live["weight"].nbytes
+            assert source._acknowledged["derived"].is_set_to(live["derived"])
+            live["weight"][0] += 1
+            assert publish(9) == "delta"
+            assert torch.equal(model.weight, live["weight"].T)
+            live["derived"].fill_(2)
+            assert publish(10) == "frozen_ple_source_changed"
+            assert torch.equal(model.derived, live["derived"].exp())
+            live["derived"] = torch.zeros_like(live["derived"])
+            assert publish(11) == "frozen_ple_source_changed"
+            assert torch.equal(model.derived, live["derived"].exp())
             source.sharded.native_only_reason = "Streamed HF rows require one complete native TP owner group"
             live["weight"].fill_(5)
-            assert publish(8) == "unsupported_streamed_layout"
+            assert publish(12) == "unsupported_streamed_layout"
             assert torch.equal(model.weight, live["weight"].T)
         if options == {"verify_every": 2}:
             assert publish(8) == "delta"

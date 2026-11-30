@@ -5,6 +5,7 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
+from functools import cached_property
 
 import torch
 import torch.distributed as dist
@@ -32,20 +33,19 @@ from relax.utils.megatron_peft_utils import (
 from relax.utils.misc import get_hf_config
 from relax.utils.types import ParamInfo
 
-from .bridge_converter import BridgeConverter
+from .bridge_converter import BridgeConverter, _normalize_global_name
 from .common import all_gather_param, all_gather_params_async, gdn_component_sizes, named_params_and_buffers
 from .expert_gather import Bf16ExpertGather, PackedExpertGather, bucket_expert_projections, bucket_experts_by_owner
 from .expert_layout import DirectExpertLayout
 from .expert_routing import ExpertLayout, ExpertRouter
 from .hf_weight_iterator_base import HfWeightIteratorBase
 from .shard_snapshot import CudaShardInputs
+from .streamed_row_projection import PLE_TABLE_SUFFIX, is_host_ple_table
 
 
 logger = get_logger(__name__)
 
 _NON_BLOCKING = device_utils.use_non_blocking_copy()
-
-_QWEN4EXP_PLE_TABLE_SUFFIX = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
 
 
 class HfWeightIteratorBridge(HfWeightIteratorBase):
@@ -411,6 +411,74 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             yield gathered
             del gathered
 
+    @cached_property
+    def host_ple_sources(self) -> dict[str, str]:
+        return {
+            info.name: _normalize_global_name(info.name)
+            for bucket in self._non_expert_buckets
+            for info in bucket
+            if is_host_ple_table(info.name)
+        }
+
+    def _load_non_expert_bucket(self, infos, weights, device, rank, merge_fn):
+        if not self.host_ple_sources or not any(info.name in self.host_ple_sources for info in infos):
+            return _load_and_broadcast(infos, weights, self._vanilla_key_map, device, rank, merge_fn=merge_fn)
+
+        # Only the PP owner supplies a TP-local host shard. Bridge exchanges
+        # the owner geometry and broadcasts one bounded row window at a time.
+        ordinary = [info for info in infos if info.name not in self.host_ple_sources]
+        loaded = iter(
+            _load_and_broadcast(ordinary, weights, self._vanilla_key_map, device, rank, merge_fn=merge_fn)
+            if ordinary
+            else ()
+        )
+        raw = weights.shards if isinstance(weights, CudaShardInputs) else weights
+        params = []
+        for info in infos:
+            if info.name in self.host_ple_sources:
+                params.append(raw[self._vanilla_key_map[info.name]] if info.src_rank == rank else None)
+            else:
+                params.append(next(loaded))
+        return params
+
+    def frozen_ple_inputs(self, weights: Mapping[str, torch.Tensor]) -> dict[str, tuple] | None:
+        """Identify the immutable lookup buffer actually selected for this
+        publication."""
+        from megatron.bridge.models.qwen.qwen4_exp_bridge import PLENGramEmbeddingMapping
+        from megatron.core.transformer.per_layer_embedding import PinnedVocabParallelEmbedding
+
+        stamps = {}
+        for name, global_name in self.host_ple_sources.items():
+            key = self._vanilla_key_map.get(name)
+            if key is None:
+                continue  # PP non-owner
+            _, task = self._bridge_converter._lookup_task(global_name)
+            if task is None or type(task.mapping) is not PLENGramEmbeddingMapping:
+                return None
+            module = task.megatron_module
+            if type(module) is not PinnedVocabParallelEmbedding or not module._table_loaded:
+                return None
+            weight = module.get_buffer("weight")
+            source = weights[key]
+            if (
+                weight.requires_grad
+                or weight.device.type != "cpu"
+                or source.dtype != weight.dtype
+                or not source.is_set_to(weight)
+            ):
+                return None  # A separately captured Actor backup has its own lifetime.
+            stamps[key] = (
+                id(weight),
+                weight.data_ptr(),
+                weight._version,
+                tuple(weight.shape),
+                weight.dtype,
+                tuple(task.mapping.hf_param.items()),
+                self.args.hf_checkpoint,
+                getattr(self.args, "load", None),
+            )
+        return stamps
+
     def iter_native_rows(self, weights, *, selected=None, observe=None, converter=None):
         """Run the original quantized Bridge conversions for the chosen global
         parameters."""
@@ -523,9 +591,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 if not bucket_infos:
                     continue
             t_b0 = time.monotonic()
-            params = _load_and_broadcast(
-                bucket_infos, megatron_local_weights, self._vanilla_key_map, device, rank, merge_fn=merge_fn
-            )
+            params = self._load_non_expert_bucket(bucket_infos, megatron_local_weights, device, rank, merge_fn)
             t_b1 = time.monotonic()
             t_bcast_total += t_b1 - t_b0
 
@@ -537,18 +603,18 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         [
                             (info, param)
                             for info, param in zip(bucket_infos, params, strict=True)
-                            if not info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
+                            if not info.name.endswith(PLE_TABLE_SUFFIX)
                         ],
                         gdn_split_sizes=self._gdn_split_sizes,
                     )
                 )
                 t_gather_total += time.monotonic() - t_g0
             for info, param in zip(bucket_infos, params, strict=True):
-                if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX):
+                if info.name.endswith(PLE_TABLE_SUFFIX):
                     # Bridge's PLE mapping assembles one HF shard per TP collective.
                     # A full TP gather here would materialize the entire n-gram
                     # table (and convert() would retain all its shard views).
-                    shards = converter.iter_ple_shards(info.name, param)
+                    shards = converter.iter_ple_shards(info.name, param, all_pp_stages=True)
                     while True:
                         t_g0 = time.monotonic()
                         try:
@@ -836,7 +902,7 @@ def _load_to_gpu(bucket_infos, megatron_local_weights, vanilla_key_map, device, 
             if (
                 isinstance(megatron_local_weights, CudaShardInputs)
                 and merge_fn is None
-                and info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
+                and info.name.endswith(PLE_TABLE_SUFFIX)
             ):
                 # iter_ple_shards only reads the locked owner's rows. Cloning the entire table
                 # here would undo the native streaming bound before its first HF shard is produced.

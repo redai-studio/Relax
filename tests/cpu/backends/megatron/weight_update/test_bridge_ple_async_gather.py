@@ -2,10 +2,7 @@
 
 """Keep streamed PLE tables outside ordinary batched TP weight gathers."""
 
-import ast
-import time
 from collections.abc import Iterator
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,19 +21,9 @@ import torch
         ("ple", "dense", "ple", "dense"),
     ],
 )
-def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool, layout: tuple[str, ...]) -> None:
-    source = Path(__file__).resolve().parents[5] / "relax/backends/megatron/weight_update/hf_weight_iterator_bridge.py"
-    tree = ast.parse(source.read_text())
-    owner = next(
-        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "HfWeightIteratorBridge"
-    )
-    method = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "_iter_hf_params")
-    suffix = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "_QWEN4EXP_PLE_TABLE_SUFFIX" for target in node.targets)
-    )
+def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode, layout, monkeypatch) -> None:
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+
     infos = [
         SimpleNamespace(
             name=f"decoder.layers.{index}."
@@ -64,8 +51,8 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
         assert name in dense_names
         return [(name, param)]
 
-    def ple_shards(name: str, param: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
-        assert name not in dense_names
+    def ple_shards(name: str, param: torch.Tensor, *, all_pp_stages: bool) -> Iterator[tuple[str, torch.Tensor]]:
+        assert all_pp_stages and name not in dense_names
         for shard in range(2):
             produced_shards.append((name, shard))
             yield f"{name}.shard{shard}", param + shard
@@ -76,25 +63,21 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
         convert=convert,
         iter_ple_shards=ple_shards,
     )
-    actor = SimpleNamespace(
-        args=SimpleNamespace(),
-        _bridge_converter=converter,
-        lora_merge_mode=False,
-        _non_expert_buckets=[infos],
-        _vanilla_key_map={},
-        _async_weight_gather=async_mode,
-        _gdn_split_sizes=gdn_split_sizes,
-    )
-    namespace = {
-        "time": time,
-        "dist": SimpleNamespace(get_rank=lambda: 1),
-        "device_utils": SimpleNamespace(make_current_torch_device=lambda: torch.device("cpu")),
-        "_load_and_broadcast": lambda *args, **kwargs: params,
-        "all_gather_param": gather_sync,
-        "all_gather_params_async": gather_async,
-    }
-    exec(compile(ast.Module(body=[suffix, method], type_ignores=[]), str(source), "exec"), namespace)
-    stream = namespace["_iter_hf_params"](actor, {}, include_experts=False)
+    actor = bridge.HfWeightIteratorBridge.__new__(bridge.HfWeightIteratorBridge)
+    actor.args = SimpleNamespace()
+    actor._bridge_converter = converter
+    actor.lora_merge_mode = False
+    actor._non_expert_buckets = [infos]
+    actor._vanilla_key_map = {}
+    actor._async_weight_gather = async_mode
+    actor._gdn_split_sizes = gdn_split_sizes
+    monkeypatch.delenv("QWEN38_PLE_CPU_OFFLOAD", raising=False)
+    monkeypatch.setattr(bridge.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(bridge.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(bridge, "_load_and_broadcast", lambda *args, **kwargs: params)
+    monkeypatch.setattr(bridge, "all_gather_param", gather_sync)
+    monkeypatch.setattr(bridge, "all_gather_params_async", gather_async)
+    stream = actor._iter_hf_params({}, include_experts=False)
     assert produced_shards == []
     expected_shards = []
     for info, param, kind in zip(infos, params, layout, strict=True):

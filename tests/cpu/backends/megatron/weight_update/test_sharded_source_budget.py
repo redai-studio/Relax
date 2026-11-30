@@ -103,6 +103,21 @@ def _streamed_rows(rank, rendezvous):
             assert 0 < stats["tp_sum_input_bytes"] < 2 * new.nbytes
             if budget == 424:
                 assert stats["slot_batches"] == 3 < stats["changed_windows"]
+        # Frozen rows are absent from both delta inputs. Reading even one window
+        # would raise; both ranks must skip the same sparse collectives.
+        source.frozen_rows = {"table"}
+        assert not list(
+            source.chunks(
+                {},
+                {},
+                full_names=set(),
+                metadata_group=group,
+                device="cpu",
+                max_round_bytes=128,
+                staging_budget_bytes=128,
+            )
+        )
+        assert source.metrics["streamed_rows"]["windows"] == 0
     finally:
         dist.destroy_process_group()
 

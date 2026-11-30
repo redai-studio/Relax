@@ -369,7 +369,7 @@ class DeviceDirectBackend(CommBackend):
         return result
 
     def _named_params_and_buffers(
-        self, name_filter: Callable[[str], bool] | None = None
+        self, name_filter: Callable[[str], bool] | None = None, *, rollout_only: bool = False
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Yield live weights or snapshots, translating names and preserving TP
         metadata.
@@ -380,13 +380,19 @@ class DeviceDirectBackend(CommBackend):
         if self._weights_getter is not None:
             from megatron.core.tensor_parallel import copy_tensor_model_parallel_attributes
 
+            from relax.backends.megatron.weight_update.streamed_row_projection import is_host_ple_table
+
             for name, tensor in self._weights_getter().items():
                 vanilla_to_global = getattr(self, "_vanilla_to_global_name", None)
                 if vanilla_to_global is not None:
                     name = vanilla_to_global.get(name, name)
                 if name_filter is not None and not name_filter(name):
                     continue
-                if tensor.device != self.device:
+                # The host PLE mapping stages one window at a time for rollout.
+                stream_host_rows = (
+                    rollout_only and self._use_bridge and tensor.device.type == "cpu" and is_host_ple_table(name)
+                )
+                if tensor.device != self.device and not stream_host_rows:
                     moved = tensor.to(self.device)
                     copy_tensor_model_parallel_attributes(moved, tensor)
                     if hasattr(tensor, "parallel_mode"):
@@ -970,6 +976,12 @@ class DeviceDirectBackend(CommBackend):
         model parameters (non-expert then expert), then resume generation.
         """
         self.weight_version += 1
+        if not rollout_only and self._skip_empty_actor_fwd_ref_sync:
+            # Every training rank receives the same raw recipient count, including
+            # ranks without a source process group. Skip their gathers together.
+            if actor_fwd_only:
+                return
+            rollout_only = True
         delta = getattr(self, "delta_exporter", None) is not None and not actor_fwd_only
         delta_active, delta_engines, delta_counts = self._delta_rollout_recipients() if delta else (False, None, None)
         managed = self.managed_lora_publication_enabled
@@ -1096,7 +1108,9 @@ class DeviceDirectBackend(CommBackend):
             # non expert params
             pbar = tqdm(desc=f"[{self._group_name}] Update weights") if self._is_pp_src_rank else None
 
-            for name, param in self._named_params_and_buffers(name_filter=lambda n: ".experts." not in n):
+            for name, param in self._named_params_and_buffers(
+                name_filter=lambda n: ".experts." not in n, rollout_only=rollout_only
+            ):
                 if not self._should_sync_tensor(name, param):
                     continue
                 buffer_size = self._update_weight_from_distributed(
@@ -1138,7 +1152,7 @@ class DeviceDirectBackend(CommBackend):
             dist.barrier(group=get_gloo_group())
         if delta_active and not delta_overlap:
             synchronize_delta()
-        if not rollout_only and not self._skip_empty_actor_fwd_ref_sync:
+        if not rollout_only:
             self._finish_actor_fwd_ref_sync()
 
         # Adapter mode: (re)register the trained LoRA adapter on every rollout engine. The base
