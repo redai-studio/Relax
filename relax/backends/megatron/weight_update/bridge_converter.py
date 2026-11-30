@@ -19,6 +19,8 @@ from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.megatron.weight_conversion.processors import quantize_params, remove_padding
 from relax.backends.megatron.weight_update.common import match_expert_index, named_params_and_buffers
 from relax.backends.megatron.weight_update.expert_routing import bf16_expert_projection
+from relax.backends.megatron.weight_update.streamed_row_projection import is_host_ple_table
+from relax.utils.device import make_current_torch_device
 from relax.utils.logging_utils import get_logger
 
 
@@ -680,7 +682,9 @@ class BridgeConverter:
                 named_tensors.append((hf_name + "_packed", tensor.view(torch.uint8)))
         return named_tensors
 
-    def iter_ple_shards(self, name: str, local_rows: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
+    def iter_ple_shards(
+        self, name: str, local_rows: torch.Tensor | None, *, all_pp_stages: bool = False
+    ) -> Iterator[tuple[str, torch.Tensor]]:
         """Export a TP-sharded Qwen4Exp PLE table one HF shard at a time.
 
         The Bridge mapping owns the TP all-reduce for each shard. All TP ranks
@@ -699,13 +703,19 @@ class BridgeConverter:
         if not isinstance(mapping, PLENGramEmbeddingMapping):
             raise ValueError(f"No Qwen4Exp PLE shard mapping for {global_name}")
 
-        # Relax has already broadcast this TP-local tensor over PP/EP. Preserve
-        # Bridge's TP group so _PLEShardExport.gather_shard can all-reduce rows.
+        # The host mapping broadcasts bounded row windows from the PP owner.
+        # Stage-local DCS and pre-broadcast device inputs already have their TP rows.
+        host = is_host_ple_table(name)
         pp_group = mapping.pp_group
-        mapping.pp_group = None
+        if not (host and all_pp_stages):
+            mapping.pp_group = None
         try:
             shards = mapping.megatron_to_hf(local_rows, task.megatron_module if task is not None else None)
             for hf_name, shard in shards.items():
+                if host:
+                    # Native host export assembles one HF slot on CPU. DCS and the
+                    # socket encoder consume device tensors, including mixed buckets.
+                    shard = shard.to(make_current_torch_device())
                 if self._hf_alias_checkpoint_keys is not None:
                     hf_name = _resolve_hf_name_against_checkpoint(hf_name, self._hf_alias_checkpoint_keys)
                 yield from quantize_params(self._args, name, [(hf_name, shard)], self._quantization_config)

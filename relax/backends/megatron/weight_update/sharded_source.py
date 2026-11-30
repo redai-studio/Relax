@@ -51,6 +51,7 @@ class BridgeShardSource:
         self.iterator = iterator
         self.schema: dict = {}
         self.index: list | None = None
+        self.frozen_rows: set[str] = set()
         self.keys: list[str | None] = []
         self.dtypes: list[torch.dtype] = []
         self.output_dtypes: list[torch.dtype] = []
@@ -197,6 +198,9 @@ class BridgeShardSource:
                 continue
             if start < i:
                 yield range(start, i), None
+            if rec.megatron_name in self.frozen_rows:
+                start = i + 1
+                continue
             table = rec.streamed_rows
             max_words = table.word_budget(window_budget, self.dtypes[i].itemsize, dist.get_world_size(group))
             windows = table.windows(max_words)

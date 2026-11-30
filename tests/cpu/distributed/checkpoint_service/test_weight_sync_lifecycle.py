@@ -123,6 +123,68 @@ def test_quantized_adapter_delta_does_not_restore_or_repack_frozen_base(rollout_
     assert events == [("/pause_generation", None), "flush", "adapter", ("/continue_generation", None)]
 
 
+def test_hybrid_full_streams_offloaded_ple_snapshot_from_cpu(rollout_backend, monkeypatch):
+    backend, _, _ = rollout_backend
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    monkeypatch.setattr(device_direct.dist, "get_global_rank", lambda group, rank: rank)
+    name = "module.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    table = torch.arange(8).reshape(4, 2)
+    backend.device = torch.device("meta")
+    backend._use_bridge = True
+    backend._weights_getter = lambda: {name: table}
+    del backend._named_params_and_buffers  # Use the real hybrid snapshot iterator.
+    backend._live_param_global_names = {name}
+    backend._megatron = SimpleNamespace(mpu=Mock())
+    backend._rollout_bucket_splitter = None
+    backend._bridge_converter = Mock()
+    sent = []
+
+    def iter_ple_shards(param_name, rows):
+        assert param_name == name
+        assert rows is table
+        yield "shard0", rows[:2]
+        yield "shard1", rows[2:]
+
+    backend._bridge_converter.iter_ple_shards = iter_ple_shards
+    backend._update_bucket_weights_from_distributed = lambda tensors, **kw: sent.extend(tensors)
+    backend.update_weights_for_rollout(rollout_only=True)
+    assert [key for key, _ in sent] == ["shard0", "shard1"]
+    torch.testing.assert_close(torch.cat([shard for _, shard in sent]), table)
+
+
+@pytest.mark.parametrize("has_raw_recipient", [False, True])
+def test_delta_publication_gathers_raw_weights_only_for_consumers(rollout_backend, monkeypatch, has_raw_recipient):
+    from relax.utils import distributed_utils
+
+    backend, events, _ = rollout_backend
+    monkeypatch.setattr(distributed_utils, "get_gloo_group", device_direct.get_gloo_group)
+    backend._skip_empty_actor_fwd_ref_sync = not has_raw_recipient
+    backend._weights_getter = Mock()
+    backend.args.offload_rollout = False
+    backend.args.update_weight_buffer_size = 1024
+    backend._delta_rollout_recipients = lambda: (True, [backend.rollout_engines[0]], [1])
+    backend.delta_exporter = SimpleNamespace(
+        native_layout="native",
+        config=SimpleNamespace(receive_overlap=False),
+        synchronize=lambda *args, **kwargs: events.append("delta"),
+        finish_delivery=lambda: events.append("finish_delta"),
+    )
+    weight = torch.tensor([1.25])
+    backend._named_params_and_buffers = Mock(return_value=[("weight", weight)])
+    backend._megatron = SimpleNamespace(all_gather_param=lambda args, name, value: value)
+    raw_weights = []
+    backend._update_bucket_weights_from_distributed_for_actor_fwd_ref = raw_weights.extend
+    backend._finish_actor_fwd_ref_sync = lambda: events.append("finish_raw")
+
+    backend.update_weights_for_rollout()
+
+    assert backend._named_params_and_buffers.call_count == int(has_raw_recipient)
+    assert raw_weights == ([("weight", weight)] if has_raw_recipient else [])
+    expected = [("/pause_generation", None), "flush"]
+    expected += ["push", "delta", "finish_raw"] if has_raw_recipient else ["delta"]
+    assert events == [*expected, ("/continue_generation", None), "finish_delta"]
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("endpoint", ["/post_process_weights", "/continue_generation"])
 def test_receiver_control_failure_reaches_every_training_rank(rollout_backend, monkeypatch, rank, endpoint):
