@@ -18,7 +18,9 @@ import torch
 from tests.backends.sglang.source_utils import sglang_source_path
 
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a Hopper GPU and SGLang FA3")
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None, reason="Requires a Hopper GPU and SGLang FA3"
+)
 
 
 @pytest.fixture

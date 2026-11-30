@@ -83,7 +83,8 @@ class SFTCompletionStop:
             tool_call_end_id = _special_token_id(tokenizer, "</tool_call>")
             if tool_call_end_id is not None:
                 tool_call_boundary = (tool_call_end_id, tool_handoff_id)
-        return cls(accepted, append_id, tool_call_boundary)
+        rendered_stop_ids = tuple(dict.fromkeys((*accepted, *tokenizer_ids)))
+        return cls(rendered_stop_ids, append_id, tool_call_boundary)
 
     def ensure_supervised(
         self,
@@ -118,9 +119,10 @@ class SFTCompletionStop:
 
         # Chat templates may emit formatting whitespace after their stop token.
         decode = getattr(tokenizer, "decode", None)
+        rendered_stop_ids = (append_id,) if tool_call_end_id is not None else self.accepts
         for index in range(len(tokens) - 1, 0, -1):
             token_id = int(tokens[index])
-            if token_id in self.accepts:
+            if token_id in rendered_stop_ids:
                 if not loss_mask[index]:
                     loss_mask = loss_mask.clone()
                     loss_mask[index] = 1

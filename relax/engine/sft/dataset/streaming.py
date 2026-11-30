@@ -1299,6 +1299,31 @@ class SFTStreamingDataset:
         )
         return True
 
+    def _chat_template_truncated(self, rendered: "_RenderedSample", template_kwargs: dict) -> bool:
+        truncation = template_kwargs.get("truncation")
+        if not truncation or truncation == "do_not_truncate":
+            return False
+        limit = template_kwargs.get("max_length") or getattr(self.tokenizer, "model_max_length", None)
+        if limit is not None and rendered.short_ids.numel() < limit:
+            return False
+
+        # A capped prefix may end at a user EOS or in the middle of the reply.
+        # Re-render only when it can have been truncated, including exact-fit rows.
+        sample = rendered.sample
+        untruncated = replace(
+            sample,
+            metadata={**sample.metadata, "apply_chat_template_kwargs": {**template_kwargs, "truncation": False}},
+        )
+        full_ids, _ = render_with_loss_mask(
+            untruncated,
+            tokenizer=self.tokenizer,
+            apply_chat_template_kwargs=self.apply_chat_template_kwargs,
+            last_turn_only=self.loss_last_turn_only,
+            ignore_empty_think=self.loss_ignore_empty_think,
+            mask_reasoning=self.loss_mask_reasoning,
+        )
+        return full_ids.numel() > rendered.short_ids.numel()
+
     def _build_processed(
         self,
         rendered: "_RenderedSample",
@@ -1338,7 +1363,11 @@ class SFTStreamingDataset:
                 **(self.apply_chat_template_kwargs or {}),
                 **(rendered.sample.metadata.get("apply_chat_template_kwargs") or {}),
             }
-            if not (template_kwargs.get("add_generation_prompt") or template_kwargs.get("continue_final_message")):
+            if not (
+                template_kwargs.get("add_generation_prompt")
+                or template_kwargs.get("continue_final_message")
+                or self._chat_template_truncated(rendered, template_kwargs)
+            ):
                 tokens, loss_mask = self._completion_stop.ensure_supervised(
                     rendered.sample, tokens, loss_mask, self.tokenizer
                 )

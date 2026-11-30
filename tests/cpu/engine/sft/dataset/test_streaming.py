@@ -186,8 +186,13 @@ def test_get_batch_by_indices_preserves_requested_physical_order(tmp_path):
     assert [sample.source_idx for sample in samples] == [4, 1, 5]
 
 
-@pytest.mark.parametrize(("template_suffix", "expected_stop"), [("", 4), (" [TURN_END]", 5)])
-def test_streaming_sft_supervises_the_model_completion_stop(tmp_path, template_suffix, expected_stop):
+@pytest.mark.parametrize(
+    ("template_suffix", "expected_stop", "generation_stops"),
+    [("", 4, [5, 4]), (" [TURN_END]", 5, [5, 4]), (" [EOS]", 3, None)],
+)
+def test_streaming_sft_supervises_the_model_completion_stop(
+    tmp_path, template_suffix, expected_stop, generation_stops
+):
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import WhitespaceSplit
@@ -203,7 +208,8 @@ def test_streaming_sft_supervises_the_model_completion_stop(tmp_path, template_s
     tokenizer.chat_template = "{{ messages[0].content }} {% generation %}{{ messages[1].content }}{% endgeneration %}"
     tokenizer.chat_template += template_suffix
     (tmp_path / "config.json").write_text('{"eos_token_id": 4}')
-    (tmp_path / "generation_config.json").write_text('{"eos_token_id": [5, 4]}')
+    if generation_stops is not None:
+        (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": generation_stops}))
     path = tmp_path / "rows.jsonl"
     _write_jsonl(path, [{"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]}])
     dataset = SFTStreamingDataset(str(path), tokenizer=tokenizer, prompt_key="messages", prefetch_max_cached=0)
@@ -213,6 +219,40 @@ def test_streaming_sft_supervises_the_model_completion_stop(tmp_path, template_s
     assert sample.tokens.tolist() == [1, 2, expected_stop]
     _, labels = compute_sft_response_chunk(torch.zeros((3, 1)), sample.tokens, 0, sample.total_length)
     assert labels[align_loss_mask_for_sft(sample.loss_mask).bool()].tolist() == [2, expected_stop]
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected_tokens", "expected_mask"),
+    [
+        (2, [1, 3], [0, 0]),
+        (3, [1, 3, 2], [0, 0, 1]),
+        (5, [1, 3, 2, 2, 3], [0, 0, 1, 1, 1]),
+    ],
+)
+def test_streaming_sft_preserves_native_truncated_completion(tmp_path, limit, expected_tokens, expected_mask):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(WordLevel({"[UNK]": 0, "Q": 1, "A": 2, "[EOS]": 3}, unk_token="[UNK]"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="[EOS]")
+    tokenizer.chat_template = (
+        "{{ messages[0].content }} [EOS] {% generation %}{{ messages[1].content }}{% endgeneration %} [EOS]"
+    )
+    path = tmp_path / "rows.jsonl"
+    _write_jsonl(path, [{"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A A"}]}])
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=tokenizer,
+        prompt_key="messages",
+        prefetch_max_cached=0,
+        apply_chat_template_kwargs={"truncation": True, "max_length": limit},
+    )
+    [sample] = dataset.get_batch_by_indices([0])
+    assert sample.tokens.tolist() == expected_tokens
+    assert sample.loss_mask.tolist() == expected_mask
 
 
 @pytest.mark.parametrize(
