@@ -66,7 +66,7 @@ async def test_sglang_weight_update_control_polling(monkeypatch: pytest.MonkeyPa
     manager.rid_to_state = {}
     monkeypatch.delenv("SGLANG_DIAG_BYPASS_HEALTH_GENERATE", raising=False)
     monkeypatch.setattr(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager))
-    request = http_server.Request({"type": "http", "path": "/health_generate"})
+    request = http_server.Request({"type": "http", "path": "/health_generate", "headers": []})
     response = await http_server.health_generate(request)
     assert response.status_code == 200
     assert elapsed_ms == 1060
