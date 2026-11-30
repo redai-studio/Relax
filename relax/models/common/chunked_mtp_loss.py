@@ -272,6 +272,8 @@ def _chunked_mtp_enabled() -> bool:
         return False
     if args is None:
         return False
+    # MCore's patched process_mtp_loss calls this from the native Megatron entry too,
+    # where args comes from Megatron's own parser and has no Relax fields.
     return bool(getattr(args, "enable_mtp_training", False)) and bool(getattr(args, "sft_chunked_logits", False))
 
 
@@ -290,7 +292,7 @@ def _main_update_token_normalization_enabled() -> bool:
         raise ValueError(f"Unsupported mtp_loss_normalization: {mode!r}")
     if (
         getattr(args, "loss_type", None) != "sft"
-        or not getattr(args, "enable_mtp_training", False)
+        or not args.enable_mtp_training
         or not getattr(args, "sft_chunked_logits", False)
         or not getattr(args, "calculate_per_token_loss", False)
         or getattr(args, "mtp_num_layers", None) != 1

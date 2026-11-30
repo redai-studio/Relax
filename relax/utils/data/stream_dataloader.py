@@ -931,6 +931,7 @@ def get_data_from_transfer_queue(
     has_routed_experts = "rollout_routed_experts" in data_fields
     routed_experts_values = None
     routed_experts_offsets = None
+    # Callers may build the runtime args themselves; keep the optional read.
     has_indexer_topk = getattr(args, "use_rollout_indexer_replay", False) and "rollout_indexer_topk" in data_fields
     indexer_topk_values = None
     indexer_topk_offsets = None

@@ -139,7 +139,7 @@ def validate_preference_args(args: Namespace) -> None:
         raise ValueError("preference objectives v1 support synchronous offline training only")
     if not getattr(args, "use_gloo_process_groups", False):
         raise ValueError("preference objectives require --use-gloo-process-groups for DP iterator control data")
-    if args.sft_chunked_logits or getattr(args, "enable_mtp_training", False):
+    if args.sft_chunked_logits or args.enable_mtp_training:
         raise ValueError("preference objectives v1 do not support SFT chunked logits or MTP")
     if getattr(args, "calculate_per_token_loss", False):
         raise ValueError("preference objectives use pair reduction and reject --calculate-per-token-loss")

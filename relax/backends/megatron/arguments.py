@@ -398,7 +398,7 @@ def _derive_cluster_args_from_resource(args):
     # --- genrm ---
     if "genrm" in args.resource:
         _, genrm_total_gpus = args.resource["genrm"]
-        if getattr(args, "genrm_num_gpus", 1) == 1 and genrm_total_gpus != 1:
+        if args.genrm_num_gpus == 1 and genrm_total_gpus != 1:
             args.genrm_num_gpus = genrm_total_gpus
             logger.info(f"Derived genrm_num_gpus={args.genrm_num_gpus} from --resource")
 

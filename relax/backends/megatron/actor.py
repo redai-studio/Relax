@@ -512,7 +512,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self.model, self.optimizer, self.opt_param_scheduler, loaded_rollout_id = initialize_model_and_optimizer(
             args, role
         )
-        if role == "actor" and getattr(args, "use_rollout_mm_embedding_replay", False):
+        if role == "actor" and args.use_rollout_mm_embedding_replay:
             from relax.distributed.replay_manager.backend.mm_megatron import initialize_mm_replay_control_groups
 
             initialize_mm_replay_control_groups(self.model, get_gloo_group())
@@ -1284,7 +1284,7 @@ class MegatronTrainRayActor(TrainRayActor):
         collect_topk: bool = False,
     ) -> dict[str, list[torch.Tensor]]:
         vision = nullcontext()
-        if store_prefix == "ref_" and getattr(self.args, "use_rollout_mm_embedding_replay", False):
+        if store_prefix == "ref_" and self.args.use_rollout_mm_embedding_replay:
             from relax.distributed.replay_manager.backend.mm_megatron import native_vision_forward
 
             vision = native_vision_forward()
@@ -1491,7 +1491,7 @@ class MegatronTrainRayActor(TrainRayActor):
                         f"got {len(rollout_mini_batches)}."
                     )
                 rollout_data = concat_rollout_batches(rollout_mini_batches)
-                if getattr(self.args, "use_rollout_indexer_replay", False):
+                if self.args.use_rollout_indexer_replay:
                     for mini_batch in rollout_mini_batches:
                         mini_batch.pop("rollout_indexer_topk", None)
                 rollout_data[ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY] = rollout_mini_local_sample_counts
@@ -2047,7 +2047,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if is_preference_mode(self.args):
             rollout_data = expand_preference_rollout_data(rollout_data)
 
-        use_indexer_replay = getattr(self.args, "use_rollout_indexer_replay", False)
+        use_indexer_replay = self.args.use_rollout_indexer_replay
         if use_indexer_replay:
             from relax.utils.training.indexer_replay import IndexerReplay
 
@@ -2497,7 +2497,7 @@ class MegatronTrainRayActor(TrainRayActor):
         """
         return (
             self.args.fully_async
-            and getattr(self.args, "use_dynamic_batch_size", False)
+            and self.args.use_dynamic_batch_size
             and mpu.get_pipeline_model_parallel_world_size() == 1
             and (mpu.get_virtual_pipeline_model_parallel_world_size() or 1) == 1
         )
@@ -2784,7 +2784,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         logger.info(f"start to get rollout_id: {rollout_id} data from transfer queue for train step.")
         data_fields = build_async_train_data_fields(self.args)
-        if getattr(self.args, "use_dynamic_batch_size", False):
+        if self.args.use_dynamic_batch_size:
             # Fully-async + dynamic-batch path: drain this DP's bucket from TQ
             # using token-budget fetches, align num_microbatches across DPs
             # via all-reduce(MAX) + dummy mb padding, then run a single

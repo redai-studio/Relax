@@ -61,6 +61,7 @@ def _args(**overrides):
         genrm_sampling_config=None,
     )
     defaults.update(overrides)
+    defaults.setdefault("genrm_num_gpus", 1)
     return SimpleNamespace(**defaults)
 
 

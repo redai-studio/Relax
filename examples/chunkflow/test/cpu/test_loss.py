@@ -62,6 +62,8 @@ def test_validation_rejects_unsupported_loss_and_streaming_contracts(options, er
             "loss_type": "policy_loss",
             "advantage_estimator": None,
             "fully_async": False,
+            "enable_mtp_training": False,
+            "use_dynamic_batch_size": False,
             **options,
         }
     )

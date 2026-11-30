@@ -46,6 +46,9 @@ def test_train_one_step_releases_cache_before_optimizer_collectives(monkeypatch,
         seq_length=8,
         micro_batch_size=1,
         decoder_seq_length=None,
+        enable_mtp_training=False,
+        use_dynamic_batch_size=False,
+        use_rollout_indexer_replay=False,
     )
     monkeypatch.setattr(module, "get_args", lambda: args)
     monkeypatch.setattr(module.capture_hooks, "begin_step_for", Mock())
@@ -107,6 +110,9 @@ def test_train_one_step_offloads_between_updates_before_forward(monkeypatch, mod
         decoder_seq_length=None,
         reuse_grad_buf_for_mxfp8_param_ag=mode.startswith("mxfp8"),
         overlap_param_gather=mode == "mxfp8_overlap",
+        enable_mtp_training=False,
+        use_dynamic_batch_size=False,
+        use_rollout_indexer_replay=False,
     )
     monkeypatch.setattr(module, "get_args", lambda: args)
     monkeypatch.setattr(module.capture_hooks, "begin_step_for", Mock())

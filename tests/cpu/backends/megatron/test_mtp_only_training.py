@@ -77,6 +77,7 @@ def test_mtp_only_freeze_exposes_only_mtp_parameters(arguments_module, monkeypat
     _install_megatron_mtp_backend(monkeypatch, supports_repeated_layer=True)
     model = _MtpOnlyModel()
     args = Namespace(
+        use_rollout_indexer_replay=False,
         mtp_only_training=True,
         loss_type="sft",
         only_train_params_name_list=None,
@@ -154,6 +155,7 @@ def test_mtp_only_trainable_validation_allows_pp_rank_without_local_mtp(monkeypa
 )
 def test_mtp_only_or_chunked_sft_bypasses_main_output_layer(mtp_only, loss_type, sft_chunked, expected):
     args = Namespace(
+        use_rollout_indexer_replay=False,
         mtp_only_training=mtp_only,
         loss_type=loss_type,
         task_type="causal_lm",
@@ -197,6 +199,13 @@ def _actor_args(**overrides) -> Namespace:
         "sft_predict_interval": None,
         "offload_train": False,
         "keep_old_actor": False,
+        "enable_mtp_training": False,
+        "use_dynamic_batch_size": False,
+        "use_rollout_indexer_replay": False,
+        "use_rollout_mm_embedding_replay": False,
+        "recompute_loss_function": False,
+        "recompute_loss_function_use_reentrant": True,
+        "entropy_coef": 0.0,
     }
     defaults.update(overrides)
     return Namespace(**defaults)

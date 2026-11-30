@@ -210,6 +210,8 @@ def _opd_args() -> SimpleNamespace:
         save_hf_fp8_quant_mode="block",
         save_hf_fp8_block_size=None,
         save_hf_post_hook_path=None,
+        use_rollout_indexer_replay=False,
+        use_rollout_mm_embedding_replay=False,
     )
 
 
