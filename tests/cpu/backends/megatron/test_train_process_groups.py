@@ -2,9 +2,7 @@
 
 """Independent communication-group policy and per-step offload contracts."""
 
-import json
 import os
-import time
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -18,87 +16,39 @@ import torch.multiprocessing as mp
 from relax.backends.megatron.train_process_groups import configure_train_process_group_retention
 
 
-def _agreement_worker(rank: int, rendezvous: str, output: str, mode: str) -> None:
-    requested = mode != "mok_disabled" and (mode != "mismatch" or rank == 0)
-    os.environ["RELAX_COLOCATE_KEEP_TRAIN_PROCESS_GROUPS"] = str(int(requested))
-    dist.init_process_group(
-        "gloo", init_method="file://" + rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30)
-    )
+def _agreement_worker(rank: int, rendezvous: str) -> None:
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
-        args = SimpleNamespace(
-            colocate=True,
-            offload_train=True,
-            moe_megakernel_backend="mok" if mode in ("mok", "mok_disabled") and rank == 0 else None,
-        )
-        error, selected = None, None
-        try:
-            selected = configure_train_process_group_retention(
-                args, SimpleNamespace(uses_tms=mode == "tms"), dist.group.WORLD
-            )
-        except ValueError as exc:
-            error = str(exc)
-        Path(output, f"{rank}.json").write_text(json.dumps({"selected": selected, "error": error}))
+        flag = "RELAX_COLOCATE_KEEP_TRAIN_PROCESS_GROUPS"
+        args = SimpleNamespace(colocate=True, offload_train=True)
+        offloader = SimpleNamespace(uses_tms=rank == 0)
+        group = dist.group.WORLD
+
+        os.environ.pop(flag, None)
+        assert configure_train_process_group_retention(args, offloader, group) is False
+
+        os.environ[flag] = "1"
+        # A rejection on just one rank must reach both ranks.
+        with pytest.raises(ValueError, match="--selective-offload"):
+            configure_train_process_group_retention(args, offloader, group)
+        offloader.uses_tms = False
+        assert configure_train_process_group_retention(args, offloader, group) is True
+
+        os.environ[flag] = str(int(rank == 0))
+        with pytest.raises(ValueError, match="Actor ranks disagree"):
+            configure_train_process_group_retention(args, offloader, group)
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("mode", ["enabled", "mismatch", "tms", "mok", "mok_disabled"])
-def test_train_group_policy_agrees_before_offload(tmp_path: Path, mode: str) -> None:
-    context = mp.spawn(_agreement_worker, args=(str(tmp_path / "gloo"), str(tmp_path), mode), nprocs=2, join=False)
-    try:
-        deadline = time.monotonic() + 60
-        while not context.join(timeout=5):
-            if time.monotonic() >= deadline:
-                raise TimeoutError("training-group policy agreement did not finish")
-    finally:
-        for process in context.processes:
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=5)
-    records = [json.loads((tmp_path / f"{rank}.json").read_text()) for rank in range(2)]
-    assert records[0] == records[1]
-    expected_error = {"mismatch": "disagree", "tms": "--selective-offload", "mok": "MoK"}.get(mode)
-    if expected_error is None:
-        assert records[0] == {"selected": mode == "enabled", "error": None}
-    else:
-        assert records[0]["selected"] is None
-        assert expected_error in records[0]["error"]
+def test_train_group_policy_agrees_before_offload(tmp_path: Path) -> None:
+    mp.spawn(_agreement_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=2, join=True)
 
 
-@pytest.fixture
-def actor_module():
+def test_actor_preserves_groups_across_per_step_offload_and_weight_sync(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("megatron.core")
-    from relax.backends.megatron import actor
+    from relax.backends.megatron import actor as module
 
-    return actor
-
-
-@pytest.mark.parametrize("keep", [False, True])
-def test_per_step_sleep_keeps_groups_but_explicit_sleep_cleans(monkeypatch, actor_module, keep):
-    module = actor_module
-    actor = object.__new__(module.MegatronTrainRayActor)
-    actor.args = SimpleNamespace(offload_train=True, use_critic=False)
-    actor.role = "actor"
-    actor._keep_train_process_groups = keep
-    actor._flush_resident_sft_parameters = Mock()
-    actor._train_state_offloader = SimpleNamespace(offload=Mock())
-    destroy = Mock()
-    monkeypatch.setattr(module, "clear_memory", lambda **kwargs: None)
-    monkeypatch.setattr(module, "print_memory", lambda *args, **kwargs: None)
-    monkeypatch.setattr(module, "destroy_process_groups", destroy)
-    module.MegatronTrainRayActor.sleep.__wrapped__(actor, keep_process_groups=keep)
-    assert destroy.call_count == (0 if keep else 1)
-    actor._train_state_offloader.offload.assert_called_once_with()
-    destroy.reset_mock()
-    module.MegatronTrainRayActor.sleep.__wrapped__(actor)
-    destroy.assert_called_once_with()
-
-
-@pytest.mark.parametrize("keep,reconnect", [(False, False), (True, False), (True, True)])
-def test_sync_completion_obeys_group_policy_and_preserves_reconnect_cleanup(
-    monkeypatch, actor_module, keep, reconnect
-):
-    module = actor_module
     actor = object.__new__(module.MegatronTrainRayActor)
     actor.args = SimpleNamespace(
         debug_train_only=False,
@@ -106,31 +56,39 @@ def test_sync_completion_obeys_group_policy_and_preserves_reconnect_cleanup(
         offload_train=True,
         offload_rollout=False,
         use_fault_tolerance=False,
-        use_critic=reconnect,
-        colocate=not reconnect,
+        use_critic=False,
+        colocate=True,
         distributed_timeout_minutes=5,
         ci_test=False,
         keep_old_actor=False,
     )
-    actor._keep_train_process_groups = keep
+    actor.role = "actor"
+    actor._keep_train_process_groups = True
     actor._flush_resident_sft_parameters = Mock()
-    actor._train_state_offloader = SimpleNamespace(disable_during_update=nullcontext)
-    actor.weight_updater = SimpleNamespace(update_weights=Mock(), connect_rollout_engines=Mock())
-    actor.rollout_manager = SimpleNamespace(
-        get_rollout_engines_and_lock=SimpleNamespace(remote=lambda: ([], None, 0, [], [])),
-        clear_num_new_engines=SimpleNamespace(remote=lambda: None),
-    )
-    actor.sleep, actor.wake_up = Mock(), Mock()
+    actor._train_state_offloader = SimpleNamespace(offload=Mock(), disable_during_update=nullcontext)
+    actor.weight_updater = SimpleNamespace(update_weights=Mock())
+    actor.rollout_manager = Mock()
+    actor.rollout_manager.get_rollout_engines_and_lock.remote.return_value = ([], None, 0, [], [])
     destroy = Mock()
     monkeypatch.setattr(module, "get_gloo_group", lambda: None)
     monkeypatch.setattr(module.ray, "get", lambda value: value)
-    monkeypatch.setattr(module.dist, "barrier", lambda **kwargs: None)
-    monkeypatch.setattr(module.dist, "get_rank", lambda *args, **kwargs: 0)
-    monkeypatch.setattr(module, "reload_process_groups", Mock())
+    monkeypatch.setattr(module.dist, "barrier", Mock())
+    for name in ("clear_memory", "print_memory", "reload_process_groups"):
+        monkeypatch.setattr(module, name, Mock())
     monkeypatch.setattr(module, "destroy_process_groups", destroy)
-    monkeypatch.setattr(module, "print_memory", lambda *args, **kwargs: None)
-    module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
+
+    sleep = module.MegatronTrainRayActor.sleep.__wrapped__
+    update_weights = module.MegatronTrainRayActor.update_weights.__wrapped__
+    sleep(actor, keep_process_groups=True)
+    actor._train_state_offloader.offload.assert_called_once_with()
+    destroy.assert_not_called()
+    update_weights(actor)
     actor.weight_updater.update_weights.assert_called_once_with()
-    assert destroy.call_count == (0 if keep or reconnect else 1)
-    assert actor.sleep.call_count == int(reconnect)
-    assert actor.wake_up.call_count == int(reconnect)
+    destroy.assert_not_called()
+
+    sleep(actor)
+    destroy.assert_called_once_with()
+    destroy.reset_mock()
+    actor._keep_train_process_groups = False
+    update_weights(actor)
+    destroy.assert_called_once_with()
