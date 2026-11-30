@@ -82,10 +82,12 @@ def export_id(sample: Any) -> str:
     return sample.metadata.setdefault("_rl_export_id", uuid.uuid4().hex)
 
 
-def _samples(value: Any) -> list[Any]:
-    if not isinstance(value, (list, tuple)):
-        return [value]
-    return [sample for item in value for sample in _samples(item)]
+def _iter_samples(value: Any) -> Iterator[Any]:
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_samples(item)
+    else:
+        yield value
 
 
 def _sources(samples: list[Any]) -> list[dict[str, Any]]:
@@ -136,7 +138,7 @@ class GenerationBatch:
     def track(self, task: asyncio.Task, samples: Any) -> None:
         self.pipeline_tasks.add(task)
         identities = []
-        for sample in _samples(samples):
+        for sample in _iter_samples(samples):
             # The existing completed-result fast path performs no generation.
             if getattr(getattr(sample, "status", None), "name", None) in ("COMPLETED", "TRUNCATED"):
                 continue
@@ -238,7 +240,7 @@ def trace_generation(function: Callable) -> Callable:
                 detail = batch.sample_observations.get(id(sample))
                 with inference_context(detail.span if detail is not None else None):
                     result = await function(state, args, sample, *rest, **kwargs)
-                results = _samples(result)
+                results = list(_iter_samples(result))
                 return result
             except BaseException as exc:
                 error = exc
@@ -250,7 +252,7 @@ def trace_generation(function: Callable) -> Callable:
         try:
             with inference_context(detail.span if detail is not None else None):
                 result = await function(state, args, sample, *rest, **kwargs)
-            results = _samples(result)
+            results = list(_iter_samples(result))
             return result
         except BaseException as exc:
             error = exc
@@ -491,49 +493,6 @@ def trace_batched_reward(function: Callable) -> Callable:
     return call
 
 
-@best_effort
-def _record_transfer_results(observation: Stage, samples: list[Any], data: dict[str, Any]) -> None:
-    data["members"] = [
-        {
-            "export_id": export_id(sample),
-            **({"sample_index": str(sample.index)} if getattr(sample, "index", None) is not None else {}),
-        }
-        for sample in samples
-    ]
-    observation.data("rl.transfer.data", data)
-    _publish_source(samples, observation)
-
-
-def trace_transfer(function: Callable) -> Callable:
-    @wraps(function)
-    async def call(args: Any, batch_samples: Any, batch_count: int, rollout_id: int, *rest: Any, **kwargs: Any) -> Any:
-        if not batch_samples or not enabled(args):
-            return await function(args, batch_samples, batch_count, rollout_id, *rest, **kwargs)
-        samples = _samples(batch_samples)
-        data = {"export_ids": [export_id(sample) for sample in samples], "send_start_time": time.time()}
-        with stages.data_transfer(
-            links=_sources(samples),
-            **_rollout_stage_options(
-                {
-                    "rl.batch.id": uuid.uuid4().hex,
-                    "rl.batch.size": len(samples),
-                    "rl.execution.side": "rollout",
-                    "rl.transfer.target": f"train_{rollout_id}",
-                    "rl.transfer.target.step_id": f"iteration:{rollout_id}",
-                }
-            ),
-        ) as observation:
-            try:
-                result = await function(args, batch_samples, batch_count, rollout_id, *rest, **kwargs)
-                data["receive_ack_time"] = time.time()
-                return result
-            finally:
-                observation.freeze_end()
-                _record_transfer_results(observation, samples, data)
-
-    return call
-
-
 def callable_name(function: Any) -> str:
     function = getattr(function, "func", function)
     module = getattr(function, "__module__", type(function).__module__)
@@ -657,36 +616,6 @@ def optimizer_result(rollout_id: int, step_id: int, successful: bool, reason: st
     from relax.utils.rl_train_trace import optimizer_result as record
 
     record(successful, reason)
-
-
-def trace_agentic_transfer(function: Callable) -> Callable:
-    @wraps(function)
-    async def call(*, args: Any, batch_samples: Any, partition_id: int, **kwargs: Any) -> Any:
-        if not enabled(args):
-            return await function(args=args, batch_samples=batch_samples, partition_id=partition_id, **kwargs)
-        samples = _samples(batch_samples)
-        data = {"export_ids": [export_id(sample) for sample in samples], "send_start_time": time.time()}
-        with stages.data_transfer(
-            links=_sources(samples),
-            **_rollout_stage_options(
-                {
-                    "rl.batch.id": uuid.uuid4().hex,
-                    "rl.batch.size": len(samples),
-                    "rl.execution.side": "rollout",
-                    "rl.transfer.target": f"train_{partition_id}",
-                    "rl.transfer.target.step_id": f"iteration:{partition_id}",
-                }
-            ),
-        ) as observation:
-            try:
-                result = await function(args=args, batch_samples=batch_samples, partition_id=partition_id, **kwargs)
-                data["receive_ack_time"] = time.time()
-                return result
-            finally:
-                observation.freeze_end()
-                _record_transfer_results(observation, samples, data)
-
-    return call
 
 
 @best_effort

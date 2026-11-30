@@ -20,7 +20,7 @@ from relax.utils.device import get_ray_accelerator_name
 from relax.utils.env import KERNEL_CACHE_ENV_NAMES, Envs, validate_env
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
-from relax.utils.rl_trace_hooks import trace_transfer
+from relax.utils.rl_decorators import trace_transfer
 from relax.utils.types import Sample
 
 
@@ -657,7 +657,7 @@ def get_debug_data(args, rollout_id: int, batch_size, dp_rank: int) -> Dict[str,
     return convert_samples_to_train_data(args, selected_rows)
 
 
-@trace_transfer
+@trace_transfer(samples_arg="batch_samples", partition_arg="rollout_id")
 async def transfer_batch_to_data_system(
     args: Namespace,
     batch_samples: List,

@@ -614,10 +614,10 @@ def test_loaded_filter_preserves_failure(run, monkeypatch, enabled):
         assert records[0]["status"]["code"] == 2
 
 
-def test_transfer_backfill_keeps_source_iteration_and_real_ack(run):
+def test_transfer_backfill_keeps_source_step_and_export_ids(run):
     args, root = run
 
-    @hooks.trace_transfer
+    @decorators.trace_transfer(samples_arg="samples", partition_arg="rollout_id")
     async def transfer(args, samples, batch_count, rollout_id, client):
         return "ack"
 
@@ -626,23 +626,67 @@ def test_transfer_backfill_keeps_source_iteration_and_real_ack(run):
         assert asyncio.run(transfer(args, [[member]], 0, 3, None)) == "ack"
     record = spans(root, "rl.data.transfer")[0]
     assert attrs(record)["rl.step.id"] == "4"
-    assert attrs(record)["rl.transfer.target.step_id"] == "iteration:3"
-    assert artifact(record, "rl.transfer.data")["receive_ack_time"] > 0
+    assert attrs(record)["rl.transfer.target.step_id"] == "3"
     assert not spans(root, "rl.data.transfer.sample")
-    assert member.metadata["_rl_source"]["span_id"] == record["spanId"]
-    assert artifact(record, "rl.transfer.data")["members"] == [{"export_id": hooks.export_id(member)}]
+    assert artifact(record, "rl.transfer.data") == {"export_ids": [hooks.export_id(member)]}
 
 
-def test_failed_transfer_does_not_invent_ack(run):
+@pytest.mark.parametrize("error", [TimeoutError("no ACK"), asyncio.CancelledError()])
+def test_failed_transfer_preserves_error_and_records_export_ids(run, error):
     args, root = run
 
-    @hooks.trace_transfer
+    @decorators.trace_transfer(samples_arg="samples", partition_arg="rollout_id")
     async def transfer(args, samples, batch_count, rollout_id, client):
-        raise TimeoutError("no ACK")
+        raise error
 
-    with pytest.raises(TimeoutError):
+    with pytest.raises(type(error)) as raised:
         asyncio.run(transfer(args, [[sample()]], 0, 1, None))
-    assert "receive_ack_time" not in artifact(spans(root, "rl.data.transfer")[0], "rl.transfer.data")
+    assert raised.value is error
+    (record,) = spans(root, "rl.data.transfer")
+    assert record["status"]["code"] == 2
+    assert len(artifact(record, "rl.transfer.data")["export_ids"]) == 1
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_transfer_explicit_bindings_preserve_signature_defaults_and_result(run, monkeypatch, enabled):
+    import inspect
+
+    _, root = run
+    monkeypatch.setenv("RL_LENS_ENABLED", str(enabled).lower())
+    result = object()
+    values = [[sample()]]
+
+    async def put(marker, /, *, rows, destination=3):
+        assert marker is result
+        assert rows is values
+        assert destination == 3
+        return marker
+
+    wrapped = decorators.trace_transfer(samples_arg="rows", partition_arg="destination")(put)
+    assert inspect.signature(wrapped) == inspect.signature(put)
+    assert asyncio.run(wrapped(result, rows=values)) is result
+    records = spans(root, "rl.data.transfer")
+    assert len(records) == int(enabled)
+    if enabled:
+        assert attrs(records[0])["rl.transfer.target"] == "train_3"
+        assert artifact(records[0], "rl.transfer.data") == {"export_ids": [hooks.export_id(values[0][0])]}
+
+
+@pytest.mark.parametrize("samples_arg,partition_arg", [("missing", "destination"), ("rows", "kwargs")])
+def test_transfer_invalid_bindings_do_not_break_business(run, samples_arg, partition_arg):
+    _, root = run
+    result = object()
+    calls = []
+    values = [sample()]
+
+    @decorators.trace_transfer(samples_arg=samples_arg, partition_arg=partition_arg)
+    async def put(rows, destination, **kwargs):
+        calls.append((rows, destination))
+        return result
+
+    assert asyncio.run(put(values, 3)) is result
+    assert calls == [(values, 3)]
+    assert not spans(root, "rl.data.transfer")
 
 
 def test_storage_failure_does_not_break_business(run, monkeypatch):
@@ -1552,12 +1596,12 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
     async def prefill(owner, sample):
         return True
 
-    @hooks.trace_transfer
+    @decorators.trace_transfer(samples_arg="samples", partition_arg="partition")
     async def ordinary_put(args, samples, count, partition):
         return "ack"
 
-    @hooks.trace_agentic_transfer
-    async def agentic_put(**kwargs):
+    @decorators.trace_transfer(samples_arg="batch_samples", partition_arg="partition_id")
+    async def agentic_put(*, args, batch_samples, partition_id):
         return "ack"
 
     async def execute():
@@ -1607,11 +1651,13 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
         step = "0" if agentic else "1"
         assert (record["traceId"], record["parentSpanId"]) == (roots[step]["traceId"], roots[step]["spanId"])
         assert attrs(record)["rl.step.id"] == step
-        if name != "rl.data.filter":
+        if name not in ("rl.data.filter", "rl.data.transfer"):
             assert attrs(record)["rl.execution.side"] == "rollout"
             assert attrs(record)["rl.batch.id"] != attrs(roots[step])["rl.batch.id"]
         if name == "rl.data.transfer":
-            assert attrs(record)["rl.transfer.target.step_id"] == "iteration:0"
+            assert attrs(record)["rl.transfer.target.step_id"] == "0"
+            assert "rl.execution.side" not in attrs(record)
+            assert "rl.batch.id" not in attrs(record)
     tracing.flush()
     validate(root)
 
