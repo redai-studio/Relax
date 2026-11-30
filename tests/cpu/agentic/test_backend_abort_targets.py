@@ -106,10 +106,13 @@ async def test_abort_retries_connect_error_during_blocked_serve_lookup(monkeypat
     calls = []
     lookup_started = threading.Event()
     release_lookup = threading.Event()
+    lookup_finished = threading.Event()
+    lookup_blocked_on_retry = []
 
     def get_app_handle(_name):
         lookup_started.set()
         release_lookup.wait(timeout=3)
+        lookup_finished.set()
         raise RuntimeError("Serve controller did not return a handle")
 
     def handle(request):
@@ -118,13 +121,14 @@ async def test_abort_retries_connect_error_during_blocked_serve_lookup(monkeypat
         calls.append(json.loads(request.content)["rid"])
         if len(calls) == 1:
             raise httpx.ConnectError("connection refused", request=request)
+        lookup_blocked_on_retry.append(lookup_started.is_set() and not lookup_finished.is_set())
         return httpx.Response(200, json={})
 
     monkeypatch.setattr(serve, "get_app_handle", get_app_handle)
     try:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
             await asyncio.wait_for(adapter(client).abort_request("request"), timeout=2)
-        assert lookup_started.is_set()
+        assert lookup_blocked_on_retry == [True]
         assert calls == ["relax-agentic-r3-mm-exact-wire-id"] * 2
     finally:
         release_lookup.set()
@@ -173,6 +177,47 @@ async def test_abort_retires_only_confirmed_exited_worker(monkeypatch, exited):
                     await asyncio.wait_for(backend.abort_request("request"), timeout=0.5)
     assert calls == (["live", "stopped"] if exited else ["live", "stopped", "stopped"])
     assert retirements == [("http://router:80", "http://stopped:8000")] * (1 if exited else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [False, True], ids=["only-worker-retired", "same-url-replacement"])
+async def test_abort_retains_retired_target_until_final_abort(monkeypatch, replacement):
+    retired = False
+    posts = []
+    discoveries = 0
+
+    async def retire(url):
+        nonlocal retired
+        assert url == "http://stopped:8000"
+        retired = True
+        return True
+
+    def handle(request):
+        nonlocal discoveries
+        if request.url.path == "/workers":
+            discoveries += 1
+            workers = [{"url": "http://live:8000"}] if replacement else []
+            if not retired:
+                workers.append({"url": "http://stopped:8000"})
+            return httpx.Response(200, json={"workers": workers})
+        posts.append((request.url.host, json.loads(request.content)["rid"]))
+        if request.url.host == "stopped" and not (retired and replacement):
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        backend = adapter(client)
+        monkeypatch.setattr(backend, "_retire_exited_worker", retire)
+        await backend.abort_request("request", retain_request=True)
+        assert retired
+        posts.clear()
+
+        await backend.abort_request("request")
+        await backend.abort_request("request")
+
+    hosts = ["live", "stopped"] if replacement else ["stopped"]
+    assert posts == [(host, "relax-agentic-r3-mm-exact-wire-id") for host in hosts]
+    assert discoveries == 1
 
 
 @pytest.mark.asyncio

@@ -1405,20 +1405,62 @@ class SGLangEngine(RayActor):
                 return False
             time.sleep(0.5)
 
+    def _reconcile_scale_in_router_removal(self, worker_id: str, worker_url: str, timeout: float) -> bool:
+        response = requests.get(
+            f"http://{self.router_ip}:{self.router_port}/workers/{quote(worker_id, safe='')}",
+            timeout=min(timeout, 3.0),
+        )
+        if response.status_code == 404:
+            # Before DELETE, an absent row can still be a pending registration.
+            # After acceptance, the caller will also check that the URL is gone.
+            return self._router_unregister_submitted is True
+        response.raise_for_status()
+        worker = response.json()
+        if (
+            worker.get("id") != worker_id
+            or worker.get("url") != worker_url
+            or worker.get("metadata", {}).get("relax_actor_id") != ray.get_runtime_context().get_actor_id()
+        ):
+            return False
+
+        job = worker.get("job_status") or {}
+        # The Router also marks a workflow waiter timeout as "failed".
+        # Only a terminal failure before selecting workers permits a resend.
+        if (
+            self._router_unregister_submitted is True
+            and job.get("job_type") == "RemoveWorker"
+            and job.get("worker_url") == worker_url
+            and job.get("status") == "failed"
+            and (job.get("message") or "").startswith("Workflow failed at step find_workers_to_remove:")
+        ):
+            self._router_unregister_submitted = False
+        return True
+
     def unregister_from_router(self, wait_for_removal: bool = False, timeout: float = 30.0) -> bool:
         if self.node_rank != 0 or not self.router_ip or not self.router_port:
             return True
         worker_url = f"http://{self.server_host}:{self.server_port}"
         async_removal = parse(sglang_router.__version__) >= parse("0.3.0")
-        if self._router_unregister_submitted is True:
-            return not wait_for_removal or not async_removal or self._wait_for_router_removal(worker_url, timeout)
-        if self._router_unregister_submitted is None:
-            removed = self._wait_for_router_removal(worker_url, timeout, wait=wait_for_removal)
-            if removed:
-                self._router_unregister_submitted = True
-            return removed
-
         try:
+            if (
+                async_removal
+                and wait_for_removal
+                and self._router_unregister_submitted is not None
+                and self._router_worker_id is not None
+                and getattr(self, "_is_scaled_out", False)
+                and self.worker_type == "regular"
+                and not getattr(self.args, "router_dp_aware", False)
+                and not self._reconcile_scale_in_router_removal(self._router_worker_id, worker_url, timeout)
+            ):
+                return False
+            if self._router_unregister_submitted is True:
+                return not wait_for_removal or not async_removal or self._wait_for_router_removal(worker_url, timeout)
+            if self._router_unregister_submitted is None:
+                removed = self._wait_for_router_removal(worker_url, timeout, wait=wait_for_removal)
+                if removed:
+                    self._router_unregister_submitted = True
+                return removed
+
             worker_id = self._router_worker_id if async_removal else worker_url
             if worker_id is None:
                 workers_response = requests.get(

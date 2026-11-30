@@ -746,10 +746,7 @@ class SGLangBackendAdapter:
 
         async def abort(url: str, *, final: bool) -> None:
             async def retire() -> bool:
-                if not await self._retire_exited_worker(url):
-                    return False
-                targets.discard(url)
-                return True
+                return await self._retire_exited_worker(url)
 
             await post(
                 f"{url}/abort_request", {"rid": attempt.wire_id}, client=self._managed_http, on_connect_error=retire

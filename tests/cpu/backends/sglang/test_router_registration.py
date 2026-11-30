@@ -518,6 +518,77 @@ def test_unregister_wait_timeout_continues_polling_without_another_delete(monkey
     assert requests.deletes == ["http://router:30000/workers/physical-worker-id"]
 
 
+def test_scale_in_waits_for_registration_before_submitting_delete(monkeypatch, sglang_engine_module):
+    requests = _RouterRequests(worker_lists=[[]])
+    engine = _make_engine(sglang_engine_module)
+    engine._is_scaled_out = True
+    engine._router_worker_id = "physical-worker-id"
+    worker_url = engine.get_url()
+    worker = {"id": engine._router_worker_id, "url": worker_url}
+    get = requests.get
+
+    def get_worker(url, timeout):
+        if url.endswith("/physical-worker-id"):
+            return _Response(200, worker)
+        return get(url, timeout)
+
+    monkeypatch.setattr(requests, "get", get_worker)
+    monkeypatch.setattr(sglang_engine_module, "requests", requests)
+    assert not engine.unregister_from_router(wait_for_removal=True, timeout=1.0)
+    assert requests.deletes == []
+
+    worker["metadata"] = {"relax_actor_id": "replacement-actor"}
+    assert engine.unregister_from_router(wait_for_removal=True, timeout=1.0)
+    assert requests.deletes == ["http://router:30000/workers/physical-worker-id"]
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "owner_match", "retry"),
+    [
+        ("failed", "Workflow failed at step find_workers_to_remove: no worker", True, True),
+        ("failed", "Workflow failed at step find_workers_to_remove: no worker", False, False),
+        ("failed", "Workflow timeout after 30s for http://worker:8000", True, False),
+        ("processing", None, True, False),
+    ],
+    ids=["terminal", "other-actor-same-id", "workflow-wait-timeout", "in-flight"],
+)
+def test_scale_in_retries_only_definitively_failed_delete_for_owned_worker(
+    monkeypatch, sglang_engine_module, status, message, owner_match, retry
+):
+    engine = _make_engine(sglang_engine_module)
+    engine._is_scaled_out = True
+    engine._router_worker_id = "physical-worker-id"
+    worker_url = engine.get_url()
+    worker = {"id": engine._router_worker_id, "url": worker_url, "metadata": {"relax_actor_id": "replacement-actor"}}
+    requests = _RouterRequests(worker_lists=[[worker]])
+    get, delete = requests.get, requests.delete
+
+    def get_worker(url, timeout):
+        if url.endswith("/physical-worker-id"):
+            return _Response(200, worker)
+        return get(url, timeout)
+
+    def queue_delete(url, timeout):
+        response = delete(url, timeout)
+        if len(requests.deletes) == 2:
+            requests.worker_lists = [[]]
+        return response
+
+    monkeypatch.setattr(requests, "get", get_worker)
+    monkeypatch.setattr(requests, "delete", queue_delete)
+    monkeypatch.setattr(sglang_engine_module, "requests", requests)
+    monkeypatch.setattr(sglang_engine_module, "time", _Clock())
+
+    assert not engine.unregister_from_router(wait_for_removal=True, timeout=1.0)
+    assert len(requests.deletes) == 1
+    if not owner_match:
+        worker["metadata"]["relax_actor_id"] = "new-actor"
+    worker["job_status"] = {"job_type": "RemoveWorker", "worker_url": worker_url, "status": status, "message": message}
+
+    assert engine.unregister_from_router(wait_for_removal=True, timeout=1.0) is retry
+    assert len(requests.deletes) == 1 + retry
+
+
 def test_retire_exited_worker_lost_delete_response_is_polled_across_shutdown(monkeypatch, sglang_engine_module):
     requests = _RouterRequests(worker_lists=[[{"url": "http://worker:8000@0"}, {"url": "http://worker:8000@1"}]])
     delete = requests.delete
