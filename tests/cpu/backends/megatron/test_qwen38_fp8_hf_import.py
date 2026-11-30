@@ -75,7 +75,11 @@ def api(monkeypatch, patched_source):
     install("megatron.core", mpu=parallel, parallel_state=parallel, DistributedDataParallel=torch.nn.Module)
     install("megatron.core.fp8_utils", FP8_TENSOR_CLASS=(), HAVE_TE_FP8_TENSOR_CLASS=False)
     install("megatron.core.transformer.module", MegatronModule=torch.nn.Module, Float16Module=torch.nn.Module)
-    install("megatron.core.transformer.transformer_config", TransformerConfig=placeholder("TransformerConfig"))
+    install(
+        "megatron.core.transformer.transformer_config",
+        TransformerConfig=placeholder("TransformerConfig"),
+        MLATransformerConfig=placeholder("MLATransformerConfig"),
+    )
     install(
         "megatron.core.utils",
         get_pg_rank=lambda group: 0 if group is None else group.rank(),
@@ -103,16 +107,25 @@ def api(monkeypatch, patched_source):
         **{name: placeholder(name) for name in ("AdapterWeight", "AdapterWeightConversionTask", "MegatronPeftBridge")},
     )
     install("megatron.bridge.models.conversion.quant_bridge", MegatronQuantizationBridge=placeholder("QuantBridge"))
-    install("megatron.bridge.models.conversion.transformers_compat", rope_theta_from_hf=lambda config: None)
+    install(
+        "megatron.bridge.models.conversion.transformers_compat",
+        rope_theta_from_hf=lambda config: None,
+        partial_rotary_factor_from_hf=lambda config: None,
+    )
     install("megatron.bridge.models.decorators.dispatch", dispatch=lambda function: function)
     install("megatron.bridge.models.gpt.model_config", BridgeGPTModelConfig=placeholder("BridgeGPTModelConfig"))
     install("megatron.bridge.models.model_provider", ModelProviderMixin=placeholder("ModelProviderMixin"))
     install("megatron.bridge.models.transformer_config", TransformerConfig=placeholder("BridgeTransformerConfig"))
     install("megatron.bridge.utils", fusions=SimpleNamespace())
     install("megatron.bridge.utils.activation_map", ACTIVATION_FUNC_MAP={})
+    install("megatron.bridge.models.hf_pretrained.causal_lm", PreTrainedCausalLM=placeholder("PreTrainedCausalLM"))
     state = load("bridge/models/hf_pretrained/state.py")
     utils = load("bridge/models/conversion/utils.py")
     load("bridge/models/conversion/quantization_utils.py")
+    # These modules are available with the CUDA image's newer Bridge pin.
+    for relative in ("bridge/models/conversion/gtp.py", "bridge/models/conversion/fp8_export.py"):
+        if (patched_source / relative).is_file():
+            load(relative)
     mapping = load("bridge/models/conversion/param_mapping.py")
     load("bridge/models/conversion/quant_mapping.py")
     load("bridge/models/conversion/mapping_registry.py")

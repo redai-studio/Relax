@@ -253,6 +253,8 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
                 continue
             old_val = getattr(provider, attr)
             new_val = args_dict[attr]
+            if attr == "linear_cp_mode" and new_val is None:
+                continue
             if attr == "cp_comm_type" and isinstance(new_val, list) and len(new_val) == 1:
                 new_val = new_val[0]
             if getattr(args, "dynamic_context_parallel", False):
@@ -385,8 +387,8 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
             )
             provider.apply_dsa_kernel_fusion = want_fusion
 
-    _validate_linear_cp_mode(args, provider)
     provider.finalize()
+    _validate_linear_cp_mode(args, provider)
 
     # Pickle provider for offline inspection / reproducibility (only on rank 0)
     if not dist.is_initialized() or dist.get_rank(group=dist.group.WORLD) == 0:
