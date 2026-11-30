@@ -555,6 +555,7 @@ def test_controller_startup_preserves_tokenizer_caches(monkeypatch, tmp_path, us
         resource={ROLES.rollout: (1, 0)},
         data_source_path="test.data_source",
         num_rollout=2,
+        rollout_global_dataset=False,
     )
     agentic_paths = []
 

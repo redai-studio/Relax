@@ -79,6 +79,7 @@ def test_register_all_serve_sft_colocate_uses_optional_roles(
             colocate=True,
             resource={role: (1, 1) for role in algo},
             data_source_path="test.data_source",
+            rollout_global_dataset=False,
         ),
         runtime_env=None,
         _health_manager=Mock(),

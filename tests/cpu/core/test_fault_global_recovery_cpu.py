@@ -538,7 +538,7 @@ def test_actual_actor_setter_sync_matches_plan_condition(fully_async, hybrid, lo
         config=SimpleNamespace(fully_async=fully_async, hybrid=hybrid, loss_type=loss_type, train_backend="megatron"),
         actor_model=worker,
     )
-    manager = SimpleNamespace(get_lora_training_config=SimpleNamespace(remote=lambda: None))
+    manager = object()
     namespace[fn.name](owner, manager)
     assert calls == (["manager", "sync"] if (not fully_async or hybrid) and loss_type is None else ["manager"])
 

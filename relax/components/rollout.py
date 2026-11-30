@@ -18,7 +18,7 @@ from relax.components.base import Base
 from relax.components.recovery import RecoveryGate
 from relax.distributed.coordination import PeerStepBarrier
 from relax.distributed.ray.placement_group import create_rollout_manager
-from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
+from relax.engine.rollout.base_types import EvalJudgeError
 from relax.utils.env import Envs
 from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.tq.lifecycle import attach_tq_client, training_partition_steps
@@ -385,17 +385,6 @@ class Rollout(Base):
         if self._run_task is not None and not self._run_task.done():
             await self._run_task
             return
-        if self.config.rollout_global_dataset and not self._resume_data_source:
-            try:
-                await self.rollout_manager.load.remote(self.step - 1)
-            except Exception as e:
-                self._logger.exception(f"Failed to load global dataset: {e}")
-                if (
-                    isinstance(e, DatasetStateMismatchError)
-                    or (getattr(self.config, "sampling_config", None) or {}).get("algorithm") == "art"
-                ):
-                    raise
-
         self._run_task = asyncio.ensure_future(self._async_run())
         await self._run_task
 

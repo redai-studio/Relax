@@ -22,7 +22,6 @@ def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
     attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
     attempt.send_done.set()  # The generate response was lost before cleanup began.
     backend._requests = {"request": attempt}
-    backend._session_endpoints = {}
     backend._session_lifecycle = lifecycle
 
     backend._managed_http = client
@@ -92,23 +91,24 @@ async def test_abort_empty_worker_discovery_keeps_request_owner(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lifecycle", [False, True])
-async def test_session_close_retains_managed_endpoint_until_abort_ack(monkeypatch, lifecycle):
+async def test_session_close_preserves_pending_abort_target(monkeypatch, lifecycle):
     calls = []
 
     def handle(request):
         calls.append((request.url.host, request.url.path))
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": [{"url": "http://current-engine"}]})
         return httpx.Response(200, json={})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         backend = adapter(monkeypatch, client, lifecycle=lifecycle)
         backend._requests["request"].targets.add("http://original-engine")
-        backend._session_endpoints["session"] = {"http://original-engine"}
         assert await backend.close_session("session", timeout_s=1)
         assert backend._requests["request"].targets == {"http://original-engine"}
         await backend.abort_request("request")
-        assert not backend._requests and not backend._session_endpoints
+        assert not backend._requests
     assert ("original-engine", "/abort_request") in calls
-    assert all(host == "original-engine" for host, _ in calls)
+    assert (("current-engine", "/close_session") in calls) == lifecycle
 
 
 @pytest.mark.asyncio

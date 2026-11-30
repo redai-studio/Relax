@@ -53,6 +53,7 @@ def test_rollout_only_reuses_teacher_placement_group(monkeypatch) -> None:
         num_rollout=1,
         advantage_estimator="grpo",
         data_source_path="relax.engine.rollout.data_source.RolloutDataSource",
+        rollout_global_dataset=False,
         resource={"actor": (1, 8), "rollout": (1, 4), "teacher": (1, 4)},
     )
     instance.serve_dict = {}

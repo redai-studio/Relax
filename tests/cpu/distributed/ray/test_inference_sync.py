@@ -183,9 +183,7 @@ def test_run_step_evaluation_probes_carry_timeout(monkeypatch):
     shell.args = Namespace(rollout_http_timeout=17.0)
     shell.rollout_manager = object()  # non-None -> has_rollout
 
-    inference_sync._evaluate_rollout(
-        shell.args, 3, asynchronous=True, managed=getattr(shell, "_managed_lora_publication", False)
-    )
+    inference_sync._evaluate_rollout(shell.args, 3, asynchronous=True)
 
     by_url = dict(calls)
     assert any(u.endswith("/evaluate") for u in by_url)
@@ -197,8 +195,7 @@ def test_run_step_evaluation_probes_carry_timeout(monkeypatch):
             assert kwargs.get("timeout") == shell.args.rollout_http_timeout, url
 
 
-@pytest.mark.parametrize("managed", [False, True])
-def test_run_step_evaluation_ends_update_weight_even_if_evaluate_fails(monkeypatch, managed):
+def test_run_step_evaluation_ends_update_weight_even_if_evaluate_fails(monkeypatch):
     # Regression: /evaluate failing must NOT skip the /end_update_weight cleanup,
     # otherwise rollout + health monitoring stay paused forever.
 
@@ -214,10 +211,10 @@ def test_run_step_evaluation_ends_update_weight_even_if_evaluate_fails(monkeypat
     monkeypatch.setattr(inference_sync.requests, "get", _get)
 
     args = SimpleNamespace(rollout_http_timeout=120.0)
-    inference_sync._evaluate_rollout(args, 3, asynchronous=True, managed=managed)
+    inference_sync._evaluate_rollout(args, 3, asynchronous=True)
 
     assert any(u.endswith("/evaluate") for u in calls)
-    assert any(u.endswith("/end_update_weight") for u in calls) is (not managed)
+    assert any(u.endswith("/end_update_weight") for u in calls)
 
 
 def test_evaluation_propagates_discovery_failure_and_ends_update(monkeypatch):
@@ -227,7 +224,7 @@ def test_evaluation_propagates_discovery_failure_and_ends_update(monkeypatch):
     monkeypatch.setattr(inference_sync.requests, "get", request)
 
     with pytest.raises(OSError, match="no rollout address"):
-        inference_sync._evaluate_rollout(SimpleNamespace(rollout_http_timeout=17), 3, asynchronous=True, managed=False)
+        inference_sync._evaluate_rollout(SimpleNamespace(rollout_http_timeout=17), 3, asynchronous=True)
 
     request.assert_called_once_with("http://rollout/end_update_weight", timeout=17)
 
@@ -244,25 +241,7 @@ def test_run_step_evaluation_swallows_timeout(monkeypatch):
     shell.rollout_manager = object()
 
     # Timeout must be swallowed (existing ``except Exception``) -> no raise.
-    inference_sync._evaluate_rollout(
-        shell.args, 3, asynchronous=True, managed=getattr(shell, "_managed_lora_publication", False)
-    )
-
-
-@pytest.mark.parametrize("actor_fwd_absent", [False, True])
-def test_managed_health_check_never_enters_legacy_rollout_pause(monkeypatch, actor_fwd_absent):
-    args = SimpleNamespace(true_on_policy_mode=actor_fwd_absent, hybrid=False, rollout_http_timeout=10)
-    get_url = MagicMock(return_value="http://actor-fwd")
-    request = MagicMock(return_value=_Resp())
-    monkeypatch.setattr(inference_sync, "get_serve_url", get_url)
-    monkeypatch.setattr(inference_sync.requests, "get", request)
-    assert inference_sync.check_services_health(args, managed=True) == (actor_fwd_absent, False)
-    if actor_fwd_absent:
-        get_url.assert_not_called()
-        request.assert_not_called()
-    else:
-        get_url.assert_called_once_with("actor_fwd")
-        request.assert_called_once_with("http://actor-fwd/get_step", timeout=10)
+    inference_sync._evaluate_rollout(shell.args, 3, asynchronous=True)
 
 
 @pytest.mark.parametrize("mode", ["sft", "dpo", "rm", "debug", "unbound"])
@@ -272,7 +251,7 @@ def test_offline_and_no_peer_training_never_enter_rl_sync(monkeypatch, mode):
     group = SimpleNamespace(async_inference_call=lambda method, step: methods.append((method, step)) or [])
     request = MagicMock(side_effect=AssertionError("unexpected RL peer request"))
     monkeypatch.setattr(inference_sync.requests, "get", request)
-    inference_sync.complete_inference_step(args, group, 3, has_rollout=mode != "unbound", managed=False)
+    inference_sync.complete_inference_step(args, group, 3, has_rollout=mode != "unbound")
     assert methods == [("finish_training_metrics", 3)] + (
         [("evaluate_after_training", 3)] if mode in {"sft", "dpo", "rm"} else []
     )

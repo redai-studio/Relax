@@ -147,7 +147,7 @@ def test_initial_hybrid_dcs_sync_restores_offloaded_state_and_tp_group(
         loss_type="policy_loss",
         train_backend="megatron",
     )
-    manager = SimpleNamespace(get_lora_training_config=SimpleNamespace(remote=lambda: None))
+    manager = object()
     monkeypatch.setattr(actor_module.ray, "get", lambda value: value)
     service = SimpleNamespace(config=config, actor_model=actor)
     if fail_sync:
@@ -263,9 +263,7 @@ def test_consecutive_hybrid_steps_sync_after_offload_and_checkpoint(
             async_inference_call=lambda method, *args, **kwargs: [getattr(actor, method)(*args, **kwargs)],
             async_update_weights=lambda: [actor.update_weights()],
         )
-        inference_sync.complete_inference_step(
-            actor.args, group, step, has_rollout=True, managed=False, settle=lambda refs: refs
-        )
+        inference_sync.complete_inference_step(actor.args, group, step, has_rollout=True, settle=lambda refs: refs)
         assert not state.awake and state.tp_group is None
     assert state.events.count("push") == (2 if handshake_ok else 0)
     assert state.events.count("checkpoint") == (2 if save_checkpoint else 0)

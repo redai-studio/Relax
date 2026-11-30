@@ -73,7 +73,7 @@ from relax.utils.tq.lifecycle import (
     verify_cluster_attach,
 )
 from relax.utils.training.ppo_utils import validate_ppo_config
-from relax.utils.utils import compute_dp_size, recovery_load_path
+from relax.utils.utils import compute_dp_size, recovery_load_path, resolve_rollout_start
 
 
 def create_data_source_actor(config: Namespace, data_source_cls: Any) -> Any:
@@ -1238,6 +1238,8 @@ class Controller:
 
     def register_all_serve(self):
         validate_ppo_config(self.config)
+        if self.config.rollout_global_dataset:
+            self.config.start_rollout_id = resolve_rollout_start(self.config)
 
         teacher_pg, self._teacher_manager = maybe_start_managed_opd_teacher(
             self.config,
@@ -1273,6 +1275,8 @@ class Controller:
             if str(role) == "rollout":
                 data_source_cls = load_function(self.config.data_source_path)
                 data_source = create_data_source_actor(self.config, data_source_cls)
+                if self.config.rollout_global_dataset:
+                    ray.get(data_source.load.remote(self.config.start_rollout_id - 1))
             else:
                 data_source = None
             # Optional roles (e.g. reference) may be absent from resource config

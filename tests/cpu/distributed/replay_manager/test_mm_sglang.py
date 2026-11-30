@@ -283,15 +283,23 @@ async def test_agentic_mm_response_lease_follows_wire_request(capture, monkeypat
         return httpx.Response(200, json={"output_ids": [2], "meta_info": meta})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(worker)) as client:
-        adapter._managed_http = client
+
+        async def post(url, payload, **kwargs):
+            response = await client.post(url, json=payload)
+            response.raise_for_status()
+            return response.json()
+
+        async def workers():
+            return ["http://worker"]
+
+        monkeypatch.setattr(agentic, "post", post)
+        monkeypatch.setattr(adapter, "_worker_urls", workers)
         result = adapter.generate(
             input_ids=[1],
             image_data=["image"],
             sampling_params={},
             session_id="s",
             request_id="r",
-            engine_url="http://worker",
-            lora_path="v",
         )
         if delivery == "success":
             meta = (await result).meta_info

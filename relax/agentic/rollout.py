@@ -928,6 +928,9 @@ async def _init_agentic_resident_pipeline_async(
             data_system_client=data_system_client,
         )
         _RESIDENT_PIPELINE = pipeline
+        if args.agentic_prelaunch and args.num_rollout > 0:  # Skip train prelaunch for eval-only runs.
+            prepare_domain.open_step(prelaunch_next_step=True)
+            prepare_domain.fill()
     except BaseException:
         if runtime_domain is not None:
             await runtime_domain.shutdown()
@@ -1133,10 +1136,6 @@ def shutdown_agentic_resident_pipeline() -> None:
 def bind_agentic_router(router_ip: str, router_port: int) -> None:
     """Publish the ready router on the resident Pipeline's event loop."""
     _run_on_resident_async_loop(get_agentic_resident_pipeline().runtime_domain.bind_router(router_ip, router_port))
-
-
-def bind_agentic_lora_runtime(handle: Any) -> None:
-    _run_on_resident_async_loop(get_agentic_resident_pipeline().runtime_domain.bind_lora_runtime(handle))
 
 
 def _aggregate_agentic_timing(samples: list[Sample]) -> dict[str, float]:

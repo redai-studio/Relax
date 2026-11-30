@@ -570,9 +570,7 @@ class SGLangBackendAdapter:
             resolve_score_centering_vocab_size(args)
         self._session_lifecycle = args.agentic_session_lifecycle
         self._requests: dict[str, _BackendAttempt] = {}
-        self._session_endpoints: dict[str, set[str]] = {}
         # Worker discovery and cleanup must not queue behind routed generation.
-        # Managed generation also uses this client and is already bounded by request permits.
         self._managed_http = httpx.AsyncClient(timeout=None, limits=httpx.Limits(max_connections=None))
         self.tokenizer = self._resources.tokenizer
         self.compiler = SGLangMessageCompiler(
@@ -604,11 +602,7 @@ class SGLangBackendAdapter:
         evaluation: bool = False,
         routed_experts_start_len: int = 0,
         fail_fast_no_workers: bool = False,
-        lora_path: str | None = None,
-        engine_url: str | None = None,
     ) -> BackendGenerateResult:
-        if (lora_path is None) != (engine_url is None):
-            raise ValueError("managed generation requires both a version and an engine endpoint")
         producer = replay_data_manager.register_producer(rollout_kinds(self._args))
         payload = {
             "input_ids": input_ids,
@@ -616,6 +610,10 @@ class SGLangBackendAdapter:
             **producer.request_options(evaluation=evaluation, request_id=request_id),
             "return_logprob": return_logprob,
         }
+        if getattr(self._args, "lora_rank", 0) > 0 and getattr(self._args, "lora_adapter_mode", False):
+            from relax.utils.megatron_peft_utils import LORA_ADAPTER_NAME
+
+            payload["lora_path"] = LORA_ADAPTER_NAME
         sc_sampling_mode = (
             configure_score_centering_request(self._args, payload)
             if return_logprob and collect_score_centering
@@ -633,17 +631,13 @@ class SGLangBackendAdapter:
             # The full input_ids remain authoritative; session_id only tags
             # the resulting radix leaves for terminal cleanup.
             payload["session_id"] = session_id
-        if lora_path is not None:
-            payload["lora_path"] = lora_path
-            if session_id:
-                self._session_endpoints.setdefault(session_id, set()).add(engine_url)
         headers = None
         if session_id and any(
             policy in ("consistent_hashing", "manual") for policy in router_routing_policies(self._args)
         ):
             headers = {"X-SMG-Routing-Key": session_id}
         started = time.monotonic()
-        attempt = _BackendAttempt(payload["rid"], {engine_url} if engine_url else set())
+        attempt = _BackendAttempt(payload["rid"], set())
         self._requests[request_id] = attempt
 
         async def post_to_router(url: str, payload: dict, **kwargs: Any) -> dict:
@@ -660,8 +654,8 @@ class SGLangBackendAdapter:
         try:
             output = await post_generation_request(
                 replay_data_manager,
-                self._managed_post if engine_url else post_to_router,
-                f"{engine_url or self._router_url}/generate",
+                post_to_router,
+                f"{self._router_url}/generate",
                 payload,
                 headers=headers,
                 fail_fast_no_workers=fail_fast_no_workers,
@@ -724,13 +718,6 @@ class SGLangBackendAdapter:
             raw_output_ids=tokens,
         )
 
-    async def _managed_post(self, url: str, payload: dict, *, headers: dict | None, **_kwargs: Any) -> dict:
-        # The general post helper may resend through a local client after a
-        # distributed transport error. That is ambiguous for generation.
-        response = await self._managed_http.post(url, json=payload, headers=headers)
-        response.raise_for_status()
-        return response.json()
-
     async def abort_request(self, request_id: str, *, retain_request: bool = False) -> None:
         attempt = self._requests.get(request_id)
         if attempt is None:
@@ -774,11 +761,10 @@ class SGLangBackendAdapter:
         """Release one terminal Session from every engine radix cache."""
 
         if not self._session_lifecycle:
-            self._session_endpoints.pop(session_id, None)
             return True
 
         async def close_all_workers() -> list[Any]:
-            urls = self._session_endpoints.get(session_id) or await self._worker_urls()
+            urls = await self._worker_urls()
             if not urls:
                 raise RuntimeError("Cannot close a backend session without any worker targets")
             return await asyncio.gather(
@@ -790,9 +776,6 @@ class SGLangBackendAdapter:
             outcomes = await asyncio.wait_for(close_all_workers(), timeout=timeout_s)
         except Exception:
             return False
-        finally:
-            # Cache-close completion is not acknowledgement of a request abort.
-            self._session_endpoints.pop(session_id, None)
         return all(not isinstance(outcome, BaseException) for outcome in outcomes)
 
     async def _worker_urls(self) -> list[str]:
@@ -1030,19 +1013,6 @@ class RuntimeDomain:
             asyncio.gather(*(handle.set_router_address.remote(router_ip, router_port) for handle in handles)),
             timeout=self.args.rollout_engine_init_timeout,
         )
-
-    async def bind_lora_runtime(self, handle: Any) -> None:
-        """Configure the shared train/Eval Session owners before launch."""
-        outcomes = await asyncio.gather(
-            *(shard.handle.set_lora_runtime.remote(handle, shard.actor_name) for shard in self._shards),
-            return_exceptions=True,
-        )
-        if any(isinstance(outcome, BaseException) for outcome in outcomes):
-            # A mixed fleet must never accept a group on the unmanaged path.
-            await asyncio.gather(*(shard.handle.shutdown.remote() for shard in self._shards), return_exceptions=True)
-            raise RuntimeError("failed to configure the managed LoRA Session fleet") from next(
-                outcome for outcome in outcomes if isinstance(outcome, BaseException)
-            )
 
     @property
     def interrupted_group_ids(self) -> Tuple[str, ...]:

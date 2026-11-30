@@ -874,6 +874,37 @@ def checkpoint_resume_step(path: str, ckpt_step: Optional[int] = None) -> int:
     return iteration + 1
 
 
+def resolve_rollout_start(args: Namespace) -> int:
+    """Select the startup cursor without loading model tensors."""
+    configured = args.start_rollout_id
+    if args.train_backend == "fsdp_turbo" and args.load:
+        from relax.backends.fsdp_turbo.checkpoint_metadata import _LATEST, _resolve_checkpoint_directory
+
+        selected = Path(_resolve_checkpoint_directory(getattr(args, "_turbo_recovery_load_path", args.load)))
+        args._turbo_recovery_load_path = str(selected)
+        marker = selected / _LATEST
+        iteration = 0
+        if marker.is_file():
+            iteration = int(marker.read_text().strip())
+        else:
+            for path in (selected, selected.resolve()):
+                if path.name.isdecimal():
+                    iteration = int(path.name)
+                    break
+        return configured if args._start_rollout_id_explicit else iteration + 1
+    if args.train_backend == "fsdp":
+        from relax.backends.fsdp.checkpoint import find_latest_committed
+
+        iteration = find_latest_committed(args.load, args.generation_task) if args.load else None
+        return configured if args._start_rollout_id_explicit else (0 if iteration is None else iteration + 1)
+    if args.load and not args.finetune and (Path(args.load) / "latest_checkpointed_iteration.txt").is_file():
+        restored = checkpoint_resume_step(args.load, args.ckpt_step)
+        args.ckpt_step = restored - 1
+        if configured is None or (not args._start_rollout_id_explicit and configured == 0 and restored > 1):
+            return restored
+    return configured or 0
+
+
 def recovery_load_path(args: Namespace) -> Optional[str]:
     """Determine the checkpoint path to load for recovery, if applicable."""
     load_path = None
@@ -893,7 +924,8 @@ def recovery_load_path(args: Namespace) -> Optional[str]:
             args._turbo_recovery_load_path, args.no_load_optim = checkpoint_recovery_load_policy(args, load_path)
         args.no_load_rng = args.no_save_rng
         args.finetune = False
-        # A save may finish before teardown; use the backend's actual loaded step.
+        # Re-read the latest committed checkpoint when recovery rebuilds services.
+        args.ckpt_step = None
         args.start_rollout_id = None
         args._start_rollout_id_explicit = False
         args.load = load_path
