@@ -23,33 +23,45 @@ source "${RELAX_ROOT}/scripts/models/qwen38-flash-next.sh"
 : "${MEGATRON:?Set MEGATRON to the compatible Megatron-LM checkout}"
 # Use the unified image's installed Bridge, Python dependencies and HybridEP.
 # Do not prepend the pre-refactor /opt/qwen38-flash-next runtime.
-seq_length=
+seq_length=${QWEN38_SFT_SEQ_LENGTH:-}
+pp_size=1
+pp_layout='Et*48mL'
 image_max_tokens=128
 pad_multiple=4096
 linear_cp_mode=headwise
 max_tokens_per_gpu=32768
 gdn_prebuild_route=0
 hc_bypass_rows=65536
-case "${QWEN38_SFT_ORDINAL_RECIPE:-}" in
+case "${seq_length}" in
     "") : "${RELAX_HYBRID_EP_COMMIT:?Use the unified Blackwell image with HybridEP installed}" ;;
-    128k-text|128k-mm) seq_length=131072; cp_size=4 ;;
-    256k)
-        seq_length=262144
+    131072) cp_size=4 ;;
+    262144)
         cp_size=8
         pad_multiple=16384
         image_max_tokens=16384
         ;;
-    512k) seq_length=524288; cp_size=16 ;;
-    1m)
-        seq_length=1048576
-        cp_size=32
-        linear_cp_mode=chunkwise
-        # A full-length singleton can exceed the regular packing budget.
-        max_tokens_per_gpu=16384
-        gdn_prebuild_route=1
-        hc_bypass_rows=16384
+    524288) cp_size=16 ;;
+    1048576)
+        export NUM_STEPS="${NUM_STEPS:-50}" GBS="${GBS:-32}"
+        export LR_DECAY_ITERS="${LR_DECAY_ITERS:-200}" SEED="${SEED:-9714}"
+        case "${QWEN38_SFT_1M_PP_SIZE:-2}" in
+            1)
+                cp_size=32
+                linear_cp_mode=chunkwise
+                # A full-length singleton can exceed the regular packing budget.
+                max_tokens_per_gpu=16384
+                gdn_prebuild_route=1
+                hc_bypass_rows=16384
+                ;;
+            2)
+                cp_size=16
+                pp_size=2
+                pp_layout='Et*24|t*24mL'
+                ;;
+            *) echo "The 1M recipe supports PP1/CP32 or PP2/CP16" >&2; exit 2 ;;
+        esac
         ;;
-    *) echo "Unknown Qwen3.8 SFT recipe: ${QWEN38_SFT_ORDINAL_RECIPE}" >&2; exit 2 ;;
+    *) echo "Unsupported Qwen3.8 SFT sequence length: ${seq_length}" >&2; exit 2 ;;
 esac
 case "${QWEN38_SFT_MODALITY:-multimodal}" in
     text|multimodal) ;;
@@ -154,11 +166,13 @@ if [[ -n "${seq_length}" ]]; then
         "RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE=${gdn_prebuild_route}"
         RELAX_QWEN38_PLE_CP_FUSED_CONV=0
     )
-    ENV_ARGS+=("RELAX_QSA_EXACT_FRESH_MODE=${RELAX_QSA_EXACT_FRESH_MODE:-ordinal-full}")
-    if [[ "${seq_length}" == 131072 ]]; then
-        ENV_ARGS+=("RELAX_FLA_CONV_NB_MODE=${RELAX_FLA_CONV_NB_MODE:-none}")
-    else
-        ENV_ARGS+=(OPENBLAS_NUM_THREADS=1)
+    if [[ -n "${RELAX_QSA_EXACT_FRESH_MODE:-}" ]]; then
+        ENV_ARGS+=("RELAX_QSA_EXACT_FRESH_MODE=${RELAX_QSA_EXACT_FRESH_MODE}")
+        if [[ "${seq_length}" == 131072 ]]; then
+            ENV_ARGS+=("RELAX_FLA_CONV_NB_MODE=${RELAX_FLA_CONV_NB_MODE:-none}")
+        else
+            ENV_ARGS+=(OPENBLAS_NUM_THREADS=1)
+        fi
     fi
     if [[ -n "${CUDA_HOME:-}" ]]; then
         ENV_ARGS+=("CUDA_HOME=${CUDA_HOME}")
@@ -175,12 +189,12 @@ if [[ -n "${GLOO_SOCKET_IFNAME:-}" ]]; then
 fi
 unset NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN
 export "${ENV_ARGS[@]}"
-TRAIN_ENV_JSON=$(python3 - "${ENV_ARGS[@]}" <<'PYENV'
+TRAIN_ENV_JSON=$(python3 - "${seq_length}" "${ENV_ARGS[@]}" <<'PYENV'
 import json
 import os
 import sys
-env = dict(item.split("=", 1) for item in sys.argv[1:])
-if os.environ.get("QWEN38_SFT_ORDINAL_RECIPE"):
+env = dict(item.split("=", 1) for item in sys.argv[2:])
+if sys.argv[1]:
     runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}")
     env["LD_LIBRARY_PATH"] = runtime.get("env_vars", {}).get("LD_LIBRARY_PATH", env["LD_LIBRARY_PATH"])
 print(json.dumps(env))
@@ -221,8 +235,8 @@ if [[ -n "${seq_length}" ]]; then
     # MoK reserves one context-parallel shard of a full sequence per rank.
     mok_local_tokens=$((seq_length / cp_size))
     PARALLEL_ARGS+=(
-        --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1
-        --context-parallel-size "${cp_size}" --pipeline-model-parallel-layout 'Et*48mL'
+        --tensor-model-parallel-size 1 --pipeline-model-parallel-size "${pp_size}"
+        --context-parallel-size "${cp_size}" --pipeline-model-parallel-layout "${pp_layout}"
         --linear-cp-mode "${linear_cp_mode}" --moe-token-dispatcher-type alltoall
         --moe-megakernel-backend mok
         --moe-megakernel-backend-config "{\"shared_expert_mode\":\"native\",\"fixed_num_local_tokens\":${mok_local_tokens}}"
@@ -287,9 +301,13 @@ fi
 if [[ -z "${seq_length}" ]]; then
     SFT_ARGS+=(--global-batch-size 512 --max-tokens-per-gpu 131072 --eval-size 512 --eval-interval "${EVAL_INTERVAL:-100}")
 else
-    SFT_ARGS+=(--qwen38-sft-mok-packing --global-batch-size "${GBS}" --rollout-batch-size "${GBS}" --n-samples-per-prompt 1 --max-tokens-per-gpu "${max_tokens_per_gpu}")
+    SFT_ARGS+=(--global-batch-size "${GBS}" --rollout-batch-size "${GBS}" --n-samples-per-prompt 1 --max-tokens-per-gpu "${max_tokens_per_gpu}")
     if [[ "${QWEN38_SFT_MODALITY}" == text ]]; then
-        SFT_ARGS+=(--multimodal-keys null)
+        case "${QWEN38_SFT_TEXT_READER:-author-masked}" in
+            messages) SFT_ARGS+=(--multimodal-keys null) ;;
+            author-masked) SFT_ARGS+=(--custom-dataset-class examples.retool.sft_dataset.AuthorMaskedSFTDataset) ;;
+            *) echo "QWEN38_SFT_TEXT_READER must be messages or author-masked" >&2; exit 2 ;;
+        esac
     else
         SFT_ARGS+=(--sft-tq-timeout-minutes 120 --max-global-restart 0)
         if [[ "${seq_length}" == 131072 ]]; then

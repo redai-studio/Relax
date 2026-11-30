@@ -11,6 +11,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS = ROOT / "scripts/training/sft"
+QWEN38_SCRIPTS = ROOT / "examples/models/qwen3.8-flash-next/scripts"
 
 
 def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **overrides):
@@ -26,6 +27,11 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
         "RAY_NO_WAIT",
         "RAY_API_SERVER_ADDRESS",
         "RAY_JOBS_ADDRESS",
+        "QWEN38_SFT_SEQ_LENGTH",
+        "QWEN38_SFT_1M_PP_SIZE",
+        "QWEN38_SFT_TEXT_READER",
+        "RELAX_QSA_EXACT_FRESH_MODE",
+        "RELAX_QWEN38_QSA_SELECTOR_BACKEND",
     ):
         env.pop(name, None)
     env.update(
@@ -251,17 +257,30 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path):
     assert all(call["address"] == address for call in calls)
 
 
-@pytest.mark.parametrize("recipe,cp", [("128k-text", 4), ("128k-mm", 4), ("256k", 8), ("512k", 16), ("1m", 32)])
-def test_qwen38_ordinal_sft_recipes(tmp_path, monkeypatch, recipe, cp):
-    scripts = ROOT / "examples/models/qwen3.8-flash-next/scripts"
-    result = run_recipe(tmp_path, script=scripts / "run-qwen38-sft-ordinal.sh", extra=[recipe], NUM_STEPS="30")
+@pytest.mark.parametrize(
+    "recipe,cp,selector,worker_backend,exact_mode",
+    [
+        ("128k-text", 4, "", "dosa", "ordinal-full"),
+        ("128k-mm", 4, "", "dosa", "ordinal-full"),
+        ("256k", 8, "", "dosa", "ordinal-full"),
+        ("512k", 16, "", "dosa", "ordinal-full"),
+        ("1m", 32, "", "dosa", "ordinal-full"),
+        ("256k", 8, "boundary-topk", "dosa", "boundary-topk"),
+        ("1m", 32, "torch", "torch", "torch"),
+    ],
+)
+def test_qwen38_indexer_sft_recipes(tmp_path, monkeypatch, recipe, cp, selector, worker_backend, exact_mode):
+    result = run_recipe(
+        tmp_path,
+        script=QWEN38_SCRIPTS / "run-qwen38-sft-indexer-optimized.sh",
+        extra=[recipe],
+        NUM_STEPS="30",
+        RELAX_QWEN38_QSA_SELECTOR_BACKEND=selector,
+    )
     assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout)
-    argv = payload["argv"]
-    for env in [payload["runtime_env"]["env_vars"], json.loads(option(argv, "--train-env-vars"))]:
-        assert env["RELAX_QSA_EXACT_FRESH_MODE"] == "ordinal-full"
-        assert env["RELAX_QWEN38_QSA_SELECTOR_BACKEND"] == "dosa"
-    args = parse_recipe_args(monkeypatch, payload)
+    args = parse_recipe_args(monkeypatch, json.loads(result.stdout))
+    assert args.train_env_vars["RELAX_QSA_EXACT_FRESH_MODE"] == exact_mode
+    assert args.train_env_vars["RELAX_QWEN38_QSA_SELECTOR_BACKEND"] == worker_backend
     assert args.qwen38_sft_mok_packing and args.colocate and args.loss_type == "sft"
     assert (args.tensor_model_parallel_size, args.pipeline_model_parallel_size, args.context_parallel_size) == (
         1,
@@ -279,10 +298,23 @@ def test_qwen38_ordinal_sft_recipes(tmp_path, monkeypatch, recipe, cp):
 
 
 def test_original_qwen38_sft_launcher_keeps_existing_packing(tmp_path):
-    script = ROOT / "examples/models/qwen3.8-flash-next/scripts/run-qwen38-sft-32xgpu-muon.sh"
+    script = QWEN38_SCRIPTS / "run-qwen38-sft-32xgpu-muon.sh"
     result = run_recipe(tmp_path, script=script)
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     assert "--qwen38-sft-mok-packing" not in payload["argv"]
     assert option(payload["argv"], "--pipeline-model-parallel-size") == "4"
     assert "RELAX_QSA_EXACT_FRESH_MODE" not in json.loads(option(payload["argv"], "--train-env-vars"))
+
+
+def test_direct_qwen38_sft_1m_recipe_keeps_pp2(tmp_path, monkeypatch):
+    result = run_recipe(tmp_path, script=QWEN38_SCRIPTS / "run-qwen38-sft-1m-pp2.sh")
+    assert result.returncode == 0, result.stderr
+    args = parse_recipe_args(monkeypatch, json.loads(result.stdout))
+    assert (args.tensor_model_parallel_size, args.pipeline_model_parallel_size, args.context_parallel_size) == (
+        1,
+        2,
+        16,
+    )
+    assert args.moe_megakernel_backend_config["fixed_num_local_tokens"] == 65536
+    assert not args.qwen38_sft_mok_packing
