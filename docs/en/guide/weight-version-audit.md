@@ -106,6 +106,7 @@ sample=<export_id> session=<session_id> unconfirmed=true reason=no-train-record 
 ## Fault Tolerance
 
 - **Torn tail lines**: the writer contract allows a crashed process to leave a partial final JSON line; the reader skips it with a warning instead of aborting — post-mortem staleness analysis of a crashed run is a primary use case.
+- **Corrupt interior lines**: only the file's last non-blank line may be malformed. A record that fails to parse anywhere else means the audit input is damaged; the tool names the file and line and exits with status 1 instead of reporting on truncated data — otherwise lost consumption evidence would be misread as `reason=no-train-record` and quietly shrink the training population.
 - **Overflow shards**: `overflow_step_*_dp_*.jsonl` shards written under train-side backpressure are separate updates for the same `(rollout_id, dp_rank)`; they are read in numeric order so the newest consumption stamp wins.
 - **Missing masks**: an older record without `loss_mask` is not treated as an all-zero mask; its spans count at full length, so unknown evidence never reads as "did not train".
 - **Missing streams**: a non-directory `run_dir` fails fast at the CLI; with no stream files, the missing rates in the summary are `null` (no denominator), never 0.

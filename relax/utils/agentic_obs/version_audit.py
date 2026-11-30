@@ -26,6 +26,7 @@ import argparse
 import json
 import re
 import statistics
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -227,31 +228,74 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
-    """Yield one parsed JSON object per non-blank line of a JSONL file.
+class CorruptStreamError(RuntimeError):
+    """A malformed line that cannot be a torn tail.
 
-    The writer contract (see :mod:`relax.utils.agentic_obs.writers`) allows a
-    crashed process to leave a partial final line; this reader must tolerate
-    that torn tail — a staleness post-mortem on a crashed run is exactly the
-    audit's use case — so malformed lines are skipped with a warning instead
-    of aborting the report.
+    A crash can only leave the *final* line of a stream half-written. A bad
+    record anywhere else means the audit input itself is damaged, and skipping
+    it would silently turn lost consumption evidence into "no train record" —
+    the report would understate the training population while looking complete.
+    """
+
+    def __init__(self, path: Path, line_number: int, reason: str) -> None:
+        super().__init__(
+            f"{path}:{line_number}: malformed JSONL record ({reason}); "
+            "only a torn final line may be skipped, the rest of the stream is unreadable"
+        )
+        self.path = path
+        self.line_number = line_number
+
+
+def _non_blank_lines(handle: Any) -> Iterator[tuple[int, bytes]]:
+    """Yield ``(1-based line number, raw bytes)`` for every non-blank line."""
+
+    for line_number, raw in enumerate(handle, start=1):
+        if raw.strip():
+            yield line_number, raw
+
+
+def _parse_line(path: Path, line_number: int, raw: bytes, *, is_last: bool) -> dict[str, Any]:
+    """Parse one line, tolerating a torn tail and rejecting corrupt interiors.
 
     Lines are read as raw bytes and decoded inside the guard: writers emit
     ``ensure_ascii=False`` and trajectories are dominated by CJK text, so a
     random byte cut lands inside a multibyte character for many torn tails.
     Text-mode iteration would raise UnicodeDecodeError from the line iterator
-    itself, before any json guard; ``json.loads`` on bytes performs the
-    decode and raises the same error inside this try block.
+    itself, before any json guard; ``json.loads`` on bytes performs the decode
+    and raises the same error inside this try block.
+    """
+
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        if not is_last:
+            raise CorruptStreamError(path, line_number, type(error).__name__) from error
+        # Writer contract (see relax.utils.agentic_obs.writers): a crashed
+        # process may leave a partial final line, and a staleness post-mortem
+        # on a crashed run is exactly this audit's use case.
+        logger.warning("version_audit: skipping torn tail line %s:%d", path, line_number)
+        return None
+
+
+def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+    """Yield one parsed JSON object per non-blank line of a JSONL file.
+
+    Only the file's final line may be malformed; see :func:`_parse_line`. One
+    line of lookahead establishes whether the current record is that tail.
     """
 
     with path.open("rb") as handle:
-        for line_number, raw in enumerate(handle, start=1):
-            if not raw.strip():
-                continue
-            try:
-                yield json.loads(raw)
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                logger.warning("version_audit: skipping malformed line %s:%d", path, line_number)
+        pending: tuple[int, bytes] | None = None
+        for line_number, raw in _non_blank_lines(handle):
+            if pending is not None:
+                row = _parse_line(path, *pending, is_last=False)
+                if row is not None:
+                    yield row
+            pending = (line_number, raw)
+        if pending is not None:
+            row = _parse_line(path, *pending, is_last=True)
+            if row is not None:
+                yield row
 
 
 def load_trajectories(run_dir: Path) -> dict[int, dict[str, Any]]:
@@ -471,9 +515,14 @@ def main(argv: list[str] | None = None) -> int:
     run_dir = Path(args.run_dir)
     if not run_dir.is_dir():
         parser.error(f"run directory not found: {run_dir}")
-    trajectories = load_trajectories(run_dir)
-    consumed = load_consumed_samples(run_dir)
-
+    try:
+        trajectories = load_trajectories(run_dir)
+        consumed = load_consumed_samples(run_dir)
+    except CorruptStreamError as error:
+        # Refuse to print a report built on a stream that lost records: the
+        # missing evidence would read as "this export was never trained on".
+        print(f"version_audit: {error}", file=sys.stderr)
+        return 1
     rows: list[dict[str, Any]] = []
     unconfirmed: list[dict[str, Any]] = []
     for export_id, trajectory in sorted(trajectories.items()):
@@ -522,6 +571,7 @@ if __name__ == "__main__":
 
 __all__ = [
     "ConsumedSample",
+    "CorruptStreamError",
     "compute_run_summary",
     "compute_sample_stats",
     "load_consumed_samples",

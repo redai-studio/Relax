@@ -106,6 +106,7 @@ sample=<export_id> session=<session_id> unconfirmed=true reason=no-train-record 
 ## 容错行为
 
 - **撕裂尾行**：writer 允许进程崩溃留下半行 JSON；读取器跳过并告警，不中断报告——崩溃后的 staleness 事后分析正是本工具的典型场景。
+- **中间坏行**：只容忍文件最后一条非空行残缺。其余位置出现无法解析的行说明审计输入已损坏，工具会报出文件与行号并以退出码 1 结束，不输出基于残缺数据的报告——否则丢失的消费证据会被误判成 `reason=no-train-record`，让训练样本数悄悄变少。
 - **overflow 分片**：训练侧背压写入的 `overflow_step_*_dp_*.jsonl` 是同 `(rollout_id, dp_rank)` 的独立 update，按数值序读取，保证较新的消费戳生效。
 - **缺失 mask**：旧记录没有 `loss_mask` 时不当作全零 mask，按 span 全长统计，避免把未知证据算作未训练。
 - **缺失流**：`run_dir` 不是目录时 CLI 直接报错退出；目录下无流文件时汇总中各缺失率为 `null`（无分母），不按 0 处理。

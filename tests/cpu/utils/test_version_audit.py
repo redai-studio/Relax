@@ -534,6 +534,39 @@ def test_cli_tolerates_torn_final_jsonl_line(tmp_path, capsys, tail):
     assert summary["oldest_lag_max"] == 6
 
 
+def test_cli_rejects_a_corrupt_line_that_is_not_the_tail(tmp_path, capsys):
+    # A crash can only tear the FINAL line. A damaged record in the middle of
+    # the train stream means the consumption evidence is incomplete; skipping
+    # it would relabel a consumed sample as "no-train-record" and report a
+    # training population that silently shrank.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    train = root / "train" / "step_00000003_dp_000.jsonl"
+    train.parent.mkdir(parents=True)
+    corrupt = b'{"schema_version": "4.0.0", "samples": [{"sample_ex'
+    train.write_bytes(corrupt + b"\n" + json.dumps(TRAIN_ROW).encode("utf-8") + b"\n")
+
+    assert main([str(root)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""  # no report built on a damaged stream
+    assert f"{train}:1" in captured.err
+    assert "only a torn final line may be skipped" in captured.err
+
+
+def test_cli_treats_the_last_content_line_as_the_tail(tmp_path, capsys):
+    # Trailing blank lines carry no record, so the last non-blank line is still
+    # the file's tail and may be torn.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    train = root / "train" / "step_00000003_dp_000.jsonl"
+    train.parent.mkdir(parents=True)
+    train.write_bytes(b'{"samples": [{"sample_ex' + b"\n\n")
+
+    assert main([str(root)]) == 0
+    summary = json.loads(capsys.readouterr().out.split("sample=")[0])
+    assert summary["sample_count"] == 0  # the torn record was the only one
+
+
 def test_cli_rejects_missing_run_dir(tmp_path, capsys):
     with pytest.raises(SystemExit) as excinfo:
         main([str(tmp_path / "no-such-run")])
