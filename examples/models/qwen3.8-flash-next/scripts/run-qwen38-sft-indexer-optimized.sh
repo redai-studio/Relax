@@ -232,7 +232,8 @@ if os.environ.get("RAY_NO_WAIT"):
 if os.environ.get("WORKING_DIR"):
     launch.extend(("--working-dir", os.environ["WORKING_DIR"]))
 launch.extend(("--runtime-env-json", json.dumps(runtime), "--", *argv))
+log_path = (logs / f"{submit_id}.log").resolve()
 os.chdir(root)
 os.execvp("bash", ["bash", "-o", "pipefail", "-c", 'log=$1\nshift\n"$@" 2>&1 | tee "$log"',
-                   "qwen38-sft", str(logs / f"{submit_id}.log"), *launch])
+                   "qwen38-sft", str(log_path), *launch])
 PYPLAN
