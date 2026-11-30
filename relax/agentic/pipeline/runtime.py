@@ -759,6 +759,11 @@ class SGLangBackendAdapter:
         async def abort(url: str, *, final: bool) -> bool:
             owners = attempt.owners.setdefault(url, _WorkerOwners())
             exit_confirmed = False
+            exited_at_send: set[str] = set()
+
+            def record_pause_send() -> None:
+                nonlocal exited_at_send
+                exited_at_send = owners.exited.copy()
 
             async def confirm_exit() -> bool:
                 nonlocal exit_confirmed
@@ -789,12 +794,14 @@ class SGLangBackendAdapter:
                 f"{url}/abort_request",
                 {"rid": attempt.wire_id},
                 on_connect_error=confirm_exit,
+                before_send=None if final else record_pause_send,
             )
             if not exit_confirmed:
                 if final:
                     targets.discard(url)
-                elif owners.all_exited():
-                    owners.observed.add(None)  # An unidentified successor needs a final HTTP ACK.
+                elif owners.all_exited() and owners.observed.issubset(exited_at_send):
+                    # Only an actor already dead at send time can be ruled out as the sender of a late ACK.
+                    owners.observed.add(None)
             return exit_confirmed
 
         while self._requests.get(request_id) is attempt:

@@ -138,6 +138,7 @@ async def test_worker_exit_status_fences_replacement_at_the_same_url():
         "replacement-unreachable",
         "router-first-replacement",
         "failed-before-registration",
+        "failed-before-slot-cleared",
     ],
 )
 async def test_pause_and_final_abort_follow_the_current_engine_generation(change):
@@ -184,6 +185,8 @@ async def test_pause_and_final_abort_follow_the_current_engine_generation(change
                 workers.append({"url": worker_url})
             return httpx.Response(200, json={"workers": workers})
         if request.url.host == "old" and phase != "replacement":
+            if change == "failed-before-slot-cleared" and replacement.generation_server_has_exited.remote.await_count:
+                group.all_engines[0] = None
             if phase == "final" and change == "router-first-replacement":
                 replacement_posts += 1
             if replacement_posts < 2:
@@ -208,8 +211,19 @@ async def test_pause_and_final_abort_follow_the_current_engine_generation(change
             group.all_engines[0] = None
             if change in {"removed-group", "unowned-still-routed"}:
                 manager.server.engine_groups.clear()
-            elif change == "failed-before-registration":
+            elif change in {"failed-before-registration", "failed-before-slot-cleared"}:
                 group.engine_init_records[0] = record_for("replacement-actor")
+                if change == "failed-before-slot-cleared":
+                    from relax.backends.sglang.sglang_engine import SGLangEngine
+
+                    pending = object.__new__(SGLangEngine)
+                    pending.args = manager.args
+                    with pytest.raises(ValueError, match="unpack"):
+                        pending.init("missing-port", 8000, 8001, host="old", router_ip="127.0.0.1", router_port=3000)
+                    replacement.generation_server_has_exited.remote = AsyncMock(
+                        side_effect=pending.generation_server_has_exited
+                    )
+                    group.all_engines[0] = replacement
             elif change == "replacement-unreachable":
                 _, new_group = make_manager([replacement], [InitResult()])
                 new_group.engine_init_records[0] = record_for("replacement-actor")
@@ -228,8 +242,10 @@ async def test_pause_and_final_abort_follow_the_current_engine_generation(change
     if change in {"replacement", "router-first-replacement"}:
         expected.append(("old", "wire-rid"))
     assert acknowledgements == expected
-    if change == "replacement-unreachable":
+    if change in {"replacement-unreachable", "failed-before-slot-cleared"}:
         replacement.generation_server_has_exited.remote.assert_awaited_once_with(worker_url)
+    if change == "failed-before-slot-cleared":
+        assert group.all_engines[0] is None and "request" not in backend._requests
 
 
 def test_get_engines_info_never_submits_getters_while_init_pending(zero_wait_get):
