@@ -209,3 +209,69 @@ async def test_spans_survive_abort_requeue_and_commit():
     ]
     # A single resp node flattens at response_start=0, so coordinates are unchanged.
     assert sample.weight_version_spans == node.weight_version_spans
+
+
+async def test_committed_sample_keeps_attempt_ordinals_after_an_empty_attempt():
+    """An attempt that produced no token must still consume its ordinal.
+
+    The request buffer is not the contract: what training sees is the Sample.
+    If commit renumbered the spans it kept, the tokens after the empty attempt
+    would be re-attributed to attempt 0 and trace back to the wrong segment.
+    """
+    shard, _group, session, ir = _router_recovery_shard()
+    shard.args.agentic_reasoning_parser = None
+    shard.args.agentic_tool_call_parser = None
+    shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
+    forest, observation = _forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    session.forest = forest
+    ir.parent_state_hash = observation.state_hash
+    ir.pending_token_delta = []
+    # Attempt 0 is an aborted request that committed no token; attempt 1 then
+    # produces the only tokens this turn keeps.
+    shard._apply_generate_result(ir, _result([], "abort", "1"))
+    session.queued_irs.append(ir)
+    shard._apply_generate_result(ir, _result([98], "stop", "2"))
+    ir.pending_status = "completed"
+    shard._terminal_response_locked(session=session, ir=ir, finish_type="stop")
+    node, sample = _committed(shard, session, ir)
+
+    expected = [WeightVersionSpan(version="2", token_start=0, token_end=1, attempt_seq=1)]
+    assert node.weight_version_spans == expected
+    assert sample.weight_version_spans == expected
+    # Exactly one attempt is represented, and it is attempt 1 — not renumbered to 0.
+    assert [span.attempt_seq for span in sample.weight_version_spans] == [1]
+    assert all(span.token_end > span.token_start for span in sample.weight_version_spans)
+
+
+async def test_committed_sample_keeps_an_unknown_terminal_attempt_unknown():
+    # The terminal attempt may itself carry no version; commit must not fill in
+    # a neighbour's version or drop the span.
+    shard, _group, session, ir = _router_recovery_shard()
+    shard.args.agentic_reasoning_parser = None
+    shard.args.agentic_tool_call_parser = None
+    shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
+    forest, observation = _forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    session.forest = forest
+    ir.parent_state_hash = observation.state_hash
+    ir.pending_token_delta = []
+    shard._apply_generate_result(ir, _result([97], "abort", "1"))
+    session.queued_irs.append(ir)
+    shard._apply_generate_result(ir, _result([98], "stop", None))
+    ir.pending_status = "completed"
+    shard._terminal_response_locked(session=session, ir=ir, finish_type="stop")
+    _node, sample = _committed(shard, session, ir)
+
+    assert sample.weight_version_spans == [
+        WeightVersionSpan(version="1", token_start=0, token_end=1, attempt_seq=0),
+        WeightVersionSpan(version=None, token_start=1, token_end=2, attempt_seq=1),
+    ]
