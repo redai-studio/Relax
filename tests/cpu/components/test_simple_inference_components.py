@@ -247,7 +247,12 @@ def test_forward_receive_error_requires_global_even_after_sender_finishes(failed
 def test_hybrid_training_uses_the_same_stages_with_or_without_recovery(enabled):
     wait, get = Mock(), Mock()
     actor = component_methods("actor.py", "Actor", ["_execute_training"], ray=SimpleNamespace(get=get))
-    actor.config = SimpleNamespace(hybrid=True, fully_async=True, num_critic_only_steps=0, train_backend="megatron")
+    actor.config = SimpleNamespace(
+        hybrid=True,
+        fully_async=True,
+        num_critic_only_steps=0,
+        train_backend="megatron",
+    )
     actor.step = 4
     actor._recovery = SimpleNamespace(
         state=object() if enabled else None, wait=wait, synchronize=Mock(return_value=True)
@@ -388,6 +393,7 @@ def test_failed_weight_sync_does_not_commit_training_step(monkeypatch, failure):
         debug_train_only=False,
         debug_rollout_only=False,
         inference_recovery=True,
+        use_fault_tolerance=False,
         rollout_http_timeout=2,
         inference_recovery_state=SimpleNamespace(begin_sync=remote(state.begin_sync), end_sync=remote(state.end_sync)),
     )
@@ -476,7 +482,12 @@ async def test_rollout_discard_window_waits_for_its_data_source(monkeypatch, dis
 
 def test_fsdp_component_does_not_dispatch_megatron_tail():
     actor = component_methods("actor.py", "Actor", ["_execute_training"])
-    actor.config = SimpleNamespace(train_backend="fsdp", hybrid=False, fully_async=False, num_critic_only_steps=0)
+    actor.config = SimpleNamespace(
+        train_backend="fsdp",
+        hybrid=False,
+        fully_async=False,
+        num_critic_only_steps=0,
+    )
     actor.step = 2
     actor.actor_model = SimpleNamespace(async_train=Mock(return_value=["fsdp-step"]))
     actor._recovery = SimpleNamespace(wait=Mock(), synchronize=Mock())
@@ -560,7 +571,7 @@ def test_initial_and_recovery_sync_use_one_explicit_step_for_sender_and_receiver
         service.actor_model = SimpleNamespace(async_inference_call=Mock(return_value=[]))
         service._recovery = SimpleNamespace(wait_for_maintenance=lambda refs: refs)
     options = {"sync_step": sync_step} if sync_step else {}
-    sender.update_weights_fully_async(**options)
+    asyncio.run(sender.update_weights_fully_async(**options))
     receiver.recv_weight_fully_async(**options)
     assert sender.actor_model.async_inference_call.call_args.args[:2] == ("update_weights_fully_async", sync_step)
     receiver.actor_model.async_inference_call.assert_called_once_with("recv_weight_fully_async", sync_step)

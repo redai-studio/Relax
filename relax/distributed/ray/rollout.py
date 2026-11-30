@@ -504,6 +504,26 @@ class EngineGroup:
             )
         return removed, removed and not record.dcs_cleanup_pending
 
+    def clear_replacement_registration(self, slot: int, *, elastic: bool) -> bool:
+        """Retain cleanup confirmation until a new init record owns the
+        slot."""
+        record = self.engine_init_records.get(slot)
+        if record is None:
+            return slot in self.cleared_registration_slots
+        if elastic:
+            _, cleared = self.cleanup_dead_elastic_registrations(slot)
+        else:
+            cleared = (
+                record.router_url
+                and record.router_cleanup is not None
+                and remove_dead_router_worker(
+                    f"http://{self.router_ip}:{self.router_port}", record.router_url, record.router_cleanup
+                )
+            )
+        if cleared:
+            self.cleared_registration_slots.add(slot)
+        return bool(cleared)
+
     def start_engines(
         self, port_cursors: dict[str, int] | None = None, *, slots: list[int] | None = None
     ) -> tuple[list, dict[str, int]]:
@@ -889,22 +909,9 @@ class RolloutServer:
             for slot in dead_indices:
                 if slot % group.nodes_per_engine:
                     continue
-                record = group.engine_init_records.get(slot)
-                if record is None and slot in group.cleared_registration_slots:
-                    continue
-                if (
-                    record is None
-                    or not record.router_url
-                    or record.router_cleanup is None
-                    or not remove_dead_router_worker(
-                        f"http://{group.router_ip}:{group.router_port}",
-                        record.router_url,
-                        record.router_cleanup,
-                    )
-                ):
+                if not group.clear_replacement_registration(slot, elastic=False):
                     self.num_new_engines = 0
                     raise RuntimeError("Cannot recreate PD engine before its old router registration is removed")
-                group.cleared_registration_slots.add(slot)
 
         # FullyAsync can keep updating surviving DCS recipients while cleanup
         # is retried. Do not return None slots to the synchronous weight updater.
@@ -917,16 +924,12 @@ class RolloutServer:
             for slot in dead_indices:
                 if slot % group.nodes_per_engine:
                     continue
-                if slot not in group.engine_init_records and slot in group.cleared_registration_slots:
-                    continue
-                _, cleanup_complete = group.cleanup_dead_elastic_registrations(slot)
-                if not cleanup_complete:
+                if not group.clear_replacement_registration(slot, elastic=True):
                     self.num_new_engines = 0
                     logger.warning(
                         "[Recovery] Deferred recreation until dead engine cleanup: rank=%s", group.rank_offset + slot
                     )
                     return
-                group.cleared_registration_slots.add(slot)
 
         all_handles = []
         port_cursors: dict[str, int] = {}
@@ -1275,7 +1278,7 @@ class RolloutManager(ReloadableMixin):
                 or not self.args.use_agentic_rollout
                 or not is_lora_adapter_mode(self.args)
                 or self.args.use_fault_tolerance
-                or getattr(self.args, "use_health_check", False)
+                or self.args.use_health_check
                 or len(self.servers) != 1
             ):
                 raise ValueError(
@@ -1358,7 +1361,7 @@ class RolloutManager(ReloadableMixin):
             if (
                 not self.args.use_agentic_rollout
                 or self.args.use_fault_tolerance
-                or getattr(self.args, "use_health_check", False)
+                or self.args.use_health_check
                 or len(self.servers) != 1
             ):
                 raise ValueError("managed LoRA requires Agentic rollout, one model, and disabled automatic recovery")
@@ -1780,7 +1783,19 @@ class RolloutManager(ReloadableMixin):
                 await asyncio.sleep(0.25)
         return await self.consume_weight_version(versions[-1]["version"])
 
-    async def consume_weight_version(self, version: int, full: bool = False):
+    def _replacement_engines(self, expected_actor_ids: list[str]):
+        engines, *_ = self.get_rollout_engines_and_lock()
+        if (
+            not engines
+            or any(engine is None for engine in engines)
+            or sorted(engine._actor_id.hex() for engine in engines) != sorted(expected_actor_ids)
+        ):
+            raise RuntimeError("Replacement rollout membership changed during version installation")
+        return engines
+
+    async def consume_weight_version(
+        self, version: int, full: bool = False, *, expected_actor_ids: list[str] | None = None
+    ):
         """Consume a fixed version independently of training communication
         groups."""
         acquired = False
@@ -1793,7 +1808,9 @@ class RolloutManager(ReloadableMixin):
                     if time.monotonic() >= deadline:
                         raise TimeoutError("Rollout engine membership is busy; retry the same target")
                     await asyncio.sleep(0.1)
-            engines = self.rollout_engines
+            engines = (
+                self.rollout_engines if expected_actor_ids is None else self._replacement_engines(expected_actor_ids)
+            )
             if engines and getattr(self.args, "offload_rollout", False):
                 self.status = "busy"
             # Keep the membership lock until every bounded engine operation has
@@ -1806,6 +1823,8 @@ class RolloutManager(ReloadableMixin):
             failures = [result for result in results if isinstance(result, Exception)]
             if failures:
                 raise RuntimeError(f"Version {version} was not activated on all engines: {failures}")
+            if expected_actor_ids is not None:
+                self._replacement_engines(expected_actor_ids)
             self.status = "onload"
             return results
         finally:
@@ -1890,7 +1909,7 @@ class RolloutManager(ReloadableMixin):
         async def _one(idx: int, prompt: str, mm: dict | None) -> str:
             url = f"{worker_urls[idx % len(worker_urls)]}/generate"
             payload: dict[str, Any] = {"text": prompt, "sampling_params": sampling_params}
-            if getattr(self.args, "lora_rank", 0) > 0 and getattr(self.args, "lora_adapter_mode", False):
+            if self.args.lora_rank > 0 and self.args.lora_adapter_mode:
                 from relax.utils.megatron_peft_utils import LORA_ADAPTER_NAME
 
                 payload["lora_path"] = LORA_ADAPTER_NAME
@@ -3125,7 +3144,7 @@ class RolloutManager(ReloadableMixin):
             engines,
             timeout=sync_timeout,
             model_name=request.model_name,
-            run_precheck=(engine_group is not None and getattr(self.args, "scale_weight_sync_precheck", True)),
+            run_precheck=(engine_group is not None and self.args.scale_weight_sync_precheck),
             reason_sink=sync_reasons,
         )
         if not sync_ok:
@@ -4502,7 +4521,7 @@ class RolloutManager(ReloadableMixin):
             model_name=model_name,
             num_replicas=num_replicas,
             engine_urls=engine_urls or [],
-            timeout_secs=timeout_secs or getattr(self.args, "scale_in_drain_timeout", 30.0) + 60.0,
+            timeout_secs=timeout_secs or self.args.scale_in_drain_timeout + 60.0,
             force=force,
             dry_run=dry_run,
         )
@@ -4605,8 +4624,8 @@ class RolloutManager(ReloadableMixin):
                     return
                 await asyncio.sleep(min(1.0, request.timeout_secs - elapsed))
 
-            drain_timeout = getattr(self.args, "scale_in_drain_timeout", 30.0)
-            shutdown_timeout = getattr(self.args, "scale_in_shutdown_timeout", ENGINE_SHUTDOWN_TIMEOUT_S)
+            drain_timeout = self.args.scale_in_drain_timeout
+            shutdown_timeout = self.args.scale_in_shutdown_timeout
 
             request.update_status(ScaleInStatus.DRAINING)
             removed, failed = await self._remove_live_engines(
@@ -5224,7 +5243,7 @@ class RolloutManager(ReloadableMixin):
         engine_ids = [f"group_{group.rank_offset}_engine_{idx}" for _, _, group, idx in claimed]
         logger.info("[Eviction] Gracefully removing engines %s", engine_ids)
         try:
-            wait_timeout = getattr(self.args, "scale_in_drain_timeout", 30.0) + 60.0
+            wait_timeout = self.args.scale_in_drain_timeout + 60.0
             deadline = time.monotonic() + wait_timeout
             while self._is_weight_updating:
                 remaining = deadline - time.monotonic()
@@ -5246,10 +5265,8 @@ class RolloutManager(ReloadableMixin):
                         self._remove_live_engines(
                             srv,
                             infos,
-                            drain_timeout=getattr(self.args, "scale_in_drain_timeout", 30.0),
-                            shutdown_timeout=getattr(
-                                self.args, "scale_in_shutdown_timeout", ENGINE_SHUTDOWN_TIMEOUT_S
-                            ),
+                            drain_timeout=self.args.scale_in_drain_timeout,
+                            shutdown_timeout=self.args.scale_in_shutdown_timeout,
                             force=False,
                         )
                         for _, (srv, infos) in batch_items
@@ -5830,7 +5847,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             _wait_engine_init_with_progress(
                 all_init_handles,
                 model_name=model_cfg.name,
-                timeout=getattr(args, "rollout_engine_init_timeout", 3600.0),
+                timeout=args.rollout_engine_init_timeout,
                 log_interval=60.0,
             )
 

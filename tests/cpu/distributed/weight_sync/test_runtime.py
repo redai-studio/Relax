@@ -77,6 +77,81 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.apply(2)
 
+    def test_replacement_recovery_installs_the_published_target_on_the_expected_engines(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from relax.components.actor import Actor
+        from relax.distributed.ray.rollout import RolloutManager
+
+        runner, worker = self.runner(SharedFSTransport(self.source), mode="latest")
+        published = self.source.manifest("s", 1)
+        manager = object.__new__(RolloutManager.__ray_metadata__.modified_class)
+        manager.args = SimpleNamespace(rollout_http_timeout=5)
+        manager.health_monitoring_pause = Mock()
+        manager.rollout_engine_lock = Mock()
+        manager.rollout_engine_lock.acquire.remote = AsyncMock(return_value=True)
+        manager.rollout_engine_lock.release.remote = AsyncMock()
+        engine = Mock()
+        engine._actor_id.hex.return_value = "replacement"
+        engine.consume_weight_version.remote = AsyncMock(
+            side_effect=lambda v, full: runner.apply_through(v, full=full)
+        )
+        unrelated = Mock()
+        manager.servers = {"policy": Mock(engines=[engine]), "judge": Mock(engines=[unrelated])}
+        service = SimpleNamespace(
+            config=SimpleNamespace(weight_version_config="publisher.json"),
+            actor_model=Mock(),
+            _recovery=SimpleNamespace(wait_for_maintenance=lambda refs: refs),
+            rollout_manager=SimpleNamespace(
+                consume_weight_version=SimpleNamespace(remote=manager.consume_weight_version)
+            ),
+        )
+        service.actor_model.async_inference_call.return_value = [published]
+
+        def synchronize(ids):
+            asyncio.run(
+                Actor.func_or_class.update_weights_fully_async(
+                    service, rollout_only=True, expected_rollout_actor_ids=ids
+                )
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "membership changed"):
+            synchronize(["retired"])
+        self.assertEqual(worker.loads, 0)
+        worker.failing = True
+        with self.assertRaisesRegex(RuntimeError, "incomplete installation"):
+            synchronize(["replacement"])
+        self.assertFalse(worker.serving)
+        worker.failing = False
+        synchronize(["replacement"])
+        self.assertTrue(worker.serving)
+        self.assertEqual(
+            runner.session.status()["serving"], {key: published[key] for key in ("stream", "version", "root")}
+        )
+        self.assertEqual(runner.available()[0]["version"], 3)
+        unrelated.consume_weight_version.remote.assert_not_called()
+        service.actor_model.async_inference_call.assert_called_with(
+            "update_weights_fully_async",
+            0,
+            rollout_only=True,
+            actor_fwd_only=False,
+            expected_rollout_actor_ids=["replacement"],
+        )
+        service.actor_model.async_inference_call.return_value = [{**published, "root": "different"}]
+        with self.assertRaisesRegex(RuntimeError, "did not activate"):
+            synchronize(["replacement"])
+
+        def replace_during_install(version, full):
+            manager.servers["policy"].engines = [unrelated]
+            return runner.apply_through(version, full=full)
+
+        engine.consume_weight_version.remote.side_effect = replace_during_install
+        service.actor_model.async_inference_call.return_value = [published]
+        with self.assertRaisesRegex(RuntimeError, "membership changed"):
+            synchronize(["replacement"])
+
     def test_sft_predict_writes_outputs_from_the_requested_checkpoint(self):
         import asyncio
         import json

@@ -1025,7 +1025,7 @@ class MegatronTrainRayActor(TrainRayActor):
         from relax.utils.quant_cast import resolve_receiver_quantization_config
 
         args = self.args
-        default_path = getattr(args, "sglang_hf_checkpoint", None) or args.hf_checkpoint
+        default_path = args.sglang_hf_checkpoint or args.hf_checkpoint
         global_overrides = getattr(args, "sglang_json_model_override_args", None)
         global_quantization = getattr(args, "sglang_quantization", None)
         recipients = [("default", default_path, global_overrides, global_quantization)]
@@ -2977,7 +2977,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
     def _advance_keep_old_actor_queue(self) -> None:
         # Advance after either push backend so old_actor does not stay at initialization.
-        if not getattr(self.args, "keep_old_actor", False):
+        if not self.args.keep_old_actor:
             return
         if self.args.update_weights_interval == 1:
             logger.info("updating model queue: rollout_actor -> old_actor, actor -> rollout_actor")
@@ -3200,13 +3200,14 @@ class MegatronTrainRayActor(TrainRayActor):
         rollout_only=False,
         actor_fwd_only=False,
         expected_rollout_actor_ids: list[str] | None = None,
-    ) -> None:
+    ) -> dict | None:
         """Fully async version of update_weights, which will be called by actor
         train engine after it train update.
 
         This sends weights to both rollout and actor_fwd nodes using pipelined
         design.
         """
+        published = None
         if getattr(self.args, "weight_version_config", None):
             published = self.publish_weight_version()
             ref_interval = getattr(self.args, "ref_update_interval", None)
@@ -3263,7 +3264,7 @@ class MegatronTrainRayActor(TrainRayActor):
             if not rollout_only:
                 run(self.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref(rollout_id))
             sync_options = {}
-            if expected_rollout_actor_ids is not None:
+            if expected_rollout_actor_ids is not None and published is None:
                 sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
             synced_actor_ids = run(
                 self.checkpoint_engine_client.update_weights_for_rollout(rollout_only, actor_fwd_only, **sync_options)
@@ -3291,6 +3292,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 run_on_training_rank_zero(release_managed_locks, phase="LoRA weight-sync cleanup")
             elif lock_acquired and weight_sync_lock is not None and dist.get_rank() == 0:
                 ray.get(weight_sync_lock.release.remote())
+        if expected_rollout_actor_ids is not None:
+            return published
 
     def _backup_published_actor(self) -> None:
         if getattr(self.args, "keep_old_actor", False):

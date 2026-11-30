@@ -264,6 +264,15 @@ def test_training_barrier_waits_for_offload_retry(monkeypatch, sync):
         SimpleNamespace(get_status=SimpleNamespace(remote=manager.get_status))
     )
     monkeypatch.setattr(ray, "get", lambda value: value)
+    from relax.components.actor import Actor
+
+    paused = {"paused": False}
+    actor = SimpleNamespace(
+        config=SimpleNamespace(offload_rollout=True),
+        _recovery=SimpleNamespace(state=SimpleNamespace(snapshot=SimpleNamespace(remote=lambda: paused))),
+        _rollout_barrier=barrier,
+    )
+    assert not Actor.func_or_class._wait_for_rollout_data(actor)
     retry = Mock(side_effect=lambda _: manager._offload_local())
     if sync:
         monkeypatch.setattr(coordination.time, "sleep", retry)
@@ -273,6 +282,10 @@ def test_training_barrier_waits_for_offload_retry(monkeypatch, sync):
         asyncio.run(barrier.wait_offloaded())
     retry.assert_called_once()
     assert manager.status == "offload"
+    assert Actor.func_or_class._wait_for_rollout_data(actor)
+    paused["paused"] = True
+    monkeypatch.setattr(coordination.time, "sleep", lambda _: None)
+    assert not Actor.func_or_class._wait_for_rollout_data(actor)
 
 
 def test_judge_cleanup_failure_still_releases_rollout(monkeypatch, trainer):
