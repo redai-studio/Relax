@@ -2500,6 +2500,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         if should_log:
             logger.info(f"Saving model in HuggingFace format to {path}")
 
+        from relax.models.qwen3_8.precision import is_qwen_fp8_source
         from relax.utils.hf_export import bf16_export_reference_loader, write_bf16_export_config
 
         export_reference = _hf_export_reference(args)
@@ -2507,6 +2508,8 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         save_fp8 = args.save_hf_dtype == "fp8"
         bf16_reference = None if save_fp8 else bf16_export_reference_loader(bridge)
         bf16_artifacts = bf16_reference is not None
+        # GLM drops source scales via its Bridge declaration and preserves each exported tensor's dtype.
+        cast_weights_to_bf16 = bf16_artifacts and is_qwen_fp8_source(bridge)
         if export_reference != args.hf_checkpoint:
             # Only shard keys come from ref_load; tokenizer, processor and templates
             # must retain the actor checkpoint's semantics. Both bridges load lazily.
@@ -2569,7 +2572,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
                     model,
                     path=path,
                     strict=strict,
-                    **({"weight_dtype": torch.bfloat16} if bf16_reference is not None else {}),
+                    **({"weight_dtype": torch.bfloat16} if cast_weights_to_bf16 else {}),
                 )
         finally:
             if restore_draft_supplement is not None:

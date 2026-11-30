@@ -222,14 +222,19 @@ def test_streaming_sft_supervises_the_model_completion_stop(
 
 
 @pytest.mark.parametrize(
-    ("limit", "expected_tokens", "expected_mask"),
+    ("template_kwargs", "expected_tokens", "expected_mask"),
     [
-        (2, [1, 3], [0, 0]),
-        (3, [1, 3, 2], [0, 0, 1]),
-        (5, [1, 3, 2, 2, 3], [0, 0, 1, 1, 1]),
+        ({"truncation": True, "max_length": 2}, [1, 3], [0, 0]),
+        ({"truncation": True, "max_length": 3}, [1, 3, 2], [0, 0, 1]),
+        ({"truncation": True, "max_length": 5}, [1, 3, 2, 2, 3], [0, 0, 1, 1, 1]),
+        ({"truncation": None, "max_length": 2}, [1, 3], [0, 0]),
+        ({"truncation": False, "max_length": 2}, [1, 3, 2, 2, 3], [0, 0, 1, 1, 1]),
+        ({"max_length": 2}, [1, 3, 2, 2, 3], [0, 0, 1, 1, 1]),
     ],
 )
-def test_streaming_sft_preserves_native_truncated_completion(tmp_path, limit, expected_tokens, expected_mask):
+def test_streaming_sft_preserves_native_truncated_completion(
+    tmp_path, template_kwargs, expected_tokens, expected_mask
+):
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import WhitespaceSplit
@@ -248,7 +253,7 @@ def test_streaming_sft_preserves_native_truncated_completion(tmp_path, limit, ex
         tokenizer=tokenizer,
         prompt_key="messages",
         prefetch_max_cached=0,
-        apply_chat_template_kwargs={"truncation": True, "max_length": limit},
+        apply_chat_template_kwargs=template_kwargs,
     )
     [sample] = dataset.get_batch_by_indices([0])
     assert sample.tokens.tolist() == expected_tokens
