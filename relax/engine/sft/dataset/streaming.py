@@ -1300,10 +1300,16 @@ class SFTStreamingDataset:
         return True
 
     def _chat_template_truncated(self, rendered: "_RenderedSample", template_kwargs: dict) -> bool:
-        truncation = template_kwargs.get("truncation")
+        limit = template_kwargs.get("max_length")
+        truncation = template_kwargs.get("truncation", False)
+        if truncation is None:
+            # HF's chat template defaults to False. An explicit None activates legacy
+            # longest-first truncation when a max_length is passed without padding.
+            truncation = limit is not None and template_kwargs.get("padding", False) is False
         if not truncation or truncation == "do_not_truncate":
             return False
-        limit = template_kwargs.get("max_length") or getattr(self.tokenizer, "model_max_length", None)
+        if limit is None:
+            limit = getattr(self.tokenizer, "model_max_length", None)
         if limit is not None and rendered.short_ids.numel() < limit:
             return False
 
