@@ -92,12 +92,12 @@ def test_rl_preserves_explicit_per_rank_fetch(per_rank):
 
 
 def test_pipeline_accepts_partial_non_sft_arguments():
-    args = SimpleNamespace(train_backend="megatron", per_rank_fetch=True)
+    args = SimpleNamespace(train_backend="megatron", per_rank_fetch=True, loss_type="grpo")
     configure_sft_data_pipeline(args)
     assert args.per_rank_fetch is True
     assert args.sft_train_data_prefetch is False
     assert args.sft_image_preprocess_on_rank is False
-    assert not hasattr(args, "loss_type")
+    assert args.loss_type == "grpo"
     assert not hasattr(args, "sft_async_prepack")
 
 
