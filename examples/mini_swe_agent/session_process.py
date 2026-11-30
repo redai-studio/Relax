@@ -25,6 +25,17 @@ def enable_subreaper() -> None:
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
 
 
+def process_parent_pid(pid: int) -> int:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("PPid:"):
+                return int(line.split()[1])
+    except OSError:
+        # The PID may disappear between listing /proc and reading its status.
+        pass
+    return 0
+
+
 def reap_exited_children(worker_pid: int) -> None:
     """Reap daemonized exits while the worker is still verifying instance stop.
 
@@ -32,18 +43,19 @@ def reap_exited_children(worker_pid: int) -> None:
     worker exits would make its cleanup falsely fail. Never steal the Popen
     worker's status and never terminate live children here.
     """
-    for child in Path(f"/proc/self/task/{os.getpid()}/children").read_text().split():
-        pid = int(child)
-        if pid == worker_pid:
-            continue
+    while True:
         try:
-            os.waitpid(pid, os.WNOHANG)
+            child = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         except ChildProcessError:
-            pass
+            return
+        if child is None or child.si_pid == worker_pid:
+            return
+        os.waitpid(child.si_pid, 0)
 
 
 def reap_children(deadline: float) -> bool:
     """Terminate only our direct, adopted children and wait for ECHILD."""
+    parent_pid = os.getpid()
     while time.monotonic() < deadline:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
@@ -51,15 +63,15 @@ def reap_children(deadline: float) -> bool:
             return True
         if pid:
             continue
-        # WNOHANG=0 means at least one child is still alive, not clean.
-        children = Path(f"/proc/self/task/{os.getpid()}/children").read_text().split()
-        for child in children:
+        # WNOHANG=0 means at least one child is still alive.
+        for entry in os.listdir("/proc"):
+            if not entry.isdecimal():
+                continue
+            child_pid = int(entry)
+            if process_parent_pid(child_pid) != parent_pid:
+                continue
             try:
-                # Parentage is the authority; PID reuse cannot adopt an unrelated process.
-                status = Path(f"/proc/{child}/status").read_text().splitlines()
-                ppid = next(int(line.split()[1]) for line in status if line.startswith("PPid:"))
-                if ppid == os.getpid():
-                    os.kill(int(child), signal.SIGKILL)
+                os.kill(child_pid, signal.SIGKILL)
             except OSError:
                 pass
         time.sleep(0.02)

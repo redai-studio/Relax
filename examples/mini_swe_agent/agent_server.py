@@ -35,6 +35,7 @@ from minisweagent.environments.singularity import SingularityEnvironment, Singul
 from minisweagent.exceptions import FormatError, Submitted
 from minisweagent.models.litellm_model import LitellmModel
 from minisweagent.utils.serialize import recursive_merge
+from session_process import process_parent_pid
 
 
 if TYPE_CHECKING:
@@ -178,7 +179,7 @@ def _reap_orphan_children() -> int:
         with _owned_lock:
             if pid in _owned_child_pids:
                 continue
-        if _ppid(pid) != my_pid:
+        if process_parent_pid(pid) != my_pid:
             continue
         try:
             waited, _status = os.waitpid(pid, os.WNOHANG)
@@ -233,18 +234,6 @@ def _apptainer_instances(executable: str, global_args: list[str]) -> dict[str, i
         if len(parts) >= 2 and parts[0].startswith(INSTANCE_PREFIX):
             instances[parts[0]] = int(parts[1])
     return instances
-
-
-def _ppid(pid: int) -> int:
-    try:
-        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-            if line.startswith("PPid:"):
-                return int(line.split()[1])
-    except OSError:
-        # ENOENT / ESRCH: the pid vanished between /proc enumeration and this
-        # read (routine in the reaper's scan). Treat as "not our child".
-        pass
-    return 0
 
 
 def _stop_apptainer_instance(executable: str, global_args: list[str], instance_name: str) -> str:
