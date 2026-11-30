@@ -200,11 +200,11 @@ def test_static_layer_checkpoint_context_restores_state(masked, fails):
     from types import SimpleNamespace
 
     module = load("layer_recompute")
-    expert = dict(layer=3, active=None, mask_key="mask")
+    expert = dict(layer=43, num_layers=80, active=None, mask_key="mask")
     gdn = SimpleNamespace(recompute_gdn=False)
-    state = dict(layer=3, module=gdn, mask_key="mask", entered=False)
+    state = dict(layer=43, num_layers=80, module=gdn, mask_key="mask", entered=False)
     layer = SimpleNamespace(_qwen_expert_checkpoint_state=expert, _qwen_gdn_checkpoint_state=state)
-    packed = SimpleNamespace(mask=(3,) if masked else ())
+    packed = SimpleNamespace(mask=(43,) if masked else ())
     try:
         with module.layer_context(layer, packed):
             assert expert["active"] is masked

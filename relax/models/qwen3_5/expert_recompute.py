@@ -6,12 +6,16 @@ gate."""
 def install(model: list, checkpoint_function, mask_key: str, *, expert_type=None) -> dict:
     """Keep native experts/backend/wgrad; derive full coverage from actual
     packed metadata."""
+    from relax.models.qwen3_5.recompute import layers_per_block
+
     assert len(model) == 1, "Only PP1 single model chunk is supported"
     chunk = model[0]
     while hasattr(chunk, "module"):
         chunk = chunk.module
     decoder = getattr(chunk, "language_model", chunk).decoder
-    assert len(decoder.layers) == 40
+    block_width = layers_per_block(decoder)
+    num_layers = len(decoder.layers)
+    layer_indices = range(block_width - 1, num_layers, block_width)
     if hasattr(decoder, "_qwen_expert_checkpoint_receipt"):
         return decoder._qwen_expert_checkpoint_receipt
     if expert_type is None:
@@ -19,9 +23,10 @@ def install(model: list, checkpoint_function, mask_key: str, *, expert_type=None
 
         expert_type = TEGroupedMLP
     # Validate every target before changing any hook or method.
-    experts = [layer.mlp.experts for layer in decoder.layers]
-    assert len({id(expert) for expert in experts}) == 40
-    for index, (layer, expert) in enumerate(zip(decoder.layers, experts)):
+    layers = [decoder.layers[index] for index in layer_indices]
+    experts = [layer.mlp.experts for layer in layers]
+    assert len(experts) == len({id(expert) for expert in experts}) == 40
+    for index, layer, expert in zip(layer_indices, layers, experts, strict=True):
         assert isinstance(expert, expert_type) and expert.training
         assert layer.layer_number == index + 1
         config = expert.config
@@ -37,12 +42,11 @@ def install(model: list, checkpoint_function, mask_key: str, *, expert_type=None
         assert expert._with_fused_impl and not expert.activation_recompute
         assert not hasattr(expert, "_qwen_expert_checkpoint_state")
     states = []
-    for index, layer in enumerate(decoder.layers):
-        expert = layer.mlp.experts
-        assert not hasattr(expert, "_qwen_expert_checkpoint_state")
-        assert expert._with_fused_impl and not expert.activation_recompute
+    for index, layer, expert in zip(layer_indices, layers, experts, strict=True):
         state = dict(
             layer=index,
+            num_layers=num_layers,
+            mask_key=mask_key,
             active=None,
             checkpoint_calls=0,
             replay_calls=0,
@@ -53,7 +57,6 @@ def install(model: list, checkpoint_function, mask_key: str, *, expert_type=None
 
         expert._qwen_expert_checkpoint_state = state
         layer._qwen_expert_checkpoint_state = state
-        state["mask_key"] = mask_key
     receipt = dict(
         states=states,
         mtp_unchanged=True,
