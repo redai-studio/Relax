@@ -211,6 +211,15 @@ def test_score_centering_capture_uses_real_support_at_tied_top_k_boundary():
     np.testing.assert_allclose(np.exp(logprobs), [[2 / 3, 0]])
     np.testing.assert_array_equal(coverage, [False])
 
+    del meta["output_top_logprobs"]
+    _, sampled, ids, logprobs, coverage = parse_score_centering_response(
+        meta, 2, sampling_mode="native_support", return_support_complete=True
+    )
+    np.testing.assert_array_equal(ids, [[0, 1]])
+    np.testing.assert_allclose(logprobs, [[math.log(2 / 3), math.log(1 / 3)]])
+    assert sampled == pytest.approx([math.log(2 / 3)])
+    np.testing.assert_array_equal(coverage, [True])
+
 
 def test_score_centering_capture_near_unit_mass_does_not_prove_complete_support():
     meta = {
@@ -309,8 +318,11 @@ def test_score_centering_capture_rejects_top_p_with_batch_dependent_support(back
 @pytest.mark.parametrize("min_p", [0.0, 0.1])
 def test_score_centering_capture_top_k_min_p_without_top_p_is_batch_independent(backend, min_p):
     payload = {"sampling_params": {"top_k": 2, "top_p": 1.0, "min_p": min_p}}
-    mode = configure_score_centering_request(_args(sglang_sampling_backend=backend), payload)
-    assert mode == ("native_support" if backend == "pytorch" else "support")
+    configure_score_centering_request(_args(sglang_sampling_backend=backend), payload)
+    if backend == "pytorch":
+        assert "top_logprobs_num" not in payload
+    else:
+        assert payload["top_logprobs_num"] == 2
     assert payload.get("sampling_logprobs_mode") == ("support" if backend == "pytorch" else None)
 
 

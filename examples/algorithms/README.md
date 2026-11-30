@@ -233,7 +233,7 @@ bash scripts/training/text/run-qwen3-4B-8xgpu.sh
 
 这里 `r = pθ(a|h) / q(a|h)`，分母 q 始终来自实际生成调用。`none` 的 sampled weight 为 1；`mis` 在 `l ≤ r ≤ u` 时保留权重 r，否则设为 0。MIS 的 sampled weight 为 0 时仍保留中心化修正项，不删除该 token，也不改变有效 token 分母。
 
-`--rollout-top-k` 控制采样过滤。当 `0 < top_k <= K` 且 SGLang 提供完整原生支持集及逐候选行为概率 q 时，SC 直接使用这些候选 ID 和概率。其余受支持的配置请求 top-K logprobs，此时增大 K 会增加采集开销，也可减少对尾部近似的依赖。尾部概率计算使用固定 `1e-6` floor，没有额外 epsilon 参数。
+`--rollout-top-k` 控制采样过滤。当 `0 < top_k <= K` 且配置选用原生采集时，SC 省略 top-K 请求。SGLang 服务端须支持 `sampling_logprobs_mode="support"`，并为每个支持集 ID 返回对应的 `log-q`。若仅返回所采样 token 的标量 `log-q`，解析会报错。其余受支持的配置请求 top-K logprobs，此时增大 K 会增加采集开销，也可减少对尾部近似的依赖。尾部概率计算使用固定 `1e-6` floor，没有额外 epsilon 参数。
 
 候选标记为完整支持集时，SC 将全词表计算的训练侧概率在该支持集上重新归一化。
 
