@@ -11,7 +11,10 @@ import pytest
 from relax.agentic.pipeline import runtime
 
 
-def adapter(client: httpx.AsyncClient, *, lifecycle: bool = False):
+WIRE_RID = "relax-agentic-r3-mm-exact-wire-id"
+
+
+def adapter(client: httpx.AsyncClient, *, lifecycle: bool = False, target: str | None = None):
     backend = object.__new__(runtime.SGLangBackendAdapter)
     backend._args = SimpleNamespace(
         sglang_router_ip="router",
@@ -19,7 +22,7 @@ def adapter(client: httpx.AsyncClient, *, lifecycle: bool = False):
         use_rollout_routing_replay=False,
         sglang_router_policy="cache_aware",
     )
-    attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
+    attempt = runtime._BackendAttempt(WIRE_RID, {target} if target else set())
     attempt.send_done.set()  # The generate response was lost before cleanup began.
     backend._requests = {"request": attempt}
     backend.rollout_manager = None
@@ -295,10 +298,12 @@ async def test_overlapping_pause_invalidates_stale_final_exit():
 
 
 @pytest.mark.asyncio
-async def test_delayed_pause_ack_does_not_invalidate_final_exit():
+@pytest.mark.parametrize(("responder", "exit_first"), [("A", False), ("B", False), (None, False), ("B", True)])
+async def test_delayed_pause_ack_uses_responding_worker(responder, exit_first):
     url = "http://worker:8000"
     pause_sent, release_pause = asyncio.Event(), asyncio.Event()
     final_read, release_final = asyncio.Event(), asyncio.Event()
+    retry_started = asyncio.Event()
     posts = []
 
     async def probe(*_args):
@@ -313,19 +318,25 @@ async def test_delayed_pause_ack_does_not_invalidate_final_exit():
         if len(posts) == 1:
             pause_sent.set()
             await release_pause.wait()
-            return httpx.Response(200, json={})
+            headers = {"X-Relax-Actor-Id": responder} if responder else {}
+            return httpx.Response(200, headers=headers)
+        if len(posts) == 3:
+            retry_started.set()
+            await release_pause.wait()
+            return httpx.Response(200)  # The final retry can now reach the endpoint.
         raise httpx.ConnectError("A has exited", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(client)
-        attempt = backend._requests["request"]
-        attempt.targets.add(url)
+        backend = adapter(client, target=url)
         backend.rollout_manager = SimpleNamespace(agentic_worker_exit_status=SimpleNamespace(remote=probe))
         pause = asyncio.create_task(backend.abort_request("request", retain_request=True))
         await asyncio.wait_for(pause_sent.wait(), 3)
         final = asyncio.create_task(backend.abort_request("request"))
         try:
             await asyncio.wait_for(final_read.wait(), 3)
+            if exit_first:
+                release_final.set()
+                await asyncio.wait_for(retry_started.wait(), 3)
             release_pause.set()
             await asyncio.wait_for(pause, 3)
             release_final.set()
@@ -335,7 +346,8 @@ async def test_delayed_pause_ack_does_not_invalidate_final_exit():
             release_final.set()
             final.cancel()
             await asyncio.gather(pause, final, return_exceptions=True)
-        assert posts == [attempt.wire_id] * 2 and "request" not in backend._requests
+        await backend.abort_request("request")
+        assert posts == [WIRE_RID] * (2 if responder == "A" else 3)
 
 
 @pytest.mark.asyncio
@@ -357,13 +369,12 @@ async def test_pause_retry_sent_after_exit_needs_final_ack():
         raise httpx.ConnectError("refused", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(client)
-        attempt = backend._requests["request"]
-        attempt.targets.add(url)
+        backend = adapter(client, target=url)
         backend.rollout_manager = SimpleNamespace(agentic_worker_exit_status=SimpleNamespace(remote=probe))
         await asyncio.wait_for(backend.abort_request("request", retain_request=True), 3)
         await asyncio.wait_for(backend.abort_request("request"), 3)
-        assert posts == [attempt.wire_id] * 4 and "request" not in backend._requests
+        await backend.abort_request("request")
+        assert posts == [WIRE_RID] * 4
 
 
 @pytest.mark.asyncio

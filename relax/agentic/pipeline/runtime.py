@@ -556,11 +556,23 @@ def _is_context_length_error(error: httpx.HTTPStatusError) -> bool:
 
 @dataclass
 class _WorkerOwners:
-    observed: set[str | None] = field(default_factory=set)
-    exited: set[str] = field(default_factory=set)
+    exited: dict[str | None, bool] = field(default_factory=dict)
+    pending_pauses: int = 0
 
-    def all_exited(self) -> bool:
-        return bool(self.exited) and self.observed.issubset(self.exited)
+    def all_exited(self, *, final: bool) -> bool:
+        return not (final and self.pending_pauses) and bool(self.exited) and all(self.exited.values())
+
+    async def post_pause(self, client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+        try:
+            response = await client.post(url, **kwargs)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise  # No connection to a worker.
+        except (httpx.TransportError, asyncio.CancelledError):
+            self.exited[None] = False  # A worker may have received the request.
+            raise
+        if response.is_success:
+            self.exited.setdefault(response.headers.get("X-Relax-Actor-Id") or None, False)
+        return response
 
 
 @dataclass
@@ -759,11 +771,6 @@ class SGLangBackendAdapter:
         async def abort(url: str, *, final: bool) -> bool:
             owners = attempt.owners.setdefault(url, _WorkerOwners())
             exit_confirmed = False
-            exited_at_send: set[str] = set()
-
-            def record_pause_send() -> None:
-                nonlocal exited_at_send
-                exited_at_send = owners.exited.copy()
 
             async def confirm_exit() -> bool:
                 nonlocal exit_confirmed
@@ -772,36 +779,34 @@ class SGLangBackendAdapter:
                 snapshot = await self.rollout_manager.agentic_worker_exit_status.remote(self._router_url, url)
                 if snapshot is None:
                     return False
-                owners.observed.update(snapshot)
-                owners.exited.difference_update(snapshot)
-                owners.exited.update(actor for actor, exited in snapshot.items() if exited)
-                if not owners.exited or not all(snapshot.values()):
+                owners.exited.update(snapshot)
+                if not any(owners.exited.values()) or not all(snapshot.values()):
                     return False
                 response = await get(f"{self._router_url}/workers", client=self._managed_http)
                 if not isinstance(response["workers"], list):
                     return False
                 # Dropping a Router entry cannot stop work already accepted by that actor.
-                owners.observed.update(
-                    worker.get("metadata", {}).get("relax_actor_id")
-                    for worker in response["workers"]
-                    if router_worker_base_url(worker["url"]) == url
-                )
-                exit_confirmed = owners.all_exited()
+                for worker in response["workers"]:
+                    if router_worker_base_url(worker["url"]) == url:
+                        owners.exited.setdefault(worker.get("metadata", {}).get("relax_actor_id"), False)
+                exit_confirmed = owners.all_exited(final=final)
                 return exit_confirmed
 
-            await post_with_client(
-                self._managed_http,
-                f"{url}/abort_request",
-                {"rid": attempt.wire_id},
-                on_connect_error=confirm_exit,
-                before_send=None if final else record_pause_send,
-            )
-            if not exit_confirmed:
-                if final:
-                    targets.discard(url)
-                elif owners.all_exited() and owners.observed.issubset(exited_at_send):
-                    # Only an actor already dead at send time can be ruled out as the sender of a late ACK.
-                    owners.observed.add(None)
+            if not final:
+                owners.pending_pauses += 1
+            try:
+                await post_with_client(
+                    self._managed_http,
+                    f"{url}/abort_request",
+                    {"rid": attempt.wire_id},
+                    on_connect_error=confirm_exit,
+                    send_request=None if final else partial(owners.post_pause, self._managed_http),
+                )
+            finally:
+                if not final:
+                    owners.pending_pauses -= 1
+            if final and not exit_confirmed:
+                targets.discard(url)
             return exit_confirmed
 
         while self._requests.get(request_id) is attempt:
@@ -817,7 +822,8 @@ class SGLangBackendAdapter:
                     raise outcome
             # Another pause may have observed a new owner while the HTTP requests were in flight.
             if any(
-                by_exit and not attempt.owners[url].all_exited() for url, by_exit in zip(urls, outcomes, strict=True)
+                by_exit and not attempt.owners[url].all_exited(final=final)
+                for url, by_exit in zip(urls, outcomes, strict=True)
             ):
                 continue
             if retain_request:

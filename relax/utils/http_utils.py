@@ -284,15 +284,14 @@ async def _post(
     fail_fast_no_workers=False,
     *,
     on_connect_error: Callable[[], Awaitable[bool]] | None = None,
-    before_send: Callable[[], None] | None = None,
+    send_request: Callable[..., Awaitable[httpx.Response]] | None = None,
 ):
+    send = send_request or client.post
     retry_count = 0
     while retry_count < max_retries:
         response = None
-        if before_send is not None:
-            before_send()
         try:
-            response = await client.post(url, json=payload or {}, headers=headers)
+            response = await send(url, json=payload or {}, headers=headers)
             response.raise_for_status()
             content = await response.aread()
             try:

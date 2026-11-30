@@ -364,7 +364,29 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
+def _label_abort_response(app: Any, actor_id: str) -> None:
+    from starlette.datastructures import MutableHeaders
+    from starlette.types import Message, Receive, Scope, Send
+
+    route = next((r for r in app.routes if getattr(r, "path", None) == "/abort_request" and "POST" in r.methods), None)
+    if route is None:
+        return
+    original = route.app
+
+    async def abort_with_owner(scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_with_owner(message: Message) -> None:
+            if message["type"] == "http.response.start" and message["status"] == 200:
+                MutableHeaders(scope=message)["X-Relax-Actor-Id"] = actor_id
+            await send(message)
+
+        await original(scope, receive, send_with_owner)
+
+    route.app = abort_with_owner
+
+
+def _launch_server_with_patches(
+    server_args: ServerArgs, parent_pid: int, reference_publication: bool = False, actor_id: str | None = None
+):
     """Launch the server with the capture hooks configured by its engine."""
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
@@ -374,6 +396,12 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     kill_itself_when_parent_died()
     if os.getppid() != parent_pid:
         return
+
+    if actor_id:
+        from sglang.srt.entrypoints.http_server import app
+
+        # Multi-tokenizer servers re-import the ASGI app in their children; their ACKs remain unattributed.
+        _label_abort_response(app, actor_id)
 
     launch_kwargs = {}
     if reference_publication:
@@ -437,8 +465,11 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
         f"routing_replay={optimize}, per_pos_token_ids={per_pos}"
     )
 
+    actor_id = (
+        ray.get_runtime_context().get_actor_id() if server_args.node_rank == 0 and ray.is_initialized() else None
+    )
     p = multiprocessing.Process(
-        target=_launch_server_with_patches, args=(server_args, os.getpid(), reference_publication)
+        target=_launch_server_with_patches, args=(server_args, os.getpid(), reference_publication, actor_id)
     )
     p.start()
 
