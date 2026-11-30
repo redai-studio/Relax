@@ -92,9 +92,9 @@ sysctl -w user.max_user_namespaces=65536
 
 外层Pod需要可写或已委派的`cpu`、`memory`和`pids` cgroup subtree。
 
-## Qwen3.8-Flash-Next：144 卡 4P6D 全异步 SC + Muon
+## Qwen3.8-Flash-Next：192 卡 7P9D 全异步 SC + Muon
 
-独立脚本 `scripts/run-qwen38-flash-next-144xgpu-4p6d-async-muon-sc.sh` 固定使用 64 卡 actor 和 80 卡 rollout，共 144 卡；优势计算使用 CPU。rollout 为 TP8 的 4 个 Prefill、6 个 Decode engine，Attention DP 为 2。Prefill 和 Decode HiCache 分别为每 rank 128 GB 和 64 GB；Decode KV 保持 FP8。当前配置不启用 L3，P→D 仍使用 Mooncake RDMA 传输。
+独立脚本 `scripts/run-qwen38-flash-next-192xgpu-7p9d-async-muon-sc.sh` 固定使用 64 卡 actor 和 128 卡 rollout，共 192 卡；优势计算使用 CPU。rollout 为 TP8 的 7 个 Prefill、9 个 Decode engine，Attention DP 为 2。Prefill 和 Decode HiCache 分别为每 rank 128 GB 和 64 GB；Decode KV 保持 FP8。当前配置不启用 L3，P→D 仍使用 Mooncake RDMA 传输。
 
 `config.yaml` 的 `claude_code.max_context_tokens` 设为 131072，脚本读取该值并统一设置训练 sequence length、rollout 和 SGLang context length。默认每轮 64 个 prompt group、每组 8 个 session，共 512 个逻辑训练样本；SC 拒绝零方差组（全成功或全失败），由现有流水线继续补采，直到凑齐 64 个有效组、512 个逻辑 Session；被拒绝的组不占训练批次名额。混合奖励组只减组内均值，不除以标准差。
 
@@ -118,7 +118,7 @@ ${HARBOR_SIF_CACHE_ROOT}/muon/   # 可选：存在时自动加入 PYTHONPATH
 
 如果未部署上述 Muon 源码目录，则使用训练环境中已安装的 Muon。Harbor runtime 和系统依赖按本文前面的环境配置准备。
 
-若需小批量验收，可用完整 144 卡拓扑运行两轮，每轮 2 个 prompt group × 8 个 session = 16 个逻辑训练样本：
+若需小批量验收，可用完整 192 卡拓扑运行两轮，每轮 2 个 prompt group × 8 个 session = 16 个逻辑训练样本：
 
 ```bash
 export MODEL_DIR=/path/to/models
@@ -130,12 +130,12 @@ export RAY_DASHBOARD_ADDRESS=http://ray-head:8265
 export RELAX_SKIP_CLUSTER_CLEANUP=1
 export ENABLE_MOONCAKE_L3=0
 unset MOONCAKE_L3_CONFIG RELAX_HICACHE_ADMIN_KEY_FILE
-export EXP_NAME=qwen38-flash-next-cc-harness-harbor-144xgpu-4p6d-async-muon-sc
+export EXP_NAME=qwen38-flash-next-cc-harness-harbor-192xgpu-7p9d-async-muon-sc
 
 NUM_ROLLOUT=2 ROLLOUT_BATCH_SIZE=2 N_SAMPLES=8 \
 OVER_SAMPLING_BATCH_SIZE=3 AGENTIC_RUNTIME_GROUPS=3 AGENTIC_PREPARE_GROUPS=1 AGENTIC_CONCURRENCY=4 \
 bash scripts/entrypoint/ray-job.sh \
-  examples/claude_code_harbor/scripts/run-qwen38-flash-next-144xgpu-4p6d-async-muon-sc.sh \
+  examples/claude_code_harbor/scripts/run-qwen38-flash-next-192xgpu-7p9d-async-muon-sc.sh \
   --save-interval 1
 ```
 
@@ -147,7 +147,7 @@ bash scripts/entrypoint/ray-job.sh \
 
 ### 可选的 Prefill Mooncake L3
 
-L3 默认关闭。显式设置 `ENABLE_MOONCAKE_L3=1` 和 `MOONCAKE_L3_CONFIG=/path/to/mooncake-store.json` 后，启动脚本才会启用 L3。该 opt-in 能力沿用此前全异步 2P6D、全量 DCS 权重同步的验证范围；本次 4P6D 运行保持 L3 关闭，不将其视为 L3 验证；Decode 继续使用现有 L1/L2 HiCache。先部署独立的 Mooncake Master、metadata service 和有内存配额的 Store provider，再按 `scripts/mooncake-l3.example.json` 填写实际地址及 RDMA 配置。P 客户端的 `global_segment_size` 固定为 0，provider 内存不能从现有 P 节点 cgroup 余量直接扣取。
+L3 默认关闭。显式设置 `ENABLE_MOONCAKE_L3=1` 和 `MOONCAKE_L3_CONFIG=/path/to/mooncake-store.json` 后，启动脚本才会启用 L3。该 opt-in 能力沿用此前全异步 2P6D、全量 DCS 权重同步的验证范围；本次 7P9D 运行保持 L3 关闭，不将其视为 L3 验证；Decode 继续使用现有 L1/L2 HiCache。先部署独立的 Mooncake Master、metadata service 和有内存配额的 Store provider，再按 `scripts/mooncake-l3.example.json` 填写实际地址及 RDMA 配置。P 客户端的 `global_segment_size` 固定为 0，provider 内存不能从现有 P 节点 cgroup 余量直接扣取。
 
 每次提交生成独立配置和权限为 0600 的管理员密钥，保存在共享仓库的 `tmp/mooncake-l3/<submission-id>/` 下。Ray worker 只传递密钥文件路径；所有节点必须能读取同一共享路径。启用 L3 时，P 的 DCS 和引擎控制请求携带该密钥。
 

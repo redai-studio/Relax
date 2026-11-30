@@ -15250,3 +15250,296 @@ diff --git a/python/sglang/srt/disaggregation/prefill.py b/python/sglang/srt/dis
          else:
              sender.abort()
  
+diff --git a/python/sglang/srt/disaggregation/utils.py b/python/sglang/srt/disaggregation/utils.py
+--- a/python/sglang/srt/disaggregation/utils.py
++++ b/python/sglang/srt/disaggregation/utils.py
+@@ -203,6 +203,8 @@
+     gloo_group: dist.ProcessGroup,
+     decode_reqs=None,
+     metadata_buffers: Optional[MetadataBuffers] = None,
++    *,
++    local_polls_out: Optional[List[int]] = None,
+ ):
+     # at a certain prob, the poll is failed to simulate failure
+     polls = _poll_with_failure_injection(pollers)
+@@ -210,6 +212,9 @@
+     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
+     if decode_reqs is not None and metadata_buffers is not None:
+         _apply_metadata_gate(polls, decode_reqs, metadata_buffers)
++    if local_polls_out is not None:
++        # Snapshot the exact gated/injected poll used by this collective.
++        local_polls_out[:] = polls
+     return _all_reduce_polls(polls, gloo_group)
+ 
+ 
+@@ -232,6 +237,8 @@
+     staging_handler,
+     gloo_group: dist.ProcessGroup,
+     metadata_buffers: Optional[MetadataBuffers] = None,
++    *,
++    local_polls_out: Optional[List[int]] = None,
+ ):
+     """Staging-aware polling: advance scatter, demote incomplete transfers, all_reduce."""
+     for decode_req in decode_reqs:
+@@ -259,6 +266,8 @@
+     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
+     if metadata_buffers is not None:
+         _apply_metadata_gate(raw_polls, decode_reqs, metadata_buffers)
++    if local_polls_out is not None:
++        local_polls_out[:] = raw_polls
+     return _all_reduce_polls(raw_polls, gloo_group)
+ 
+ 
+diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
+--- a/python/sglang/srt/disaggregation/decode.py
++++ b/python/sglang/srt/disaggregation/decode.py
+@@ -393,29 +393,60 @@
+     return isinstance(reason, KVPeerTokenizerAbort) and reason.request_id == req.rid
+ 
+ 
+-def _consensus_tokenizer_aborts(queue, polls, *gloo_groups) -> set[str]:
+-    """Vote only for failed rooms, after every rank has the same terminal poll."""
++def _decode_nonfailed_local_poll(poll) -> bool:
++    return poll in (
++        KVPoll.Bootstrapping,
++        KVPoll.WaitingForInput,
++        KVPoll.Transferring,
++        KVPoll.Success,
++    )
++
++
++def _consensus_tokenizer_aborts(
++    queue, polls, *gloo_groups, local_polls=None
++) -> set[str]:
++    """Require every failed-room vote safe and at least one RID-bound proof."""
+     if KVPoll.Failed not in polls:
+         return set()
+-    failed = [item for item, poll in zip(queue, polls) if poll == KVPoll.Failed]
++    if local_polls is not None and len(local_polls) != len(queue):
++        raise ValueError("Local poll snapshot does not match the decode queue")
++    failed = [
++        (i, item) for i, (item, poll) in enumerate(zip(queue, polls))
++        if poll == KVPoll.Failed
++    ]
+     votes = []
+-    for item in failed:
++    for i, item in failed:
+         receiver = item.kv_receiver
+         manager = getattr(receiver, "kv_mgr", None)
+         lock = getattr(manager, "failure_lock", None)
+-        agreed = False
++        proof = neutral = False
+         if (
+             lock is not None
+             and item.hicache_restore_status != HiCacheRestoreResult.FAILED
+         ):
+             with lock:
+-                agreed = _decode_tokenizer_abort_matches(
+-                    item.req,
+-                    manager.failure_records.get(item.req.bootstrap_room),
+-                    receiver.bootstrap_room,
++                room = item.req.bootstrap_room
++                reason = manager.failure_records.get(room)
++                proof = _decode_tokenizer_abort_matches(
++                    item.req, reason, receiver.bootstrap_room,
+                     getattr(receiver, "tokenizer_abort_rid", None),
+                 )
+-        votes.append(agreed)
++                # A MIN-propagated failure is neutral only if this SAME poll
++                # was non-failed and no real/unknown asynchronous failure exists.
++                neutral = (
++                    local_polls is not None
++                    and _decode_nonfailed_local_poll(local_polls[i])
++                    and receiver.bootstrap_room == room
++                    and getattr(receiver, "tokenizer_abort_rid", None)
++                    in (None, item.req.rid)
++                    and getattr(receiver, "conclude_state", None) != KVPoll.Failed
++                    and room in manager.request_status
++                    and _decode_nonfailed_local_poll(manager.request_status[room])
++                    and room not in manager.failure_records
++                )
++        # MIN over both channels gives all-safe and any-exact-proof without
++        # adding a collective or allowing all-neutral cancellation.
++        votes.append([proof or neutral, not proof])
+     if torch.distributed.is_initialized():
+         for group in gloo_groups:
+             if torch.distributed.get_world_size(group) > 1:
+@@ -424,7 +455,11 @@
+                     ballot, op=torch.distributed.ReduceOp.MIN, group=group
+                 )
+                 votes = ballot.tolist()
+-    return {item.req.rid for item, agreed in zip(failed, votes) if agreed}
++    return {
++        item.req.rid
++        for (_, item), (safe, no_proof) in zip(failed, votes)
++        if safe and not no_proof
++    }
+ 
+ 
+ def _finish_decode_kv_failure(
+@@ -434,6 +469,7 @@
+     kv_failed: bool = True,
+     *,
+     confirmed_abort: bool = True,
++    local_poll: Optional[int] = None,
+ ) -> None:
+     req = decode_req.req
+     message = (
+@@ -441,20 +477,33 @@
+         f"decode_req.req.bootstrap_room={req.bootstrap_room}"
+     )
+     propagated = False
++    consumed_poll_propagated = None
++    receiver_room_matches = None
+     if kv_failed:
+         # failure_exception consumes the record and clears the receiver's RID.
+         # Bind local proof before that lifecycle transition; still recheck the
+         # consumed exception's cause and room below, rather than trusting a vote.
+         receiver_room = decode_req.kv_receiver.bootstrap_room
++        receiver_room_matches = receiver_room == req.bootstrap_room
+         local_control_rid = getattr(decode_req.kv_receiver, "tokenizer_abort_rid", None)
+         try:
+             decode_req.kv_receiver.failure_exception()
+         except Exception as exc:
++            consumed_poll_propagated = bool(getattr(exc, "is_poll_propagated", False))
+             if (
+                 isinstance(exc, KVTransferError)
+                 and exc.bootstrap_room == req.bootstrap_room
+-                and _decode_tokenizer_abort_matches(
+-                    req, exc.failure_reason, receiver_room, local_control_rid
++                and (
++                    _decode_tokenizer_abort_matches(
++                        req, exc.failure_reason, receiver_room, local_control_rid
++                    )
++                    or (
++                        confirmed_abort
++                        and _decode_nonfailed_local_poll(local_poll)
++                        and receiver_room == req.bootstrap_room
++                        and local_control_rid in (None, req.rid)
++                        and exc.is_poll_propagated
++                    )
+                 )
+             ):
+                 if decode_req.hicache_restore_status == HiCacheRestoreResult.FAILED:
+@@ -471,7 +520,20 @@
+             else:
+                 message += f" with exception {exc}"
+             propagated = getattr(exc, "is_from_another_rank", False)
+-    (logger.debug if propagated else logger.error)(message)
++    # Every final 500 remains visible, including a locally propagated poll.
++    # This bounded metadata does not change the HTTP error body or normal 499.
++    logger.error(
++        "%s; kv_cancel_diagnostic local_poll=%s confirmed_abort=%s "
++        "is_poll_propagated=%s receiver_room_match=%s hicache_failed=%s "
++        "from_another_rank=%s",
++        message,
++        local_poll,
++        confirmed_abort,
++        consumed_poll_propagated,
++        receiver_room_matches,
++        decode_req.hicache_restore_status == HiCacheRestoreResult.FAILED,
++        propagated,
++    )
+     prepare_abort(req, message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+ 
+ 
+@@ -1191,7 +1253,8 @@
+                 decode_req.kv_receiver.abort("Decode handshake timed out.")
+ 
+         # Receiver polling observes asynchronous failures while KV allocation
+-        # is blocked.
++        # is blocked. PP without a real local snapshot stays strict.
++        local_polls = None if self.pp_size > 1 else []
+         if self.pp_size > 1:
+             polls = poll_and_all_reduce_pp(
+                 (decode_req.req.rid for decode_req in self.queue),
+@@ -1201,16 +1264,19 @@
+             )
+         else:
+             polls = poll_and_all_reduce(
+-                [decode_req.kv_receiver for decode_req in self.queue], self.gloo_group
++                [decode_req.kv_receiver for decode_req in self.queue],
++                self.gloo_group,
++                local_polls_out=local_polls,
+             )
+ 
+         if pp_confirmed_aborts is None:
+             confirmed_aborts = _consensus_tokenizer_aborts(
+-                self.queue, polls, getattr(self, "gloo_group", None)
++                self.queue, polls, getattr(self, "gloo_group", None),
++                local_polls=local_polls,
+             )
+         else:
+             confirmed_aborts = pp_confirmed_aborts
+-        for decode_req, poll in zip(self.queue, polls):
++        for i, (decode_req, poll) in enumerate(zip(self.queue, polls)):
+             if poll is None:
+                 continue
+             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
+@@ -1229,6 +1295,7 @@
+                     "handshake",
+                     self.tp_rank,
+                     confirmed_abort=decode_req.req.rid in confirmed_aborts,
++                    local_poll=local_polls[i] if local_polls is not None else None,
+                 )
+                 if self.scheduler.metrics_reporter.enable_metrics:
+                     self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
+@@ -2726,7 +2793,7 @@
+         decode_req.req.time_stats.set_wait_queue_entry_time()
+         return
+ 
+-    def _poll_with_metadata_gate(self) -> List[int]:
++    def _poll_with_metadata_gate(self, local_polls_out=None) -> List[int]:
+         pollers = (
+             [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue]
+             if self.scheduler.enable_decode_hicache
+@@ -2737,14 +2804,16 @@
+             self.gloo_group,
+             decode_reqs=self.queue,
+             metadata_buffers=self.metadata_buffers,
+-        )
+-
+-    def _poll_with_staging(self) -> list:
++            local_polls_out=local_polls_out,
++        )
++
++    def _poll_with_staging(self, local_polls_out=None) -> list:
+         return poll_and_all_reduce_with_staging(
+             self.queue,
+             self.staging_handler,
+             self.gloo_group,
+             metadata_buffers=self.metadata_buffers,
++            local_polls_out=local_polls_out,
+         )
+ 
+     def _init_staging_handler(self, kv_manager):
+@@ -2784,14 +2853,18 @@
+                 ]
+             )
+ 
++        # PP callers keep the existing strict policy; they do not supply
++        # a local snapshot across the separate PP release protocol.
++        local_polls = [] if get_parallel().pp_size == 1 else None
+         if self.enable_staging:
+-            polls = self._poll_with_staging()
++            polls = self._poll_with_staging(local_polls_out=local_polls)
+         else:
+-            polls = self._poll_with_metadata_gate()
++            polls = self._poll_with_metadata_gate(local_polls_out=local_polls)
+ 
+         if pp_confirmed_aborts is None:
+             confirmed_aborts = _consensus_tokenizer_aborts(
+-                self.queue, polls, getattr(self, "gloo_group", None)
++                self.queue, polls, getattr(self, "gloo_group", None),
++                local_polls=local_polls,
+             )
+         else:
+             confirmed_aborts = pp_confirmed_aborts
+@@ -2829,6 +2902,7 @@
+                     self.tp_rank,
+                     poll == KVPoll.Failed,
+                     confirmed_abort=decode_req.req.rid in confirmed_aborts,
++                    local_poll=local_polls[i] if local_polls is not None else None,
+                 )
+                 self._clean_hicache_prefetch_resources(decode_req)
+                 self.scheduler.output_streamer.stream_output(
