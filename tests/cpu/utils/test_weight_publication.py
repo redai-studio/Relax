@@ -149,12 +149,8 @@ def test_coordinator_lookup_from_running_async_loop_uses_worker_thread(monkeypat
     asyncio.run(caller())
 
 
-def test_custom_router_keeps_original_label_and_disables_certification():
+def test_weight_audit_follows_agentic_observability_switch():
     args = _args()
-    args.use_slime_router = True
-    args.slime_router_middleware_paths = ["relax.engine.router.middleware.radix_tree_middleware.RadixTreeMiddleware"]
-    owner = SimpleNamespace(args=args, weight_version=3)
-    publication.begin_publication(owner)
-    publication.commit_publication(owner)
-    assert publication.publication_label(owner) == "3"
+    assert publication.weight_audit_enabled(args)
+    args.dump_agentic_obs = None
     assert not publication.weight_audit_enabled(args)

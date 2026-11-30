@@ -150,15 +150,16 @@ def test_weight_audit_demo_joins_real_session_publication_and_optimizer(tmp_path
     # The separate process owns one Ray actor and one Gloo rank. Pure reader
     # tests cannot catch a disconnected Session/publication/consumption hook.
     output = tmp_path / "audit.json"
-    subprocess.run(
+    completed = subprocess.run(
         [sys.executable, "-m", "examples.agentic_weight_audit.demo", "--output", str(output)],
         cwd=Path(__file__).resolve().parents[3],
         env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
         timeout=120,
     )
+    assert completed.returncode == 0, f"demo failed\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
     report = json.loads(output.read_text())
     assert report["complete"] and report["token_weighted_age"] == pytest.approx(1.8)
     assert report["version_missing_rate"] == report["age_missing_rate"] == 0

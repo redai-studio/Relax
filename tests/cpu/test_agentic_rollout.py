@@ -2032,6 +2032,63 @@ async def test_agentic_weight_segments_follow_committed_partial_content(cancel_f
         assert response.generation_end_version["ordinal"] == 2
 
 
+@pytest.mark.asyncio
+async def test_generation_end_snapshot_starts_before_replay_adoption(monkeypatch):
+    from relax.utils.agentic_obs import weight_publication
+
+    shard, _group, session, ir = _router_recovery_shard()
+    shard.args.dump_agentic_obs = "/unused"
+    shard.args.agentic_reasoning_parser = None
+    shard.args.agentic_tool_call_parser = None
+    forest, observation = _forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    session.forest = forest
+    ir.parent_state_hash = observation.state_hash
+    ir.pending_token_delta = []
+    frontier = {"policy": "p", "epoch": "e", "ordinal": 1, "raw_version": "10"}
+    snapshots = []
+
+    async def generation_snapshot(_coordinator):
+        snapshot = frontier.copy()
+        snapshots.append(snapshot)
+        return snapshot
+
+    async def adopt_response(*_args, **_kwargs):
+        assert snapshots[-1]["ordinal"] == 1
+        frontier.update(ordinal=2, raw_version="20")
+        await asyncio.sleep(0)
+        return True
+
+    monkeypatch.setattr(weight_publication, "generation_snapshot", generation_snapshot)
+    session.replay.adopt_response = adopt_response
+    shard._sglang_request_limiter = SimpleNamespace()
+    shard._generation_backend = SimpleNamespace(
+        generate=AsyncMock(
+            return_value=BackendGenerateResult(
+                new_tokens=[97],
+                new_log_probs=[-0.1],
+                finish_type="stop",
+                meta_info={"weight_version": "10"},
+                elapsed=0.1,
+            )
+        ),
+        tokenizer=_FakeTokenizer(),
+    )
+
+    task = asyncio.create_task(shard._run_ir(session, ir))
+    ir.runner_task = task
+    await task
+
+    (response,) = [node for node in forest.nodes_by_hash.values() if node.kind == "resp"]
+    assert [snapshot["ordinal"] for snapshot in snapshots] == [1, 1]
+    assert response.generation_end_version["ordinal"] == 1
+    assert response.generation_segments[0]["version"]["ordinal"] == 1
+
+
 async def test_score_centering_partial_attempts_commit_aligned_candidates() -> None:
     shard, _group, session, ir = _router_recovery_shard()
     shard.args.agentic_reasoning_parser = None

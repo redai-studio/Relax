@@ -21,11 +21,9 @@ _FRONTIERS: dict[str, dict[str, Any] | None] = {}
 
 
 def weight_audit_enabled(args: Any) -> bool:
-    """Custom router middleware may require numeric labels; leave it
-    unknown."""
-    return agentic_obs_enabled(args) and not (
-        getattr(args, "use_slime_router", False) and getattr(args, "slime_router_middleware_paths", None)
-    )
+    """Report whether Agentic observability, including weight auditing, is
+    enabled."""
+    return agentic_obs_enabled(args)
 
 
 def publication_label(owner: Any) -> str:

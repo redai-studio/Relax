@@ -119,7 +119,6 @@ def _args(root: Path) -> argparse.Namespace:
         use_rollout_routing_replay=False,
         partial_rollout=False,
         fully_async=True,
-        use_slime_router=False,
         rollout_max_context_len=128,
         dynamic_context_parallel=False,
         context_parallel_size=1,
@@ -136,6 +135,7 @@ def _local_shard(args: argparse.Namespace, coordinator: Any, backend: _CpuBacken
     # the production scheduler, permits, Forest, response and export methods.
     shard = object.__new__(service.AgenticSessionShard.__ray_metadata__.modified_class)
     shard.args = args
+    shard._pending_backend_cleanups = {}
     shard._generation_backend = backend
     shard._sglang_request_limiter = coordinator
     shard._admission_client = None

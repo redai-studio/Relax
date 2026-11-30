@@ -2767,7 +2767,7 @@ class AgenticSessionShard:
         from relax.utils.agentic_obs.weight_publication import generation_snapshot, weight_audit_enabled
 
         audit_enabled = weight_audit_enabled(self.args)
-        audit_coordinator = getattr(self, "_sglang_request_limiter", None)
+        audit_coordinator = self._sglang_request_limiter if audit_enabled else None
         source_version = end_version = None
 
         async with session.lock:
@@ -2829,6 +2829,7 @@ class AgenticSessionShard:
                         observation_attempt = (
                             observation.begin_attempt(ir.request_id, ir.rollout_id) if observation else None
                         )
+                        end_version_task = None
                         try:
                             result = await self._generation_backend.generate(
                                 input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
@@ -2845,6 +2846,10 @@ class AgenticSessionShard:
                                 fail_fast_no_workers=router_recovery_enabled,
                                 **managed_kwargs,
                             )
+                            if audit_enabled and not managed_kwargs:
+                                end_version_task = asyncio.create_task(generation_snapshot(audit_coordinator))
+                                # Start the snapshot RPC before replay adoption can wait on remote storage.
+                                await asyncio.sleep(0)
                             # Capture ownership before releasing the generate permit,
                             # which can await while a Session is being finalized.
                             if group.rollout_mode == "train" and not await session.replay.adopt_response(
@@ -2859,10 +2864,12 @@ class AgenticSessionShard:
                                 result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
                                 result.meta_info["weight_version"] = str(session.lora_binding.version_id)
                             elif audit_enabled:
-                                end_version = await generation_snapshot(audit_coordinator)
-                                source_version = attempt_source(
-                                    result.meta_info.get("weight_version"), before_version, end_version
-                                )
+                                end_version = await end_version_task if end_version_task is not None else None
+                                end_version_task = None
+                                if is_current():
+                                    source_version = attempt_source(
+                                        result.meta_info.get("weight_version"), before_version, end_version
+                                    )
                             if observation is not None:
                                 # Count each returned delta before cleanup or a
                                 # superseding generation gate can discard it.
@@ -2905,6 +2912,10 @@ class AgenticSessionShard:
                             if observation_token is not None:
                                 post_observation.reset(observation_token)
                                 observation.token_count_complete &= http_observation.token_count_complete
+                            if end_version_task is not None:
+                                if not end_version_task.done():
+                                    end_version_task.cancel()
+                                await asyncio.gather(end_version_task, return_exceptions=True)
                             mark_agentic_event(
                                 agentic_trace_events(ir.pending_export_metadata_patch),
                                 "generation_end_at",
