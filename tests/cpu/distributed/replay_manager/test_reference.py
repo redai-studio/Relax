@@ -310,6 +310,7 @@ def native_write(published, monkeypatch):
         custom_convert_samples_to_train_data_path=None,
         use_rollout_indexer_replay=False,
         custom_reward_post_process_path=None,
+        agentic_custom_advantage_path=None,
         reward_key=None,
         rewards_normalization=False,
         use_rollout_routing_replay=True,

@@ -81,7 +81,11 @@ def _train_namespace():
 
 def _main_args(**overrides):
     args = SimpleNamespace(
-        fault_events_enabled=False, use_health_check=False, fault_events_port=0, rollout_external=False
+        fault_events_enabled=False,
+        use_health_check=False,
+        fault_events_port=0,
+        rollout_external=False,
+        dump_agentic_obs=None,
     )
     vars(args).update(overrides)
     return args

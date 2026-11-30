@@ -202,6 +202,7 @@ def _bridge_args(**overrides):
         "save": None,
         "custom_model_provider_path": None,
         "lora_scope": "all",
+        "mtp_detach_paths": ("embedding", "backbone", "lm-head"),
     }
     values.update(overrides)
     return SimpleNamespace(**values)

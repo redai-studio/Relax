@@ -75,6 +75,14 @@ def test_sft_invalid_multimodal_strategy_option(arguments_module, argv, expected
 
 def _opd_args() -> SimpleNamespace:
     return SimpleNamespace(
+        dump_agentic_obs=None,
+        mtp_detach_paths=("embedding", "backbone", "lm-head"),
+        sft_training_mode="sft",
+        genrm_instances=None,
+        autoscaler_config=None,
+        s3_model_shm_root="/dev/shm",
+        selective_offload=False,
+        agentic_custom_advantage_path=None,
         loss_type="grpo",
         lora_rank=0,
         lora_target_modules=None,

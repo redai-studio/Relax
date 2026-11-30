@@ -44,6 +44,7 @@ def _functions(path, names, namespace, *, class_method=False):
 def _args():
     return Namespace(
         loss_type="sft",
+        offload_train=False,
         use_distributed_optimizer=True,
         overlap_grad_reduce=True,
         overlap_param_gather=True,

@@ -162,6 +162,10 @@ def make_mock_args(**overrides):
         rollout_external=False,
         ci_test=False,
         train_backend="megatron",
+        genrm_instances=None,
+        genrm_model_path=None,
+        offload_train=False,
+        agentic_custom_advantage_path=None,
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)

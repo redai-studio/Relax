@@ -33,14 +33,20 @@ def test_cpt_accepts_the_sft_causal_lm_backend(arguments_module):
     arguments_module._validate_cpt_args(_parsed_cpt_args(arguments_module))
 
 
-def test_default_sft_and_rl_are_unchanged(arguments_module):
-    arguments_module._validate_cpt_args(SimpleNamespace(loss_type="sft", sft_cpt_template="raw"))
-    arguments_module._validate_cpt_args(SimpleNamespace(loss_type="policy_loss", sft_cpt_template="raw"))
+def test_default_sft_and_rl_are_unchanged(arguments_module, monkeypatch):
+    monkeypatch.setattr(arguments_module, "RouterArgs", SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser))
+    # Parse without --sft-training-mode/--sft-cpt-template so the real defaults are exercised.
+    parser = argparse.ArgumentParser()
+    arguments_module.get_slime_extra_args_provider()(parser)
+    for loss_type in ("sft", "policy_loss"):
+        arguments_module._validate_cpt_args(parser.parse_args(["--loss-type", loss_type]))
 
 
 def test_qwen_template_requires_cpt_mode(arguments_module):
     with pytest.raises(ValueError, match="requires --sft-training-mode cpt"):
-        arguments_module._validate_cpt_args(SimpleNamespace(loss_type="sft", sft_cpt_template="qwen3_5"))
+        arguments_module._validate_cpt_args(
+            SimpleNamespace(loss_type="sft", sft_training_mode="sft", sft_cpt_template="qwen3_5")
+        )
 
 
 @pytest.mark.parametrize(
