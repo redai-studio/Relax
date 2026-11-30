@@ -60,7 +60,7 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     ),
     [
         (False, True, False, False, "null", 1.0),
-        (True, True, False, False, "null", 0.01),
+        (True, True, False, False, "null", 0.02),
         (False, False, False, False, "null", 0.01),
         (False, True, True, True, "null", 1.0),
         (True, True, True, True, "null", None),
