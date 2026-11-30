@@ -365,7 +365,7 @@ def _run_scheduler_with_model_loading_timeout(
 
 
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
-    """Launch SGLang with the configured control polling and capture hooks."""
+    """Launch the server with the capture hooks configured by its engine."""
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
 
@@ -374,14 +374,6 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     kill_itself_when_parent_died()
     if os.getppid() != parent_pid:
         return
-
-    if Envs.SGLANG_CONTROL_POLL_INTERVAL != 1.0:
-        from .control_polling_patch import patch_control_poll_interval
-
-        patch_control_poll_interval(
-            Envs.SGLANG_CONTROL_POLL_INTERVAL,
-            tokenizer_worker_num=getattr(server_args, "tokenizer_worker_num", None),
-        )
 
     launch_kwargs = {}
     if reference_publication:
