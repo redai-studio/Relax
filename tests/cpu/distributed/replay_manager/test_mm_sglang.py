@@ -694,7 +694,7 @@ def test_scheduler_pause_preserves_mm_until_response_but_hard_abort_releases(cap
             multimodal_train_inputs={"image_grid_thw": image.image_grid_thw},
             rollout_replay_refs={"mm_embedding": producer.response_media({META_FIELD: entries}, required=True)},
         )
-        prepare_replay_export(sample, SimpleNamespace())
+        prepare_replay_export(sample, SimpleNamespace(use_kl_loss=False))
         inventory.finish_response_attempt(rid, [entry["lease"] for entry in entries])
         runtime.flush()
         runtime._worker.submit(lambda: None).result(timeout=10)

@@ -13,7 +13,7 @@ from .ref_data import ReplayRef, validate_mm_envelope, validate_sample
 
 def training_needs_pixels(args: Any) -> bool:
     """A separate reference-policy forward runs its native vision encoder."""
-    return getattr(args, "kl_coef", 0.0) != 0 or getattr(args, "use_kl_loss", False)
+    return getattr(args, "kl_coef", 0.0) != 0 or args.use_kl_loss
 
 
 def prepare_mm_sample(sample: Any, envelope: dict, *, keep_pixels: bool) -> None:

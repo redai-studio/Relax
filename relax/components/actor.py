@@ -198,10 +198,21 @@ class Actor(Base):
         if expected_rollout_actor_ids is not None:
             sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
         try:
-            await asyncio.to_thread(
+            results = await asyncio.to_thread(
                 self._recovery.wait_for_maintenance,
                 self.actor_model.async_inference_call("update_weights_fully_async", sync_step, **sync_options),
             )
+            if expected_rollout_actor_ids is not None and getattr(self.config, "weight_version_config", None):
+                # Publication returns the same confirmed version on every training rank.
+                published = results[0]
+                receipts = await self.rollout_manager.consume_weight_version.remote(
+                    published["version"], expected_actor_ids=expected_rollout_actor_ids
+                )
+                target = {key: published[key] for key in ("stream", "version", "root")}
+                if len(receipts) != len(expected_rollout_actor_ids) or any(
+                    r["active_version"] != target for r in receipts
+                ):
+                    raise RuntimeError("Replacement rollout engines did not activate the published weights")
         except Exception:
             emit_receipt(self, recovery_token, "actor_send", "failed")
             raise

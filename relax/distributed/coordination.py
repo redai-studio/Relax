@@ -40,14 +40,14 @@ class RolloutOffloadBarrier:
 
     def is_offloaded_sync(self) -> bool:
         """Observe GPU ownership without blocking recovery admission."""
-        return ray.get(self._rollout_manager.get_status.remote()) != "onload"
+        return ray.get(self._rollout_manager.get_status.remote()) not in ("busy", "onload")
 
     async def wait_offloaded(self) -> None:
-        while ray.get(self._rollout_manager.get_status.remote()) in ("busy", "onload"):
+        while not self.is_offloaded_sync():
             await asyncio.sleep(self._poll_interval)
 
     def wait_offloaded_sync(self) -> None:
-        while ray.get(self._rollout_manager.get_status.remote()) in ("busy", "onload"):
+        while not self.is_offloaded_sync():
             time.sleep(self._poll_interval)
 
 
