@@ -26,16 +26,7 @@ def pool():
     server = make_rollout_server(engine_groups=[baseline])
     manager = create_test_manager(args=args, servers={"default": server})
     manager._recovery_router_processes = [Mock()]
-    manager._colocate_candidates = {}
     manager.rollout_engine_lock = object()
-    manager._colocate_scale_outs = set()
-    manager._colocate_source = None
-    manager._colocate_remote_group = None
-    manager._colocate_retiring = None
-    manager._colocate_failure = None
-    manager._colocate_dispose_deadline = None
-    manager._colocate_shutdown_pgs = set()
-    manager._colocate_pending_pgs = {}
     manager._health_monitors = []
     return manager, server, baseline
 
@@ -44,9 +35,74 @@ async def start_candidate(manager, request, rank):
     engine = make_mock_engine(weight_version="4")
     engine._actor_id.hex.return_value = f"candidate-{rank}"
     group = make_engine_group(args=manager.args, engines=[engine], is_scaled_out=True, rank_offset=rank)
-    task = asyncio.create_task(manager._wait_for_colocate_full(request, group))
+    task = asyncio.create_task(manager._colocate.wait_for_full(request, group, manager._rollback_engines))
     await asyncio.sleep(0)
     return group, engine, task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm_removal", [True, False])
+async def test_dispose_waits_for_initializing_replica_pg_cleanup(pool, monkeypatch, confirm_removal):
+    from relax.distributed.ray import rollout
+
+    manager, _, _ = pool
+    manager._eval_judge = None
+    loop = asyncio.get_running_loop()
+    initializing, finish_init, closing, queried = (asyncio.Event() for _ in range(4))
+    removed = asyncio.Event()
+    ready = loop.create_future()
+    ready.set_result(None)
+    pg = SimpleNamespace(id="initializing-pg", ready=lambda: ready)
+    request_id = manager.create_scale_out_request(num_replicas=2)["request_id"]
+
+    async def bring_up(**kwargs):
+        initializing.set()
+        await finish_init.wait()
+        return rollout.ScaleResult(False)
+
+    def pg_table(group):
+        assert group is pg
+        queried.set()
+        return {"state": "REMOVED" if removed.is_set() else "CREATED"}
+
+    dispose = manager._colocate.dispose
+
+    def dispose_with_test_budget(_deadline, *args):
+        dispose(time.monotonic() + 0.8, *args)
+
+    remove = Mock()
+    monkeypatch.setattr(rollout.ray.util, "placement_group", Mock(return_value=pg))
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove)
+    monkeypatch.setattr(rollout.ray.util, "placement_group_table", pg_table)
+    monkeypatch.setattr(rollout, "stop_launched_routers", Mock())
+    monkeypatch.setattr(manager, "_bring_up_single_replica", bring_up)
+    monkeypatch.setattr(manager, "_shutdown_all_engines", lambda **kwargs: loop.call_soon_threadsafe(closing.set))
+    monkeypatch.setattr(manager._colocate, "dispose", dispose_with_test_budget)
+
+    scale_out = asyncio.create_task(manager.execute_scale_out(request_id))
+    await asyncio.wait_for(initializing.wait(), timeout=2)
+    shutdown = asyncio.create_task(asyncio.to_thread(manager.dispose))
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        remove.assert_not_called()
+        finish_init.set()
+        await asyncio.wait_for(queried.wait(), timeout=2)
+        assert not shutdown.done()
+        if confirm_removal:
+            removed.set()
+            await asyncio.wait_for(shutdown, timeout=2)
+        else:
+            with pytest.raises(RuntimeError, match="Could not confirm cleanup of initializing colocate PGs"):
+                await asyncio.wait_for(shutdown, timeout=2)
+            removed.set()
+        await asyncio.wait_for(scale_out, timeout=2)
+        if not confirm_removal:
+            await asyncio.to_thread(manager.dispose)
+        remove.assert_called_once_with(pg)
+    finally:
+        finish_init.set()
+        removed.set()
+        await asyncio.gather(scale_out, shutdown, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -103,7 +159,7 @@ async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(poo
     group, engine, waiting = await start_candidate(manager, request, 4)
     snapshot, _ = manager.acquire_colocate_full(object())
     if failure == "expired":
-        manager._colocate_candidates[4].deadline = time.monotonic() - 1
+        manager._colocate.candidates[4].deadline = time.monotonic() - 1
     elif failure == "evicted":
         group.pg = (object(), [0, 1], [4, 5])
         manager._handle_evictions([("default", group, 0)])
@@ -130,7 +186,7 @@ async def test_unclaimed_timeout_cannot_join_later_full(pool):
     manager, server, baseline = pool
     request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
     _, engine, waiting = await start_candidate(manager, request, 4)
-    manager._colocate_candidates[4].deadline = time.monotonic() - 1
+    manager._colocate.candidates[4].deadline = time.monotonic() - 1
     snapshot, _ = manager.acquire_colocate_full(object())
     assert snapshot["group_name"] is None
     assert [entry[0] for entry in snapshot["receivers"]] == baseline.engines
@@ -247,15 +303,15 @@ async def test_dispose_bounds_rejected_colocate_registration_rollback(pool, rout
         await asyncio.wait_for(blocked.wait(), timeout=2)
         assert not publication.done()
         assert engine.unregister_from_router.remote.call_args.kwargs["wait_for_removal"]
-        manager._colocate_dispose_deadline = time.monotonic() + (30 if router_ack else 7)
+        manager._colocate.dispose_deadline = time.monotonic() + (30 if router_ack else 7)
         shutdown_started.set()
         if router_ack:
             assert await asyncio.wait_for(publication, timeout=2) == snapshot["group_name"]
-            assert manager._colocate_failure is None
+            assert manager._colocate.failure is None
         else:
             with pytest.raises(TimeoutError, match="Router removal unconfirmed"):
                 await asyncio.wait_for(publication, timeout=2)
-            assert manager._colocate_failure == "mixed FULL"
+            assert manager._colocate.failure == "mixed FULL"
     finally:
         publication.cancel()
         await asyncio.gather(publication, return_exceptions=True)
@@ -290,7 +346,7 @@ async def test_dispose_bounds_inflight_colocate_registration(pool, patch_ray_get
     publication = asyncio.create_task(manager.publish_colocate_full(4, ["candidate-4"]))
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
-        manager._colocate_dispose_deadline = time.monotonic() + (30 if registration_confirmed else 7)
+        manager._colocate.dispose_deadline = time.monotonic() + (30 if registration_confirmed else 7)
         if registration_confirmed:
             registration.set_result(True)
             assert await asyncio.wait_for(publication, timeout=2) == snapshot["group_name"]
@@ -343,13 +399,13 @@ async def test_unconfirmed_probe_finishes_request_without_releasing_pg(pool, mon
         group.pg = (pg, [0, 1], [4, 5])
         group.all_engines = [make_mock_engine(weight_version="4")]
         registered.set()
-        result = await manager._wait_for_colocate_full(kwargs["request"], group)
-        return rollout.ScaleResult(result.success, result.reason, cleanup_deferred=result.cleanup_deferred)
+        result = await manager._colocate.wait_for_full(kwargs["request"], group, manager._rollback_engines)
+        return rollout.ScaleResult(result.success, result.reason)
 
     monkeypatch.setattr(manager, "_bring_up_single_replica", bring_up)
     request_task = asyncio.create_task(manager.execute_scale_out(request_id))
     await asyncio.wait_for(registered.wait(), timeout=3)
-    candidate = manager._colocate_candidates[4]
+    candidate = manager._colocate.candidates[4]
     source = object()
     assert manager.acquire_colocate_full(source)[0]["precheck"][0] == 4
     manager.acquire_colocate_full(source, (4, False, True, (probe,)))
@@ -381,9 +437,9 @@ async def test_unconfirmed_probe_finishes_request_without_releasing_pg(pool, mon
         await asyncio.wait_for(candidate.probe_cleanup, timeout=3)
         remove_pg.assert_called_once_with(pg)
         rollback.assert_awaited_once_with(candidate.group)
-        assert 4 not in manager._colocate_candidates
+        assert 4 not in manager._colocate.candidates
     else:
-        assert manager._colocate_candidates[4] is candidate
+        assert manager._colocate.candidates[4] is candidate
 
 
 def test_pure_baseline_full_does_not_fence_shutdown(pool, patch_ray_get):
@@ -435,7 +491,7 @@ async def test_failed_full_blocks_publication_and_disposes_only_after_exit(pool,
     pending, candidate, waiter = await start_candidate(manager, request, 4)
     pending.pg = (SimpleNamespace(id="candidate-pg"), [0, 1], [4, 5])
     waiting_pg = SimpleNamespace(id="unready-pg")
-    manager._colocate_pending_pgs[waiting_pg.id] = waiting_pg
+    manager._colocate.pending_pgs[waiting_pg.id] = waiting_pg
     source = Mock()
     snapshot, _ = manager.acquire_colocate_full(source)
     manager.fail_colocate_full(snapshot["group_name"])
@@ -495,7 +551,7 @@ async def test_dispose_stops_colocate_receivers_when_group_retirement_fails(pool
     manager.release_colocate_full()
     assert (await waiter).success
     manager.fail_colocate_full("stale")
-    assert manager._colocate_failure is None
+    assert manager._colocate.failure is None
     retire = source.disconnect_colocate_weight_group.remote.return_value
 
     def get(ref, **kwargs):
@@ -551,12 +607,13 @@ async def test_failed_full_still_releases_unready_pg_in_same_request(pool, monke
     monkeypatch.setattr(rollout.asyncio, "wait", AsyncMock(return_value=({ready}, {pending})))
     remove_pg = Mock()
     monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove_pg)
+    monkeypatch.setattr(rollout.ray.util, "placement_group_table", Mock(return_value={"state": "REMOVED"}))
 
     async def finish_failed_candidate(*, request, pg, **kwargs):
         assert pg is claimed_pg
-        manager._colocate_dispose_deadline = time.monotonic() + 30
-        manager._colocate_failure = "mixed FULL"
-        manager._colocate_shutdown_pgs.add(pg.id)
+        manager._colocate.dispose_deadline = time.monotonic() + 30
+        manager._colocate.failure = "mixed FULL"
+        manager._colocate.shutdown_pgs.add(pg.id)
         return rollout.ScaleResult(False)
 
     monkeypatch.setattr(manager, "_bring_up_single_replica", finish_failed_candidate)

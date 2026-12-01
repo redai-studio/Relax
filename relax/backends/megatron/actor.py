@@ -161,9 +161,10 @@ from .reference_integrity import (
     write_reference_identity,
 )
 from .resident_shared_expert import verify_resident_shared_readiness
+from .weight_update.colocate_full import precheck_colocate_receiver
 from .weight_update.common import named_params_and_buffers
 from .weight_update.train_offload import MegatronTrainStateOffloader, configure_train_process_group_retention
-from .weight_update.update_weight_from_distributed import UpdateWeightFromDistributed, precheck_colocate_receiver
+from .weight_update.update_weight_from_distributed import UpdateWeightFromDistributed
 from .weight_update.update_weight_from_tensor import UpdateWeightFromTensor
 
 
