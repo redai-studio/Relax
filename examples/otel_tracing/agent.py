@@ -1,6 +1,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Two-turn local Agentic rollout for tracing the real inference path."""
+"""Local Agentic rollout with a review turn and structured tool messages.
+
+Configure Relax's ``--agentic-tool-call-parser`` for the model in use so
+generated calls are returned as ``tool_calls`` rather than plain text.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +18,30 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "check_boxed_answer",
+            "description": "Inspect a draft answer before checking the solution and producing the final answer.",
+            "parameters": {
+                "type": "object",
+                "properties": {"answer": {"type": "string"}},
+                "required": ["answer"],
+                "additionalProperties": False,
+            },
+        },
+    }
+]
+
+
+def check_boxed_answer(answer: str) -> dict[str, Any]:
+    return {
+        "has_boxed_answer": "\\boxed{" in answer,
+        "instruction": "Check your solution and provide the final answer in \\boxed{}.",
+    }
 
 
 @contextmanager
@@ -99,20 +127,33 @@ async def run_session() -> None:
     url = os.environ["RELAX_BASE_URL"].rstrip("/") + "/v1/chat/completions"
     timeout = httpx.Timeout(connect=30, read=None, write=30, pool=30)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        for turn in range(2):
-            if turn:
-                messages.append(
-                    {"role": "user", "content": "Check your solution and provide the final answer in \\boxed{}."}
-                )
+        for turn in range(8):
             with model_request_headers() as headers:
                 response = await client.post(
                     url,
                     headers=headers,
-                    json={"model": "model", "messages": messages, "stream": False},
+                    json={"model": "model", "messages": messages, "tools": TOOLS, "stream": False},
                 )
                 response.raise_for_status()
                 # Keep the full message, including reasoning, for SessionForest lineage.
-                messages.append(response.json()["choices"][0]["message"])
+                message = response.json()["choices"][0]["message"]
+                messages.append(message)
+            tool_calls = message.get("tool_calls") or []
+            if tool_calls:
+                for tool_call in tool_calls:
+                    function = tool_call["function"]
+                    if function["name"] != "check_boxed_answer":
+                        raise ValueError(f"Unknown tool: {function['name']}")
+                    result = await call_tool(function["name"], check_boxed_answer, **json.loads(function["arguments"]))
+                    messages.append({"role": "tool", "tool_call_id": tool_call["id"], "content": json.dumps(result)})
+            elif turn == 0:
+                messages.append(
+                    {"role": "user", "content": "Check your solution and provide the final answer in \\boxed{}."}
+                )
+            else:
+                break
+        else:
+            raise RuntimeError("Agent exhausted 8 model calls without producing a final answer")
     # The configured DAPO reward function scores the real implicit export.
     output = Path(os.environ["RELAX_OUTPUT_JSON"])
     temporary = output.with_suffix(output.suffix + ".tmp")

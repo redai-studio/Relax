@@ -28,7 +28,8 @@ def sdk(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("traced", [False, True])
-async def test_two_turn_agent_preserves_reasoning_and_uses_real_reward(tmp_path, monkeypatch, sdk, traced):
+@pytest.mark.parametrize("uses_tool", [False, True])
+async def test_two_turn_agent_preserves_reasoning_and_uses_real_reward(tmp_path, monkeypatch, sdk, traced, uses_tool):
     from opentelemetry.context import Context
     from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
@@ -50,6 +51,18 @@ async def test_two_turn_agent_preserves_reasoning_and_uses_real_reward(tmp_path,
     }.items():
         monkeypatch.setenv(key, value)
     assistant = {"role": "assistant", "content": "4", "reasoning_content": "Adding two and two gives four."}
+    tool_request = {
+        "role": "assistant",
+        "content": None,
+        "reasoning_content": "Inspect the draft answer before finalizing it.",
+        "tool_calls": [
+            {
+                "id": "inspect-1",
+                "type": "function",
+                "function": {"name": "check_boxed_answer", "arguments": json.dumps({"answer": "4"})},
+            }
+        ],
+    }
     requests = []
 
     async def respond(request):
@@ -57,6 +70,7 @@ async def test_two_turn_agent_preserves_reasoning_and_uses_real_reward(tmp_path,
         assert request.headers["authorization"] == "Bearer session-token"
         payload = json.loads(request.content)
         assert payload["stream"] is False
+        assert payload["tools"] == agent.TOOLS
         requests.append(payload)
         if traced:
             assert request.headers["tracestate"] == "vendor=session"
@@ -65,7 +79,8 @@ async def test_two_turn_agent_preserves_reasoning_and_uses_real_reward(tmp_path,
                 pass
         else:
             assert "traceparent" not in request.headers
-        return httpx.Response(200, json={"choices": [{"message": assistant}]})
+        message = tool_request if uses_tool and len(requests) == 1 else assistant
+        return httpx.Response(200, json={"choices": [{"message": message}]})
 
     client_type = httpx.AsyncClient
     monkeypatch.setattr(
@@ -74,16 +89,30 @@ async def test_two_turn_agent_preserves_reasoning_and_uses_real_reward(tmp_path,
     await agent.main()
     assert len(requests) == 2
     assert requests[0]["messages"] == messages
-    assert requests[1]["messages"][:2] == messages + [assistant]
-    assert requests[1]["messages"][2]["role"] == "user"
+    assert requests[1]["messages"][:2] == messages + [tool_request if uses_tool else assistant]
+    if uses_tool:
+        tool_result = requests[1]["messages"][2]
+        assert tool_result["role"] == "tool"
+        assert tool_result["tool_call_id"] == "inspect-1"
+        assert json.loads(tool_result["content"]) == {
+            "has_boxed_answer": False,
+            "instruction": "Check your solution and provide the final answer in \\boxed{}.",
+        }
+    else:
+        assert requests[1]["messages"][2]["role"] == "user"
     assert json.loads(output.read_text()) == {}
     assert not output.with_suffix(".json.tmp").exists()
     spans = exported.get_finished_spans()
     if traced:
         assert all(span.attributes["rl.process.role"] == "agent" for span in spans if span.name != "Req")
         assert all(span.attributes["rl.level"] == 3 for span in spans if span.name != "Req")
-        assert [span.name for span in spans] == ["Req", "llm.call", "Req", "llm.call", "agent.invoke"]
-        first_req, first_llm, second_req, second_llm, invocation = spans
+        if uses_tool:
+            tool_span = next(span for span in spans if span.name == "tool.call")
+            assert tool_span.attributes["gen_ai.tool.name"] == "check_boxed_answer"
+            assert tool_span.parent.span_id == spans[-1].context.span_id
+        model_spans = [span for span in spans if span.name != "tool.call"]
+        assert [span.name for span in model_spans] == ["Req", "llm.call", "Req", "llm.call", "agent.invoke"]
+        first_req, first_llm, second_req, second_llm, invocation = model_spans
         assert invocation.parent.span_id == int(run_id, 16)
         assert first_llm.parent.span_id == second_llm.parent.span_id == invocation.context.span_id
         assert first_llm.context.span_id != second_llm.context.span_id
@@ -154,3 +183,57 @@ def test_agent_preserves_explicit_display_level(monkeypatch, sdk):
         pass
     (span,) = exporter.get_finished_spans()
     assert span.attributes["rl.level"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeated_tools", [False, True])
+async def test_review_tool_call_requires_a_followup_answer(tmp_path, monkeypatch, repeated_tools):
+    source, output = tmp_path / "input.json", tmp_path / "output.json"
+    source.write_text(json.dumps({"messages": [{"role": "user", "content": "What is 2+2?"}]}))
+    monkeypatch.delenv("RELAX_TRACEPARENT", raising=False)
+    for key, value in {
+        "RELAX_INPUT_JSON": str(source),
+        "RELAX_OUTPUT_JSON": str(output),
+        "RELAX_BASE_URL": "http://session.test",
+        "RELAX_SESSION_ID": "session-token",
+    }.items():
+        monkeypatch.setenv(key, value)
+    requests = []
+    tool_message = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "inspect-review",
+                "type": "function",
+                "function": {"name": "check_boxed_answer", "arguments": json.dumps({"answer": "4"})},
+            }
+        ],
+    }
+
+    async def respond(request):
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if len(requests) == 1:
+            message = {"role": "assistant", "content": "Answer: \\boxed{4}"}
+        elif repeated_tools or len(requests) == 2:
+            message = tool_message
+        else:
+            assert payload["messages"][-1]["role"] == "tool"
+            assert payload["messages"][-1]["tool_call_id"] == "inspect-review"
+            message = {"role": "assistant", "content": "Answer: \\boxed{4}"}
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        agent.httpx, "AsyncClient", lambda **kwargs: client_type(transport=httpx.MockTransport(respond), **kwargs)
+    )
+    if repeated_tools:
+        with pytest.raises(RuntimeError, match="final answer"):
+            await agent.main()
+        assert len(requests) == 8
+        assert not output.exists()
+    else:
+        await agent.main()
+        assert len(requests) == 3
+        assert json.loads(output.read_text()) == {}
