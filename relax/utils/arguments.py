@@ -3481,7 +3481,7 @@ def _validate_sft_epoch_eval_args(args) -> None:
 
 
 def _validate_sft_mask_reasoning_args(args) -> None:
-    if not getattr(args, "sft_mask_reasoning", False):
+    if not args.sft_mask_reasoning:
         return
     if (
         not is_sft_mode(args)
@@ -3494,7 +3494,7 @@ def _validate_sft_mask_reasoning_args(args) -> None:
 
 def _validate_cpt_args(args) -> None:
     if getattr(args, "sft_training_mode", "sft") != "cpt":
-        if getattr(args, "sft_cpt_template", "raw") != "raw":
+        if args.sft_cpt_template != "raw":
             raise ValueError("--sft-cpt-template requires --sft-training-mode cpt.")
         return
     if not is_sft_mode(args) or args.task_type != "causal_lm":
@@ -3503,19 +3503,19 @@ def _validate_cpt_args(args) -> None:
         "--label-key": args.label_key,
         "--eval-label-key": args.eval_label_key,
         "--multimodal-keys": getattr(args, "multimodal_keys", None),
-        "--conversation-key-map": getattr(args, "conversation_key_map", None),
-        "--system-prompt": getattr(args, "system_prompt", None),
+        "--conversation-key-map": args.conversation_key_map,
+        "--system-prompt": args.system_prompt,
         "--tool-key": args.tool_key,
         "--eval-tool-key": args.eval_tool_key,
-        "--apply-chat-template-kwargs": getattr(args, "apply_chat_template_kwargs", None),
-        "--sft-loss-last-turn-only": getattr(args, "sft_loss_last_turn_only", False),
-        "--sft-ignore-empty-think": getattr(args, "sft_ignore_empty_think", False),
-        "--sft-mask-reasoning": getattr(args, "sft_mask_reasoning", False),
+        "--apply-chat-template-kwargs": args.apply_chat_template_kwargs,
+        "--sft-loss-last-turn-only": args.sft_loss_last_turn_only,
+        "--sft-ignore-empty-think": args.sft_ignore_empty_think,
+        "--sft-mask-reasoning": args.sft_mask_reasoning,
         "--sft-predict-interval": getattr(args, "sft_predict_interval", None),
         "--custom-dataset-class": getattr(args, "custom_dataset_class_path", None),
         "--sft-oversize-strategy custom": getattr(args, "sft_oversize_strategy", None) == "custom",
     }
-    if getattr(args, "sft_cpt_template", "raw") == "multimodal":
+    if args.sft_cpt_template == "multimodal":
         for name in ("--multimodal-keys", "--conversation-key-map", "--apply-chat-template-kwargs"):
             incompatible.pop(name)
     enabled = [name for name, value in incompatible.items() if value]
@@ -3524,7 +3524,7 @@ def _validate_cpt_args(args) -> None:
 
 
 def _normalize_sft_max_in_flight_steps(args, is_offline: bool) -> None:
-    sft_max_in_flight_steps = getattr(args, "sft_max_in_flight_steps", None)
+    sft_max_in_flight_steps = args.sft_max_in_flight_steps
     if sft_max_in_flight_steps is None:
         return
 
@@ -3538,7 +3538,7 @@ def _normalize_sft_max_in_flight_steps(args, is_offline: bool) -> None:
 def _normalize_sft_tq_timeout(args, is_offline: bool) -> None:
     if not is_offline:
         return
-    timeout = getattr(args, "sft_tq_timeout_minutes", None)
+    timeout = args.sft_tq_timeout_minutes
     if timeout is None:
         args.sft_tq_timeout_minutes = args.distributed_timeout_minutes
     elif timeout <= 0:
@@ -3665,7 +3665,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
     if estimator not in variants:
         return
 
-    if not getattr(args, "normalize_advantages", False):
+    if not args.normalize_advantages:
         raise ValueError(f"--advantage-estimator {estimator} requires --normalize-advantages.")
     if args.fully_async or args.hybrid:
         raise ValueError(
@@ -3700,7 +3700,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
 
     if getattr(args, "n_samples_per_prompt", 1) <= 1:
         raise ValueError("reinforce_plus_plus_baseline requires --n-samples-per-prompt > 1.")
-    if getattr(args, "custom_reward_post_process_path", None) is not None:
+    if args.custom_reward_post_process_path is not None:
         raise ValueError(
             "reinforce_plus_plus_baseline freezes inclusive group-mean centering; "
             "--custom-reward-post-process-path is not supported."
@@ -3723,7 +3723,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
         )
     if kl_loss_type != "k2":
         raise ValueError("reinforce_plus_plus_baseline requires --kl-loss-type k2.")
-    if getattr(args, "use_unbiased_kl", False):
+    if args.use_unbiased_kl:
         raise ValueError(
             "reinforce_plus_plus_baseline uses the plain k2 estimator; --use-unbiased-kl is not supported."
         )
@@ -4370,7 +4370,7 @@ def relax_validate_args(args):
     validate_opd_args(args, is_offline=is_offline, log=logger)
 
     # ART resolves the committed DCP iteration and next cursor in its backend.
-    sampling_config = getattr(args, "sampling_config", None)
+    sampling_config = args.sampling_config
     native_art = (
         args.train_backend == "fsdp"
         and isinstance(sampling_config, dict)
@@ -4579,7 +4579,7 @@ def relax_validate_args(args):
     if args.eval_reward_key is None:
         args.eval_reward_key = args.reward_key
 
-    rm_type_fallback = getattr(args, "rm_type_fallback", None)
+    rm_type_fallback = args.rm_type_fallback
     if rm_type_fallback is not None and rm_type_fallback != "zero":
         # Lazy import: only pay for the rewards package when the flag is set.
         from relax.engine.rewards.registry import list_reward_types
@@ -4608,7 +4608,7 @@ def relax_validate_args(args):
         # run's streams across many roots. The suffix separates launches
         # started in the same second, even when they share an output root.
         args.agentic_obs_run_id = f"{time.strftime('run_%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:12]}"
-    elif getattr(args, "dump_agentic_obs_media", False):
+    elif args.dump_agentic_obs_media:
         # The media flag only modifies a dump that is not happening. Say so,
         # rather than letting the operator wait for images that never appear.
         logger.warning("--dump-agentic-obs-media is set but --dump-agentic-obs is not; nothing will be written.")
@@ -4842,7 +4842,7 @@ def relax_validate_args(args):
     if args.offload_train and not getattr(args, "selective_offload", False):
         alloc_conf_sources = {
             **{name: os.environ.get(name, "") for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")},
-            **{key: str(value) for key, value in getattr(args, "train_env_vars", {}).items()},
+            **{key: str(value) for key, value in args.train_env_vars.items()},
         }
         for name, value in alloc_conf_sources.items():
             if "expandable_segments:True" in value:

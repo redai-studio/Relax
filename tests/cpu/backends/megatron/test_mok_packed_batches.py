@@ -120,18 +120,3 @@ def test_bridge_packs_token_ids_and_padding_mask_on_each_cp_shard(monkeypatch, r
     assert torch.equal(inputs["input_ids"][0, expected], positions[expected])
     if pre_process:
         assert torch.equal(inputs["decoder_input"][:, 0, 0], inputs["input_ids"][0])
-
-
-def test_sft_mok_finishes_only_inflight_muon_buckets():
-    from relax.backends.megatron.model import _finish_sft_mok_param_gathers
-
-    pending, idle, distopt = Mock(), Mock(), Mock()
-    pending.ddp_config.use_distributed_optimizer = idle.ddp_config.use_distributed_optimizer = False
-    idle.param_gather_handle = None
-    distopt.ddp_config.use_distributed_optimizer = True
-    _finish_sft_mok_param_gathers(
-        [SimpleNamespace(bucket_groups=[idle, distopt], expert_parallel_bucket_groups=[pending])]
-    )
-    pending.start_param_sync.assert_called_once_with(force_sync=True)
-    idle.start_param_sync.assert_not_called()
-    distopt.start_param_sync.assert_not_called()

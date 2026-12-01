@@ -9865,6 +9865,45 @@ index 9f7c579..7e190da 100644
      pad_size = (align_size - seqlens_in_batch % align_size) % align_size
      seqlens_in_batch_padded = seqlens_in_batch + pad_size
 
+diff --git a/megatron/core/transformer/transformer_layer.py b/megatron/core/transformer/transformer_layer.py
+--- a/megatron/core/transformer/transformer_layer.py
++++ b/megatron/core/transformer/transformer_layer.py
+@@ -2642,4 +2642,6 @@
+
+-        hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
++        if self.mlp_norm_manager is not None:
++            hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
++            self.mlp_norm_manager = None
+
+         output = make_viewless_tensor(
+diff --git a/megatron/core/distributed/distributed_data_parallel.py b/megatron/core/distributed/distributed_data_parallel.py
+--- a/megatron/core/distributed/distributed_data_parallel.py
++++ b/megatron/core/distributed/distributed_data_parallel.py
+@@ -633,6 +633,15 @@
+         Zeros out all grad buffers. Needs to be called at the beginning of each
+         training iteration.
+         """
++        bucket_groups = self.bucket_groups + self.expert_parallel_bucket_groups
++        for bucket_group in bucket_groups:
++            # LayerWise gathers stage new parameters in the gradient buffer.
++            if (
++                not bucket_group.ddp_config.use_distributed_optimizer
++                and bucket_group.param_gather_handle is not None
++            ):
++                bucket_group.start_param_sync(force_sync=True)
++
+         if getattr(self.config, 'cuda_graph_impl', 'none') != 'transformer_engine':
+             # Don't reset grad_added_to_main_grad when CUDA Graph is used.
+             # Because in CUDA Graph it no longer has the opportunity to set it back
+@@ -641,7 +650,7 @@
+                 param.grad_added_to_main_grad = False
+         for buffer in self.buffers + self.expert_parallel_buffers:
+             buffer.reset()
+-        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
++        for bucket_group in bucket_groups:
+             bucket_group.reset()
+
+     def broadcast_params(self):
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py

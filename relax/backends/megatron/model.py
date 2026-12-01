@@ -1305,15 +1305,6 @@ def _prepare_mtp_training_window(
     return [MicroBatchListIterator(microbatches, loss_scale=stream.loss_scale * num_microbatches)], num_microbatches
 
 
-def _finish_sft_mok_param_gathers(model: Sequence[DDP]) -> None:
-    # A forward-only pass can skip MTP. Finish its pending Muon copy-back
-    # before zero_grad_buffer clears the shared gradient/parameter storage.
-    for chunk in model:
-        for group in chunk.bucket_groups + chunk.expert_parallel_bucket_groups:
-            if not group.ddp_config.use_distributed_optimizer and group.param_gather_handle is not None:
-                group.start_param_sync(force_sync=True)
-
-
 def train_one_step(
     args: Namespace,
     rollout_id: int,
@@ -1380,8 +1371,6 @@ def train_one_step(
         optimizer.offload_optimizer_state_for_forward(offload_master=not needs_master_for_param_sync)
 
     # Set grad to zero.
-    if getattr(args, "qwen38_sft_mok_packing", False):
-        _finish_sft_mok_param_gathers(model)
     for model_chunk in model:
         model_chunk.zero_grad_buffer()
     optimizer.zero_grad()
@@ -1770,8 +1759,6 @@ def train_one_step(
     maybe_verify_critic_value_head_movement(model, optimizer, bool(update_successful))
 
     # release grad
-    if getattr(args, "qwen38_sft_mok_packing", False):
-        _finish_sft_mok_param_gathers(model)
     for model_chunk in model:
         model_chunk.zero_grad_buffer()
     optimizer.zero_grad()
