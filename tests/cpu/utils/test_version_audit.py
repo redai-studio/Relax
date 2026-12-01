@@ -332,10 +332,14 @@ TRAJECTORY_ROW = {
     ],
 }
 
+# A train record carries the full identity the optimizer verdict is keyed by:
+# ``update_id`` alone repeats across actor-group generations.
 TRAIN_ROW = {
     "schema_version": "3.2.0",
     "run_id": "run-1",
+    "train_generation_id": "generation-1",
     "update_id": "actor:3:2",
+    "stage_id": "actor:3:2:0",
     "dp_rank": 0,
     "samples": [{"sample_export_id": "1001", "consumed_weight_version": "7"}],
 }
@@ -346,7 +350,9 @@ def _aligned_mask_ranges(response_length: int) -> dict:
     return {"ranges": [[0, response_length, 1]]}
 
 
-def _committed_stage_rows(update_id: str, *, status: str = "completed", size: int = 1) -> list[dict]:
+def _committed_stage_rows(
+    update_id: str, *, status: str = "completed", size: int = 1, generation: str = "generation-1"
+) -> list[dict]:
     """Stage rows merge_train_updates reads to call one update ``committed``.
 
     ``committed`` requires every DP rank to have exactly one start and one
@@ -360,7 +366,7 @@ def _committed_stage_rows(update_id: str, *, status: str = "completed", size: in
             rows.append(
                 {
                     "run_id": "run-1",
-                    "train_generation_id": "generation-1",
+                    "train_generation_id": generation,
                     "update_id": update_id,
                     "scope": "update_fragment",
                     "stage": "train",
@@ -634,10 +640,57 @@ def test_cli_without_a_stage_stream_keeps_records_and_says_so(tmp_path, capsys):
     _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
     _write_jsonl(root / "train" / "step_00000003_dp_000.jsonl", [TRAIN_ROW])
 
+    main([str(root), "--jsonl"])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert [row["optimizer_status"] for row in rows] == ["unknown"]
+
+
+def test_cli_keeps_generations_apart_in_the_optimizer_join(tmp_path, capsys):
+    # update_id is derived from (rollout_id, step_id) and repeats across
+    # actor-group generations. Keying the verdict by update_id alone lets the
+    # younger generation's failure mark the older committed one as pending.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    older = {
+        **TRAIN_ROW,
+        "train_generation_id": "generation-old",
+        "samples": [{**TRAIN_ROW["samples"][0], "loss_mask": _aligned_mask_ranges(8)}],
+    }
+    _write_jsonl(root / "train" / "step_00000003_dp_000.jsonl", [older])
+    _write_jsonl(
+        root / "stages" / "actor_00000003_dp_000.jsonl",
+        _committed_stage_rows("actor:3:2", generation="generation-old"),
+    )
+    # Same run and update_id, younger generation, failed. A join on update_id
+    # alone would let this overwrite the committed verdict.
+    _write_jsonl(
+        root / "stages" / "actor_00000004_dp_000.jsonl",
+        _committed_stage_rows("actor:3:2", status="failed", generation="generation-new"),
+    )
+
+    main([str(root), "--jsonl"])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["confirmed"] is True
+    assert rows[0]["optimizer_status"] == "committed"
+
+
+def test_cli_rejects_a_train_record_from_a_superseded_attempt(tmp_path, capsys):
+    # The committed boundary is the attempt with this stage_id. A record written
+    # by a different attempt of the same update must not inherit its verdict.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    _write_jsonl(
+        root / "train" / "step_00000003_dp_000.jsonl",
+        [{**TRAIN_ROW, "stage_id": "stale-attempt"}],
+    )
+    _write_committed_stage(root)
+
     main([str(root)])
-    summary = json.loads(capsys.readouterr().out.split("sample=")[0])
-    assert summary["optimizer_filter_applied"] is False
-    assert summary["sample_count"] == 1
+    out = capsys.readouterr().out
+    summary = json.loads(out.split("sample=")[0])
+    assert summary["sample_count"] == 0
+    assert "reason=optimizer-not-committed" in out
 
 
 def test_cli_reports_samples_with_no_loss_mask_as_unknown(tmp_path, capsys):

@@ -20,7 +20,7 @@ Two things must hold before a sample enters the training population.
 
 **It has a train record.** Sessions write trajectories before reward/filtering, and evaluation exports land in the same stream, so exports that were filtered out, evaluation-only, or whose update never reached disk are absent from `train/*.jsonl`. Those exports are listed separately as `unconfirmed` (`unconfirmed_sample_count` plus detail lines tagged `reason=no-train-record`) and never contribute to `sample_count`, lag means, or missing rates.
 
-**Its optimizer step committed.** `train_hooks` writes the train record even when the step's optimizer is skipped or fails, so a record alone only proves the sample was fed to a step. The audit reads `stages/actor_*.jsonl` and reuses `merge_train_updates` to decide `committed` / `failed` / `unknown` from the per-DP outcomes; samples under a non-committed update are listed as `reason=optimizer-not-committed`. The summary's `optimizer_filter_applied` is `false` when the run has no stage stream at all, in which case the filter could not run and every recorded sample is kept — read those numbers with that in mind.
+**Its optimizer step committed.** `train_hooks` writes the train record even when the step's optimizer is skipped or fails, so a record alone only proves the sample was fed to a step. The audit reads `stages/actor_*.jsonl` and reuses `merge_train_updates` to decide `committed` / `failed` / `unknown` from the per-DP outcomes; samples under a non-committed update are listed as `reason=optimizer-not-committed`. The verdict is joined on the record contract's full identity `(run_id, train_generation_id, update_id)` — `update_id` alone repeats across actor-group generations — and the train record's `stage_id` must be one of that update's committed DP boundaries, so a superseded attempt cannot inherit a retry's verdict. The summary's `optimizer_filter_applied` is `false` when the run has no stage stream at all, in which case the filter could not run, every recorded sample is kept, and `--jsonl` reports `optimizer_status: unknown` — read those numbers with that in mind.
 
 Conversely, a sample with a committed train record whose `consumed_weight_version` is `null` is still confirmed consumption — only its consumption point is unknown, and its lags read as `null`.
 
@@ -39,7 +39,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 | `--missing-only` | Report only samples with unknown spans or unknown tokens (including unknown spans among unconfirmed exports) |
 | `--jsonl` | Emit one JSON detail row per sample instead of the report |
 
-The default output is a run-level summary JSON plus per-sample detail lines. `--jsonl` rows carry a `confirmed` field separating consumed training samples from unconfirmed exports.
+The default output is a run-level summary JSON plus per-sample detail lines. `--jsonl` rows carry `confirmed` (in the training population or not) and `optimizer_status` (`committed` / `failed` / `unknown`, or `unknown` for exports with no train record).
 
 ## Metrics
 

@@ -405,8 +405,8 @@ def _mask_ranges(loss_mask: Any) -> list[tuple[int, int]] | None:
     return decoded
 
 
-def load_committed_updates(run_dir: Path) -> dict[str, str] | None:
-    """Optimizer outcome per train ``update_id``, or ``None`` when unavailable.
+def load_committed_updates(run_dir: Path) -> dict[tuple[str, str, str], dict[str, Any]] | None:
+    """Optimizer outcome per full train update identity.
 
     A train record is written whenever an update captured its inputs, including
     a step whose optimizer was skipped or failed (see
@@ -419,6 +419,14 @@ def load_committed_updates(run_dir: Path) -> dict[str, str] | None:
     ``failed`` / ``unknown`` from the per-DP outcomes. Reuse it so this audit
     and the rest of the observability tooling agree on what a trained sample is.
 
+    The key is the record contract's full identity —
+    ``(run_id, train_generation_id, update_id)`` — not ``update_id`` alone:
+    ``update_id`` is derived from ``(rollout_id, step_id)`` and repeats across
+    actor-group generations, so keying on it would let one generation's outcome
+    overwrite another's. Each value carries the committed per-DP
+    ``stage_id``s, so a train record written by a stale attempt cannot borrow
+    the outcome of a later retry.
+
     ``None`` means the run has no stage stream at all (an older run, or one
     whose stage writes were never enabled), so the optimizer outcome cannot be
     judged either way. The caller must say so rather than silently reporting an
@@ -429,17 +437,28 @@ def load_committed_updates(run_dir: Path) -> dict[str, str] | None:
     if not stages_paths:
         return None
     shards = [path for path in (run_dir / "train").glob("*step_*_dp_*.jsonl") if _TRAIN_SHARD_RE.match(path.name)]
-    stages = [row for path in stages_paths for row in _iter_jsonl(path) if row.get("scope") == "update_fragment"]
+    fragment_rows = [
+        row for path in stages_paths for row in _iter_jsonl(path) if row.get("scope") == "update_fragment"
+    ]
     inputs = [row for path in shards for row in _iter_jsonl(path)]
-    statuses: dict[str, str] = {}
-    for update in merge_train_updates(stages, inputs):
-        update_id = update.get("update_id")
-        if update_id is not None:
-            statuses[update_id] = update.get("status")
-    return statuses
+    # The merged summary drops per-DP detail, so the stage_id of each DP's
+    # committed boundary is collected from the raw fragments.
+    stage_ids: dict[tuple[str, str, str], set[str]] = {}
+    for row in fragment_rows:
+        if row.get("status") == "start":
+            continue
+        key = (row.get("run_id"), row.get("train_generation_id"), row.get("update_id"))
+        stage_ids.setdefault(key, set()).add(row.get("stage_id"))
+    outcomes: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for update in merge_train_updates(fragment_rows, inputs):
+        key = (update.get("run_id"), update.get("train_generation_id"), update.get("update_id"))
+        outcomes[key] = {"status": update.get("status"), "stage_ids": stage_ids.get(key, set())}
+    return outcomes
 
 
-def load_consumed_samples(run_dir: Path, update_status: dict[str, str] | None = None) -> dict[int, ConsumedSample]:
+def load_consumed_samples(
+    run_dir: Path, update_outcomes: dict[tuple[str, str, str], dict[str, Any]] | None = None
+) -> dict[int, ConsumedSample]:
     """Latest train-stream evidence per sample across train DP shards.
 
     Presence in the returned mapping *is* the training evidence: a trajectory
@@ -447,8 +466,11 @@ def load_consumed_samples(run_dir: Path, update_status: dict[str, str] | None = 
     evaluation-only, or the update never reached disk), so it must not enter
     the training population.
 
-    ``update_status`` (from :func:`load_committed_updates`) rides along so the
-    CLI can keep only samples whose optimizer step actually committed. Passing
+    ``update_outcomes`` (from :func:`load_committed_updates`) rides along so the
+    CLI can keep only samples whose optimizer step actually committed. The
+    lookup uses the record's full identity and requires its ``stage_id`` to be
+    one of that update's committed DP boundaries; a train record whose attempt
+    was superseded therefore does not inherit the retry's verdict. Passing
     ``None`` means the run has no stage stream, so the outcome is unjudged and
     ``update_status`` stays ``None`` on every row.
 
@@ -464,9 +486,18 @@ def load_consumed_samples(run_dir: Path, update_status: dict[str, str] | None = 
     for path in sorted(shards, key=_train_shard_order):
         for row in _iter_jsonl(path):
             update_id = row.get("update_id")
-            # None = no stage stream to judge against; "unknown" = stage stream
-            # exists but says nothing about this update.
-            status = None if update_status is None else update_status.get(update_id, "unknown")
+            if update_outcomes is None:
+                # No stage stream to judge against.
+                status = None
+            else:
+                key = (row.get("run_id"), row.get("train_generation_id"), update_id)
+                outcome = update_outcomes.get(key)
+                if outcome is None or row.get("stage_id") not in outcome["stage_ids"]:
+                    # Unknown: no record for this identity, or this attempt's
+                    # boundary is not the one that committed.
+                    status = "unknown"
+                else:
+                    status = outcome["status"]
             for sample in row.get("samples", []):
                 export_id = sample.get("sample_export_id")
                 if export_id is None:
@@ -602,8 +633,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"run directory not found: {run_dir}")
     try:
         trajectories = load_trajectories(run_dir)
-        update_status = load_committed_updates(run_dir)
-        consumed = load_consumed_samples(run_dir, update_status)
+        update_outcomes = load_committed_updates(run_dir)
+        consumed = load_consumed_samples(run_dir, update_outcomes)
     except CorruptStreamError as error:
         # Refuse to print a report built on a stream that lost records: the
         # missing evidence would read as "this export was never trained on".
@@ -611,6 +642,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     rows: list[dict[str, Any]] = []
     unconfirmed: list[dict[str, Any]] = []
+    train_status: dict[int, str] = {}
     for export_id, trajectory in sorted(trajectories.items()):
         if args.session and trajectory.get("session_id") != args.session:
             continue
@@ -625,9 +657,10 @@ def main(argv: list[str] | None = None) -> int:
         # committed; if it did not, the policy never learned from the sample.
         # With no stage stream the outcome cannot be judged, so the recorded
         # sample is kept and the summary says the filter was not applied.
-        if update_status is not None and train_record.update_status != "committed":
+        if update_outcomes is not None and train_record.update_status != "committed":
             unconfirmed.append(_unconfirmed_row(trajectory, "optimizer-not-committed"))
             continue
+        train_status[str(export_id)] = train_record.update_status or "unknown"
         rows.append(_detail_row(trajectory, train_record))
     if args.missing_only:
         # A sample with no mask evidence is missing token information too, so it
@@ -640,15 +673,19 @@ def main(argv: list[str] | None = None) -> int:
         unconfirmed = [row for row in unconfirmed if row["unknown_spans"] > 0]
 
     if args.jsonl:
+        # ``confirmed`` answers "is this in the training population?"; the
+        # optimizer verdict rides alongside so a run without a stage stream
+        # cannot look the same as one where every step committed.
         for row in unconfirmed:
-            print(json.dumps({"confirmed": False, **row}, ensure_ascii=False))
+            print(json.dumps({"confirmed": False, "optimizer_status": "unknown", **row}, ensure_ascii=False))
         for row in rows:
-            print(json.dumps({"confirmed": True, **row}, ensure_ascii=False))
+            status = train_status.get(row["sample_export_id"], "unknown")
+            print(json.dumps({"confirmed": True, "optimizer_status": status, **row}, ensure_ascii=False))
         return 0
 
     summary = compute_run_summary(rows)
     summary["unconfirmed_sample_count"] = len(unconfirmed)
-    summary["optimizer_filter_applied"] = update_status is not None
+    summary["optimizer_filter_applied"] = update_outcomes is not None
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     for row in unconfirmed:
         print(
