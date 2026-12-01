@@ -85,7 +85,8 @@ def test_sft_keeps_weight_management_for_consumers_and_other_losses(overrides, c
             "keep_old_actor": False,
             "sft_predict_interval": None,
             **overrides,
-        }
+        },
+        sft_predict_interval=None,
     )
 
     assert not should_skip_sft_weight_management(args, **consumers)

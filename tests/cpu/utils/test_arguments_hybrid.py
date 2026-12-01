@@ -26,7 +26,10 @@ def test_hybrid_accepts_rollout_offload(offload_flag, elastic):
 
     parser = argparse.ArgumentParser()
     get_slime_extra_args_provider()(parser)
-    args = parser.parse_args(["--hybrid", offload_flag], namespace=Namespace(**vars(_opd_args())))
+    args = parser.parse_args(
+        ["--hybrid", offload_flag],
+        namespace=Namespace(**vars(_opd_args()), eval_prompt_data=None, eval_size=None, sft_predict_interval=None),
+    )
     args.autoscaler_config = "elastic.yaml" if elastic else None
     relax_validate_args(args)
     assert args.offload_rollout is True
@@ -40,7 +43,10 @@ def test_hybrid_accepts_training_only_offload(extra_flags):
 
     parser = argparse.ArgumentParser()
     get_slime_extra_args_provider()(parser)
-    args = parser.parse_args(["--hybrid", *extra_flags], namespace=Namespace(**vars(_opd_args())))
+    args = parser.parse_args(
+        ["--hybrid", *extra_flags],
+        namespace=Namespace(**vars(_opd_args()), eval_prompt_data=None, eval_size=None, sft_predict_interval=None),
+    )
     relax_validate_args(args)
     assert args.offload_rollout is False
     assert args.offload_train is ("--offload-train" in extra_flags)
@@ -53,7 +59,10 @@ def test_colocate_still_accepts_rollout_offload(offload_flag):
 
     parser = argparse.ArgumentParser()
     get_slime_extra_args_provider()(parser)
-    args = parser.parse_args(["--colocate", offload_flag], namespace=Namespace(**vars(_opd_args())))
+    args = parser.parse_args(
+        ["--colocate", offload_flag],
+        namespace=Namespace(**vars(_opd_args()), eval_prompt_data=None, eval_size=None, sft_predict_interval=None),
+    )
     relax_validate_args(args)
     assert args.offload_rollout is True
 
