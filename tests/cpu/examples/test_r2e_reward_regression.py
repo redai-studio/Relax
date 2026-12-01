@@ -14,7 +14,7 @@ import pytest
 from examples.mini_swe_agent.r2e_reward import _parse_junit_xml, _r2e_reward
 
 
-EXAMPLE_DIR = Path(__file__).resolve().parents[2] / "examples/mini_swe_agent"
+EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples/mini_swe_agent"
 
 
 def score(expected, xml):
@@ -94,7 +94,10 @@ def test_real_pytest_junit_xml(tmp_path):
         "@pytest.mark.parametrize('value', [1])\n"
         "def test_param(value):\n    assert value == 1\n\n"
         "@pytest.mark.skip(reason='not scored')\n"
-        "def test_skip():\n    assert False\n",
+        "def test_skip():\n    assert False\n\n"
+        "@pytest.fixture\n"
+        "def broken_teardown():\n    yield\n    raise RuntimeError('teardown failed')\n\n"
+        "def test_skip_teardown(broken_teardown):\n    pytest.skip('skip during test')\n",
         encoding="utf-8",
     )
     script = tmp_path / "run_tests.sh"
@@ -115,6 +118,8 @@ def test_real_pytest_junit_xml(tmp_path):
         "TestMath.test_add": "PASSED",
         "test_param[1]": "PASSED",
     }
+    assert score(expected, xml) == 0.0
+    expected = {**expected, "test_skip_teardown": "ERROR"}
     assert _parse_junit_xml(xml) == expected
     assert score(expected, xml) == 1.0
     assert score({**expected, "test_fail": "PASSED"}, xml) == 0.0

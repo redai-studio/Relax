@@ -19,8 +19,14 @@ def _parse_junit_xml(report: str) -> dict[str, str]:
 
     results: dict[str, str] = {}
     for case in root.iter("testcase"):
-        if case.find("skipped") is not None:
+        if case.find("error") is not None:
+            status = "ERROR"
+        elif case.find("failure") is not None:
+            status = "FAILED"
+        elif case.find("skipped") is not None:
             continue
+        else:
+            status = "PASSED"
 
         file = case.get("file")
         classname = case.get("classname")
@@ -36,12 +42,6 @@ def _parse_junit_xml(report: str) -> dict[str, str]:
         if test_id in results:
             return {}
 
-        if case.find("error") is not None:
-            status = "ERROR"
-        elif case.find("failure") is not None:
-            status = "FAILED"
-        else:
-            status = "PASSED"
         results[test_id] = status
     return results
 

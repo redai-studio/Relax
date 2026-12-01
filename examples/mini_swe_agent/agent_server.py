@@ -742,9 +742,16 @@ class MyAgent(DefaultAgent):
             with _reward_slot():
                 reward_command = self.reward_command
                 if self.rollout_mode == "train":
+                    xml_path = self.env.tmp_dir / R2E_XML_PATH.name
+                    json_path = self.env.tmp_dir / R2E_JSON_PATH.name
+                    xml_path.write_bytes(b"")
+                    json_path.write_bytes(b"")
+                    prep_result = self.env.execute(
+                        {"command": "python /r2e_unittest_adapter.py"}, timeout=SETUP_AND_REWARD_TIMEOUT_SECONDS
+                    )
+                    if prep_result.get("returncode") != 0 or prep_result.get("exception_info"):
+                        raise RuntimeError(_format_command_result("reward preparation", prep_result))
                     reward_command = (
-                        f": > {R2E_XML_PATH} && : > {R2E_JSON_PATH} && "
-                        "python /r2e_unittest_adapter.py && "
                         f"export R2E_RESULTS_JSON={R2E_JSON_PATH} "
                         f'PYTEST_ADDOPTS="${{PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }}'
                         f'--junitxml={R2E_XML_PATH} -o junit_family=xunit1" && '
@@ -755,9 +762,7 @@ class MyAgent(DefaultAgent):
                     raise RuntimeError(_format_command_result("reward", reward_result))
 
                 if self.rollout_mode == "train":
-                    report = (self.env.tmp_dir / R2E_JSON_PATH.name).read_text(encoding="utf-8") or (
-                        self.env.tmp_dir / R2E_XML_PATH.name
-                    ).read_text(encoding="utf-8")
+                    report = json_path.read_text(encoding="utf-8") or xml_path.read_text(encoding="utf-8")
                     reward = _r2e_reward(self.row, report)
                 else:
                     reward = _swebench_reward(self.row, reward_result.get("output", ""))
