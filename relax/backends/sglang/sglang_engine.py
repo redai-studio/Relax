@@ -1220,17 +1220,20 @@ class SGLangEngine(RayActor):
 
         logger.info(f"Shutdown engine {self.server_host}:{self.server_port}...")
         try:
-            deferred_colocate = (
-                getattr(self, "_skip_router_registration", False)
-                and getattr(self, "_is_scaled_out", False)
-                and getattr(self.args, "colocate", False)
-                and not getattr(self.args, "hybrid", False)
-                and not getattr(self.args, "fully_async", False)
-            )
-            if not deferred_colocate:
-                self.unregister_from_router(timeout=5.0)
-            elif getattr(self, "_router_registration_pending", False) or self._router_worker_id is not None:
-                self.unregister_from_router(timeout=5.0, allow_already_absent=True)
+            # Failed colocate FULL reserves this time for process exit. The
+            # Manager stops its own Router during disposal.
+            if wait_for_exit is None:
+                deferred_colocate = (
+                    getattr(self, "_skip_router_registration", False)
+                    and getattr(self, "_is_scaled_out", False)
+                    and getattr(self.args, "colocate", False)
+                    and not getattr(self.args, "hybrid", False)
+                    and not getattr(self.args, "fully_async", False)
+                )
+                if not deferred_colocate:
+                    self.unregister_from_router(timeout=5.0)
+                elif getattr(self, "_router_registration_pending", False) or self._router_worker_id is not None:
+                    self.unregister_from_router(timeout=5.0, allow_already_absent=True)
         finally:
             process = getattr(self, "process", None)
             if process is not None:

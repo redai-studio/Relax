@@ -862,3 +862,27 @@ def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch,
         else:
             assert delete.call_args.args[0].endswith("/workers/elastic-worker")
     post.assert_called_once()
+
+
+@pytest.mark.parametrize("scaled_out", [False, True])
+def test_failed_full_shutdown_confirms_process_exit_without_waiting_for_router(
+    monkeypatch, sglang_engine_module, scaled_out
+):
+    from unittest.mock import Mock
+
+    engine = _make_engine(sglang_engine_module)
+    engine.args.colocate = True
+    engine.args.rollout_external = False
+    engine._skip_router_registration = scaled_out
+    engine._is_scaled_out = scaled_out
+    engine._router_registration_pending = scaled_out
+    engine.process = SimpleNamespace(pid=123, is_alive=lambda: False)
+    unregister = Mock(side_effect=ReadTimeout("Router unresponsive"))
+    kill = Mock()
+    monkeypatch.setattr(engine, "unregister_from_router", unregister)
+    monkeypatch.setattr(sglang_engine_module, "kill_process_tree", kill)
+
+    engine.shutdown(wait_for_exit=2)
+
+    unregister.assert_not_called()
+    kill.assert_called_once_with(123, wait_timeout=2)
