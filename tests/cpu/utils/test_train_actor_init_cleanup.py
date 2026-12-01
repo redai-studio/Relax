@@ -61,7 +61,6 @@ def offload_launch(monkeypatch, tmp_path):
     hook = tmp_path / "torch_memory_saver_hook_mode_preload.abi3.so"
     hook.touch()
     monkeypatch.setitem(sys.modules, "torch_memory_saver", tms)
-    monkeypatch.delenv("RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP", raising=False)
 
     def launch(enabled, matching_world, selective, optimizer="adam"):
         config = dict(
@@ -71,6 +70,7 @@ def offload_launch(monkeypatch, tmp_path):
             offload_rollout=True,
             enable_weights_backuper=True,
             selective_offload=selective,
+            use_direct_gpu_weight_sync=enabled,
             optimizer=optimizer,
             use_routing_replay=False,
             megatron_to_hf_mode="bridge",
@@ -79,8 +79,7 @@ def offload_launch(monkeypatch, tmp_path):
             rollout_num_gpus_per_engine=1,
         )
         args = SimpleNamespace(**config)
-        env = {"RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP": "1"} if enabled else {}
-        group = RayTrainGroup(args, 1, (object(), [0], [0]), role="actor", runtime_env={"env_vars": env})
+        group = RayTrainGroup(args, 1, (object(), [0], [0]), role="actor", runtime_env={})
         return group, args, actor, captured, log
 
     return launch, str(hook)

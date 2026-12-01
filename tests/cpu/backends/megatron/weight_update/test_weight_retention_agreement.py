@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import os
 import time
 from datetime import timedelta
 from types import SimpleNamespace
@@ -15,7 +14,6 @@ def _receiver_agreement_worker(rank, rendezvous, fault):
     from relax.backends.megatron.weight_update import update_weight_from_tensor as module
 
     overlap = fault not in ("disabled", "serial") and not (fault == "switch" and rank == 1)
-    os.environ["RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP"] = str(int(overlap))
     dist.init_process_group(
         "gloo", init_method="file://" + rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15)
     )
@@ -30,7 +28,7 @@ def _receiver_agreement_worker(rank, rendezvous, fault):
         updater.quantization_config = None
         updater.lora_enabled = False
         updater._route_experts = False
-        updater.args = SimpleNamespace(rollout_num_gpus_per_engine=2)
+        updater.args = SimpleNamespace(rollout_num_gpus_per_engine=2, use_direct_gpu_weight_sync=overlap)
         queries, gathers = 0, 0
         original_gather = dist.all_gather_object
 
@@ -71,8 +69,6 @@ def _receiver_agreement_worker(rank, rendezvous, fault):
 
         def qualified():
             assert updater.actor_weight_retention_enabled == (fault == "serial")
-            if fault == "serial":
-                assert not module.Envs.RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP
             raise NativeQueryReached
 
         updater._ipc_placement = None

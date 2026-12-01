@@ -69,6 +69,19 @@ def test_gpu_adam_state_restores_across_serial_and_overlapped_transitions(monkey
             assert torch.equal(optimizer.state[master][name], expected_optimizer.state[control][name])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA D2H from a frozen pipeline stage")
+def test_frozen_stage_backs_up_weights_without_ddp_buffers():
+    expected = torch.arange(8, dtype=torch.bfloat16)
+    weight = torch.nn.Parameter(expected.cuda(), requires_grad=False)
+    ddp = SimpleNamespace(buffers=[], expert_parallel_buffers=[])
+    offloader = _SelectiveOffloadStrategy([ddp], None, SimpleNamespace(optimizer_cpu_offload=True))
+
+    offloader.begin_weight_sync({"weight": weight}, overlap=True)
+    snapshot = offloader.finish_weight_sync()
+    torch.testing.assert_close(snapshot["weight"], expected)
+    torch.testing.assert_close(weight.cpu(), expected)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires resident CUDA parameter and gradient storage")
 def test_exported_buffer_aliasing_gradients_is_rejected_before_offload():
     grad = torch.ones(8, device="cuda")

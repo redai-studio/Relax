@@ -326,7 +326,8 @@ class _SelectiveOffloadStrategy:
         if self._actor_weights_pending_release:
             raise RuntimeError("A source weight transfer is already pending")
         buffers = list(self._iter_ddp_buffers())
-        if not buffers or any(b.param_data is None or b.param_data.storage().size() == 0 for b in buffers):
+        # A fully frozen pipeline stage backs up its standalone weights below.
+        if any(b.param_data is None or b.param_data.storage().size() == 0 for b in buffers):
             raise RuntimeError("Source weight sync requires resident DDP parameter allocations")
         by_storage = {b.param_data.untyped_storage().data_ptr(): b.param_data for b in buffers}
         gradient_storages = {

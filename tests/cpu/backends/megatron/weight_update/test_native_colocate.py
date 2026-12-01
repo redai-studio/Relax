@@ -143,8 +143,8 @@ def test_bridge_large_buckets_follow_retained_native_path(monkeypatch, mode, qua
     events = []
     budget = 8
     infos = [
-        SimpleNamespace(name=name, attrs={"tensor_model_parallel": True}, size=8, dtype=torch.bfloat16)
-        for name in ("embedding", "head")
+        SimpleNamespace(name=name, src_rank=rank, attrs={"tensor_model_parallel": True}, size=8, dtype=torch.bfloat16)
+        for name, rank in (("embedding", 1), ("head", 0))
     ]
     iterator = object.__new__(bridge.HfWeightIteratorBridge)
     iterator.args = SimpleNamespace(update_weight_buffer_size=budget)
@@ -155,11 +155,24 @@ def test_bridge_large_buckets_follow_retained_native_path(monkeypatch, mode, qua
     iterator._expert_buckets = iterator._expert_broadcast_caches = []
     iterator._vanilla_key_map = iterator._gdn_split_sizes = {}
     iterator._non_expert_buckets = [[info] for info in infos]
-    iterator._async_weight_gather = True
+    iterator._async_weight_gather = not quantized
     iterator._iter_bf16_expert_chunks = lambda _: iter([[("experts.weight", torch.zeros(4))]])
-    iterator._bridge_converter = Mock(convert=lambda name, value: [(name, value)])
+    pp_weight = torch.arange(4, dtype=torch.bfloat16)
+    pp_weight.tensor_model_parallel = True
+    pp_weight.partition_dim = 0
+
+    def convert(name, value):
+        if quantized:
+            # Only the non-owner may reuse the ordinary BF16 PP broadcast buffer at TP=1.
+            assert (value.data_ptr() == pp_weight.data_ptr()) == (mode == "retained" and name == "embedding")
+            torch.testing.assert_close(value, pp_weight)
+            events.append(("gather", name, None))
+        return [(name, value)]
+
+    iterator._bridge_converter = Mock(convert=convert)
 
     def gather(pairs, *, gdn_split_sizes, contiguous_output_min_bytes):
+        assert not quantized
         [(info, _)] = pairs
         events.append(("gather", info.name, contiguous_output_min_bytes))
         return [torch.zeros(4, dtype=torch.bfloat16)]
@@ -167,7 +180,13 @@ def test_bridge_large_buckets_follow_retained_native_path(monkeypatch, mode, qua
     monkeypatch.setattr(bridge.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(bridge.device_utils, "make_current_torch_device", lambda: torch.device("cuda", 0))
     monkeypatch.setattr(bridge.mpu, "get_tensor_model_parallel_world_size", lambda: 1 if quantized else 2)
-    monkeypatch.setattr(bridge, "_load_and_broadcast", lambda *args, **kwargs: [torch.zeros(2)])
+
+    def tp1_gather(parts, value, **kwargs):
+        parts[0].copy_(value)
+
+    monkeypatch.setattr(bridge.mpu, "get_tensor_model_parallel_group", lambda: "tp")
+    monkeypatch.setattr(bridge.dist, "all_gather", tp1_gather)
+    monkeypatch.setattr(bridge, "_load_and_broadcast", lambda *args, **kwargs: [pp_weight])
     monkeypatch.setattr(bridge, "all_gather_params_async", gather)
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")

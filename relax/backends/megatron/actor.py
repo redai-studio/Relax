@@ -643,25 +643,21 @@ class MegatronTrainRayActor(TrainRayActor):
                     else self.args.model_name,
                     quantization_config=push_quant_config,
                 )
-                if self.args.colocate:
-                    # Keep Actor GPU weights until the receivers finish reading them.
-                    # CPU backup may finish before the transfer or overlap with it.
-                    self.weight_updater.actor_weight_retention_requested |= Envs.RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP
-                    if self.weight_updater.actor_weight_retention_requested:
-                        from .weight_update.utils import validate_actor_weight_retention
+                if self.args.colocate and self.weight_updater.actor_weight_retention_requested:
+                    from .weight_update.utils import validate_actor_weight_retention
 
-                        reason = validate_actor_weight_retention(
-                            args,
-                            role=role,
-                            with_ref=with_ref,
-                            with_teacher=with_opd_teacher,
-                        )
-                        if reason is None:
-                            try:
-                                reason = self._train_state_offloader.validate_actor_weight_retention()
-                            except (AttributeError, TypeError, ValueError) as error:
-                                reason = f"Unsupported offloader capability: {error}"
-                        self.weight_updater.actor_weight_retention_fallback_reason = reason
+                    reason = validate_actor_weight_retention(
+                        args,
+                        role=role,
+                        with_ref=with_ref,
+                        with_teacher=with_opd_teacher,
+                    )
+                    if reason is None:
+                        try:
+                            reason = self._train_state_offloader.validate_actor_weight_retention()
+                        except (AttributeError, TypeError, ValueError) as error:
+                            reason = f"Unsupported offloader capability: {error}"
+                    self.weight_updater.actor_weight_retention_fallback_reason = reason
         elif not skip_weight_management:
             self.checkpoint_engine_client = self._create_checkpoint_engine_client(role)
         else:
@@ -2912,6 +2908,19 @@ class MegatronTrainRayActor(TrainRayActor):
             Timer().audio_seqlens = sum(all_audio_seqlens, [])
         log_perf_data(rollout_id, self.args, flops_counter=self.flops_counter)
 
+    def finish_training_after_skipped_sync(self, rollout_id: int) -> None:
+        """Park retained weights before recovery can rebuild Rollout on the
+        same GPUs."""
+        if self._actor_weights_pending_sync:
+            from .weight_update.utils import run_with_distributed_error_check
+
+            # Admission was denied before any receiver could read these weights.
+            # Every rank needs a current CPU snapshot before entering sleep().
+            run_with_distributed_error_check(lambda: self.weights_backuper.backup("actor"), get_gloo_group())
+            self._actor_weights_pending_sync = False
+            self.sleep()
+        self.finish_training_metrics(rollout_id)
+
     def finish_training_metrics(self, rollout_id: int) -> None:
         if self.args.fully_async and not self.args.hybrid:
             # Only a completed inference tail is attributed to training.
@@ -3076,7 +3085,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 # and weight sender read the same GPU parameters.
                 device_module.synchronize()
                 backup_done = self._train_state_offloader.begin_weight_sync(
-                    weights, overlap=Envs.RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP
+                    weights, overlap=self.args.use_direct_gpu_weight_sync
                 )
                 return weights, backup_done
 
@@ -3172,7 +3181,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 self._actor_weights_pending_sync = False
             else:
                 self.weight_updater.update_weights()
-            light_cleanup = retain_actor_weights and Envs.RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP
+            light_cleanup = retain_actor_weights and self.args.use_direct_gpu_weight_sync
             if light_cleanup:
                 # finish_weight_sync already frees parameters and empties the
                 # allocator cache. Wait for GPU completion, but skip the extra

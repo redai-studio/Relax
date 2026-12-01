@@ -12,7 +12,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
 from relax.utils.agentic_obs.config import train_generation_args
-from relax.utils.env import Envs, resolve_in
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_ray_accelerator_kwargs
 
@@ -104,11 +104,10 @@ class RayTrainGroup:
 
         # Select before workers start: TMS preload cannot be switched safely later.
         self._selective_offload_for_weight_sync = False
-        effective_env = {**os.environ, **env_vars}
         if (
             self.role == "actor"
             and self.args.train_backend == "megatron"
-            and resolve_in("RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP", effective_env)
+            and getattr(self.args, "use_direct_gpu_weight_sync", False)
         ):
             from relax.backends.megatron.weight_update.utils import validate_actor_weight_retention
 
@@ -120,14 +119,11 @@ class RayTrainGroup:
             )
             if reason is None:
                 self._selective_offload_for_weight_sync = True
-                env_vars["RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP"] = effective_env[
-                    "RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP"
-                ]
                 # Remove only TMS from the effective worker preload, including
                 # inherited job settings; retain unrelated user libraries.
                 env_vars["LD_PRELOAD"] = " ".join(
                     path
-                    for path in re.split(r"[\s:]+", effective_env.get("LD_PRELOAD", ""))
+                    for path in re.split(r"[\s:]+", env_vars.get("LD_PRELOAD", os.environ.get("LD_PRELOAD", "")))
                     if path and "torch_memory_saver" not in os.path.basename(path)
                 )
                 env_vars["TMS_INIT_ENABLE"] = env_vars["TMS_INIT_ENABLE_CPU_BACKUP"] = "0"

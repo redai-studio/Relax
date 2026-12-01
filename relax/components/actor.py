@@ -423,7 +423,9 @@ class Actor(Base):
                 )
             )
             if not synchronized:
-                self._recovery.wait(self.actor_model.async_inference_call("finish_training_metrics", self.step))
+                self._recovery.wait(
+                    self.actor_model.async_inference_call("finish_training_after_skipped_sync", self.step)
+                )
         if self.config.fully_async and not self.config.hybrid:
             self._maybe_save_model()
         return True

@@ -553,7 +553,6 @@ def test_colocate_loader_registration_supports_retention_without_overlap(
     monkeypatch, sglang_engine_module, existing, colocate
 ):
     module = sglang_engine_module
-    monkeypatch.setattr(module.Envs, "RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP", False, raising=False)
     monkeypatch.setattr(
         module,
         "ServerArgs",

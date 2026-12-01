@@ -19,7 +19,6 @@ from relax.utils import device as device_utils
 from relax.utils import megatron_bridge_utils
 from relax.utils.device import make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     LORA_ADAPTER_NAME,
@@ -79,8 +78,7 @@ class UpdateWeightFromTensor:
         self.weight_version = 0
         # requested: a consumer needs GPU weights kept until sync completes.
         # enabled: all Actor ranks and SGLang receivers passed the checks.
-        # OVERLAP_WEIGHT_BACKUP separately controls CPU-backup/send overlap.
-        self.actor_weight_retention_requested = False
+        self.actor_weight_retention_requested = getattr(args, "use_direct_gpu_weight_sync", False)
         self.actor_weight_retention_enabled = False
         self.actor_weight_retention_fallback_reason = "Actor GPU weight retention has not been validated"
         self._ipc_allocator_version: int | None = None
@@ -190,7 +188,7 @@ class UpdateWeightFromTensor:
         group = get_gloo_group()
         node = ray.get_runtime_context().get_node_id()
         requested = self.actor_weight_retention_requested
-        mode = (requested, Envs.RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP)
+        mode = (requested, getattr(self.args, "use_direct_gpu_weight_sync", False))
         reason = self.actor_weight_retention_fallback_reason if requested else None
         status = (reason, self.actor_weight_retention_enabled)
         infos = [None] * dist.get_world_size(group)
@@ -704,7 +702,7 @@ class UpdateWeightFromTensor:
                 "Actor weight retention requested=%s enabled=%s overlap=%s",
                 self.actor_weight_retention_requested,
                 enabled,
-                Envs.RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP,
+                getattr(self.args, "use_direct_gpu_weight_sync", False),
             )
 
     def _routed_engine_call(self, engines: Sequence[ActorHandle], method: str, **kwargs) -> None:

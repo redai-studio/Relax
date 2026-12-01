@@ -21,6 +21,8 @@ except (ImportError, AssertionError) as error:
     [
         ("overlap", None),
         ("recovery", None),
+        ("recovery", "admission"),
+        ("recovery", "admission_peer_backup"),
         ("native", None),
         ("cold_reject", None),
         ("cold_query", None),
@@ -37,7 +39,6 @@ def test_retained_weights_release_after_both_readers_and_never_resume_on_failure
     recovery = mode == "recovery"
     retain_actor_weights = mode in ("overlap", "serial", "recovery")
     overlap = mode in ("overlap", "recovery") or cold
-    monkeypatch.setenv("RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP", str(int(overlap)))
     monkeypatch.setattr(module.device_module, "synchronize", lambda: None)
     monkeypatch.setattr(module.device_module, "current_device", lambda: 0)
     actor = object.__new__(module.MegatronTrainRayActor)
@@ -53,6 +54,7 @@ def test_retained_weights_release_after_both_readers_and_never_resume_on_failure
         use_critic=False,
         colocate=True,
         selective_offload=True,
+        use_direct_gpu_weight_sync=overlap,
         distributed_timeout_minutes=5,
         ci_test=False,
         keep_old_actor=False,
@@ -186,6 +188,48 @@ def test_retained_weights_release_after_both_readers_and_never_resume_on_failure
         with pytest.raises(RuntimeError, match="Cannot sleep"):
             module.MegatronTrainRayActor.sleep.__wrapped__(actor)
         assert not events  # No memory cleanup or process-group teardown before the guard.
+
+    def replay_cpu_snapshot():
+        updater = object.__new__(module.UpdateWeightFromTensor)
+        updater.weights_getter = actor.weight_updater.weights_getter
+        updater.prepare_for_recovery = Mock(side_effect=lambda *_: events.append("recover_topology"))
+
+        def replay():
+            assert updater.weights_getter() is expected
+            events.append("replay_cpu_backup")
+
+        updater.update_weights = replay
+        actor.weight_updater = updater
+        monkeypatch.setattr(module, "clear_memory", lambda: None)
+        engines, lock = [object()], object()
+        actor.recovery_update_weights_colocate(engines, lock, [1], [0])
+        updater.prepare_for_recovery.assert_called_once_with(engines, lock, [1], [0])
+        assert events[-2:] == ["recover_topology", "replay_cpu_backup"]
+
+    if failure in ("admission", "admission_peer_backup"):
+        with torch.no_grad():
+            model.weight.add_(1)
+        actor._train_state_offloader.offload = lambda: events.append("offload")
+        actor.finish_training_metrics = lambda _: events.append("flushed")
+        monkeypatch.setattr(module, "clear_memory", lambda **kwargs: None)
+        if failure == "admission_peer_backup":
+            monkeypatch.setattr(module.dist, "get_world_size", lambda *a, **kw: 2)
+
+            def peer_failed(out, value, **kwargs):
+                out[:] = [value, "peer backup failed"]
+
+            monkeypatch.setattr(module.dist, "all_gather_object", peer_failed)
+            with pytest.raises(RuntimeError, match="peer backup failed"):
+                actor.finish_training_after_skipped_sync(0)
+            assert actor._actor_weights_pending_sync and not actor._training_state_parked
+            assert not events
+            return
+        actor.finish_training_after_skipped_sync(0)
+        assert events == ["offload", "flushed"]
+        assert actor._training_state_parked and not actor._actor_weights_pending_sync
+        assert all(torch.equal(actor.weights_backuper.get("actor")[name], value) for name, value in getter())
+        replay_cpu_snapshot()
+        return
     if failure is not None:
         with pytest.raises(RuntimeError, match="injected"):
             module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
@@ -216,18 +260,4 @@ def test_retained_weights_release_after_both_readers_and_never_resume_on_failure
     assert cleanup == [not (retain_actor_weights and overlap)]
 
     if recovery:
-        updater = object.__new__(module.UpdateWeightFromTensor)
-        updater.weights_getter = actor.weight_updater.weights_getter
-        updater.prepare_for_recovery = Mock(side_effect=lambda *_: events.append("recover_topology"))
-
-        def replay():
-            assert updater.weights_getter() is expected
-            events.append("replay_cpu_backup")
-
-        updater.update_weights = replay
-        actor.weight_updater = updater
-        monkeypatch.setattr(module, "clear_memory", lambda: None)
-        engines, lock = [object()], object()
-        actor.recovery_update_weights_colocate(engines, lock, [1], [0])
-        updater.prepare_for_recovery.assert_called_once_with(engines, lock, [1], [0])
-        assert events[-2:] == ["recover_topology", "replay_cpu_backup"]
+        replay_cpu_snapshot()
