@@ -857,6 +857,11 @@ class Controller:
             if role == "sft" and getattr(self, "_sft_line_offsets_cache", None) is not None:
                 service_config = copy.copy(self.config)
                 service_config._sft_line_offsets_cache = self._sft_line_offsets_cache
+            elif role == "rollout" and getattr(self.config, "opd_teacher_delta_dir", None):
+                # Only rollout workers need this live Ray handle.
+                service_config = copy.copy(self.config)
+                service_config._opd_shared_teacher_manager = self._teacher_manager[0]
+
             service_runtime_env = self.runtime_env
             if role == ROLES.rollout and getattr(self.config, "colocate", False):
                 # Share only the weight-sync protocol setting with SGLang, including
