@@ -25,13 +25,13 @@ def pool():
     baseline = make_engine_group(args=args)
     server = make_rollout_server(engine_groups=[baseline])
     manager = create_test_manager(args=args, servers={"default": server})
+    manager._recovery_router_processes = [Mock()]
     manager._colocate_candidates = {}
     manager.rollout_engine_lock = object()
     manager._colocate_scale_outs = set()
     manager._colocate_source = None
     manager._colocate_remote_group = None
     manager._colocate_retiring = None
-    manager._colocate_disposing = False
     manager._colocate_failure = None
     manager._colocate_dispose_deadline = None
     manager._colocate_shutdown_pgs = set()
@@ -216,31 +216,39 @@ async def test_late_receiver_probe_ack_does_not_interrupt_baseline_full(
 
 @pytest.mark.parametrize("router_ack", [True, False])
 @pytest.mark.asyncio
-async def test_dispose_bounds_rejected_colocate_registration_rollback(pool, router_ack):
+async def test_dispose_bounds_rejected_colocate_registration_rollback(pool, router_ack, monkeypatch):
     manager, _, _ = pool
     manager.args.scale_in_drain_timeout = 30
     request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
     _, engine, waiter = await start_candidate(manager, request, 4)
     snapshot, _ = manager.acquire_colocate_full(object())
     engine.register_to_router.remote.return_value = AwaitableValue(False)
-    unregistering = asyncio.Event()
-    removal = asyncio.get_running_loop().create_future()
-    if router_ack:
-        removal.set_result(True)
+    blocked = asyncio.Event()
+    shutdown_started = asyncio.Event()
+    real_sleep = asyncio.sleep
 
-    def unregister(**_kwargs):
-        unregistering.set()
-        return removal
+    async def unregister(**_kwargs):
+        if not router_ack:
+            blocked.set()
+            await asyncio.get_running_loop().create_future()
+        return True
+
+    async def sleep(delay):
+        if router_ack and asyncio.current_task() is publication:
+            blocked.set()
+            await shutdown_started.wait()
+        else:
+            await real_sleep(delay)
 
     engine.unregister_from_router.remote.side_effect = unregister
+    monkeypatch.setattr(asyncio, "sleep", sleep)
     publication = asyncio.create_task(manager.publish_colocate_full(4, ["candidate-4"]))
     try:
-        await asyncio.wait_for(unregistering.wait(), timeout=2)
-        await asyncio.sleep(0.25)
+        await asyncio.wait_for(blocked.wait(), timeout=2)
         assert not publication.done()
         assert engine.unregister_from_router.remote.call_args.kwargs["wait_for_removal"]
         manager._colocate_dispose_deadline = time.monotonic() + (30 if router_ack else 7)
-        manager._colocate_disposing = True
+        shutdown_started.set()
         if router_ack:
             assert await asyncio.wait_for(publication, timeout=2) == snapshot["group_name"]
             assert manager._colocate_failure is None
@@ -249,6 +257,8 @@ async def test_dispose_bounds_rejected_colocate_registration_rollback(pool, rout
                 await asyncio.wait_for(publication, timeout=2)
             assert manager._colocate_failure == "mixed FULL"
     finally:
+        publication.cancel()
+        await asyncio.gather(publication, return_exceptions=True)
         waiter.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiter
@@ -281,7 +291,6 @@ async def test_dispose_bounds_inflight_colocate_registration(pool, patch_ray_get
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
         manager._colocate_dispose_deadline = time.monotonic() + (30 if registration_confirmed else 7)
-        manager._colocate_disposing = True
         if registration_confirmed:
             registration.set_result(True)
             assert await asyncio.wait_for(publication, timeout=2) == snapshot["group_name"]
@@ -545,7 +554,7 @@ async def test_failed_full_still_releases_unready_pg_in_same_request(pool, monke
 
     async def finish_failed_candidate(*, request, pg, **kwargs):
         assert pg is claimed_pg
-        manager._colocate_disposing = True
+        manager._colocate_dispose_deadline = time.monotonic() + 30
         manager._colocate_failure = "mixed FULL"
         manager._colocate_shutdown_pgs.add(pg.id)
         return rollout.ScaleResult(False)
@@ -554,7 +563,7 @@ async def test_failed_full_still_releases_unready_pg_in_same_request(pool, monke
     try:
         await manager.execute_scale_out(request_id)
         remove_pg.assert_called_once_with(waiting_pg)
-        assert manager._scale_out_requests[request_id].status is ScaleOutStatus.FAILED
+        assert manager.get_scale_out_status(request_id)["status"] == "FAILED"
     finally:
         pending.cancel()
 
@@ -569,7 +578,7 @@ def test_incompatible_engine_override_is_rejected_before_scale_request(pool, ove
     with pytest.raises(ValueError, match="SGLang PP=DP=1"):
         manager.create_scale_out_request(num_replicas=2)
 
-    assert not manager._scale_out_requests
+    assert manager.list_all_scale_out_requests() == []
 
 
 def test_colocate_fault_tolerance_rejects_scale_out_before_creating_request(pool):
@@ -579,7 +588,17 @@ def test_colocate_fault_tolerance_rejects_scale_out_before_creating_request(pool
     with pytest.raises(ValueError, match="--use-fault-tolerance"):
         manager.create_scale_out_request(num_replicas=2)
 
-    assert not manager._scale_out_requests
+    assert manager.list_all_scale_out_requests() == []
+
+
+def test_external_router_rejects_colocate_scale_out_before_creating_request(pool):
+    manager, _, _ = pool
+    manager._recovery_router_processes = []
+
+    with pytest.raises(ValueError, match="Relax-managed Router"):
+        manager.create_scale_out_request(num_replicas=2)
+
+    assert manager.list_all_scale_out_requests() == []
 
 
 def test_rollout_only_colocate_rejects_scale_out_before_creating_request(pool):
@@ -589,7 +608,7 @@ def test_rollout_only_colocate_rejects_scale_out_before_creating_request(pool):
     with pytest.raises(ValueError, match="requires a training Actor"):
         manager.create_scale_out_request(num_replicas=2)
 
-    assert not manager._scale_out_requests
+    assert manager.list_all_scale_out_requests() == []
 
 
 @pytest.mark.asyncio
@@ -630,7 +649,7 @@ async def test_cancelled_colocate_scale_out_keeps_conflict_until_pg_removal_is_c
 
     assert delete_pg.call_count == delete_failures + 1
     assert query_pg_mock.call_count == 3
-    assert manager._scale_out_requests[request_id].status is ScaleOutStatus.CANCELLED
+    assert manager.get_scale_out_status(request_id)["status"] == "CANCELLED"
     assert manager.create_scale_out_request(num_replicas=2)["status"] == "PENDING"
 
 
