@@ -194,7 +194,7 @@ CHUNKFLOW_ARGS=(
     --chunkflow-chunk-size "${CHUNK_SIZE}"
     --chunkflow-pack-policy staggered
     --chunkflow-keep-last-k "${KEEP_LAST_K}"
-    --custom-config-path examples/chunkflow/configs/gdn.yaml
+    --custom-config-path "${RELAX_ROOT}/examples/chunkflow/configs/gdn.yaml"
 )
 
 CKPT_ARGS=(
