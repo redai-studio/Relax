@@ -2763,6 +2763,13 @@ class AgenticSessionShard:
         def is_current() -> bool:
             return session.phase is SessionPhase.ACTIVE and ir in session.live_irs and ir.runner_task is runner_task
 
+        from relax.utils.agentic_obs.weight_audit import attempt_source
+        from relax.utils.agentic_obs.weight_publication import generation_snapshot, weight_audit_enabled
+
+        audit_enabled = weight_audit_enabled(self.args)
+        audit_coordinator = self._sglang_request_limiter if audit_enabled else None
+        source_version = end_version = None
+
         async with session.lock:
             if not is_current():
                 return
@@ -2792,6 +2799,11 @@ class AgenticSessionShard:
                             binding = await self._bind_lora_session(session)
                             endpoint = await self._lora_runtime.route.remote(session.lora_key, binding)
                             managed_kwargs = {"lora_path": binding.lora_name, "engine_url": endpoint}
+                        before_version = (
+                            await generation_snapshot(audit_coordinator)
+                            if audit_enabled and not managed_kwargs
+                            else None
+                        )
                         async with session.lock:
                             if not is_current():
                                 return
@@ -2817,6 +2829,7 @@ class AgenticSessionShard:
                         observation_attempt = (
                             observation.begin_attempt(ir.request_id, ir.rollout_id) if observation else None
                         )
+                        end_version_task = None
                         try:
                             result = await self._generation_backend.generate(
                                 input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
@@ -2833,6 +2846,10 @@ class AgenticSessionShard:
                                 fail_fast_no_workers=router_recovery_enabled,
                                 **managed_kwargs,
                             )
+                            if audit_enabled and not managed_kwargs:
+                                end_version_task = asyncio.create_task(generation_snapshot(audit_coordinator))
+                                # Start the snapshot RPC before replay adoption can wait on remote storage.
+                                await asyncio.sleep(0)
                             # Capture ownership before releasing the generate permit,
                             # which can await while a Session is being finalized.
                             if group.rollout_mode == "train" and not await session.replay.adopt_response(
@@ -2846,6 +2863,13 @@ class AgenticSessionShard:
                             if session.lora_binding is not None:
                                 result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
                                 result.meta_info["weight_version"] = str(session.lora_binding.version_id)
+                            elif audit_enabled:
+                                end_version = await end_version_task if end_version_task is not None else None
+                                end_version_task = None
+                                if is_current():
+                                    source_version = attempt_source(
+                                        result.meta_info.get("weight_version"), before_version, end_version
+                                    )
                             if observation is not None:
                                 # Count each returned delta before cleanup or a
                                 # superseding generation gate can discard it.
@@ -2888,6 +2912,10 @@ class AgenticSessionShard:
                             if observation_token is not None:
                                 post_observation.reset(observation_token)
                                 observation.token_count_complete &= http_observation.token_count_complete
+                            if end_version_task is not None:
+                                if not end_version_task.done():
+                                    end_version_task.cancel()
+                                await asyncio.gather(end_version_task, return_exceptions=True)
                             mark_agentic_event(
                                 agentic_trace_events(ir.pending_export_metadata_patch),
                                 "generation_end_at",
@@ -2931,10 +2959,14 @@ class AgenticSessionShard:
                 )
             return
         except BackendContextLengthExceededError:
+            # No final backend result was observed for this completion.
+            # A retained partial prefix still has sources, but no end frontier.
             async with session.lock:
                 if is_current():
                     ir.runner_task = None
                     ir.backend_started = False
+                    if audit_enabled:
+                        ir.pending_generation_end_version = None
                     try:
                         payload = self._context_exhausted_response_locked(session, ir, remaining_tokens)
                     except Exception as error:
@@ -2985,6 +3017,21 @@ class AgenticSessionShard:
             ir.backend_started = False
             try:
                 self._apply_generate_result(ir, result, session=session)
+                if audit_enabled:
+                    end = len(ir.pending_token_delta)
+                    if result.new_tokens:
+                        ir.pending_generation_segments.append(
+                            {
+                                "request_id": ir.request_id,
+                                "attempt_id": backend_request_id,
+                                "start": end - len(result.new_tokens),
+                                "end": end,
+                                "raw_version": result.meta_info.get("weight_version"),
+                                "version": source_version,
+                            }
+                        )
+                    # A terminal zero-token attempt still establishes completion.
+                    ir.pending_generation_end_version = end_version
                 finish_type = result.finish_type
                 if _last_token_is_stop_token(
                     token_ids=result.new_tokens,
@@ -3165,6 +3212,8 @@ class AgenticSessionShard:
             if ir.pending_topk_support_complete_delta
             else None,
             weight_version_delta=ir.pending_weight_version_delta,
+            generation_segments=ir.pending_generation_segments,
+            generation_end_version=ir.pending_generation_end_version,
             spec_delta=ir.pending_spec_delta,
             prefix_cache_delta=ir.pending_prefix_cache_delta,
             wall_elapsed_s=time.monotonic() - ir.wall_started_at,
