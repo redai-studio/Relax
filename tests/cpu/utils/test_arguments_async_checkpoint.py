@@ -71,6 +71,14 @@ def test_arguments_async_checkpoint_allows_foreground_snapshot_fallback(argument
     arguments_module.relax_validate_args(args)
 
 
+def test_arguments_async_checkpoint_skips_rollout_only_debugging(arguments_module):
+    args = _args()
+    args.debug_rollout_only = True
+    args.async_save = False
+    args.enable_msc = True
+    arguments_module.relax_validate_args(args)
+
+
 def test_async_checkpoint_install_validates_wrapped_hooks_before_cuda():
     args = _args()
     args.custom_megatron_init_path = "custom.install"
