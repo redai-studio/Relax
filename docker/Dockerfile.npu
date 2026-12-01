@@ -11,7 +11,7 @@
 #   MindSpeed-Bridge 26.2.0_v0.5.0 + qwen4_exp_lazy branch (Qwen4Exp features)
 #
 # Build from the repository root (the COPY paths are context-relative):
-#   docker build -f Dockerfile.npu -t relax:npu-26.2.0-qwen4 .
+#   docker build -f docker/Dockerfile.npu -t relax:npu-26.2.0-qwen4 .
 #
 # Runtime-only dependencies that are intentionally NOT baked in:
 #   * The 3.8-Flash-Next checkpoints / PLE tables: mounted under MODEL_DIR.
@@ -28,7 +28,7 @@ ARG NO_PROXY
 ARG http_proxy
 ARG https_proxy
 ARG no_proxy
-ARG SOC_VERSION_FOR_SGL_BUILD="Ascend910_9382"
+ARG SOC_VERSION_FOR_SGL_BUILD="Ascend910_9392"
 
 ENV http_proxy=${HTTP_PROXY} \
     https_proxy=${HTTPS_PROXY} \
@@ -220,18 +220,48 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
 ENV ASCEND_CUSTOM_OPP_PATH=/usr/local/hyper-multicore/lib/vendors/hyper_multicore_nn:${ASCEND_CUSTOM_OPP_PATH}
 ENV LD_LIBRARY_PATH=/usr/local/hyper-multicore/lib/vendors/hyper_multicore_nn/op_api/lib:/usr/local/hyper-multicore/shmem/lib:/usr/local/hyper-multicore/shmem/lib/shmem:${LD_LIBRARY_PATH}
 
+# Build the R3 HTTP router against the same CANN base as the runtime.
+FROM base AS router_builder
+
+ARG ROUTER_RUST_VERSION=1.97.1
+# Override these build args when CI requires an approved Rust mirror.
+ARG RUSTUP_DIST_SERVER=https://static.rust-lang.org
+ARG RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
+ARG ROUTER_RUSTUP_INIT_URL=https://sh.rustup.rs
+ARG ROUTER_BUILD_JOBS=16
+ENV PATH=/root/.cargo/bin:/usr/local/python3.12.15/bin:${PATH} \
+    CARGO_BUILD_JOBS=${ROUTER_BUILD_JOBS} \
+    CARGO_PROFILE_RELEASE_LTO=false \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates libssl-dev && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl --proto '=https' --tlsv1.2 --fail --location --retry 3 --retry-all-errors \
+        --connect-timeout 30 --max-time 300 "$ROUTER_RUSTUP_INIT_URL" -o /tmp/rustup-init.sh && \
+    (for attempt in 1 2 3; do \
+        if sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "${ROUTER_RUST_VERSION}"; then \
+            exit 0; \
+        fi; \
+        if [ "$attempt" -eq 3 ]; then exit 1; fi; \
+        sleep 5; \
+    done) && \
+    python -m pip install --no-cache-dir "maturin==1.9.6"
+COPY docker/patch/sglang-router /tmp/router-patch
+COPY docker/scripts/build_sglang_router.sh /tmp/build_sglang_router.sh
+RUN bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels
+
 FROM train as relax
-# Install sglang
-RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
-    git clone https://github.com/sgl-project/sglang.git /root/sglang && \
-    # Qwen3.8-Flash-Next Support for NPU.
-    cd /root/sglang && git checkout eef42710c4507a506b && \
+# Install the pinned SGLang NPU package with the image and RL patches.
+RUN git clone https://github.com/sgl-project/sglang.git /root/sglang && \
+    cd /root/sglang && git checkout eef42710c4507a506bba4a16d473e10c120e3f7c && \
+    git am /root/Relax/docker/npu_patch/sglang-npu.patch && \
+    git apply /root/Relax/docker/npu_patch/sglang-npu-kv-offload.patch && \
     mv python/pyproject.toml python/pyproject.toml.backup && \
     mv python/pyproject_npu.toml python/pyproject.toml && \
-    echo "torch==2.10.0" > /tmp/constraint.txt && \
-    pip install -e "python[srt_npu]" --constraint /tmp/constraint.txt && \
-    git add . && git commit -m "install info" && \
-    git am /root/Relax/docker/npu_patch/sglang-npu.patch
+    printf '%s\n' 'torch==2.10.0' > /tmp/constraint.txt && \
+    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=0.5.15+eef4271 \
+        pip install -e "python[srt_npu]" --constraint /tmp/constraint.txt && \
+    git add . && git commit -m "install info"
 
 # The NPU editable install resolves ``sglang.srt`` through the path finder; a
 # missing package __init__ makes it raise KeyError('sglang') on the first
@@ -243,8 +273,19 @@ RUN git clone https://github.com/sgl-project/sgl-kernel-npu /root/sgl-kernel-npu
     cd /root/sgl-kernel-npu && git checkout 2026.11.0.post4 && \
     git submodule update --init third_party/catlass third_party/pto-isa && \
     git am /root/Relax/docker/npu_patch/sgl-kernel-npu.patch && \
-    bash build.sh -a kernels ${SOC_VERSION_FOR_SGL_BUILD} && bash build.sh -a memory-saver && bash build.sh -a deepep ${SOC_VERSION_FOR_SGL_BUILD} && \
-    pip install output/*.whl && \
+    git apply /root/Relax/docker/npu_patch/sgl-kernel-npu-deepep-9392.patch && \
+    export VERSION=2026.11.0.post4 && \
+    case "${SOC_VERSION_FOR_SGL_BUILD}" in \
+      Ascend910_93*) \
+        dep=csrc/deepep/ops/third_party/catlass && \
+        git clone --no-checkout https://gitcode.com/cann/catlass.git "$dep" && \
+        git -C "$dep" checkout -B catlass-v1-stable 404b4309c4e6366f2019fdba8feac376e0021836 && \
+        BUILD_CATLASS_MODULE=ON PIP_NO_DEPS=1 PIP_NO_BUILD_ISOLATION=1 bash build.sh -a all "${SOC_VERSION_FOR_SGL_BUILD}" ;; \
+      *) \
+        bash build.sh -a kernels "${SOC_VERSION_FOR_SGL_BUILD}" && bash build.sh -a memory-saver && \
+        bash build.sh -a deepep "${SOC_VERSION_FOR_SGL_BUILD}" ;; \
+    esac && \
+    pip install --no-deps --force-reinstall output/*.whl && \
     cd /root && rm -rf /root/sgl-kernel-npu
 
 # Install AscendC FLA. The runtime image carries
@@ -263,8 +304,18 @@ RUN git clone https://github.com/flashserve/flash-linear-attention-npu.git /root
 
 WORKDIR /root
 
+# Install the R3 wheel before resolving runtime requirements.
+COPY --from=router_builder /opt/router-wheels /tmp/router-wheels
+RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router-wheels/*.whl && \
+    python -c "import json, importlib.resources as r, sglang_router; from sglang_router import sglang_router_rs; \
+        b = json.loads(r.files('sglang_router').joinpath('_relax_build.json').read_text()); \
+        assert sglang_router.__version__ == b['version'] == '0.3.2+slime.dpaware'; \
+        assert b['source_commit'] == '9daabcd801c861088d93b8ce8a2a831490ce4bee'; print(b)" && \
+    echo 'sglang-router==0.3.2+slime.dpaware' >> /tmp/constraint.txt && \
+    rm -rf /tmp/router-wheels
+
 COPY requirements.txt /tmp/requirements.txt
-RUN pip install -r /tmp/requirements.txt --no-cache-dir && \
+RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constraint.txt && \
     pip install ray==2.55.1 protobuf==6.33.6 fastokens==0.3.1 transformers==5.16.1 tokenizers==0.23.3
 
 # Clean caches.

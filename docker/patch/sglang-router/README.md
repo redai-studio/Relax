@@ -2,8 +2,8 @@
 
 `v0.3.2-9daabcd-pd-dp-aware.patch` applies to the R3-capable
 [`zhuzilin/sgl-router` fork at `9daabcd801c861088d93b8ce8a2a831490ce4bee`](https://github.com/zhuzilin/sgl-router/tree/9daabcd801c861088d93b8ce8a2a831490ce4bee).
-Both CUDA Dockerfiles (`docker/Dockerfile` and `docker/Dockerfile.cu13`) build
-and install this patched router automatically. Use it together with Relax's
+The CUDA images (`docker/Dockerfile` and `docker/Dockerfile.cu13`) and the
+Ascend image (`docker/Dockerfile.npu`) build and install this patched router. Use it together with Relax's
 SGLang v0.5.17 patch for the
 [1P1D attention-DP2 recipe](../../../examples/mini_swe_agent/README.md#train-with-cpu-caching).
 CPU cache itself also supports centralized deployment; it does not require PD
@@ -33,15 +33,16 @@ continue to use the normal dependency range.
 
 ## Image build
 
-The `router_builder` stage uses the same `TRAIN_IMAGE` as the final image,
-including when an external training image is supplied. It installs Rust 1.97.1
+The CUDA `router_builder` stage uses the final image's `TRAIN_IMAGE`,
+including external training images. The NPU builder and runtime share the
+same CANN base. The builder installs Rust 1.97.1
 and maturin 1.9.6, verifies the pinned source archive, applies the router patch,
 and builds a wheel with the checked-in Cargo lockfile and `--locked`. Rust and
 build-only dependencies remain in the builder stage. `ROUTER_BUILD_JOBS`
 (default: 16) controls build parallelism.
 
-The final image installs the wheel after Python requirements, replacing any
-inherited stock router. Its version is `0.3.2+slime.dpaware`. The packaged
+The NPU image installs the wheel before Python requirements and pins its version
+for dependency resolution. The CUDA images install it after Python requirements. Its version is `0.3.2+slime.dpaware`. The packaged
 `sglang_router/_relax_build.json` records the source commit, archive checksum,
 patch checksum, lockfile checksum and Rust version. The image build verifies
 that the native extension imports and the expected patched version is loaded.

@@ -13,6 +13,12 @@ Target versions and commit pins are the `ARG *_COMMIT` values in `Dockerfile.npu
 | `sgl-kernel-npu.patch`                    | sgl-kernel-npu 2026.11.0.post4                     | unchanged from the 920 image                                                                                                                                                                                                                                                                                                                                                                                     |
 | `hyper-multicore-ready-init.patch`        | hyper-multicore 530be72 (`moonep` branch snapshot) | ready-state initialization race fix                                                                                                                                                                                                                                                                                                                                                                              |
 
+The NPU image applies `sglang-npu-kv-offload.patch` after `sglang-npu.patch`.
+It clears and synchronizes KV caches before offload, skips redundant flushes
+while offloaded, and allows 1800 seconds for unbalanced model loading.
+The kernel build applies `sgl-kernel-npu-deepep-9392.patch` after
+`sgl-kernel-npu.patch` to build DeepEP for Ascend910_9392.
+
 The Qwen3.5 9B/35B SGLang optimization series from the v0.5.15 image is not
 carried to SGLang `eef42710c4507a506b`: that release includes native
 Qwen3.8-Flash-Next NPU support, while the old Qwen3.5 model code was
