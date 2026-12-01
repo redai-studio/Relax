@@ -109,6 +109,9 @@ if [ "${SAVE_CHECKPOINT:-1}" != "0" ]; then
         --save-interval "${SAVE_INTERVAL:-50}"
         --max-actor-ckpt-to-keep "${MAX_ACTOR_CKPT_TO_KEEP:-1}"
     )
+    if [ "${NO_SAVE_OPTIM:-0}" != "0" ]; then
+        CKPT_ARGS+=(--no-save-optim)
+    fi
 fi
 if [ -n "${LOAD_FROM:-}" ]; then
     CKPT_ARGS+=(
