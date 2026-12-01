@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
 INSTANCE_PREFIX = "mswe-"
 SETUP_AND_REWARD_TIMEOUT_SECONDS = 300
+R2E_PYTEST_PLUGIN = Path("/opt/relax-r2e/r2e_pytest_nodeid.py")
 R2E_XML_PATH = Path("/r2e-reward.xml")
 R2E_JSON_PATH = Path("/r2e-reward.json")
 CHILD_KILL_WAIT_TIMEOUT_SECONDS = 5
@@ -753,8 +754,9 @@ class MyAgent(DefaultAgent):
                         raise RuntimeError(_format_command_result("reward preparation", prep_result))
                     reward_command = (
                         f"export R2E_RESULTS_JSON={R2E_JSON_PATH} "
+                        f'PYTHONPATH="{R2E_PYTEST_PLUGIN.parent}${{PYTHONPATH:+:$PYTHONPATH}}" '
                         f'PYTEST_ADDOPTS="${{PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }}'
-                        f'--junitxml={R2E_XML_PATH} -o junit_family=xunit1" && '
+                        f'-p {R2E_PYTEST_PLUGIN.stem} --junitxml={R2E_XML_PATH} -o junit_family=xunit1" && '
                         f"(\n{self.reward_command}\n)"
                     )
                 reward_result = self.env.execute({"command": reward_command}, timeout=SETUP_AND_REWARD_TIMEOUT_SECONDS)
@@ -1173,6 +1175,8 @@ class AgentServer:
             if record.mode == "train":
                 adapter = Path(__file__).resolve().with_name("r2e_unittest_adapter.py")
                 environment["exec_args"].extend(["--bind", f"{adapter}:/r2e_unittest_adapter.py:ro"])
+                plugin = adapter.with_name(R2E_PYTEST_PLUGIN.name)
+                environment["exec_args"].extend(["--bind", f"{plugin}:{R2E_PYTEST_PLUGIN}:ro"])
                 # Bind only the report files. Each session owns its host files and its instance.
                 for dest in (R2E_XML_PATH, R2E_JSON_PATH):
                     report_path = tmp_dir / dest.name

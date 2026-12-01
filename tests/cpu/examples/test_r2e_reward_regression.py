@@ -21,8 +21,10 @@ def score(expected, xml):
     return _r2e_reward({"expected_output_json": json.dumps(expected)}, xml)
 
 
-def _case(name, status="PASSED", classname="r2e_tests.test_calc", file="r2e_tests/test_calc.py", message=""):
-    case = ET.Element("testcase", {"name": name, "classname": classname, "file": file})
+def _case(selector, status="PASSED", message=""):
+    case = ET.Element("testcase")
+    properties = ET.SubElement(case, "properties")
+    ET.SubElement(properties, "property", name="r2e_nodeid", value=f"r2e_tests/test_calc.py::{selector}")
     if status != "PASSED":
         ET.SubElement(case, {"FAILED": "failure", "ERROR": "error", "SKIPPED": "skipped"}[status], message=message)
     return case
@@ -49,7 +51,7 @@ CASES = [
     (
         "class_method",
         {"TestMath.test_add": "PASSED"},
-        report(_case("test_add", classname="r2e_tests.test_calc.TestMath")),
+        report(_case("TestMath::test_add")),
         1.0,
     ),
     ("parametrized", {"test_add[1]": "PASSED"}, report(_case("test_add[1]")), 1.0),
@@ -70,9 +72,6 @@ CASES = [
     ("missing_report", {"test_ok": "PASSED"}, "", 0.0),
     ("malformed_xml", {"test_ok": "PASSED"}, "<testsuites>", 0.0),
     ("wrong_root", {"test_ok": "PASSED"}, "<log><testcase /></log>", 0.0),
-    ("missing_file", {"test_ok": "PASSED"}, report(_case("test_ok", file="")), 0.0),
-    ("missing_name", {"test_ok": "PASSED"}, report(_case("", "PASSED")), 0.0),
-    ("bad_classname", {"test_ok": "PASSED"}, report(_case("test_ok", classname="Unrelated")), 0.0),
     ("duplicate_id", {"test_ok": "PASSED"}, report(_case("test_ok"), _case("test_ok", "FAILED")), 0.0),
     ("missing_expected", {"test_ok": "PASSED", "test_other": "PASSED"}, report(_case("test_ok")), 0.0),
     ("expected_suffix_and_ansi", {"\x1b[1mtest_ok\x1b[0m - detail": "PASSED"}, report(_case("test_ok")), 1.0),
@@ -84,13 +83,42 @@ def test_xml_reward_regression(name, expected, xml, wanted):
     assert score(expected, xml) == wanted
 
 
+@pytest.mark.parametrize(
+    "nodeids",
+    [
+        [],
+        [""],
+        ["test_calc.py"],
+        ["::test_ok"],
+        ["test_calc.py::"],
+        ["test_calc.py::::test_ok"],
+        ["test_calc.py::test_ok"] * 2,
+    ],
+)
+def test_junit_requires_one_valid_nodeid(nodeids):
+    case = ET.Element("testcase", file="test_calc.py", classname="test_calc", name="test_ok")
+    props = ET.SubElement(case, "properties")
+    for nodeid in nodeids:
+        ET.SubElement(props, "property", name="r2e_nodeid", value=nodeid)
+    assert score({"test_ok": "PASSED"}, report(case)) == 0.0
+
+
 def test_real_pytest_junit_xml(tmp_path):
+    (tmp_path / "helpers.py").write_text("def test_imported(self): pass\n", encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(
+        "def pytest_collection_modifyitems(items):\n"
+        "    for item in items:\n"
+        "        item.user_properties.append(('existing_hook', 'loaded'))\n",
+        encoding="utf-8",
+    )
     sample = tmp_path / "test_sample.py"
     sample.write_text(
-        "import pytest\n\n"
+        "import pytest\nfrom helpers import test_imported\n\n"
         "def test_ok():\n    assert True\n\n"
         "def test_fail():\n    assert 'PASSED' == 'FAILED'\n\n"
-        "class TestMath:\n    def test_add(self):\n        assert 1 + 1 == 2\n\n"
+        "class TestMath:\n"
+        "    @pytest.mark.parametrize('value', [2], ids=['left - right::end'])\n"
+        "    def test_add(self, value):\n        assert 1 + 1 == value\n\n"
         "@pytest.mark.parametrize('value', [1])\n"
         "def test_param(value):\n    assert value == 1\n\n"
         "@pytest.mark.skip(reason='not scored')\n"
@@ -107,15 +135,23 @@ def test_real_pytest_junit_xml(tmp_path):
     )
     xml_path = tmp_path / "results.xml"
     env = os.environ.copy()
-    env["PYTEST_ADDOPTS"] = f"--junitxml={xml_path} -o junit_family=xunit1"
+    env["PYTHONPATH"] = str(EXAMPLE_DIR) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTEST_ADDOPTS"] = f"-p r2e_pytest_nodeid --junitxml={xml_path} -o junit_family=xunit1"
     result = subprocess.run(["bash", str(script)], cwd=tmp_path, env=env, text=True, capture_output=True)
     assert result.returncode == 1, result.stdout + result.stderr
     assert xml_path.is_file()
     xml = xml_path.read_text(encoding="utf-8")
+    imported = ET.fromstring(xml).find(".//testcase[@name='test_imported']")
+    assert imported is not None and imported.get("file") == "helpers.py"
+    assert imported.find("error") is not None
+    properties = {prop.get("name"): prop.get("value") for prop in imported.findall("properties/property")}
+    assert properties["existing_hook"] == "loaded"
+    assert properties["r2e_nodeid"] == "test_sample.py::test_imported"
     expected = {
         "test_ok": "PASSED",
         "test_fail": "FAILED",
-        "TestMath.test_add": "PASSED",
+        "test_imported": "ERROR",
+        "TestMath.test_add[left - right::end]": "PASSED",
         "test_param[1]": "PASSED",
     }
     assert score(expected, xml) == 0.0

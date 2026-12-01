@@ -3,7 +3,6 @@
 import json
 import re
 import xml.etree.ElementTree as ET
-from pathlib import Path
 from typing import Any
 
 
@@ -28,17 +27,16 @@ def _parse_junit_xml(report: str) -> dict[str, str]:
         else:
             status = "PASSED"
 
-        file = case.get("file")
-        classname = case.get("classname")
-        name = case.get("name")
-        if not file or not classname or not name:
+        properties = case.findall("properties/property[@name='r2e_nodeid']")
+        if len(properties) != 1:
             return {}
-
-        module = Path(file).with_suffix("").as_posix().replace("/", ".")
-        if classname != module and not classname.startswith(module + "."):
+        path, _, selector = properties[0].get("value", "").partition("::")
+        # Convert collection scopes to the dataset's dotted keys, leaving the parameter ID intact.
+        scope, bracket, parameter = selector.partition("[")
+        parts = scope.split("::")
+        if not path.endswith(".py") or not all(parts):
             return {}
-        qualifier = classname[len(module) :].lstrip(".")
-        test_id = f"{qualifier}.{name}" if qualifier else name
+        test_id = ".".join(parts) + bracket + parameter
         if test_id in results:
             return {}
 
