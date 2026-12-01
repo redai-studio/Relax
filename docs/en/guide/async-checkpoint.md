@@ -41,13 +41,16 @@ If the script does not use `CKPT_ARGS`, append `"${CKPT_ARGS[@]}"` to its existi
 
 ## 35B reference results
 
-Measurements use BF16 Qwen3.5-35B-A3B on one node with eight H20-3e GPUs, saving full weights and Adam state to a shared mounted filesystem. The first three rows use an earlier implementation; the TMS row comes from a separate run of this PR. Values are **steady-state save averages in seconds**, using saves two and three. Actor blocking includes previous-checkpoint finalization and excludes any copy wait after returning, before an update. It is not disk-write duration or overall training speedup.
+Measurements use an earlier implementation of the same approach: BF16 Qwen3.5-35B-A3B on one node with eight H20-3e GPUs, saving full weights and Adam state to a shared mounted filesystem. Values are **steady-state save averages in seconds**, using saves two and three. Actor blocking includes previous-checkpoint finalization and excludes any copy wait after returning, before an update. It is not disk-write duration or overall training speedup.
 
 | Scenario | Synchronous | Native Megatron async | Optimized |
 | --- | ---: | ---: | ---: |
 | Colocate, Actor stays on GPU, TP4 / EP8 / PP1 / CP1 | 272.69 | 47.05 | 6.75 |
 | Fully Async, 6 Actor GPUs (TP1 / EP1 / PP6 / CP1) + 2 Rollout GPUs | 264.40 | 20.04 | 8.01 |
 | CPT, 8 GPUs, TP4 / EP8 / PP1 / CP1 | 288.98 | 24.21 | 8.08 |
-| Colocate, TMS offload, TP4 / EP8 / PP1 / CP1 | 478.56 | CUDA IPC error | 12.92 |
+
+::: info Note
+Native Megatron async saving can encounter CUDA IPC errors with TMS offload (observed with NVRx persistent workers and CPU SHM disabled). The native worker shares GPU tensors with a child process through CUDA IPC; the observed failure occurred while exporting the memory handle. This optimization writes CPU snapshots from a thread in the training process, avoiding that IPC path.
+:::
 
 The experiments used a pool budget / prewarm of 60 / 60 GiB per rank (84 / 76 GiB for Fully Async), prewarming 480 GiB per node (456 GiB for Fully Async). These are not performance guarantees for the 8 / 0 GiB example above. Size buffers for host capacity, and verify saving, restore and continued training after changing model, precision or parallel layout.
