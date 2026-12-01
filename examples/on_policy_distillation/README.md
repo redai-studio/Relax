@@ -37,15 +37,9 @@ For top-K modes (`student_topk`, `teacher_topk`, `union`), `--opd-norm-mode` con
 
 ## SGLang Patch
 
-The Relax v0.5.17 training images include the independent per-position top-K patch. Cross-model top-K queries (`student_topk`, `union`, and `teacher_topk` advantage mode) require this patch; stock SGLang queries the same token set at every position. The patch preserves returned query IDs and supports scheduler and logits chunking.
+The Relax v0.5.17 training images include per-position top-K queries in the main SGLang patch. Cross-model top-K queries (`student_topk`, `union`, and `teacher_topk` advantage mode) require this support; stock SGLang queries the same token set at every position. The patch preserves returned query IDs and supports scheduler and logits chunking.
 
-For an existing v0.5.17 environment that does not have the patch, apply it once after the main Relax SGLang patch:
-
-```bash
-cd /sgl-workspace/sglang
-git apply --check /path/to/Relax/docker/patch/latest/sglang_per_pos_topk.patch
-git apply /path/to/Relax/docker/patch/latest/sglang_per_pos_topk.patch
-```
+Rebuild `docker/Dockerfile` to update an existing v0.5.17 environment. The complete patch is applied to the pinned base during the image build; do not apply it again to an already patched environment.
 
 ## Native Image OPD
 
@@ -53,7 +47,7 @@ Image OPD, OPSD, and MOPD use SGLang v0.5.17 native processing: each request sen
 
 When OPSD changes the teacher prompt but supplies no teacher media override, it reuses student images. An explicit empty teacher media mapping selects text-only teacher input. Student cross-top-K prefill always uses student images.
 
-Both direct teacher endpoints and the student router must preserve `return_prompt_token_ids`. Relax checks the full expanded sequence, response logprob IDs, and cross-top-K query IDs before consuming results. Missing or mismatched IDs fail the image request. The text-based `RadixTreeMiddleware` is unsupported for this path. Configure stop tokens for media placeholders; image OPD cannot rewrite sampled response IDs or apply a different teacher EOS ID.
+Both direct teacher endpoints and the student router must preserve `return_prompt_token_ids`. Relax checks the full expanded sequence, response logprob IDs, and cross-top-K query IDs before consuming results. Missing or mismatched IDs fail the image request. Configure stop tokens for media placeholders; image OPD cannot rewrite sampled response IDs or apply a different teacher EOS ID.
 
 ## Environment Variables
 

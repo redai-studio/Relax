@@ -19,6 +19,7 @@ _SOURCE = Path(__file__).resolve().parents[4] / "relax/utils/arguments.py"
 def make_args(**overrides):
     values = dict(
         loss_type="sft",
+        task_type="causal_lm",
         train_backend="megatron",
         max_staleness=1,
         per_rank_fetch=False,
@@ -26,6 +27,8 @@ def make_args(**overrides):
         sft_train_data_prefetch=False,
         distributed_backend="nccl",
         qkv_format="thd",
+        use_routing_replay=False,
+        use_rollout_routing_replay=False,
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
         virtual_pipeline_model_parallel_size=None,
@@ -89,17 +92,19 @@ def test_rl_preserves_explicit_per_rank_fetch(per_rank):
 
 
 def test_pipeline_accepts_partial_non_sft_arguments():
-    args = SimpleNamespace(train_backend="megatron", per_rank_fetch=True)
+    args = SimpleNamespace(train_backend="megatron", per_rank_fetch=True, loss_type="grpo")
     configure_sft_data_pipeline(args)
     assert args.per_rank_fetch is True
     assert args.sft_train_data_prefetch is False
     assert args.sft_image_preprocess_on_rank is False
-    assert not hasattr(args, "loss_type")
+    assert args.loss_type == "grpo"
     assert not hasattr(args, "sft_async_prepack")
 
 
 def test_pipeline_i2i_fsdp_does_not_require_megatron_arguments():
-    args = SimpleNamespace(loss_type="sft", generation_task="i2i", train_backend="fsdp", max_staleness=1)
+    args = SimpleNamespace(
+        loss_type="sft", generation_task="i2i", train_backend="fsdp", max_staleness=1, multimodal_keys=None
+    )
     configure_sft_data_pipeline(args)
     assert not args.per_rank_fetch
     assert not args.sft_async_prepack
