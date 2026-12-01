@@ -884,6 +884,24 @@ def test_authenticated_offload_restore(admin_key, sglang_control_auth, sglang_en
     assert engine._version_offloaded_tags == set()
 
 
+@pytest.mark.parametrize("operation", ["release_memory_occupation", "resume_memory_occupation"])
+def test_native_memory_request_reports_unconfirmed_timeout(sglang_engine_module, monkeypatch, operation):
+    from relax.distributed.settlement import UnsafeInferenceError
+
+    engine = object.__new__(sglang_engine_module.SGLangEngine)
+    engine.node_rank, engine.server_host, engine.server_port = 0, "worker", 80
+    engine.args = SimpleNamespace(rollout_http_timeout=7)
+    monkeypatch.setattr(engine, "flush_cache", Mock())
+    post = Mock(side_effect=sglang_engine_module.requests.ReadTimeout())
+    monkeypatch.setattr(sglang_engine_module.requests, "post", post)
+    with pytest.raises(UnsafeInferenceError, match=operation):
+        getattr(engine, operation)()
+    assert post.call_args.kwargs["timeout"] == 7
+    post.side_effect = sglang_engine_module.ConnectTimeout()
+    with pytest.raises(sglang_engine_module.ConnectTimeout):
+        getattr(engine, operation)()
+
+
 def test_uninitialized_genrm_can_be_retired(sglang_engine_module):
     engine = sglang_engine_module.GenRMEngine(SimpleNamespace(rollout_external=False), rank=0)
     engine.unregister_from_router = Mock()

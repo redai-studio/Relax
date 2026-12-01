@@ -30,6 +30,8 @@ def create_demo_args() -> argparse.Namespace:
         "wandb_team": "demo-team",
         "wandb_group": "demo-group",
         "use_metrics_service": True,  # Enable metrics service
+        "timeline_dump_dir": None,
+        "notify_urls": None,
     }
     return create_namespace(args_dict)
 

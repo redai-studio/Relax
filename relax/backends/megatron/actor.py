@@ -3187,7 +3187,7 @@ class MegatronTrainRayActor(TrainRayActor):
             if (
                 self.genrm_manager is not None
                 and not is_sft_mode(self.args)
-                and not getattr(self.args, "defer_reward_to_post_process", False)
+                and not self.args.defer_reward_to_post_process
             ):
                 handles.extend(manager.onload.remote() for manager in self.genrm_manager)
             if handles:
@@ -3325,7 +3325,15 @@ class MegatronTrainRayActor(TrainRayActor):
 
             published = self._version_publisher.publish(update_id, progress=source_progress(self.args))
             self._backup_published_actor()
-        return asdict(published)
+        self._confirmed_publication = asdict(published)
+        return self._confirmed_publication
+
+    def get_confirmed_weight_version(self) -> dict:
+        """Return the last completed export while the training weights are
+        offloaded."""
+        if getattr(self, "_confirmed_publication", None) is None:
+            raise RuntimeError("Training has not confirmed a weight publication")
+        return self._confirmed_publication
 
     def finalize_weight_publication(self) -> dict | None:
         """Finalize the final candidate before destroying training groups."""
@@ -3334,7 +3342,8 @@ class MegatronTrainRayActor(TrainRayActor):
         publisher = getattr(self, "_version_publisher", None)
         if publisher is None or publisher.pending is None:
             return None
-        return asdict(publisher.finalize_pending(publisher.pending))
+        self._confirmed_publication = asdict(publisher.finalize_pending(publisher.pending))
+        return self._confirmed_publication
 
     @timer
     def recv_weight_fully_async(self, rollout_id) -> None:

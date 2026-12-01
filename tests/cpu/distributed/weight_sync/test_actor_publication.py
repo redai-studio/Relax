@@ -110,7 +110,7 @@ class PublicationRoutingTests(unittest.TestCase):
         from relax.backends.megatron import initialize
         from relax.engine.sft.predict import runner
 
-        actor = Mock(args=SimpleNamespace(offload_train=True))
+        actor = Mock(args=SimpleNamespace(offload_train=True, rm_type=None))
         published = {"version": 0, "root": "step-root"}
         with (
             patch.object(initialize, "is_megatron_main_rank", return_value=True),

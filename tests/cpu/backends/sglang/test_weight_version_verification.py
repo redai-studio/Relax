@@ -39,6 +39,7 @@ def test_preflight_uses_startup_inventory_independent_of_candidate(tmp_path, fau
 
 
 def test_versioned_memory_restore_uses_remaining_operation_budget():
+    from types import SimpleNamespace
     from unittest.mock import Mock, patch
 
     from relax.backends.sglang.sglang_engine import SGLangEngine
@@ -56,9 +57,10 @@ def test_versioned_memory_restore_uses_remaining_operation_budget():
             engine._make_request("resume_memory_occupation", {"tags": ["weights"]})
             assert post.call_args.kwargs["timeout"] == 3
     engine._weight_consumer_enabled = False
+    engine.args = SimpleNamespace(rollout_http_timeout=9)
     with patch("requests.post", return_value=Mock()) as post:
         engine._make_request("resume_memory_occupation", {"tags": ["weights"]})
-        assert post.call_args.kwargs["timeout"] is None
+        assert post.call_args.kwargs["timeout"] == 9
 
 
 @pytest.mark.parametrize("vl", [False, True])

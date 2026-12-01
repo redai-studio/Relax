@@ -838,10 +838,13 @@ class SGLangEngine(RayActor):
         """
         if self.node_rank != 0:
             return
+        changes_memory = endpoint in ("release_memory_occupation", "resume_memory_occupation")
         if getattr(self, "_weight_consumer_enabled", False):
             from relax.distributed.weight_sync.deadline import operation_remaining, remaining
 
             timeout = operation_remaining(120, endpoint) if timeout is None else remaining(timeout, endpoint)
+        elif changes_memory and timeout is None:
+            timeout = self.args.rollout_http_timeout
         url = f"http://{self.server_host}:{self.server_port}/{endpoint}"
         request_options = {}
         if getattr(self, "_weight_consumer_enabled", False) and endpoint in (
@@ -856,7 +859,14 @@ class SGLangEngine(RayActor):
                 **group.control_headers,
                 "X-Relax-Installation": canonical(group.installation_identity).decode(),
             }
-        response = requests.post(url, json=payload or {}, timeout=timeout, **request_options)
+        try:
+            response = requests.post(url, json=payload or {}, timeout=timeout, **request_options)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if changes_memory and not isinstance(exc, ConnectTimeout):
+                from relax.distributed.settlement import UnsafeInferenceError
+
+                raise UnsafeInferenceError(f"Engine did not confirm {endpoint}; require global restart") from exc
+            raise
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:

@@ -23,5 +23,7 @@ def wait_all(refs: list, timeout: float = 600) -> list:
         except Exception as exc:
             errors.append(exc)
     if errors:
-        raise errors[0]
+        raise next(
+            (exc for exc in errors if isinstance(exc, (UnsafeInferenceError, ray.exceptions.RayActorError))), errors[0]
+        )
     return results
