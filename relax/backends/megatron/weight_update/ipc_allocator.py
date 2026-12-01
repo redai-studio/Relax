@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Callable
 
@@ -26,7 +26,8 @@ class IpcBucketAllocator:
     bucket.
     """
 
-    def __init__(self, device: torch.device) -> None:
+    def __init__(self, device: torch.device, live_sources: Iterable[torch.Tensor] = ()) -> None:
+        self.live_storage_ptrs = {t.untyped_storage().data_ptr() for t in live_sources if t.device == device}
         self.source_allocations_shareable = False
         self._enabled = False
         self._depth = 0

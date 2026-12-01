@@ -42,7 +42,12 @@ from .update_weight_from_distributed import (
     post_process_weights,
     update_weights_from_distributed,
 )
-from .utils import agree_actor_weight_retention, drain_ipc_refs, validate_sglang_weight_sync_support
+from .utils import (
+    agree_actor_weight_retention,
+    drain_ipc_refs,
+    raise_if_any_rank_failed,
+    validate_sglang_weight_sync_support,
+)
 
 
 logger = get_logger(__name__)
@@ -490,39 +495,26 @@ class UpdateWeightFromTensor:
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
 
         rank = dist.get_rank()
-        if self._route_experts:
-            self._routed_engine_call(all_engines, "pause_generation")
-            self._routed_engine_call(all_engines, "flush_cache")
-            if getattr(self, "_auto_expert_routing", False):
-                self._routed_engine_call(all_engines, "begin_weight_update")
-            else:
-                self._routed_engine_call(
-                    all_engines,
-                    "post_process_weights",
-                    restore_weights_before_load=True,
-                    post_process_quantization=False,
-                )
-        elif retained:
-            for method in ("pause_generation", "flush_cache"):
-                self._routed_engine_call(all_engines, method)
-            if self.quantization_config and self.quantization_config["quant_method"] == "compressed-tensors":
-                self._routed_engine_call(
-                    all_engines,
-                    "post_process_weights",
-                    restore_weights_before_load=True,
-                    post_process_quantization=False,
-                )
-            self._routed_engine_call(all_engines, "begin_weight_update")
-        elif rank == 0:
-            ray.get([engine.pause_generation.remote() for engine in all_engines])
-            ray.get([engine.flush_cache.remote() for engine in all_engines])
-            if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
-                post_process_weights(
-                    restore_weights_before_load=True,
-                    post_process_quantization=False,
-                    rollout_engines=all_engines,
-                )
-            ray.get([engine.begin_weight_update.remote() for engine in all_engines])
+
+        def call_engines(method: str, **kwargs) -> None:
+            if self._route_experts or retained:
+                self._call_engines_and_wait(all_engines, method, **kwargs)
+            elif rank == 0:
+                ray.get([getattr(engine, method).remote(**kwargs) for engine in all_engines])
+
+        # Explicit expert routing uses post-processing instead of an update session.
+        explicit_expert_routing = self._route_experts and not getattr(self, "_auto_expert_routing", False)
+        postprocess_weights = explicit_expert_routing or (
+            not self._route_experts
+            and self.quantization_config
+            and self.quantization_config["quant_method"] == "compressed-tensors"
+        )
+        call_engines("pause_generation")
+        call_engines("flush_cache")
+        if postprocess_weights:
+            call_engines("post_process_weights", restore_weights_before_load=True, post_process_quantization=False)
+        if not explicit_expert_routing:
+            call_engines("begin_weight_update")
         dist.barrier(group=get_gloo_group())
 
         megatron_local_weights = live_weights if retained else self.weights_getter()
@@ -568,7 +560,7 @@ class UpdateWeightFromTensor:
                 for hf_named_tensors in hf_chunks:
                     dispatch_errors = []
                     current_refs, long_lived_tensors = self._send_hf_params(
-                        hf_named_tensors, dispatch_errors=dispatch_errors, retained=retained
+                        hf_named_tensors, dispatch_errors=dispatch_errors, live_weights=live_weights
                     )
                     if self._route_experts:
                         self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors) or None)
@@ -610,51 +602,25 @@ class UpdateWeightFromTensor:
             and self.args.colocate
             and not getattr(self.args, "hybrid", False)
         )
-        if self._route_experts:
-            if getattr(self, "_auto_expert_routing", False):
-                self._routed_engine_call(all_engines, "end_weight_update")
-            else:
-                self._routed_engine_call(
-                    all_engines,
-                    "post_process_weights",
-                    restore_weights_before_load=False,
-                    post_process_quantization=True,
-                )
-            self._routed_engine_call(all_engines, "update_weight_version", weight_version=str(self.weight_version))
-            if not defer_generation:
-                self._routed_engine_call(all_engines, "continue_generation")
-        elif retained:
+        if retained and not self._route_experts:
+            # Fence receiver reads before repacking or releasing the Actor GPU source.
             serialized_empty = [
                 MultiprocessingSerializer.serialize([], output_str=True)
             ] * self.args.rollout_num_gpus_per_engine
-            self._routed_engine_call(
-                all_engines,
+            call_engines(
                 "update_weights_from_tensor",
                 serialized_named_tensors=serialized_empty,
                 load_format=NATIVE_SYNC_FENCE_LOADER,
                 flush_cache=False,
             )
-            if self.quantization_config and self.quantization_config["quant_method"] == "compressed-tensors":
-                # The fence uses the tensor-update RPC, which clears the receiver's post-process marker.
-                self._routed_engine_call(
-                    all_engines,
-                    "post_process_weights",
-                    restore_weights_before_load=False,
-                    post_process_quantization=True,
-                )
-            self._routed_engine_call(all_engines, "end_weight_update")
-        elif rank == 0:
-            if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
-                post_process_weights(
-                    restore_weights_before_load=False,
-                    post_process_quantization=True,
-                    rollout_engines=all_engines,
-                )
-            ray.get([engine.end_weight_update.remote() for engine in all_engines])
-            # Recovery-enabled colocate remains paused until the Manager has
-            # restored every server's KV cache and CUDA graphs.
-            if not defer_generation:
-                ray.get([engine.continue_generation.remote() for engine in all_engines])
+        if postprocess_weights:
+            call_engines("post_process_weights", restore_weights_before_load=False, post_process_quantization=True)
+        if not explicit_expert_routing:
+            call_engines("end_weight_update")
+        if self._route_experts:
+            call_engines("update_weight_version", weight_version=str(self.weight_version))
+        if not defer_generation and (self._route_experts or not retained):
+            call_engines("continue_generation")
         dist.barrier(group=get_gloo_group())
 
     def resume_generation_after_sync(self) -> None:
@@ -663,12 +629,7 @@ class UpdateWeightFromTensor:
 
         All Actor ranks call this; group rank 0 submits the resume RPCs.
         """
-        from .utils import run_rank0_rpc_calls
-
-        run_rank0_rpc_calls(
-            [lambda engine=engine: engine.continue_generation.remote() for engine in self.rollout_engines],
-            get_gloo_group(),
-        )
+        self._call_engines_and_wait(self.rollout_engines, "continue_generation")
 
     def _check_receivers_for_actor_weight_retention(self, actor_nodes, engine_nodes, counts, offsets) -> None:
         """Query receivers on rank 0 and agree on retention support across
@@ -705,7 +666,7 @@ class UpdateWeightFromTensor:
                 getattr(self.args, "use_direct_gpu_weight_sync", False),
             )
 
-    def _routed_engine_call(self, engines: Sequence[ActorHandle], method: str, **kwargs) -> None:
+    def _call_engines_and_wait(self, engines: Sequence[ActorHandle], method: str, **kwargs) -> None:
         refs = []
         error = None
         if dist.get_rank(get_gloo_group()) == 0:
@@ -713,7 +674,9 @@ class UpdateWeightFromTensor:
                 for engine in engines:
                     refs.append(getattr(engine, method).remote(**kwargs))
             except Exception as exc:
-                error = str(exc)
+                error = str(exc) or type(exc).__name__
+                drain_ipc_refs(refs)
+                refs = []
         self._wait_for_ipc(refs, error=error, all_ranks=True)
 
     def _wait_for_ipc(self, refs: list[ObjectRef], *, error: str | None = None, all_ranks: bool = False) -> None:
@@ -723,23 +686,23 @@ class UpdateWeightFromTensor:
         For expert routing or retained Actor weights, every rank calls this,
         including ranks with no refs, so receiver failures reach all senders.
         """
-        try:
-            results = ray.get(refs) if refs else []
-            for result in results:
-                if isinstance(result, Mapping) and result.get("success") is False:
-                    raise RuntimeError(f"SGLang rejected weights: {result}")
-        except Exception as exc:
-            error = str(exc)
-            # ray.get(list) may raise before other requests finish. Keep source
-            # buffers alive until every submitted reader has completed/failed.
-            drain_ipc_refs(refs)
+        if refs:
+            try:
+                for result in ray.get(refs):
+                    if isinstance(result, Mapping) and result.get("success") is False:
+                        raise RuntimeError(f"SGLang rejected weights: {result}")
+            except Exception as exc:
+                if error is None:
+                    error = str(exc) or type(exc).__name__
+                # A batched wait may fail before the other readers finish.
+                drain_ipc_refs(refs)
         if not self._route_experts and not all_ranks:
             if error is not None:
                 raise RuntimeError(f"Weight load failed: {error}")
             return
         # All ranks finish the same IPC rounds. Propagate a receiver failure
         # before anyone proceeds to another all-to-all or publishes a version.
-        _raise_if_any_rank_failed(error, get_gloo_group(), "Routed weight load failed")
+        raise_if_any_rank_failed(error, get_gloo_group(), "Routed weight load failed")
 
     def _update_weights_adapter_mode(self) -> None:
         """LoRA adapter mode: sync base once, then push only the adapter each
@@ -996,18 +959,23 @@ class UpdateWeightFromTensor:
             set_sharing_strategy(prev_strategy)
 
     def _send_hf_params(
-        self, hf_named_tensors, *, dispatch_errors: list[str] | None = None, retained: bool = False
+        self,
+        hf_named_tensors,
+        *,
+        dispatch_errors: list[str] | None = None,
+        live_weights: dict[str, torch.Tensor] | None = None,
     ) -> tuple[list[ObjectRef], Any]:
         all_refs = []
 
         long_lived_tensors = None
         if self._ipc_engine is not None:
-            if self._ipc_allocator_version != self.weight_version:
-                self._ipc_bucket_allocator = IpcBucketAllocator(make_current_torch_device())
-                self._ipc_allocator_version = self.weight_version
             reuse_singleton_min_bytes = None
-            if retained and self.quantization_config:
+            if live_weights is not None and self.quantization_config:
                 reuse_singleton_min_bytes = (self.args.update_weight_buffer_size + 1) // 2
+            if self._ipc_allocator_version != self.weight_version:
+                live_sources = live_weights.values() if reuse_singleton_min_bytes is not None else ()
+                self._ipc_bucket_allocator = IpcBucketAllocator(make_current_torch_device(), live_sources)
+                self._ipc_allocator_version = self.weight_version
             refs_colocated, long_lived_tensors = _send_to_colocated_engine(
                 hf_named_tensors,
                 ipc_engine=self._ipc_engine,
@@ -1017,7 +985,7 @@ class UpdateWeightFromTensor:
                 weight_version=None if self._route_experts else self.weight_version,
                 dispatch_errors=dispatch_errors,
                 direct_layout=getattr(self, "_direct_expert_layout", None),
-                pack_error_group=get_gloo_group() if retained else None,
+                pack_error_group=get_gloo_group() if live_weights is not None else None,
                 reuse_singleton_min_bytes=reuse_singleton_min_bytes,
             )
             all_refs.extend(refs_colocated)
@@ -1047,15 +1015,6 @@ def _query_receiver_layouts(engines: Sequence[ActorHandle], group) -> tuple[list
     return status[0]
 
 
-def _raise_if_any_rank_failed(error: str | None, group, message: str) -> None:
-    failed = torch.tensor([int(error is not None)], dtype=torch.int32, device="cpu")
-    dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=group)
-    if failed.item():
-        errors = [None] * dist.get_world_size(group)
-        dist.all_gather_object(errors, error, group=group)
-        raise RuntimeError(f"{message}: {errors}")
-
-
 @contextmanager
 def _check_packing_errors_across_ranks(group):
     """Report local packing errors to all ranks before their next IPC
@@ -1068,7 +1027,7 @@ def _check_packing_errors_across_ranks(group):
             raise
         error = str(exc)
     if group is not None:
-        _raise_if_any_rank_failed(error, group, "Native IPC packing failed")
+        raise_if_any_rank_failed(error, group, "Native IPC packing failed")
 
 
 def _send_to_colocated_engine(
@@ -1183,6 +1142,8 @@ def _pack_native_bucket(named_tensors, bucket_allocator, reuse_singleton_min_byt
                 tensor.dtype == torch.bfloat16
                 and tensor.is_contiguous()
                 and tensor.nbytes >= reuse_singleton_min_bytes
+                # SGLang model loaders may modify IPC inputs in place.
+                and tensor.untyped_storage().data_ptr() not in bucket_allocator.live_storage_ptrs
             ):
                 # The native receiver still sees the same flattened format.
                 # The retained sender keeps this view alive until the bucket ACK.

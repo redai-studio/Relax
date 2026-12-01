@@ -146,23 +146,31 @@ def validate_sglang_weight_sync_support(
     return None
 
 
+def raise_if_any_rank_failed(error: str | None, group, message: str) -> None:
+    """Share error details only if a rank reports a failure."""
+    import torch
+    import torch.distributed as dist
+
+    failed = torch.tensor([int(error is not None)], dtype=torch.int32, device="cpu")
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=group)
+    if failed.item():
+        errors = [None] * dist.get_world_size(group)
+        dist.all_gather_object(errors, error, group=group)
+        raise RuntimeError(f"{message}: {errors}")
+
+
 def run_with_distributed_error_check(action, group):
     """Run action locally, then share any error with every rank in group.
 
     Every rank must call this. If any action fails, all ranks raise; otherwise
     each returns its local result. This helper does not undo action's effects.
     """
-    import torch.distributed as dist
-
     result, error = None, None
     try:
         result = action()
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
-    errors = [None] * dist.get_world_size(group)
-    dist.all_gather_object(errors, error, group=group)
-    if any(item is not None for item in errors):
-        raise RuntimeError(f"Weight sync failed: {errors}")
+    raise_if_any_rank_failed(error, group, "Weight sync failed")
     return result
 
 

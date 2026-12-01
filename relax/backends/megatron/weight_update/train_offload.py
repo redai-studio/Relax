@@ -163,6 +163,24 @@ class _SelectiveOffloadStrategy:
         else:
             yield opt
 
+    @staticmethod
+    def _iter_optimizer_master_params(optimizer) -> Iterator[torch.Tensor]:
+        for group in getattr(optimizer, "shard_fp32_from_float16_groups", ()) or ():
+            params = group if isinstance(group, list) else (group,)
+            for param in params:
+                if param is not None:
+                    yield param
+
+    @staticmethod
+    def _iter_adam_moments(optimizer) -> Iterator[tuple[dict, str]]:
+        inner = getattr(optimizer, "optimizer", None)
+        if inner is None:
+            return
+        for state in inner.state.values():
+            for name in ("exp_avg", "exp_avg_sq"):
+                if name in state:
+                    yield state, name
+
     def _iter_ddp_buffers(self) -> Iterator:
         """Yield every DDP flat buffer (params + expert-parallel) across model
         chunks."""
@@ -223,23 +241,14 @@ class _SelectiveOffloadStrategy:
         if not self._skip_optimizer:
             # 2. Optimizer fp32 master params (shard_fp32_from_float16_groups).
             for opt in self._iter_optimizers():
-                for group in getattr(opt, "shard_fp32_from_float16_groups", []) or []:
-                    if isinstance(group, list):
-                        for p in group:
-                            if p is not None and p.device.type != "cpu":
-                                p.data = p.data.to("cpu", non_blocking=False)
-                    elif group is not None and group.device.type != "cpu":
-                        group.data = group.data.to("cpu", non_blocking=False)
+                for param in self._iter_optimizer_master_params(opt):
+                    if param.device.type != "cpu":
+                        param.data = param.data.to("cpu", non_blocking=False)
 
             # 3. Optimizer Adam state (exp_avg, exp_avg_sq) — lazily allocated, not recomputable.
             for opt in self._iter_optimizers():
-                if getattr(opt, "optimizer", None) is None:
-                    continue
-                for state in opt.optimizer.state.values():
-                    if "exp_avg" in state:
-                        state["exp_avg"] = state["exp_avg"].to("cpu", non_blocking=False)
-                    if "exp_avg_sq" in state:
-                        state["exp_avg_sq"] = state["exp_avg_sq"].to("cpu", non_blocking=False)
+                for state, name in self._iter_adam_moments(opt):
+                    state[name] = state[name].to("cpu", non_blocking=False)
 
     def validate_optimizer_storage_aliases(self) -> str | None:
         """Check storage aliases before retaining weights and releasing
@@ -258,16 +267,8 @@ class _SelectiveOffloadStrategy:
             if tensor is not None and tensor.untyped_storage().nbytes()
         }
         for opt in self._iter_optimizers():
-            tensors = [
-                p
-                for group in getattr(opt, "shard_fp32_from_float16_groups", []) or []
-                for p in (group if isinstance(group, list) else [group])
-                if p is not None
-            ]
-            inner = getattr(opt, "optimizer", None)
-            if inner is not None:
-                for state in inner.state.values():
-                    tensors.extend(state[name] for name in ("exp_avg", "exp_avg_sq") if name in state)
+            tensors = list(self._iter_optimizer_master_params(opt))
+            tensors.extend(state[name] for state, name in self._iter_adam_moments(opt))
             if any(
                 isinstance(tensor, torch.Tensor)
                 and (tensor.device, tensor.untyped_storage().data_ptr()) in model_storages
@@ -438,23 +439,14 @@ class _SelectiveOffloadStrategy:
         if not self._skip_optimizer:
             # 2. Optimizer fp32 master params.
             for opt in self._iter_optimizers():
-                for group in getattr(opt, "shard_fp32_from_float16_groups", []) or []:
-                    if isinstance(group, list):
-                        for p in group:
-                            if p is not None and p.device.type == "cpu":
-                                p.data = p.data.to(device, non_blocking=False)
-                    elif group is not None and group.device.type == "cpu":
-                        group.data = group.data.to(device, non_blocking=False)
+                for param in self._iter_optimizer_master_params(opt):
+                    if param.device.type == "cpu":
+                        param.data = param.data.to(device, non_blocking=False)
 
             # 3. Optimizer Adam state.
             for opt in self._iter_optimizers():
-                if getattr(opt, "optimizer", None) is None:
-                    continue
-                for state in opt.optimizer.state.values():
-                    if "exp_avg" in state:
-                        state["exp_avg"] = state["exp_avg"].to(device, non_blocking=False)
-                    if "exp_avg_sq" in state:
-                        state["exp_avg_sq"] = state["exp_avg_sq"].to(device, non_blocking=False)
+                for state, name in self._iter_adam_moments(opt):
+                    state[name] = state[name].to(device, non_blocking=False)
 
         gc.collect()
         device_module.empty_cache()

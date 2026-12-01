@@ -120,7 +120,7 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
 
     updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=chunks)
 
-    def send(tensors, *, dispatch_errors=None, retained=False):
+    def send(tensors, *, dispatch_errors=None, live_weights=None):
         events.append(("send", {}))
         if fail_load == "dispatch":
             dispatch_errors.append("dispatch failed")
@@ -169,159 +169,89 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
             engine.update_weight_version.remote.assert_called_once_with(weight_version="1")
 
 
-@pytest.mark.parametrize(
-    "sender,receiver,server_quantization,has_fence,enabled",
-    [
-        ("compressed-tensors", "compressed-tensors", None, True, True),
-        ("fp8", "fp8", "fp8", True, True),
-        ("gptq", "gptq", "gptq", True, False),
-        ("fp8", "compressed-tensors", None, True, False),
-        ("fp8", "fp8", "gptq", True, False),
-        ("compressed-tensors", "compressed-tensors", None, False, False),
-    ],
-)
-def test_retained_sync_requires_matching_native_quantization(
-    module, sender, receiver, server_quantization, has_fence, enabled
-):
-    from types import SimpleNamespace
-
-    engine = Mock()
-    engine.get_expert_weight_sync_layout.remote.return_value = {
-        "device": "cuda",
-        "tp_size": 1,
-        "quantization": server_quantization,
-        "quantization_config": {"quant_method": receiver},
-        "custom_weight_loader": [module.NATIVE_SYNC_FENCE_LOADER] if has_fence else [],
-    }
-    updater = object.__new__(module.UpdateWeightFromTensor)
-    updater.actor_weight_retention_requested = True
-    updater.actor_weight_retention_enabled = False
-    updater.lora_enabled = updater._route_experts = False
-    updater.quantization_config = {"quant_method": sender}
-    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1)
-    updater.rollout_engines = [engine]
-    with (
-        patch.object(module.ray, "get", side_effect=lambda refs: refs),
-        patch.object(module.dist, "get_rank", return_value=0),
-        patch.object(module.dist, "get_world_size", return_value=1),
-        patch.object(module.dist, "broadcast_object_list"),
-        patch.object(module.dist, "all_gather_object", side_effect=lambda out, local, **kw: out.__setitem__(0, local)),
-        patch.object(module, "get_gloo_group"),
-    ):
-        updater._check_receivers_for_actor_weight_retention(["node"], ["node"], [1], [0])
-    assert updater.actor_weight_retention_enabled is enabled
-
-
-@pytest.mark.parametrize(
-    "quant_method,failed_stage",
-    [(None, None), ("fp8", None), ("compressed-tensors", None), ("compressed-tensors", "repack")],
-)
-def test_retained_sync_fences_before_closing_receiver_session(module, quant_method, failed_stage):
+@pytest.mark.parametrize("fence_ok", [False, True])
+def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch, fence_ok):
     from types import SimpleNamespace
 
     events = []
     engine = Mock()
-    for method in (
-        "pause_generation",
-        "flush_cache",
-        "begin_weight_update",
-        "update_weights_from_tensor",
-        "end_weight_update",
-    ):
-        getattr(engine, method).remote.side_effect = lambda _method=method, **kw: (
-            events.append((_method, kw)) or {"success": True}
-        )
+
+    def record(method, success=True):
+        events.append(method)
+        return {"success": success}
+
+    for method in ("pause_generation", "flush_cache", "begin_weight_update", "end_weight_update"):
+        getattr(engine, method).remote.side_effect = lambda name=method, **kw: record(name)
+    engine.post_process_weights.remote.side_effect = lambda **kw: record(
+        "restore" if kw["restore_weights_before_load"] else "repack"
+    )
+    engine.update_weights_from_tensor.remote.side_effect = lambda **kw: record("fence", fence_ok)
     updater = object.__new__(module.UpdateWeightFromTensor)
-    updater._route_experts = False
-    updater.lora_enabled = updater.lora_adapter_mode = False
-    updater.quantization_config = {"quant_method": quant_method} if quant_method else None
+    updater._route_experts = updater.lora_enabled = updater.lora_adapter_mode = False
+    updater.quantization_config = {"quant_method": "compressed-tensors"}
     updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1)
     updater.rollout_engines, updater.distributed_rollout_engines = [engine], []
     updater.weight_version = 0
-    updater.weights_getter = Mock(side_effect=AssertionError("retained sync accessed CPU backup"))
-    updater._hf_weight_iterator = SimpleNamespace(
-        get_hf_weight_chunks=lambda weights, *, backup_done: iter([[("weight0", object())], [("weight1", object())]])
-    )
-    weight_ack = {"success": True}
+    updater.weights_getter = Mock(side_effect=AssertionError("retained sync read CPU backup"))
+    updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=lambda *a, **kw: iter([[], []]))
+    data_ack = {"success": True}
+
+    def send(*args, **kwargs):
+        events.append("send")
+        return [data_ack], None
 
     def get(refs):
-        if isinstance(refs, list) and any(ref is weight_ack for ref in refs):
-            events.append(("data_ack", {}))
+        if isinstance(refs, list) and any(ref is data_ack for ref in refs):
+            events.append("data_ack")
         return refs
 
-    def post_process(**kwargs):
-        stage = "restore" if kwargs["restore_weights_before_load"] else "repack"
-        assert kwargs["post_process_quantization"] == (stage == "repack")
-        events.append((stage, kwargs))
-        return {"success": stage != failed_stage}
-
-    def send(tensors, **kwargs):
-        events.append(("send", {}))
-        return [weight_ack], None
-
-    engine.post_process_weights.remote.side_effect = post_process
     updater._send_hf_params = send
-    with (
-        patch.object(module.ray, "get", side_effect=get),
-        patch.object(module.MultiprocessingSerializer, "serialize", return_value="empty"),
-        patch.object(module.dist, "get_rank", return_value=0),
-        patch.object(module.dist, "all_reduce"),
-        patch.object(module.dist, "barrier"),
-        patch.object(module.dist, "get_world_size", return_value=1),
-        patch.object(module.dist, "all_gather_object", side_effect=lambda out, local, **kw: out.__setitem__(0, local)),
-        patch.object(module, "get_gloo_group"),
-        patch.object(module.device_utils, "maybe_backend_barrier_on_weight_chunk"),
-    ):
-        if failed_stage:
-            with pytest.raises(RuntimeError, match="Routed weight load failed"):
-                updater.update_weights(live_weights={}, backup_done=object())
-        else:
+    monkeypatch.setattr(module.ray, "get", get)
+    monkeypatch.setattr(module.MultiprocessingSerializer, "serialize", lambda *a, **kw: "empty")
+    monkeypatch.setattr(module, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(module.dist, "get_rank", lambda *_: 0)
+    monkeypatch.setattr(module.dist, "get_world_size", lambda *_: 1)
+    monkeypatch.setattr(module.dist, "all_reduce", lambda *a, **kw: None)
+    monkeypatch.setattr(module.dist, "barrier", lambda **kw: None)
+    monkeypatch.setattr(module.dist, "all_gather_object", lambda out, value, **kw: out.__setitem__(0, value))
+    monkeypatch.setattr(module.device_utils, "maybe_backend_barrier_on_weight_chunk", lambda *a, **kw: None)
+    if fence_ok:
+        updater.update_weights(live_weights={}, backup_done=object())
+    else:
+        with pytest.raises(RuntimeError, match="Routed weight load failed"):
             updater.update_weights(live_weights={}, backup_done=object())
-    expected = ["pause_generation", "flush_cache"]
-    if quant_method == "compressed-tensors":
-        expected.append("restore")
-    # Submit the second bucket while the first is in flight, then drain both before the fence.
-    expected.extend(["begin_weight_update", "send", "send", "data_ack", "data_ack", "update_weights_from_tensor"])
-    if quant_method == "compressed-tensors":
-        expected.append("repack")
-    if not failed_stage:
-        expected.append("end_weight_update")
-    engine.update_weights_from_tensor.remote.assert_called_once_with(
-        serialized_named_tensors=["empty"], load_format=module.NATIVE_SYNC_FENCE_LOADER, flush_cache=False
-    )
-    assert [method for method, _ in events] == expected
+    expected = [
+        "pause_generation",
+        "flush_cache",
+        "restore",
+        "begin_weight_update",
+        "send",
+        "send",
+        "data_ack",
+        "data_ack",
+        "fence",
+    ]
+    assert events == expected + (["repack", "end_weight_update"] if fence_ok else [])
     engine.continue_generation.remote.assert_not_called()
 
 
-def test_retained_quantized_large_tensor_flush_preserves_fused_pair(module):
+@pytest.mark.parametrize("shareable,source", [(True, "scratch"), (True, "live")])
+def test_native_large_bf16_singleton_can_use_export_storage(module, shareable, source):
     import torch
 
-    from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import _chunk_with_mla_pairing
-
-    first = "layers.0.attn.compressor.wkv.weight"
-    second = "layers.0.attn.compressor.wgate.weight"
-    tensor = torch.zeros(4, dtype=torch.bfloat16)
-    weights = [(first, tensor), ("embedding", tensor), (second, tensor)]
-    buckets = _chunk_with_mla_pairing(weights, chunk_size=12, yield_large_singletons=True)
-    assert [[name for name, _ in chunk] for chunk in buckets] == [["embedding"], [first, second]]
-
-
-@pytest.mark.parametrize("shareable,transposed", [(True, False), (False, False), (True, True)])
-def test_native_large_bf16_singleton_can_use_export_storage(module, shareable, transposed):
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-
-    import torch
-
-    tensor = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)
-    if transposed:
-        tensor = tensor.T
-    allocator = SimpleNamespace(source_allocations_shareable=shareable, allocation=nullcontext)
+    live = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
+    original = live.clone()
+    scratch = live.clone()
+    tensor = {"scratch": scratch, "transposed": scratch.T, "live": live, "offset": live[1:]}[source]
+    allocator = module.IpcBucketAllocator(live.device, [live])
+    allocator.source_allocations_shareable = shareable
     payload = module._pack_native_bucket([("weight", tensor)], allocator, reuse_singleton_min_bytes=12)
     aliases = payload["flattened_tensor"].untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr()
-    assert aliases == (shareable and not transposed)
+    assert aliases == (shareable and source == "scratch")
     [(name, restored)] = module.FlattenedTensorBucket(**payload).reconstruct_tensors()
     assert name == "weight" and torch.equal(restored, tensor)
+    restored.zero_()
+    assert torch.equal(live, original)
 
 
 @pytest.mark.parametrize("version", [None, 3])

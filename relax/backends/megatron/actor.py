@@ -3109,11 +3109,10 @@ class MegatronTrainRayActor(TrainRayActor):
                 self._onload_rollout_kv(include_kv=False)
             return
 
-        if self.args.offload_train:
-            # Wait for every Actor rank to free training-only state before
-            # SGLang allocates weights. The normal path has completed sleep();
-            # the retention path keeps model weights but frees gradients and
-            # offloads optimizer state. This avoids allocation races across ranks.
+        if self.args.offload_train and not retain_actor_weights:
+            # Wait for sleep() on all ranks before allocating Rollout weights.
+            # prepare_actor_weights_for_sync already agrees across ranks after
+            # gradient release and optimizer offload on the retention path.
             dist.barrier(group=get_gloo_group())
 
         if retain_actor_weights:

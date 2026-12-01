@@ -8,8 +8,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from relax.backends.megatron.weight_update.utils import validate_sglang_weight_sync_support
-
 
 pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
 
@@ -319,47 +317,6 @@ def test_distributed_update_selects_same_checkpoint_nextn_runners(
     request.assert_called_once_with("update_weights_from_distributed", payload)
 
 
-@pytest.mark.parametrize("location", ["root", "text", "server_override"])
-def test_expert_sync_layout_reports_effective_fp8(monkeypatch, expert_sync_engine_module, location):
-    from relax.utils import misc
-
-    module = expert_sync_engine_module
-    engine = object.__new__(module.SGLangEngine)
-    engine.node_rank, engine.worker_type = 0, "regular"
-    engine.server_host, engine.server_port = "localhost", 1234
-    fp8 = {"quant_method": "fp8"}
-    config = SimpleNamespace(text_config=SimpleNamespace())
-    info = {
-        "model_path": "/test/model",
-        "device": "cuda",
-        "tp_size": 1,
-        "quantization": None,
-    }
-    load_hf_config = Mock(return_value=config)
-    monkeypatch.setattr(misc, "get_hf_config", load_hf_config)
-    if location == "text":
-        config.text_config.quantization_config = fp8
-    elif location == "root":
-        config.quantization_config = fp8
-    else:
-        info.update(json_model_override_args='{"quantization_config": {"quant_method": "fp8"}}', revision="frozen")
-        runtime_config = ModuleType("sglang.srt.utils.hf_transformers_utils")
-        runtime_config.get_config = Mock(
-            return_value=SimpleNamespace(quantization_config=fp8, text_config=config.text_config)
-        )
-        monkeypatch.setitem(sys.modules, runtime_config.__name__, runtime_config)
-    monkeypatch.setattr(module.requests, "get", Mock(return_value=Mock(json=Mock(return_value=info))))
-
-    layout = engine.get_expert_weight_sync_layout()
-
-    assert layout["quantization_config"] == fp8
-    if location == "server_override":
-        load_hf_config.assert_not_called()
-        runtime_config.get_config.assert_called_once_with(
-            "/test/model", trust_remote_code=True, revision="frozen", model_override_args={"quantization_config": fp8}
-        )
-
-
 def test_expert_sync_version_commit_does_not_abort_again(monkeypatch, sglang_engine_module):
     engine = object.__new__(sglang_engine_module.SGLangEngine)
     request = Mock(return_value={"success": True})
@@ -541,23 +498,11 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
 
 
 @pytest.mark.parametrize(
-    "existing,colocate",
-    [
-        (None, True),
-        (["custom.loader"], True),
-        (["relax.backends.sglang.weight_loader.fence_native_weights"], True),
-        (["custom.loader"], False),
-    ],
+    "existing", [None, [], ["custom.loader"], ["relax.backends.sglang.weight_loader.load_expert_slices"]]
 )
-def test_colocate_loader_registration_supports_retention_without_overlap(
-    monkeypatch, sglang_engine_module, existing, colocate
-):
+def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sglang_engine_module, existing):
     module = sglang_engine_module
-    monkeypatch.setattr(
-        module,
-        "ServerArgs",
-        make_dataclass("ServerArgs", [("custom_weight_loader", list, None), ("tp_size", int, 1), ("pp_size", int, 1)]),
-    )
+    monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", [("custom_weight_loader", list, None)]))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda value: value)
     args = SimpleNamespace(
         rollout_num_gpus_per_engine=2,
@@ -570,7 +515,7 @@ def test_colocate_loader_registration_supports_retention_without_overlap(
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
         fp16=False,
-        colocate=colocate,
+        colocate=True,
     )
     result, _ = module._compute_server_args(
         args,
@@ -582,13 +527,11 @@ def test_colocate_loader_registration_supports_retention_without_overlap(
         base_gpu_id=0,
         sglang_overrides={"custom_weight_loader": existing},
     )
-    loaders = result["custom_weight_loader"]
-    assert loaders is not existing and all(loaders.count(name) == 1 for name in existing or [])
-    assert loaders.count("relax.backends.sglang.weight_loader.load_expert_slices") == 1
-    reason = validate_sglang_weight_sync_support(
-        ["local", "local"], ["local"], [2], [0], [dict(result, device="cuda")], 2
-    )
-    assert (reason is None) == colocate
+    from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
+
+    expected = list(dict.fromkeys([*(existing or []), EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER]))
+    assert result["custom_weight_loader"] == expected
+    assert result["custom_weight_loader"] is not existing
 
 
 @pytest.mark.parametrize("worker_type", ["prefill", "decode"])

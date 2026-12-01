@@ -54,14 +54,7 @@ def _restore_tp_weight(name, partitions, partition_dim, split_sizes=None):
     return torch.cat(partitions, dim=partition_dim)
 
 
-def _gather_tp_weights(
-    named_params,
-    *,
-    split_sizes,
-    async_op,
-    contiguous_output_min_bytes: int | None = None,
-    reuse_tp1_buffer: bool = False,
-):
+def _gather_tp_weights(named_params, *, split_sizes, async_op):
     tasks, handles = [], []
     gather_inputs = []
     for name, param in named_params:
@@ -82,21 +75,13 @@ def _gather_tp_weights(
         else:
             size, group = mpu.get_tensor_model_parallel_world_size(), mpu.get_tensor_model_parallel_group()
         if "linear_fc1" not in name:
-            assert getattr(param, "partition_stride", 1) == 1, f"Unsupported partition stride for {name}"
+            assert param.partition_stride == 1, f"Unsupported partition stride for {name}"
         partition_dim = param.partition_dim
         plain_layout = name not in split_sizes and "linear_fc1.weight" not in name and "linear_fc2.weight" not in name
-        if reuse_tp1_buffer and size == 1 and plain_layout:
-            tasks.append((name, param.data, None, None))
+        if size == 1 and plain_layout:
+            tasks.append((name, param.detach().contiguous(), None, None))
             continue
-        if (
-            contiguous_output_min_bytes is not None
-            and size > 1
-            and partition_dim == 0
-            and getattr(param, "partition_stride", 1) == 1
-            and plain_layout
-            and param.numel() * param.element_size() * size > contiguous_output_min_bytes
-            and dist.get_backend(group) == dist.Backend.NCCL
-        ):
+        if partition_dim == 0 and param.partition_stride == 1 and plain_layout:
             # A row-concatenated result is also the native all-gather layout.
             # Avoid keeping a second, full-sized list of partitions for torch.cat.
             source = param.detach().contiguous()
@@ -119,7 +104,7 @@ def _gather_tp_weights(
     ]
 
 
-def all_gather_param(args, name: str, param: torch.Tensor, *, reuse_tp1_buffer: bool = False) -> torch.Tensor:
+def all_gather_param(args, name: str, param: torch.Tensor) -> torch.Tensor:
     """Gather one parameter using the same layout rules as batched export."""
     name = name.replace(".to_wrap.", ".")
     split_sizes = {}
@@ -131,16 +116,13 @@ def all_gather_param(args, name: str, param: torch.Tensor, *, reuse_tp1_buffer: 
         split_sizes[name] = gdn_component_sizes(
             get_hf_config(args.hf_checkpoint), mpu.get_tensor_model_parallel_world_size(), name
         )
-    return _gather_tp_weights(
-        [(name, param)], split_sizes=split_sizes, async_op=False, reuse_tp1_buffer=reuse_tp1_buffer
-    )[0]
+    return _gather_tp_weights([(name, param)], split_sizes=split_sizes, async_op=False)[0]
 
 
 def all_gather_params_async(
     param_infos_and_params: list[tuple[ParamInfo, torch.Tensor]],
     *,
     gdn_split_sizes: Mapping[str, tuple[int, ...]] | None = None,
-    contiguous_output_min_bytes: int | None = None,
 ) -> list[torch.Tensor]:
     """Launch every parameter gather before waiting, then restore shared TP
     layouts."""
@@ -148,7 +130,6 @@ def all_gather_params_async(
         [(info.name, param) for info, param in param_infos_and_params],
         split_sizes=gdn_split_sizes or {},
         async_op=True,
-        contiguous_output_min_bytes=contiguous_output_min_bytes,
     )
 
 
