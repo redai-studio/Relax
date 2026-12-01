@@ -54,15 +54,6 @@ def _qwen38_mix(
     return gated_residual_mix(x, norm_weight, down_weight, up_weight, inject_weight, n, eps)
 
 
-def _mf_leaf(module: torch.nn.Module) -> bool:
-    # Bare functional reads may replace only BF16 non-unit leaves. Their
-    # buckets remain published through backward. Unit-level release and
-    # pre-backward hooks must always run on the original module.
-    from relax.backends.megatron.fused_linear_ce import _mfsdp_nonunit_bucket
-
-    return _mfsdp_nonunit_bucket(module.weight) is not None
-
-
 def _supported(hc: Any, x: torch.Tensor, ensure_ready: Callable | None) -> bool:
     if x.device.type != "cuda" or x.dtype != torch.bfloat16 or x.ndim != 3 or hc.n != 4:
         return False
@@ -83,25 +74,9 @@ def _supported(hc: Any, x: torch.Tensor, ensure_ready: Callable | None) -> bool:
     for module in (hc.hc_norm, hc.input_mix_weight_down, hc.input_mix_weight_up, hc.block_inject_weight):
         if module is None:
             continue
-        if module._backward_hooks or module._backward_pre_hooks:
+        if module._forward_hooks or module._backward_hooks or module._backward_pre_hooks:
             return False
-        if module._forward_hooks or module._forward_pre_hooks:
-            from relax.backends.megatron.fused_linear_ce import _is_mfsdp_hook
-
-            persistent = _mf_leaf(module)
-            if persistent and module is hc.hc_norm:
-                from megatron.core.transformer.hyper_connection import GatedResidualStreamNorm
-
-                if type(module) is not GatedResidualStreamNorm:
-                    return False
-            if any(
-                not (persistent and _is_mfsdp_hook(h, "_release_module_fp8_transpose_cache"))
-                for h in module._forward_hooks.values()
-            ):
-                return False
         for hook in module._forward_pre_hooks.values():
-            if persistent and _is_mfsdp_hook(hook, "_pre_forward_param_unshard"):
-                continue
             if (
                 ensure_ready is None
                 or getattr(hook, "__module__", "") != "megatron.core.distributed.distributed_data_parallel"
@@ -131,29 +106,13 @@ def compiled_mix(fixed_width: bool) -> Callable:
     )
 
 
-@lru_cache(maxsize=2)
-def _log_mfsdp_mix(has_inject: bool) -> None:
-    from relax.utils.logging_utils import get_logger
-
-    get_logger(__name__).info("MFSDP fused HC mix active (injection projection=%s)", has_inject)
-
-
 def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
     from megatron.core import utils as mcore_utils
 
     ensure_ready = getattr(mcore_utils, "ensure_params_ready", None)
-    from relax.backends.megatron.fused_linear_ce import _is_mfsdp_hook
-
-    weights = []
-    for module in (self.hc_norm, self.input_mix_weight_down, self.input_mix_weight_up, self.block_inject_weight):
-        if module is None:
-            continue
-        for hook in module._forward_pre_hooks.values():
-            if _is_mfsdp_hook(hook, "_pre_forward_param_unshard"):
-                hook(module, (), {})
-        weights.append(module.weight)
-    if getattr(weights[0], "_megatron_fsdp_model", None) is not None:
-        _log_mfsdp_mix(self.block_inject_weight is not None)
+    weights = [self.hc_norm.weight, self.input_mix_weight_down.weight, self.input_mix_weight_up.weight]
+    if self.block_inject_weight is not None:
+        weights.append(self.block_inject_weight.weight)
     if ensure_ready is not None:
         ensure_ready(weights)
     # Inductor assumes static parameter inputs are 16-byte aligned. A sharded

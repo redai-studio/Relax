@@ -934,21 +934,22 @@ def test_bridge_fsdp_rejects_reentrant_chunked_overlap_before_wrap(
         assert len(provider.distributed_calls) == 1
 
 
-def test_bridge_distributed_model_keeps_pipeline_output_deallocation(monkeypatch):
-    first, last = torch.nn.Identity(), torch.nn.Identity()
-    first.post_process, last.post_process = False, True
-    module, provider = _load_model_provider(monkeypatch, _FakeProvider([first, last]))
+def test_bridge_distributed_model_disables_pipeline_output_dealloc_under_pp(monkeypatch):
+    """#20: megatron_fsdp wraps every FSDP-unit module's forward output in a
+    `t.view_as(t)` (see megatron_fsdp.py::create_custom_backward_hook), so the
+    activation crossing a PP boundary is always a view. The pipelined schedules'
+    `deallocate_output_tensor()` asserts the opposite ("counter-productive to free
+    a view of another tensor") and crashes at PP>1. GPTModelProvider defaults
+    `deallocate_pipeline_outputs=True`, so get_bridge_distributed_model must turn
+    it off whenever PP>1 is in play (PP==1 never calls deallocate_output_tensor at
+    all, so it's left alone there)."""
+    module, provider = _load_model_provider(monkeypatch)
 
-    chunks = module.get_bridge_distributed_model(
-        _bridge_args(use_megatron_fsdp=True, pipeline_model_parallel_size=2), role="actor"
+    module.get_bridge_distributed_model(
+        _bridge_args(use_megatron_fsdp=True, pipeline_model_parallel_size=4), role="actor"
     )
 
-    assert provider.deallocate_pipeline_outputs
-    # Only the intermediate stage hands its result to pipeline P2P. Its final
-    # neighbor retains the ordinary head/loss object and normal backward.
-    values = torch.randn(3, requires_grad=True)
-    assert chunks[1](values) is values
-    assert len(first._forward_hooks) == 1 and not last._forward_hooks
+    assert provider.deallocate_pipeline_outputs is False
 
 
 def test_bridge_distributed_model_leaves_pipeline_output_dealloc_alone_at_pp1(monkeypatch):
