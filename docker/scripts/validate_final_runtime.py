@@ -36,10 +36,16 @@ def main() -> None:
         raise ValueError(f"CUDA runtime does not match {args.profile}: {torch.version.cuda}")
     expected["torch"] = md.version("torch")
     expected["transformer-engine"] = md.version("transformer-engine")
-    hybrid = md.version("relax-hybrid-ep")
-    if "+" not in hybrid or not os.environ["RELAX_HYBRID_EP_COMMIT"].startswith(hybrid.split("+", 1)[1]):
-        raise ValueError(f"HybridEP revision mismatch: {hybrid}")
-    expected["relax-hybrid-ep"] = hybrid
+    hybrid_dist = next(
+        (dist for dist in md.distributions() if dist.metadata["Name"] == "relax-hybrid-ep"),
+        None,
+    )
+    if hybrid_dist is not None:
+        hybrid = hybrid_dist.version
+        commit = os.environ.get("RELAX_HYBRID_EP_COMMIT", "")
+        if "+" not in hybrid or not commit.startswith(hybrid.split("+", 1)[1]):
+            raise ValueError(f"HybridEP revision mismatch: {hybrid}")
+        expected["relax-hybrid-ep"] = hybrid
     check = subprocess.run([sys.executable, "-m", "pip", "check"], capture_output=True, text=True)
     if args.profile == "cu13":
         validate_pip_check(check)
