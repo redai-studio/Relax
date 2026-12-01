@@ -163,7 +163,7 @@ class TestPostGenerationLag:
     def test_cli_reads_the_completion_version_from_the_trajectory(self, tmp_path, capsys):
         root = tmp_path / "run-1"
         row = json.loads(json.dumps(TRAJECTORY_ROW))
-        row["agentic_trace"] = {"generation_complete_weight_version": "4"}
+        row["agentic_trace"] = {"events": {"generation_complete_weight_version": "4"}}
         _write_jsonl(root / "trajectories" / "shard_00.jsonl", [row])
         _write_jsonl(
             root / "train" / "step_00000003_dp_000.jsonl",

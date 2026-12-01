@@ -650,15 +650,18 @@ def _span_rows(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
 def _completion_version(trajectory: dict[str, Any]) -> str | None:
     """Release in force when the Session finished generating, if captured.
 
-    Written by ``SessionShard._finalize_terminal_session`` into the trajectory
-    trace. Absent for older exports, where the post-generation wait stays
-    unknown.
+    Written by ``SessionShard._build_sample`` into the trajectory trace's
+    ``events`` mapping, the same place the finalize timestamps live. Absent for
+    older exports, where the post-generation wait stays unknown.
     """
 
     trace = trajectory.get("agentic_trace")
     if not isinstance(trace, dict):
         return None
-    value = trace.get("generation_complete_weight_version")
+    events = trace.get("events")
+    if not isinstance(events, dict):
+        return None
+    value = events.get("generation_complete_weight_version")
     return value if isinstance(value, str) else None
 
 

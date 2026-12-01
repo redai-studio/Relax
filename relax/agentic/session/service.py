@@ -3421,6 +3421,7 @@ class AgenticSessionShard:
                     metadata=unit_metadata,
                     mutate_node=False,
                     finalize_events=finalize_events,
+                    completion_version=completion_version,
                 )
                 sample.sample_export_id = self._trajectory_recorder.next_sample_export_id()
                 sample.agentic_group_id = session.group.group_id
@@ -3434,6 +3435,7 @@ class AgenticSessionShard:
                 metadata=metadata,
                 mutate_node=True,
                 finalize_events=finalize_events,
+                completion_version=completion_version,
             )
             sample.sample_export_id = self._trajectory_recorder.next_sample_export_id()
             sample.agentic_group_id = session.group.group_id
