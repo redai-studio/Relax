@@ -14,14 +14,18 @@ import hashlib
 import os
 import re
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Protocol
 
 import torch
 
-from relax.engine.sft.dataset.chat_template_patch import TemplatePatchResult, apply_chat_template_patchers
+from relax.engine.sft.dataset.chat_template_patch import (
+    TemplatePatcher,
+    TemplatePatchResult,
+    apply_chat_template_patchers,
+)
 from relax.engine.sft.dataset.deepseek_chat_template_patch import (
     _EMBEDDED_THINK_INDICES_KEY,
     split_embedded_thinking,
@@ -1265,11 +1269,12 @@ def _merge_per_sample_kwargs(sample: CanonicalSample, apply_chat_template_kwargs
     return {**(apply_chat_template_kwargs or {}), **(per_sample or {})}
 
 
-def _resolve_sft_template_kwargs(
+def resolve_sft_template_kwargs(
     sample: CanonicalSample,
     *,
     tokenizer,
     apply_chat_template_kwargs: dict | None,
+    patchers: Sequence[TemplatePatcher] = _CHAT_TEMPLATE_PATCHERS,
 ) -> TemplatePatchResult:
     """Merge template kwargs and apply the unique matching model adapter."""
     merged = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
@@ -1278,7 +1283,7 @@ def _resolve_sft_template_kwargs(
         sample,
         effective_template,
         merged,
-        patchers=_CHAT_TEMPLATE_PATCHERS,
+        patchers=patchers,
     )
 
 
@@ -1346,7 +1351,7 @@ def render_text_chat_batch(
             )
         ):
             continue
-        result = _resolve_sft_template_kwargs(
+        result = resolve_sft_template_kwargs(
             sample, tokenizer=tokenizer, apply_chat_template_kwargs=apply_chat_template_kwargs
         )
         if (
@@ -1460,7 +1465,7 @@ def render_with_loss_mask(
         )
         ids, mask = encode_kimi_k3_sft(tokenizer, request)
         return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long)
-    patch_result = _resolve_sft_template_kwargs(
+    patch_result = resolve_sft_template_kwargs(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
@@ -1539,7 +1544,7 @@ def render_to_text(
         return tokenizer.apply_chat_template(
             request["messages"], tools=request["tools"], tokenize=False, **request["kwargs"]
         )
-    patch_result = _resolve_sft_template_kwargs(
+    patch_result = resolve_sft_template_kwargs(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
