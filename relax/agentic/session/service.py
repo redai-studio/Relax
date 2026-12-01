@@ -109,6 +109,10 @@ _AGENTIC_SHARD_ALLOCATOR_ENV = {
 # value permits more live Python coroutines and memory pressure.
 _AGENTIC_SHARD_MAX_CONCURRENCY = 4096
 _SESSION_CLOSE_TIMEOUT_S = 2.0
+# The completion-version status query is audit metadata on the finalize path:
+# bound it so a queued or slow RPC cannot delay the normal export. Past the
+# bound the version exports as unknown, same as an RPC failure.
+_COMPLETION_VERSION_TIMEOUT_S = 2.0
 _AGENT_CLEANUP_TIMEOUT_S = 150.0
 # Bound startup even while the active-time budget is not running yet. This is
 # per Session execution, and ends when its first usable IR is registered.
@@ -3353,12 +3357,24 @@ class AgenticSessionShard:
         finalization is not attributed to the wait. Unknown (``None``) rather
         than guessed when the runtime cannot report it: the audit then reports
         the post-generation wait as unknown instead of inflating it.
+
+        The version only feeds trajectory auditing, so with observability off
+        the query would be a pure extra RPC: skip it. With observability on,
+        the wait stays bounded by ``_COMPLETION_VERSION_TIMEOUT_S`` — a queued
+        or slow status reply must not delay the normal export.
         """
 
-        if self._lora_runtime is None:
+        if self._lora_runtime is None or not self._trajectory_recorder.enabled:
             return None
         try:
-            status = await self._lora_runtime.status.remote()
+            status = await asyncio.wait_for(self._lora_runtime.status.remote(), timeout=_COMPLETION_VERSION_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "agentic_obs: completion weight version timed out after %ss for session_id=%s",
+                _COMPLETION_VERSION_TIMEOUT_S,
+                session.session_id,
+            )
+            return None
         except Exception as error:  # noqa: BLE001 - observability must not fail finalization
             logger.warning(
                 "agentic_obs: completion weight version unavailable for session_id=%s: %s: %s",

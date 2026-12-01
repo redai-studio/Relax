@@ -5,14 +5,17 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 
+from relax.agentic.observability import ShardTrajectoryRecorder
 from relax.agentic.pipeline.runtime import BackendGenerateResult
+from relax.agentic.session import service as service_module
 from relax.agentic.session.service import (
     AgenticSessionShard,
     GroupOwnership,
@@ -143,6 +146,56 @@ def _committed(shard, session, ir):
     return session.forest.nodes_by_hash[leaf], session.forest.build_sample(
         leaf_state_hash=leaf, tokenizer=_FakeTokenizer()
     )
+
+
+def _completion_version_shard():
+    """Shard with just the fields `_completion_weight_version` reads."""
+    shard = _shard_new()
+    cell = _SessionResultCell()
+    group = ResidentGroup(rollout_mode="train", group_id="g1", result_cells={}, sessions=[])
+    session = _SessionRecord(group=group, session_id="s1", session_sampling_params={}, result_cell=cell)
+    group.sessions.append(session)
+    group.result_cells[session.session_id] = cell
+    return shard, session
+
+
+async def test_completion_weight_version_skips_rpc_when_observability_off():
+    # The completion version only feeds trajectory auditing; with dumping off
+    # the query would be a pure extra RPC on the finalize path.
+    shard, session = _completion_version_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    assert not shard._trajectory_recorder.enabled
+    shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=AsyncMock()))
+    assert await shard._completion_weight_version(session) is None
+    shard._lora_runtime.status.remote.assert_not_awaited()
+
+
+async def test_completion_weight_version_returns_none_on_hung_rpc(monkeypatch):
+    # A queued or slow status reply must not delay the normal export: past the
+    # bound the version exports as unknown, same as an RPC failure.
+    monkeypatch.setattr(service_module, "_COMPLETION_VERSION_TIMEOUT_S", 0.05)
+    shard, session = _completion_version_shard()
+    shard._trajectory_recorder = SimpleNamespace(enabled=True)  # Only the gate is exercised here.
+    hung = asyncio.get_running_loop().create_future()
+    # status.remote() is sync in Ray and returns an awaitable ObjectRef.
+    shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=Mock(return_value=hung)))
+    started = time.monotonic()
+    assert await shard._completion_weight_version(session) is None
+    assert time.monotonic() - started < 1.0
+    shard._lora_runtime.status.remote.assert_called_once()
+
+
+async def test_completion_weight_version_reports_default_version(tmp_path):
+    # The runtime reports ints; the audit contract stores string versions.
+    shard, session = _completion_version_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(
+        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
+    )
+    assert shard._trajectory_recorder.enabled
+    shard._lora_runtime = SimpleNamespace(
+        status=SimpleNamespace(remote=AsyncMock(return_value={"default_version": 3}))
+    )
+    assert await shard._completion_weight_version(session) == "3"
 
 
 async def test_apply_generate_result_records_span_per_attempt():
