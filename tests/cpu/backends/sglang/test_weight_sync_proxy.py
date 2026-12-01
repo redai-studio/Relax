@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from relax.backends.sglang.weight_sync_proxy import WeightSyncProxy
+from relax.distributed.checkpoint_service.backends import device_direct
 
 
 pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
@@ -1077,8 +1078,6 @@ def test_cuda_frame_custom_rebuilder_delegates_before_sharing_storage(monkeypatc
 
 def test_borrowed_dcs_control_checks_generation_before_http_and_preserves_failures(monkeypatch, sglang_engine_module):
     import requests
-
-    from relax.distributed.checkpoint_service.backends import device_direct
 
     engine = sglang_engine_module.SGLangEngine(SimpleNamespace(rollout_num_gpus_per_engine=2), rank=3)
     engine.node_rank, engine.server_host, engine.server_port = 0, "host", 1234
