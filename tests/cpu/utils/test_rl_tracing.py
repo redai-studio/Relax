@@ -1965,6 +1965,7 @@ def test_role_startup_across_threads_and_replacement_processes(run):
 import json, os, sys
 from argparse import Namespace
 from relax.utils.rl_service_trace import trace_replica_init
+from relax.utils.rl_tracing import stage
 
 class Replica:
     @trace_replica_init
@@ -1975,6 +1976,8 @@ class Replica:
             raise RuntimeError("constructor failed")
 
 Replica(Namespace(**json.loads(sys.argv[1])))
+with stage(None, "replica.after_init"):
+    pass
 """
     for mode, code in (("kill", 9), ("raise", 1), ("ready", 0)):
         result = subprocess.run([sys.executable, "-c", program, json.dumps(vars(bound)), mode], capture_output=True)
@@ -1999,8 +2002,11 @@ Replica(Namespace(**json.loads(sys.argv[1])))
     assert all(attrs(s)["rl.process.group"] == "actor" for s in inits)
     assert all(attrs(s)["rl.service.deployment.id"] == start["spanId"] for s in inits)
     assert all(s["links"][0]["spanId"] == start["spanId"] for s in inits)
+    (after_init,) = [s for s in records if s["name"] == "replica.after_init"]
+    assert attrs(after_init)["rl.process.role"] == "actor_service"
+    assert attrs(after_init)["rl.process.group"] == "actor"
     assert all("rl.step.id" not in attrs(s) for s in records if s is not train)
-    assert all(attrs(s)["rl.level"] == "1" for s in records if s is not train)
+    assert all(attrs(s)["rl.level"] == "1" for s in records if s is not train and s is not after_init)
     assert not hasattr(args, "_rl_service_deployment")
 
 

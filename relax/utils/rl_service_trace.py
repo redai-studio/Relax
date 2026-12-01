@@ -13,7 +13,7 @@ from functools import wraps
 from inspect import signature
 from typing import Any
 
-from relax.utils.rl_tracing import Stage, current_stage, enabled, stage
+from relax.utils.rl_tracing import Stage, current_stage, enabled, set_process_role, stage
 
 
 def current() -> Stage | None:
@@ -105,6 +105,7 @@ def trace_replica_init(function: Callable) -> Callable:
         if not deployment or not enabled(config):
             return function(self, *args, **kwargs)
         role, origin = deployment["role"], deployment["origin"]
+        set_process_role(f"{role}_service", group=str(role))
         attrs = {"rl.service.role": role, "rl.service.deployment.id": origin["span_id"]}
         options = {"attributes": attrs, "role": f"{role}_service", "group": str(role), "inherit_step": False}
         # Serve may invoke the same bound constructor again after the driver call has ended.
