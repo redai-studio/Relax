@@ -9,11 +9,11 @@ from pathlib import Path
 
 def test_vision_recipe_only_requests_qat_when_enabled(tmp_path: Path) -> None:
     recipe = Path(__file__).resolve().parents[3] / (
-        "examples/models/deepseek-v4.1/scripts/run-deepseek-v4.1-flash-1017-vision-sft.sh"
+        "examples/models/deepseek-v4.1/scripts/run-deepseek-v4.1-flash-1017-vision-sft-128xh800.sh"
     )
     (tmp_path / "config.json").write_text(
         json.dumps(
-            {"model_type": "deepseek_v41", "vision_config": {"depth": 1}, "text_config": {"num_hidden_layers": 4}}
+            {"model_type": "deepseek_v41", "vision_config": {"depth": 1}, "text_config": {"num_hidden_layers": 40}}
         )
     )
     env = {
