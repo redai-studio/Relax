@@ -31,6 +31,7 @@ def backends(monkeypatch):
         backend = object.__new__(device_direct.DeviceDirectBackend)
         backend.args = SimpleNamespace(num_experts=0, rollout_http_timeout=10)
         backend.weight_version = 0
+        backend.weight_sync_attempts = 0
         backend.quantization_config = None
         backend._weights_getter = None
         backend._rollout_bucket_splitter = None
