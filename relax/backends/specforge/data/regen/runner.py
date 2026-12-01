@@ -13,10 +13,10 @@ from pathlib import Path
 
 import httpx
 
-from examples.specforge.regen.adapter import ModelAdapter, RejectedCompletion
-from examples.specforge.regen.async_state import AsyncRunState
-from examples.specforge.regen.config import GenerationConfig
-from examples.specforge.regen.managed import GenerationServerError, ManagedGeneration, ServerConfig
+from relax.backends.specforge.data.regen.adapter import ModelAdapter, RejectedCompletion
+from relax.backends.specforge.data.regen.async_state import AsyncRunState
+from relax.backends.specforge.data.regen.config import GenerationConfig
+from relax.backends.specforge.data.regen.managed import GenerationServerError, ManagedGeneration, ServerConfig
 from relax.utils.logging_utils import get_logger
 
 

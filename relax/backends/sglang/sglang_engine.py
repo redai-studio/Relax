@@ -385,6 +385,10 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int | None,
             "run_scheduler_process_func": run_reference_scheduler,
             "run_detokenizer_process_func": run_reference_detokenizer,
         }
+    elif os.environ.get("RELAX_SPECFORGE_OFFLINE_CAPTURE") == "1":
+        from relax.backends.specforge.data.capture.patch import run_scheduler_process_with_capture
+
+        launch_kwargs["run_scheduler_process_func"] = run_scheduler_process_with_capture
     elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
         launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
     if Envs.RELAX_MODEL_LOADING_TIMEOUT_S > 0:

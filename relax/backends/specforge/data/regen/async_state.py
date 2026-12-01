@@ -11,8 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TypeVar
 
-from examples.specforge.regen.config import GenerationConfig
-from examples.specforge.regen.state import RunState
+from relax.backends.specforge.data.regen.config import GenerationConfig
+from relax.backends.specforge.data.regen.state import RunState
 from relax.utils.logging_utils import get_logger
 
 

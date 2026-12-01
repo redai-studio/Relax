@@ -333,7 +333,7 @@ class HFJinjaRenderer:
         )
         text = render_to_text(sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.template_kwargs)
         if HAS_GENERATION_MARKER(effective):
-            from examples.specforge.common.jinja_supervision import generation_spans
+            from relax.backends.specforge.data.jinja_supervision import generation_spans
             from relax.engine.sft.dataset.chat_template import (
                 _EMBEDDED_THINK_INDICES_KEY,
                 _prepare_chat_messages,

@@ -7,8 +7,8 @@ from __future__ import annotations
 import copy
 from collections.abc import Iterator
 
-from examples.specforge.common.corpus import validate_canonical_row
-from examples.specforge.regen.config import GenerationConfig, fingerprint
+from relax.backends.specforge.data.corpus import validate_canonical_row
+from relax.backends.specforge.data.regen.config import GenerationConfig, fingerprint
 
 
 def source_identity(row: dict) -> str:

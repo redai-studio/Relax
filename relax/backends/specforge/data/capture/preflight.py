@@ -11,8 +11,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from examples.specforge.common.corpus import iter_rows, validate_canonical_row
-from examples.specforge.common.rendering import RenderedSample, tokenize_rendered
+from relax.backends.specforge.data.corpus import iter_rows, validate_canonical_row
+from relax.backends.specforge.data.rendering import RenderedSample, tokenize_rendered
 
 
 def render_corpus(

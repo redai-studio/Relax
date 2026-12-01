@@ -13,9 +13,8 @@ from typing import Any
 import ray
 from ray.util.placement_group import placement_group, placement_group_table, remove_placement_group
 
-from examples.specforge.regen.config import GenerationConfig
-from examples.specforge.regen.managed import GenerationServerError, ServerConfig
 from relax.backends.sglang.sglang_engine import SGLangEngine
+from relax.backends.specforge.schema import GenerationServerError, ServerConfig
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from relax.utils.logging_utils import get_logger
@@ -24,15 +23,26 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 
-class RegenManager(MultiEngineManager):
+class TargetEnginePool(MultiEngineManager):
     """Driver-owned manager; only the engine slots are Ray actors."""
 
     def __init__(
-        self, generation: GenerationConfig, config: ServerConfig, concurrency: int, cancel: threading.Event
+        self,
+        model_path: str,
+        seed: int,
+        config: ServerConfig,
+        concurrency: int,
+        cancel: threading.Event,
+        *,
+        overrides: dict,
+        env_vars: dict[str, str] | None = None,
     ) -> None:
         self.config, self.cancel = config, cancel
         self.pg = None
-        self.pgs: list[Any] = []
+        self.env_vars = env_vars or {}
+        self.bundle = {"CPU": 1, "GPU": config.tp_size // config.nnodes}
+        if node_group := getattr(config, "node_group", None):
+            self.bundle.update({f"{node_group}_cpu": 1, f"{node_group}_gpu": self.bundle["GPU"]})
         self.urls: list[str] = []
         self._cleanup_errors: list[Exception] = []
         if concurrency < config.num_replicas:
@@ -45,8 +55,8 @@ class RegenManager(MultiEngineManager):
         # Construct an inference namespace instead of inheriting policy/teacher
         # defaults (dummy weights, LoRA, offload, routing replay or speculation).
         args = Namespace(
-            hf_checkpoint=generation.target_model_path,
-            seed=generation.seed,
+            hf_checkpoint=model_path,
+            seed=seed,
             num_gpus_per_node=self.local_gpus,
             rollout_num_gpus_per_engine=config.tp_size,
             sglang_pp_size=1,
@@ -64,18 +74,12 @@ class RegenManager(MultiEngineManager):
             "dtype": "auto",
             "base_gpu_id": 0,
             "api_key": self._api_key,
-            "context_length": generation.max_length,
             "allow_auto_truncate": False,
             "max_running_requests": (concurrency + config.num_replicas - 1) // config.num_replicas,
             "mem_fraction_static": config.mem_fraction_static,
             "chunked_prefill_size": config.chunked_prefill_size,
-            "moe_runner_backend": (
-                config.moe_runner_backend
-                if config.moe_runner_backend is not None
-                else "marlin"
-                if generation.profile == "deepseek-v4-dspark"
-                else "auto"
-            ),
+            "moe_runner_backend": config.moe_runner_backend or "auto",
+            **overrides,
         }
         super().__init__(
             args,
@@ -83,7 +87,7 @@ class RegenManager(MultiEngineManager):
             nodes_per_engine=config.nnodes,
             engine_actor_cls=SGLangEngine,
             skip_init=True,
-            log_prefix="[SpecForge regen]",
+            log_prefix="[SpecForge target]",
             engine_shutdown_timeout=config.shutdown_timeout + 10,
         )
 
@@ -105,33 +109,35 @@ class RegenManager(MultiEngineManager):
         return ray.get(handles, timeout=0)
 
     def start(self) -> str:
-        if ray.is_initialized():
-            raise GenerationServerError("regen requires its own Ray connection; invoke it in a separate process")
+        attached = self.config.ray_address == "attached"
+        if ray.is_initialized() != attached:
+            raise GenerationServerError(
+                "target pool requires its own Ray connection or an initialized driver with ray_address=attached"
+            )
         self._deadline = time.monotonic() + self.config.startup_timeout
-        self._owns_ray = True
+        self._owns_ray = not attached
         try:
             self._check_startup(self._deadline)
-            ray.init(address=self.config.ray_address)
+            if self._owns_ray:
+                ray.init(address=self.config.ray_address)
             self._check_startup(self._deadline)
-            assignments = self._plan_capacity()
-            for assignment in assignments:
-                bundles = [{"CPU": 1, "GPU": self.local_gpus} for _ in range(self.config.nnodes)]
-                # Pin each bundle for multi-node replica pools. Otherwise Ray can
-                # pack early groups onto the same nodes and strand the final PG.
-                if self.config.nnodes > 1 and self.config.num_replicas > 1:
-                    for bundle, node in zip(bundles, assignment, strict=True):
+            # Reserve the whole phase atomically, so concurrent jobs cannot each
+            # claim half the replicas while waiting for the other's GPUs.
+            bundles = []
+            for assignment in self._plan_capacity():
+                for node in assignment:
+                    bundle = self.bundle.copy()
+                    if self.config.nnodes > 1 and self.config.num_replicas > 1:
                         key = f"node:{node['NodeManagerAddress']}"
                         if key not in node["Resources"]:
                             raise GenerationServerError(f"Ray node lacks its placement resource {key}")
                         bundle[key] = 0.001
-                self.pgs.append(
-                    placement_group(
-                        bundles,
-                        strategy="STRICT_SPREAD" if self.config.nnodes > 1 else "STRICT_PACK",
-                    )
-                )
-            self.pg = self.pgs[0]  # Preserve the single-engine inspection attribute.
-            self._wait([pg.ready() for pg in self.pgs])
+                    bundles.append(bundle)
+            strategy = "PACK"
+            if self.config.num_replicas == 1:
+                strategy = "STRICT_SPREAD" if self.config.nnodes > 1 else "STRICT_PACK"
+            self.pg = placement_group(bundles, strategy=strategy)
+            self._wait([self.pg.ready()])
             self._init_engines(list(range(len(self.all_engines))))
             self.urls = self._wait([engine.get_url.remote() for engine in self.engines])
             logger.info(
@@ -148,15 +154,14 @@ class RegenManager(MultiEngineManager):
 
     def _resolve_placement(self, rank: int) -> tuple[tuple, bool, int]:
         self._check_startup(self._deadline)
-        replica, node_rank = divmod(rank, self.config.nnodes)
-        return (self.pgs[replica], list(range(self.config.nnodes)), [0] * self.config.nnodes), False, node_rank
+        return (self.pg, [rank], [0]), False, 0
 
     def _plan_capacity(self) -> list[list[dict]]:
         # Check total topology, not a transient available_resources snapshot.
         # PG readiness remains the authority for resources occupied by other jobs.
         live_nodes = [node for node in ray.nodes() if node.get("Alive")]
         capacities = [
-            min(int(node["Resources"].get("GPU", 0)) // self.local_gpus, int(node["Resources"].get("CPU", 0)))
+            min(int(node["Resources"].get(key, 0)) // count for key, count in self.bundle.items())
             for node in live_nodes
         ]
         replicas, nodes = self.config.num_replicas, self.config.nnodes
@@ -184,6 +189,9 @@ class RegenManager(MultiEngineManager):
             "RELAX_OPTIMIZE_ROUTING_REPLAY": "0",
             "RELAX_OPD_PREEXPANDED_PATCH": "0",
             "RELAX_OPD_PER_POS_TOKEN_IDS": "0",
+            "RELAX_REPLAY_REFERENCES": "0",
+            "RELAX_SPECFORGE_OFFLINE_CAPTURE": "0",
+            **self.env_vars,
         }
 
     def _build_engine_ctor_kwargs(self, rank: int) -> dict:
@@ -284,32 +292,17 @@ class RegenManager(MultiEngineManager):
         try:
             self.shutdown()
         finally:
-            groups, self.pgs = self.pgs, []
-            self.pg = None
+            pg, self.pg = self.pg, None
             try:
-                pending = []
-                for pg in groups:
-                    try:
-                        remove_placement_group(pg)
-                        pending.append(pg)
-                    except Exception as error:
-                        self._cleanup_errors.append(error)
-                deadline = time.monotonic() + 10
-                while pending:
-                    remaining = []
-                    for pg in pending:
-                        try:
-                            if placement_group_table(pg).get("state") != "REMOVED":
-                                remaining.append(pg)
-                        except Exception as error:
-                            self._cleanup_errors.append(error)
-                    if not remaining:
-                        break
-                    if time.monotonic() >= deadline:
-                        self._cleanup_errors.append(TimeoutError("Timed out releasing target placement groups"))
-                        break
-                    pending = remaining
-                    time.sleep(0.1)
+                if pg is not None:
+                    remove_placement_group(pg)
+                    deadline = time.monotonic() + 10
+                    while placement_group_table(pg).get("state") != "REMOVED":
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Timed out releasing target placement groups")
+                        time.sleep(0.1)
+            except Exception as error:
+                self._cleanup_errors.append(error)
             finally:
                 if self._owns_ray:
                     self._owns_ray = False

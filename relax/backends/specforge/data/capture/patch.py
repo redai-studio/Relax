@@ -110,7 +110,7 @@ def install() -> None:
         return original_outer_forward(self, *args, **kwargs)
 
     def patched_inner_forward(self, input_ids, positions, forward_batch, *args, **kwargs):
-        from examples.specforge.capture.config import DSV4_MAX_PREFILL_TOKENS
+        from relax.backends.specforge.data.capture.config import DSV4_MAX_PREFILL_TOKENS
 
         if forward_batch.forward_mode.is_extend() and input_ids.numel() > DSV4_MAX_PREFILL_TOKENS:
             raise RuntimeError("DSv4 capture forward exceeds 65535 query tokens; check capture server budgets")
@@ -118,7 +118,7 @@ def install() -> None:
         try:
             _maybe_stash(result, forward_batch, output_dir, len(layer_ids), layer_ids=layer_ids)
         except Exception as e:  # capture must never break the forward pass
-            from examples.specforge.capture import chunks as capture_chunks
+            from relax.backends.specforge.data.capture import chunks as capture_chunks
 
             for rid in getattr(forward_batch, "rids", None) or []:
                 if rid.startswith(capture_chunks.RID_PREFIX):
@@ -158,10 +158,10 @@ def _maybe_stash(
     if len(aux_list) != num_layers:
         raise RuntimeError(f"expected {num_layers} captured aux layers, got {len(aux_list)}")
 
-    from examples.specforge.capture.batching import extend_lengths, slice_batch
+    from relax.backends.specforge.data.capture.batching import extend_lengths, slice_batch
 
     seq_lens, prefix_lens, total_seq_lens = extend_lengths(forward_batch)
-    from examples.specforge.capture import chunks as capture_chunks
+    from relax.backends.specforge.data.capture import chunks as capture_chunks
 
     rids = getattr(forward_batch, "rids", None)
     if rids and any(rid.startswith(capture_chunks.RID_PREFIX) for rid in rids):
@@ -210,6 +210,9 @@ def _maybe_stash(
             offset = end
         if all(rid.startswith(capture_chunks.RID_PREFIX) for rid in rids):
             return
+    # A driver-managed offline target also receives SGLang health probes.
+    if os.environ.get("RELAX_SPECFORGE_OFFLINE_CAPTURE") == "1":
+        return
     aux = torch.cat([t.to(torch.bfloat16) for t in aux_list], dim=-1)
     last_hidden = hidden_states.to(torch.bfloat16)
     usable, skipped = slice_batch(
@@ -267,7 +270,7 @@ def run_scheduler_process_with_capture(*args, **kwargs):
     """
     model_type = os.environ.get("RELAX_SPECFORGE_CAPTURE_MODEL_TYPE", "deepseek_v4")
     if model_type in ("qwen3_5", "qwen3_5_moe"):
-        from examples.specforge.capture.dflash_patch import install as install_dflash
+        from relax.backends.specforge.data.capture.dflash_patch import install as install_dflash
 
         install_dflash(model_type)
     elif model_type == "deepseek_v4":

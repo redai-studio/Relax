@@ -216,6 +216,14 @@ def main(args):
             init_tracking(args)
             maybe_pin_baseline_to_stable(args)
 
+        workflow = getattr(args, "specforge_workflow", None)
+        if is_draft_only(args) and workflow and workflow.get("data_preparation") is not None:
+            from relax.backends.specforge.data_pipeline import prepare_features
+
+            _run_recorder.set_phase("data_preparation")
+            group = os.environ.get("RELAX_INITIAL_NODE_GROUP") if args.enable_affinity else None
+            prepare_features(workflow, node_group=group)
+
         # Keep the owner reachable even if initialization fails after creating
         # a teacher, router, or some of the training services.
         _ctrl = Controller.__new__(Controller)

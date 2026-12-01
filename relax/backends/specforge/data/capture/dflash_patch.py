@@ -6,8 +6,8 @@ hooks."""
 import os
 from typing import Any
 
-from examples.specforge.capture import chunks as capture_chunks
-from examples.specforge.capture.patch import _capture_dir, _layer_ids, _maybe_stash
+from relax.backends.specforge.data.capture import chunks as capture_chunks
+from relax.backends.specforge.data.capture.patch import _capture_dir, _layer_ids, _maybe_stash
 from relax.utils.logging_utils import get_logger
 
 

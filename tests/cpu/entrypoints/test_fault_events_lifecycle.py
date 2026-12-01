@@ -404,3 +404,32 @@ def test_fault_event_cli_rejects_invalid_ports(fault_parser, port):
     with pytest.raises(SystemExit) as exc:
         fault_parser.parse_args(["--fault-events-port", port])
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("capture_fails", [False, True])
+def test_draft_data_phase_runs_after_ray_before_training_placement(train_loader, monkeypatch, capture_fails):
+    from relax.backends.specforge import data_pipeline
+
+    module, events, _ = train_loader()
+
+    def prepare(workflow, *, node_group):
+        assert module.ray.is_initialized()
+        events.append("capture")
+        if capture_fails:
+            raise RuntimeError("could not publish features")
+
+    monkeypatch.setattr(data_pipeline, "prepare_features", prepare)
+    args = SimpleNamespace(
+        fault_events_enabled=False,
+        resource={"draft": [1, 1]},
+        enable_affinity=False,
+        specforge_workflow={"data_preparation": {}},
+    )
+    with pytest.raises(SystemExit) as exc:
+        module.main(args)
+    assert exc.value.code == int(capture_fails)
+    assert events.index("ray_init") < events.index("capture") < events.index("ray_shutdown")
+    if capture_fails:
+        assert "controller_init" not in events
+    else:
+        assert events.index("capture") < events.index("controller_init") < events.index("training_loop")

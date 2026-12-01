@@ -14,9 +14,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from examples.specforge.common.corpus import iter_rows
-from examples.specforge.regen.config import GenerationConfig, fingerprint, serialize
-from examples.specforge.regen.events import generation_events, source_identity
+from relax.backends.specforge.data.corpus import iter_rows
+from relax.backends.specforge.data.regen.config import GenerationConfig, fingerprint, serialize
+from relax.backends.specforge.data.regen.events import generation_events, source_identity
 
 
 OUTPUT_LAYOUT_VERSION = 3

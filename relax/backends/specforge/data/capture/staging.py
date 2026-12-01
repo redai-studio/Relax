@@ -3,13 +3,12 @@
 """Driver-side reader for the rid-keyed capture staging directory.
 
 The scheduler process writes `{rid}.pt` (captured) or `{rid}.skipped` (chunked,
-so unusable) — see `examples/specforge/capture/patch.py`. This module is the
+so unusable) — see the sibling `patch.py`. This module is the
 other half: it waits for one of the two to appear for each rid of a batch, then
 assembles SpecForge's four-tensor record by pairing the captured hidden states
 with the `input_ids` / `loss_mask` the driver computed client-side.
 
-Shared by both drivers (offline `capture/client.py`, online
-`online/capture_pass.py`) so the staging contract has one implementation.
+The offline client also uses `assemble_record` for chunk-based capture.
 
 Why polling a directory rather than a queue or a return value: the scheduler runs
 in a separate OS process that Relax does not own the entry point of, and the
@@ -27,7 +26,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
-from examples.specforge.capture.patch import capture_path, skipped_path
+from relax.backends.specforge.data.capture.patch import capture_path, skipped_path
 from relax.utils.logging_utils import get_logger
 
 

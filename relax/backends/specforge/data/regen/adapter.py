@@ -10,15 +10,15 @@ import json
 from pathlib import Path
 from typing import Any
 
-from examples.specforge.common.corpus import validate_canonical_row
-from examples.specforge.common.rendering import (
+from relax.backends.specforge.data.corpus import validate_canonical_row
+from relax.backends.specforge.data.regen.config import GenerationConfig, fingerprint
+from relax.backends.specforge.data.rendering import (
     DeepSeekV4Encoder,
     HFJinjaRenderer,
     RenderedSample,
     _prepare_capture_row,
     tokenize_rendered,
 )
-from examples.specforge.regen.config import GenerationConfig, fingerprint
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 
 

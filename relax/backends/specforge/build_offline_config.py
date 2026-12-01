@@ -3,6 +3,7 @@
 """Build the offline training configuration from the script's CLI groups."""
 
 import argparse
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -109,9 +110,10 @@ def add_dspark_arguments(
     parser.add_argument("--draft-checkpoint")
     parser.add_argument("--main-proj-init", required=True)
     _add_shared_argument(parser, "--seed", type=int, required=True)
+    parser.add_argument("--specforge-data-plan", help="JSON file with data_preparation and optional capture settings")
     parser.add_argument("--hidden-states-path", required=True)
     parser.add_argument("--is-preformatted", action=argparse.BooleanOptionalAction)
-    parser.add_argument("--max-length", type=int, required=True)
+    parser.add_argument("--max-length", type=int)
     parser.add_argument("--chat-template", required=True)
     _add_shared_argument(parser, "--num-epoch", "--num-epochs", type=int, required=True)
     parser.add_argument(
@@ -138,7 +140,7 @@ def add_dspark_arguments(
     parser.add_argument("--dspark-l1-loss-alpha", type=float, required=True)
     parser.add_argument("--dspark-confidence-head-alpha", type=float, required=True)
     parser.add_argument("--aux-layer-ids", nargs="+", type=int, required=True)
-    parser.add_argument("--context-length", type=int, required=True)
+    parser.add_argument("--context-length", type=int)
     parser.add_argument("--export-format", choices=("hf", "sglang", "official_bundle"))
     if algorithm == "dflash":
         defaults = {
@@ -197,6 +199,15 @@ def build_dspark_config_from_args(
             section, field = destination.split(".")
             config.setdefault(section, {})[field] = value
 
+    if getattr(args, "specforge_data_plan", None):
+        plan = json.loads((path_base_dir / args.specforge_data_plan).read_text())
+        if not isinstance(plan, dict) or set(plan) - {"data_preparation", "capture"} or "data_preparation" not in plan:
+            raise ValueError("expected data_preparation and optional capture in --specforge-data-plan")
+        config["data_preparation"] = dict(plan["data_preparation"])
+        source = Path(config["data_preparation"]["source"]).expanduser()
+        config["data_preparation"]["source"] = str((path_base_dir / source).resolve())
+        config.setdefault("capture", {}).update(plan.get("capture", {}))
+
     if role_args is not None:
         total_gpus = role_args.resource["draft"][1]
         topology = config["topology"]
@@ -236,10 +247,8 @@ def build_dspark_config_from_args(
         )
 
     if algorithm == "dflash":
-        import json
-
         draft_config = load_draft_config(config["draft"]["config_path"])
-        config["capture"].setdefault("aux_layer_ids", draft_config["dflash_config"]["target_layer_ids"])
+        config.setdefault("capture", {}).setdefault("aux_layer_ids", draft_config["dflash_config"]["target_layer_ids"])
         with open(Path(config["target"]["model_path"]) / "config.json") as stream:
             model_type = json.load(stream).get("model_type")
         config["target"].setdefault(

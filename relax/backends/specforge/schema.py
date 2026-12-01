@@ -14,8 +14,10 @@ The shipped backend consumes precomputed offline features.
 """
 
 import copy
+import math
 import os
 import re
+from dataclasses import dataclass
 from typing import Any, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
@@ -29,6 +31,61 @@ class StrictModel(BaseModel):
 # a copied-but-unedited config fails at validation instead of at rendezvous.
 _MASTER_ADDR_PLACEHOLDER = "REPLACE_WITH_NODE0_IP"
 _UNEXPANDED_PLACEHOLDER = re.compile(r"\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*")
+
+
+class GenerationServerError(RuntimeError):
+    """Infrastructure failure: leave unfinished events available for resume."""
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    tp_size: int
+    nnodes: int = 1
+    ray_address: str = "local"
+    startup_timeout: float = 1800
+    shutdown_timeout: float = 30
+    mem_fraction_static: float = 0.85
+    chunked_prefill_size: int = 4096
+    moe_runner_backend: str | None = None
+    num_replicas: int = 1
+
+    def __post_init__(self) -> None:
+        if self.tp_size < 1 or self.nnodes < 1 or self.tp_size % self.nnodes:
+            raise ValueError("tp_size must be positive and divisible by nnodes")
+        if not 1 <= self.num_replicas <= 3333:
+            raise ValueError("num_replicas must be between 1 and 3333 (bounded engine port range)")
+        if not self.ray_address.strip() or (self.ray_address == "local" and self.nnodes != 1):
+            raise ValueError("Multiple nodes require an explicit Ray cluster address")
+        if not all(math.isfinite(v) and v > 0 for v in (self.startup_timeout, self.shutdown_timeout)):
+            raise ValueError("Startup and shutdown timeouts must be finite and positive")
+        if not 0 < self.mem_fraction_static < 1 or self.chunked_prefill_size < 1:
+            raise ValueError("Invalid memory fraction or chunked prefill size")
+
+
+@dataclass(frozen=True)
+class DriverServerConfig(ServerConfig):
+    ray_address: Literal["attached"] = "attached"
+    node_group: str | None = None
+
+
+class RegenStage(StrictModel):
+    server: DriverServerConfig
+    sampling: dict[str, Any] = Field(default_factory=dict)
+    concurrency: int = Field(default=4, gt=0)
+    request_timeout: float = Field(default=600, gt=0)
+    max_attempts: int = Field(default=3, gt=0)
+    retry_errors: bool = False
+    encoding_path: str | None = None
+
+
+class DataPreparation(StrictModel):
+    """Canonical rows with regen, or already rendered rows when regen is omitted."""
+
+    source: str = Field(min_length=1)
+    target_revision: str | list[str | int | None] = Field(min_length=1)
+    regen: RegenStage | None = None
+    resume: bool = False
+    enable_thinking: bool | None = None
 
 
 class RunConfig(StrictModel):
@@ -134,7 +191,7 @@ class DataConfig(StrictModel):
     """Offline feature directory and the source corpus recorded for
     provenance."""
 
-    max_length: int
+    max_length: Optional[int] = Field(default=None, gt=0)
     chat_template: str
     train_data_path: Optional[str] = None
     hidden_states_path: Optional[str] = None
@@ -181,11 +238,17 @@ class CaptureConfig(StrictModel):
     """Capture settings recorded with the offline training recipe."""
 
     aux_layer_ids: List[int]
-    context_length: int
+    context_length: Optional[int] = Field(default=None, gt=0)
     server_urls: Optional[List[str]] = None
-    tp_size: int = 8
-    batch_size: int = 1
-    num_samples: Optional[int] = None
+    tp_size: int = Field(default=8, gt=0)
+    batch_size: int = Field(default=1, gt=0)
+    num_replicas: int = Field(default=1, ge=1, le=3333)
+    replica_limit: int | None = Field(default=None, ge=0)
+    prefill_tokens: int = Field(default=32768, gt=0)
+    startup_timeout: float = Field(default=1800, gt=0)
+    request_timeout: float = Field(default=1800, gt=0)
+    mem_fraction_static: float = Field(default=0.85, gt=0, lt=1)
+    num_samples: Optional[int] = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _validate_non_empty(self):
@@ -231,6 +294,7 @@ class SpecforgeWorkflowConfig(StrictModel):
     target: TargetConfig
     draft: DraftConfig
     data: DataConfig
+    data_preparation: DataPreparation | None = None
     training: TrainingConfig
     tracking: Optional[TrackingConfig] = None
     capture: CaptureConfig
@@ -324,6 +388,8 @@ class SpecforgeWorkflowConfig(StrictModel):
     def _validate_mode_data_source(self):
         if not self.data.hidden_states_path:
             raise ValueError("offline training requires data.hidden_states_path")
+        if self.data_preparation is None and (self.data.max_length is None or self.capture.context_length is None):
+            raise ValueError("precomputed features require data.max_length and capture.context_length")
         if self.capture.server_urls is not None:
             raise ValueError("capture.server_urls is online-only")
         return self

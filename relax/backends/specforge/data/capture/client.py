@@ -1,54 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Offline DSpark feature capture driver (v1 data path).
-
-Produces SpecForge's offline feature files — one `torch.save` dict per sample
-with exactly `input_ids` / `loss_mask` / `hidden_states` /
-`target_last_hidden_states`, laid out as
-`<output>/rows_<G>-<G+group>/data_<i>.ckpt` — which the SpecForge offline
-trainer consumes with no SGLang dependency at all.
-
-Split of responsibilities:
-
-- **client side (this file)**: renders normalized messages with the model Jinja
-  or DSv4 Python encoder, preserving tools and per-message learn flags. A CPU
-  preflight writes bounded, temporary text/loss_spans rows before any server
-  connection. Existing --preformatted corpora can also be consumed directly;
-- **scheduler side (`patch.py`)**: stashes the two hidden-state
-  tensors straight out of the model forward.
-
-Why not SpecForge's `scripts/prepare_hidden_states.py`: its capture backend
-forks SGLang's `ModelRunner` internals against 0.5.14, and upstream never ran
-that path for DeepSeek-V4 (all 10 DSv4 recipes use online capture). See
-`patch.py` for details.
-
-Requires a running `examples.specforge.capture.server` (the model deliberately
-outlives this client — see that module for why). Usage:
-
-    python -m examples.specforge.capture \\
-      --target-model-path <DSv4-Flash-0731 dir> \\
-      --data-path <sharegpt_train.jsonl> \\
-      --output-path <features dir> \\
-      --draft-model-config <deepseek-v4-flash-dspark-official.json> \\
-      --server-url http://127.0.0.1:31000 --max-length 131072 --num-samples 8
-
-Each full sample is submitted as one request. The dedicated capture server uses
-a separate `--prefill-tokens` budget (default 32768), so samples exceeding 65535
-tokens retain their context across multiple forwards. Only the union of every
-trainable span and its draft-model left context window is copied to the CPU and
-stored; disjoint ranges are compacted back into one record so the original
-sample's anchor pool is preserved. Preformatted rows are batch-tokenized in a
-bounded one-batch-lookahead pipeline, so target prefill starts without retaining
-the whole corpus in client memory. The client and server must use the same shared
-`--capture-dir`; the default client directory is the sibling
-`<output-path>_inflight`. The server must be restarted with the chunk-aware hook;
-an existing single-forward server cannot produce this format.
-
-One complete sample is assembled at a time; final `.ckpt` files are published
-atomically. Missing, overlapping or replayed chunks fail the attempt and its
-staging files are cleaned up. Rerunning creates fresh request identities and
-requires an output directory without existing feature files.
-"""
+"""Tokenize rendered rows, collect prefill chunks and publish offline feature records."""
 
 import argparse
 import asyncio
@@ -61,20 +13,22 @@ from typing import Dict, List, Optional
 
 import torch
 
-from examples.specforge.capture import chunks as capture_chunks
-from examples.specforge.capture import staging as capture_staging
-from examples.specforge.capture.config import (
-    DEFAULT_PREFILL_TOKENS,
+from relax.backends.specforge.data.capture import chunks as capture_chunks
+from relax.backends.specforge.data.capture import staging as capture_staging
+from relax.backends.specforge.data.capture.config import (
+    DEFAULT_PREFILL_TOKENS as DEFAULT_PREFILL_TOKENS,
+)
+from relax.backends.specforge.data.capture.config import (
+    DSV4_MAX_PREFILL_TOKENS as DSV4_MAX_PREFILL_TOKENS,
+)
+from relax.backends.specforge.data.capture.config import (
+    DSV4_PAGE_SIZE as DSV4_PAGE_SIZE,
+)
+from relax.backends.specforge.data.capture.config import (
     capture_engine_options,
     validate_capture_server,
 )
-from examples.specforge.capture.config import (
-    DSV4_MAX_PREFILL_TOKENS as DSV4_MAX_PREFILL_TOKENS,
-)
-from examples.specforge.capture.config import (
-    DSV4_PAGE_SIZE as DSV4_PAGE_SIZE,
-)
-from examples.specforge.common.rendering import project_loss_spans
+from relax.backends.specforge.data.rendering import project_loss_spans
 from relax.utils.logging_utils import get_logger
 
 
@@ -86,135 +40,7 @@ DEFAULT_DSPARK_SLIDING_WINDOW = 128
 DEFAULT_TOKENIZE_BATCH_SIZE = 8
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Capture DSpark offline features for DeepSeek-V4.")
-    parser.add_argument("--target-model-path", required=True)
-    parser.add_argument(
-        "--data-path",
-        required=True,
-        help="Canonical JSONL produced by prepare_data (or rendered rows with --preformatted)",
-    )
-    parser.add_argument(
-        "--preformatted",
-        action="store_true",
-        help="read existing {id, text, loss_spans, tokens} rows without rendering again",
-    )
-    parser.add_argument("--output-path", help="Feature output directory (required unless --validate-only)")
-    parser.add_argument("--draft-model-config", help="draft config JSON (source of target_layer_ids)")
-    parser.add_argument("--chat-template", help=argparse.SUPPRESS)
-    parser.add_argument("--renderer", choices=("hf-jinja", "deepseek-v4-encoding"), default="hf-jinja")
-    parser.add_argument("--encoding-path", help="DSv4 reference Python file; default: model/encoding/encoding_dsv4.py")
-    parser.add_argument("--thinking-mode", choices=("chat", "thinking"), default=None, help="DSv4 encoding mode")
-    parser.add_argument(
-        "--drop-thinking", action="store_true", help="DSv4 encoding: drop unsupervised history reasoning"
-    )
-    parser.add_argument(
-        "--reasoning-effort", choices=("low", "high", "max"), default=None, help="DSv4 encoding effort"
-    )
-    parser.add_argument("--template-kwargs", default="{}", help="JSON object passed to the model Jinja")
-    parser.add_argument(
-        "--validate-only", action="store_true", help="CPU rendering and loss-mask checks; no model server"
-    )
-    parser.add_argument("--rendered-output", help="Optional preformatted JSONL audit file produced during rendering")
-    parser.add_argument(
-        "--max-length",
-        type=int,
-        default=None,
-        help=(
-            "full request token limit; inferred from rendered data when omitted. Overlong samples fail without truncation"
-        ),
-    )
-    parser.add_argument("--num-samples", type=int, default=None)
-    parser.add_argument(
-        "--prefill-tokens",
-        type=int,
-        default=DEFAULT_PREFILL_TOKENS,
-        help="in-process forward token budget, independent of --max-length",
-    )
-    parser.add_argument(
-        "--batch-size",
-        type=int,
-        default=8,
-        help=(
-            "requests per prefill batch. Raise for throughput; each retained in-flight token holds "
-            "~32 KiB of captured features in the staging directory."
-        ),
-    )
-    parser.add_argument(
-        "--tokenize-batch-size",
-        type=int,
-        default=DEFAULT_TOKENIZE_BATCH_SIZE,
-        help=(
-            "texts per fast-tokenizer call. This is independent of the SGLang request batch and only bounds "
-            "the client's CPU tokenization working set"
-        ),
-    )
-    parser.add_argument("--file-group-size", type=int, default=2000)
-    parser.add_argument(
-        "--server-url",
-        default="http://127.0.0.1:31000",
-        help="capture server started by examples.specforge.capture.server",
-    )
-    parser.add_argument(
-        "--capture-dir",
-        default=None,
-        help="shared staging directory (default: sibling <output-path>_inflight); use the same path on server",
-    )
-    parser.add_argument("--request-timeout", type=float, default=1800.0)
-    parser.add_argument("--server-wait-timeout", type=float, default=3600.0)
-    parser.add_argument(
-        "--in-process",
-        action="store_true",
-        help=(
-            "build the SGLang engine in this process instead of calling a capture server. "
-            "Simpler for one-shot/small captures, but the model dies with the driver."
-        ),
-    )
-    parser.add_argument("--tp-size", type=int, default=8, help="only used with --in-process")
-    parser.add_argument("--mem-fraction-static", type=float, default=0.85, help="only used with --in-process")
-    args = parser.parse_args()
-    if not args.validate_only and (not args.output_path or not args.draft_model_config):
-        parser.error("capture requires --output-path and --draft-model-config (or use --validate-only)")
-    if args.chat_template is not None:
-        parser.error("--chat-template registry rendering was replaced by --renderer hf-jinja (model template)")
-    if args.encoding_path and args.renderer != "deepseek-v4-encoding":
-        parser.error("--encoding-path requires --renderer deepseek-v4-encoding")
-    if args.preformatted and (args.rendered_output or args.encoding_path or args.renderer != "hf-jinja"):
-        parser.error("--preformatted bypasses rendering; do not combine it with renderer options or --rendered-output")
-    if args.max_length is not None and args.max_length < 1:
-        parser.error("--max-length must be positive")
-    if args.num_samples is not None and args.num_samples < 1:
-        parser.error("--num-samples must be positive")
-    try:
-        args.template_kwargs = json.loads(args.template_kwargs)
-    except json.JSONDecodeError as error:
-        parser.error(f"invalid --template-kwargs: {error}")
-    if not isinstance(args.template_kwargs, dict):
-        parser.error("--template-kwargs must be a JSON object")
-    if args.renderer == "hf-jinja" and (args.thinking_mode or args.reasoning_effort or args.drop_thinking):
-        parser.error(
-            "encoding thinking options require --renderer deepseek-v4-encoding; use --template-kwargs for Jinja"
-        )
-    if args.preformatted and args.template_kwargs:
-        parser.error("--preformatted bypasses --template-kwargs")
-    if args.renderer == "deepseek-v4-encoding" and args.template_kwargs:
-        parser.error("--template-kwargs only applies to hf-jinja")
-    algorithm = (
-        "dflash"
-        if args.draft_model_config and load_draft_sliding_window(args.draft_model_config) is None
-        else "dspark"
-    )
-    capture_engine_options(args.max_length or 1, args.batch_size, args.prefill_tokens, algorithm=algorithm)
-    if args.file_group_size < 1:
-        parser.error("--file-group-size must be positive")
-    if args.tokenize_batch_size < 1:
-        parser.error("--tokenize-batch-size must be positive")
-    if args.request_timeout <= 0:
-        parser.error("--request-timeout must be positive")
-    return args
-
-
-def _wait_for_server(server_url: str, timeout: float = 3600.0) -> None:
+def _wait_for_server(server_url: str, timeout: float = 3600.0, http=None) -> None:
     """Block until the capture server answers /health_generate.
 
     The first request after startup can take many minutes on this cluster: the
@@ -228,7 +54,7 @@ def _wait_for_server(server_url: str, timeout: float = 3600.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            if requests.get(f"{server_url}/health_generate", timeout=30).status_code == 200:
+            if (http or requests).get(f"{server_url}/health_generate", timeout=30).status_code == 200:
                 logger.info(f"capture server ready at {server_url}")
                 return
         except requests.RequestException:
@@ -564,7 +390,7 @@ def _build_in_process_engine(args, inflight_dir: str, layer_ids: list):
     import sglang
     from sglang.srt.entrypoints.engine import Engine as SGLangEngineClass
 
-    from examples.specforge.capture.patch import (
+    from relax.backends.specforge.data.capture.patch import (
         ENV_LAYER_IDS,
         ENV_OUTPUT_DIR,
         run_scheduler_process_with_capture,
@@ -597,51 +423,20 @@ def _build_in_process_engine(args, inflight_dir: str, layer_ids: list):
     )
 
 
-def main() -> None:
-    args = parse_args()
+def capture_preformatted(args: argparse.Namespace, first_index: int, headers: dict[str, str]) -> None:
+    import requests
     from transformers import AutoTokenizer
 
-    from examples.specforge.capture.data import render_corpus, validate_preformatted
-    from examples.specforge.common.rendering import DeepSeekV4Encoder, HFJinjaRenderer
-
-    tokenizer = AutoTokenizer.from_pretrained(args.target_model_path, trust_remote_code=True)
-    if not tokenizer.is_fast:
-        raise ValueError("Capture supervision projection requires a fast tokenizer")
-    # This scope outlives capture's lookahead worker and cleans up on all exits.
-    with tempfile.TemporaryDirectory(prefix="specforge-render-") as staging:
-        if args.preformatted:
-            report = validate_preformatted(
-                args.data_path, tokenizer, limit=args.num_samples, max_length=args.max_length
-            )
-        else:
-            if args.renderer == "deepseek-v4-encoding":
-                path = args.encoding_path or str(Path(args.target_model_path) / "encoding" / "encoding_dsv4.py")
-                renderer = DeepSeekV4Encoder(
-                    path,
-                    thinking_mode=args.thinking_mode or "thinking",
-                    drop_thinking=args.drop_thinking,
-                    reasoning_effort=args.reasoning_effort or "low",
-                )
-            else:
-                renderer = HFJinjaRenderer(tokenizer, args.template_kwargs)
-            rendered_path = args.rendered_output or str(Path(staging) / "corpus.jsonl")
-            report = render_corpus(
-                args.data_path, rendered_path, tokenizer, renderer, limit=args.num_samples, max_length=args.max_length
-            )
-            args.data_path = rendered_path
-            # The source sample limit was applied before filtering, not to output rows.
-            args.num_samples = None
-        args.max_length = args.max_length or report["max_tokens"]
-        logger.info(f"CPU capture validation: {json.dumps(report, ensure_ascii=False)}")
-        if args.validate_only:
-            return
-        output_dir = Path(args.output_path)
-        output_dir.mkdir(parents=True, exist_ok=True)
-        _capture(args, tokenizer)
-        (output_dir / "render_manifest.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    tokenizer = AutoTokenizer.from_pretrained(args.target_model_path, trust_remote_code=True, local_files_only=True)
+    with requests.Session() as http:
+        http.trust_env = False
+        http.headers.update(headers)
+        capture_records(args, tokenizer, http=http, first_index=first_index, require_records=False)
 
 
-def _capture(args: argparse.Namespace, tokenizer) -> None:
+def capture_records(
+    args: argparse.Namespace, tokenizer, *, http=None, first_index: int = 0, require_records: bool = True
+) -> None:
     # SpecForge recursively discovers both formats. Reusing a directory can
     # silently mix this run with leftover samples from a longer previous run.
     for directory, _, filenames in os.walk(args.output_path):
@@ -679,10 +474,11 @@ def _capture(args: argparse.Namespace, tokenizer) -> None:
 
     import requests
 
+    http = http or requests
     engine = None
     if not args.in_process:
-        _wait_for_server(args.server_url, args.server_wait_timeout)
-        response = requests.get(f"{args.server_url}/server_info", timeout=30)
+        _wait_for_server(args.server_url, args.server_wait_timeout, http)
+        response = http.get(f"{args.server_url}/server_info", timeout=30)
         response.raise_for_status()
         info = response.json()
         validate_capture_server(info, args.max_length, algorithm=args.capture_algorithm)
@@ -706,7 +502,7 @@ def _capture(args: argparse.Namespace, tokenizer) -> None:
                 )
             )
             return
-        response = requests.post(
+        response = http.post(
             f"{args.server_url}/generate",
             json={"rid": rids, "input_ids": token_batches, "sampling_params": sampling_params},
             timeout=args.request_timeout,
@@ -749,7 +545,7 @@ def _capture(args: argparse.Namespace, tokenizer) -> None:
                 if record is None:
                     skipped_nan += 1
                 else:
-                    _write_record(record, args.output_path, index, args.file_group_size)
+                    _write_record(record, args.output_path, first_index + index, args.file_group_size)
                     written += 1
                 del staged, compact_input_ids, compact_loss_mask, record
                 capture_chunks.cleanup(inflight_dir, rid)
@@ -760,7 +556,7 @@ def _capture(args: argparse.Namespace, tokenizer) -> None:
                 capture_chunks.cleanup(inflight_dir, rid)
                 if engine is None:
                     try:
-                        response = requests.post(
+                        response = http.post(
                             f"{args.server_url}/abort_request",
                             json={"rid": rid},
                             timeout=5,
@@ -839,7 +635,7 @@ def _capture(args: argparse.Namespace, tokenizer) -> None:
         if engine is not None:
             engine.shutdown()
 
-    if written == 0:
+    if require_records and written == 0:
         raise RuntimeError(f"Capture produced no feature records ({skipped_nan} samples contained NaN/inf)")
 
     logger.info(
@@ -872,7 +668,3 @@ def _write_record(record, output_path: str, index: int, file_group_size: int) ->
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
-
-
-if __name__ == "__main__":
-    main()
