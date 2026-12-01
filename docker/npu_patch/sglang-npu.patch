@@ -3,15 +3,15 @@ From: TheUgliestofWuli <ilanzhu@icloud.com>
 Date: Fri, 20 Nov 2026 16:20:54 +0000
 Subject: [PATCH] fix(npu): keep Relax runtime compatibility on Qwen3.8 SGLang
 
-Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
  python/sglang/srt/entrypoints/http_server.py       |  2 +-
+ .../npu/quantization/moe_methods.py                |  5 ++++-
  python/sglang/srt/utils/auth.py                    |  6 +++---
- .../sglang/srt/utils/torch_memory_saver_adapter.py |  8 +++++---
- 3 files changed, 9 insertions(+), 7 deletions(-)
+ .../sglang/srt/utils/torch_memory_saver_adapter.py |  8 ++++----
+ 4 files changed, 12 insertions(+), 9 deletions(-)
 
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
-index 8c55e2a35a..f42850d91d 100644
+index 4ab7804517..856ac451d1 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
 +++ b/python/sglang/srt/entrypoints/http_server.py
 @@ -792,7 +792,7 @@ async def health_generate(request: Request) -> Response:
@@ -23,6 +23,22 @@ index 8c55e2a35a..f42850d91d 100644
      # uuid keeps rids unique across tokenizer workers (a bare time.time() can
      # collide, and colliding rids overwrite each other's detokenize state).
      rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+diff --git a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py b/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
+index d75ad8891a..c9ac5dd999 100644
+--- a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
++++ b/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
+@@ -1000,7 +1000,10 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
+         self._validate_weight_prefix(layer, weight_prefix)
+ 
+         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
+-        weight.data = npu_format_cast(weight)
++        # Unquant GMM consumes ND-contiguous expert weights.  The FRACTAL_NZ
++        # re-layout corrupts the values read by the GMM2 raw-pointer path (the
++        # same issue fixed by the removed NPU unquant format-cast hunk).
++        weight.data = weight.data.contiguous()
+ 
+         if weight_prefix == "w13":
+             self._set_moe_dispatch_dtype(layer, "bf16")
 diff --git a/python/sglang/srt/utils/auth.py b/python/sglang/srt/utils/auth.py
 index 937b27b662..c7f41e823c 100644
 --- a/python/sglang/srt/utils/auth.py
@@ -43,7 +59,7 @@ index 937b27b662..c7f41e823c 100644
              return AuthDecision(allowed=False)
          return AuthDecision(allowed=True)
 diff --git a/python/sglang/srt/utils/torch_memory_saver_adapter.py b/python/sglang/srt/utils/torch_memory_saver_adapter.py
-index 613fd033b8..25ad3a3227 100644
+index 613fd033b8..cabcb01cc1 100644
 --- a/python/sglang/srt/utils/torch_memory_saver_adapter.py
 +++ b/python/sglang/srt/utils/torch_memory_saver_adapter.py
 @@ -64,7 +64,7 @@ class TorchMemorySaverAdapter(ABC):
@@ -51,29 +67,34 @@ index 613fd033b8..25ad3a3227 100644
          raise NotImplementedError
  
 -    def cuda_graph(self, **kwargs):
-+    def cuda_graph(self, cuda_graph=None, **kwargs):
++    def cuda_graph(self, *args, **kwargs):
          raise NotImplementedError
  
      def disable(self):
-@@ -100,7 +100,9 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
+@@ -100,7 +100,7 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
      def region(self, tag: str, enable_cpu_backup: bool = False):
          return _memory_saver.region(tag=tag, enable_cpu_backup=enable_cpu_backup)
  
 -    def cuda_graph(self, **kwargs):
-+    def cuda_graph(self, cuda_graph=None, **kwargs):
-+        if cuda_graph is not None:
-+            kwargs["cuda_graph"] = cuda_graph
++    def cuda_graph(self, *args, **kwargs):
          if is_xpu():
              # Upstream gates pauseable graph capture on hook_mode="preload" while XPU
              # requires hook_mode="torch", so the two are mutually exclusive. Unreachable
-@@ -146,7 +152,7 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
+@@ -116,7 +116,7 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
+                     "release_memory_occupation(tags=['cuda_graph'])."
+                 )
+             return self._noop_context()
+-        return _memory_saver.cuda_graph(**kwargs)
++        return _memory_saver.cuda_graph(*args, **kwargs)
+ 
+     @contextmanager
+     def _noop_context(self, **kwargs):
+@@ -146,7 +146,7 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
          yield
  
      @contextmanager
 -    def cuda_graph(self, **kwargs):
-+    def cuda_graph(self, cuda_graph=None, **kwargs):
++    def cuda_graph(self, *args, **kwargs):
          yield
  
      @contextmanager
--- 
-2.34.1
