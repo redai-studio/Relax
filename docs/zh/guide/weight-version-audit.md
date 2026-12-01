@@ -20,7 +20,7 @@
 
 **训练流里有记录。** Session 在 reward/filter 之前就写 trajectory，评估导出也写同一份流，因此被过滤、仅评估、或 update 尚未落盘的导出不会出现在 `train/*.jsonl` 里。这些导出在报告里单独列为 `unconfirmed`（`unconfirmed_sample_count` 与带 `reason=no-train-record` 的明细行），不计入 `sample_count`、滞后均值或缺失率。
 
-**对应的 optimizer step 已提交。** `train_hooks` 在 optimizer 被跳过或失败时同样会写出 train 记录，因此有记录只说明样本被送进过某个 step。审计读取 `stages/actor_*.jsonl`，复用 `merge_train_updates` 按各 DP rank 的结果判定 `committed` / `failed` / `unknown`；未提交 update 下的样本单列为 `reason=optimizer-not-committed`。判定按记录契约的完整身份 `(run_id, train_generation_id, update_id)` 关联——`update_id` 只由 `(rollout_id, step_id)` 派生，跨 actor 代际会重复——并要求 train 记录的 `stage_id` 属于该 update 已提交的 DP 边界，避免被取代的旧尝试借用重试的结论。整个 run 没有 stage 流时，汇总里的 `optimizer_filter_applied` 为 `false`——此时过滤无从执行，所有有记录的样本都会被保留，`--jsonl` 的 `optimizer_status` 全部为 `unknown`，读数时需注意这一点。
+**对应的 optimizer step 已提交。** `train_hooks` 在 optimizer 被跳过或失败时同样会写出 train 记录，因此有记录只说明样本被送进过某个 step。审计读取 `stages/actor_*.jsonl`，复用 `merge_train_updates` 按各 DP rank 的结果判定 `committed` / `failed` / `unknown`；未提交 update 下的样本单列为 `reason=optimizer-not-committed`。判定按记录契约的完整身份 `(run_id, train_generation_id, update_id)` 关联——`update_id` 只由 `(rollout_id, step_id)` 派生，跨 actor 代际会重复——并要求 train 记录的 `stage_id` 等于该 update 中**其自身 `dp_rank`** 的已提交边界（stage_id 按 rank 区分，填了别的 rank 的 stage 不能借用其结论），避免被取代的旧尝试借用重试的结论。整个 run 没有 stage 流时，汇总里的 `optimizer_filter_applied` 为 `false`——此时过滤无从执行，所有有记录的样本都会被保留，`--jsonl` 行上的 `optimizer_filter_applied` 同样为 `false`、`optimizer_status` 全部为 `unknown`（无法判定，而非判定失败），读数时需注意这一点。
 
 反过来，训练流里有记录、optimizer 已提交、但 `consumed_weight_version` 为 `null` 的样本仍算已确认消费，只是消费点版本未知，其 lag 报 `null`。
 
@@ -40,7 +40,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 | `--jsonl` | 每样本输出一行 JSON 明细，而非汇总报告 |
 | `--lora-artifact-dir D` | 受管 LoRA 发布的产物目录；读取 `published-ordinals.json`，使容量跳过的尝试不被当成一次发布 |
 
-默认输出 run 级汇总 JSON 与样本级明细行。`--jsonl` 的行带 `confirmed`（是否进入训练总体）与 `optimizer_status`（`committed` / `failed` / `unknown`；无 train 记录的导出为 `unknown`）两个字段。
+默认输出 run 级汇总 JSON 与样本级明细行。`--jsonl` 的行带 `confirmed`（是否进入训练总体）、`optimizer_status`（`committed` / `failed` / `unknown`；无 train 记录的导出为 `unknown`）与 `optimizer_filter_applied`（stage 流存在且过滤已应用为 `true`；无 stage 流的兼容模式为 `false`，此时 `optimizer_status` 的 `unknown` 表示无法判定）三个字段。
 
 ## 指标口径
 

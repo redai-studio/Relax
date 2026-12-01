@@ -512,9 +512,9 @@ def load_committed_updates(run_dir: Path) -> dict[tuple[str, str, str], dict[str
     ``(run_id, train_generation_id, update_id)`` — not ``update_id`` alone:
     ``update_id`` is derived from ``(rollout_id, step_id)`` and repeats across
     actor-group generations, so keying on it would let one generation's outcome
-    overwrite another's. Each value carries the committed per-DP
-    ``stage_id``s, so a train record written by a stale attempt cannot borrow
-    the outcome of a later retry.
+    overwrite another's. Each value carries the committed ``stage_id``s per DP
+    rank, so a train record written by a stale attempt — or stamped with
+    another rank's stage — cannot borrow the outcome of a later retry.
 
     ``None`` means the run has no stage stream at all (an older run, or one
     whose stage writes were never enabled), so the optimizer outcome cannot be
@@ -530,18 +530,21 @@ def load_committed_updates(run_dir: Path) -> dict[tuple[str, str, str], dict[str
         row for path in stages_paths for row in _iter_jsonl(path) if row.get("scope") == "update_fragment"
     ]
     inputs = [row for path in shards for row in _iter_jsonl(path)]
-    # The merged summary drops per-DP detail, so the stage_id of each DP's
-    # committed boundary is collected from the raw fragments.
-    stage_ids: dict[tuple[str, str, str], set[str]] = {}
+    # The merged summary drops per-DP detail, so the stage_id of each DP rank's
+    # boundary is collected from the raw fragments. A rank's start and outcome
+    # share a stage_id, so one value per rank suffices even when a conflicted
+    # update keeps the verdict from ever reaching "committed".
+    stage_ids: dict[tuple[str, str, str], dict[int | None, str]] = {}
     for row in fragment_rows:
         if row.get("status") == "start":
             continue
         key = (row.get("run_id"), row.get("train_generation_id"), row.get("update_id"))
-        stage_ids.setdefault(key, set()).add(row.get("stage_id"))
+        rank_stage = stage_ids.setdefault(key, {})
+        rank_stage[row.get("dp_rank")] = row.get("stage_id")
     outcomes: dict[tuple[str, str, str], dict[str, Any]] = {}
     for update in merge_train_updates(fragment_rows, inputs):
         key = (update.get("run_id"), update.get("train_generation_id"), update.get("update_id"))
-        outcomes[key] = {"status": update.get("status"), "stage_ids": stage_ids.get(key, set())}
+        outcomes[key] = {"status": update.get("status"), "stage_ids": stage_ids.get(key, {})}
     return outcomes
 
 
@@ -558,10 +561,13 @@ def load_consumed_samples(
     ``update_outcomes`` (from :func:`load_committed_updates`) rides along so the
     CLI can keep only samples whose optimizer step actually committed. The
     lookup uses the record's full identity and requires its ``stage_id`` to be
-    one of that update's committed DP boundaries; a train record whose attempt
-    was superseded therefore does not inherit the retry's verdict. Passing
-    ``None`` means the run has no stage stream, so the outcome is unjudged and
-    ``update_status`` stays ``None`` on every row.
+    the committed boundary of its **own** ``dp_rank`` — stage ids are per-rank,
+    so a record stamped with another rank's stage must not inherit its verdict,
+    exactly as :func:`relax.utils.agentic_obs.merge.merge_train_updates` pairs
+    inputs with attempts. A train record whose attempt was superseded therefore
+    does not inherit the retry's verdict either. Passing ``None`` means the run
+    has no stage stream, so the outcome is unjudged and ``update_status`` stays
+    ``None`` on every row.
 
     Covers both regular ``step_*_dp_*.jsonl`` shards and the
     ``overflow_step_*_dp_*.jsonl`` shards train_hooks writes under backpressure
@@ -581,9 +587,9 @@ def load_consumed_samples(
             else:
                 key = (row.get("run_id"), row.get("train_generation_id"), update_id)
                 outcome = update_outcomes.get(key)
-                if outcome is None or row.get("stage_id") not in outcome["stage_ids"]:
+                if outcome is None or row.get("stage_id") != outcome["stage_ids"].get(row.get("dp_rank")):
                     # Unknown: no record for this identity, or this attempt's
-                    # boundary is not the one that committed.
+                    # boundary is not the one its own DP rank committed.
                     status = "unknown"
                 else:
                     status = outcome["status"]
@@ -805,13 +811,35 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.jsonl:
         # ``confirmed`` answers "is this in the training population?"; the
-        # optimizer verdict rides alongside so a run without a stage stream
-        # cannot look the same as one where every step committed.
+        # optimizer verdict and whether the filter could run at all ride
+        # alongside, so a run without a stage stream cannot look the same as
+        # one where every step committed.
+        filter_applied = update_outcomes is not None
         for row in unconfirmed:
-            print(json.dumps({"confirmed": False, "optimizer_status": "unknown", **row}, ensure_ascii=False))
+            print(
+                json.dumps(
+                    {
+                        "confirmed": False,
+                        "optimizer_status": "unknown",
+                        "optimizer_filter_applied": filter_applied,
+                        **row,
+                    },
+                    ensure_ascii=False,
+                )
+            )
         for row in rows:
             status = train_status.get(row["sample_export_id"], "unknown")
-            print(json.dumps({"confirmed": True, "optimizer_status": status, **row}, ensure_ascii=False))
+            print(
+                json.dumps(
+                    {
+                        "confirmed": True,
+                        "optimizer_status": status,
+                        "optimizer_filter_applied": filter_applied,
+                        **row,
+                    },
+                    ensure_ascii=False,
+                )
+            )
         return 0
 
     summary = compute_run_summary(rows)

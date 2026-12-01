@@ -770,6 +770,10 @@ def test_cli_without_a_stage_stream_keeps_records_and_says_so(tmp_path, capsys):
     main([str(root), "--jsonl"])
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert [row["optimizer_status"] for row in rows] == ["unknown"]
+    # The row itself carries the compatibility flag: unknown means "cannot be
+    # judged", not "judged and failed".
+    assert [row["optimizer_filter_applied"] for row in rows] == [False]
+    assert rows[0]["confirmed"] is True
 
 
 def test_cli_keeps_generations_apart_in_the_optimizer_join(tmp_path, capsys):
@@ -818,6 +822,46 @@ def test_cli_rejects_a_train_record_from_a_superseded_attempt(tmp_path, capsys):
     summary = json.loads(out.split("sample=")[0])
     assert summary["sample_count"] == 0
     assert "reason=optimizer-not-committed" in out
+
+
+def test_cli_binds_the_optimizer_verdict_to_the_records_own_dp_rank(tmp_path, capsys):
+    # stage ids are per-DP: DP1's committed boundary is "actor:3:2:1". A DP1
+    # train record stamped with DP0's stage describes a different boundary, so
+    # it must not inherit DP0's verdict — keying the stage lookup without the
+    # record's own dp_rank would confirm it.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    _write_jsonl(
+        root / "train" / "step_00000003_dp_001.jsonl",
+        [{**TRAIN_ROW, "dp_rank": 1, "stage_id": "actor:3:2:0"}],
+    )
+    _write_jsonl(root / "stages" / "actor_00000003_dp_000.jsonl", _committed_stage_rows("actor:3:2", size=2))
+
+    main([str(root), "--jsonl"])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["confirmed"] is False
+    assert rows[0]["reason"] == "optimizer-not-committed"
+    assert rows[0]["optimizer_filter_applied"] is True
+
+
+def test_cli_matches_the_stage_of_the_records_own_dp_rank(tmp_path, capsys):
+    # Same two-rank setup, but the DP1 record now carries DP1's own stage: the
+    # verdict is bound per rank, so this record is confirmed as committed.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    _write_jsonl(
+        root / "train" / "step_00000003_dp_001.jsonl",
+        [{**TRAIN_ROW, "dp_rank": 1, "stage_id": "actor:3:2:1"}],
+    )
+    _write_jsonl(root / "stages" / "actor_00000003_dp_000.jsonl", _committed_stage_rows("actor:3:2", size=2))
+
+    main([str(root), "--jsonl"])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["confirmed"] is True
+    assert rows[0]["optimizer_status"] == "committed"
+    assert rows[0]["optimizer_filter_applied"] is True
 
 
 def test_cli_reports_samples_with_no_loss_mask_as_unknown(tmp_path, capsys):
