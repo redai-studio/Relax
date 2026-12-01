@@ -22,9 +22,10 @@ def _cfg(**kwargs):
         hybrid=False,
         loss_type="policy_loss",
         advantage_estimator="grpo",
+        generation_task=None,
     )
     defaults.update(kwargs)
-    return SimpleNamespace(**defaults, generation_task=None)
+    return SimpleNamespace(**defaults)
 
 
 def _registry_module():
