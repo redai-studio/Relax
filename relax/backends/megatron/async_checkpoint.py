@@ -432,6 +432,29 @@ class _ThreadCaller:
         self._executor.shutdown(wait=not abort, cancel_futures=abort)
 
 
+def _write_cpu_snapshot(
+    transforms: list[Any],
+    _use_msc: bool,
+    _rank: int,
+    buckets: list[Any],
+    results: Queue,
+    _stage_bytes: int,
+) -> None:
+    """Match the native writer callback without changing process-wide GC."""
+    from megatron.core.dist_checkpointing.strategies.filesystem_async import FileSystemWriterAsync
+
+    # Skip only the native worker's GC decorator. Keep synchronous=True so
+    # the image's writer compacts views into reusable CPU storage before saving.
+    write_bucket = FileSystemWriterAsync.write_preloaded_data.__wrapped__
+    outputs = {}
+    for index, bucket in enumerate(buckets):
+        _, output = write_bucket(transforms, index, bucket, None, None, True, synchronous=True)
+        if isinstance(output, Exception):
+            raise output
+        outputs[index] = output
+    results.put(outputs)
+
+
 def _write_snapshot(
     write: Callable[..., None],
     transforms: list[Any],
@@ -580,7 +603,6 @@ def install(args: Namespace) -> None:
         logger.info("Reading all checkpoint tensors before training offload or custom optimizer hooks")
 
     from megatron.core.dist_checkpointing.strategies import torch as megatron_dcp
-    from megatron.core.dist_checkpointing.strategies.filesystem_async import FileSystemWriterAsync as MCoreWriter
     from megatron.training import async_utils
     from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncCallsQueue
     from nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async import DEFAULT_SUFFIX, FileSystemWriterAsync
@@ -593,7 +615,6 @@ def install(args: Namespace) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     copy_stream = torch.cuda.Stream(device=device)
     pool = _create_pinned_pool(group)
-    bounded_write = MCoreWriter.write_data_synchronously
     original_strategy = megatron_dcp.get_async_strategy
 
     class SnapshotWriter(FileSystemWriterAsync):
@@ -635,7 +656,7 @@ def install(args: Namespace) -> None:
                 source._relax_checkpoint_copy = self._deferred
             if self.has_data_to_write:
                 self._snapshot_write = _SnapshotWrite(
-                    bounded_write, pool, self._deferred, self._snapshot_buckets, self.results_queue
+                    _write_cpu_snapshot, pool, self._deferred, self._snapshot_buckets, self.results_queue
                 )
                 if scope is not None:
                     scope.snapshots.append(self._snapshot_write)

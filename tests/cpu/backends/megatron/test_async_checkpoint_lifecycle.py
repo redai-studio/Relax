@@ -100,7 +100,6 @@ def test_checkpoint_modelopt_is_rejected_on_all_ranks_before_staging(tmp_path):
 
 def _handoff_rank(rank, directory):
     from megatron.core.dist_checkpointing.strategies import torch as strategy
-    from megatron.core.dist_checkpointing.strategies.filesystem_async import FileSystemWriterAsync
     from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncRequest
     from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
     from torch.distributed.checkpoint.filesystem import _StoragePrefix
@@ -123,7 +122,7 @@ def _handoff_rank(rank, directory):
             def unexpected_write(*args):
                 pytest.fail("writer started before peer preparation succeeded")
 
-            patch.setattr(FileSystemWriterAsync, "write_data_synchronously", unexpected_write, raising=False)
+            patch.setattr(checkpoint, "_write_cpu_snapshot", unexpected_write)
             checkpoint.install(
                 Namespace(
                     ckpt_format="torch_dist",

@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import gc
+import os
 from functools import partial
 from queue import Queue
 from threading import Event, Thread
@@ -13,6 +15,7 @@ from relax.backends.megatron.async_checkpoint import (
     _PinnedBufferPool,
     _snapshot_tensors,
     _ThreadCaller,
+    _write_cpu_snapshot,
     _write_snapshot,
 )
 
@@ -235,3 +238,85 @@ def test_async_checkpoint_write_failure_releases_pool_and_reports_error():
     assert buckets == []
     pool.acquire()
     pool.release()
+
+
+@pytest.mark.parametrize("gc_enabled", [True, False], ids=["gc-enabled", "gc-disabled"])
+def test_async_checkpoint_cpu_writer_preserves_gc_and_compacts_views(tmp_path, monkeypatch, gc_enabled):
+    writer_module = pytest.importorskip("megatron.core.dist_checkpointing.strategies.filesystem_async")
+    if not hasattr(writer_module.FileSystemWriterAsync, "_stage_sync_tensor"):
+        pytest.skip("requires the matching Relax Megatron CPU-view compaction patch")
+
+    from torch.distributed.checkpoint import FileSystemWriter, load
+    from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
+    from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
+    from torch.distributed.checkpoint.planner import WriteItemType
+
+    backing = torch.arange(1_000_000, dtype=torch.float32)
+    state = {
+        "model": backing[10:110],
+        "optimizer": {"moment": backing[200:300], "step": torch.tensor(3)},
+        "extra": {"iteration": 3, "tag": "cpu-snapshot"},
+    }
+    expected = {"model": state["model"].clone(), "moment": state["optimizer"]["moment"].clone()}
+    root = tmp_path / "checkpoint"
+    writer = FileSystemWriter(root)
+    planner = DefaultSavePlanner()
+    planner.set_up_planner(state, is_coordinator=True)
+    writer.set_up_storage_writer(True)
+    local = writer.prepare_local_plan(planner.create_local_plan())
+    plans, metadata = planner.create_global_plan([local])
+    plan = planner.finish_plan(writer.prepare_global_plan(plans)[0])
+    byte_items, tensor_items = [], []
+    for item in plan.items:
+        target = byte_items if item.type == WriteItemType.BYTE_IO else tensor_items
+        target.append((item, planner.resolve_data(item)))
+    key = f"{plan.storage_data.prefix}0{DEFAULT_SUFFIX}"
+    buckets = [(root / key, key, (byte_items, tensor_items))]
+    results = Queue()
+    entered, release = Event(), Event()
+    real_fsync = os.fsync
+    transforms = [writer.transforms] if hasattr(writer, "transforms") else []
+
+    def blocked_fsync(fd):
+        entered.set()
+        if not release.wait(10):
+            raise TimeoutError("test did not release checkpoint fsync")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", blocked_fsync)
+    original_gc = gc.isenabled()
+    caller = _ThreadCaller(group=None)
+    try:
+        (gc.enable if gc_enabled else gc.disable)()
+        caller.schedule_async_call(
+            SimpleNamespace(
+                preload_fn=None,
+                async_fn=partial(_write_snapshot, _write_cpu_snapshot, transforms),
+                async_fn_args=(0, buckets, results),
+                async_fn_kwargs={},
+            )
+        )
+        assert entered.wait(10)
+        assert gc.isenabled() is gc_enabled
+        assert not caller.is_current_async_call_done(no_dist=True)
+        release.set()
+        assert caller.is_current_async_call_done(blocking=True, no_dist=True)
+        assert gc.isenabled() is gc_enabled
+        outputs = results.get_nowait()
+        assert not isinstance(outputs, Exception), outputs
+        writer.finish(metadata, [outputs[0]])
+        assert (root / key).stat().st_size < 100_000
+        restored = {
+            "model": torch.zeros(100),
+            "optimizer": {"moment": torch.zeros(100), "step": torch.tensor(0)},
+            "extra": {"iteration": 0, "tag": ""},
+        }
+        load(restored, checkpoint_id=root)
+        torch.testing.assert_close(restored["model"], expected["model"], rtol=0, atol=0)
+        torch.testing.assert_close(restored["optimizer"]["moment"], expected["moment"], rtol=0, atol=0)
+        assert restored["optimizer"]["step"] == 3
+        assert restored["extra"] == state["extra"]
+    finally:
+        release.set()
+        caller.close()
+        (gc.enable if original_gc else gc.disable)()
