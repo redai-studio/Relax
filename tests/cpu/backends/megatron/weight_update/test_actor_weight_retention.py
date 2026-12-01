@@ -209,6 +209,7 @@ def test_retained_weights_release_after_both_readers_and_never_resume_on_failure
     if failure in ("admission", "admission_peer_backup"):
         with torch.no_grad():
             model.weight.add_(1)
+            model.persistent.add_(2)
         actor._train_state_offloader.offload = lambda: events.append("offload")
         actor.finish_training_metrics = lambda _: events.append("flushed")
         monkeypatch.setattr(module, "clear_memory", lambda **kwargs: None)
@@ -227,7 +228,12 @@ def test_retained_weights_release_after_both_readers_and_never_resume_on_failure
         actor.finish_training_after_skipped_sync(0)
         assert events == ["offload", "flushed"]
         assert actor._training_state_parked and not actor._actor_weights_pending_sync
-        assert all(torch.equal(actor.weights_backuper.get("actor")[name], value) for name, value in getter())
+        torch.testing.assert_close(
+            actor.weights_backuper.get("actor"),
+            {"vp_stages.0.weight": model.weight, "vp_stages.0.persistent": model.persistent},
+            rtol=0,
+            atol=0,
+        )
         replay_cpu_snapshot()
         return
     if failure is not None:
