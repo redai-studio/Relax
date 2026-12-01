@@ -921,19 +921,6 @@ def get_bridge_distributed_model(
         raise ValueError("Megatron-FSDP does not support Relax LoRA yet; use ordinary Megatron DDP for LoRA training")
 
     provider = _configure_bridge_provider(args)
-    if getattr(args, "pipeline_model_parallel_size", 1) > 1:
-        # megatron_fsdp.py's create_custom_backward_hook() deliberately rewraps every
-        # FSDP-unit module's forward output as `t.view_as(t)` (to give it a distinct
-        # tensor identity from the module's input, for gradient-hook bookkeeping). The
-        # pipelined schedules' `deallocate_output_tensor()` then asserts the boundary
-        # activation it just sent to the next PP stage is not a view of another tensor
-        # ("counter-productive to free a view of another tensor") -- which this view
-        # always is under Megatron-FSDP. GPTModelProvider defaults this True (matching
-        # core_transformer_config_from_args()'s unconditional override for the plain
-        # DDP path, which never hits this because it never wraps outputs in views), and
-        # PP==1 never calls deallocate_output_tensor() at all, so this only needs to be
-        # disabled for the FSDP + PP>1 combination.
-        provider.deallocate_pipeline_outputs = False
     if not hasattr(provider, "provide_distributed_model"):
         raise RuntimeError(
             "Megatron-FSDP requires a Megatron-Bridge provider with provide_distributed_model(); "
@@ -945,9 +932,12 @@ def get_bridge_distributed_model(
             "please update Megatron-Bridge."
         )
 
+    sends_pipeline_output = []
+
     def relax_pre_wrap_hook(model_chunks: list[torch.nn.Module]) -> list[torch.nn.Module]:
         for model_chunk in model_chunks:
             post_process = bool(getattr(model_chunk, "post_process", False))
+            sends_pipeline_output.append(not post_process)
             _configure_bridge_model(provider, model_chunk, args, role, post_process)
             freeze_model_params(model_chunk, args)
             ensure_sequence_classification_head_trainable(model_chunk, args, role, post_process)
@@ -978,7 +968,24 @@ def get_bridge_distributed_model(
             "currently implemented only for Megatron DDP. Disable --recompute-loss-function or use ordinary "
             "Megatron DDP; gradient sharding enables overlap even without --overlap-grad-reduce."
         )
+    pg_kwargs = {}
+    if wrap_with_ddp and getattr(args, "create_all_gather_group", False):
+        from datetime import timedelta
+
+        from megatron.core.parallel_state import create_all_gather_groups
+        from megatron.core.process_groups_config import ProcessGroupCollection
+
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        timeout = timedelta(minutes=args.distributed_timeout_minutes) if args.distributed_timeout_minutes else None
+        groups.dp_cp_ag, groups.expt_dp_ag = create_all_gather_groups(
+            for_expert_parallelism=args.expert_model_parallel_size > 1, timeout=timeout
+        )
+        pg_kwargs["pg_collection"] = groups
+        logger.info(
+            "Created independent MFSDP all-gather groups (expert group active=%s)", groups.expt_dp_ag is not None
+        )
     model = provider.provide_distributed_model(
+        **pg_kwargs,
         wrap_with_ddp=wrap_with_ddp,
         ddp_config=ddp_config,
         fp16=provider.fp16,
@@ -991,6 +998,23 @@ def get_bridge_distributed_model(
     )
     if not isinstance(model, list):
         model = [model]
+    if getattr(args, "pipeline_model_parallel_size", 1) > 1 and provider.deallocate_pipeline_outputs:
+        # MFSDP registers a backward hook on a distinct output view. Give the
+        # pipeline scheduler a viewless alias while retaining that gradient edge.
+        def viewless_boundary(_module, _inputs, output):
+            from megatron.core.utils import make_viewless_tensor
+            from torch.utils._pytree import tree_map_only
+
+            return tree_map_only(
+                torch.Tensor,
+                lambda t: make_viewless_tensor(t, requires_grad=t.requires_grad, keep_graph=True),
+                output,
+            )
+
+        for chunk, sends_output in zip(model, sends_pipeline_output, strict=True):
+            if sends_output:
+                chunk.register_forward_hook(viewless_boundary)
+                logger.info("Enabled MFSDP pipeline output deallocation on a sending stage")
     logger.info("Megatron-FSDP distributed model initialized for %s", role)
     return model
 

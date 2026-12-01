@@ -162,6 +162,8 @@ PARALLEL_ARGS=(
 
 MFSDP_ARGS=(
     --use-megatron-fsdp
+    --custom-megatron-init-path relax.backends.megatron.fused_linear_ce.enable_mfsdp_persistent_head
+    --create-all-gather-group
     --data-parallel-sharding-strategy optim_grads_params
     --megatron-fsdp-main-grads-dtype fp32
     # Leave room for the first NCCL gradient-norm reduction after backward.

@@ -566,6 +566,16 @@ def setup_model_and_optimizer(
 
     if getattr(args, "use_megatron_fsdp", False):
         model = get_bridge_distributed_model(args, role, wrap_with_ddp=role in ["actor", "critic"])
+        if (
+            role == "actor"
+            and args.loss_type == "sft"
+            and args.sft_chunked_logits
+            and args.untie_embeddings_and_output_weights
+        ):
+            from .fused_linear_ce import configure_mfsdp_persistent_head
+
+            for chunk in model:
+                configure_mfsdp_persistent_head(_find_lm_output_layer(chunk))
     else:
         model = get_model(
             wrap_model_provider_with_freeze(get_model_provider_func(args, role), args),
