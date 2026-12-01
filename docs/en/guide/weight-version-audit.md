@@ -12,7 +12,7 @@ The audit consumes two streams of the Agentic observability JSONL (directory lay
 | `train/*.jsonl` | `samples[].consumed_weight_version` | The actor's weight version (publication ordinal, monotonically increasing per policy) when training actually consumed the sample; `null` when not captured. |
 | `train/*.jsonl` | `samples[].loss_mask.ranges` | The loss mask training actually applied (half-open intervals over the response). Token-weighted metrics count only these tokens. |
 
-The streams join on `sample_export_id`. The audit first shifts every resp node's spans into response coordinates (by the response tokens committed before that node, including the interleaved tool observations), so a span and the loss mask cover the same tokens. Version numbers use whichever sequence generation itself reports: colocate/hybrid modes use `weight_updater.weight_version`; the traditional DCS path uses `DeviceDirectBackend.weight_version` (a sync that only refreshes actor_fwd and publishes nothing to rollout does not advance it, so one real publish never reads as two); managed LoRA publication uses its confirmed publication ordinal — the same source as the Session's `lora_binding.version_id`, where a `capacity_skipped` publication does not advance it.
+The streams join on `sample_export_id`. The audit first shifts every resp node's spans into response coordinates (by the response tokens committed before that node, including the interleaved tool observations), so a span and the loss mask cover the same tokens. Version numbers use whichever sequence generation itself reports: colocate/hybrid modes use `weight_updater.weight_version`; the traditional DCS path uses `DeviceDirectBackend.weight_version` (a sync that only refreshes actor_fwd and publishes nothing to rollout does not advance it, so one real publish never reads as two); managed LoRA publication uses its confirmed publication ordinal — the same source as the Session's `lora_binding.version_id`, where a `capacity_skipped` publication does not advance it. The publisher labels versions from its sync-attempt counter, so a skipped attempt leaves a gap between ids; pass `--lora-artifact-dir` and the audit differences consecutive successful-publication ordinals instead of raw ids (published 0, skipped 1, published 2 is **one** successful release, not two). A version missing from that mapping leaves its age unknown rather than falling back to the gapped id.
 
 ## Reported Population
 
@@ -38,6 +38,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 | `--group G` | Audit only samples of this `group_id` |
 | `--missing-only` | Report only samples with unknown spans or unknown tokens (including unknown spans among unconfirmed exports) |
 | `--jsonl` | Emit one JSON detail row per sample instead of the report |
+| `--lora-artifact-dir D` | Managed LoRA publication artifact directory; read `published-ordinals.json` so capacity-skipped attempts are not counted as releases |
 
 The default output is a run-level summary JSON plus per-sample detail lines. `--jsonl` rows carry `confirmed` (in the training population or not) and `optimizer_status` (`committed` / `failed` / `unknown`, or `unknown` for exports with no train record).
 

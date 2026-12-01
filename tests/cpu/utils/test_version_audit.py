@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from relax.utils.agentic_obs.version_audit import (
+    VersionOrdinals,
     compute_run_summary,
     compute_sample_stats,
     main,
@@ -139,13 +140,43 @@ class TestSampleStats:
         assert stats["generation_span"] == 0
 
 
+class TestVersionOrdinals:
+    def test_capacity_skip_hole_is_not_counted_as_a_release(self):
+        # Published 0, capacity-skipped 1, published 2 is two successful
+        # publications; differencing raw ids would age the sample by an extra
+        # release that never happened.
+        ordinals = VersionOrdinals({"0": 0, "2": 1})
+        spans = [_span("0", 0, 2)]
+        raw = compute_sample_stats(spans, consumed_weight_version="2", effective_ranges=_full_mask(2))
+        mapped = compute_sample_stats(
+            spans, consumed_weight_version="2", effective_ranges=_full_mask(2), ordinals=ordinals
+        )
+        assert raw["newest_lag"] == 2  # what the raw ids report
+        assert mapped["newest_lag"] == 1  # what actually happened
+
+    def test_unmapped_version_leaves_the_age_unknown(self):
+        # A version the mapping does not know must not fall back to the raw id.
+        ordinals = VersionOrdinals({"0": 0})
+        stats = compute_sample_stats(
+            [_span("9", 0, 2)], consumed_weight_version="0", effective_ranges=_full_mask(2), ordinals=ordinals
+        )
+        assert stats["oldest_version"] is None
+        assert stats["newest_lag"] is None
+        assert stats["span_missing_rate"] == 1.0
+
+    def test_no_mapping_falls_back_to_raw_ids(self):
+        # The traditional path has no artifact mapping, and its ids only advance
+        # on a real publish, so the raw id is the ordinal there.
+        stats = compute_sample_stats([_span("7", 0, 2)], consumed_weight_version="9", effective_ranges=_full_mask(2))
+        assert stats["newest_lag"] == 2
+
+
 class TestRunSummary:
     def test_summary_names_the_mask_scope(self):
         # Token metrics cover the mask snapshotted with the training input, not
         # the final loss target; the summary must say so in the data, not only
         # in the docs.
         assert compute_run_summary([])["mask_space"] == "training_input"
-
 
     def test_run_level_aggregates_exclude_unknown_from_means(self):
         rows = [

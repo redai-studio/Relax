@@ -55,6 +55,50 @@ def _version_or_none(version: str | None) -> int | None:
         return None
 
 
+class VersionOrdinals:
+    """Map raw publication ``version_id``s to consecutive-success ordinals.
+
+    Managed LoRA publication allocates ``version_id`` from the sync-attempt
+    counter, so a ``capacity_skipped`` attempt leaves a hole: published 0,
+    skipped 1, published 2 is two *successful* publications, not three. Ages
+    must difference the successful-publication ordinal, not the raw id.
+
+    The trainer records the mapping in the shared artifact directory. Without
+    it — the traditional NCCL path, or an older run — ids are used as-is, which
+    is correct there because that path only advances on a real publish.
+    """
+
+    def __init__(self, mapping: dict[str, int] | None) -> None:
+        self._mapping = mapping or {}
+
+    @classmethod
+    def load(cls, artifact_dir: Path | None) -> "VersionOrdinals":
+        if artifact_dir is None:
+            return cls(None)
+        path = artifact_dir / "published-ordinals.json"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return cls(None)
+        if not isinstance(payload, dict):
+            return cls(None)
+        mapping: dict[str, int] = {}
+        for key, value in payload.items():
+            if isinstance(key, str) and isinstance(value, int):
+                mapping[key] = value
+        return cls(mapping)
+
+    def ordinal(self, version: str | None) -> int | None:
+        """Consecutive-success ordinal, or ``None`` when it cannot be known."""
+
+        raw = _version_or_none(version)
+        if raw is None:
+            return None
+        if not self._mapping:
+            return raw
+        return self._mapping.get(str(raw))
+
+
 def _effective_token_count(span: dict[str, Any], effective_ranges: list[tuple[int, int]]) -> int:
     """Tokens of one span the train loss mask actually keeps.
 
@@ -77,6 +121,7 @@ def compute_sample_stats(
     spans: list[dict[str, Any]],
     consumed_weight_version: str | None,
     effective_ranges: list[tuple[int, int]] | None = None,
+    ordinals: VersionOrdinals | None = None,
 ) -> dict[str, Any]:
     """Per-sample staleness stats over that sample's weight version spans.
 
@@ -86,6 +131,11 @@ def compute_sample_stats(
     when it is missing every lag is ``None`` rather than 0. Known spans are
     those whose version parses as an int; unknown spans (null or non-numeric
     version) are excluded from lags and counted in the missing rates.
+
+    ``ordinals`` converts raw publication ids to consecutive-success ordinals,
+    so a ``capacity_skipped`` hole is not counted as a release. Without a
+    mapping the raw ids are used; a version the mapping does not know leaves
+    that span's age unknown rather than reporting a gap as a release.
 
     Token metrics count only tokens inside ``effective_ranges`` — the loss mask
     training applied to its input — so ``effective_token_count == 0`` marks a
@@ -97,20 +147,21 @@ def compute_sample_stats(
     :func:`_span_rows`.
     """
 
+    ordinals = ordinals or VersionOrdinals(None)
     mask_known = effective_ranges is not None
-    known: list[tuple[int, str, int]] = []  # (version int, original string, effective tokens)
+    known: list[tuple[int, str, int]] = []  # (ordinal, original string, effective tokens)
     known_tokens = 0
     unknown_tokens = 0
     unknown_spans = 0
     for span in spans:
         tokens = _effective_token_count(span, effective_ranges or [])
-        version_int = _version_or_none(span.get("version"))
-        if version_int is None:
+        ordinal = ordinals.ordinal(span.get("version"))
+        if ordinal is None:
             unknown_tokens += tokens
             unknown_spans += 1
         else:
             known_tokens += tokens
-            known.append((version_int, span.get("version"), tokens))
+            known.append((ordinal, span.get("version"), tokens))
     total_spans = len(spans)
     effective_tokens = known_tokens + unknown_tokens
 
@@ -139,7 +190,7 @@ def compute_sample_stats(
     # mask must not read as "this sample trained on nothing".
     stats["token_missing_rate"] = unknown_tokens / effective_tokens if mask_known and effective_tokens else None
 
-    current = _version_or_none(consumed_weight_version)
+    current = ordinals.ordinal(consumed_weight_version)
     if known and current is not None:
         stats["oldest_lag"] = current - min_version
         stats["newest_lag"] = current - max_version
@@ -563,7 +614,9 @@ def _span_rows(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
     return spans
 
 
-def _detail_row(trajectory: dict[str, Any], consumed: ConsumedSample) -> dict[str, Any]:
+def _detail_row(
+    trajectory: dict[str, Any], consumed: ConsumedSample, *, ordinals: VersionOrdinals | None = None
+) -> dict[str, Any]:
     """Join one trajectory with its train record into an audit detail row.
 
     ``spans`` stays the full detail list (the ``--jsonl`` payload), while
@@ -573,7 +626,7 @@ def _detail_row(trajectory: dict[str, Any], consumed: ConsumedSample) -> dict[st
     """
 
     spans = _span_rows(trajectory)
-    stats = compute_sample_stats(spans, consumed.weight_version, consumed.effective_ranges)
+    stats = compute_sample_stats(spans, consumed.weight_version, consumed.effective_ranges, ordinals)
     return {
         "sample_export_id": trajectory.get("sample_export_id"),
         "session_id": trajectory.get("session_id"),
@@ -608,11 +661,11 @@ def _unconfirmed_row(trajectory: dict[str, Any], kind: str) -> dict[str, Any]:
     }
 
 
-def _age(span_version: str | None, consumed: str | None) -> int | None:
+def _age(span_version: str | None, consumed: str | None, ordinals: VersionOrdinals) -> int | None:
     """Version age at consumption; ``None`` when either side is unknown."""
 
-    version = _version_or_none(span_version)
-    current = _version_or_none(consumed)
+    version = ordinals.ordinal(span_version)
+    current = ordinals.ordinal(consumed)
     return current - version if version is not None and current is not None else None
 
 
@@ -631,11 +684,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--jsonl", action="store_true", help="Emit one JSON detail row per sample instead of the report"
     )
+    parser.add_argument(
+        "--lora-artifact-dir",
+        help=(
+            "Managed LoRA publication artifact directory; its published-ordinals.json maps "
+            "version ids to consecutive successes so capacity-skipped attempts are not aged"
+        ),
+    )
     args = parser.parse_args(argv)
 
     run_dir = Path(args.run_dir)
     if not run_dir.is_dir():
         parser.error(f"run directory not found: {run_dir}")
+    ordinals = VersionOrdinals.load(Path(args.lora_artifact_dir) if args.lora_artifact_dir else None)
     try:
         trajectories = load_trajectories(run_dir)
         update_outcomes = load_committed_updates(run_dir)
@@ -666,7 +727,7 @@ def main(argv: list[str] | None = None) -> int:
             unconfirmed.append(_unconfirmed_row(trajectory, "optimizer-not-committed"))
             continue
         train_status[str(export_id)] = train_record.update_status or "unknown"
-        rows.append(_detail_row(trajectory, train_record))
+        rows.append(_detail_row(trajectory, train_record, ordinals=ordinals))
     if args.missing_only:
         # A sample with no mask evidence is missing token information too, so it
         # belongs in the "needs a closer look" set alongside unknown versions.
@@ -699,7 +760,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     for row in rows:
         for span in row["spans"]:
-            age = _age(span.get("version"), row["consumed_weight_version"])
+            age = _age(span.get("version"), row["consumed_weight_version"], ordinals)
             print(
                 f"sample={row['sample_export_id']} session={row['session_id']} turn={span['turn']} "
                 f"attempt={span['attempt_seq']} tokens=[{span['token_start']},{span['token_end']}) "
@@ -715,6 +776,7 @@ if __name__ == "__main__":
 __all__ = [
     "ConsumedSample",
     "CorruptStreamError",
+    "VersionOrdinals",
     "compute_run_summary",
     "compute_sample_stats",
     "load_consumed_samples",
