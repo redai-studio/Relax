@@ -865,9 +865,7 @@ def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch,
 
 
 @pytest.mark.parametrize("scaled_out", [False, True])
-def test_failed_full_shutdown_confirms_process_exit_without_waiting_for_router(
-    monkeypatch, sglang_engine_module, scaled_out
-):
+def test_failed_full_shutdown_skips_router_and_passes_exit_timeout(monkeypatch, sglang_engine_module, scaled_out):
     from unittest.mock import Mock
 
     engine = _make_engine(sglang_engine_module)
