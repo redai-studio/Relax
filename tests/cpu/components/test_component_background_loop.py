@@ -120,6 +120,7 @@ async def test_sft_partition_cleanup_overlaps_the_next_step_and_drains_on_exit(c
         use_health_check=False,
         generation_task=None,
         eval_prompt_data=None,
+        eval_size=None,
     )
     clear_started = threading.Event()
     release_clear = threading.Event()
