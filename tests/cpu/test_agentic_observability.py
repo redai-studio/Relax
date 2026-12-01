@@ -2190,6 +2190,7 @@ def _session_observation_fixture(tmp_path):
     )
     shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
     shard._generation_backend = SimpleNamespace(abort_request=AsyncMock(), tokenizer=_FakeTokenizer())
+    shard._sglang_request_limiter = None
     shard._notify_state_change = lambda group=None: None
     shard._train_generation_open = True
     shard._generation_gate_lock = asyncio.Lock()

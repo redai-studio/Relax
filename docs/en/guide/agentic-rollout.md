@@ -830,10 +830,8 @@ ratio. Publication tracking is wired to Megatron
 tensor/distributed updates and fully-async DCS full/merged-weight updates;
 adapter-only LoRA and uninstrumented backends cannot provide certified ages.
 Audit-enabled publishers use a unique lifetime prefix in backend labels to prevent
-restart collisions. Custom Slime router middleware disables this tracking and
-keeps original labels, because middleware may require numeric versions. Missing
-coordinator access also yields unknown evidence; receiver rejections never count
-as successful publications. Certification additionally requires every PP
+restart collisions. Missing coordinator access also yields unknown evidence;
+receiver rejections never count as successful publications. Certification additionally requires every PP
 source rank to report the same receiver set: when per-stage pruning diverges
 (for example PP0={A,B} but PP1={B}), a partially installed engine could
 inherit the label, so the publication stays unknown instead. The default Ray
