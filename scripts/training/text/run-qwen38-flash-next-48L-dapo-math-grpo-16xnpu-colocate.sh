@@ -132,9 +132,9 @@ ROLLOUT_ARGS=(
     --rollout-batch-size "${ROLLOUT_BATCH_SIZE}"
     --n-samples-per-prompt "${N_SAMPLES_PER_PROMPT}"
     --global-batch-size "${GLOBAL_BATCH_SIZE}"
-    --rollout-max-prompt-len 2048
-    --rollout-max-response-len 2048
-    --rollout-max-context-len 4096
+    --rollout-max-prompt-len "${ROLLOUT_MAX_PROMPT_LEN:-2048}"
+    --rollout-max-response-len "${ROLLOUT_MAX_RESPONSE_LEN:-2048}"
+    --rollout-max-context-len "${ROLLOUT_MAX_CONTEXT_LEN:-4096}"
     --rollout-temperature 1.0
     --balance-data
 )
@@ -146,9 +146,9 @@ EVAL_ARGS=(
     --eval-prompt-data aime "${AIME_DATA}"
     --eval-reward-key acc
     --n-samples-per-eval-prompt 4
-    --eval-max-prompt-len 2048
-    --eval-max-response-len 4096
-    --eval-max-context-len 6144
+    --eval-max-prompt-len "${EVAL_MAX_PROMPT_LEN:-2048}"
+    --eval-max-response-len "${EVAL_MAX_RESPONSE_LEN:-4096}"
+    --eval-max-context-len "${EVAL_MAX_CONTEXT_LEN:-6144}"
     --eval-temperature 1.0
     --eval-top-p 0.7
 )

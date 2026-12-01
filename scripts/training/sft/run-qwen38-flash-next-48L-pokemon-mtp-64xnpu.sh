@@ -283,7 +283,7 @@ SFT_ARGS=(
    --seq-length 32768
    # SFT requires dynamic batching (relax/utils/arguments.py rejects
    # --loss-type sft without it), and dynamic batching is thd-only. thd is also
-   # what the plugin's own GDN implements (modelling_qwen4_exp/gdn.py).
+   # what the plugin's own GDN implements (modelling_qwen4_exp/gated_delta_net.py).
    --use-dynamic-batch-size
    --max-tokens-per-gpu ${MAX_TOKENS_PER_GPU}
    --data-pad-size-multiplier 4096
@@ -370,7 +370,7 @@ PERF_ARGS=(
 
    # thd (the default) rather than bshd: upstream mcore's GatedDeltaNet refuses
    # packed sequences, but the plugin builds its own vendored Qwen4ExpGDN
-   # (modelling_qwen4_exp/gdn.py), which implements the packed path. bshd is
+   # (modelling_qwen4_exp/gated_delta_net.py), which implements the packed path. bshd is
    # not an option for SFT anyway -- --loss-type sft requires dynamic batching,
    # which requires thd.
 
