@@ -1,16 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""CPU accounting integration; no Ray cluster, SGLang engine or GPU is started.
-
-Hand-checkable report (also asserted below): exported A->B and A->C cover
-A=(1,2,1,2), B=(9,10,2,11), C=(2,4,1,3), ordered as accepted, proposed,
-verify, completion. Unique totals are (12,16,4,16), giving 75% acceptance
-and 4 tokens/verify. Four record occurrences represent three generations.
-These are accounting results, not evidence of speculative speedup.
-
-Run on the review server with:
-pytest tests/integration/test_agentic_speculative_metrics.py
-"""
+"""Exercise Agentic speculative metrics through rollout logging."""
 
 import asyncio
 import json
@@ -22,6 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from relax.agentic.observability import ShardTrajectoryRecorder
 from relax.agentic.pipeline import TrainingFieldArtifact
 from relax.agentic.pipeline.runtime import BackendGenerateResult
 from relax.agentic.session.service import AgenticSessionShard
@@ -29,9 +20,6 @@ from relax.agentic.session.state import InflightRequest, MsgNode, RequestKind, S
 from relax.utils.metrics.speculative_metrics import compute_speculative_metrics
 from relax.utils.speculative import SpeculativeCounts
 from relax.utils.types import Sample
-
-
-rollout = pytest.importorskip("relax.distributed.ray.rollout", exc_type=ModuleNotFoundError)
 
 
 class _Tokenizer:
@@ -46,8 +34,11 @@ def _session(session_id: str) -> tuple[Any, SimpleNamespace, MsgNode]:
     shard.args = Namespace(
         agentic_reasoning_parser=None,
         agentic_tool_call_parser=None,
+        dump_agentic_obs=None,
         use_rollout_routing_replay=False,
+        use_rollout_mm_embedding_replay=False,
     )
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
     shard._generation_backend = SimpleNamespace(
         tokenizer=_Tokenizer(), compiler=SimpleNamespace(apply_chat_template_kwargs={})
     )
@@ -61,7 +52,11 @@ def _session(session_id: str) -> tuple[Any, SimpleNamespace, MsgNode]:
         rollout_token_delta=[112],
     )
     session = SimpleNamespace(
-        forest=forest, resp_state_hash_by_request_id={}, group=SimpleNamespace(rollout_mode="train")
+        session_id=session_id,
+        forest=forest,
+        resp_state_hash_by_request_id={},
+        group=SimpleNamespace(group_id="speculative-metrics", rollout_mode="train"),
+        observation=None,
     )
     return shard, session, root
 
@@ -137,6 +132,7 @@ def _export(shard: Any, session: SimpleNamespace, leaves: list[MsgNode]) -> list
 @pytest.fixture
 def rollout_logger(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     """Use the real rollout module, replacing tracking and dump I/O."""
+    rollout = pytest.importorskip("relax.distributed.ray.rollout", exc_type=ModuleNotFoundError)
     monkeypatch.setattr(rollout.tracking_utils, "log", Mock())
     monkeypatch.setattr(rollout.tracking_utils, "flush_metrics", Mock())
     monkeypatch.setattr(rollout, "save_rollout_result_jsonl", Mock())

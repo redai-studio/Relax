@@ -1,8 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 from relax.utils.speculative import SpeculativeCounts, SpeculativeGeneration
+
+
+if TYPE_CHECKING:
+    from relax.utils.types import Sample
 
 
 def _counter_metrics(
@@ -32,20 +37,19 @@ def _counter_metrics(
     return metrics
 
 
-def compute_speculative_metrics(samples: Iterable[Any]) -> dict[str, int | float]:
-    """Reduce one exported batch; no identity survives into the next call."""
+def _reduce_speculative_batch(
+    samples: Iterable["Sample"],
+) -> tuple[dict[str, int | float], dict[tuple[str, str], SpeculativeGeneration]]:
     generations: dict[tuple[str, str], SpeculativeGeneration] = {}
     conflicts: set[tuple[str, str]] = set()
     ordinary_counts: list[SpeculativeCounts] = []
     agentic_samples = legacy_samples = invalid_records = record_occurrences = 0
     for sample in samples:
-        records = getattr(sample, "spec_generations", None)
+        records = sample.spec_generations
         if records is None:
-            info = getattr(sample, "spec_info", None)
-            counts = getattr(info, "counts", None)
+            counts = sample.spec_info.counts
             # Agentic trace without records is old data, not an ordinary sample.
-            metadata = getattr(sample, "metadata", None) or {}
-            if counts is not None and "agentic_trace" not in metadata:
+            if counts is not None and "agentic_trace" not in (sample.metadata or {}):
                 ordinary_counts.append(counts)
             else:
                 legacy_samples += 1
@@ -54,10 +58,10 @@ def compute_speculative_metrics(samples: Iterable[Any]) -> dict[str, int | float
         if not isinstance(records, list):
             invalid_records += 1
             continue
+        sample_session = sample.session_id
+        record_occurrences += len(records)
         for raw_record in records:
-            record_occurrences += 1
             record = SpeculativeGeneration.from_dict(raw_record)
-            sample_session = getattr(sample, "session_id", None)
             if record is None or (sample_session is not None and sample_session != record.session_id):
                 invalid_records += 1
                 continue
@@ -86,145 +90,67 @@ def compute_speculative_metrics(samples: Iterable[Any]) -> dict[str, int | float
     )
     if ordinary_counts:
         metrics.update(_counter_metrics(ordinary_counts, len(ordinary_counts), "spec/sample/"))
+    return metrics, generations
+
+
+def compute_speculative_metrics(samples: Iterable["Sample"]) -> dict[str, int | float]:
+    """Compute speculative metrics for one exported batch."""
+    metrics, _ = _reduce_speculative_batch(samples)
     return metrics
 
 
-def _legacy_sample_counts(info: Any) -> SpeculativeCounts | None:
-    if info is None or not getattr(info, "legacy_counts", False):
-        return None
-
-    counts = getattr(info, "legacy_counts_availability", None)
-    if counts is None:
-        return None
-
-    accept_available = counts.accepted is not None and counts.proposed is not None and counts.proposed > 0
-    verify_available = counts.completion is not None and counts.verify is not None and counts.verify > 0
-
-    if not accept_available and not verify_available:
-        return None
-
-    return SpeculativeCounts(
-        accepted=counts.accepted if accept_available else None,
-        proposed=counts.proposed if accept_available else None,
-        verify=counts.verify if verify_available else None,
-        completion=counts.completion if verify_available else None,
-    )
-
-
-def _sample_counts(sample: Any) -> SpeculativeCounts | None:
-    """Compatibility cohort for the deprecated arithmetic sample averages."""
-    records = getattr(sample, "spec_generations", None)
-
+def _sample_counts(
+    sample: "Sample", generations: dict[tuple[str, str], SpeculativeGeneration]
+) -> SpeculativeCounts | None:
+    """Sum validated records within a sample for the legacy averages."""
+    records = sample.spec_generations
     if records is None:
-        metadata = getattr(sample, "metadata", None) or {}
-
-        # Old Agentic samples have no recoverable generation identities.
-        if "agentic_trace" in metadata:
-            return None
-
-        info = getattr(sample, "spec_info", None)
-        counts = getattr(info, "counts", None)
-
-        if counts is not None:
-            return counts
-
-        return _legacy_sample_counts(info)
-
-    if not isinstance(records, list) or not records:
-        return None
-
-    unique: dict[tuple[str, str], SpeculativeGeneration] = {}
-
-    for raw_record in records:
-        record = SpeculativeGeneration.from_dict(raw_record)
-        session_id = getattr(sample, "session_id", None)
-
-        if record is None or (session_id is not None and session_id != record.session_id):
-            return None
-
-        key = (record.session_id, record.generation_id)
-
-        if key in unique and unique[key] != record:
-            return None
-
-        unique[key] = record
+        return sample.spec_info.counts
 
     total = SpeculativeCounts(0, 0, 0, 0)
-
-    for record in unique.values():
-        total = total.plus(record.counts)
-
+    identities = {(record["session_id"], record["generation_id"]) for record in records}
+    for identity in identities:
+        total = total.plus(generations[identity].counts)
     return total
 
 
 def compute_speculative_log_metrics(
-    samples: list[Any],
+    samples: list["Sample"],
     *,
     enabled: bool = False,
 ) -> dict[str, int | float]:
     """Return existing-log keys without requiring a configured global
     engine."""
-    sample_counts = [_sample_counts(sample) for sample in samples]
+    if not enabled:
+        for sample in samples:
+            info = sample.spec_info
+            counts = info.counts
+            if (
+                sample.spec_generations is not None
+                or "agentic_trace" in (sample.metadata or {})
+                or (
+                    counts is not None
+                    and any(value is not None for value in (counts.accepted, counts.proposed, counts.verify))
+                )
+                or info.spec_draft_token_num > 0
+                or info.spec_verify_ct > 0
+            ):
+                break
+        else:
+            return {}
 
-    has_data = any(
-        getattr(sample, "spec_generations", None) is not None
-        or "agentic_trace" in (getattr(sample, "metadata", None) or {})
-        for sample in samples
-    )
+    metrics, generations = _reduce_speculative_batch(samples)
 
-    has_data |= any(
-        counts is not None
-        and any(
-            value is not None
-            for value in (
-                counts.accepted,
-                counts.proposed,
-                counts.verify,
-            )
-        )
-        for counts in sample_counts
-    )
-
-    # Old positive counts can reveal a legacy source even without a global flag.
-    has_data |= any(
-        (
-            getattr(
-                getattr(sample, "spec_info", None),
-                "spec_draft_token_num",
-                0,
-            )
-            or 0
-        )
-        > 0
-        or (
-            getattr(
-                getattr(sample, "spec_info", None),
-                "spec_verify_ct",
-                0,
-            )
-            or 0
-        )
-        > 0
-        for sample in samples
-    )
-
-    if not enabled and not has_data:
-        return {}
-
-    metrics = compute_speculative_metrics(samples)
-
-    if not samples or metrics["spec/conflicting_generation_count"] or metrics["spec/invalid_record_count"]:
+    if (
+        not samples
+        or metrics["spec/legacy_sample_count"]
+        or metrics["spec/conflicting_generation_count"]
+        or metrics["spec/invalid_record_count"]
+        or (metrics["spec/agentic_sample_count"] and metrics["spec/ordinary_sample_count"])
+    ):
         return metrics
 
-    source_counts = (
-        metrics["spec/agentic_sample_count"],
-        metrics["spec/ordinary_sample_count"],
-        metrics["spec/legacy_sample_count"],
-    )
-
-    if sum(count > 0 for count in source_counts) != 1:
-        return metrics
-
+    sample_counts = [_sample_counts(sample, generations) for sample in samples]
     for numerator, denominator, key in (
         ("accepted", "proposed", "spec_accept_rate"),
         ("completion", "verify", "spec_accept_length"),

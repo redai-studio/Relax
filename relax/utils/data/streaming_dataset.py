@@ -31,8 +31,9 @@ import threading
 import time
 from bisect import bisect_right
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Iterable, Iterator, Optional
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, Optional
+from weakref import ref
 
 import numpy as np
 
@@ -48,12 +49,16 @@ from relax.utils.data.data_utils import (
     parse_generalized_path,
     resolve_path_plan,
 )
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.types import Sample
 
 
 logger = get_logger(__name__)
+
+# Keep one open JSONL file per worker thread, even with many input shards.
+_JSONL_READ_CACHE = threading.local()
 
 __all__ = [
     "StreamingDataset",
@@ -65,6 +70,18 @@ __all__ = [
 ]
 
 
+class _JSONLReadEntry:
+    """Own the open file until the reader switches or the worker exits."""
+
+    def __init__(self, reader: "StreamingReader", pid: int, handle: BinaryIO) -> None:
+        self.handle = handle
+        self.reader = ref(reader)
+        self.pid = pid
+
+    def __del__(self) -> None:
+        self.handle.close()
+
+
 class StreamingReader:
     """Streaming file reader with random access support.
 
@@ -72,13 +89,25 @@ class StreamingReader:
     access to any line in the file.
     """
 
-    def __init__(self, path: str):
+    def __init__(
+        self,
+        path: str,
+        *,
+        pre_make_index: bool = False,
+        line_offsets_cache: dict | None = None,
+        with_source: bool = False,
+    ):
         """Initialize the streaming reader.
 
         Args:
             path: Path to the data file (JSONL or Parquet)
         """
         self.path, self.row_slice = parse_generalized_path(path)
+        self._pre_make_index = pre_make_index
+        self._line_offsets_cache = {} if line_offsets_cache is None else line_offsets_cache
+        self._cache_key = path
+        self.with_source = with_source
+        self._source_row_ids: list[int] = []
 
         if not os.path.exists(self.path):
             raise FileNotFoundError(f"Dataset path '{self.path}' does not exist.")
@@ -87,10 +116,18 @@ class StreamingReader:
         self._total_lines: Optional[int] = None
         self._is_parquet = self.path.endswith(".parquet")
         self._parquet_data: Optional[list] = None  # For parquet, we cache in memory
+        self._parquet_row_start = 0
 
         # Validate file format
         if not self.path.endswith((".jsonl", ".parquet")):
             raise ValueError(f"Unsupported file format: {self.path}. Supported formats are .jsonl and .parquet.")
+
+        if not self.with_source and not pre_make_index and not self._is_parquet and path in self._line_offsets_cache:
+            import ray
+
+            self._line_offsets = ray.get(self._line_offsets_cache[path])
+            self._total_lines = len(self._line_offsets)
+            logger.info(f"Reused data reading index for {self.path}: {self._total_lines} lines")
 
     def _build_index(self) -> None:
         """Build line offset index for JSONL files.
@@ -112,9 +149,11 @@ class StreamingReader:
         # blocks and avoid copying each entire row just to detect blank lines.
         with open(self.path, "rb", buffering=1024 * 1024) as f:
             offset = 0
-            for line in f:
+            for row_id, line in enumerate(f):
                 if not line.isspace():  # Skip empty lines
                     self._line_offsets.append(offset)
+                    if self.with_source:
+                        self._source_row_ids.append(row_id)
                 offset += len(line)
 
         # Apply row slice if specified
@@ -122,9 +161,15 @@ class StreamingReader:
             start = self.row_slice.start or 0
             stop = self.row_slice.stop or len(self._line_offsets)
             self._line_offsets = self._line_offsets[start:stop]
+            self._source_row_ids = self._source_row_ids[start:stop]
 
         self._total_lines = len(self._line_offsets)
         logger.info(f"Index built: {self._total_lines} lines")
+        if self._pre_make_index:
+            import ray
+
+            if ray.is_initialized():
+                self._line_offsets_cache[self._cache_key] = ray.put(self._line_offsets)
 
     def _load_parquet(self) -> None:
         """Load parquet file into memory."""
@@ -144,6 +189,7 @@ class StreamingReader:
 
         # Apply row slice if specified
         if self.row_slice is not None:
+            self._parquet_row_start = self.row_slice.indices(len(self._parquet_data))[0]
             start = self.row_slice.start or 0
             stop = self.row_slice.stop or len(self._parquet_data)
             self._parquet_data = self._parquet_data[start:stop]
@@ -173,14 +219,32 @@ class StreamingReader:
             raise IndexError(f"Index {idx} out of range [0, {self._total_lines})")
 
         if self._is_parquet:
-            return self._parquet_data[idx]
+            return self._with_source(self._parquet_data[idx], idx)
 
-        # Read from JSONL using line offset
-        offset = self._line_offsets[idx]
-        with open(self.path, "rb") as f:
-            f.seek(offset)
-            line = f.readline().decode("utf-8").strip()
-            return json.loads(line)
+        # Each thread needs its own seek position. The PID check also reopens
+        # a handle inherited through fork instead of sharing its seek position.
+        cached = getattr(_JSONL_READ_CACHE, "entry", None)
+        pid = os.getpid()
+        if cached is None or cached.reader() is not self or cached.pid != pid or cached.handle.closed:
+            if cached is not None:
+                cached.handle.close()
+            cached = _JSONLReadEntry(self, pid, open(self.path, "rb"))
+            _JSONL_READ_CACHE.entry = cached
+        handle = cached.handle
+        handle.seek(self._line_offsets[idx])
+        line = handle.readline().decode("utf-8").strip()
+        return self._with_source(json.loads(line), idx)
+
+    def _with_source(self, data: dict, idx: int) -> dict:
+        if not self.with_source:
+            return data
+        from relax.utils.agentic_obs.source import SourceRow
+
+        if self._is_parquet:
+            row_id = self._parquet_row_start + idx
+        else:
+            row_id = self._source_row_ids[idx]
+        return SourceRow(data, self.path, row_id)
 
     def iter_batch(self, indices: list[int]) -> Iterator[dict]:
         """Iterate over multiple indices efficiently.
@@ -199,7 +263,7 @@ class StreamingReader:
 
         if self._is_parquet:
             for idx in indices:
-                yield idx, self._parquet_data[idx]
+                yield idx, self._with_source(self._parquet_data[idx], idx)
             return
 
         # Sort indices for sequential reading (more efficient for HDD)
@@ -211,7 +275,7 @@ class StreamingReader:
                 offset = self._line_offsets[idx]
                 f.seek(offset)
                 line = f.readline().decode("utf-8").strip()
-                results[original_pos] = (idx, json.loads(line))
+                results[original_pos] = (idx, self._with_source(json.loads(line), idx))
 
         yield from results
 
@@ -220,20 +284,23 @@ class CompositeStreamingReader:
     """Compose multiple single-file StreamingReader instances into one logical
     reader with optional slicing over the concatenated sample stream."""
 
-    def __init__(self, paths: list[str], row_slice: Optional[slice] = None):
+    def __init__(self, paths: list[str], row_slice: Optional[slice] = None, **reader_kwargs: Any):
         if not paths:
             raise ValueError("paths must not be empty")
 
         self.paths = paths
         self.row_slice = row_slice
-        self.readers = [StreamingReader(path) for path in paths]
+        self.readers = [StreamingReader(path, **reader_kwargs) for path in paths]
         self._cumulative_lengths: list[int] = []
 
         # JSONL indexing only retains offsets and can overlap shared-filesystem
         # I/O. Keep Parquet loading serial: it materializes full rows in memory.
-        jsonl_readers = [reader for reader in self.readers if not reader._is_parquet]
+        jsonl_readers = [reader for reader in self.readers if not reader._is_parquet and reader._line_offsets is None]
         if len(jsonl_readers) > 1:
-            num_workers = min(16, len(jsonl_readers))
+            num_workers = Envs.RELAX_JSONL_INDEX_WORKERS
+            if num_workers <= 0:
+                raise ValueError("RELAX_JSONL_INDEX_WORKERS must be a positive integer")
+            num_workers = min(num_workers, len(jsonl_readers))
             started = time.monotonic()
             logger.info(f"Building indices for {len(jsonl_readers)} JSONL files with {num_workers} workers...")
             with ThreadPoolExecutor(max_workers=num_workers, thread_name_prefix="jsonl-index") as executor:
@@ -508,9 +575,9 @@ class PrefetchBuffer:
       for the background worker instead.
     - The cache is bounded by ``max_cached``; when full the prefetch thread
       pauses until consumers free space via ``get()`` calls.
-    - A ``ThreadPoolExecutor`` is used inside the prefetch thread to
-      parallelize video/image decoding across multiple files within a chunk,
-      since PyAV/FFmpeg releases the GIL during C-level decoding.
+    - A bounded rolling window keeps ``ThreadPoolExecutor`` workers busy.
+      Each result is published immediately; consumption still follows the
+      supplied index order, independently of completion order.
 
     Lifecycle::
 
@@ -519,29 +586,36 @@ class PrefetchBuffer:
         sample = buf.get(3)  # instant cache hit
     """
 
+    _PROCESS_TIMEOUT_SECONDS = 120.0
+
     def __init__(
         self,
         process_fn,
         chunk_size: int = 32,
         max_cached: int = 256,
         num_workers: int = 4,
+        *,
+        process_batch_fn: Callable[[list[int]], list[Any]] | None = None,
     ):
         """Initialize the prefetch buffer.
 
         Args:
             process_fn: ``fn(idx: int) -> Optional[Sample]`` — load and
                 process a single sample by index.
-            chunk_size: Number of indices to submit to the thread-pool at
-                a time inside the prefetch loop.
+            chunk_size: Maximum number of outstanding samples.
             max_cached: Maximum number of samples to keep in the cache
                 before the prefetch thread pauses.
             num_workers: Number of parallel workers in the internal
                 ``ThreadPoolExecutor`` for I/O-bound decoding.
+            process_batch_fn: Optional processor that returns one result per
+                requested index, in the same order.
         """
         self._process_fn = process_fn
         self._chunk_size = max(1, min(chunk_size, max_cached)) if max_cached > 0 else max(1, chunk_size)
         self._max_cached = max_cached
         self._num_workers = num_workers
+        self._process_batch_fn = process_batch_fn
+        self._work_size = max(1, self._chunk_size // max(1, num_workers)) if process_batch_fn else 1
 
         # Thread-safe cache: idx -> Optional[Sample]
         self._cache: dict[int, Optional[Sample]] = {}
@@ -565,10 +639,12 @@ class PrefetchBuffer:
         # Thread lifecycle
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._finished = True
 
         logger.info(
             f"PrefetchBuffer created: max_cached={max_cached}, chunk_size={chunk_size}, "
-            f"effective_chunk_size={self._chunk_size}, num_workers={num_workers}"
+            f"effective_chunk_size={self._chunk_size}, num_workers={num_workers}, "
+            f"samples_per_task={self._work_size}"
         )
 
     # -- Public API --------------------------------------------------------
@@ -593,6 +669,7 @@ class PrefetchBuffer:
             self._fallback_fetched_indices.clear()
             self._indices = list(indices)
             self._pos = 0
+            self._finished = False
             self._cache_updated.notify_all()
 
         # Create a fresh stop-event for the new thread so the old thread
@@ -602,7 +679,7 @@ class PrefetchBuffer:
         stop_event = self._stop
         self._thread = threading.Thread(target=self._run, args=(stop_event,), daemon=True, name="prefetch-worker")
         self._thread.start()
-        logger.info(f"PrefetchBuffer: started prefetching {len(indices)} samples")
+        logger.debug(f"PrefetchBuffer: started prefetching {len(indices)} samples")
 
     def get(self, idx: int) -> Optional[Sample]:
         """Return the sample for *idx*.
@@ -647,9 +724,9 @@ class PrefetchBuffer:
         """Wait until *idx* is present in the cache, or timeout/stop occurs."""
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._cache_updated:
-            while idx not in self._cache and not self._stop.is_set():
-                thread = self._thread
-                if thread is None or not thread.is_alive():
+            generation = self._stop
+            while idx not in self._cache and generation is self._stop and not generation.is_set():
+                if self._finished:
                     break
                 if deadline is None:
                     self._cache_updated.wait()
@@ -658,7 +735,7 @@ class PrefetchBuffer:
                 if remaining <= 0:
                     break
                 self._cache_updated.wait(timeout=remaining)
-            return idx in self._cache
+            return generation is self._stop and idx in self._cache
 
     @property
     def is_alive(self) -> bool:
@@ -700,113 +777,160 @@ class PrefetchBuffer:
     # -- Background thread -------------------------------------------------
 
     def _run(self, stop_event: threading.Event) -> None:
-        """Background prefetch loop.
-
-        Iterates through ``self._indices`` in order, loading chunks in parallel
-        via a ``ThreadPoolExecutor``.  Pauses when the cache is full and
-        resumes when ``get()`` frees space.
-
-        Args:
-            stop_event: Thread-local stop signal.  Each thread receives its
-                own ``Event`` so that ``set_index_order`` can replace
-                ``self._stop`` for the next thread without accidentally
-                un-stopping this one.
-        """
-        _MAX_SUBMIT_RETRIES = 3
+        """Publish completed samples and refill a bounded processing window."""
+        pending: dict[Future, tuple[int, ...]] = {}
+        started_at: dict[tuple[int, ...], float] = {}
+        expired: set[Future] = set()
         consecutive_failures = 0
+        pool: ThreadPoolExecutor | None = None
+        retry_pool: ThreadPoolExecutor | None = None
 
-        with ThreadPoolExecutor(max_workers=self._num_workers, thread_name_prefix="pf") as pool:
-            while not stop_event.is_set():
-                # 1. Get next chunk of indices
-                with self._lock:
-                    if self._pos >= len(self._indices):
-                        break  # All indices have been dispatched
-                    chunk = self._indices[self._pos : self._pos + self._chunk_size]
-                    self._pos += len(chunk)
+        def process(indices: tuple[int, ...]) -> list[Optional[Sample]]:
+            with self._lock:
+                if stop_event is not self._stop or stop_event.is_set():
+                    return [None] * len(indices)
+                started_at[indices] = time.monotonic()
+            if self._process_batch_fn is not None and len(indices) > 1:
+                return self._process_batch_fn(list(indices))
+            return [self._process_fn(indices[0])]
 
-                # 2. Filter out indices already in cache
-                with self._lock:
-                    to_fetch = []
-                    for idx in chunk:
-                        if idx in self._cache:
-                            continue
-                        if idx in self._fallback_fetched_indices:
-                            self._fallback_fetched_indices.discard(idx)
-                            self._prefetch_stale_drops += 1
-                            continue
-                        to_fetch.append(idx)
-                if not to_fetch:
-                    continue
-
-                # 3. Wait until cache has room for this chunk
-                while not stop_event.is_set():
-                    with self._lock:
-                        pending = []
-                        for idx in to_fetch:
-                            if idx in self._cache:
-                                continue
-                            if idx in self._fallback_fetched_indices:
-                                self._fallback_fetched_indices.discard(idx)
-                                self._prefetch_stale_drops += 1
-                                continue
-                            pending.append(idx)
-                        to_fetch = pending
-                        if not to_fetch:
-                            break
-                        if len(self._cache) + len(to_fetch) <= self._max_cached:
-                            break
-                        self._space_available.clear()
-                    # Wait for consumers to pop entries
-                    if not self._space_available.wait(timeout=0.1):
-                        continue
-
-                if not to_fetch:
-                    continue
-
-                if stop_event.is_set():
-                    return
-
-                # 4. Parallel-fetch all samples in the chunk
-                try:
-                    futures = {idx: pool.submit(self._process_fn, idx) for idx in to_fetch}
-                    results = {}
-                    for idx, fut in futures.items():
-                        try:
-                            results[idx] = fut.result(timeout=120)
-                        except Exception:
-                            logger.warning(f"Prefetch failed for index {idx}", exc_info=True)
-                            results[idx] = None
-                    consecutive_failures = 0
-                except Exception:
-                    consecutive_failures += 1
-                    logger.exception(
-                        f"Prefetch chunk submission failed (attempt {consecutive_failures}/{_MAX_SUBMIT_RETRIES})"
-                    )
-                    if consecutive_failures >= _MAX_SUBMIT_RETRIES:
-                        logger.error("Prefetch thread aborting after too many consecutive submission failures")
-                        break
-                    time.sleep(0.5)
-                    with self._lock:
-                        self._pos -= len(chunk)
-                    continue
-
-                # 5. Store results in cache
-                with self._cache_updated:
-                    for idx, sample in results.items():
-                        if idx in self._fallback_fetched_indices:
-                            self._fallback_fetched_indices.discard(idx)
-                            self._prefetch_stale_drops += 1
-                            continue
-                        self._cache[idx] = sample
-                    self._cache_updated.notify_all()
-
-        with self._cache_updated:
+        def publish(idx: int, sample: Optional[Sample]) -> None:
+            # Called under the generation lock, including for skipped samples.
+            if idx in self._fallback_fetched_indices:
+                self._fallback_fetched_indices.discard(idx)
+                self._prefetch_stale_drops += 1
+            else:
+                self._cache[idx] = sample
             self._cache_updated.notify_all()
-        logger.info(
-            f"Prefetch thread finished. Hit rate: {self.hit_rate:.1%} "
-            f"(hits={self._prefetch_hits}, misses={self._prefetch_misses}, "
-            f"stale_drops={self._prefetch_stale_drops})"
-        )
+
+        try:
+            pool = ThreadPoolExecutor(max_workers=self._num_workers, thread_name_prefix="pf")
+            while not stop_event.is_set():
+                with self._cache_updated:
+                    if stop_event is not self._stop or stop_event.is_set():
+                        return
+                    # Timed-out tasks keep their slot until they really finish.
+                    # A cached timeout sentinel shares its task's logical slot.
+                    in_flight = {idx for indices in pending.values() for idx in indices}
+                    occupied = set(self._cache) | in_flight
+                    while (
+                        self._pos < len(self._indices)
+                        and len(in_flight) < self._chunk_size
+                        and len(occupied) < self._max_cached
+                    ):
+                        limit = min(
+                            self._work_size, self._chunk_size - len(in_flight), self._max_cached - len(occupied)
+                        )
+                        indices = []
+                        skipped = set()
+                        pos = self._pos
+                        while pos < len(self._indices) and len(indices) < limit:
+                            idx = self._indices[pos]
+                            pos += 1
+                            if idx in occupied:
+                                continue
+                            if idx in self._fallback_fetched_indices and idx not in skipped:
+                                skipped.add(idx)
+                            else:
+                                indices.append(idx)
+                                occupied.add(idx)
+                        if indices:
+                            work = tuple(indices)
+                            try:
+                                future = pool.submit(process, work)
+                            except Exception:
+                                consecutive_failures += 1
+                                logger.exception("Prefetch task submission failed for indices %s", indices)
+                                if consecutive_failures >= 3:
+                                    return
+                                break
+                            pending[future] = work
+                            in_flight.update(indices)
+                            consecutive_failures = 0
+                        self._fallback_fetched_indices.difference_update(skipped)
+                        self._prefetch_stale_drops += len(skipped)
+                        self._pos = pos
+                    if not pending and self._pos >= len(self._indices):
+                        return
+                    self._space_available.clear()
+
+                if not pending:
+                    self._space_available.wait(timeout=0.1)
+                    continue
+
+                done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                with self._cache_updated:
+                    if stop_event is not self._stop or stop_event.is_set():
+                        return
+                    retries: list[tuple[int, bool]] = []
+                    for future in done:
+                        indices = pending.pop(future)
+                        started_at.pop(indices, None)
+                        if future in expired:
+                            expired.remove(future)
+                            continue
+                        try:
+                            samples = future.result()
+                            if len(samples) != len(indices):
+                                raise ValueError("Prefetch processor returned the wrong number of samples")
+                        except Exception:
+                            logger.warning("Prefetch failed for indices %s", indices, exc_info=True)
+                            if len(indices) > 1:
+                                retries.extend((idx, False) for idx in indices)
+                                continue
+                            samples = [None]
+                        for idx, sample in zip(indices, samples, strict=True):
+                            publish(idx, sample)
+                    now = time.monotonic()
+                    for future, indices in pending.items():
+                        start = started_at.get(indices)
+                        if (
+                            future not in expired
+                            and not future.done()
+                            and start is not None
+                            and now - start >= self._PROCESS_TIMEOUT_SECONDS
+                        ):
+                            logger.warning("Prefetch processing timed out for indices %s", indices)
+                            expired.add(future)
+                            if len(indices) > 1:
+                                retries.extend((idx, True) for idx in indices)
+                            else:
+                                publish(indices[0], None)
+                    # Keep retry work in the original sample slots, but let it
+                    # run even when expired batches still occupy every worker.
+                    for idx, timed_out in retries:
+                        if idx in self._fallback_fetched_indices:
+                            self._fallback_fetched_indices.discard(idx)
+                            self._prefetch_stale_drops += 1
+                            continue
+                        work = (idx,)
+                        try:
+                            executor = pool
+                            if timed_out:
+                                if retry_pool is None:
+                                    retry_pool = ThreadPoolExecutor(
+                                        max_workers=min(self._num_workers, self._work_size),
+                                        thread_name_prefix="pf-retry",
+                                    )
+                                executor = retry_pool
+                            pending[executor.submit(process, work)] = work
+                        except Exception:
+                            logger.exception("Prefetch retry submission failed for index %s", idx)
+                            return
+        finally:
+            # Running calls cannot be killed; they never publish into a new epoch.
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+            if retry_pool is not None:
+                retry_pool.shutdown(wait=False, cancel_futures=True)
+            with self._cache_updated:
+                if stop_event is self._stop:
+                    self._finished = True
+                    self._cache_updated.notify_all()
+            logger.info("Prefetch thread finished. Hit rate: %.1f%%", self.hit_rate * 100)
+
+
+_FILTERED_BY_LENGTH = Sample()  # Private sentinel; None denotes a read or processing failure.
 
 
 class StreamingDataset(BaseDataset):
@@ -857,6 +981,8 @@ class StreamingDataset(BaseDataset):
         custom_prompt_func=None,
         teacher_prompt_key: Optional[str] = None,
         teacher_multimodal_keys: Optional[dict] = None,
+        record_source: bool = False,
+        source_split: str = "train",
     ):
         """Initialize the streaming dataset.
 
@@ -907,11 +1033,12 @@ class StreamingDataset(BaseDataset):
         )
 
         # Streaming-specific components
+        self.source_split = source_split
         paths, row_slice = resolve_path_plan(path)
         if len(paths) == 1 and row_slice is None:
-            self.reader = StreamingReader(paths[0])
+            self.reader = StreamingReader(paths[0], with_source=record_source)
         else:
-            self.reader = CompositeStreamingReader(paths, row_slice)
+            self.reader = CompositeStreamingReader(paths, row_slice, with_source=record_source)
         self.buffer = SampleBuffer(max_size=buffer_size)
         self.index_manager = IndexManager(len(self.reader), seed=seed)
 
@@ -923,7 +1050,7 @@ class StreamingDataset(BaseDataset):
         self._prefetch_buffer: Optional[PrefetchBuffer] = None
         if multimodal_keys and prefetch_max_cached > 0:
             self._prefetch_buffer = PrefetchBuffer(
-                process_fn=self._prefetch_process_single,
+                process_fn=lambda idx: self._prepare_sample(self.reader[idx]),
                 chunk_size=prefetch_chunk_size,
                 max_cached=prefetch_max_cached,
                 num_workers=prefetch_num_workers,
@@ -934,24 +1061,6 @@ class StreamingDataset(BaseDataset):
                 f"num_workers={prefetch_num_workers}"
             )
         self._prefetch_hits_log_counter = 0
-
-    def _prefetch_process_single(self, idx: int) -> Optional[Sample]:
-        """Process a single index for prefetching.
-
-        Called by the PrefetchBuffer's worker threads.  Each call loads
-        a single sample (including heavy video/image I/O) and returns it.
-
-        NOTE: We intentionally do NOT access ``self.buffer`` (SampleBuffer)
-        here because SampleBuffer is not thread-safe and these calls run
-        in parallel worker threads.
-        """
-        try:
-            raw_data = self.reader[idx]
-            sample = self._process_raw_data(raw_data)
-            return sample
-        except Exception as e:
-            logger.warning(f"Prefetch: error processing index {idx}: {e}")
-            return None
 
     def __len__(self) -> int:
         """Return total number of samples in the dataset."""
@@ -970,28 +1079,25 @@ class StreamingDataset(BaseDataset):
         """
         self.index_manager.shuffle(epoch_id)
         self.epoch_id = epoch_id
-        # Trigger prefetch with the remaining upcoming index order
+        self._reset_prefetch_window()
+
+    def _reset_prefetch_window(self) -> None:
         if self._prefetch_buffer is not None and self.index_manager.indices is not None:
             remaining = self.index_manager.indices[self.index_manager.position :]
-            self._prefetch_buffer.set_index_order(list(remaining))
+            self._prefetch_buffer.set_index_order(remaining)
             logger.info(
-                f"Prefetch: triggered for epoch {epoch_id}, "
-                f"{len(remaining)} indices remaining (position={self.index_manager.position})"
+                f"Prefetch window: epoch={self.index_manager.current_epoch}, "
+                f"position={self.index_manager.position}, remaining={len(remaining)}"
             )
 
-    def _process_raw_data(self, data: dict) -> Optional[Sample]:
-        """Process raw data into a Sample.
-
-        Uses the shared _process_data from BaseDataset.
-
-        Args:
-            data: Raw data dict from file
-
-        Returns:
-            Sample or None if filtered out
-        """
+    def _record_consumed(self, sample: Optional[Sample]) -> Optional[Sample]:
         self._total_processed += 1
+        if sample is _FILTERED_BY_LENGTH:
+            self._filter_count += 1
+            return None
+        return sample
 
+    def _prepare_sample(self, data: dict) -> Optional[Sample]:
         try:
             sample = self._process_data(data)
 
@@ -1004,8 +1110,7 @@ class StreamingDataset(BaseDataset):
                     self.max_length,
                     apply_chat_template_kwargs=self.apply_chat_template_kwargs,
                 ):
-                    self._filter_count += 1
-                    return None
+                    return _FILTERED_BY_LENGTH
 
             return sample
 
@@ -1022,9 +1127,9 @@ class StreamingDataset(BaseDataset):
         that ``IndexManager.position`` stays exactly in sync with the index
         sequence given to ``PrefetchBuffer.set_index_order()``.
 
-        Without prefetch, indices are fetched in small batches for
-        efficiency (acceptable since there is no ordering contract to
-        honour with a background thread).
+        Without prefetch, indices are fetched in small batches bounded by
+        the remaining sample count, so every fetched index is processed.
+        Filtered samples are replaced in subsequent iterations.
 
         Args:
             n: Number of samples to get
@@ -1049,19 +1154,11 @@ class StreamingDataset(BaseDataset):
             indices, epoch_crossed = self.index_manager.get_next_indices(1)
             if epoch_crossed and not crossed_epoch:
                 crossed_epoch = True
-                # IndexManager already shuffled the new epoch internally.
-                # Re-trigger prefetch immediately for the remaining indices
-                # so subsequent get() calls hit the cache instead of falling
-                # back to synchronous loading.
-                remaining = self.index_manager.indices[self.index_manager.position :]
-                self._prefetch_buffer.set_index_order(list(remaining))
-                logger.info(
-                    f"Prefetch: epoch crossing detected, re-triggered with "
-                    f"{len(remaining)} indices (epoch={self.index_manager.current_epoch})"
-                )
+                # IndexManager has shuffled the new epoch, but prefetch still follows the old order.
+                self._reset_prefetch_window()
             idx = indices[0]
 
-            sample = self._prefetch_buffer.get(idx)
+            sample = self._record_consumed(self._prefetch_buffer.get(idx))
 
             if sample is None:
                 # Prefetch returned None — either the sample was filtered
@@ -1094,24 +1191,15 @@ class StreamingDataset(BaseDataset):
 
         while len(samples) < n and attempts < max_attempts:
             need = n - len(samples)
-            fetch_size = min(need * 2, 100)
+            # Every fetched index advances the cursor, so do not over-fetch.
+            fetch_size = min(need, 100)
 
             indices, epoch_crossed = self.index_manager.get_next_indices(fetch_size)
             crossed_epoch = crossed_epoch or epoch_crossed
 
+            attempts += len(indices)
             for idx in indices:
-                if len(samples) >= n:
-                    break
-
-                attempts += 1
-
-                sample = self.buffer.get(idx)
-                if sample is None:
-                    raw_data = self.reader[idx]
-                    sample = self._process_raw_data(raw_data)
-                    if sample is not None:
-                        self.buffer.put(idx, sample)
-
+                sample = self[idx]
                 if sample is not None:
                     samples.append(sample)
 
@@ -1137,7 +1225,7 @@ class StreamingDataset(BaseDataset):
             return sample
 
         raw_data = self.reader[idx]
-        sample = self._process_raw_data(raw_data)
+        sample = self._record_consumed(self._prepare_sample(raw_data))
 
         if sample is not None:
             self.buffer.put(idx, sample)
@@ -1166,6 +1254,7 @@ class StreamingDataset(BaseDataset):
         self.index_manager.load_state(state)
         self._filter_count = state.get("filter_count", 0)
         self._total_processed = state.get("total_processed", 0)
+        self._reset_prefetch_window()
 
     def get_stats(self) -> dict:
         """Get dataset statistics."""

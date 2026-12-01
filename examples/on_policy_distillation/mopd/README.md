@@ -4,7 +4,7 @@
 
 MOPD (Multi-Teacher On-Policy Distillation) 实现多教师在线蒸馏，允许一个学生模型同时从多个异构教师模型中学习。每个教师专注于不同的数据领域（如文本数学、视觉几何），框架按样本的 `data_source` 把它路由到对应教师，请求 token 级 log-probability，实现跨模态、跨领域的知识传递。
 
-教师由 **Relax 托管**：只需通过 `--opd-teacher-routes` 提供 `{data_source: HF 权重路径}`，Relax 会为每个教师自动拉起一个专用 SGLang 服务，运行时注入真实 URL。**无需手动 `sglang.launch_server`、无需管理端口。**
+教师由 **Relax 托管**：通过 `--opd-teacher-routes` 提供 `{data_source: HF 权重路径}`，默认每个教师使用专用 SGLang 副本，兼容的教师也可以共享副本。**无需手动 `sglang.launch_server`、无需管理端口。**
 
 本示例场景：
 
@@ -25,7 +25,9 @@ actor 卡池（一整块 placement group，大小 = ACTOR_GPUS）
 - **训练阶段**：actor 用满整块卡池训练 student。
 - **rollout 阶段**：student rollout 占前段 bundle，teacher 占后段 bundle，两边都从 offload 状态 onload 回显存。
 - **硬约束（框架强制校验）**：`ROLLOUT_GPUS + TEACHER_GPUS == ACTOR_GPUS`，不满足会在启动时直接抛 `ValueError`。
-- `--colocate --offload` 必须同时开启；`--rollout-num-gpus` 必须等于 `ROLLOUT_GPUS`。
+- 训练时使用 `--colocate --offload`，`--rollout-num-gpus` 对应 `ROLLOUT_GPUS`。
+
+只验证采样和打分时，在同一份 MOPD 配置中加上 `--debug-rollout-only`，并把示例中的 `--sglang-load-format dummy` 改为 `auto`。Student 从 `--hf-checkpoint` 加载权重，按原 GPU 分区生成样本并交给对应的 Teacher 打分。此模式跳过 Actor 训练，Student 和 Teacher 在批次之间保持驻留。
 
 ## 提供的脚本
 
@@ -51,6 +53,18 @@ actor 卡池（一整块 placement group，大小 = ACTOR_GPUS）
 ```
 
 每个 teacher 内部按 `--teacher-num-gpus-per-engine` 拆成多副本，round-robin 分担同一 data_source 的请求量。
+
+### 多个 Teacher 共用一组副本
+
+同一 BF16 基座微调出的 Teacher 可以共用引擎。各 checkpoint 需要有相同的模型配置、tokenizer 和输入处理方式。将 `TEACHER_A`、`TEACHER_B` 设为路由配置中两个兼容 checkpoint 的目录，`PACKAGE_DIR` 设为各 Teacher 节点均可读取的新目录。从仓库根目录制包，第一个 checkpoint 是初始 Teacher：
+
+```bash
+python -m tools.mopd.pack_teacher_pair \
+  --checkpoints "$TEACHER_A" "$TEACHER_B" \
+  --tp-size 2 --output "$PACKAGE_DIR"
+```
+
+训练时沿用相同的路由配置，加上 `--opd-teacher-delta-dir "$PACKAGE_DIR"` 和与制包 TP 一致的 `--teacher-num-gpus-per-engine 2`。更新 checkpoint 后重新制包。8 张 Teacher 卡组成 4 个 TP2 副本。各副本优先处理当前权重对应的请求，换权时只排空本副本，其他副本继续打分。
 
 ## 数据准备
 
@@ -117,9 +131,15 @@ MODEL_DIR=/root/models DATA_DIR=/root/data bash run-mopd-qwen35-35ba3b-16xgpu-co
 }
 ```
 
-rollout 阶段按每条样本的 `data_source` 找到对应教师，请求 token 级 log-probability；某个教师请求失败或超时会逐样本回退到 rollout log-probs，仅当一整步内所有非空样本都失败才报错中断。
+Student 生成前，Relax 从配置的路由字段（默认 `data_source`）确定 `Sample.metadata["teacher_id"]`。
+回答生成后，评分直接使用这个 Teacher 身份选择副本，结果写回对应回答。
 
-> `--resource` 里 `teacher` 的 GPU 数是教师总预算，先在教师间平均分配（要求整除），每个教师再按 `--teacher-num-gpus-per-engine` 拆成若干副本（副本 TP=该值），rollout 时先路由到教师再在其副本间 round-robin。
+普通 rollout 和 Agentic rollout 每轮按 Teacher 记录两项指标。Agentic 在放行 Session 生成前登记，同一个 Session 导出多条样本只计一条回答。
+
+- `mopd/by_teacher/<teacher_id>/responses` 统计本轮登记的 Student 回答，也包括上轮仍待提交的回答。同一回答在本轮重试只算一次。
+- `mopd/by_teacher/<teacher_id>/awaiting_submission` 统计其中尚待提交评分的回答。回答进入 `_teacher_prefill()`、逐条生成被取消或整组跳过评分时移出，重试时重新计入。
+
+> `--resource` 里 `teacher` 的 GPU 数是教师总预算。专用模式按教师平分预算，再按 `--teacher-num-gpus-per-engine` 拆副本。共享模式将总预算按同一个 TP 大小直接拆成一个副本池。
 
 ## 奖励路由：`rm_type=mopd`
 

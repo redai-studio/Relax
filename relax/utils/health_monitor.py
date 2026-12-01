@@ -1,9 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import threading
+from collections.abc import Callable
 
 import ray
-from ray.exceptions import RayActorError
+from ray.actor import ActorHandle
+from ray.exceptions import ActorDiedError, RayActorError
 
 from relax.utils.logging_utils import get_logger
 
@@ -24,8 +26,9 @@ class RolloutHealthMonitor:
     - stop(): Stop the monitor thread completely (called during dispose)
     """
 
-    def __init__(self, engine_group, args):
+    def __init__(self, engine_group, args, on_actor_dead: Callable[[int, ActorHandle], None] | None = None):
         self._engine_group = engine_group
+        self._on_actor_dead = on_actor_dead
 
         self._thread = None
         self._stop_event = None
@@ -65,7 +68,7 @@ class RolloutHealthMonitor:
         logger.info("RolloutHealthMonitor started (in paused state).")
         return True
 
-    def stop(self) -> None:
+    def stop(self, timeout: float | None = None) -> None:
         """Stop the health monitor thread completely.
 
         Called during dispose.
@@ -79,10 +82,14 @@ class RolloutHealthMonitor:
         # Also clear pause to let the thread exit
         if self._pause_event:
             self._pause_event.clear()
-        timeout = self._check_timeout + self._check_interval + 5
+        self._is_checking_enabled = False
+        if timeout is None:
+            timeout = self._check_timeout + self._check_interval + 5
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
-            logger.warning("Rollout health monitor thread did not terminate within %.1fs", timeout)
+            if timeout > 0:
+                logger.warning("Rollout health monitor thread did not terminate within %.1fs", timeout)
+            return  # Keep its stop event and handle until the thread actually exits.
         else:
             logger.info("RolloutHealthMonitor stopped.")
 
@@ -180,6 +187,11 @@ class RolloutHealthMonitor:
                 f"Health check failed for rollout engine {rollout_engine_id} "
                 f"(actor is dead). Killing actor immediately. Exception: {e}"
             )
+            if isinstance(e, ActorDiedError) and self._on_actor_dead is not None:
+                self._on_actor_dead(rollout_engine_id, engine)
+                slot = rollout_engine_id * self._engine_group.nodes_per_engine
+                if self._engine_group.all_engines[slot] is not engine:
+                    return
             self._kill_engine(rollout_engine_id=rollout_engine_id)
         except Exception as e:
             # Soft failure: the actor is alive but the sglang subprocess is

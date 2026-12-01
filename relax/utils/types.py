@@ -8,18 +8,16 @@ from typing import Any
 import numpy as np
 import torch
 
+from relax.utils.agentic_obs.records import UNASSIGNED_SAMPLE_EXPORT_ID
 from relax.utils.speculative import (
     SPEC_TOKEN_COUNT_KEYS,
     SpeculativeCounts,
 )
 
 
-_SPEC_TOKEN_COUNT_KEYS = SPEC_TOKEN_COUNT_KEYS
-
-
 def get_spec_token_counts(meta_info: dict[str, Any]) -> tuple[int, int]:
     """Extract speculative decoding counts across SGLang metadata versions."""
-    for accept_key, draft_key in _SPEC_TOKEN_COUNT_KEYS:
+    for accept_key, draft_key in SPEC_TOKEN_COUNT_KEYS:
         if accept_key in meta_info and draft_key in meta_info:
             counts = SpeculativeCounts.from_meta_info(meta_info)
             return counts.accepted or 0, counts.proposed or 0
@@ -47,7 +45,11 @@ class Sample:
     loss_mask: list[int] | None = None
     weight_versions: list[str] = field(default_factory=list)
     rollout_log_probs: list[float] | None = None  # Log probabilities from rollout engine
+    rollout_topk_token_ids: np.ndarray | None = None  # [response_length, K], int32; -1 pads observations
+    rollout_topk_log_probs: np.ndarray | None = None  # [response_length, K], float32; generation-time log-q
+    rollout_topk_support_complete: np.ndarray | None = None  # [response_length], bool; verified sampler coverage
     rollout_routed_experts: np.ndarray | None = None  # [seq_len - 1, num_layers, topk]
+    rollout_replay_refs: dict[str, Any] | None = None
     remove_sample: bool = False
     abort_count: int = 0  # Number of times this sample has been aborted
 
@@ -67,10 +69,9 @@ class Sample:
     teacher_prompt: str | list[dict[str, str]] | None = None
     teacher_multimodal_inputs: dict[str, Any] | None = None
     teacher_tokens: list[int] | None = None  # expanded teacher_prompt_tokens + response_tokens
+    teacher_rollout_tokens: list[int] | None = None  # collapsed teacher prompt + the same response tokens
     teacher_prompt_length: int | None = None  # number of teacher prompt tokens in teacher_tokens (expanded)
     teacher_image_data: dict[str, list] | None = None  # base64-encoded teacher media for SGLang payload
-    teacher_image_b64_list: list[str] | None = None  # raw base64-PNG list for OPD pre-expanded teacher path
-    teacher_image_grid_thw: Any = None  # HF processor image_grid_thw, [[t, h, w], ...]
 
     class Status(Enum):
         PENDING = "pending"
@@ -89,10 +90,25 @@ class Sample:
     # metadata used during training, e.g., what loss to use for this sample.
     train_metadata: dict | None = None
 
-    # Session ID for consistent hashing routing (used when router policy is consistent_hashing)
+    # Session affinity key for consistent_hashing and manual routing without a prompt group.
     session_id: str | None = None
 
+    # Join key for agentic observability: stamped by the owning SessionShard at
+    # export time and carried unchanged through reward, transfer and training so
+    # the JSONL streams under --dump-agentic-obs can be joined. -1 means
+    # "not an agentic export" (see relax.utils.agentic_obs.records).
+    sample_export_id: int = UNASSIGNED_SAMPLE_EXPORT_ID
+    agentic_group_id: str | None = None
+    agentic_event_seq: int = 0
+    agentic_terminal: bool = False
+    # Immutable source snapshot shared by replicas; never sent through TQ.
+    agentic_prompt_source: dict[str, Any] | None = None
+
     non_generation_time: float = 0.0  # time spent in non-generation steps
+
+    @property
+    def response_key(self) -> int | str | None:
+        return self.index if self.index is not None else self.session_id
 
     @dataclass
     class SpecInfo:
@@ -103,7 +119,6 @@ class Sample:
 
         counts: SpeculativeCounts | None = None
         legacy_counts: bool = False
-        legacy_counts_availability: SpeculativeCounts | None = None
 
         @property
         def spec_accept_rate(self) -> float:
@@ -126,9 +141,7 @@ class Sample:
             ):
                 self.legacy_counts = True
 
-            if self.legacy_counts:
-                self.legacy_counts_availability = None
-            else:
+            if not self.legacy_counts:
                 self.counts = counts if self.counts is None else self.counts.plus(counts)
 
             spec_accept_token_num, spec_draft_token_num = get_spec_token_counts(meta_info)
@@ -145,9 +158,6 @@ class Sample:
                 "completion_token_num": self.completion_token_num,
                 "counts": (self.counts.to_dict() if self.counts is not None else None),
                 "legacy_counts": self.legacy_counts,
-                "legacy_counts_availability": (
-                    self.legacy_counts_availability.to_dict() if self.legacy_counts_availability is not None else None
-                ),
             }
 
         @staticmethod
@@ -170,20 +180,7 @@ class Sample:
             if data.get("counts") is not None:
                 info.counts = SpeculativeCounts.from_dict(data["counts"])
 
-            original_legacy_payload = "counts" not in data
-            info.legacy_counts = bool(
-                data.get(
-                    "legacy_counts",
-                    original_legacy_payload,
-                )
-            )
-
-            if "legacy_counts_availability" in data:
-                availability = data.get("legacy_counts_availability")
-                if availability is not None:
-                    info.legacy_counts_availability = SpeculativeCounts.from_dict(availability)
-            elif original_legacy_payload:
-                info.legacy_counts_availability = legacy
+            info.legacy_counts = bool(data.get("legacy_counts", "counts" not in data))
 
             return info
 

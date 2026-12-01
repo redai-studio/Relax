@@ -6,6 +6,7 @@ import copy
 import json
 import os
 from argparse import Namespace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 import torch
@@ -13,11 +14,11 @@ import torch.distributed as dist
 
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.utils.logging_utils import get_logger
-from relax.utils.opd import opd_opsd_worker
+from relax.utils.metrics.rollout_metrics import compute_mopd_metrics  # noqa: F401 - keep the existing import path
 
 
 if TYPE_CHECKING:
-    from relax.utils.types import RolloutBatch, Sample
+    from relax.utils.types import RolloutBatch
 
 
 logger = get_logger(__name__)
@@ -70,7 +71,7 @@ def is_managed_opd_teacher_enabled(args: Any) -> bool:
             getattr(args, "teacher_hf_checkpoint", None) is not None
             or getattr(args, "opd_teacher_routes", None) is not None
         )
-        and getattr(args, "resource", None) is not None
+        and args.resource is not None
         and "teacher" in args.resource
     )
 
@@ -78,8 +79,8 @@ def is_managed_opd_teacher_enabled(args: Any) -> bool:
 def is_managed_opd_teacher_colocate(args: Any) -> bool:
     return (
         is_managed_opd_teacher_enabled(args)
-        and getattr(args, "colocate", False)
-        and not getattr(args, "hybrid", False)
+        and args.colocate
+        and not args.hybrid
         and "actor" in args.resource
         and "rollout" in args.resource
     )
@@ -144,11 +145,31 @@ def build_teacher_overrides(args: Any, colocate_sync: bool = False) -> dict[str,
     overrides["model_path"] = args.teacher_hf_checkpoint
     overrides.setdefault("load_format", "auto")
     overrides.setdefault("enable_memory_saver", colocate_sync)
+    if getattr(args, "opd_teacher_delta_dir", None):
+        from relax.backends.sglang.adts import LOADER
+
+        # Match the weight layout of the SGLang TP group used to build the package.
+        loaders = overrides.get("custom_weight_loader", getattr(args, "sglang_custom_weight_loader", None)) or []
+        overrides.update(
+            dtype="bfloat16",
+            load_format="auto",
+            dp_size=1,
+            pp_size=1,
+            ep_size=1,
+            quantization=None,
+            speculative_algorithm=None,
+            speculative_draft_model_path=None,
+            custom_weight_loader=list(dict.fromkeys([*loaders, LOADER])),
+        )
     return overrides
 
 
 def build_teacher_engine_args(args: Any, overrides: dict[str, object]) -> Any:
     teacher_args = copy.copy(args)
+    # Only policy generations contribute replay data to the training batch.
+    teacher_args.use_rollout_routing_replay = False
+    teacher_args.use_rollout_indexer_replay = False
+    teacher_args.use_rollout_mm_embedding_replay = False
     for key, value in overrides.items():
         setattr(teacher_args, f"sglang_{key}", value)
     return teacher_args
@@ -183,7 +204,7 @@ def create_managed_opd_teacher_manager(
     urls = ray.get(teacher_manager.get_urls.remote())
     logger.info(f"[OPD teacher] TeacherManager initialized successfully: urls={urls}")
 
-    if shared_pg and getattr(args, "offload_rollout", False):
+    if shared_pg and args.offload_rollout:
         logger.info("[OPD teacher] Offloading teacher engines before actor init")
         ray.get(teacher_manager.offload.remote())
 
@@ -191,7 +212,7 @@ def create_managed_opd_teacher_manager(
 
 
 def maybe_start_managed_opd_teacher(args: Any, *, runtime_env: dict | None = None) -> tuple[Any, Any]:
-    if not is_managed_opd_teacher_enabled(args) or getattr(args, "debug_train_only", False):
+    if not is_managed_opd_teacher_enabled(args) or args.debug_train_only:
         return None, None
 
     # ── Multi-teacher (MOPD) path: --opd-teacher-routes ────────────────────
@@ -212,7 +233,7 @@ def maybe_start_managed_opd_teacher(args: Any, *, runtime_env: dict | None = Non
         )
         shared_pg = create_placement_group(
             num_gpus=actor_gpus,
-            node_group_affinity=getattr(args, "enable_affinity", True),
+            node_group_affinity=args.enable_affinity,
         )
 
     # args.resource["teacher"] = [num_cpus, num_gpus]. The teacher replica layout
@@ -248,6 +269,95 @@ def maybe_start_managed_opd_teacher(args: Any, *, runtime_env: dict | None = Non
     return shared_pg, teacher_manager
 
 
+def _parse_teacher_routes(
+    routes_json: str, total_gpus: int, gpus_per_replica: int | None = None
+) -> dict[str, dict[str, Any]]:
+    """Normalize equal-share paths or explicit per-teacher GPU budgets."""
+    routes = json.loads(routes_json)
+    if not isinstance(routes, dict) or not routes:
+        raise ValueError("--opd-teacher-routes must be a non-empty JSON object.")
+
+    # Legacy format: {"source": "/path", ...} splits total_gpus equally.
+    if all(isinstance(v, str) for v in routes.values()):
+        if total_gpus % len(routes) != 0:
+            raise ValueError(
+                f"Total teacher GPUs ({total_gpus}) must be evenly divisible by number of teachers ({len(routes)})."
+            )
+        share = total_gpus // len(routes)
+        routes = {source: {"checkpoint_path": path, "num_gpus": share} for source, path in routes.items()}
+
+    for source, spec in routes.items():
+        if not isinstance(spec, dict) or "checkpoint_path" not in spec or "num_gpus" not in spec:
+            raise ValueError(
+                f"Invalid teacher route {source!r}: must be a checkpoint path string or an object "
+                "with 'checkpoint_path' and 'num_gpus'."
+            )
+        num_gpus = spec["num_gpus"]
+        if not isinstance(num_gpus, int) or num_gpus <= 0:
+            raise ValueError(f"Teacher {source!r}: num_gpus must be a positive integer.")
+        if gpus_per_replica and num_gpus % gpus_per_replica != 0:
+            raise ValueError(
+                f"Teacher '{source}': GPUs ({num_gpus}) must be divisible by "
+                f"--teacher-num-gpus-per-engine ({gpus_per_replica})."
+            )
+
+    if sum(spec["num_gpus"] for spec in routes.values()) != total_gpus:
+        raise ValueError(f"Teacher route GPU budgets must sum to total teacher GPUs ({total_gpus}).")
+
+    return routes
+
+
+def _start_shared_teacher(
+    args: Any, routes: dict[str, str], pg: Any, runtime_env: dict | None, route_ids: dict[str, str], initial: str
+) -> tuple[Any, list]:
+    import ray
+    from ray.util.placement_group import remove_placement_group
+
+    from relax.distributed.ray.teacher_manager import SharedTeacherManager, TeacherManager
+
+    teacher_args = copy.copy(args)
+    teacher_args.teacher_hf_checkpoint = routes[initial]
+    teacher_args.teacher_sglang_disable_cuda_graph = True
+    total_gpus = args.resource["teacher"][1]
+    gpus_per_engine = args.teacher_num_gpus_per_engine or total_gpus
+    replicas = total_gpus // gpus_per_engine
+    options = with_control_plane_affinity(args, {"num_cpus": 1, "num_gpus": 0, "runtime_env": runtime_env})
+    physical = owner = None
+    try:
+        physical = TeacherManager.options(**options).remote(
+            teacher_args, replicas, gpus_per_engine, pg=pg, shared_pg=True
+        )
+        urls = ray.get(physical.get_urls.remote())
+        if len(urls) != replicas:
+            raise RuntimeError(f"Expected {replicas} shared Teacher replicas, got {len(urls)} endpoints")
+        owner = SharedTeacherManager.options(**options).remote(
+            args, physical, urls, initial_teacher=initial, teacher_to_adts_id=route_ids, tp_size=gpus_per_engine
+        )
+        ray.get(owner.initialize.remote())
+        if args.offload_rollout:
+            ray.get(owner.offload.remote())
+    except BaseException:
+        try:
+            shutdown_managed_opd_teacher(physical)
+        finally:
+            if owner is not None:
+                ray.kill(owner)
+            if physical is not None:
+                ray.kill(physical)
+            remove_placement_group(pg[0])
+        raise
+
+    args.opd_teacher_routes_map = dict.fromkeys(routes, urls)
+    logger.info(
+        "Shared Teacher ready: replicas=%s, GPUs per replica=%s, active=%s, routes=%s",
+        replicas,
+        gpus_per_engine,
+        initial,
+        list(routes),
+    )
+    return pg, [owner]
+
+
 def _start_managed_multi_teacher(
     args: Any,
     routes_json: str,
@@ -256,39 +366,33 @@ def _start_managed_multi_teacher(
 ) -> tuple[Any, list]:
     """Launch multiple managed teachers for MOPD and inject routes into args.
 
-    Each teacher (one per ``data_source``) gets an equal share of the 'teacher'
-    resource GPUs; that share is further split into replicas of TP size
-    ``--teacher-num-gpus-per-engine``. Every teacher's replica URLs are
-    collected into a list and written to
+    With an ADTS package, one physical pool serves all logical teachers.
+    Otherwise each teacher (one per ``data_source``) gets an equal share by
+    default, or an explicit ``num_gpus`` budget; that budget is split into
+    replicas of TP size ``--teacher-num-gpus-per-engine``. Every teacher's
+    replica URLs are collected into a list and written to
     ``args.opd_teacher_routes_map[data_source]`` so the per-sample router
     (``_pick_teacher_url``) can route by data_source and then round-robin
     across that teacher's replicas.
     """
-    import copy
-
     import ray
 
-    routes_map: dict[str, str] = json.loads(routes_json)
-    if not routes_map:
-        raise ValueError("--opd-teacher-routes must be a non-empty JSON object.")
-
-    num_teachers = len(routes_map)
     _, total_teacher_gpus = args.resource["teacher"]
-    if total_teacher_gpus % num_teachers != 0:
-        raise ValueError(
-            f"Total teacher GPUs ({total_teacher_gpus}) must be evenly divisible by "
-            f"number of teachers ({num_teachers})."
-        )
-    gpus_per_teacher = total_teacher_gpus // num_teachers
+    teacher_tp = getattr(args, "teacher_num_gpus_per_engine", None)
+    delta_dir = getattr(args, "opd_teacher_delta_dir", None)
+    if delta_dir:
+        from relax.backends.sglang.adts import package_teacher_ids
 
-    # Per-teacher replica layout: TP size = --teacher-num-gpus-per-engine (default
-    # = all of that teacher's GPUs, i.e. a single replica).
-    gpus_per_replica = getattr(args, "teacher_num_gpus_per_engine", None) or gpus_per_teacher
-    if gpus_per_teacher % gpus_per_replica != 0:
-        raise ValueError(
-            f"Per-teacher GPUs ({gpus_per_teacher}) must be divisible by "
-            f"--teacher-num-gpus-per-engine ({gpus_per_replica})."
-        )
+        routes = json.loads(routes_json)
+        if not isinstance(routes, dict) or not routes or not all(isinstance(path, str) for path in routes.values()):
+            raise ValueError("--opd-teacher-delta-dir expects a map from Teacher name to checkpoint path.")
+        routes = {route: str(Path(path).resolve()) for route, path in routes.items()}
+        if teacher_tp is not None and (teacher_tp <= 0 or total_teacher_gpus % teacher_tp):
+            raise ValueError("The shared Teacher GPU budget must be divisible by the GPUs per engine.")
+        args.opd_teacher_delta_dir = str(Path(delta_dir).resolve())
+        route_ids, initial = package_teacher_ids(args.opd_teacher_delta_dir, routes, teacher_tp or total_teacher_gpus)
+    else:
+        instance_specs = _parse_teacher_routes(routes_json, total_teacher_gpus, teacher_tp)
 
     if not is_managed_opd_teacher_colocate(args):
         raise ValueError(
@@ -300,7 +404,7 @@ def _start_managed_multi_teacher(
     # MOPD is colocate-only: all teachers SHARE the actor/rollout placement group
     # (same as the single-teacher colocate path). During training the actor uses
     # all GPUs; during rollout student-rollout occupies bundles [0, rollout_gpus)
-    # and teacher_k occupies [rollout_gpus + k*gpus_per_teacher, +gpus_per_teacher).
+    # and teachers occupy consecutive regions sized by their individual budgets.
     # This requires rollout_gpus + total_teacher_gpus == actor_gpus. Both this
     # placement-group import and TeacherManager's (below) pull in the full SGLang/
     # transformers dependency chain, so they stay deferred until every ValueError
@@ -322,16 +426,15 @@ def _start_managed_multi_teacher(
 
     shared_pg = create_placement_group(
         num_gpus=actor_gpus,
-        node_group_affinity=getattr(args, "enable_affinity", True),
+        node_group_affinity=args.enable_affinity,
     )
+    if delta_dir:
+        return _start_shared_teacher(args, routes, shared_pg, runtime_env, route_ids, initial)
     logger.info(
         f"[MOPD teacher] colocate mode: shared actor PG={actor_gpus} GPU, "
-        f"rollout={rollout_gpus}, teachers start at bundle {rollout_gpus} "
-        f"({gpus_per_teacher} GPU/teacher)"
-    )
-    logger.info(
-        f"[MOPD teacher] launching {num_teachers} teachers x {gpus_per_teacher // gpus_per_replica} replica(s), "
-        f"{gpus_per_replica} GPU(s)/replica, {gpus_per_teacher} GPU(s)/teacher, total={total_teacher_gpus}"
+        f"rollout={rollout_gpus}, teachers start at bundle {rollout_gpus}, "
+        "budgets=%s",
+        {source: spec["num_gpus"] for source, spec in instance_specs.items()},
     )
 
     def _build_teacher_manager_args(base_args: Any, data_source: str, spec: dict) -> Any:
@@ -340,6 +443,7 @@ def _start_managed_multi_teacher(
         return teacher_args
 
     def _spawn_teacher_manager(_key: str, per_instance_args: Any, bundle_offset: int, spec: dict) -> Any:
+        gpus_per_replica = teacher_tp or spec["num_gpus"]
         return TeacherManager.options(
             **with_control_plane_affinity(
                 per_instance_args,
@@ -354,10 +458,6 @@ def _start_managed_multi_teacher(
             bundle_offset=bundle_offset,
         )
 
-    instance_specs = {
-        data_source: {"num_gpus": gpus_per_teacher, "checkpoint_path": ckpt}
-        for data_source, ckpt in routes_map.items()
-    }
     managers = start_multi_instance_managers(
         args=args,
         instance_specs=instance_specs,
@@ -372,10 +472,8 @@ def _start_managed_multi_teacher(
         # Append /generate to match the route format expected by _pick_teacher_url.
         replica_urls = [(u if u.endswith("/generate") else u.rstrip("/") + "/generate") for u in urls]
         url_routes[data_source] = replica_urls
-        logger.info(
-            f"[MOPD teacher] '{data_source}' → {routes_map[data_source]} "
-            f"({len(replica_urls)} replica(s), {gpus_per_replica} GPU(s) each) → {replica_urls}"
-        )
+        checkpoint_path = instance_specs[data_source]["checkpoint_path"]
+        logger.info(f"[MOPD teacher] '{data_source}' → {checkpoint_path} → {replica_urls}")
 
     # Inject the routes map so per-sample routing works via _pick_teacher_url.
     args.opd_teacher_routes_map = url_routes
@@ -559,26 +657,39 @@ def add_opd_arguments(parser: Any) -> Any:
         type=int,
         default=None,
         help=(
-            "Number of GPUs per OPD teacher SGLang engine (== teacher TP size). "
+            "Number of GPUs per OPD teacher SGLang engine (the TP size when PP=1). "
             "When unset, defaults to the total teacher GPU count from --resource "
             "(single replica using all teacher GPUs). Set this lower to run multiple "
             "replicas, e.g. teacher GPUs=8 + --teacher-num-gpus-per-engine=4 -> "
             "2 replicas, each TP=4."
         ),
     )
+    parser.set_defaults(opd_teacher_routes_map=None)
     parser.add_argument(
         "--opd-teacher-routes",
         type=str,
         default=None,
         help=(
-            "JSON map from data_source value to HF checkpoint path for multi-teacher "
-            "on-policy distillation (MOPD). Relax launches one managed teacher per entry "
+            "JSON map from data_source to HF checkpoint path, or to an object with "
+            "checkpoint_path and num_gpus, for multi-teacher "
+            "on-policy distillation (MOPD). By default, Relax launches one managed teacher per entry "
             "and routes each sample to the teacher whose key matches "
             "sample.metadata[--opd-teacher-key]. The 'teacher' entry in --resource specifies "
-            "the TOTAL GPU budget, which is split equally among all teachers. "
+            "the TOTAL GPU budget. Dedicated path-only entries split it equally; explicit GPU "
+            "budgets must sum to that total and be divisible by --teacher-num-gpus-per-engine when set. "
+            "Use one format for all entries. "
             'Example: \'{"openai/gsm8k":"/path/Qwen3-8B",'
             '"hiyouga/geometry3k":"/path/Qwen3-VL-8B-Instruct"}\'. '
             "Mutually exclusive with --teacher-hf-checkpoint."
+        ),
+    )
+    parser.add_argument(
+        "--opd-teacher-delta-dir",
+        metavar="DIR",
+        help=(
+            "Share one pool of Teacher replicas using the ADTS package in DIR. Give a map of route names "
+            "to checkpoint paths in --opd-teacher-routes. Each replica independently switches between "
+            "compatible Teachers using the pair deltas captured for its TP size."
         ),
     )
     parser.add_argument(
@@ -742,6 +853,10 @@ def add_opd_arguments(parser: Any) -> Any:
 
 
 def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -> None:
+    shared = getattr(args, "opd_teacher_delta_dir", None)
+    if shared and (is_offline or not is_managed_opd_teacher_colocate(args) or not args.opd_teacher_routes):
+        raise ValueError("--opd-teacher-delta-dir requires colocated SGLang OPD with --opd-teacher-routes.")
+
     if is_offline:
         return
 
@@ -822,7 +937,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
     if getattr(args, "opd_teacher_image_key", None) is not None:
         if args.opd_type != "sglang":
             raise ValueError("--opd-teacher-image-key currently only supports --opd-type=sglang.")
-        if not getattr(args, "multimodal_keys", None):
+        if not args.multimodal_keys:
             raise ValueError(
                 "--opd-teacher-image-key requires --multimodal-keys to be set on the "
                 "student side (the dataloader needs a processor and a parallel student field "
@@ -865,45 +980,42 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
                 "In sglang mode, teacher log-probs are obtained from external server during rollout."
             )
 
-        # --opd-teacher-routes: JSON map {data_source: HF checkpoint path} for
+        # --opd-teacher-routes: checkpoint paths or explicit per-route GPU specs for
         # Relax-managed multi-teacher MOPD. The runtime URL map
         # (args.opd_teacher_routes_map) is populated at launch by
         # _start_managed_multi_teacher; here we only validate the spec.
-        args.opd_teacher_routes_map = None
         opd_teacher_routes = getattr(args, "opd_teacher_routes", None)
         if opd_teacher_routes is not None:
-            try:
-                routes_map = json.loads(opd_teacher_routes)
-            except json.JSONDecodeError as e:
-                raise ValueError(f"--opd-teacher-routes must be valid JSON: {e}") from e
-            if not isinstance(routes_map, dict) or not routes_map:
-                raise ValueError("--opd-teacher-routes must be a non-empty JSON object.")
-            log.info(
-                "MOPD managed multi-teacher enabled: %d teachers, key='%s', sources=%s",
-                len(routes_map),
-                getattr(args, "opd_teacher_key", None) or "data_source",
-                list(routes_map.keys()),
-            )
             if getattr(args, "teacher_hf_checkpoint", None) is not None:
                 raise ValueError(
                     "--opd-teacher-routes is mutually exclusive with --teacher-hf-checkpoint. "
                     "Use routes for multi-teacher, or a single checkpoint for single-teacher."
                 )
-            if getattr(args, "resource", None) is None or "teacher" not in args.resource:
+            if args.resource is None or "teacher" not in args.resource:
                 raise ValueError(
                     "--opd-teacher-routes requires a 'teacher' entry in --resource "
                     "specifying the total GPU budget to split among teachers."
                 )
+            if not shared:
+                routes_map = _parse_teacher_routes(
+                    opd_teacher_routes,
+                    args.resource["teacher"][1],
+                    getattr(args, "teacher_num_gpus_per_engine", None),
+                )
+                log.info(
+                    "MOPD managed multi-teacher enabled: %d teachers, key='%s', sources=%s",
+                    len(routes_map),
+                    getattr(args, "opd_teacher_key", None) or "data_source",
+                    list(routes_map.keys()),
+                )
 
         has_managed_teacher = (
             getattr(args, "teacher_hf_checkpoint", None) is not None
-            and getattr(args, "resource", None) is not None
+            and args.resource is not None
             and "teacher" in args.resource
         )
         has_managed_multi_teacher = (
-            opd_teacher_routes is not None
-            and getattr(args, "resource", None) is not None
-            and "teacher" in args.resource
+            opd_teacher_routes is not None and args.resource is not None and "teacher" in args.resource
         )
         if args.opd_teacher_url is None and not has_managed_teacher and not has_managed_multi_teacher:
             raise ValueError(
@@ -911,82 +1023,6 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
                 "single external teacher, or use the Relax-managed path: --teacher-hf-checkpoint "
                 "(single) / --opd-teacher-routes (multi) with a 'teacher' entry in --resource."
             )
-
-
-# ============================================================================
-# Multimodal image encoding helpers (raw base64 PNG for opd_preexpanded_raw)
-# ============================================================================
-
-
-def _to_jsonable(x):
-    """Convert a tensor / ndarray to nested Python lists for JSON transport."""
-    if x is None:
-        return None
-    tolist = getattr(x, "tolist", None)
-    return tolist() if callable(tolist) else x
-
-
-async def _encode_images_b64(raw_images: list, cache_key: str, mm_dict: dict | None) -> list[str]:
-    """Parallel-encode raw images to base64, with group-level dedup cache.
-
-    ``cache_key`` is the attribute name on the shared ``mm_dict`` to cache the
-    result (so 8 samples in a group encode each image at most once per step).
-    """
-    import asyncio
-
-    from relax.utils.data.processing_utils import async_encode_image_for_rollout_engine
-
-    if mm_dict is None:
-        return list(await asyncio.gather(*(async_encode_image_for_rollout_engine(img) for img in raw_images)))
-    cached = mm_dict.get(cache_key)
-    if cached is None:
-        cached = list(await asyncio.gather(*(async_encode_image_for_rollout_engine(img) for img in raw_images)))
-        mm_dict[cache_key] = cached
-    return cached
-
-
-async def build_teacher_preexpanded_image_data(sample: "Sample") -> list | None:
-    """Build image_data for the teacher forward request (OPSD path).
-
-    Ships raw base64 images + teacher image_grid_thw via
-    format=opd_preexpanded_raw. Returns None when there are no images (text-
-    only path).
-    """
-    image_b64_list = getattr(sample, "teacher_image_b64_list", None)
-    image_grid_thw = getattr(sample, "teacher_image_grid_thw", None)
-    if not image_b64_list or image_grid_thw is None:
-        return None
-    return [
-        {
-            "format": opd_opsd_worker.PREEXPANDED_RAW_FORMAT,
-            "images_b64": list(image_b64_list),
-            "image_grid_thw": _to_jsonable(image_grid_thw),
-        }
-    ]
-
-
-async def build_student_preexpanded_image_data(sample: "Sample") -> list | None:
-    """Build image_data for the student extra forward request (student-at-
-    teacher-topk).
-
-    The student SGLang has the same opd_preexpanded_raw patch. Ships raw base64
-    images (from sample.multimodal_inputs, cached) + student image_grid_thw.
-    Returns None for text-only samples.
-    """
-    student_mm_train_inputs = getattr(sample, "multimodal_train_inputs", None) or {}
-    image_grid_thw = student_mm_train_inputs.get("image_grid_thw")
-    student_mm_in = sample.multimodal_inputs or {}
-    raw_images = student_mm_in.get("images") or []
-    if image_grid_thw is None or not raw_images:
-        return None
-    cached = await _encode_images_b64(raw_images, "_student_image_b64_cache", student_mm_in)
-    return [
-        {
-            "format": opd_opsd_worker.PREEXPANDED_RAW_FORMAT,
-            "images_b64": cached,
-            "image_grid_thw": _to_jsonable(image_grid_thw),
-        }
-    ]
 
 
 def _get_opd_transfer_schema(args: Namespace) -> list[str]:
@@ -1074,7 +1110,7 @@ def build_opd_teacher_sample_fields(
 
 
 def validate_opd_topk_gather(args: Namespace, gather_topk_token_ids: list[torch.Tensor] | None) -> None:
-    if gather_topk_token_ids is not None and getattr(args, "allgather_cp", False):
+    if gather_topk_token_ids is not None and args.allgather_cp:
         raise NotImplementedError(
             "gather_topk_token_ids is not yet compatible with allgather_cp=True; "
             "the OPD top-K path needs an _allgather_cp_redistribute extension for "
@@ -1564,78 +1600,3 @@ def compute_policy_opd_loss(
 
     opd_loss = reduce_opd_loss(batch, opd_per_token_kl)
     return opd_loss_coef * opd_loss, reported_loss
-
-
-# ---------------------------------------------------------------------------
-# MOPD per-source metrics
-# ---------------------------------------------------------------------------
-
-
-def compute_mopd_metrics(args: Namespace, all_samples: list) -> dict:
-    """Per-data-source accuracy and OPD distillation metrics for MOPD.
-
-    Groups samples by ``metadata[opd_teacher_key]`` and reports for each source:
-      - accuracy     : fraction of samples with reward == 1
-      - mean_reward  : average reward value
-      - teacher_logp : sequence-mean teacher log-prob
-      - student_logp : sequence-mean student log-prob
-      - logp_gap     : student_logp - teacher_logp (→ 0 as student converges)
-      - rkl_approx   : E_student[log p_s - log p_t] per token, averaged across samples
-
-    Returns ``{}`` when OPD is disabled (``opd_teacher_key`` absent).
-    """
-    from relax.utils.misc import group_by
-
-    opd_teacher_key = getattr(args, "opd_teacher_key", None)
-    if not opd_teacher_key:
-        return {}
-
-    by_source = group_by(all_samples, lambda s: (s.metadata or {}).get(opd_teacher_key, "unknown"))
-    log_dict: dict = {}
-
-    for source, samples in by_source.items():
-        n = len(samples)
-        if n == 0:
-            continue
-
-        label = source.replace("/", "_").replace("-", "_")
-        prefix = f"by_source/{label}/"
-
-        raw_rewards = [s.get_reward_value(args) for s in samples]
-        log_dict[prefix + "accuracy"] = sum(1 for r in raw_rewards if r == 1) / n
-        log_dict[prefix + "mean_reward"] = sum(raw_rewards) / n
-
-        teacher_lp_seq: list[float] = []
-        student_lp_seq: list[float] = []
-        gap_seq: list[float] = []
-        rkl_seq: list[float] = []
-
-        for s in samples:
-            t_lp = s.teacher_log_probs
-            s_lp = s.rollout_log_probs
-            t_mean = sum(t_lp) / len(t_lp) if t_lp and len(t_lp) > 0 else None
-            s_mean = sum(s_lp) / len(s_lp) if s_lp and len(s_lp) > 0 else None
-            if t_mean is not None:
-                teacher_lp_seq.append(t_mean)
-            if s_mean is not None:
-                student_lp_seq.append(s_mean)
-            # Pair gap/rkl per-sample: only when THIS sample has both teacher and
-            # student log probs, so the values stay aligned to one sample (the
-            # marginal teacher_lp_seq/student_lp_seq lists can differ in membership).
-            if t_mean is not None and s_mean is not None:
-                gap_seq.append(s_mean - t_mean)
-            if t_lp and s_lp:
-                n_tok = min(len(t_lp), len(s_lp))
-                if n_tok > 0:
-                    rkl_seq.append(sum(s_lp[i] - t_lp[i] for i in range(n_tok)) / n_tok)
-
-        if teacher_lp_seq:
-            log_dict[prefix + "teacher_logp"] = sum(teacher_lp_seq) / len(teacher_lp_seq)
-        if student_lp_seq:
-            log_dict[prefix + "student_logp"] = sum(student_lp_seq) / len(student_lp_seq)
-        if gap_seq:
-            log_dict[prefix + "logp_gap"] = sum(gap_seq) / len(gap_seq)
-        if rkl_seq:
-            log_dict[prefix + "rkl_approx"] = sum(rkl_seq) / len(rkl_seq)
-
-    return log_dict
