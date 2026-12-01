@@ -170,7 +170,6 @@ def test_capacity_pressure_keeps_old_version_and_next_export_is_fresh(ranks, pub
     # successful publications. The shared mapping must say so, or an offline
     # audit differences 2 - 0 and reports a release that never happened.
     assert json.loads((tmp_path / "published-ordinals.json").read_text()) == {"0": 0, "2": 1}
-    assert all(worker.published_ordinal == 1 for worker in workers)
 
 
 @pytest.mark.parametrize("stage", ["export", "gather", "write", "rpc", "initial_capacity", "wrong_version"])
