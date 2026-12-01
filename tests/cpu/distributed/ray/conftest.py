@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import ray
 
+from relax.distributed.ray.colocate_scale_out import ColocateScaleOut
 from relax.distributed.ray.rollout import (
     EngineGroup,
     RolloutServer,
@@ -248,6 +249,9 @@ def create_test_manager(args=None, servers=None):
     manager._scale_in_requests = {}
     manager._engine_lifecycle_lock = threading.RLock()
     manager._training_weight_updating = False
+    manager._colocate = ColocateScaleOut(
+        args, manager._engine_lifecycle_lock, lambda: manager._training_weight_updating, manager.set_weight_updating
+    )
     manager._scale_out_weight_updating = False
     manager._next_engine_rank = max(
         (
