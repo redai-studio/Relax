@@ -657,7 +657,7 @@ class DeviceDirectBackend(CommBackend):
                 continue
         raise RuntimeError(f"No free port available in range [{port_min}, {port_max}]")
 
-    def _bind_delta_tp_engines(self, records, required_layout):
+    def _bind_delta_tp_engines(self, records):
         group = get_gloo_group()
         result = [None]
         if dist.get_rank(group=group) == 0:
@@ -671,7 +671,7 @@ class DeviceDirectBackend(CommBackend):
                     if len(owners) != meta["delta_tp_nodes"] or owners[0]._actor_id.hex() != meta["actor_id"]:
                         raise RuntimeError("DCS registration disagrees with the current TP owners")
                     if ray.get(
-                        owners[0].bind_delta_engine_owners.remote(owners, required_layout, timeout=timeout),
+                        owners[0].bind_delta_engine_owners.remote(owners, timeout=timeout),
                         timeout=timeout,
                     ):
                         accepted.append(meta["actor_id"])
@@ -694,17 +694,13 @@ class DeviceDirectBackend(CommBackend):
         delta = getattr(self, "delta_exporter", None)
         if delta is not None and topology_data is not None:
             rollout = topology_data.get("nodes", {}).get("rollout", {})
-            required_layout = getattr(delta, "native_layout", None)
             multi = [r["metadata"] for r in rollout.values() if (r.get("metadata") or {}).get("delta_tp_nodes")]
-            distributed_heads = self._bind_delta_tp_engines(multi, required_layout) if multi else set()
+            distributed_heads = self._bind_delta_tp_engines(multi) if multi else set()
             unsupported = [
                 info.get("metadata") or {}
                 for info in rollout.values()
                 if (info.get("metadata") or {}).get("actor_id") not in distributed_heads
-                and (
-                    not (info.get("metadata") or {}).get("delta_gpu_local", False)
-                    or (required_layout and (info.get("metadata") or {}).get("native_delta_layout") != required_layout)
-                )
+                and not (info.get("metadata") or {}).get("delta_gpu_local", False)
             ]
             if unsupported:
                 delta.disconnect(group=get_gloo_group())
@@ -1036,10 +1032,8 @@ class DeviceDirectBackend(CommBackend):
                     n_expert,
                 )
         self._lora_skip_rollout_base = self._lora_adapter_mode and self._lora_sync.base_sync_done
-        native_partial = delta_active and bool(getattr(self.delta_exporter, "native_layout", None))
         reload_quantized_base = (
-            not native_partial
-            and not self._lora_skip_rollout_base
+            not self._lora_skip_rollout_base
             and (self.quantization_config or {}).get("quant_method") == "compressed-tensors"
         )
 
@@ -1062,7 +1056,7 @@ class DeviceDirectBackend(CommBackend):
             elif dist.get_rank() == 0:
                 pause_and_flush()
             dist.barrier(group=get_gloo_group())
-            if delta_active and not native_partial:
+            if delta_active:
                 from relax.backends.sglang.sglang_engine import _sglang_has_weight_update_session
 
                 if _sglang_has_weight_update_session():
@@ -1207,7 +1201,7 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
-            if delta_active and not native_partial:
+            if delta_active:
                 from relax.backends.sglang.sglang_engine import _sglang_has_weight_update_session
 
                 if _sglang_has_weight_update_session():

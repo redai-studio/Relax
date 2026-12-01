@@ -388,6 +388,7 @@ def test_multi_model_dcs_with_identical_formats_keeps_native_publication(quantiz
 
     args = quantization_args
     args.fully_async = True
+    args.bf16 = True
     args.memory_weight_sync_config = tmp_path / "delta.json"
     args.memory_weight_sync_config.write_text('{"stream":"test"}')
     group = {"worker_type": "regular", "num_gpus": 1}

@@ -157,7 +157,6 @@ def test_delta_publication_gathers_raw_weights_only_for_consumers(rollout_backen
     backend.args.update_weight_buffer_size = 1024
     backend._delta_rollout_recipients = lambda: (True, [backend.rollout_engines[0]], [1])
     backend.delta_exporter = SimpleNamespace(
-        native_layout="native",
         config=SimpleNamespace(receive_overlap=False),
         synchronize=lambda *args, **kwargs: events.append("delta"),
         finish_delivery=lambda: events.append("finish_delta"),
@@ -252,9 +251,9 @@ def test_dcs_binds_only_the_current_head_and_its_sibling_owners(monkeypatch, cer
     monkeypatch.setattr(device_direct.ray, "get", lambda obj, timeout: obj)
     metadata = dict(actor_id="logical-head", delta_tp_nodes=2)
     expected = {"logical-head"} if certified else set()
-    assert backend._bind_delta_tp_engines([metadata], "native") == expected
-    head.bind_delta_engine_owners.remote.assert_called_once_with([head, peer], "native", timeout=5)
+    assert backend._bind_delta_tp_engines([metadata]) == expected
+    head.bind_delta_engine_owners.remote.assert_called_once_with([head, peer], timeout=5)
     assert not peer.bind_delta_engine_owners.remote.called
     backend.rollout_manager.get_delta_engine_owners.remote.return_value = [peer, head]
     with pytest.raises(RuntimeError, match="registration disagrees"):
-        backend._bind_delta_tp_engines([metadata], "native")
+        backend._bind_delta_tp_engines([metadata])

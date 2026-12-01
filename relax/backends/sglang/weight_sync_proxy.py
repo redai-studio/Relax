@@ -27,7 +27,6 @@ from relax.distributed.weight_sync.gpu_transport import GpuSyncGroup, remaining
 from .delta_loader import LOADER as PROXY_MEMORY_LOADER
 from .delta_loader import MAX_DOCUMENT_BYTES, MAX_HTTP_BYTES, VERIFY_ACK_BYTES, workspace_bytes
 from .delta_pipeline import PIPELINE_LOADER
-from .routed_expert_delta import EXPERT_ROUTE_CAPACITY
 
 
 def json_bytes(value: Any) -> bytes:
@@ -137,12 +136,6 @@ def _status_buffer(count: int, tail: bytes, device: Any) -> Any:
 
 def _install_status(item: dict) -> dict:
     result = dict(success=True, full_required=item["status"].cpu().tolist())
-    if "expert_routes" in item:
-        directory = item["expert_routes"].cpu().numpy().tobytes()
-        size = int.from_bytes(directory[:4], "little")
-        if not 0 < size <= len(directory) - 4:
-            raise ValueError("Missing or oversized scheduler expert-route acknowledgement")
-        result["expert_routes"] = json.loads(directory[4 : 4 + size])
     if "verified_bytes" in item:
         result["verified_bytes"] = int.from_bytes(item["verified_bytes"].cpu().numpy().tobytes(), "little")
     return result
@@ -364,10 +357,7 @@ def _child(connection: Connection) -> None:
                     # alive until the worker's original consume/release fence.
                     prefix_count = command["count"]
                     item["status"] = ack[:prefix_count]
-                    for key, size in (
-                        ("expert_routes", command["control"].get("expert_route_capacity", 0)),
-                        ("verified_bytes", command["control"].get("verify_ack_bytes", 0)),
-                    ):
+                    for key, size in (("verified_bytes", command["control"].get("verify_ack_bytes", 0)),):
                         if size:
                             item[key] = ack[prefix_count : prefix_count + size]
                     control = dict(command["control"])
@@ -463,7 +453,6 @@ class WeightSyncProxy:
         self._inline_frame_directory = False
         self._workspace_budget = 0
         self._publication_failed = False
-        self._announce_expert_routes = False
         self._verify = False
         self.tp_size = self.pp_size = 1
         self.children: list[tuple[Any, Connection]] = []
@@ -613,7 +602,7 @@ class WeightSyncProxy:
             identities = self._receive_replies(deadline=deadline)
             if len({item["uuid"] for item in identities}) != len(ranks):
                 raise ValueError("Proxy TP processes do not map to distinct physical GPUs")
-            if args.get("native_delta_layout") or multi_node:
+            if multi_node:
                 for worker, proxy in zip(args["native_delta_workers"], identities, strict=True):
                     if (
                         worker["uuid"] != proxy["uuid"]
@@ -677,8 +666,6 @@ class WeightSyncProxy:
             ]
             loader = PIPELINE_LOADER
         payload = dict(serialized_named_tensors=serialized, load_format=loader, flush_cache=flush)
-        if getattr(self, "_native_layout", None):
-            payload["selector"] = "target"
         return payload
 
     def _controls(self, controls: list[dict], *, deadline: float, flush: bool = False) -> None:
@@ -764,12 +751,10 @@ class WeightSyncProxy:
         self.version = control["version"]
         self.staging_budget = control["staging_budget_bytes"]
         self._workspace_budget = control.get("receiver_gpu_budget_bytes", 0) - self.staging_budget
-        self._announce_expert_routes = bool(control["seed"] and control.get("expert_direct"))
         self._verify = bool(control.get("verify"))
-        self._native_layout = control.get("native_layout")
-        extra = EXPERT_ROUTE_CAPACITY if self._announce_expert_routes else VERIFY_ACK_BYTES if self._verify else 0
+        extra = VERIFY_ACK_BYTES if self._verify else 0
         if extra and extra + 1 + int(self.pp_size > 1) > self._workspace_budget:
-            raise ValueError("Expert or verification acknowledgement exceeds receiver workspace")
+            raise ValueError("Verification acknowledgement exceeds receiver workspace")
         controls = [dict(op="begin", **control, uuid=i["uuid"]) for i in self.identities]
         self._publication_failed = True
         self._controls(controls, deadline=deadline)
@@ -812,61 +797,18 @@ class WeightSyncProxy:
             self._send_frame_directory(data, identity, deadline=deadline)
         return [control] * self._worker_count, inline, tail
 
-    def _direct_controls(self, lanes: list[dict], deadline: float) -> tuple[list[dict], list[bytes]]:
-        encoded = [json_bytes(lane) for lane in lanes]
-        identities = [hashlib.sha256(data).hexdigest() for data in encoded]
-        if any(len(data) > MAX_DOCUMENT_BYTES for data in encoded):
-            raise ValueError("Directed lane exceeds its bounded worker directory capacity")
-        base = [dict(op="consume", version=self.version, frame=self.batch, metadata_id=key) for key in identities]
-        controls, tails = [], []
-        for lane, data, control in zip(lanes, encoded, base, strict=True):
-            if size := arena_decode_bytes(lane["tensors"]):
-                control["arena_decode"] = size
-            count = len(lane["tensors"])
-            compressed = zlib.compress(data, level=1)
-            allocation = ((count + len(compressed) + int(self.pp_size > 1) + 511) // 512) * 512
-            if count and len(compressed) <= len(data) and allocation + workspace_bytes(lane) <= self._workspace_budget:
-                controls.append(dict(control, metadata_ipc=[count, len(compressed), len(data)]))
-                tails.append(compressed)
-            else:
-                controls.append(
-                    dict(control, metadata_zlib=dict(bytes=len(data), data=base64.b64encode(compressed).decode()))
-                )
-                tails.append(b"")
-        if self._fits_controls_ipc(controls):
-            return controls, tails
-        if not self._fits_controls_ipc(base):
-            raise ValueError("Directed IPC handle controls exceed the whole-engine HTTP budget")
-        self._send_frame_directories(encoded, identities, deadline=deadline)
-        return base, [b""] * len(lanes)
-
-    def consume(self, round_id: int, metadata: dict | list[dict], *, timeout: float) -> dict:
+    def consume(self, round_id: int, metadata: dict, *, timeout: float) -> dict:
         if self._publication_failed:
             raise RuntimeError("Receiver publication has an ambiguous outcome")
         if round_id != self.batch:
             raise ValueError("Unexpected logical round")
-        directed = isinstance(metadata, list)
-        lanes = metadata if directed else [metadata] * self._worker_count
-        if (
-            not lanes
-            or len(lanes) != self._worker_count
-            or any(
-                not isinstance(lane, dict)
-                or lane.get("format") != 2
-                or lane.get("expert_direct", False) is not directed
-                or (directed and lane.get("verify"))
-                for lane in lanes
-            )
-        ):
-            raise ValueError("Proxy consume requires the verl wire directory for each local lane")
+        if not isinstance(metadata, dict) or metadata.get("format") != 2:
+            raise ValueError("Proxy consume requires the shared verl wire directory")
+        lanes = [metadata] * self._worker_count
         deadline = time.monotonic() + timeout
         self._publication_failed = True
-        if directed:
-            controls, tails = self._direct_controls(lanes, deadline)
-            inline = False
-        else:
-            controls, inline, tail = self._shared_controls(metadata, deadline)
-            tails = [tail] * len(lanes)
+        controls, inline, tail = self._shared_controls(metadata, deadline)
+        tails = [tail] * len(lanes)
         entries = [lane["tensors"] for lane in lanes]
         replies = self._commands(
             [
@@ -899,11 +841,6 @@ class WeightSyncProxy:
         self._commands([dict(op="release", round=round_id, consumed=True)] * self._worker_count, deadline=deadline)
         self.metrics["consume_ack_s"] = self.metrics.get("consume_ack_s", 0.0) + (time.monotonic() - ack_started)
         self.metrics["consume_calls"] += 1
-        if directed:
-            self.metrics["expert_direct_frames"] = self.metrics.get("expert_direct_frames", 0) + 1
-            self.metrics["expert_direct_lane_bytes"] = self.metrics.get("expert_direct_lane_bytes", 0) + sum(
-                lane["bytes"] for lane in lanes
-            )
         if self._inline_frame_directory:
             metric = (
                 "ipc_directory_frames"
@@ -911,9 +848,7 @@ class WeightSyncProxy:
                 else ("inline_directory_frames" if inline else "inline_directory_fallback_frames")
             )
             if any(tails):
-                self.metrics["ipc_directory_bytes"] = self.metrics.get("ipc_directory_bytes", 0) + (
-                    sum(map(len, tails)) if directed else len(tails[0])
-                )
+                self.metrics["ipc_directory_bytes"] = self.metrics.get("ipc_directory_bytes", 0) + (len(tails[0]))
             self.metrics[metric] = self.metrics.get(metric, 0) + 1
         self.batch += 1
         required = sorted(
@@ -927,9 +862,7 @@ class WeightSyncProxy:
         self._publication_failed = False
         return dict(success=True, full_required=required)
 
-    def finalize(
-        self, update: str, *, timeout: float, final_schema: dict | None = None, native_manifest: str | None = None
-    ) -> dict:
+    def finalize(self, update: str, *, timeout: float, final_schema: dict | None = None) -> dict:
         if self._publication_failed:
             raise RuntimeError("Receiver publication has an ambiguous outcome")
         if update != self.version:
@@ -937,8 +870,6 @@ class WeightSyncProxy:
         started = time.monotonic()
         deadline = started + timeout
         control = dict(op="finalize", version=update, frames=self.batch)
-        if native_manifest is not None:
-            control["native_manifest"] = native_manifest
         count = 1
         if final_schema is not None:
             if (
@@ -954,9 +885,6 @@ class WeightSyncProxy:
             count += final_schema["count"]
             control.update(full_required_count=final_schema["count"], full_required_schema=final_schema["digest"])
         tail = b""
-        if self._announce_expert_routes:
-            control["expert_route_capacity"] = EXPERT_ROUTE_CAPACITY
-            tail = bytes(EXPERT_ROUTE_CAPACITY)
         if self._verify:
             control["verify_ack_bytes"] = VERIFY_ACK_BYTES
             tail = bytes(VERIFY_ACK_BYTES)
@@ -998,19 +926,10 @@ class WeightSyncProxy:
             )
         ):
             raise RuntimeError("Incomplete delta final acknowledgement")
-        routes, verified = [], []
+        verified = []
         for index, status in enumerate(statuses if tail else ()):
             identity = self.identities[index]
             owner = {key: identity[key] for key in ("rank", "tp_rank", "pp_rank", "uuid")}
-            if self._announce_expert_routes:
-                descriptor = status.get("expert_routes")
-                if (
-                    not isinstance(descriptor, dict)
-                    or not isinstance(descriptor.get("routes"), list)
-                    or not isinstance(descriptor.get("fallbacks"), dict)
-                ):
-                    raise RuntimeError("Incomplete scheduler expert routes")
-                routes.append(dict(owner, **descriptor))
             if self._verify:
                 size = status.get("verified_bytes")
                 if type(size) is not int or size <= 0:
@@ -1042,8 +961,6 @@ class WeightSyncProxy:
             metrics=dict(self.metrics),
             proxies=self.identities,
         )
-        if routes:
-            result["expert_routes"] = routes
         if verified:
             result["verified_bytes"] = verified
         if final_schema is not None:

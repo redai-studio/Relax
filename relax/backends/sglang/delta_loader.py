@@ -18,12 +18,10 @@ from relax.distributed.weight_sync.codec import (
     arena_decode_bytes,
     frame_flushes,
     schema_digest,
-    update_manifest_digest,
     validate_directory,
 )
 
 from .nan_mask import CHUNK_BYTES, apply_flush
-from .routed_expert_delta import EXPERT_ROUTE_CAPACITY, RoutedExpertReceiver
 
 
 LOADER = "relax.backends.sglang.delta_loader.load_delta_weights"
@@ -98,10 +96,7 @@ class DeltaReceiver:
         self.schema: dict = {}
         self.document: dict | None = None
         self.failed = False
-        self.expert_receiver: RoutedExpertReceiver | None = None
         self.verifier = None
-        self.native_groups = {}
-        self.model_update_open = False
 
     def begin(self, control: dict) -> None:
         if self.active is not None or self.failed:
@@ -110,35 +105,15 @@ class DeltaReceiver:
             raise ValueError("Missing explicit seed decision or version")
         if not control["seed"] and (self.version is None or control.get("base") != self.version):
             raise ValueError("DELTA does not match the acknowledged version")
-        if (
-            type(control.get("expert_direct", False)) is not bool
-            or type(control.get("verify", False)) is not bool
-            or (control["seed"] and control.get("verify"))
-        ):
-            raise ValueError("Invalid expert direct capability or verification request")
+        if type(control.get("verify", False)) is not bool or (control["seed"] and control.get("verify")):
+            raise ValueError("Invalid verification request")
         device = next(self.model.parameters()).device
         if device.type == "cuda" and str(torch.cuda.get_device_properties(device).uuid).lower().removeprefix(
             "gpu-"
         ) != str(control.get("uuid")).lower().removeprefix("gpu-"):
             raise ValueError("SGLang and its CUDA IPC proxy must share a physical GPU")
-        if control["seed"]:
-            self.expert_receiver = RoutedExpertReceiver(self.model) if control.get("expert_direct") else None
         self.active = dict(control=control, next_frame=0, schema={}, verified_schema={})
-        if control.get("native_layout"):
-            hook = getattr(self.model, "relax_native_delta_layout", None)
-            if hook is None or hook() != control["native_layout"] or control.get("expert_direct"):
-                raise ValueError("Target runner no longer has the certified native quantized layout")
-            if control["native_layout"] == "kimi_k3_mxfp4" and not all(
-                callable(getattr(self.model, name, None)) for name in ("begin_weight_update", "end_weight_update")
-            ):
-                raise ValueError("Kimi target lacks the model cache-refresh lifecycle")
-            self.active.update(manifest=hashlib.sha256(), coupled=set(), verified_coupled=set(), groups={})
         self.document = None
-
-    def _finish_model_update(self) -> None:
-        if self.model_update_open:
-            self.model.end_weight_update()
-            self.model_update_open = False
 
     def accept_document(self, control: dict) -> None:
         if self.active is None or control.get("kind") != "frame":
@@ -235,18 +210,14 @@ class DeltaReceiver:
             raise ValueError("Frame lacks its complete manifest")
         if not isinstance(directory, dict):
             raise ValueError("Delta frame lacks a manifest object")
-        direct = directory.get("expert_direct", False)
         verify = directory.get("verify", False)
         seed = active["control"]["seed"]
         if (
-            type(direct) is not bool
-            or type(verify) is not bool
-            or ((direct or verify) and seed)
-            or (verify and not active["control"].get("verify"))
-            or (direct and (self.expert_receiver is None or verify))
+            type(verify) is not bool
+            or (verify and (seed or not active["control"].get("verify")))
             or (self.verifier is not None and not verify)
         ):
-            raise ValueError("Invalid expert-direct or verification frame phase")
+            raise ValueError("Invalid verification frame phase")
         validate_directory(directory, max_bytes=active["control"]["staging_budget_bytes"])
         entries = directory["tensors"]
         workspace = None
@@ -276,65 +247,17 @@ class DeltaReceiver:
                 observed[name] = (shape, dtype)
             if seed:
                 continue
-            if entry.get("expert_direct"):
-                if not direct:
-                    raise ValueError("Receiver-local expert slice requires explicit lane delivery")
-                shard = self.expert_receiver.local_slice(name)
-                if shard is None or entry["full"] or shape != shard.local_shape:
-                    raise ValueError(f"Unqualified receiver-local expert slice: {name}")
-                shape = shard.shape
             if self.schema.get(name) != (shape, dtype):
                 raise ValueError(f"Delta slot is absent from the FULL seed or changed shape/dtype: {name}")
         if verify and self.verifier is None:
             from .installed_weight_verify import InstalledWeightVerifier
 
             # Snapshot the fully materialized candidate before starting the independent FULL phase.
-            self._finish_model_update()
             self.verifier = InstalledWeightVerifier(self.model)
-        native = "manifest" in active
-        dense_inputs = []
-        if native:
-            from relax.distributed.weight_sync.native_groups import native_groups
-
-            groups = native_groups((row["name"], row["dtype"], row["shape"]) for row in entries)
-            names = {row["name"] for row in entries if row["full"]}
-            seen = active["verified_coupled" if verify else "coupled"]
-            coupled_in_frame = set().union(*groups.values())
-            for key, members in groups.items():
-                if (
-                    not members <= names
-                    or seen.intersection(members)
-                    or (not seed and self.native_groups.get(key) != members)
-                ):
-                    raise ValueError(f"Split, duplicated or unexpected native loader group: {key}")
-                seen.update(members)
-                if seed:
-                    active["groups"][key] = members
-            if not seed and any(
-                row["name"] in self.native_members and row["name"] not in coupled_in_frame for row in entries
-            ):
-                raise ValueError("Frame omitted a member of an acknowledged native loader group")
-            for row in entries:
-                update_manifest_digest(
-                    active["manifest"], row["name"], row["shape"], row["dtype"], row["full"], row["count"], verify
-                )
-        if active["control"].get("native_layout") == "kimi_k3_mxfp4" and not self.model_update_open:
-            # Defer Kimi's MLA/AttnRes/KDA cache refresh across native calls. Its
-            # model hooks leave resident quantized expert storage installed.
-            self.model.begin_weight_update()
-            self.model_update_open = True
         for spec, positions, values in frame_flushes(directory, raw):
-            load_weights = dense_inputs.extend if native and spec["encoding"] == "dense" else None
-            if spec.get("expert_direct"):
-                load_weights = self.expert_receiver.load_local
-            elif seed and self.expert_receiver is not None:
-                load_weights = self.expert_receiver.load_full
             if workspace is not None and spec["encoding"] == "indices":
                 spec["decode_workspace"] = workspace
-            apply_flush(self.model, spec, positions, values, load_weights=load_weights)
-        if dense_inputs:
-            # Every value is an IPC view of this same live frame. All its dtype flushes have been checked.
-            self.model.load_weights(dense_inputs)
+            apply_flush(self.model, spec, positions, values)
         status.zero_()
         if raw.is_cuda:
             torch.cuda.synchronize(raw.device)
@@ -352,33 +275,16 @@ class DeltaReceiver:
             raise ValueError("Incomplete version at SGLang final acknowledgement")
         schema = active["schema"] if active["control"]["seed"] else self.schema
         count = control.get("full_required_count", 0)
-        route_capacity = control.get("expert_route_capacity", 0)
         verify_capacity = control.get("verify_ack_bytes", 0)
         verify = active["control"].get("verify", False)
-        route_ack = 0
-        if active["control"]["seed"] and self.expert_receiver is not None:
-            route_ack = EXPERT_ROUTE_CAPACITY
         if (
             not schema
             or type(count) is not int
-            or route_capacity != route_ack
             or verify_capacity != (VERIFY_ACK_BYTES if verify else 0)
-            or status.numel() != 1 + count + route_capacity + verify_capacity
+            or status.numel() != 1 + count + verify_capacity
             or (count and (count != len(schema) or control.get("full_required_schema") != schema_digest(schema)))
         ):
             raise ValueError("Final receiver schema or acknowledgement size differs")
-        if "manifest" in active:
-            if active["manifest"].hexdigest() != control.get("native_manifest"):
-                raise ValueError("Target receipt differs from the source native publication manifest")
-            if active["control"]["seed"]:
-                from relax.distributed.weight_sync.native_groups import native_groups
-
-                complete = native_groups((name, dtype, shape) for name, (shape, dtype) in schema.items())
-                if active["groups"] != complete:
-                    raise ValueError("The seed split a coupled native loader group across frames")
-                self.native_groups = complete
-                self.native_members = set().union(*complete.values())
-        self._finish_model_update()
         payload = b""
         if verify:
             if self.verifier is None or active["verified_schema"] != schema:
@@ -388,8 +294,6 @@ class DeltaReceiver:
             if type(compared) is not int or not 0 < compared < 1 << 64:
                 raise ValueError("Native verification did not report compared weight bytes")
             payload = compared.to_bytes(VERIFY_ACK_BYTES, "little")
-        if route_capacity:
-            payload = self.expert_receiver.route_ack()
         status.zero_()
         if payload:
             status[1 + count : 1 + count + len(payload)].copy_(torch.frombuffer(bytearray(payload), dtype=torch.uint8))
