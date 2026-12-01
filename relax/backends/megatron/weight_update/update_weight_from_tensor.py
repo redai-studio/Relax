@@ -19,6 +19,7 @@ from relax.utils import device as device_utils
 from relax.utils import megatron_bridge_utils
 from relax.utils.device import make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     LORA_ADAPTER_NAME,
@@ -52,7 +53,6 @@ from .utils import (
 
 
 logger = get_logger(__name__)
-_COLOCATE_NCCL_TIMEOUT_SECS = 30.0
 
 
 class UpdateWeightFromTensor:
@@ -289,7 +289,7 @@ class UpdateWeightFromTensor:
                 connection_options = (
                     {
                         "max_retries": 1,
-                        "timeout_secs": _COLOCATE_NCCL_TIMEOUT_SECS,
+                        "timeout_secs": Envs.RELAX_COLOCATE_NCCL_TIMEOUT_SECS,
                         "remember_group": lambda group: setattr(self, "_model_update_groups", group),
                     }
                     if self._colocate_remote_full
@@ -1071,7 +1071,9 @@ class UpdateWeightFromTensor:
 
         if self.use_distribute and self._is_distributed_src_rank:
             timeout_args = (
-                {"timeout_secs": _COLOCATE_NCCL_TIMEOUT_SECS} if getattr(self, "_colocate_remote_full", False) else {}
+                {"timeout_secs": Envs.RELAX_COLOCATE_NCCL_TIMEOUT_SECS}
+                if getattr(self, "_colocate_remote_full", False)
+                else {}
             )
             try:
                 remote_refs = update_weights_from_distributed(
