@@ -178,6 +178,15 @@ def _train_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "advantage_estimator": "grpo",
         "agentic_custom_advantage_path": None,
         "reward_key": None,
+        "rollout_temperature": 1.0,
+        "rollout_top_p": 1.0,
+        "rollout_top_k": -1,
+        "rollout_max_response_len": None,
+        "rollout_stop": None,
+        "rollout_stop_token_ids": None,
+        "rollout_skip_special_tokens": False,
+        "eval_reward_key": None,
+        "sglang_enable_deterministic_inference": False,
     }
     args.update(overrides)
     return Namespace(**args)
@@ -279,6 +288,8 @@ def _session_observation_fixture(tmp_path):
     shard._generation_backend = SimpleNamespace(abort_request=AsyncMock(), tokenizer=_FakeTokenizer())
     shard._notify_state_change = lambda group=None: None
     shard._train_generation_open = True
+    shard._agent_cleanup_tasks = set()
+    shard._pending_backend_cleanups = {}
     cell = service._SessionResultCell()
     group = service.ResidentGroup("train", "g", {"s": cell}, [], ownership=service.GroupOwnership.RUNTIME)
     session = service._SessionRecord(group, "s", {}, cell, observation=SessionObservation())
@@ -344,6 +355,8 @@ def test_trajectory_stream_carries_weight_version_spans(tmp_path, rollout_module
         )
         pipeline._stage_recorder.close()
         await inventory.aclose()
+        if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
+            await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
         await shard._trajectory_recorder.aclose()
         return sample, forest
 
