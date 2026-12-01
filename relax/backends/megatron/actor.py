@@ -3333,6 +3333,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 run_on_training_rank_zero(
                     lambda: self._publish_colocate_full(rollout_engines), phase="Colocate FULL publication"
                 )
+                # Release succeeded. Later failures must not invalidate this FULL.
+                snapshot["group_name"] = None
             if self.args.ci_test and len(rollout_engines) > 0:
                 engine = random.choice(rollout_engines)
                 engine_version = ray.get(engine.get_weight_version.remote())

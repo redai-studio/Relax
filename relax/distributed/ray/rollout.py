@@ -1152,7 +1152,6 @@ class RolloutManager(ReloadableMixin):
         self._colocate_source = None
         self._colocate_remote_group: tuple[str, tuple[str, ...]] | None = None
         self._colocate_retiring: str | None = None
-        self._colocate_disposing = False
         self._colocate_dispose_deadline: float | None = None
         self._colocate_failure: str | None = None
         self._colocate_shutdown_pgs: set[ray.PlacementGroupID] = set()
@@ -1426,6 +1425,10 @@ class RolloutManager(ReloadableMixin):
                 raise RuntimeError("initial training LoRA publication has not completed")
             self._generation_started = True
 
+    @property
+    def _colocate_disposing(self) -> bool:
+        return self._colocate_dispose_deadline is not None
+
     @ray.method(concurrency_group="lora_publication")
     def dispose(self):
         dispose_deadline = time.monotonic() + 30.0
@@ -1461,7 +1464,6 @@ class RolloutManager(ReloadableMixin):
                 raw_pg_error = None
                 with self._engine_lifecycle_lock:
                     self._colocate_dispose_deadline = dispose_deadline
-                    self._colocate_disposing = True
                     # These PGs have no engine or outstanding GPU transfer.
                     for pg in list(self._colocate_pending_pgs.values()):
                         try:
@@ -1703,7 +1705,7 @@ class RolloutManager(ReloadableMixin):
         return [e for srv in self.servers.values() for e in srv.engines]
 
     def supports_colocate_scale_out(self) -> bool:
-        if not _synchronous_colocate(self.args) or len(self.servers) != 1:
+        if not _synchronous_colocate(self.args) or len(self.servers) != 1 or not self._recovery_router_processes:
             return False
         from relax.engine.sft.runtime import is_offline_mode
 
@@ -2765,7 +2767,7 @@ class RolloutManager(ReloadableMixin):
             raise ValueError(
                 "Colocate scale-out requires a training Actor and Ray-native Megatron/SGLang with "
                 "homogeneous regular engines using SGLang PP=DP=1, PG-derived placement, and automatically assigned "
-                "endpoints, with FULL weights "
+                "endpoints, a Relax-managed Router, and FULL weights "
                 "(without adapter mode, explicit expert routing, or --use-fault-tolerance)"
             )
 
