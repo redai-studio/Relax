@@ -248,7 +248,7 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
                 raise ValueError("Agent run must be a child of its sample")
             if not attrs.get("rl.session.id") or attrs["rl.session.id"] != parent[1].get("rl.session.id"):
                 raise ValueError("Agent run and sample must belong to the same Session")
-        parent_name = {"rl.rollout.sample": "rl.rollout.generate", "rl.reward.score": "rl.reward.batch"}.get(name)
+        parent_name = {"rl.rollout.sample": "rl.rollout.generate"}.get(name)
         if parent_name is None and name.endswith(".sample"):
             parent_name = name[:-7]
         if parent_name is not None:

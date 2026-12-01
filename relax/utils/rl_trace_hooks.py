@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import inspect
 import time
 import uuid
@@ -15,7 +14,6 @@ from contextvars import ContextVar
 from functools import wraps
 from typing import Any, Callable
 
-from relax.utils.agentic_obs.source import sample_prompt_id
 from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.rl_sample_trace import admit_sample, sample_attributes
 from relax.utils.rl_tracing import (
@@ -29,9 +27,7 @@ from relax.utils.rl_tracing import (
 )
 
 
-_PURPOSE: ContextVar[str] = ContextVar("rl_purpose", default="training")
 _GENERATION_BATCH: ContextVar[GenerationBatch | None] = ContextVar("rl_generation_batch", default=None)
-_REWARD_BATCH: ContextVar[RewardBatch | None] = ContextVar("rl_reward_batch", default=None)
 
 
 def _rollout_stage_options(attributes: dict[str, Any], parent: Stage | None = None) -> dict[str, Any]:
@@ -62,12 +58,8 @@ def trace_iteration(function: Callable) -> Callable:
     @wraps(function)
     async def async_call(*args: Any, **kwargs: Any) -> Any:
         iteration = signature.bind_partial(*args, **kwargs).arguments.get("rollout_id")
-        token = _PURPOSE.set("evaluation" if "eval" in function.__name__ else "training")
-        try:
-            with iteration_context(iteration):
-                return await function(*args, **kwargs)
-        finally:
-            _PURPOSE.reset(token)
+        with iteration_context(iteration):
+            return await function(*args, **kwargs)
 
     return async_call if inspect.iscoroutinefunction(function) else call
 
@@ -121,22 +113,10 @@ class GenerationBatch:
         self.owners: dict[int, asyncio.Task] = {}
         self.end_time: int | None = None
         self.sealed = False
-        self.pipeline_tasks: set[asyncio.Task] = set()
         self.sample_observations: dict[int, Any] = {}
-        self.reward: RewardBatch | None = None
-
-    def reward_batch(self) -> RewardBatch:
-        if self.reward is None:
-            self.reward = RewardBatch(self.args, [], self.evaluation, parent=self.observation)
-        return self.reward
-
-    def close_rewards(self) -> None:
-        if self.sealed and not self.pipeline_tasks and self.reward is not None:
-            self.reward.close(None, None)
 
     @best_effort
     def track(self, task: asyncio.Task, samples: Any) -> None:
-        self.pipeline_tasks.add(task)
         identities = []
         for sample in _iter_samples(samples):
             # The existing completed-result fast path performs no generation.
@@ -165,8 +145,6 @@ class GenerationBatch:
                     # Only a pre-dispatch failure/cancellation/abort reaches
                     # this fallback; successful generation finishes below.
                     self.finish(self.members[identity], [], error)
-            self.pipeline_tasks.discard(finished)
-            self.close_rewards()
 
         task.add_done_callback(done)
 
@@ -185,7 +163,6 @@ class GenerationBatch:
 
     @best_effort
     def close_if_finished(self) -> None:
-        self.close_rewards()
         if self.sealed and not self.pending:
             self.members.clear()
             self.owners.clear()
@@ -260,235 +237,6 @@ def trace_generation(function: Callable) -> Callable:
         finally:
             if detail is not None:
                 detail.finish(sample, results, error, end_time=time.time_ns())
-
-    return call
-
-
-def reward_attributes(args: Any, evaluation: bool = False) -> dict[str, Any]:
-    name = getattr(args, "custom_rm_path", None) or getattr(args, "rm_type", None) or "reward"
-    # Custom scoring can declare its category. Never infer a model from Ray.
-    kind = getattr(args, "rl_reward_type", None)
-    if kind is None:
-        kind = "model" if str(name) in ("dapo-genrm", "genrm", "remote_rm") else "rule"
-    return {
-        "rl.purpose": "evaluation" if evaluation else _PURPOSE.get(),
-        "rl.reward.name": str(name),
-        "rl.reward.type": kind,
-    }
-
-
-def trace_reward(function: Callable) -> Callable:
-    @wraps(function)
-    async def call(args: Any, sample: Any, **kwargs: Any) -> Any:
-        if not enabled(args):
-            return await function(args, sample, **kwargs)
-        batch = _REWARD_BATCH.get()
-        generation = _GENERATION_BATCH.get()
-        own = batch is None and generation is None
-        if batch is None:
-            batch = (
-                generation.reward_batch()
-                if generation is not None
-                else RewardBatch(args, [], kwargs.get("evaluation", False))
-            )
-        batch.admit(sample)
-        batch.active += 1
-        source = _sources([sample])
-        attrs = {
-            **batch.observation.child_attributes(),
-            **sample_attributes(sample),
-            "rl.prompt.id": sample_prompt_id(sample),
-            "rl.export.id": export_id(sample),
-            "rl.sample.timing": "operation",
-        }
-        value, error = None, None
-        token = _REWARD_BATCH.set(batch)
-        with stages.reward_score(parent=batch.observation, attributes=attrs, links=source) as observation:
-            try:
-                value = await function(args, sample, **kwargs)
-                return value
-            except BaseException as exc:
-                error = exc
-                raise
-            finally:
-                _REWARD_BATCH.reset(token)
-                batch.record(sample, value, error, observation)
-                if own:
-                    batch.close(None, error)
-
-    return call
-
-
-@best_effort
-def record_reward_route(sample: Any, name: str, kind: str) -> None:
-    batch = _REWARD_BATCH.get()
-    if batch is not None:
-        batch.routes[id(sample)] = (name, kind)
-    observation = current_stage()
-    if observation is not None and observation.name == "rl.reward.score":
-        observation.set("rl.reward.name", name)
-        observation.set("rl.reward.type", kind)
-
-
-class RewardBatch:
-    """One actual scoring window, with independently timed member calls."""
-
-    def __init__(self, args: Any, samples: list[Any], evaluation: bool, *, parent: Stage | None = None) -> None:
-        self.args = args
-        self.samples: list[Any] = []
-        self.routes: dict[int, tuple[str, str]] = {}
-        self.results: dict[int, dict[str, Any]] = {}
-        self.active = 0
-        self.sealed = False
-        self.error: BaseException | None = None
-        self.end_time: int | None = None
-        self.observation = stages.reward_batch(
-            **_rollout_stage_options({**reward_attributes(args, evaluation), "rl.batch.id": uuid.uuid4().hex}, parent),
-        )
-        for sample in samples:
-            self.admit(sample)
-
-    @best_effort
-    def admit(self, sample: Any) -> None:
-        if all(value is not sample for value in self.samples):
-            self.samples.append(sample)
-            self.observation.set("rl.batch.size", len(self.samples))
-            for source in _sources([sample]):
-                self.observation.add_link(source)
-
-    @best_effort
-    def record(
-        self,
-        sample: Any,
-        value: Any,
-        error: BaseException | None,
-        observation: Stage | None = None,
-        *,
-        end_time: int | None = None,
-    ) -> None:
-        self.end_time = max(self.end_time or 0, time.time_ns() if end_time is None else end_time)
-        source = self.routes.get(id(sample), (reward_attributes(self.args)["rl.reward.name"], ""))[0]
-        row = {
-            "export_id": export_id(sample),
-            "source": source,
-            **({"sample_index": str(sample.index)} if getattr(sample, "index", None) is not None else {}),
-            **(
-                {"sample_id": sample_attributes(sample)["rl.sample.id"]}
-                if "rl.sample.id" in sample_attributes(sample)
-                else {}
-            ),
-        }
-        if (prompt_id := sample_prompt_id(sample)) is not None:
-            row["prompt_id"] = prompt_id
-        if error is not None:
-            row.update(status="error", reason=f"{type(error).__name__}: {error}")
-            self.error = self.error or error
-        else:
-            row.update(status="valid" if value is not None else "invalid", value=copy.deepcopy(value))
-            if value is None:
-                row["reason"] = "scorer returned no reward"
-            if isinstance(value, dict) and getattr(self.args, "reward_key", None):
-                row["scalar_key"] = self.args.reward_key
-        self.results[id(sample)] = row
-        if observation is not None:
-            self.active -= 1
-            observation.data("rl.reward.results", [row])
-            observation.end(error, end_time=self.end_time)
-            _publish_source([sample], observation)
-        else:
-            _publish_source([sample], self.observation)
-        self.close_if_finished()
-
-    @best_effort
-    def close(self, values: Any, error: BaseException | None) -> None:
-        self.sealed = True
-        self.error = self.error or error
-        if values is not None:
-            for sample, value in zip(self.samples, values, strict=True):
-                if id(sample) not in self.results:
-                    self.record(sample, value, None)
-        self.close_if_finished()
-
-    @best_effort
-    def close_if_finished(self) -> None:
-        if not self.sealed or self.active or self.observation._ended:
-            return
-        kinds = set(self.routes.values())
-        if len(kinds) == 1:
-            name, kind = next(iter(kinds))
-            self.observation.set("rl.reward.name", name)
-            self.observation.set("rl.reward.type", kind)
-        elif kinds:
-            self.observation.set("rl.reward.name", "router")
-            self.observation.set("rl.reward.type", "hybrid")
-        self.observation.data(
-            "rl.reward.results", [self.results[id(s)] for s in self.samples if id(s) in self.results]
-        )
-        self.observation.end(self.error, end_time=self.end_time)
-
-
-@best_effort
-def _record_batched_values(
-    batch: RewardBatch, samples: list[Any], values: Any, error: BaseException | None, end_time: int
-) -> None:
-    if values is not None:
-        if len(values) != len(samples):
-            batch.observation.data(
-                "relax.observation.partial", {"errors": ["scorer result count differs from input count"]}
-            )
-        for sample, value in zip(samples, values, strict=False):
-            previous = batch.results.get(id(sample))
-            if previous is None or previous.get("value") != value:
-                if previous is not None:
-                    route = reward_attributes(batch.args)
-                    batch.routes[id(sample)] = (route["rl.reward.name"], route["rl.reward.type"])
-                batch.record(sample, value, None, end_time=end_time)
-    elif error is not None and batch.active == 1:
-        for sample in samples:
-            if id(sample) not in batch.results:
-                batch.record(sample, None, error, end_time=end_time)
-
-
-def trace_batched_reward(function: Callable) -> Callable:
-    @wraps(function)
-    async def call(args: Any, samples: list[Any], **kwargs: Any) -> Any:
-        if not enabled(args) or not samples:
-            return await function(args, samples, **kwargs)
-        batch = _REWARD_BATCH.get()
-        generation = _GENERATION_BATCH.get()
-        own = batch is None and generation is None
-        if batch is None:
-            batch = (
-                generation.reward_batch()
-                if generation is not None
-                else RewardBatch(args, [], kwargs.get("evaluation", False))
-            )
-        for sample in samples:
-            batch.admit(sample)
-        batch.active += 1
-        token = _REWARD_BATCH.set(batch)
-        values, error = None, None
-        try:
-            values = await function(args, samples, **kwargs)
-            return values
-        except BaseException as exc:
-            error = exc
-            raise
-        finally:
-            end_time = time.time_ns()
-            custom = getattr(args, "custom_rm_path", None) and not kwargs.get("ignore_custom", False)
-            # Built-in fanout ends with its last child, not after child export.
-            # Custom scorers may do real batch work after those child calls.
-            if custom or not batch.results:
-                batch.end_time = max(batch.end_time or 0, end_time)
-            _REWARD_BATCH.reset(token)
-            _record_batched_values(batch, samples, values, error, end_time)
-            batch.active -= 1
-            if own:
-                batch.close(None, error)
-            else:
-                batch.error = batch.error or error
-                batch.close_if_finished()
 
     return call
 

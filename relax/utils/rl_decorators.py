@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import inspect
 from argparse import Namespace
+from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Callable, TypeVar, cast
 
@@ -23,6 +24,87 @@ if TYPE_CHECKING:
 _FilterResult = TypeVar("_FilterResult")
 _F = TypeVar("_F", bound=Callable[..., Any])
 logger = get_logger(__name__)
+_REWARD_ACTIVE: ContextVar[bool] = ContextVar("rl_reward_active", default=False)
+
+
+def trace_reward(*, args_arg: str, sample_arg: str) -> Callable[[_F], _F]:
+    """Trace an async scoring call; nested scoring belongs to its outer
+    call."""
+
+    def decorate(function: _F) -> _F:
+        signature = inspect.signature(function)
+        for name in (args_arg, sample_arg):
+            parameter = signature.parameters.get(name)
+            if parameter is None or parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+                logger.warning(f"trace_reward parameter {name!r} is not a named parameter, skipped")
+                return function
+
+        @wraps(function)
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            if not enabled() or _REWARD_ACTIVE.get():
+                return await function(*args, **kwargs)
+            bound = signature.bind_partial(*args, **kwargs)
+            bound.apply_defaults()
+            sample = bound.arguments.get(sample_arg)
+            if sample is None or isinstance(sample, (list, tuple)) and not sample:
+                return await function(*args, **kwargs)
+            reward_key = getattr(bound.arguments.get(args_arg), "reward_key", None)
+            with stages.reward_score() as span:
+                token = _REWARD_ACTIVE.set(True)
+                result, error = None, None
+                try:
+                    result = await function(*args, **kwargs)
+                    return result
+                except BaseException as exc:
+                    error = exc
+                    raise
+                finally:
+                    span.freeze_end()
+                    _REWARD_ACTIVE.reset(token)
+                    _record_reward_results(span, sample, result, reward_key, error)
+
+        return cast(_F, call)
+
+    return decorate
+
+
+@best_effort
+def _record_reward_results(
+    span: Stage, samples: Any, rewards: Any, reward_key: str | None, error: BaseException | None
+) -> None:
+    if not isinstance(samples, (list, tuple)):
+        samples, rewards = [samples], [rewards]
+    if error is None and not rewards:
+        error = RuntimeError("empty reward result")
+
+    rows = []
+    for position, item in enumerate(_iter_samples(samples)):
+        row = {"export_id": export_id(item)}
+        index = getattr(item, "index", None)
+        if index is not None:
+            row["sample_index"] = index
+        rows.append(row)
+
+        if error is not None:
+            row.update(status="error", reason=f"{type(error).__name__}: {error}")
+            continue
+        if position >= len(rewards) or rewards[position] is None:
+            row.update(status="invalid", reason="scorer returned no result for sample")
+            continue
+
+        reward = rewards[position]
+        row["value"] = reward
+        score = reward
+        if reward_key:
+            row["scalar_key"] = reward_key
+            score = reward.get(reward_key) if isinstance(reward, dict) else None
+        if score is None:
+            row.update(status="invalid", reason=f"no score for reward_key: {reward_key}")
+            continue
+        row.update(status="valid", score=score)
+    if error is None and len(rows) != len(rewards):
+        span.set("relax.reward.result_length_conflict", True)
+    span.data("rl.reward.results", rows)
 
 
 def trace_filter_function(function: Callable[..., _FilterResult]) -> Callable[..., _FilterResult]:

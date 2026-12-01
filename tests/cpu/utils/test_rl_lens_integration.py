@@ -174,7 +174,8 @@ def test_disabled_stage_preserves_business_exception(monkeypatch, enabled, sdk_d
     assert raised.value is failure
 
 
-def test_generation_reward_hooks_keep_source_links(monkeypatch, tmp_path):
+def test_generation_reward_hooks_preserve_sample_source(monkeypatch, tmp_path):
+    from relax.utils import rl_decorators as decorators
     from relax.utils import rl_trace_hooks as hooks
 
     monkeypatch.setenv("RL_LENS_ENABLED", "true")
@@ -187,7 +188,7 @@ def test_generation_reward_hooks_keep_source_links(monkeypatch, tmp_path):
     async def generate(state, args, sample):
         return sample
 
-    @hooks.trace_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="sample")
     async def reward(args, sample):
         return 0.0
 
@@ -201,10 +202,13 @@ def test_generation_reward_hooks_keep_source_links(monkeypatch, tmp_path):
     records = read_spans(root)
     sample = next(record for record in records if record["name"] == "rl.rollout.sample")
     score = next(record for record in records if record["name"] == "rl.reward.score")
-    assert score["links"][0]["spanId"] == sample["spanId"]
+    assert not score.get("links")
+    assert all(record["name"] != "rl.reward.batch" for record in records)
+    assert value.metadata["_rl_source"]["span_id"] == sample["spanId"]
     assert sample["attributes"]["rl.model.name"] == "policy"
     assert sample["attributes"]["rl.step.id"] == 0
-    assert score["attributes"]["rl.reward.name"]
+    assert "rl.reward.name" not in score["attributes"]
+    assert "rl.reward.type" not in score["attributes"]
 
 
 def test_filter_hook_retains_business_result_and_inline_members(monkeypatch, tmp_path):

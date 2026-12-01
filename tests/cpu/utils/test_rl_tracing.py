@@ -169,7 +169,7 @@ def test_disabled_is_transparent(run, monkeypatch, value):
     value_returned = object()
     calls = []
 
-    @hooks.trace_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="value")
     async def reward(args, value):
         calls.append(value)
         return value_returned
@@ -198,10 +198,10 @@ def test_trace_ids_are_independent_of_the_training_random_seed(run):
     assert len(set(roots)) == len(set(children)) == 2
 
 
-def test_concurrent_eval_and_training_contexts(run):
+def test_concurrent_reward_iteration_contexts(run):
     args, root = run
 
-    @hooks.trace_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="value")
     async def reward(args, value):
         await asyncio.sleep(0)
         return 0.0
@@ -218,10 +218,8 @@ def test_concurrent_eval_and_training_contexts(run):
         return await asyncio.gather(eval_rollout(args, 3), generate_rollout_async(args, 4))
 
     assert asyncio.run(both()) == [0.0, 0.0]
-    assert {(attrs(s)["rl.purpose"], attrs(s)["rl.step.id"]) for s in spans(root)} == {
-        ("evaluation", "3"),
-        ("training", "4"),
-    }
+    assert {attrs(s)["rl.step.id"] for s in spans(root)} == {"3", "4"}
+    assert all("rl.purpose" not in attrs(s) for s in spans(root))
     assert tracing.iteration_attributes() == {}
 
 
@@ -232,7 +230,7 @@ def test_generation_finishes_before_reward(run):
     async def generate(state, args, value):
         return value
 
-    @hooks.trace_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="value")
     async def reward(args, value):
         return 0.0
 
@@ -244,7 +242,7 @@ def test_generation_finishes_before_reward(run):
     (generation,) = spans(root, "rl.rollout.sample")
     (reward_span,) = spans(root, "rl.reward.score")
     assert int(generation["endTimeUnixNano"]) <= int(reward_span["startTimeUnixNano"])
-    assert reward_span["links"][0]["spanId"] == generation["spanId"]
+    assert not reward_span.get("links")
 
 
 def test_generation_batch_records_128_inputs_without_waiting_for_rewards(run):
@@ -264,7 +262,7 @@ def test_generation_batch_records_128_inputs_without_waiting_for_rewards(run):
                 all_generated.set()
             return value
 
-        @hooks.trace_reward
+        @decorators.trace_reward(args_arg="args", sample_arg="value")
         async def reward(args, value):
             await release_reward.wait()
             return 0.0
@@ -289,15 +287,12 @@ def test_generation_batch_records_128_inputs_without_waiting_for_rewards(run):
 
     asyncio.run(execute())
     records = spans(root)
-    assert len(records) == 257
+    assert len(records) == 256
     rewards = spans(root, "rl.reward.score")
     samples = spans(root, "rl.rollout.sample")
     assert all(not item.get("parentSpanId") for item in samples)
-    (reward_batch,) = spans(root, "rl.reward.batch")
-    assert not reward_batch.get("parentSpanId")
-    assert attrs(reward_batch)["rl.batch.size"] == "128"
-    assert all(s["parentSpanId"] == reward_batch["spanId"] for s in rewards)
-    assert {s["links"][0]["spanId"] for s in rewards} == {s["spanId"] for s in samples}
+    assert not spans(root, "rl.reward.batch")
+    assert all(not item.get("parentSpanId") and not item.get("links") for item in rewards)
 
 
 @pytest.mark.parametrize("failure", ["before_dispatch", "during_generation", "during_reward", "cancel_before_start"])
@@ -398,77 +393,83 @@ def test_generation_batches_keep_topups_eval_and_cached_members_distinct(run):
     assert cached.metadata["_rl_source"] == {"original": True}
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_batched_reward_parents_fanout_spans_and_preserves_sources(run, mixed):
+def test_batched_reward_suppresses_nested_spans_and_preserves_sources(run):
     args, root = run
     values = [sample(), sample()]
 
-    @hooks.trace_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="value")
     async def reward(args, value):
-        hooks.record_reward_route(value, "verifier" if mixed and value is values[1] else "math", "rule")
         await asyncio.sleep(0)
         return 0.0 if value is values[0] else 1.0
 
-    @hooks.trace_batched_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="samples")
     async def batch(args, samples):
         return await asyncio.gather(*(reward(args, value) for value in samples))
 
-    with tracing.stage(args, "rl.rollout.generate") as generation:
+    with tracing.stage(args, "rl.rollout.generate", attributes={"rl.purpose": "evaluation"}) as generation:
         hooks._publish_source(values, generation)
-    assert asyncio.run(batch(args, values)) == [0.0, 1.0]
+        sources = [dict(value.metadata["_rl_source"]) for value in values]
+        assert asyncio.run(batch(args, samples=values)) == [0.0, 1.0]
     records = spans(root)
-    assert len(records) == 4
-    scored = next(s for s in records if s["name"] == "rl.reward.batch")
-    assert len(scored["links"]) == 1
-    assert attrs(scored)["rl.reward.name"] == ("router" if mixed else "math")
+    assert len(records) == 2
+    (scored,) = spans(root, "rl.reward.score")
+    assert not scored.get("links")
+    assert not spans(root, "rl.reward.batch")
+    assert "rl.reward.name" not in attrs(scored)
+    assert "rl.reward.type" not in attrs(scored)
+    assert attrs(scored)["rl.purpose"] == "evaluation"
     results = artifact(scored, "rl.reward.results")
-    assert [r["source"] for r in results] == ["math", "verifier" if mixed else "math"]
     assert [r["value"] for r in results] == [0.0, 1.0]
     assert len({r["export_id"] for r in results}) == 2
-    # Context reset: a later standalone score still emits its own span.
+    assert [value.metadata["_rl_source"] for value in values] == sources
+    # Context reset: a later standalone call records its own span.
     assert asyncio.run(reward(args, sample())) == 1.0
-    assert len(spans(root)) == 6
+    assert len(spans(root, "rl.reward.score")) == 2
+    assert "rl.purpose" not in attrs(spans(root, "rl.reward.score")[-1])
 
 
-def test_batched_reward_preserves_success_and_running_sibling_after_failure(run):
+@pytest.mark.parametrize("failure", [ValueError, asyncio.CancelledError])
+def test_batched_reward_records_call_failure_without_waiting_for_siblings(run, failure):
     args, root = run
-    original = ValueError("scorer failed")
+    original = failure("scorer failed")
 
     async def execute():
         release = asyncio.Event()
         values = [sample() for _ in range(3)]
         children = []
 
-        @hooks.trace_reward
+        @decorators.trace_reward(args_arg="args", sample_arg="value")
         async def reward(args, value):
-            hooks.record_reward_route(value, "math", "rule")
             if value is values[1]:
                 raise original
             if value is values[2]:
                 await release.wait()
             return 1.0
 
-        @hooks.trace_batched_reward
+        @decorators.trace_reward(args_arg="args", sample_arg="samples")
         async def batch(args, samples):
             children.extend(asyncio.create_task(reward(args, value)) for value in samples)
             return await asyncio.gather(*children)
 
-        with pytest.raises(ValueError) as error:
+        with pytest.raises(failure) as error:
             await batch(args, values)
         assert error.value is original
-        assert not spans(root, "rl.reward.batch"), (
-            "Do not publish incomplete results while a real scoring child is running"
-        )
+        assert not children[2].done()
+        (record,) = spans(root, "rl.reward.score")
+        assert record["status"]["code"] == 2
+        rows = artifact(record, "rl.reward.results")
+        assert len(rows) == 3
+        assert all(row["status"] == "error" and "scorer failed" in row["reason"] for row in rows)
+        assert all("value" not in row for row in rows)
+        assert all("score" not in row for row in rows)
         release.set()
         await asyncio.gather(*children, return_exceptions=True)
+        # An exception in the outer call must also restore the tracing context.
+        assert await reward(args, values[0]) == 1.0
 
     asyncio.run(execute())
-    (record,) = spans(root, "rl.reward.batch")
-    assert record["status"]["code"] == 2
-    results = artifact(record, "rl.reward.results")
-    assert [item["status"] for item in results] == ["valid", "error", "valid"]
-    assert results[0]["value"] == results[2]["value"] == 1.0
-    assert "scorer failed" in results[1]["reason"]
+    assert len(spans(root, "rl.reward.score")) == 2
+    assert not spans(root, "rl.reward.batch")
 
 
 def test_sglang_submission_emits_one_generation_batch_with_streaming_rewards(run, monkeypatch):
@@ -499,7 +500,7 @@ def test_sglang_submission_emits_one_generation_batch_with_streaming_rewards(run
                 generated.set()
             return sample
 
-        @hooks.trace_reward
+        @decorators.trace_reward(args_arg="args", sample_arg="sample")
         async def reward(args, sample):
             await release.wait()
             return 0.0
@@ -519,19 +520,18 @@ def test_sglang_submission_emits_one_generation_batch_with_streaming_rewards(run
     assert not spans(root, "rl.rollout.generate")
 
 
-def test_real_batched_reward_entrypoint_has_one_parent(run, monkeypatch):
+def test_real_batched_reward_entrypoint_records_one_score(run, monkeypatch):
     pytest.importorskip("ray")
     from relax.engine import rewards
 
     args, root = run
 
     async def execute(args, sample, **kwargs):
-        hooks.record_reward_route(sample, "math", "rule")
         return 1.0
 
     monkeypatch.setattr(rewards, "_get_reward_executor", lambda args: SimpleNamespace(execute=execute))
     assert asyncio.run(rewards.batched_async_rm(args, [sample(), sample()])) == [1.0, 1.0]
-    (record,) = spans(root, "rl.reward.batch")
+    (record,) = spans(root, "rl.reward.score")
     assert not record.get("parentSpanId")
     assert len(artifact(record, "rl.reward.results")) == 2
 
@@ -806,7 +806,7 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
     trace.record_exports(exports, 1.0)
     trace.finish(success=True, observation=session.observation)
 
-    @hooks.trace_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="sample")
     async def score(args, sample):
         return sample.sample_export_id / 10
 
@@ -815,15 +815,8 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
     (detail,) = spans(root, "rl.rollout.sample")
     scores = spans(root, "rl.reward.score")
     assert "rl.prompt.id" not in attrs(detail)
-    assert {(attrs(s)["rl.prompt.id"], attrs(s)["rl.sample.id"], attrs(s)["rl.export.id"]) for s in scores} == {
-        ("question-A", "session", "11"),
-        ("question-A", "session", "12"),
-    }
-    rows = [row for b in spans(root, "rl.reward.batch") for row in artifact(b, "rl.reward.results")]
-    assert {(r["prompt_id"], r["sample_id"], r["export_id"], r["value"]) for r in rows} == {
-        ("question-A", "session", "11", 1.1),
-        ("question-A", "session", "12", 1.2),
-    }
+    rows = [row for b in scores for row in artifact(b, "rl.reward.results")]
+    assert {(r["export_id"], r["value"]) for r in rows} == {("11", 1.1), ("12", 1.2)}
     record = spans(root)[0]
     assert identity["span_id"] == record["spanId"]
     assert "rl.step.id" not in attrs(record)
@@ -1026,34 +1019,76 @@ def test_complete_sample_continues_across_windows_and_keeps_input(run):
 def test_custom_batch_reward_keeps_results_without_synthetic_children(run):
     args, root = run
     values = [sample(), sample()]
-    values[0].metadata["prompt_id"] = 0
 
-    @hooks.trace_batched_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="values")
     async def reward(args, values):
         return [0.0, 1.0]
 
     assert asyncio.run(reward(args, values)) == [0.0, 1.0]
-    (batch,) = spans(root, "rl.reward.batch")
-    assert not spans(root, "rl.reward.score")
-    assert attrs(batch)["rl.batch.size"] == "2"
+    (batch,) = spans(root, "rl.reward.score")
+    assert not spans(root, "rl.reward.batch")
+    assert "rl.batch.size" not in attrs(batch)
     rows = artifact(batch, "rl.reward.results")
     assert [row["value"] for row in rows] == [0.0, 1.0]
-    assert rows[0]["prompt_id"] == "0"
-    assert "prompt_id" not in rows[1]
-    assert all(value.metadata["_rl_source"]["span_id"] == batch["spanId"] for value in values)
+    assert [row["score"] for row in rows] == [0.0, 1.0]
+    assert all("_rl_source" not in value.metadata for value in values)
 
 
 def test_bad_custom_scorer_shape_does_not_replace_business_return(run):
     args, root = run
     value = [1.0]
+    samples = [sample(), sample()]
 
-    @hooks.trace_batched_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="samples")
     async def score(args, samples):
         return value
 
-    assert asyncio.run(score(args, [sample(), sample()])) is value
-    (batch,) = spans(root, "rl.reward.batch")
-    assert "relax.observation.partial" in attrs(batch)
+    assert asyncio.run(score(args, samples)) is value
+    (batch,) = spans(root, "rl.reward.score")
+    assert attrs(batch)["relax.reward.result_length_conflict"] is True
+    rows = artifact(batch, "rl.reward.results")
+    assert [row["export_id"] for row in rows] == [hooks.export_id(item) for item in samples]
+    assert rows[0]["status"] == "valid" and rows[0]["score"] == 1.0
+    assert rows[1]["status"] == "invalid" and rows[1]["reason"]
+    assert "value" not in rows[1] and "score" not in rows[1]
+
+
+@pytest.mark.parametrize("reward_key", [None, "score"])
+def test_single_reward_without_value_is_invalid(run, reward_key):
+    args, root = run
+    args.reward_key = reward_key
+
+    @decorators.trace_reward(args_arg="args", sample_arg="sample")
+    async def reward(args, sample):
+        return None
+
+    assert asyncio.run(reward(args, sample())) is None
+    (record,) = spans(root, "rl.reward.score")
+    (row,) = artifact(record, "rl.reward.results")
+    assert row["status"] == "invalid"
+    assert "value" not in row and "score" not in row
+    assert row["reason"]
+
+
+def test_batch_reward_keeps_other_results_when_score_is_missing(run):
+    args, root = run
+    args.reward_key = "score"
+    samples = [sample() for _ in range(5)]
+    rewards = [{"score": 1.0}, None, 0.5, {"other": 3.0}, {"score": 0.0}]
+
+    @decorators.trace_reward(args_arg="args", sample_arg="samples")
+    async def reward(args, samples):
+        return rewards
+
+    assert asyncio.run(reward(args, samples)) is rewards
+    (record,) = spans(root, "rl.reward.score")
+    rows = artifact(record, "rl.reward.results")
+    assert [row["export_id"] for row in rows] == [hooks.export_id(item) for item in samples]
+    assert [row.get("value") for row in rows] == rewards
+    assert [rows[0]["score"], rows[4]["score"]] == [1.0, 0.0]
+    assert all("score" not in row for row in rows[1:4])
+    assert [row["status"] for row in rows] == ["valid", "invalid", "invalid", "invalid", "valid"]
+    assert all(row.get("reason") for row in rows[1:4])
 
 
 def test_discarded_partial_sample_preserves_known_response(run):
@@ -1078,17 +1113,18 @@ def test_discarded_partial_sample_preserves_known_response(run):
 
 
 @pytest.mark.parametrize("mutable", [False, True])
-def test_custom_batch_reward_keeps_final_values_and_real_inner_calls(run, mutable):
+def test_custom_batch_reward_keeps_final_values_without_inner_spans(run, mutable):
     args, root = run
+    args.reward_key = "score" if mutable else None
     values = [sample(), sample()]
 
-    @hooks.trace_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="value")
     async def inner(args, value):
         return {"score": 1.0} if mutable else 1.0
 
-    @hooks.trace_batched_reward
-    async def outer(args, values):
-        results = await asyncio.gather(*(inner(args, value) for value in values))
+    @decorators.trace_reward(args_arg="config", sample_arg="values")
+    async def outer(config, values):
+        results = await asyncio.gather(*(inner(config, value) for value in values))
         if mutable:
             for result in results:
                 result["score"] *= 2
@@ -1097,14 +1133,13 @@ def test_custom_batch_reward_keeps_final_values_and_real_inner_calls(run, mutabl
 
     expected = [{"score": 2.0}] * 2 if mutable else [2.0, 2.0]
     assert asyncio.run(outer(args, values)) == expected
-    (batch,) = spans(root, "rl.reward.batch")
+    (batch,) = spans(root, "rl.reward.score")
     assert [row["value"] for row in artifact(batch, "rl.reward.results")] == expected
-    children = spans(root, "rl.reward.score")
-    assert len(children) == 2
-    intermediate = {"score": 1.0} if mutable else 1.0
-    assert all(artifact(child, "rl.reward.results")[0]["value"] == intermediate for child in children)
-    assert all(attrs(child)["rl.sample.timing"] == "operation" for child in children)
-    assert all(value.metadata["_rl_source"]["span_id"] == batch["spanId"] for value in values)
+    assert [row["score"] for row in artifact(batch, "rl.reward.results")] == [2.0, 2.0]
+    if mutable:
+        assert all(row["scalar_key"] == "score" for row in artifact(batch, "rl.reward.results"))
+    assert not spans(root, "rl.reward.batch")
+    assert all("_rl_source" not in value.metadata for value in values)
 
 
 @pytest.mark.parametrize("role", ["actor", "teacher"])
@@ -1453,34 +1488,34 @@ def test_filter_excludes_result_serialization_time(run, monkeypatch):
     assert len(artifact(record, "rl.filter.results")) == 1
 
 
-def test_custom_reward_batch_times_postprocessing_and_excludes_result_serialization(run, monkeypatch):
+def test_reward_call_times_postprocessing_and_excludes_result_serialization(run, monkeypatch):
     args, root = run
     args.custom_rm_path = "custom.scorer"
     clock = {"now": 100}
     monkeypatch.setattr(sdk_tracing.time, "time_ns", lambda: clock["now"])
-    original = hooks._record_batched_values
+    original = decorators._record_reward_results
 
-    def record(*args):
+    def record(*args, **kwargs):
         clock["now"] = 900
-        return original(*args)
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(hooks, "_record_batched_values", record)
+    monkeypatch.setattr(decorators, "_record_reward_results", record)
 
-    @hooks.trace_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="value")
     async def one(args, value):
         clock["now"] = 200
         return 1.0
 
-    @hooks.trace_batched_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="values")
     async def batch(args, values):
         result = [await one(args, v) for v in values]
         clock["now"] = 400  # real batch work after individual scoring
         return result  # unchanged values still require the later boundary
 
     assert asyncio.run(batch(args, [sample()])) == [1.0]
-    (record,) = spans(root, "rl.reward.batch")
+    (record,) = spans(root, "rl.reward.score")
     assert int(record["endTimeUnixNano"]) == 400
-    assert int(spans(root, "rl.reward.score")[0]["endTimeUnixNano"]) == 200
+    assert len(spans(root, "rl.reward.score")) == 1
 
 
 @pytest.mark.parametrize("evaluation", [False, True])
@@ -1510,7 +1545,7 @@ def test_framework_rollout_owns_multiple_submissions(run, evaluation):
         await asyncio.sleep(0)
         return value
 
-    @hooks.trace_reward
+    @decorators.trace_reward(args_arg="args", sample_arg="value")
     async def score(args, value):
         return float(value.response in ("4", "6"))
 
@@ -1545,29 +1580,24 @@ def test_framework_rollout_owns_multiple_submissions(run, evaluation):
         assert all(s["parentSpanId"] == batch["spanId"] and s["traceId"] == batch["traceId"] for s in details)
         assert all(int(s["endTimeUnixNano"]) <= int(batch["endTimeUnixNano"]) for s in details)
 
-    rewards = spans(root, "rl.reward.batch")
-    assert len(rewards) == 2
-    assert len({attrs(item)["rl.batch.id"] for item in [*totals, *rewards]}) == len(totals) + 2
+    assert not spans(root, "rl.reward.batch")
     scores = spans(root, "rl.reward.score")
     assert len(scores) == 4
-    answers = {attrs(s)["rl.sample.id"]: attrs(s)["rl.prompt.id"] for s in details}
+    answers = {attrs(item)["rl.sample.id"]: attrs(item)["rl.prompt.id"] for item in details}
     assert len(answers) == 4
     assert all(list(answers.values()).count(prompt_id) == 2 for prompt_id in prompt_ids)
-    assert all(attrs(s)["rl.prompt.id"] == answers[attrs(s)["rl.sample.id"]] for s in scores)
-    for reward in rewards:
-        rows = artifact(reward, "rl.reward.results")
-        assert {row["prompt_id"] for row in rows} == prompt_ids
-        assert all(row["prompt_id"] == answers[row["sample_id"]] for row in rows)
-        assert "rl.prompt.id" not in attrs(reward)
+    expected_rewards = {hooks.export_id(value): float(value.response in ("4", "6")) for value in values}
+    for score in scores:
+        (row,) = artifact(score, "rl.reward.results")
+        assert row["value"] == row["score"] == expected_rewards[row["export_id"]]
         if evaluation:
-            assert not reward.get("parentSpanId")
+            assert not score.get("parentSpanId")
+            assert "rl.purpose" not in attrs(score)
         else:
-            assert (reward["traceId"], reward["parentSpanId"]) == (batch["traceId"], batch["spanId"])
-        assert attrs(reward)["rl.step.id"] == "3"
-        assert attrs(reward)["rl.purpose"] == ("evaluation" if evaluation else "training")
-        assert attrs(reward)["rl.batch.size"] == "2"
-        assert sum(s["parentSpanId"] == reward["spanId"] for s in scores) == 2
-    assert {s["links"][0]["spanId"] for s in scores} == {s["spanId"] for s in details}
+            assert (score["traceId"], score["parentSpanId"]) == (batch["traceId"], batch["spanId"])
+            assert attrs(score)["rl.purpose"] == "training"
+        assert attrs(score)["rl.step.id"] == "3"
+        assert not score.get("links")
     tracing.flush()
     validate(root)
 
@@ -1780,13 +1810,13 @@ def test_agentic_resident_scoring_keeps_its_task_parent(run, monkeypatch):
     asyncio.run(execute())
     assert [value.reward for value in values] == [1.0, 1.0, 1.0]
     roots = {attrs(s)["rl.step.id"]: s for s in spans(root, "rl.rollout.generate")}
-    batches = spans(root, "rl.reward.batch")
-    assert len(batches) == 2
-    for size, name in [("1", "0"), ("2", "0")]:
-        (batch,) = [s for s in batches if attrs(s)["rl.batch.size"] == size]
-        assert attrs(batch)["rl.step.id"] == name
-        assert (batch["traceId"], batch["parentSpanId"]) == (roots[name]["traceId"], roots[name]["spanId"])
-        assert sum(s["parentSpanId"] == batch["spanId"] for s in spans(root, "rl.reward.score")) == int(size)
+    scores = spans(root, "rl.reward.score")
+    assert len(scores) == 2
+    assert sorted(len(artifact(score, "rl.reward.results")) for score in scores) == [1, 2]
+    assert not spans(root, "rl.reward.batch")
+    for score in scores:
+        assert attrs(score)["rl.step.id"] == "0"
+        assert (score["traceId"], score["parentSpanId"]) == (roots["0"]["traceId"], roots["0"]["spanId"])
     tracing.flush()
     validate(root)
 
