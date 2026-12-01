@@ -18,6 +18,8 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from relax.engine.sft.dataset.chat_template import _to_chat_messages, resolve_sft_template_kwargs
+from relax.engine.sft.dataset.glm_chat_template_patch import try_patch_glm53_chat_template
 from relax.engine.sft.dataset.sample import CanonicalSample
 from relax.engine.sft.runtime import resolve_sft_split_indices
 from relax.utils.logging_utils import get_logger
@@ -102,6 +104,7 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
 
     prepare_model_maybe_update_args(config, completeness="metadata")
     tokenizer = AutoTokenizer.from_pretrained(config.hf_checkpoint, trust_remote_code=True)
+    apply_chat_template_kwargs = getattr(config, "apply_chat_template_kwargs", None)
     cp_size = max(1, getattr(config, "context_parallel_size", 1) or 1)
     capacity = config.max_tokens_per_gpu * cp_size
     seed = getattr(config, "seed", 42)
@@ -126,7 +129,7 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
             prefetch_max_cached=0,
             pad_token_ids=None,
             invalid_multimodal_strategy=getattr(config, "sft_invalid_multimodal_strategy", "error"),
-            apply_chat_template_kwargs=getattr(config, "apply_chat_template_kwargs", None),
+            apply_chat_template_kwargs=apply_chat_template_kwargs,
         )
         n_avail = len(dataset)
         _, eval_indices = resolve_sft_split_indices(n_avail, eval_size_arg, seed)
@@ -152,7 +155,7 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
             prefetch_max_cached=0,
             pad_token_ids=None,
             invalid_multimodal_strategy=getattr(config, "sft_invalid_multimodal_strategy", "error"),
-            apply_chat_template_kwargs=getattr(config, "apply_chat_template_kwargs", None),
+            apply_chat_template_kwargs=apply_chat_template_kwargs,
         )
         eval_indices = tuple(range(len(dataset)))
     else:
@@ -171,12 +174,19 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
             continue
         prompt_msgs, reference = split_prompt_and_reference(sample)
         try:
-            prompt = tokenizer.apply_chat_template(
-                prompt_msgs,
-                tools=sample.tools,
-                tokenize=False,
-                add_generation_prompt=True,
+            patch_result = resolve_sft_template_kwargs(
+                sample,
+                tokenizer=tokenizer,
+                apply_chat_template_kwargs=apply_chat_template_kwargs,
+                patchers=(try_patch_glm53_chat_template,),
             )
+            template_kwargs = {}
+            if patch_result.patch_name is not None:
+                prompt_msgs = _to_chat_messages(sample)[: len(prompt_msgs)]
+                template_kwargs = patch_result.kwargs
+                template_kwargs.update(continue_final_message=False, return_assistant_tokens_mask=False)
+            template_kwargs.update(tools=sample.tools, tokenize=False, add_generation_prompt=True)
+            prompt = tokenizer.apply_chat_template(prompt_msgs, **template_kwargs)
         except Exception:
             logger.exception(f"render_eval_prompts: chat_template failed for idx={idx}; skipping.")
             continue
