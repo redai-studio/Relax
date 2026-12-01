@@ -1752,6 +1752,15 @@ index 3258cfb9..fb062ce9 100644
      UpdateWeightFromDiskReqInput,
      UpdateWeightsFromDistributedReqInput,
      UpdateWeightsFromIPCReqInput,
+@@ -755,7 +757,7 @@ async def health_generate(request: Request) -> Response:
+     # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
+     tic = time.time()
+     while time.time() < tic + HEALTH_CHECK_TIMEOUT:
+-        await asyncio.sleep(1)
++        await asyncio.sleep(0.01)
+         if _global_state.tokenizer_manager.last_receive_tstamp > tic:
+             task.cancel()
+             _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
 @@ -828,6 +830,14 @@ async def model_info():
      return msgspec_to_builtins(result)
  
