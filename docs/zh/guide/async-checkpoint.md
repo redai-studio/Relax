@@ -42,7 +42,7 @@ CKPT_ARGS+=(
 | `--chunked-optimizer-state-offload`（旧名 `--offload-optimizer-states`）＋ `--async-save` | 配套 Megatron 已有约束 | 卸载比例大于 `0` 且保存优化器状态时，复用的 CPU 缓冲不能直接交给后台 writer。设置 `--optimizer-state-offload-fraction 0` 或 `--no-save-optim` 时不受此限制；后者不保存优化器状态。 |
 | `--async-ckpt-use-cpu-shm` | 本优化的实现范围 | 当前自行管理 CPU 快照，未接入原生 SHM 分配和复用流程，需关闭此参数。 |
 | `--enable-msc` | 本优化的实现范围 | 当前数据写入使用普通文件系统接口，未接入 MSC，需关闭此参数。 |
-| `--dist-ckpt-workers` | 本优化的实现范围 | 当前固定使用单 writer，要求设为 `1`；未实现按此参数拆分写入。这不表示设为更大值必然造成保存错误。 |
+| `--dist-ckpt-workers` | 本优化的实现范围 | 设为 `1`。当前固定使用单 writer，未实现按此参数拆分写入。 |
 | `--async-strategy`、`--use-persistent-ckpt-worker` | 本优化的实现范围 | 仅接入 NVRx writer 和队列，线程资源清理依赖 persistent 队列生命周期。使用 `--async-strategy nvrx` 并开启 `--use-persistent-ckpt-worker`、`--async-save`。 |
 | `--ckpt-format` | 本优化的实现范围 | 仅实现 `torch_dist` 格式的快照和写入路径，需设为 `torch_dist`。 |
 | `--train-backend` | 本优化的实现范围 | 仅接入 CUDA Megatron 后端，不能将此初始化 hook 用于 `fsdp` 或 `fsdp_turbo`。 |

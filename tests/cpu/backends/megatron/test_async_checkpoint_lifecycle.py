@@ -166,12 +166,12 @@ def test_checkpoint_submission_failure_releases_unstarted_snapshot(tmp_path, mon
     buckets = [torch.tensor([3.0, 9.0])]
     results = Queue()
 
-    def write(transforms, unused, rank, payload, result_queue, stage_bytes):
+    def write(transforms, payload, result_queue):
         torch.save(payload[0], destination)
 
     snapshot = checkpoint._SnapshotWrite(write, pool, None, buckets, results)
     request = SimpleNamespace(
-        preload_fn=None, async_fn=snapshot, async_fn_args=([], 0, buckets, results), async_fn_kwargs={}
+        preload_fn=None, async_fn=snapshot, async_fn_args=([], buckets, results), async_fn_kwargs={}
     )
     caller = checkpoint._ThreadCaller(group=None)
     failure = RuntimeError("cannot start checkpoint writer thread")
@@ -197,7 +197,7 @@ def test_checkpoint_submission_failure_releases_unstarted_snapshot(tmp_path, mon
         retry_results = Queue()
         retry = checkpoint._SnapshotWrite(write, pool, None, retry_buckets, retry_results)
         request.async_fn = retry
-        request.async_fn_args = ([], 0, retry_buckets, retry_results)
+        request.async_fn_args = ([], retry_buckets, retry_results)
         caller.schedule_async_call(request)
         assert caller.is_current_async_call_done(blocking=True, no_dist=True)
         assert retry_results.empty()
@@ -242,7 +242,7 @@ def test_checkpoint_save_failure_does_not_cancel_a_submitted_writer():
                     SimpleNamespace(
                         preload_fn=None,
                         async_fn=snapshot,
-                        async_fn_args=([], 0, buckets, results),
+                        async_fn_args=([], buckets, results),
                         async_fn_kwargs={},
                     )
                 )

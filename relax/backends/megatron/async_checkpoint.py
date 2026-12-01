@@ -434,13 +434,10 @@ class _ThreadCaller:
 
 def _write_cpu_snapshot(
     transforms: list[Any],
-    _use_msc: bool,
-    _rank: int,
     buckets: list[Any],
     results: Queue,
-    _stage_bytes: int,
 ) -> None:
-    """Match the native writer callback without changing process-wide GC."""
+    """Write CPU snapshots without changing process-wide GC."""
     from megatron.core.dist_checkpointing.strategies.filesystem_async import FileSystemWriterAsync
 
     # Skip only the native worker's GC decorator. Keep synchronous=True so
@@ -458,7 +455,6 @@ def _write_cpu_snapshot(
 def _write_snapshot(
     write: Callable[..., None],
     transforms: list[Any],
-    rank: int,
     buckets: list[Any],
     results: Queue,
     pool: _PinnedBufferPool | None = None,
@@ -469,7 +465,7 @@ def _write_snapshot(
             deferred.copy_from_writer()
         # All tensors are on CPU and deferred D2H has completed. The base
         # writer does not need another staging window or a CUDA stream.
-        write(transforms, False, rank, buckets, results, 0)
+        write(transforms, buckets, results)
     except BaseException as exc:
         # NVRx collects per-rank write errors during distributed finalization.
         results.put(exc if isinstance(exc, Exception) else RuntimeError(f"Checkpoint writer aborted: {exc}"))
@@ -611,7 +607,6 @@ def install(args: Namespace) -> None:
         raise RuntimeError("Install async checkpoint before the Megatron save queue is initialized")
 
     group = get_gloo_group()
-    rank = dist.get_rank(group=group)
     device = torch.device("cuda", torch.cuda.current_device())
     copy_stream = torch.cuda.Stream(device=device)
     pool = _create_pinned_pool(group)
@@ -699,7 +694,7 @@ def install(args: Namespace) -> None:
             if not self.has_data_to_write:
                 return None, None, []
             transforms = [self.transforms] if hasattr(self, "transforms") else []
-            return self._snapshot_write, None, [transforms, rank, self._snapshot_buckets, self.results_queue]
+            return self._snapshot_write, None, [transforms, self._snapshot_buckets, self.results_queue]
 
     class SnapshotAsyncCallsQueue(AsyncCallsQueue):
         def schedule_async_request(self, request: "AsyncRequest") -> int:

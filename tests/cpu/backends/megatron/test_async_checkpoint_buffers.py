@@ -189,8 +189,7 @@ def test_async_checkpoint_freezes_cpu_values_until_background_write(tmp_path):
     buckets = [(tmp_path / "state.pt", "state", ([], snapshot))]
     results = Queue()
 
-    def write(transforms, unused, rank, payload, result_queue, stage_bytes):
-        assert stage_bytes == 0
+    def write(transforms, payload, result_queue):
         entered.set()
         if not release.wait(10):
             raise TimeoutError("test did not release the background writer")
@@ -199,7 +198,7 @@ def test_async_checkpoint_freezes_cpu_values_until_background_write(tmp_path):
     request = SimpleNamespace(
         preload_fn=None,
         async_fn=partial(_write_snapshot, write, []),
-        async_fn_args=(0, buckets, results),
+        async_fn_args=(buckets, results),
         async_fn_kwargs={},
     )
     caller = _ThreadCaller(group=None)
@@ -233,7 +232,7 @@ def test_async_checkpoint_write_failure_releases_pool_and_reports_error():
             pool.acquire()
         raise failure
 
-    _write_snapshot(fail, [], 0, buckets, results, pool=pool)
+    _write_snapshot(fail, [], buckets, results, pool=pool)
     assert results.get_nowait() is failure
     assert buckets == []
     pool.acquire()
@@ -292,7 +291,7 @@ def test_async_checkpoint_cpu_writer_preserves_gc_and_compacts_views(tmp_path, m
             SimpleNamespace(
                 preload_fn=None,
                 async_fn=partial(_write_snapshot, _write_cpu_snapshot, transforms),
-                async_fn_args=(0, buckets, results),
+                async_fn_args=(buckets, results),
                 async_fn_kwargs={},
             )
         )
