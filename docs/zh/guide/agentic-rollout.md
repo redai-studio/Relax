@@ -784,7 +784,7 @@ TIS、ICEPOP、entropy 和 KL。Direct OPD、MTP、CP 分片和自定义 loss/re
 fully-async DCS 的完整/合并权重更新；adapter-only LoRA 和未接入的后端无法提供经过
 确认的年龄。启用审计时，backend 标签包含发布者生命周期的唯一前缀，避免重启后
 版本号重复。无法访问 coordinator 时证据为未知；推理端拒绝加载不会计入成功
-发布。仅 fully-async DCS 更新还要求每个 PP 源 rank 报告相同的接收集合；
+发布。仅 DCS 更新（fully-async 与 hybrid 模式）还要求每个 PP 源 rank 报告相同的接收集合；
 Megatron 两种 updater 只检查接收拒绝，不参与集合比较。当各 stage 的剔除
 发生分歧（例如 PP0={A,B} 而 PP1={B}）时，只安装了部分权重的引擎可能
 继承新版本标签，此时发布保持未知。支持默认的 Ray separate-loop Serve
