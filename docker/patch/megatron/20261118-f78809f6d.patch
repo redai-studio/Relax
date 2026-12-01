@@ -7560,7 +7560,7 @@ index a2745de..586bdaa 100644
                  mtp_inputs.input_ids if mtp_inputs.input_ids is not None else mtp_inputs.labels
              )
 diff --git a/megatron/core/transformer/hyper_connection_transformer_layer.py b/megatron/core/transformer/hyper_connection_transformer_layer.py
-index 03f7d33..f25cf68 100644
+index 03f7d33..67913ed 100644
 --- a/megatron/core/transformer/hyper_connection_transformer_layer.py
 +++ b/megatron/core/transformer/hyper_connection_transformer_layer.py
 @@ -58,6 +58,7 @@ class HyperConnectionTransformerLayer(TransformerLayer):
@@ -7631,6 +7631,17 @@ index 03f7d33..f25cf68 100644
      ):
          """Forward MLP with hyper connection pre/post processing."""
          is_last_in_recompute_block = bool(
+@@ -634,7 +667,9 @@ class HyperConnectionTransformerLayer(TransformerLayer):
+             mlp_output_with_bias, mlp_h_res, residual, mlp_hc_h_post, mhc_mlp_bda_recompute_manager
+         )
+
+-        hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
++        if self.mlp_norm_manager is not None:
++            hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
++            self.mlp_norm_manager = None
+
+         output = make_viewless_tensor(
+             inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True
 diff --git a/megatron/core/transformer/moe/experts.py b/megatron/core/transformer/moe/experts.py
 index 5f80c7e..8f2fba3 100644
 --- a/megatron/core/transformer/moe/experts.py
