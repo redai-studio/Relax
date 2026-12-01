@@ -294,6 +294,14 @@ class DeltaReceiver:
             if type(compared) is not int or not 0 < compared < 1 << 64:
                 raise ValueError("Native verification did not report compared weight bytes")
             payload = compared.to_bytes(VERIFY_ACK_BYTES, "little")
+        if active["control"]["seed"] and self.version is None and status.is_cuda and torch.version.cuda is not None:
+            from torch.utils._triton import has_triton
+
+            if has_triton():
+                from .masked_copy_kernel import warmup_copy_present
+
+                # Charge compilation to the initial FULL before acknowledging it.
+                warmup_copy_present(next(self.model.parameters()))
         status.zero_()
         if payload:
             status[1 + count : 1 + count + len(payload)].copy_(torch.frombuffer(bytearray(payload), dtype=torch.uint8))
