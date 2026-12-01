@@ -242,6 +242,11 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "span_missing_rate": unknown_spans / spans_total if spans_total else None,
         "token_missing_rate": unknown_tokens / tokens_total if tokens_total else None,
         "sample_missing_rate": len(all_unknown) / len(rows) if rows else None,
+        # Token metrics describe the mask the train stream snapshotted when the
+        # inputs were captured, not the final loss target: OPSM and TIS can zero
+        # more tokens downstream of that point. Named in the output so a
+        # consumer cannot read the scope off the field names alone.
+        "mask_space": "training_input",
     }
 
 

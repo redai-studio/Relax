@@ -53,7 +53,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 | token 加权滞后 `token_weighted_lag` | `Σ((current − v_i) × len_i) / Σ len_i`，仅已知版本的 span，`len_i` 为有效 token 数 |
 | run 级 token 加权均值 `token_weighted_lag_mean` | 把所有样本的分子与分母分别求和后再相除：`Σ lag_token_sum / Σ lag_token_count`，即整次运行按 token 加权，而不是对每个样本的加权值再取算术平均 |
 | 最新片段滞后 `newest_segment_lag` | 等于 `newest_lag`：**最新一个生成片段**到消费时的年龄。注意它不等于"生成完成后的等待"，见下方说明 |
-| 有效 token 数 `effective_token_count` | 所有 span 落在 loss mask 内的 token 数；无 mask 证据时为 `null` |
+| 有效 token 数 `effective_token_count` | 所有 span 落在 loss mask 内的 token 数；无 mask 证据时为 `null`。汇总以 `mask_space: "training_input"` 标明口径 |
 | 缺失率（span 级） | 未知版本 span 数 / 总 span 数 |
 | 缺失率（token 加权） | 未知版本有效 token 数 / 有效 token 数 |
 | 缺失率（sample 级） | 全部 span 均未知的样本数 / 总样本数 |

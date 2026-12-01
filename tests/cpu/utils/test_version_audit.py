@@ -140,6 +140,13 @@ class TestSampleStats:
 
 
 class TestRunSummary:
+    def test_summary_names_the_mask_scope(self):
+        # Token metrics cover the mask snapshotted with the training input, not
+        # the final loss target; the summary must say so in the data, not only
+        # in the docs.
+        assert compute_run_summary([])["mask_space"] == "training_input"
+
+
     def test_run_level_aggregates_exclude_unknown_from_means(self):
         rows = [
             {  # all known

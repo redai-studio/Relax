@@ -53,7 +53,7 @@ Let V be the set of known versions among a sample's spans, token counts by **how
 | Token-weighted lag `token_weighted_lag` | `Σ((current − v_i) × len_i) / Σ len_i`, known-version spans only, `len_i` the effective token count |
 | Run-level token-weighted mean `token_weighted_lag_mean` | Sum every sample's numerator and denominator first, then divide: `Σ lag_token_sum / Σ lag_token_count`. The run is weighted by token, not by averaging the per-sample ratios |
 | Newest-segment lag `newest_segment_lag` | Equal to `newest_lag`: the age of the **most recent generation segment**. See the caveat below — this is not the post-generation wait |
-| Effective tokens `effective_token_count` | Span tokens that fall inside the loss mask; `null` when no mask evidence exists |
+| Effective tokens `effective_token_count` | Span tokens that fall inside the loss mask; `null` when no mask evidence exists. The summary names the scope in `mask_space: "training_input"` |
 | Missing rate (span) | Unknown-version spans / total spans |
 | Missing rate (token-weighted) | Unknown-version effective tokens / effective tokens |
 | Missing rate (sample) | Samples whose spans are all unknown / total samples |
