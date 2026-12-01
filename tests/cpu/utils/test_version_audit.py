@@ -21,7 +21,8 @@ def _span(version, start, end, attempt=0):
 
 
 def _full_mask(length):
-    """A loss mask that keeps every response token, as train records encode it."""
+    """A loss mask that keeps every response token, as train records encode
+    it."""
     return [(0, length)] if length else []
 
 

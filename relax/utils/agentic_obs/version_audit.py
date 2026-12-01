@@ -60,8 +60,8 @@ def _effective_token_count(span: dict[str, Any], effective_ranges: list[tuple[in
 
     ``effective_ranges`` are half-open response-coordinate intervals with a
     nonzero mask value. A masked-out sample still occupies response
-    coordinates, so counting its span length would credit tokens training
-    never used to the lag average.
+    coordinates, so counting its span length would credit tokens training never
+    used to the lag average.
     """
 
     start, end = span.get("token_start", 0), span.get("token_end", 0)

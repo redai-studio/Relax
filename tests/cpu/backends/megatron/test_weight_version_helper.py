@@ -33,8 +33,8 @@ def test_published_version_joins_the_managed_sequence_not_attempts():
     """Managed LoRA publication labels generation with its own sequence.
 
     Generation reports ``session.lora_binding.version_id`` — the engine's
-    committed default — so consumption must read the same confirmed version.
-    A ``capacity_skipped`` publication leaves the default alone; reporting the
+    committed default — so consumption must read the same confirmed version. A
+    ``capacity_skipped`` publication leaves the default alone; reporting the
     attempt count instead would age the sample by versions training never
     consumed.
     """

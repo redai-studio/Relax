@@ -187,10 +187,12 @@ def test_metric_distinction_generation_span_vs_consumption_vs_newest_segment():
 
 
 async def test_cancelled_ir_spans_never_reach_any_stream():
-    """Acceptance criterion 2: cancelled or replaced segments never enter the stats.
+    """Acceptance criterion 2: cancelled or replaced segments never enter the
+    stats.
 
     Once the session drops an IR, its pending spans vanish with it — no code
-    path writes them into any forest node. A control IR's spans commit normally.
+    path writes them into any forest node. A control IR's spans commit
+    normally.
     """
     shard, _group, session, ir = _router_recovery_shard()
     # Control IR: commits normally, spans land on the resp node.
