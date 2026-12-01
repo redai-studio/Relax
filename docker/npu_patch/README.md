@@ -22,8 +22,9 @@ runtime compatibility changes.
 MindSpeed-Bridge's Qwen4Exp feature series lives on the `qwen4_exp_lazy` branch
 of https://gitcode.com/hw-pbclouds/MindSpeed-Bridge (push the local branch
 before building the image) and `Dockerfile.npu` pins the branch head through
-`MINDSPEED_BRIDGE_COMMIT`. The MTP forwarding logic is part of that branch, so
-no Relax-local MindSpeed-Bridge patch is applied after checkout.
+`MINDSPEED_BRIDGE_COMMIT`. That branch provides MTP forwarding. After checkout,
+`mindspeed-bridge-qwen3-vl-gdn-backend.patch` selects the Qwen3-VL GDN backend from
+`MINDSPEED_BRIDGE_GDN_BACKEND` when set, and otherwise uses the Bridge configuration.
 
 `mindspeed-bridge.patch`, `mindspeed-bridge-qwen4-exp.patch`, `mindspeed.patch` and
 `torch-memory-saver.patch` are intentionally not present in this NPU stack.

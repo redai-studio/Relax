@@ -196,6 +196,9 @@ RUN cd /root/Megatron-Bridge && \
     git add . && git commit -m "adapt for Relax" && \
     cd /root/TransformerEngineNPU && \
     patch -p1 < /root/Relax/docker/npu_patch/transformer-engine-npu.patch && \
+    git add . && git commit -m "adapt for Relax" && \
+    cd /root/MindSpeed-Bridge && \
+    git apply /root/Relax/docker/npu_patch/mindspeed-bridge-qwen3-vl-gdn-backend.patch && \
     git add . && git commit -m "adapt for Relax"
 
 # HyperMulticore provides the native MegaMoE kernels for training.
