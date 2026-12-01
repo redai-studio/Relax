@@ -35,8 +35,21 @@ If the script does not use `CKPT_ARGS`, append `"${CKPT_ARGS[@]}"` to its existi
 
 ## Limitations
 
-- This configuration applies to CUDA Megatron `torch_dist` saving, not the FSDP backend or HF export. It does not support `--save-lora-only` or ModelOpt-converted models. Async saving also rejects chunked optimizer state offload with a positive offload fraction when optimizer state is saved.
-- When the Actor stays on GPU, eligible Adam state copies can overlap the next forward/backward pass. Training offload, optimizer CPU offload, custom before-step hooks or optimizer-state resets finish the required CPU snapshot before background writing.
+The optimization above applies only to CUDA Megatron `torch_dist` saving. Remove these conflicting settings:
+
+| Incompatible flag or value | Restriction |
+| --- | --- |
+| `--async-ckpt-use-cpu-shm` | This optimization uses in-process CPU snapshots, not the SHM writer. |
+| `--enable-msc` | Only the standard filesystem writer is supported. |
+| `--dist-ckpt-workers` other than `1` | Only one writer per rank is supported. |
+| `--async-strategy` other than `nvrx`; `--ckpt-format` other than `torch_dist` | Use the strategy and format in the example, and keep `--async-save` and `--use-persistent-ckpt-worker` enabled. |
+| `--train-backend fsdp` / `--train-backend fsdp_turbo` | These backends cannot use this Megatron initialization hook. |
+| `--save-lora-only` | Cannot be combined with `--async-save`. |
+| `--chunked-optimizer-state-offload` (deprecated alias: `--offload-optimizer-states`) | Cannot use `--async-save` when `--optimizer-state-offload-fraction > 0` and optimizer state is saved. A fraction of `0` or `--no-save-optim` avoids this restriction; the latter omits optimizer state. |
+
+When using the hook path from the example directly, argument validation rejects conflicting settings before launch. A custom hook calling `install(args)` is still checked at installation. ModelOpt-converted models are also unsupported; their actual model state is checked before saving.
+
+- `--offload-train`, `--optimizer-cpu-offload`, `--custom-megatron-before-train-step-hook-path` and `--reset-optimizer-states` **remain supported**: the required CPU snapshot completes before background writing. When the Actor stays on GPU without these settings, eligible Adam state copies can overlap the next forward/backward pass.
 - A returned save call does not mean the checkpoint is recoverable; framework commit must complete first. Resume with `--load` pointing to a committed checkpoint. These settings do not make `--save-hf` exports asynchronous.
 
 ## 35B reference results

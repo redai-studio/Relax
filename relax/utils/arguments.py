@@ -4920,6 +4920,10 @@ def relax_validate_args(args):
     # Custom YAML is applied late and may override any checkpoint or MTP option, so
     # validate these modes only after those overrides settle.
     validate_save_lora_only_args(args)
+    if getattr(args, "custom_megatron_init_path", None) == "relax.backends.megatron.async_checkpoint.install":
+        from relax.backends.megatron.async_checkpoint import validate_args as validate_async_checkpoint_args
+
+        validate_async_checkpoint_args(args)
     _normalize_mtp_detach_paths(args)
     _normalize_mtp_only_training_args(args)
 

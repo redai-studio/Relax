@@ -529,20 +529,35 @@ def _create_pinned_pool(group: dist.ProcessGroup) -> _PinnedBufferPool | None:
     return pool
 
 
+def validate_args(args: Namespace) -> None:
+    """Check the optimization hook's static requirements before launching
+    actors."""
+    if not (
+        getattr(args, "train_backend", "megatron") == "megatron"
+        and args.ckpt_format == "torch_dist"
+        and args.async_save
+        and args.use_persistent_ckpt_worker
+        and args.async_strategy == "nvrx"
+        and not getattr(args, "async_ckpt_use_cpu_shm", False)
+    ):
+        raise ValueError(
+            "The async checkpoint optimization hook requires --train-backend megatron, "
+            "--ckpt-format torch_dist, --async-save, --use-persistent-ckpt-worker, "
+            "and --async-strategy nvrx; --async-ckpt-use-cpu-shm must be disabled."
+        )
+    if getattr(args, "dist_ckpt_workers", 1) != 1:
+        raise ValueError("The async checkpoint optimization hook requires --dist-ckpt-workers 1.")
+    if getattr(args, "enable_msc", False):
+        raise ValueError("The async checkpoint optimization hook is incompatible with --enable-msc.")
+
+
 def install(args: Namespace) -> None:
     """Install with --custom-megatron-init-path on every training rank."""
     global _installed
 
     if getattr(args, "only_load_weight", False):
         return
-    if not (
-        args.ckpt_format == "torch_dist"
-        and args.async_save
-        and args.use_persistent_ckpt_worker
-        and args.async_strategy == "nvrx"
-        and not getattr(args, "async_ckpt_use_cpu_shm", False)
-    ):
-        raise ValueError("Async checkpoint requires torch_dist, NVRx async save, and CPU SHM disabled")
+    validate_args(args)
     defer_optimizer = not any(
         getattr(args, name, False)
         for name in (

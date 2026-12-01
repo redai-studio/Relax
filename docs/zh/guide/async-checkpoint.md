@@ -34,8 +34,21 @@ CKPT_ARGS+=(
 
 ## 使用限制
 
-- 适用于 CUDA Megatron 的 `torch_dist` 保存，不适用于 FSDP 后端或 HF 导出。`--save-lora-only`、ModelOpt 转换模型不支持此配置；保存优化器状态时，实际卸载比例大于 0 的 chunked optimizer state offload 也不支持异步保存。
-- Actor 常驻 GPU 时，符合条件的 Adam 状态复制可与下一步前反向重叠。训练 Offload、优化器 CPU Offload、自定义 before-step hook 或重置优化器状态时，先完成必要 CPU 快照，再后台写盘。
+上面的优化配置仅适用于 CUDA Megatron 的 `torch_dist` 保存。请移除以下冲突配置：
+
+| 不兼容的 flag 或取值 | 限制 |
+| --- | --- |
+| `--async-ckpt-use-cpu-shm` | 本优化使用同进程 CPU 快照，不使用 SHM writer。 |
+| `--enable-msc` | 本优化仅支持标准文件系统 writer。 |
+| `--dist-ckpt-workers` 不为 `1` | 每 rank 仅支持一个 writer。 |
+| `--async-strategy` 不为 `nvrx`；`--ckpt-format` 不为 `torch_dist` | 必须使用示例中的策略和格式，并保留 `--async-save`、`--use-persistent-ckpt-worker`。 |
+| `--train-backend fsdp` / `--train-backend fsdp_turbo` | 不能使用此 Megatron 初始化 hook。 |
+| `--save-lora-only` | 不支持与 `--async-save` 同时开启。 |
+| `--chunked-optimizer-state-offload`（旧名 `--offload-optimizer-states`） | 当 `--optimizer-state-offload-fraction > 0` 且保存优化器状态时，不能开启 `--async-save`。比例为 `0` 或开启 `--no-save-optim` 时不受此限制；后者不保存优化器状态。 |
+
+直接使用示例中的 hook 时，启动参数校验会拒绝冲突配置；通过自定义 hook 调用 `install(args)` 时，安装阶段仍会校验。ModelOpt 转换模型也不支持本优化，在保存前检查实际模型状态。
+
+- `--offload-train`、`--optimizer-cpu-offload`、`--custom-megatron-before-train-step-hook-path`、`--reset-optimizer-states` **允许使用**：先完成必要 CPU 快照，再后台写盘。Actor 常驻 GPU 且未使用这些配置时，符合条件的 Adam 状态复制可与下一步前反向重叠。
 - 保存调用返回不代表 checkpoint 已可恢复，需等框架提交完成。恢复时仍用 `--load` 指向已提交的 checkpoint；`--save-hf` 不会因此自动异步化。
 
 ## 35B 参考效果
