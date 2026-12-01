@@ -29,6 +29,7 @@ def _args(*, reference_free: bool = False, beta: float = 0.2) -> Namespace:
         global_batch_size=2,
         recompute_loss_function=False,
         allgather_cp=False,
+        mtp_only_training=False,
     )
 
 
