@@ -341,9 +341,15 @@ class DeviceDirectBackend(CommBackend):
             raise RuntimeError("Only the Actor sender can reset an inference transport")
 
         if role == "actor_fwd":
-            group = self._model_update_groups_for_actor_fwd_ref
-            if group is not None:
-                dist.destroy_process_group(group)
+            cache = getattr(self, "_forward_group_cache", {})
+            for mode, (_, group) in list(cache.items()):
+                if group is not None:
+                    dist.destroy_process_group(group)
+                    if self._model_update_groups_for_actor_fwd_ref is group:
+                        self._model_update_groups_for_actor_fwd_ref = None
+                del cache[mode]
+            if self._model_update_groups_for_actor_fwd_ref is not None:
+                dist.destroy_process_group(self._model_update_groups_for_actor_fwd_ref)
                 self._model_update_groups_for_actor_fwd_ref = None
             return
 

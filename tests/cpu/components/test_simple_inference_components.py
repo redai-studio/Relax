@@ -75,7 +75,8 @@ def test_actor_commits_next_step_and_clears_partition_before_leaving_operation(h
     actor._recovery = Gate(events)
     admit = actor._recovery.admit
 
-    def check_fields(step, client, fields, stop):
+    def check_fields(step, client, fields, stop, ready_to_enter):
+        assert ready_to_enter is None
         assert fields == (["tokens"] if hybrid else ["advantages"])
         return admit(step)
 
@@ -90,6 +91,78 @@ def test_actor_commits_next_step_and_clears_partition_before_leaving_operation(h
     actor._background_run()
 
     assert events == ["admit", "train", ("clear", "train_0"), ("leave", 1)]
+
+
+def test_colocate_actor_checks_offload_after_batch_arrival(monkeypatch):
+    from relax.components.actor import Actor
+    from relax.components.recovery import InferenceRecoveryState, RecoveryGate
+    from relax.distributed.coordination import RolloutOffloadBarrier
+    from relax.distributed.ray.rollout import RolloutManager
+
+    cls = Actor.func_or_class
+    actor = object.__new__(cls.__mro__[1])
+    state = InferenceRecoveryState.__ray_metadata__.modified_class(False)
+    state_handle = Mock()
+    for name in ("snapshot", "enter", "leave"):
+        getattr(state_handle, name).remote.side_effect = getattr(state, name)
+    actor.config = SimpleNamespace(
+        num_rollout=1,
+        fully_async=False,
+        colocate=True,
+        debug_train_only=False,
+        offload_rollout=True,
+        inference_recovery_state=state_handle,
+    )
+    actor.step = 0
+    actor._pending_sft_clear = None
+    actor._lock, actor._stop_event = threading.RLock(), threading.Event()
+    actor._logger_instance = Mock()
+    actor._recovery = RecoveryGate(actor.config, "actor")
+    actor.data_system_client = Mock()
+    monkeypatch.setattr("ray.get", lambda ref, **kw: ref)
+    monkeypatch.setitem(cls._background_run.__globals__, "build_data_fields", lambda *_args, **_kw: ["tokens"])
+
+    manager = object.__new__(RolloutManager.__ray_metadata__.modified_class)
+    manager.status = "offload"
+    manager.health_monitoring_pause = Mock()
+    server = Mock()
+    server.offload.side_effect = [RuntimeError("release failed"), None]
+    manager.servers = {"policy": server}
+    observations = []
+
+    def status():
+        observations.append(manager.get_status())
+        if manager.status == "busy":
+            state.report_error("rollout", "release failed")
+        return manager.get_status()
+
+    actor._rollout_barrier = RolloutOffloadBarrier(SimpleNamespace(get_status=remote(status)))
+
+    def batch_ready(*_args):
+        if not server.onload.called:
+            manager._onload_local()
+            with pytest.raises(RuntimeError, match="release failed"):
+                manager._offload_local()
+        return True
+
+    actor._recovery._batch_ready = batch_ready
+
+    def finish_recovery(_delay):
+        if state.paused:
+            manager._offload_local()
+            state.resume(0)
+
+    monkeypatch.setitem(RecoveryGate.admit.__globals__, "time", SimpleNamespace(sleep=finish_recovery))
+
+    def train(step):
+        assert manager.get_status() == "offload"
+        assert observations == ["busy", "offload"]
+        assert state.active == {"actor": step} and state.generation == 1
+        actor.step += 1
+
+    actor._run_training_step = train
+    actor._background_run()
+    state_handle.enter.remote.assert_called_once_with("actor", 0, 1)
 
 
 def test_actor_failure_pauses_before_leaving_and_is_not_swallowed_by_health_check(monkeypatch):

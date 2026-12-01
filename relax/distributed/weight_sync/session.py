@@ -73,6 +73,7 @@ class InstallSession:
         with writer_lock(self.directory / ".coordinator"), writer_lock(self.node_install_lock, timeout=120):
             self._active_target = None
             state = self.status()
+            incomplete_commit = state.get("committed") and state["phase"] not in ("ACTIVE", "SUSPENDED")
             state.update(phase="SUSPENDING", serving=None)
             atomic_write(self.directory / "state.json", canonical(state))
             try:
@@ -85,7 +86,7 @@ class InstallSession:
                 )
                 atomic_write(self.directory / "state.json", canonical(state))
                 raise
-            state["phase"] = "SUSPENDED"
+            state["phase"] = "UNAVAILABLE" if incomplete_commit else "SUSPENDED"
             atomic_write(self.directory / "state.json", canonical(state))
 
     def install(
@@ -123,7 +124,11 @@ class InstallSession:
                     old["artifact_id"] = manifest["artifact_id"]
                     atomic_write(self.directory / "state.json", canonical(old))
                 return old
-            if old.get("committed") and old.get("phase") != "ACTIVE" and old.get("target") != target:
+            if (
+                old.get("committed")
+                and old.get("phase") not in ("ACTIVE", "SUSPENDED")
+                and old.get("target") != target
+            ):
                 raise ValueError("Committed installation must recover before changing target")
             if old.get("installation_id") == installation_id and old.get("target") != target:
                 raise ValueError("Installation ID reused for a different target")

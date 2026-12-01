@@ -987,10 +987,12 @@ async def test_activation_publishes_and_registers_only_current_recovery(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [None, "export", "kv"])
-async def test_colocate_recovery_owns_inference_memory_lifecycle(monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("versioned", "failure"), [(False, None), (False, "export"), (False, "kv"), (True, None), (True, "install")]
+)
+async def test_colocate_recovery_owns_inference_memory_lifecycle(monkeypatch, versioned, failure):
     events = []
-    engines, lock = [object()], object()
+    engines, lock = [SimpleNamespace(_actor_id=SimpleNamespace(hex=lambda: "replacement"))], object()
     topology = (engines, lock, 1, [1], [0])
 
     async def stage(name, *args):
@@ -1022,6 +1024,7 @@ async def test_colocate_recovery_owns_inference_memory_lifecycle(monkeypatch, fa
         handle=SimpleNamespace(
             rebind_rollout_manager=SimpleNamespace(remote=AsyncMock()),
             recovery_update_weights_colocate=SimpleNamespace(remote=AsyncMock(side_effect=export)),
+            restore_confirmed_rollout_weights=SimpleNamespace(remote=AsyncMock(side_effect=lambda ids: None)),
         ),
     )
     rollout = SimpleNamespace(
@@ -1036,7 +1039,15 @@ async def test_colocate_recovery_owns_inference_memory_lifecycle(monkeypatch, fa
     )
     monkeypatch.setattr(controller_module.ray, "get", lambda value: value)
     controller = _controller_shell()
-    controller.config = SimpleNamespace(fully_async=False, hybrid=False)
+
+    async def install(ids):
+        assert ids == ["replacement"]
+        await stage("install")
+
+    actor.handle.restore_confirmed_rollout_weights.remote.side_effect = install
+    controller.config = SimpleNamespace(
+        fully_async=False, hybrid=False, weight_version_config="source" if versioned else None
+    )
     controller.serve_dict = {"actor": actor, "rollout": rollout}
     controller._inference_recovery = state
     if failure:
@@ -1044,9 +1055,11 @@ async def test_colocate_recovery_owns_inference_memory_lifecycle(monkeypatch, fa
             await controller._synchronize_inference_recovery("rollout", state, 3)
         state.end_sync.remote.assert_not_called()
         state.resume.remote.assert_not_called()
-        assert events == (["weights", "export"] if failure == "export" else ["weights", "export", "kv"])
+        assert events == (
+            ["install"] if versioned else ["weights", "export"] if failure == "export" else ["weights", "export", "kv"]
+        )
     else:
         assert await controller._synchronize_inference_recovery("rollout", state, 3) == 1
-        assert events == ["weights", "export", "kv", "published"]
+        assert events == (["install", "published"] if versioned else ["weights", "export", "kv", "published"])
         state.end_sync.remote.assert_called_once()
         state.resume.remote.assert_called_once_with(3)

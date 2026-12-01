@@ -154,6 +154,26 @@ class Actor(Base):
             )
         )
 
+    async def restore_confirmed_rollout_weights(self, expected_actor_ids: list[str]) -> None:
+        publications = await asyncio.to_thread(
+            self._recovery.wait_for_maintenance, self.actor_model.async_inference_call("get_confirmed_weight_version")
+        )
+        await self._install_replacement_version(publications, expected_actor_ids)
+
+    async def _install_replacement_version(self, publications: list[dict], expected_actor_ids: list[str]) -> None:
+        from relax.utils.env import Envs
+
+        target = {key: publications[0][key] for key in ("stream", "version", "root")}
+        if any(any(record[key] != value for key, value in target.items()) for record in publications[1:]):
+            raise RuntimeError("Training ranks disagree on the replacement weight version")
+        installation = self.rollout_manager.consume_weight_version.remote(
+            target["version"], expected_actor_ids=expected_actor_ids
+        )
+        # The manager owns the membership lock while its engines finish the installation.
+        (receipts,) = await asyncio.to_thread(wait_all, [installation], Envs.RELAX_INFERENCE_RECOVERY_DRAIN_TIMEOUT)
+        if len(receipts) != len(expected_actor_ids) or any(r["active_version"] != target for r in receipts):
+            raise RuntimeError("Replacement rollout engines did not activate the published weights")
+
     def reset_inference_transport(self, role: str) -> None:
         wait_all(self.actor_model.async_inference_call("reset_inference_transport", role))
 
@@ -203,16 +223,7 @@ class Actor(Base):
                 self.actor_model.async_inference_call("update_weights_fully_async", sync_step, **sync_options),
             )
             if expected_rollout_actor_ids is not None and getattr(self.config, "weight_version_config", None):
-                # Publication returns the same confirmed version on every training rank.
-                published = results[0]
-                receipts = await self.rollout_manager.consume_weight_version.remote(
-                    published["version"], expected_actor_ids=expected_rollout_actor_ids
-                )
-                target = {key: published[key] for key in ("stream", "version", "root")}
-                if len(receipts) != len(expected_rollout_actor_ids) or any(
-                    r["active_version"] != target for r in receipts
-                ):
-                    raise RuntimeError("Replacement rollout engines did not activate the published weights")
+                await self._install_replacement_version(results, expected_rollout_actor_ids)
         except Exception:
             emit_receipt(self, recovery_token, "actor_send", "failed")
             raise
@@ -249,8 +260,11 @@ class Actor(Base):
                     self._logger.info("All training steps finished")
                     break
 
+                ready_to_enter = None
                 if not self.config.fully_async and self.config.colocate and not self.config.debug_train_only:
-                    if not self._wait_for_rollout_data():
+                    if self._recovery.state is not None:
+                        ready_to_enter = self._wait_for_rollout_data
+                    elif not self._wait_for_rollout_data():
                         continue
 
                 fields = ()
@@ -260,7 +274,9 @@ class Actor(Base):
                         if self.config.fully_async and not getattr(self.config, "hybrid", False)
                         else build_data_fields(self.config, consumer="actor")
                     )
-                local_step = self._recovery.admit(local_step, self.data_system_client, fields, self._stop_event)
+                local_step = self._recovery.admit(
+                    local_step, self.data_system_client, fields, self._stop_event, ready_to_enter
+                )
                 if local_step is None:
                     break
                 self.step = local_step

@@ -108,14 +108,20 @@ class RuntimeTests(unittest.TestCase):
                 consume_weight_version=SimpleNamespace(remote=manager.consume_weight_version)
             ),
         )
+        service._install_replacement_version = Actor.func_or_class._install_replacement_version.__get__(service)
         service.actor_model.async_inference_call.return_value = [published]
 
+        def settle(refs, timeout):
+            self.assertGreater(timeout, 0)
+            return [asyncio.run(refs[0])]
+
         def synchronize(ids):
-            asyncio.run(
-                Actor.func_or_class.update_weights_fully_async(
-                    service, rollout_only=True, expected_rollout_actor_ids=ids
+            with patch.dict(service._install_replacement_version.__globals__, wait_all=settle):
+                asyncio.run(
+                    Actor.func_or_class.update_weights_fully_async(
+                        service, rollout_only=True, expected_rollout_actor_ids=ids
+                    )
                 )
-            )
 
         with self.assertRaisesRegex(RuntimeError, "membership changed"):
             synchronize(["retired"])
@@ -341,6 +347,23 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(runner.status()["target"], 1)
         engines.failing = False
         self.assertEqual(runner.apply_through(3, full=True)["cursor"], 3)
+        self.assertTrue(engines.serving)
+
+    def test_latest_advances_after_offload_but_finishes_interrupted_activation_first(self):
+        runner, engines = self.runner(SharedFSTransport(self.source), mode="latest")
+        runner.apply(1)
+        runner.session.suspend()
+        self.assertFalse(engines.serving)
+        with patch.object(engines, "open", side_effect=OSError("activation interrupted")):
+            with self.assertRaisesRegex(ConsumptionError, "activation interrupted"):
+                runner.apply(2)
+        runner.session.suspend()
+        with self.assertRaisesRegex(ConsumptionError, "Committed installation must recover"):
+            runner.apply(3)
+        self.assertEqual(runner.apply(2)["cursor"], 2)
+        runner.session.suspend()
+        runner.session.suspend()
+        self.assertEqual(runner.apply(3)["active_version"]["version"], 3)
         self.assertTrue(engines.serving)
 
     def test_failed_suspend_cannot_reuse_stale_active_receipt(self):

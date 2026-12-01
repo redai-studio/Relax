@@ -858,6 +858,10 @@ class Controller:
             if role == "sft" and getattr(self, "_sft_line_offsets_cache", None) is not None:
                 service_config = copy.copy(self.config)
                 service_config._sft_line_offsets_cache = self._sft_line_offsets_cache
+            elif role == "rollout" and getattr(self.config, "opd_teacher_delta_dir", None):
+                # Only rollout workers need this live Ray handle.
+                service_config = copy.copy(self.config)
+                service_config._opd_shared_teacher_manager = self._teacher_manager[0]
             service = Service(
                 cls,
                 role=role,
@@ -1517,9 +1521,14 @@ class Controller:
             engines, lock, _, counts, offsets = await manager.get_rollout_engines_and_lock.remote()
             if not engines or any(engine is None for engine in engines):
                 raise RuntimeError("Replacement Rollout engines are incomplete; require global restart")
-            await manager.onload_weights.remote()
-            await actor.handle.recovery_update_weights_colocate.remote(engines, lock, counts, offsets)
-            await manager.onload_kv.remote()
+            if getattr(self.config, "weight_version_config", None):
+                await actor.handle.restore_confirmed_rollout_weights.remote(
+                    [engine._actor_id.hex() for engine in engines]
+                )
+            else:
+                await manager.onload_weights.remote()
+                await actor.handle.recovery_update_weights_colocate.remote(engines, lock, counts, offsets)
+                await manager.onload_kv.remote()
             await manager.clear_num_new_engines.remote()
         ray.get(state.end_sync.remote())
         # Every old writer is terminal and every replacement weight RPC succeeded.
