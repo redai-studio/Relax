@@ -6,7 +6,29 @@ import dataclasses
 import enum
 import time
 import uuid
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+
+if TYPE_CHECKING:
+    from relax.utils.scale_utils import ScaleOutFailure
+
+    from .rollout import EngineGroup
+
+
+class EngineGroupLifecycle(str, enum.Enum):
+    ACTIVE = "ACTIVE"
+    DRAINING = "DRAINING"
+    REMOVING = "REMOVING"
+    REMOVED = "REMOVED"
+
+
+@dataclasses.dataclass
+class EngineFinalizeResult:
+    """Outcome of finalizing a new engine group's registration."""
+
+    success: bool
+    group: "EngineGroup | None" = None
+    reason: "ScaleOutFailure | None" = None
 
 
 class ScaleOutStatus(str, enum.Enum):

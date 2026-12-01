@@ -355,7 +355,7 @@ def test_failed_receiver_ack_keeps_the_sender_group_for_abort(monkeypatch):
 
 @pytest.mark.parametrize("launch_fails", [False, True])
 def test_colocate_precheck_uses_sender_device_and_every_receiver_rank(monkeypatch, launch_fails):
-    from relax.backends.megatron.weight_update import update_weight_from_distributed as distributed
+    from relax.backends.megatron.weight_update import colocate_full as distributed
 
     receivers = [Mock(), Mock()]
     for receiver in receivers:
