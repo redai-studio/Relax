@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Qwen3.8 MFSDP with native DeepEPv2: 4 nodes x 8 Blackwell GPUs, TP2/PP4/DP4/CP1/EP8, one MTP layer.
+# Qwen3.8 MFSDP with native DeepEPv2: 4 nodes x 8 Blackwell GPUs, TP2/PP2/DP8/CP1/EP8, one MTP layer.
 # Run this script directly; it delegates setup to scripts/entrypoint/ray-job.sh.
 # DRY_RUN=1 prints JSON without Ray setup, cleanup, network calls or GPU imports.
 # MODEL_DIR and DATA_DIR are the exact HF checkpoint and prompt-data paths.
@@ -25,7 +25,7 @@ case "${QWEN38_SFT_MODALITY:-multimodal}" in
 esac
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
-export EXP_NAME="${EXP_NAME:-qwen38-qsa-mfsdp-32xb300}" # gitleaks:allow -- stable experiment/checkpoint identity
+export EXP_NAME="${EXP_NAME:-qwen38-qsa-mfsdp-pp2-32xb300}" # gitleaks:allow -- stable experiment/checkpoint identity
 export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-qsa}"
 # Preserve this recipe's setting when ray-job.sh resets the generic variable.
 export QWEN38_CUDA_DEVICE_MAX_CONNECTIONS="${QWEN38_CUDA_DEVICE_MAX_CONNECTIONS:-32}"
@@ -138,15 +138,14 @@ PYENV
 RUNTIME_ENV_JSON=${runtime_json%%$'\n'*}
 TRAIN_ENV_JSON=${runtime_json#*$'\n'}
 
-# Multimodal default: 12 / 14 / 14 / 8. Text recipe: 14 / 12 / 12 / 10.
-# DP = 32 / TP2 / PP4 / CP; CP defaults to 1.
+# The first pipeline stage owns the embeddings and 26 layers, the second owns 22 layers, MTP and the head.
 PARALLEL_ARGS=(
     --tensor-model-parallel-size 2
-    --pipeline-model-parallel-size 4
+    --pipeline-model-parallel-size 2
     --context-parallel-size "${QWEN38_CP_SIZE:-1}"
     --expert-model-parallel-size 8
     --expert-tensor-parallel-size 1
-    --pipeline-model-parallel-layout "${QWEN38_PP_LAYOUT:-Et*12|t*14|t*14|t*8mL}"
+    --pipeline-model-parallel-layout "${QWEN38_PP_LAYOUT:-Et*26|t*22mL}"
     --sequence-parallel
     --moe-token-dispatcher-type flex
     --moe-flex-dispatcher-backend deepepv2
@@ -154,7 +153,7 @@ PARALLEL_ARGS=(
     --colocate
     --no-rope-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size 2048
+    --sft-logits-chunk-size 8192
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 2
@@ -194,6 +193,7 @@ SFT_ARGS=(
     --global-batch-size 512
     --micro-batch-size 1
     --seq-length 131072
+    --sft-packing-strategy binpack
     --use-dynamic-batch-size
     --max-tokens-per-gpu 131072
     --data-pad-size-multiplier 16384
