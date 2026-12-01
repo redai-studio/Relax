@@ -122,6 +122,7 @@ def compute_sample_stats(
     consumed_weight_version: str | None,
     effective_ranges: list[tuple[int, int]] | None = None,
     ordinals: VersionOrdinals | None = None,
+    completion_weight_version: str | None = None,
 ) -> dict[str, Any]:
     """Per-sample staleness stats over that sample's weight version spans.
 
@@ -131,6 +132,12 @@ def compute_sample_stats(
     when it is missing every lag is ``None`` rather than 0. Known spans are
     those whose version parses as an int; unknown spans (null or non-numeric
     version) are excluded from lags and counted in the missing rates.
+
+    ``completion_weight_version`` is the release in force when the Session
+    finished generating (trajectory trace field of the same name). With it,
+    ``post_generation_lag`` is the wait after generation completed rather than
+    an upper bound derived from the newest segment; when it is missing that lag
+    is ``None``.
 
     ``ordinals`` converts raw publication ids to consecutive-success ordinals,
     so a ``capacity_skipped`` hole is not counted as a release. Without a
@@ -198,6 +205,13 @@ def compute_sample_stats(
         # finished: a release that landed after the last segment was produced
         # (e.g. while the final tool call returned) is counted here.
         stats["newest_segment_lag"] = current - max_version
+        # The wait after generation completed, measured from the release in
+        # force at that boundary rather than from the newest segment. Unknown
+        # when the boundary was not captured - never silently replaced by
+        # ``newest_segment_lag``, which counts releases that landed while the
+        # last tool call was still returning.
+        completion = ordinals.ordinal(completion_weight_version)
+        stats["post_generation_lag"] = current - completion if completion is not None else None
         # Zero-effective known spans (fully masked out, or token_start ==
         # token_end) leave nothing to weight: undefined, reported as None
         # rather than a division crash.
@@ -211,6 +225,7 @@ def compute_sample_stats(
         stats["oldest_lag"] = None
         stats["newest_lag"] = None
         stats["newest_segment_lag"] = None
+        stats["post_generation_lag"] = None
         # The numerator and its denominator travel with the lag so a run-level
         # mean can weight by tokens instead of by sample.
         stats["lag_token_sum"] = None
@@ -614,6 +629,21 @@ def _span_rows(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
     return spans
 
 
+def _completion_version(trajectory: dict[str, Any]) -> str | None:
+    """Release in force when the Session finished generating, if captured.
+
+    Written by ``SessionShard._finalize_terminal_session`` into the trajectory
+    trace. Absent for older exports, where the post-generation wait stays
+    unknown.
+    """
+
+    trace = trajectory.get("agentic_trace")
+    if not isinstance(trace, dict):
+        return None
+    value = trace.get("generation_complete_weight_version")
+    return value if isinstance(value, str) else None
+
+
 def _detail_row(
     trajectory: dict[str, Any], consumed: ConsumedSample, *, ordinals: VersionOrdinals | None = None
 ) -> dict[str, Any]:
@@ -626,7 +656,13 @@ def _detail_row(
     """
 
     spans = _span_rows(trajectory)
-    stats = compute_sample_stats(spans, consumed.weight_version, consumed.effective_ranges, ordinals)
+    stats = compute_sample_stats(
+        spans,
+        consumed.weight_version,
+        consumed.effective_ranges,
+        ordinals,
+        completion_weight_version=_completion_version(trajectory),
+    )
     return {
         "sample_export_id": trajectory.get("sample_export_id"),
         "session_id": trajectory.get("session_id"),

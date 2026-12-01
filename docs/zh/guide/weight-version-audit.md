@@ -53,7 +53,8 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 | 消费滞后（newest）`newest_lag` | `current − max(V)` |
 | token 加权滞后 `token_weighted_lag` | `Σ((current − v_i) × len_i) / Σ len_i`，仅已知版本的 span，`len_i` 为有效 token 数 |
 | run 级 token 加权均值 `token_weighted_lag_mean` | 把所有样本的分子与分母分别求和后再相除：`Σ lag_token_sum / Σ lag_token_count`，即整次运行按 token 加权，而不是对每个样本的加权值再取算术平均 |
-| 最新片段滞后 `newest_segment_lag` | 等于 `newest_lag`：**最新一个生成片段**到消费时的年龄。注意它不等于"生成完成后的等待"，见下方说明 |
+| 最新片段滞后 `newest_segment_lag` | 等于 `newest_lag`：**最新一个生成片段**到消费时的年龄 |
+| 等待滞后 `post_generation_lag` | `current − completion`，`completion` 是 Session 生成完成时记录的版本（`agentic_trace.generation_complete_weight_version`）；未采集到该边界时为 `null` |
 | 有效 token 数 `effective_token_count` | 所有 span 落在 loss mask 内的 token 数；无 mask 证据时为 `null`。汇总以 `mask_space: "training_input"` 标明口径 |
 | 缺失率（span 级） | 未知版本 span 数 / 总 span 数 |
 | 缺失率（token 加权） | 未知版本有效 token 数 / 有效 token 数 |
@@ -67,7 +68,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 - **缺失 mask 记为未知，而非按全长统计**：旧记录没有 `loss_mask` 时不参与任何 token 指标——`effective_token_count`、`token_weighted_lag`、`token_missing_rate` 均为 `null`，并在汇总的 `mask_missing_sample_count` 中计数。按 span 全长统计会把训练从未使用的 token 算进去，且缺失 mask 绝不能与全零 mask 混为一谈。
 - **无有效 token 的样本单列**：若某样本有 mask 但其中没有有效 token（全零 mask），其 `token_weighted_lag` 与 `token_missing_rate` 为 `null`，并计入汇总的 `zero_effective_sample_count`，不贡献 `lag_token_count`，因此也不影响 token 加权均值。
 - **读法**：生成期跨度大说明生成过程跨越了多次发布（如工具等待期间被多次 update_weights 超过）；`newest_segment_lag` 大说明样本在最后一段生成之后、被消费之前等待过久。
-- **等待口径的限制**：`newest_segment_lag` 从**最新片段**算起，而不是从会话生成完成的时刻算起。若某次发布正好发生在最后一次工具调用返回期间（最后一段是 v3，提交响应前 rollout 已发布 v4，训练在 v5 消费），完成后的实际等待是 1，而本指标报 2。要在完成边界记录当时的发布序号，需要在 trajectory 流中新增字段；在此之前请把 `newest_segment_lag` 视为等待时间的上界。
+- **两个等待口径刻意分列**：`newest_segment_lag` 从**最新片段**算起，会把最后一次工具调用返回期间落地的发布也算进去；`post_generation_lag` 从生成完成边界算起，才是真实等待。最后一段是 v3、返回期间发布 v4、训练在 v5 消费时，两者分别为 2 和 1。早于该字段的导出其 `post_generation_lag` 为 `null`——绝不用片段口径顶替。
 - 明细行的 token 区间是 response 坐标，可直接与训练 loss mask 对照；`Sample.weight_version_spans` 使用同一坐标系。
 
 ### 示例

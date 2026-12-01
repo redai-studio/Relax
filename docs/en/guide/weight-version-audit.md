@@ -53,7 +53,8 @@ Let V be the set of known versions among a sample's spans, token counts by **how
 | Consumption lag (newest) `newest_lag` | `current − max(V)` |
 | Token-weighted lag `token_weighted_lag` | `Σ((current − v_i) × len_i) / Σ len_i`, known-version spans only, `len_i` the effective token count |
 | Run-level token-weighted mean `token_weighted_lag_mean` | Sum every sample's numerator and denominator first, then divide: `Σ lag_token_sum / Σ lag_token_count`. The run is weighted by token, not by averaging the per-sample ratios |
-| Newest-segment lag `newest_segment_lag` | Equal to `newest_lag`: the age of the **most recent generation segment**. See the caveat below — this is not the post-generation wait |
+| Newest-segment lag `newest_segment_lag` | Equal to `newest_lag`: the age of the **most recent generation segment** |
+| Post-generation lag `post_generation_lag` | `current − completion`, where `completion` is the release recorded when the Session finished generating (`agentic_trace.generation_complete_weight_version`); `null` when that boundary was not captured |
 | Effective tokens `effective_token_count` | Span tokens that fall inside the loss mask; `null` when no mask evidence exists. The summary names the scope in `mask_space: "training_input"` |
 | Missing rate (span) | Unknown-version spans / total spans |
 | Missing rate (token-weighted) | Unknown-version effective tokens / effective tokens |
@@ -67,7 +68,7 @@ Reading the numbers:
 - **A missing mask is unknown, not full length**: an older record without `loss_mask` contributes nothing to any token metric — `effective_token_count`, `token_weighted_lag` and `token_missing_rate` read `null`, and the summary counts it in `mask_missing_sample_count`. Counting its spans at full length would report tokens training never used, and an absent mask must never be confused with an all-zero one.
 - **Zero-effective samples are separate**: when a sample has a mask that keeps no token (all-zero mask), its `token_weighted_lag` and `token_missing_rate` are `null`, it is counted in the summary's `zero_effective_sample_count`, and it contributes no `lag_token_count`, so it does not move the token-weighted mean.
 - **Interpretation**: a large generation span means generation itself crossed several releases (e.g., multiple `update_weights` during tool waits); a large `newest_segment_lag` means the sample waited after its last segment was produced before being consumed.
-- **Caveat on the wait metric**: `newest_segment_lag` is measured from the newest *segment*, not from the moment generation finished. If a release lands while the final tool call returns (say the last segment is v3, rollout publishes v4 before the response is submitted, training consumes at v5), the wait after completion is 1 but this metric reports 2. Recording the release in force at the completion boundary needs a new field in the trajectory stream; until then treat `newest_segment_lag` as an upper bound on the post-generation wait.
+- **Two wait-related metrics, deliberately separate**: `newest_segment_lag` counts from the newest segment and therefore includes releases that landed while the last tool call was still returning; `post_generation_lag` counts from the completion boundary and is the true wait. With last segment v3, a v4 publish during the final tool return and consumption at v5, the two read 2 and 1. `post_generation_lag` is `null` for exports that predate the boundary field — it is never substituted with the segment-based number.
 - Detail-line token intervals are in response coordinates and compare directly against the training loss mask; `Sample.weight_version_spans` uses the same coordinates.
 
 ### Example

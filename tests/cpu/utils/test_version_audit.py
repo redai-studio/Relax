@@ -140,6 +140,43 @@ class TestSampleStats:
         assert stats["generation_span"] == 0
 
 
+class TestPostGenerationLag:
+    def test_wait_starts_at_the_completion_boundary(self):
+        # Last segment is v3, rollout publishes v4 while the final tool call
+        # returns, training consumes at v5: the wait after completion is 1,
+        # even though the newest segment is 2 releases old.
+        stats = compute_sample_stats(
+            [_span("3", 0, 2)],
+            consumed_weight_version="5",
+            effective_ranges=_full_mask(2),
+            completion_weight_version="4",
+        )
+        assert stats["newest_segment_lag"] == 2  # upper bound from the segment
+        assert stats["post_generation_lag"] == 1  # what actually happened
+
+    def test_missing_completion_boundary_leaves_the_wait_unknown(self):
+        stats = compute_sample_stats([_span("3", 0, 2)], consumed_weight_version="5", effective_ranges=_full_mask(2))
+        assert stats["newest_segment_lag"] == 2
+        assert stats["post_generation_lag"] is None
+
+    def test_cli_reads_the_completion_version_from_the_trajectory(self, tmp_path, capsys):
+        root = tmp_path / "run-1"
+        row = json.loads(json.dumps(TRAJECTORY_ROW))
+        row["agentic_trace"] = {"generation_complete_weight_version": "4"}
+        _write_jsonl(root / "trajectories" / "shard_00.jsonl", [row])
+        _write_jsonl(
+            root / "train" / "step_00000003_dp_000.jsonl",
+            [{**TRAIN_ROW, "samples": [{**TRAIN_ROW["samples"][0], "loss_mask": _aligned_mask_ranges(8)}]}],
+        )
+        _write_committed_stage(root)
+
+        main([str(root), "--jsonl"])
+        (detail,) = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+        # Spans are v1 and v3, consumed at 7, completed at v4.
+        assert detail["newest_segment_lag"] == 4  # 7 - 3
+        assert detail["post_generation_lag"] == 3  # 7 - 4
+
+
 class TestVersionOrdinals:
     def test_capacity_skip_hole_is_not_counted_as_a_release(self):
         # Published 0, capacity-skipped 1, published 2 is two successful

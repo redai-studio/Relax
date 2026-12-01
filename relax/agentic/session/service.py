@@ -3308,6 +3308,7 @@ class AgenticSessionShard:
         finalize_arrive_at = time.time()
         outcome: _SessionResultPayload
         failure = None
+        completion_version = await self._completion_weight_version(session)
         async with session.lock:
             finalize_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
@@ -3326,6 +3327,7 @@ class AgenticSessionShard:
                     metadata=output.metadata,
                     output_records=output.records,
                     finalize_events=finalize_events,
+                    completion_version=completion_version,
                 )
             except AgentExecutionError as error:
                 logger.error(
@@ -3344,6 +3346,30 @@ class AgenticSessionShard:
                 failure = ("export_failed", "infra", str(outcome))
         await self._finish_session(session, outcome, failure=failure)
 
+    async def _completion_weight_version(self, session: _SessionRecord) -> str | None:
+        """Release in force when this Session finished generating.
+
+        Sampled before any export work so a publication landing during
+        finalization is not attributed to the wait. Unknown (``None``) rather
+        than guessed when the runtime cannot report it: the audit then reports
+        the post-generation wait as unknown instead of inflating it.
+        """
+
+        if self._lora_runtime is None:
+            return None
+        try:
+            status = await self._lora_runtime.status.remote()
+        except Exception as error:  # noqa: BLE001 - observability must not fail finalization
+            logger.warning(
+                "agentic_obs: completion weight version unavailable for session_id=%s: %s: %s",
+                session.session_id,
+                type(error).__name__,
+                error,
+            )
+            return None
+        default = status.get("default_version") if isinstance(status, dict) else None
+        return None if default is None else str(default)
+
     def _build_session_export_transport(
         self,
         *,
@@ -3352,6 +3378,7 @@ class AgenticSessionShard:
         metadata: dict[str, Any],
         output_records: tuple[dict[str, Any], ...],
         finalize_events: dict[str, float],
+        completion_version: str | None = None,
     ) -> SessionExportTransport:
         forest = cast(SessionForest, session.forest)
         prepared: list[tuple[str, dict[str, Any]]] = []
@@ -3441,6 +3468,7 @@ class AgenticSessionShard:
         metadata: dict[str, Any],
         mutate_node: bool,
         finalize_events: dict[str, float],
+        completion_version: str | None = None,
     ) -> Any:
         lineage = forest.lineage(state_hash)
         if not any(node.kind == "resp" for node in lineage):
@@ -3448,14 +3476,18 @@ class AgenticSessionShard:
         node = lineage[-1]
         if mutate_node:
             _merge_export_metadata(node.export_metadata_patch, metadata)
-            agentic_trace_events(node.export_metadata_patch).update(finalize_events)
+            events = agentic_trace_events(node.export_metadata_patch)
+            events.update(finalize_events)
+            events["generation_complete_weight_version"] = completion_version
         sample = forest.build_sample(leaf_state_hash=state_hash, tokenizer=self._generation_backend.tokenizer)
         prepare_replay_export(sample, self.args)
         if reward is not None:
             sample.reward = copy.deepcopy(reward)
         if not mutate_node:
             _merge_export_metadata(sample.metadata, metadata)
-            agentic_trace_events(sample.metadata).update(finalize_events)
+            events = agentic_trace_events(sample.metadata)
+            events.update(finalize_events)
+            events["generation_complete_weight_version"] = completion_version
         mark_sample_agentic_event(sample, "finalize_end_at")
         return sample
 
