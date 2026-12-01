@@ -101,121 +101,6 @@ def test_prepared_multinode_leader_routes_data_without_owning_local_children(mon
     assert orders == ["prepare", "commands"]
 
 
-@pytest.mark.parametrize("node", [None, 0, 1])
-def test_native_candidate_claim_binds_only_local_ranked_workers(monkeypatch, tmp_path, sglang_engine_module, node):
-    import os
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
-    import psutil
-    import ray
-
-    from relax.backends.sglang import multinode_weight_sync, weight_sync_proxy
-
-    module = sglang_engine_module
-    monkeypatch.setattr(module.Envs, "NCCL_CUMEM_ENABLE", "0", raising=False)
-    config = tmp_path / "sync.json"
-    config.write_text('{"stream":"s","transport":"nccl_socket"}')
-    count = 2 if node is None else 4
-    args = SimpleNamespace(
-        fully_async=True,
-        hf_checkpoint=str(tmp_path),
-        memory_weight_sync_config=str(config),
-        rollout_num_gpus_per_engine=count,
-    )
-    engine = module.SGLangEngine(args, rank=node or 0)
-    engine.node_rank = node or 0
-    engine.process = SimpleNamespace(pid=os.getpid(), is_alive=lambda: False)
-    server = SimpleNamespace(model_path=str(tmp_path), quantization="compressed-tensors")
-    native = "kimi_k3_mxfp4"
-    workers = [
-        dict(tp_rank=i + 2 * (node or 0), pp_rank=0, gpu_id=i, uuid=f"gpu-{node}-{i}", pid=40 + i, created=1)
-        for i in range(2)
-    ]
-    layout = dict(
-        tp_size=count,
-        nnodes=2 if node is not None else 1,
-        pp_size=1,
-        dp_size=1,
-        base_gpu_id=0,
-        gpu_id_step=1,
-        native_delta_workers=workers,
-        native_delta_layout=native,
-    )
-    if node is not None:
-        layout["node_rank"] = node
-    engine._weight_sync_server_args = layout
-    current = Mock()
-    current.children.return_value = [Mock(pid=w["pid"], create_time=lambda: 1) for w in workers]
-    monkeypatch.setattr(psutil, "Process", lambda _: current)
-    monkeypatch.setattr(weight_sync_proxy, "_process_identity", lambda pid: (pid, 1))
-    monkeypatch.setattr(
-        ray,
-        "get_runtime_context",
-        lambda: SimpleNamespace(get_actor_id=lambda: str(node), get_node_id=lambda: "this-node"),
-    )
-    children = [
-        (
-            Mock(poll=Mock(return_value=None)),
-            Mock(
-                poll=Mock(return_value=True),
-                recv=Mock(return_value=dict(success=True, tp_rank=w["tp_rank"], pp_rank=0, uuid=w["uuid"])),
-            ),
-        )
-        for w in workers
-    ]
-    spawn = Mock(side_effect=children)
-    monkeypatch.setattr(WeightSyncProxy, "_spawn_child", spawn)
-
-    with ExitStack() as startup:
-        engine._prewarm_weight_sync_receivers(server, startup, native_layout=native)
-        candidate = engine._native_receiver_candidate
-        proxy = candidate.proxy
-        assert spawn.call_count == 2 and proxy._unbound_children == children and not proxy.children
-        assert not getattr(engine, "_weight_sync_proxy", None) and not getattr(engine, "_local_delta_generation", None)
-        ranks = [1 + w["tp_rank"] for w in workers]
-        generation = ("0", "1")
-        if node is not None:
-            with pytest.raises(RuntimeError, match="stale node owner"):
-                multinode_weight_sync.local_operation(engine, "prepare", ("old", "old"), timeout=2, ranks=ranks)
-            with pytest.raises(ValueError, match="bound logical engine"):
-                engine.delta_weight_sync("prepare", ranks=ranks, timeout=2)
-            assert candidate.proxy is proxy
-        # Race an already queued expiry callback against the middle of real proxy.prepare.
-        entered = threading.Event()
-        retired = threading.Event()
-        ack = proxy._receive_replies
-
-        def delayed_ack(**kwargs):
-            entered.set()
-            assert retired.wait(3)
-            return ack(**kwargs)
-
-        def expiry_callback():
-            assert entered.wait(3)
-            candidate.close()
-            retired.set()
-
-        monkeypatch.setattr(proxy, "_receive_replies", delayed_ack)
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            cleanup = executor.submit(expiry_callback)
-            if node is None:
-                rows = engine.delta_weight_sync("prepare", ranks=ranks, timeout=3, nccl_cumem_enable="0")
-                assert engine._weight_sync_proxy is proxy
-            else:
-                rows = multinode_weight_sync.local_operation(
-                    engine, "prepare", generation, timeout=3, ranks=ranks, nccl_cumem_enable="0"
-                )
-                assert engine._local_delta_proxy is proxy and engine._local_delta_generation == generation
-                assert not getattr(engine, "_weight_sync_proxy", None)
-            cleanup.result()
-        assert [r["uuid"] for r in rows] == [w["uuid"] for w in workers]
-    assert proxy.children == children and not proxy._unbound_children and engine._native_receiver_candidate is None
-    for process, channel in children:
-        process.kill.assert_not_called()
-        channel.close.assert_not_called()
-
-
 def test_engine_retires_real_unconfigured_receiver_on_invalid_prepare_or_close(
     monkeypatch, tmp_path, sglang_engine_module
 ):
@@ -228,6 +113,7 @@ def test_engine_retires_real_unconfigured_receiver_on_invalid_prepare_or_close(
         SimpleNamespace(
             memory_weight_sync_config=str(sync),
             fully_async=True,
+            bf16=True,
             hf_checkpoint=str(tmp_path),
             rollout_num_gpus_per_engine=1,
         ),
@@ -268,10 +154,6 @@ def test_engine_retires_real_unconfigured_receiver_on_invalid_prepare_or_close(
         "skip_dcs",
         "skip_router",
         "tcp",
-        "native_expiry",
-        "native_timer_failure",
-        "native_register_failure",
-        "native_denied",
     ],
 )
 def test_receiver_prewarm_precedes_server_and_rolls_back_only_new_children(
@@ -279,39 +161,27 @@ def test_receiver_prewarm_precedes_server_and_rolls_back_only_new_children(
 ):
     import json
     import os
-    import subprocess
-    import sys
     from pathlib import Path
-
-    import psutil
 
     module = sglang_engine_module
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.delenv("NCCL_CUMEM_ENABLE", raising=False)
     monkeypatch.setattr(module.Envs, "NCCL_CUMEM_ENABLE", "0", raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
-    native = outcome.startswith("native_")
-    hf = (
-        dict(
-            architectures=["KimiK3ForConditionalGeneration"],
-            quantization_config=dict(quant_method="compressed-tensors", format="mxfp4-pack-quantized"),
-        )
-        if native
-        else {}
-    )
-    (tmp_path / "config.json").write_text(json.dumps(hf))
+    (tmp_path / "config.json").write_text("{}")
     sync = tmp_path / "sync.json"
     sync.write_text(
         json.dumps(
             {
                 "stream": "s",
                 "transport": "tcp" if outcome == "tcp" else "nccl_socket",
-                "sync_timeout_s": 1 if outcome == "native_expiry" else 120,
+                "sync_timeout_s": 120,
             }
         )
     )
     args = SimpleNamespace(
         fully_async=True,
+        bf16=True,
         memory_weight_sync_config=str(sync),
         hf_checkpoint=str(tmp_path),
         rollout_external=False,
@@ -341,34 +211,8 @@ def test_receiver_prewarm_precedes_server_and_rolls_back_only_new_children(
     before = Mock() if outcome == "existing" else None
     engine._weight_sync_proxy = before
     captured = []
-    schedulers = []
-    candidates = []
-    if outcome == "native_timer_failure":
-        import threading
-
-        def exhaust_threads(timer):
-            captured.extend(engine._native_receiver_candidate.proxy._unbound_children)
-            raise RuntimeError("can't start new thread")
-
-        monkeypatch.setattr(threading.Timer, "start", exhaust_threads)
 
     def launch(*args, **kwargs):
-        if native:
-            assert not getattr(engine, "_native_receiver_candidate", None) and engine._weight_sync_proxy is None
-            process = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
-            schedulers.append(process)
-            record = dict(
-                pid=process.pid,
-                created=psutil.Process(process.pid).create_time(),
-                tp_rank=0,
-                pp_rank=0,
-                gpu_id=0,
-                uuid="gpu-0",
-                layout=None if outcome == "native_denied" else "kimi_k3_mxfp4",
-                reason="unsupported",
-            )
-            (Path(kwargs["probe_dir"]) / "tp-0.json").write_text(json.dumps(record))
-            return SimpleNamespace(pid=os.getpid(), is_alive=lambda: False)
         if outcome in ("skip_dcs", "skip_router", "existing"):
             assert engine._weight_sync_proxy is before
         else:
@@ -387,16 +231,7 @@ def test_receiver_prewarm_precedes_server_and_rolls_back_only_new_children(
     monkeypatch.setattr(module, "launch_server_process", launch)
 
     def registered():
-        if native:
-            candidate = getattr(engine, "_native_receiver_candidate", None)
-            if outcome in ("native_denied", "native_timer_failure"):
-                assert candidate is None
-            else:
-                assert engine._weight_sync_proxy is None and candidate.workers[0][0] == schedulers[0].pid
-                candidates.append(candidate)
-                captured.extend(candidate.proxy._unbound_children)
-                assert len(captured) == 1 and captured[0][0].poll() is None and not captured[0][1].poll()
-        if outcome in ("register_failure", "native_register_failure"):
+        if outcome in ("register_failure",):
             raise RuntimeError("registration failed")
 
     register = Mock(side_effect=registered)
@@ -413,7 +248,7 @@ def test_receiver_prewarm_precedes_server_and_rolls_back_only_new_children(
                 skip_router_registration=outcome == "skip_router",
             )
 
-        if outcome in ("launch_failure", "register_failure", "native_register_failure", "existing"):
+        if outcome in ("launch_failure", "register_failure", "existing"):
             with pytest.raises(RuntimeError, match="failed"):
                 start()
             assert engine._weight_sync_proxy is before
@@ -424,13 +259,7 @@ def test_receiver_prewarm_precedes_server_and_rolls_back_only_new_children(
         else:
             start()
             assert register.call_count == (outcome != "skip_dcs")
-            if outcome == "native_expiry":
-                candidates[0].expiry.join(timeout=3)
-                assert engine._native_receiver_candidate is None and engine._weight_sync_proxy is None
-                assert captured[0][0].poll() is not None and captured[0][1].closed
-            elif outcome == "native_timer_failure":
-                assert len(captured) == 1 and captured[0][0].poll() is not None and captured[0][1].closed
-            elif captured:
+            if captured:
                 assert engine._weight_sync_proxy._unbound_children == captured
                 engine.delta_weight_sync("close", timeout=3)
     finally:
@@ -438,9 +267,6 @@ def test_receiver_prewarm_precedes_server_and_rolls_back_only_new_children(
             process.kill()
             process.wait(timeout=3)
             pipe.close()
-        for scheduler in schedulers:
-            scheduler.stdin.close()
-            scheduler.wait(timeout=3)
 
 
 def test_native_full_fallbacks_do_not_spawn_receivers(monkeypatch, tmp_path, sglang_engine_module):
@@ -449,12 +275,13 @@ def test_native_full_fallbacks_do_not_spawn_receivers(monkeypatch, tmp_path, sgl
     args = SimpleNamespace(
         memory_weight_sync_config="enabled",
         fully_async=True,
+        bf16=True,
         hf_checkpoint=str(tmp_path),
         rollout_num_gpus_per_engine=8,
     )
     engine = sglang_engine_module.SGLangEngine(args, rank=0)
     engine.node_rank = 0
-    layout = engine._weight_sync_server_args = dict(nnodes=1, tp_size=8, pp_size=1, dp_size=1)
+    engine._weight_sync_server_args = dict(nnodes=1, tp_size=8, pp_size=1, dp_size=1)
     server = SimpleNamespace(model_path=str(tmp_path))
     config = tmp_path / "config.json"
     config.write_text("{}")
@@ -462,14 +289,8 @@ def test_native_full_fallbacks_do_not_spawn_receivers(monkeypatch, tmp_path, sgl
         with monkeypatch.context() as patch:
             patch.setattr(args, name, value, raising=False)
             engine._prewarm_weight_sync_receivers(server, ExitStack())
-    layout.update(native_delta_layout=None, native_delta_reason="TP 0 denied")
-    assert engine._delta_layout_supported(8)
-    engine._prewarm_weight_sync_receivers(server, ExitStack())
-    del layout["native_delta_reason"]
     config.write_text('{"text_config":{"quantization_config":{"quant_method":"unsupported"}}}')
     engine._prewarm_weight_sync_receivers(server, ExitStack())
-    native = "kimi_k3_mxfp4"
-    layout.update(native_delta_layout=native, native_delta_workers=[{}] * 8)
     for name, value in (
         ("memory_weight_sync_config", None),
         ("rollout_engine_class_path", "custom.Engine"),
@@ -478,7 +299,7 @@ def test_native_full_fallbacks_do_not_spawn_receivers(monkeypatch, tmp_path, sgl
     ):
         with monkeypatch.context() as patch:
             patch.setattr(args, name, value, raising=False)
-            engine._prewarm_weight_sync_receivers(server, ExitStack(), native_layout=native)
+            engine._prewarm_weight_sync_receivers(server, ExitStack())
     spawn.assert_not_called()
 
 

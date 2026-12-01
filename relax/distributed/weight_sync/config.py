@@ -14,45 +14,6 @@ from pathlib import Path
 RETAINED_DIRECTORY_BYTES = 16 << 20
 
 
-def checkpoint_native_layout(checkpoint, receiver_config: dict | None) -> str | None:
-    """Match the selected receiver format to the native asset's architecture
-    and format."""
-    if not checkpoint or not receiver_config:
-        return None
-    path = Path(checkpoint) / "config.json"
-    if not path.is_file():
-        return None
-    from relax.utils.quant_cast import (
-        _get_checkpoint_quantization_config,
-        _normalize_quantization_format,
-        augment_compressed_tensors_ignore,
-    )
-
-    model = json.loads(path.read_bytes())
-    source = _get_checkpoint_quantization_config(model) or {}
-    if _normalize_quantization_format(receiver_config) != _normalize_quantization_format(source):
-        if _normalize_quantization_format(receiver_config) != _normalize_quantization_format(
-            augment_compressed_tensors_ignore(source, checkpoint)
-        ):
-            return None
-    architectures = model.get("architectures", [])
-    if "DeepseekV4ForCausalLM" in architectures and all(
-        cfg.get("quant_method") == "fp8"
-        and cfg.get("activation_scheme") == "dynamic"
-        and cfg.get("fmt") == "e4m3"
-        and cfg.get("weight_block_size") == [128, 128]
-        and cfg.get("scale_fmt") == "ue8m0"
-        for cfg in (receiver_config, source)
-    ):
-        return "deepseek_v4_fp8"
-    if "KimiK3ForConditionalGeneration" in architectures and all(
-        cfg.get("quant_method") == "compressed-tensors" and cfg.get("format") == "mxfp4-pack-quantized"
-        for cfg in (receiver_config, source)
-    ):
-        return "kimi_k3_mxfp4"
-    return None
-
-
 def supports_multinode_tp(layout: Mapping) -> bool:
     """Eligible native target mesh for a distributed, broadcast-only
     receiver."""
@@ -65,6 +26,8 @@ def supports_multinode_tp(layout: Mapping) -> bool:
         and tp % nodes == 0
         and layout.get("pp_size") == 1
         and layout.get("dp_size") == 1
+        and not layout.get("quantized")
+        and layout.get("dtype") in (None, "auto", "bfloat16", "bf16")
         and not layout.get("speculative_algorithm")
     )
 
@@ -76,15 +39,9 @@ def supports_delta_layout(layout: Mapping, gpu_count: int) -> bool:
     pp = layout.get("pp_size")
     return (
         layout.get("nnodes") == 1
-        and (
-            layout.get("dp_size") == 1
-            or (
-                layout.get("enable_dp_attention") is True
-                and layout.get("native_delta_layout") == "deepseek_v4_fp8"
-                and pp == 1
-                and layout.get("dp_size") == tp
-            )
-        )
+        and layout.get("dp_size") == 1
+        and not layout.get("quantized")
+        and layout.get("dtype") in (None, "auto", "bfloat16", "bf16")
         and not layout.get("speculative_algorithm")
         and type(tp) is int
         and tp > 0
@@ -109,7 +66,6 @@ class DeltaSyncConfig:
     sender_pipeline: bool = False
     receive_overlap: bool = False
     verify_every: int = 0
-    direct_expert_delta: bool = True
     # Combine encoded NCCL socket frames on ordinary deltas when source memory permits.
     coalesce_delta_frames: bool = True
 
@@ -127,9 +83,6 @@ class DeltaSyncConfig:
         if len(raw) > 65536:
             raise ValueError("Delta configuration exceeds its bounded control size")
         value = json.loads(raw, object_pairs_hook=unique)
-        if isinstance(value, dict) and value.get("target_shard_delta") is False:
-            del value["target_shard_delta"]
-            value.setdefault("direct_expert_delta", False)
         if not isinstance(value, dict) or set(value) - {field.name for field in fields(cls)}:
             raise ValueError("Unknown delta settings; model layout selection is owned by the existing converter")
         config = cls(**value)
@@ -154,7 +107,6 @@ class DeltaSyncConfig:
             type(config.full_only) is not bool
             or type(config.sender_pipeline) is not bool
             or type(config.receive_overlap) is not bool
-            or type(config.direct_expert_delta) is not bool
             or type(config.coalesce_delta_frames) is not bool
             or config.transport not in ("tcp", "nccl", "nccl_socket")
         ):

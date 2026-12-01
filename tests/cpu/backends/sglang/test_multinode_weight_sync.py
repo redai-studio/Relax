@@ -31,7 +31,6 @@ def mesh(monkeypatch):
                 owner_node_id=f"node-{node}",
                 base_gpu_id=4,
                 gpu_id_step=1,
-                native_delta_layout="kimi_k3_mxfp4",
                 native_delta_workers=workers,
             )
         )
@@ -60,10 +59,10 @@ def test_distributed_engine_rejects_uncertified_tp_mesh(monkeypatch, fault):
         engine._delta_mesh_generation = (owners[0]._actor_id.hex(), "retired")
     else:
         sources[1]["native_delta_reason"] = "runner rejected"
-        assert not bind_owners(engine, owners, "kimi_k3_mxfp4", timeout=1)
+        assert not bind_owners(engine, owners, timeout=1)
         return
     with pytest.raises((RuntimeError, ValueError)):
-        bind_owners(engine, owners, "kimi_k3_mxfp4", timeout=1)
+        bind_owners(engine, owners, timeout=1)
 
 
 @pytest.mark.parametrize("missing_ack", [False, True])
@@ -98,7 +97,7 @@ def test_two_local_owners_one_native_tp8_request(monkeypatch, missing_ack):
         return rows
 
     endpoints(engine, owners, [lambda *a, **kw: run(0, *a, **kw), lambda *a, **kw: run(1, *a, **kw)])
-    assert bind_owners(engine, owners, "kimi_k3_mxfp4", timeout=3)
+    assert bind_owners(engine, owners, timeout=3)
     proxy = MultiNodeWeightSyncProxy(engine)
     proxy.prepare(list(range(1, 9)), timeout=3, nccl_cumem_enable="0")
     data, _ = encode(
@@ -161,12 +160,11 @@ def test_follower_probe_binds_global_ranks_to_live_local_processes(tmp_path):
                 pp_rank=0,
                 gpu_id=tp - 4,
                 uuid=f"uuid-{tp}",
-                layout="native",
             )
             (tmp_path / f"tp-{tp}.json").write_text(json.dumps(row))
 
         def inspect():
-            return read_scheduler_layout(tmp_path, os.getpid(), topology, "native", local_ranks=range(4, 8), timeout=1)
+            return read_scheduler_layout(tmp_path, os.getpid(), topology, local_ranks=range(4, 8), timeout=1)
 
         assert not inspect()["native_delta_reason"]
         with (tmp_path / "tp-7.json").open("w") as file:

@@ -685,56 +685,42 @@ class SGLangEngine(RayActor):
             startup.pop_all()
             return result
 
-    def _prewarm_weight_sync_receivers(
-        self, server_args: ServerArgs, startup: ExitStack, *, native_layout: str | None = None
-    ) -> None:
+    def _prewarm_weight_sync_receivers(self, server_args: ServerArgs, startup: ExitStack) -> None:
         args = self.args
         if (
             not getattr(args, "memory_weight_sync_config", None)
             or not args.fully_async
+            or not getattr(args, "bf16", False)
             or getattr(args, "hybrid", False)
             or self._is_scaled_out
             or self.worker_type != "regular"
-            or (self.node_rank != 0 and not native_layout)
+            or self.node_rank != 0
             or getattr(args, "train_backend", "megatron") != "megatron"
             or getattr(args, "megatron_to_hf_mode", "bridge") != "bridge"
             or getattr(args, "sglang_config", None) is not None
             or getattr(args, "mtp_num_layers", 0)
             or getattr(args, "use_lora", False)
             or is_lora_enabled(args)
-            or (getattr(server_args, "quantization", None) and not native_layout)
+            or getattr(server_args, "quantization", None)
+            or getattr(server_args, "dtype", None) not in (None, "auto", "bfloat16", "bf16")
             or getattr(server_args, "json_model_override_args", None) not in (None, "", "{}")
             or getattr(self, "_weight_sync_proxy", None) is not None
         ):
             return
         count = self.num_gpus_per_engine or args.rollout_num_gpus_per_engine
         path = server_args.model_path
-        if not path or path != args.hf_checkpoint or self._weight_sync_server_args.get("native_delta_reason"):
+        if (
+            not path
+            or path != args.hf_checkpoint
+            or getattr(self, "_weight_sync_server_args", {}).get("native_delta_reason")
+        ):
             return
-        layout = self._weight_sync_server_args
-        if native_layout:
-            if (
-                layout.get("native_delta_layout") != native_layout
-                or getattr(args, "offload_rollout", False)
-                or getattr(args, "rollout_engine_class_path", None)
-                or getattr(self, "_local_delta_proxy", None) is not None
-                or getattr(self, "_native_receiver_candidate", None) is not None
-            ):
-                return
-            multi = "node_rank" in layout and supports_multinode_tp(layout)
-            if not (multi or self._delta_layout_supported(count)):
-                return
-            workers = layout.get("native_delta_workers", ())
-            if not workers or len(workers) != layout["tp_size"] // layout["nnodes"]:
-                return
-        elif not self._delta_layout_supported(count):
+        if not self._delta_layout_supported(count):
             return
         from relax.utils.quant_cast import read_quantization_config
 
         try:
-            if not native_layout and (
-                not os.path.isfile(os.path.join(path, "config.json")) or read_quantization_config(path)
-            ):
+            if not os.path.isfile(os.path.join(path, "config.json")) or read_quantization_config(path):
                 return
             from .weight_sync_proxy import WeightSyncProxy
 
@@ -746,23 +732,6 @@ class SGLangEngine(RayActor):
                 # Match the training group's default and explicit override.
                 # Only prepare knows the source's actual runtime setting.
                 hint = getattr(args, "train_env_vars", {}).get("NCCL_CUMEM_ENABLE", Envs.NCCL_CUMEM_ENABLE)
-            if native_layout:
-                from .multinode_weight_sync import _NativeReceiverCandidate
-
-                candidate = _NativeReceiverCandidate(self, timeout=sync.sync_timeout_s)
-                self._native_receiver_candidate = candidate
-                startup.callback(candidate.close)
-                try:
-                    pids = candidate.start(hint)
-                except RuntimeError:
-                    candidate.close()
-                    logger.warning("Native receiver prestart failed, retaining on-demand preparation", exc_info=True)
-                    return
-                except BaseException:
-                    candidate.close()
-                    raise
-                logger.info("Prestarted native delta receiver PIDs %s on engine %s", pids, self.rank)
-                return
             proxy = self._weight_sync_proxy = WeightSyncProxy(self)
 
             def cancel_prewarm():
@@ -802,9 +771,6 @@ class SGLangEngine(RayActor):
                             {"delta_tp_nodes": self._weight_sync_server_args["nnodes"]}
                             if "node_rank" in getattr(self, "_weight_sync_server_args", {})
                             else {}
-                        ),
-                        "native_delta_layout": getattr(self, "_weight_sync_server_args", {}).get(
-                            "native_delta_layout"
                         ),
                         "native_delta_reason": getattr(self, "_weight_sync_server_args", {}).get(
                             "native_delta_reason"
@@ -949,9 +915,13 @@ class SGLangEngine(RayActor):
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
         server_args = ServerArgs(**server_args_dict)
-        expected_native = None
         multi_node = False
-        if getattr(self.args, "memory_weight_sync_config", None):
+        if (
+            getattr(self.args, "memory_weight_sync_config", None)
+            and self.args.fully_async
+            and not getattr(self.args, "hybrid", False)
+            and getattr(self.args, "bf16", False)
+        ):
             self._weight_sync_server_args = {
                 key: getattr(server_args, key)
                 for key in (
@@ -964,59 +934,42 @@ class SGLangEngine(RayActor):
                     "speculative_algorithm",
                 )
             }
-            from relax.distributed.weight_sync.config import checkpoint_native_layout
             from relax.utils.quant_cast import read_quantization_config
 
             topology = self._weight_sync_server_args
-            topology["enable_dp_attention"] = getattr(server_args, "enable_dp_attention", False)
-            if supports_multinode_tp(topology) and self.args.fully_async and not self.args.hybrid:
+            topology["dtype"] = getattr(server_args, "dtype", None)
+            topology["quantized"] = bool(
+                getattr(server_args, "quantization", None) or read_quantization_config(server_args.model_path)
+            )
+            if supports_multinode_tp(topology):
                 sync = DeltaSyncConfig.load(self.args.memory_weight_sync_config)
-                multi_node = (
-                    sync.transport == "nccl_socket" and not sync.direct_expert_delta and not self.args.offload_rollout
-                )
+                multi_node = sync.transport == "nccl_socket" and not self.args.offload_rollout
                 if multi_node:
                     topology.update(node_rank=server_args.node_rank, dist_init_addr=server_args.dist_init_addr)
-            path = getattr(self.args, "hf_checkpoint", None)
-            single_mesh = server_args.dp_size == 1 or (
-                topology["enable_dp_attention"] and server_args.dp_size == server_args.tp_size
-            )
-            if (
-                path
-                and single_mesh
-                and (server_args.nnodes == 1 or multi_node)
-                and server_args.pp_size == 1
-                and not server_args.speculative_algorithm
-            ):
-                expected_native = checkpoint_native_layout(path, read_quantization_config(path))
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        with (
-            tempfile.TemporaryDirectory(prefix="relax-native-delta-")
-            if expected_native or multi_node
-            else nullcontext() as directory
-        ):
+        with tempfile.TemporaryDirectory(prefix="relax-native-delta-") if multi_node else nullcontext() as directory:
             options = {"probe_dir": directory} if directory else {}
-            if receiver_startup is not None and not expected_native:
+            if receiver_startup is not None:
                 self._prewarm_weight_sync_receivers(server_args, receiver_startup)
             self.process = launch_server_process(server_args, reference_publication=reference_publication, **options)
             if directory:
                 from .native_delta_layout import read_scheduler_layout
 
-                local = {}
-                if multi_node:
-                    width = server_args.tp_size // server_args.nnodes
-                    start = server_args.node_rank * width
-                    local = dict(local_ranks=range(start, start + width), timeout=sync.sync_timeout_s)
-                topology.update(read_scheduler_layout(directory, self.process.pid, topology, expected_native, **local))
-                logger.info("Native delta target scheduler capabilities: %s", topology)
-                if (
-                    receiver_startup is not None
-                    and expected_native
-                    and topology.get("native_delta_layout") == expected_native
-                ):
-                    self._prewarm_weight_sync_receivers(server_args, receiver_startup, native_layout=expected_native)
+                width = server_args.tp_size // server_args.nnodes
+                start = server_args.node_rank * width
+                topology.update(
+                    read_scheduler_layout(
+                        directory,
+                        self.process.pid,
+                        topology,
+                        local_ranks=range(start, start + width),
+                        timeout=sync.sync_timeout_s,
+                    )
+                )
+                logger.info("Delta target scheduler identities: %s", topology)
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
@@ -1405,13 +1358,8 @@ class SGLangEngine(RayActor):
             return
 
         logger.info(f"Shutdown engine {self.server_host}:{self.server_port}...")
-        candidate = getattr(self, "_native_receiver_candidate", None)
         try:
-            try:
-                if candidate is not None:
-                    candidate.close()
-            finally:
-                self.unregister_from_router(timeout=5.0)
+            self.unregister_from_router(timeout=5.0)
         finally:
             process = getattr(self, "process", None)
             if process is not None:
@@ -2125,10 +2073,10 @@ class SGLangEngine(RayActor):
             return
         return self._make_request("begin_weight_update", {})
 
-    def bind_delta_engine_owners(self, owners, required_layout, *, timeout):
+    def bind_delta_engine_owners(self, owners, *, timeout):
         from .multinode_weight_sync import bind_owners
 
-        return bind_owners(self, owners, required_layout, timeout=timeout)
+        return bind_owners(self, owners, timeout=timeout)
 
     def delta_local_owner(self, operation, generation, **kwargs):
         from .multinode_weight_sync import local_operation
@@ -2142,9 +2090,6 @@ class SGLangEngine(RayActor):
         if action not in ("prepare", "join", "receive", "ready", "begin", "consume", "finalize", "close"):
             raise ValueError("Unknown delta data operation")
         proxy = getattr(self, "_weight_sync_proxy", None)
-        candidate = getattr(self, "_native_receiver_candidate", None)
-        if action == "close" and candidate is not None:
-            candidate.close()
         if action not in ("close", "prepare") and (proxy is None or not proxy.identities):
             raise ValueError("Delta GPU receivers must be prepared before data delivery")
         if proxy is None:
@@ -2155,12 +2100,6 @@ class SGLangEngine(RayActor):
 
                 proxy = MultiNodeWeightSyncProxy(self)
             else:
-                if candidate is not None and self._weight_sync_server_args["nnodes"] != 1:
-                    raise ValueError("Multi-node native receivers require the bound logical engine owners")
-                prepared = candidate.prepare(self, **kwargs) if candidate is not None else None
-                if prepared is not None:
-                    self._weight_sync_proxy, rows = prepared
-                    return rows
                 proxy = WeightSyncProxy(self)
             self._weight_sync_proxy = proxy
         if action == "prepare":

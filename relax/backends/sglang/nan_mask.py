@@ -46,8 +46,6 @@ def apply_flush(
     spec: dict,
     positions: torch.Tensor,
     values: torch.Tensor,
-    *,
-    load_weights: Callable | None = None,
 ) -> None:
     """Apply a parsed verl manifest over the proxy's two device-local IPC
     views."""
@@ -60,8 +58,7 @@ def apply_flush(
             "indicates corruption between sender encode and receiver apply"
         )
 
-    if load_weights is None:
-        load_weights = model.load_weights
+    load_weights = model.load_weights
     if spec["encoding"] == "dense":
         _apply_dense(load_weights, spec["params"], values)
         return

@@ -465,138 +465,6 @@ def test_native_receiver_acknowledges_only_admitted_decoded_workspace(workspace_
         assert torch.equal(model.weights["weight"], expected)
 
 
-def test_native_mla_frame_loads_both_projections_and_scales_before_ack():
-    import hashlib
-
-    from relax.distributed.weight_sync.native_groups import native_weight_chunks
-
-    class NativeMLA(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.reference = torch.nn.Parameter(torch.zeros(1))
-            self.installed = {}
-
-        def relax_native_delta_layout(self):
-            return "deepseek_v4_fp8"
-
-        def load_weights(self, weights):
-            values = dict(weights)
-            assert values.keys() == inputs.keys()
-            self.installed = {name: tensor.view(torch.uint8).clone() for name, tensor in values.items()}
-
-    prefix = "layers.1.attn."
-    inputs = {
-        prefix + "wkv.weight_scale_inv": torch.tensor([[130]], dtype=torch.uint8).view(torch.float8_e8m0fnu),
-        prefix + "wq_a.weight": torch.arange(16, dtype=torch.uint8).view(4, 4).view(torch.float8_e4m3fn),
-        prefix + "wkv.weight": torch.arange(16, 32, dtype=torch.uint8).view(4, 4).view(torch.float8_e4m3fn),
-        prefix + "wq_a.scale": torch.tensor([[127]], dtype=torch.uint8).view(torch.float8_e8m0fnu),
-    }
-    chunks = list(native_weight_chunks(inputs.items(), limit=16))
-    assert len(chunks) == 1
-    entries = [(name, tuple(x.shape), x.dtype, None, x.flatten()) for name, x in chunks[0]]
-    meta, raw = codec.encode(entries, max_bytes=1024)
-    model = NativeMLA()
-    control = dict(native_layout="deepseek_v4_fp8", staging_budget_bytes=1024, receiver_gpu_budget_bytes=8192)
-    for index in range(2):
-        version = str(index)
-        command(model, dict(op="begin", version=version, base=None if index == 0 else "0", seed=index == 0, **control))
-        command(
-            model,
-            dict(op="consume", version=version, frame=0, metadata=meta),
-            raw,
-            torch.full((4,), 255, dtype=torch.uint8),
-        )
-        digest = hashlib.sha256()
-        for name, shape, dtype, _, words in entries:
-            codec.update_manifest_digest(digest, name, shape, str(dtype)[6:], True, words.numel(), False)
-        final = dict(op="finalize", version=version, frames=1, native_manifest=digest.hexdigest())
-        if index == 0:
-            command(model, final, status=torch.full((1,), 255, dtype=torch.uint8))
-            assert all(torch.equal(model.installed[k], v.view(torch.uint8)) for k, v in inputs.items())
-        else:
-            final["native_manifest"] = hashlib.sha256(b"").hexdigest()
-            with pytest.raises(ValueError, match="source native publication manifest"):
-                command(model, final, status=torch.full((1,), 255, dtype=torch.uint8))
-            assert model._relax_delta_receiver.version == "0"
-
-
-def test_kimi_model_cache_refresh_precedes_verification_and_final_ack():
-    import hashlib
-
-    class CachedModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.weight = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
-            self.register_buffer("cached", torch.zeros(2))
-            self.refreshes = 0
-            self.deferred = self.fail_refresh = False
-
-        def relax_native_delta_layout(self):
-            return "kimi_k3_mxfp4"
-
-        def begin_weight_update(self):
-            assert not self.deferred
-            self.deferred = True
-
-        def end_weight_update(self):
-            assert self.deferred
-            if self.fail_refresh:
-                raise RuntimeError("cache refresh failure")
-            self.cached.copy_(self.weight.square())
-            self.refreshes += 1
-            self.deferred = False
-
-        def load_weights(self, weights):
-            assert self.deferred
-            for _, weight in weights:
-                self.weight.copy_(weight)
-
-    model = CachedModel()
-    common = dict(native_layout="kimi_k3_mxfp4", staging_budget_bytes=1024, receiver_gpu_budget_bytes=8192)
-    for index in range(4):
-        digest = hashlib.sha256()
-        version = str(index)
-        verify = index == 1
-        command(
-            model, dict(op="begin", seed=index == 0, base=str(index - 1), version=version, verify=verify, **common)
-        )
-        values = torch.tensor([index + 1.0, index + 3.0])
-        frames = 0
-        for phase in [] if index == 2 else [False, True] if verify else [False]:
-            full = phase or index == 0
-            positions = None if full else torch.arange(2, dtype=torch.int32)
-            row = ("weight", (2,), values.dtype, positions, values)
-            metadata, raw = codec.encode([row], max_bytes=1024)
-            if phase:
-                metadata["verify"] = True
-            codec.update_manifest_digest(digest, "weight", (2,), "float32", full, 2, phase)
-            command(
-                model,
-                dict(op="consume", version=version, frame=frames, metadata=metadata),
-                raw,
-                torch.full((1,), 255, dtype=torch.uint8),
-            )
-            assert model.deferred
-            frames += 1
-        final = dict(op="finalize", version=version, frames=frames, native_manifest=digest.hexdigest())
-        size = 1
-        if verify:
-            final["verify_ack_bytes"] = delta_loader.VERIFY_ACK_BYTES
-            size += delta_loader.VERIFY_ACK_BYTES
-        status = torch.full((size,), 255, dtype=torch.uint8)
-        if index == 3:
-            model.fail_refresh = True
-            with pytest.raises(RuntimeError, match="cache refresh failure"):
-                command(model, final, status=status)
-            assert status.item() == 255 and model._relax_delta_receiver.failed
-            assert model._relax_delta_receiver.version == "2" and model.deferred
-        else:
-            command(model, final, status=status)
-            assert status[0].item() == 0 and not model.deferred
-            assert model.refreshes == [1, 3, 3][index]
-            assert torch.equal(model.cached, model.weight.square())
-
-
 @pytest.mark.parametrize("tp_rank", [0, 1])
 def test_oversized_slots_share_fenced_workspace_through_native_vocab_loader(monkeypatch, tp_rank):
     from types import SimpleNamespace
@@ -647,9 +515,9 @@ def test_oversized_slots_share_fenced_workspace_through_native_vocab_loader(monk
     original_apply = delta_loader.apply_flush
     flushes = []
 
-    def audit(target, spec, positions, values, *, load_weights=None):
-        flushes.append((spec["encoding"], load_weights))
-        return original_apply(target, spec, positions, values, load_weights=load_weights)
+    def audit(target, spec, positions, values):
+        flushes.append(spec["encoding"])
+        return original_apply(target, spec, positions, values)
 
     monkeypatch.setattr(delta_loader, "apply_flush", audit)
     status = torch.full((2,), 255, dtype=torch.uint8)
@@ -659,7 +527,7 @@ def test_oversized_slots_share_fenced_workspace_through_native_vocab_loader(monk
         extended,
         status,
     )
-    assert status.tolist() == [0, 0] and flushes == [("indices", None)]
+    assert status.tolist() == [0, 0] and flushes == ["indices"]
     assert model.input_ptrs[-2:] == [workspace_ptr] * 2
     assert occupied.tolist() == [173] * 11 and torch.equal(payload, raw)
     arena.release(1)

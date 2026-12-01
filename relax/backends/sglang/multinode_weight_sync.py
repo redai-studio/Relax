@@ -5,7 +5,6 @@ endpoint."""
 
 from __future__ import annotations
 
-import threading
 import time
 from typing import Any
 
@@ -13,72 +12,6 @@ from relax.distributed.weight_sync.config import supports_multinode_tp
 from relax.distributed.weight_sync.gpu_transport import remaining
 
 from .weight_sync_proxy import WeightSyncProxy
-
-
-def _worker_identity(worker: dict) -> tuple:
-    return tuple(worker[key] for key in ("pid", "created", "uuid", "gpu_id", "tp_rank", "pp_rank"))
-
-
-class _NativeReceiverCandidate:
-    """Unbound local processes for the runner generation that passed the native
-    layout probe."""
-
-    def __init__(self, engine: Any, *, timeout: float) -> None:
-        layout = engine._weight_sync_server_args
-        self.server_pid = engine.process.pid
-        self.layout = layout["native_delta_layout"]
-        self.workers = tuple(_worker_identity(row) for row in layout["native_delta_workers"])
-        self.proxy = WeightSyncProxy(engine)
-        self.lock = threading.Lock()
-        # A native FULL fallback can bypass this Ray actor entirely.
-        self.expiry = threading.Timer(timeout, self.close)
-        self.expiry.daemon = True
-
-    def start(self, hint: str | None) -> list[int]:
-        pids = self.proxy.prewarm(len(self.workers), nccl_cumem_enable=hint)
-        self.expiry.start()
-        return pids
-
-    def _take(self) -> WeightSyncProxy | None:
-        with self.lock:
-            self.expiry.cancel()
-            proxy, self.proxy = self.proxy, None
-            if proxy is not None and getattr(proxy.engine, "_native_receiver_candidate", None) is self:
-                proxy.engine._native_receiver_candidate = None
-            return proxy
-
-    def close(self) -> None:
-        proxy = self._take()
-        if proxy is not None:
-            proxy.close_unbound()
-
-    def prepare(self, engine: Any, *, ranks: list[int], **kwargs: Any) -> tuple | None:
-        import psutil
-
-        proxy = self._take()
-        if proxy is None:
-            return None
-        try:
-            layout = engine._weight_sync_server_args
-            workers = tuple(_worker_identity(row) for row in layout["native_delta_workers"])
-            alive = {p.pid: p.create_time() for p in psutil.Process(engine.process.pid).children(recursive=True)}
-            if any(alive.get(pid) != created for pid, created, *_ in workers):
-                raise RuntimeError("Native scheduler generation changed before delta preparation")
-            if layout.get("native_delta_reason") or not layout.get("native_delta_layout"):
-                raise RuntimeError("Target lost its native delta layout before preparation")
-            if (
-                engine.process.pid == self.server_pid
-                and layout["native_delta_layout"] == self.layout
-                and workers == self.workers
-                and len(ranks) == len(workers)
-            ):
-                # prepare reconciles CUMEM and child liveness, then checks each actual GPU UUID and TP/PP rank.
-                return proxy, proxy.prepare(ranks, **kwargs)
-        except BaseException:
-            proxy.close_unbound()
-            raise
-        proxy.close_unbound()
-        return None
 
 
 def local_operation(engine: Any, operation: str, generation: tuple[str, ...], *, timeout: float, **kwargs: Any) -> Any:
@@ -105,13 +38,8 @@ def local_operation(engine: Any, operation: str, generation: tuple[str, ...], *,
     if proxy is not None and engine._local_delta_generation != generation:
         raise RuntimeError("Cannot reassign a live GPU producer to a different logical engine")
     if operation == "prepare":
-        candidate = getattr(engine, "_native_receiver_candidate", None) if proxy is None else None
-        prepared = candidate.prepare(engine, timeout=timeout, **kwargs) if candidate is not None else None
-        if prepared is None:
-            proxy = proxy or WeightSyncProxy(engine)
-            result = proxy.prepare(timeout=timeout, **kwargs)
-        else:
-            proxy, result = prepared
+        proxy = proxy or WeightSyncProxy(engine)
+        result = proxy.prepare(timeout=timeout, **kwargs)
         engine._local_delta_proxy = proxy
         engine._local_delta_generation = generation
         return [
@@ -126,9 +54,6 @@ def local_operation(engine: Any, operation: str, generation: tuple[str, ...], *,
             for row, w in zip(result, topology["native_delta_workers"], strict=True)
         ]
     if operation == "close":
-        candidate = getattr(engine, "_native_receiver_candidate", None)
-        if candidate is not None:
-            candidate.close()
         if proxy is not None:
             proxy.close(timeout=timeout, **kwargs)
             engine._local_delta_proxy = None
@@ -169,7 +94,7 @@ def _on_owners(
     return [local, *ray.get(pending, timeout=remaining(deadline))]
 
 
-def bind_owners(engine: Any, owners: list, required_layout: str | None, *, timeout: float) -> bool:
+def bind_owners(engine: Any, owners: list, *, timeout: float) -> bool:
     import ray
 
     local = engine._weight_sync_server_args
@@ -198,7 +123,7 @@ def bind_owners(engine: Any, owners: list, required_layout: str | None, *, timeo
         ):
             raise ValueError("Conflicting engine owner coordinates")
         nodes.add(row["owner_node_id"])
-        if row.get("native_delta_reason") or row.get("native_delta_layout") != required_layout:
+        if row.get("native_delta_reason"):
             return False
         workers = row["native_delta_workers"]
         if len({(w["pid"], w["created"]) for w in workers}) != len(workers):
