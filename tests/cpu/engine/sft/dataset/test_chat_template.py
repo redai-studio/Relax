@@ -25,6 +25,7 @@ from relax.engine.sft.dataset.gemma4_chat_template_patch import (
     GEMMA4_SFT_TOOL_TURN_BOUNDARY_SENTINEL,
     try_patch_gemma4_thinking,
 )
+from relax.engine.sft.dataset.glm_chat_template_patch import patch_glm53_thinking_template
 from relax.engine.sft.dataset.sample import (
     CanonicalMessage,
     CanonicalSample,
@@ -1317,6 +1318,60 @@ class _FakeGLMTokenizer(_FakeDeepSeekTokenizer):
             {%- endif -%}
         {%- endfor -%}
     """
+
+
+def test_glm53_sft_respects_per_sample_thinking():
+    class GLM53Tokenizer(_FakeGLMTokenizer):
+        chat_template = """
+            {%- set effective_reasoning_effort = reasoning_effort -%}
+            {{- 'Reasoning Effort: ' + effective_reasoning_effort -}}
+            {%- set ns = namespace(last_user_index=0) -%}
+            {%- for m in messages -%}
+                {%- if m.role == 'user' -%}<|user|>{{ m.content }}
+                {%- elif m.role == 'assistant' -%}<|assistant|>
+                    {%- set reasoning_content = m.reasoning_content -%}
+                    {%- if (not clear_thinking or loop.index0 > ns.last_user_index) and reasoning_content is defined -%}
+                        {{ '<think>' + reasoning_content +  '</think>'}}
+                    {%- else -%}
+                        {{ '<think></think>' }}
+                    {%- endif -%}
+                    {{- m.content -}}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- if add_generation_prompt -%}
+                <|assistant|>{{- '<think>' -}}
+            {%- endif -%}
+        """
+
+    tokenizer = GLM53Tokenizer()
+    sample = _make_sample()
+    sample.messages[-1] = CanonicalMessage("assistant", "A", True, reasoning_content="R")
+    kwargs = {"enable_thinking": True, "reasoning_effort": "high"}
+    expected_prompt = "Reasoning Effort: high<|user|>Q<|assistant|>"
+
+    def assert_render(expected_response, expected_target):
+        ids, mask = render_with_loss_mask(sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs)
+        expected = expected_prompt + expected_response
+        assert _learned_text(ids, torch.ones_like(mask)) == expected
+        assert render_to_text(sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs) == expected
+        assert _learned_text(ids, mask) == expected_target
+
+    assert_render("<think>R</think>A", "R</think>A")
+    sample.metadata["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "medium"}
+    assert_render("</think>A", "A")
+    assert (
+        tokenizer.apply_chat_template(
+            _to_chat_messages(sample)[:-1],
+            chat_template=patch_glm53_thinking_template(tokenizer.chat_template),
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            reasoning_effort="high",
+        )
+        == expected_prompt + "</think>"
+    )
+    sample.metadata["apply_chat_template_kwargs"] = {"enable_thinking": True}
+    assert_render("<think>R</think>A", "R</think>A")
 
 
 @pytest.mark.parametrize("last_turn_only", [False, True])
