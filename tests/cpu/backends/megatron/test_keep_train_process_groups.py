@@ -12,7 +12,7 @@ import pytest
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from relax.backends.megatron.train_process_groups import configure_train_process_group_retention
+from relax.backends.megatron.weight_update.train_offload import configure_train_process_group_retention
 
 
 def _agreement_worker(rank: int, rendezvous: str) -> None:
@@ -29,6 +29,10 @@ def _agreement_worker(rank: int, rendezvous: str) -> None:
         with pytest.raises(ValueError, match="--selective-offload"):
             configure_train_process_group_retention(args, offloader, group)
         offloader.uses_tms = False
+        args.moe_megakernel_backend = "mok" if rank == 0 else None
+        with pytest.raises(ValueError, match="MoK is unsupported"):
+            configure_train_process_group_retention(args, offloader, group)
+        args.moe_megakernel_backend = None
         assert configure_train_process_group_retention(args, offloader, group) is True
 
         args.keep_train_process_groups = rank == 0

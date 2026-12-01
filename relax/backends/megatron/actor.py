@@ -159,7 +159,7 @@ from .reference_integrity import (
 )
 from .resident_shared_expert import verify_resident_shared_readiness
 from .weight_update.common import named_params_and_buffers
-from .weight_update.train_offload import MegatronTrainStateOffloader
+from .weight_update.train_offload import MegatronTrainStateOffloader, configure_train_process_group_retention
 from .weight_update.update_weight_from_distributed import UpdateWeightFromDistributed
 from .weight_update.update_weight_from_tensor import UpdateWeightFromTensor
 
@@ -555,8 +555,6 @@ class MegatronTrainRayActor(TrainRayActor):
         self._train_state_offloader = MegatronTrainStateOffloader(self.model, self.optimizer, args)
         self._keep_train_process_groups = False
         if role == "actor":
-            from .train_process_groups import configure_train_process_group_retention
-
             self._keep_train_process_groups = configure_train_process_group_retention(
                 args, self._train_state_offloader, get_gloo_group()
             )
