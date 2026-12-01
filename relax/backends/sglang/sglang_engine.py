@@ -1771,7 +1771,9 @@ class SGLangEngine(RayActor):
         if self.args.rollout_external:
             return
         try:
-            if hasattr(self, "node_rank"):
+            # Failed colocate FULL reserves this time for process exit. The
+            # Manager stops its own Router during disposal.
+            if wait_for_exit is None and hasattr(self, "node_rank"):
                 deferred_colocate = (
                     getattr(self, "_skip_router_registration", False)
                     and getattr(self, "_is_scaled_out", False)
