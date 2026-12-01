@@ -63,13 +63,21 @@ class VersionOrdinals:
     skipped 1, published 2 is two *successful* publications, not three. Ages
     must difference the successful-publication ordinal, not the raw id.
 
-    The trainer records the mapping in the shared artifact directory. Without
-    it — the traditional NCCL path, or an older run — ids are used as-is, which
-    is correct there because that path only advances on a real publish.
+    The trainer records the mapping in the shared artifact directory. Three
+    states follow from how the artifact dir was given:
+
+    - ``raw`` (no artifact dir): ids are used as-is, correct for the
+      traditional NCCL path, which only advances on a real publish.
+    - ``mapped`` (dir given, mapping read): a version the mapping does not
+      know leaves the age unknown rather than reporting a gap as a release.
+    - ``unavailable`` (dir given, mapping missing/corrupt/unreadable): every
+      ordinal is unknown. Falling back to raw ids here would count the holes
+      as releases and inflate every age, so the audit must not guess.
     """
 
-    def __init__(self, mapping: dict[str, int] | None) -> None:
+    def __init__(self, mapping: dict[str, int] | None, *, mapping_required: bool = False) -> None:
         self._mapping = mapping or {}
+        self._mapping_required = mapping_required
 
     @classmethod
     def load(cls, artifact_dir: Path | None) -> "VersionOrdinals":
@@ -79,20 +87,30 @@ class VersionOrdinals:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return cls(None)
+            return cls(None, mapping_required=True)
         if not isinstance(payload, dict):
-            return cls(None)
+            return cls(None, mapping_required=True)
         mapping: dict[str, int] = {}
         for key, value in payload.items():
             if isinstance(key, str) and isinstance(value, int):
                 mapping[key] = value
         return cls(mapping)
 
+    @property
+    def mapping_required(self) -> bool:
+        """A managed-LoRA run whose ordinal mapping could not be read."""
+
+        return self._mapping_required
+
     def ordinal(self, version: str | None) -> int | None:
         """Consecutive-success ordinal, or ``None`` when it cannot be known."""
 
         raw = _version_or_none(version)
         if raw is None:
+            return None
+        if self._mapping_required:
+            # The ids carry attempt-counter holes; differencing them would age
+            # the sample by releases that never happened.
             return None
         if not self._mapping:
             return raw
@@ -733,6 +751,14 @@ def main(argv: list[str] | None = None) -> int:
     if not run_dir.is_dir():
         parser.error(f"run directory not found: {run_dir}")
     ordinals = VersionOrdinals.load(Path(args.lora_artifact_dir) if args.lora_artifact_dir else None)
+    if ordinals.mapping_required:
+        # The ids of a managed-LoRA run carry attempt-counter holes, so without
+        # the mapping every age is unknown — never differenced as raw ids.
+        logger.warning(
+            "version_audit: %s/published-ordinals.json is missing or unreadable; "
+            "every version age will be reported as unknown",
+            args.lora_artifact_dir,
+        )
     try:
         trajectories = load_trajectories(run_dir)
         update_outcomes = load_committed_updates(run_dir)

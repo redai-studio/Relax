@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -206,6 +207,57 @@ class TestVersionOrdinals:
         # on a real publish, so the raw id is the ordinal there.
         stats = compute_sample_stats([_span("7", 0, 2)], consumed_weight_version="9", effective_ranges=_full_mask(2))
         assert stats["newest_lag"] == 2
+
+    @pytest.mark.parametrize(
+        ("content", "reason"),
+        [
+            pytest.param(None, "file missing", id="missing_file"),
+            pytest.param("{bad", "corrupt JSON", id="corrupt_json"),
+            pytest.param("[1, 2]", "not a dict", id="not_a_dict"),
+        ],
+    )
+    def test_unreadable_mapping_in_required_mode_reports_unknown_ages(self, tmp_path, content, reason):
+        # A user who passes --lora-artifact-dir says the run is managed LoRA,
+        # whose ids carry capacity-skip holes. When the mapping cannot be read
+        # ({reason}) the ages must be unknown, not differenced raw ids.
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        if content is not None:
+            (artifacts / "published-ordinals.json").write_text(content, encoding="utf-8")
+        ordinals = VersionOrdinals.load(artifacts)
+        stats = compute_sample_stats(
+            [_span("3", 0, 2)], consumed_weight_version="7", effective_ranges=_full_mask(2), ordinals=ordinals
+        )
+        # Before the three-state split this read 4: the raw ids differenced as
+        # if every attempt had published.
+        assert stats["oldest_lag"] is None
+        assert stats["newest_lag"] is None
+        assert stats["token_weighted_lag"] is None
+        assert stats["oldest_version"] is None
+        assert stats["span_missing_rate"] == 1.0
+
+    def test_cli_warns_when_the_required_mapping_is_unreadable(self, tmp_path, capsys, monkeypatch):
+        # End to end through main(): the CLI must say why every age reads as
+        # unknown instead of silently differencing raw ids.
+        records = []
+
+        def _collect(record):
+            records.append(record)
+
+        handler = logging.Handler()
+        handler.emit = _collect
+        module_logger = logging.getLogger("relax.utils.agentic_obs.version_audit")
+        monkeypatch.setattr(module_logger, "handlers", [handler])
+        monkeypatch.setattr(module_logger, "propagate", False)
+
+        root = tmp_path / "run-1"
+        root.mkdir()
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        main([str(root), "--lora-artifact-dir", str(artifacts), "--jsonl"])
+        warnings = [r for r in records if r.levelno == logging.WARNING and "published-ordinals.json" in r.getMessage()]
+        assert len(warnings) == 1
+        assert "unknown" in warnings[0].getMessage()
 
 
 class TestRunSummary:
