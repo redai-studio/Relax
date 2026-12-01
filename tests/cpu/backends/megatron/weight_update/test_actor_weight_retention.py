@@ -43,22 +43,25 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
     with torch.no_grad():
         model.weight.add_(1)
         model.persistent.add_(2)
-    snapshot = {name: value.detach().clone() for name, value in weights()}
+    snapshot = {
+        "vp_stages.0.weight": model.weight.detach().clone(),
+        "vp_stages.0.persistent": model.persistent.clone(),
+    }
 
     actor._active_model_tag, actor._actor_weights_pending_sync = "actor", False
     actor._resident_sft_params_pending = actor._training_state_parked = False
     actor.genrm_manager = None
     actor._flush_resident_sft_parameters = Mock()
-    events, backup_done = [], object()
+    events, backup_event = [], object()
 
     def begin(live_weights, *, overlap):
         assert overlap and all(live_weights[name] is value for name, value in weights())
         events.append("backup")
-        return backup_done
+        return backup_event
 
     def send(live_weights, backup_done):
         assert set(live_weights) == set(snapshot)
-        assert backup_done is not None
+        assert backup_done is backup_event
         with pytest.raises(RuntimeError, match="awaiting completion"):
             actor.weights_backuper.get("actor")
         if failure == "receiver":

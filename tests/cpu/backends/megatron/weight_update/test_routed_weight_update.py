@@ -169,8 +169,8 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
             engine.update_weight_version.remote.assert_called_once_with(weight_version="1")
 
 
-@pytest.mark.parametrize("fence_ok", [False, True])
-def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch, fence_ok):
+@pytest.mark.parametrize("failure", [None, "fence", "repack"])
+def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch, failure):
     from types import SimpleNamespace
 
     events = []
@@ -183,9 +183,10 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
     for method in ("pause_generation", "flush_cache", "begin_weight_update", "end_weight_update"):
         getattr(engine, method).remote.side_effect = lambda name=method, **kw: record(name)
     engine.post_process_weights.remote.side_effect = lambda **kw: record(
-        "restore" if kw["restore_weights_before_load"] else "repack"
+        "restore" if kw["restore_weights_before_load"] else "repack",
+        kw["restore_weights_before_load"] or failure != "repack",
     )
-    engine.update_weights_from_tensor.remote.side_effect = lambda **kw: record("fence", fence_ok)
+    engine.update_weights_from_tensor.remote.side_effect = lambda **kw: record("fence", failure != "fence")
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater._route_experts = updater.lora_enabled = updater.lora_adapter_mode = False
     updater.quantization_config = {"quant_method": "compressed-tensors"}
@@ -207,7 +208,8 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
 
     updater._send_hf_params = send
     monkeypatch.setattr(module.ray, "get", get)
-    monkeypatch.setattr(module.MultiprocessingSerializer, "serialize", lambda *a, **kw: "empty")
+    serialize = Mock(return_value="empty")
+    monkeypatch.setattr(module.MultiprocessingSerializer, "serialize", serialize)
     monkeypatch.setattr(module, "get_gloo_group", lambda: None)
     monkeypatch.setattr(module.dist, "get_rank", lambda *_: 0)
     monkeypatch.setattr(module.dist, "get_world_size", lambda *_: 1)
@@ -215,7 +217,7 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
     monkeypatch.setattr(module.dist, "barrier", lambda **kw: None)
     monkeypatch.setattr(module.dist, "all_gather_object", lambda out, value, **kw: out.__setitem__(0, value))
     monkeypatch.setattr(module.device_utils, "maybe_backend_barrier_on_weight_chunk", lambda *a, **kw: None)
-    if fence_ok:
+    if failure is None:
         updater.update_weights(live_weights={}, backup_done=object())
     else:
         with pytest.raises(RuntimeError, match="Routed weight load failed"):
@@ -231,7 +233,15 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
         "data_ack",
         "fence",
     ]
-    assert events == expected + (["repack", "end_weight_update"] if fence_ok else [])
+    if failure != "fence":
+        expected.append("repack")
+    if failure is None:
+        expected.append("end_weight_update")
+    assert events == expected
+    serialize.assert_called_once_with([], output_str=True)
+    engine.update_weights_from_tensor.remote.assert_called_once_with(
+        serialized_named_tensors=["empty"], load_format=module.NATIVE_SYNC_FENCE_LOADER, flush_cache=False
+    )
     engine.continue_generation.remote.assert_not_called()
 
 
