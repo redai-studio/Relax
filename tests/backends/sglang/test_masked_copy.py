@@ -17,7 +17,7 @@ from relax.backends.sglang import nan_mask
     ],
 )
 def test_native_cuda_mask_writes_only_present_words(dtype, word, infinity, sign, source_offset):
-    from relax.backends.sglang.masked_copy_kernel import copy_present
+    from relax.backends.sglang.masked_copy_kernel import copy_present, warmup_copy_present
 
     # Include both signs of zero, subnormals, infinities and NaNs with different payloads.
     words = torch.tensor(
@@ -29,10 +29,15 @@ def test_native_cuda_mask_writes_only_present_words(dtype, word, infinity, sign,
     model.register_buffer("weight", original.cuda().view(dtype))
     expected = original.clone()
     present = (torch.arange(source.numel()) + source_offset) % len(words) < 6
-    expected[1:-1][present] = words.repeat(65)[source_offset : source_offset + 513][present]
+    expected[source_offset : source_offset + 513][present] = words.repeat(65)[source_offset : source_offset + 513][
+        present
+    ]
 
-    destination = model.weight[1:-1]
+    destination = model.weight[source_offset : source_offset + 513]
     version = destination._version
+    warmup_copy_present(model.weight)
+    assert destination._version == version
+    assert torch.equal(model.weight.view(word).cpu(), original)
     assert copy_present(destination, source)
     assert destination._version == version + 1
     assert torch.equal(model.weight.view(word).cpu(), expected)

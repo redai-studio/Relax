@@ -27,6 +27,21 @@ def _copy_present(
     tl.store(dst.to(tl.pointer_type(WORD)) + offset, bits, mask=present)
 
 
+def warmup_copy_present(tensor: torch.Tensor) -> None:
+    """Compile the common copy during seed publication, without launching or
+    writing."""
+    word_format = _WORD_FORMATS.get(tensor.dtype)
+    if (
+        word_format is not None
+        and tensor.is_cuda
+        and tensor.is_contiguous()
+        and tensor.numel()
+        and tensor.data_ptr() % 16 == 0
+    ):
+        with torch.cuda.device(tensor.device):
+            _copy_present.warmup(tensor, tensor, 1, *word_format, BLOCK=256, grid=(1,))
+
+
 def copy_present(dst: torch.Tensor, src: torch.Tensor) -> bool:
     """Apply the common native copy in place.
 

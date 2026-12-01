@@ -1188,8 +1188,7 @@ class DeviceDirectBackend(CommBackend):
             logger.info("Pausing generation on all rollout nodes...")
             ray.get(self._batch_request("/pause_generation"))
             logger.info("Flushing cache on all rollout nodes...")
-            for rank, engine in self.rollout_engines.items():
-                ray.get(_rollout_rpc(engine, "flush_cache"))
+            ray.get([_rollout_rpc(engine, "flush_cache") for engine in self.rollout_engines.values()])
 
         def pause_for_apply() -> None:
             if managed or delta_active:
