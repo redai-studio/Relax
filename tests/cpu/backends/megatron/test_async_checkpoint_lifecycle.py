@@ -45,6 +45,59 @@ def test_checkpoint_pool_initialization_keeps_ranks_in_sync(tmp_path, invalid):
     mp.spawn(_pool_rank, args=(f"file://{tmp_path / 'rendezvous'}", invalid), nprocs=2, join=True)
 
 
+def _modelopt_rank(rank, rendezvous):
+    from megatron.training import checkpointing
+    from modelopt.torch.opt import ModeloptStateManager
+
+    from relax.backends.megatron import model as trainer
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(checkpoint, "_installed", True)
+            patch.setattr(checkpoint, "get_gloo_group", lambda: dist.group.WORLD)
+            patch.setattr(checkpointing, "has_nvidia_modelopt", rank == 0)
+            model = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2))
+            checkpoint.validate_checkpoint_model([model])
+
+            def unexpected_save_work(*args, **kwargs):
+                pytest.fail("ModelOpt must be rejected before preparing the save")
+
+            args = Namespace(task_type="pretrain")
+            patch.setattr(trainer, "get_args", lambda: args)
+            patch.setattr(trainer, "clear_memory", unexpected_save_work)
+            if rank == 0:
+                # Use ModelOpt's public state registration and recursive
+                # detection, including conversion of a child module only.
+                ModeloptStateManager(model[0], init_state=True)
+            with pytest.raises(ValueError, match="does not support ModelOpt"):
+                trainer.save(0, [model], None, None)
+            assert vars(args) == {"task_type": "pretrain"}
+            dist.barrier(group=dist.group.WORLD)
+
+            if rank == 0:
+                ModeloptStateManager(model[1], init_state=True)
+            error = AssertionError if rank == 0 else ValueError
+            with pytest.raises(error, match="multiple modelopt states|does not support ModelOpt"):
+                trainer.save(0, [model], None, None)
+            assert vars(args) == {"task_type": "pretrain"}
+            dist.barrier(group=dist.group.WORLD)
+
+            # Native saves must not inspect ModelOpt or enter the new
+            # collective when the optimization hook has not been installed.
+            patch.setattr(checkpoint, "_installed", False)
+            patch.setattr(checkpoint, "get_gloo_group", unexpected_save_work)
+            checkpoint.validate_checkpoint_model([model])
+    finally:
+        dist.destroy_process_group()
+
+
+def test_checkpoint_modelopt_is_rejected_on_all_ranks_before_staging(tmp_path):
+    pytest.importorskip("megatron.training.checkpointing")
+    pytest.importorskip("modelopt.torch.opt")
+    mp.spawn(_modelopt_rank, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2, join=True)
+
+
 def _handoff_rank(rank, directory):
     from megatron.core.dist_checkpointing.strategies import torch as strategy
     from megatron.core.dist_checkpointing.strategies.filesystem_async import FileSystemWriterAsync

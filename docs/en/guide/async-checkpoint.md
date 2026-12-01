@@ -10,6 +10,8 @@ Synchronous saving waits for the CPU snapshot, disk writes and commit. Native as
 2. Resume training while the background thread finishes copying the remaining Adam state from GPU to CPU, then writes the checkpoint.
 3. Before the next parameter update, wait for any unfinished copy so training cannot modify state still being saved.
 
+This Adam-copy overlap applies when the training Actor stays on GPU. With training offload enabled, all required GPU-to-CPU copies finish before offload; background disk writes can still overlap subsequent work.
+
 The optimization does not create an extra GPU weight snapshot; its main capacity cost is host memory. A returned save call does not mean the checkpoint is recoverable. It becomes a recovery point only after writing and framework commit complete. The next save and normal shutdown can still wait for pending work.
 
 ## Enable saving
@@ -67,11 +69,23 @@ Later save-call blocking was about 7–8 seconds in this experiment, roughly 97%
 
 These pool settings are not defaults. CPT and Colocate prewarmed 480 GiB per node; Fully Async prewarmed 456 GiB. Prewarming happens at startup and is outside the reported save-call blocking. Size the pool for available host memory, and do not treat these latencies as guarantees for default settings, other models or other storage.
 
+### TMS training offload
+
+The same 35B model was also tested with TMS 0.0.10 and NVRx 0.6.0 in a matching image, using eight H20-3e GPUs, TP4 / EP8 / PP1 / CP1 and a shared mounted filesystem. With `--offload-train` enabled, `--selective-offload` disabled and the optimization hook installed, saving, native restore and continued training completed. The table uses the same first / later-average definition, with a 60 GiB pool budget and prewarm per rank in the optimized group only:
+
+| Save mode | First / later average (seconds) |
+| --- | ---: |
+| Synchronous | 458.04 / 478.56 |
+| Optimized async | 19.10 / 12.92 |
+
+The native NVRx persistent worker encountered a CUDA IPC error with this TMS and CPU-SHM-disabled combination, so it has no successful save timing. Use the optimization hook for async saving with these TMS versions; its compatibility result does not establish support for the native async configuration.
+
 ## Scope and limitations
 
 - **Backend and format:** the optimized path requires CUDA Megatron, `torch_dist`, NVRx, a persistent worker, one filesystem writer thread per rank and CPU SHM disabled. It does not apply to the FSDP backend or HF export.
-- **Training offload:** use `--offload-train --selective-offload` when the training Actor needs offloading. Disk writes can still run in the background, but Adam state is copied in the foreground rather than overlapping the next computation. Compatibility with TMS training offload has not been established; the table does not cover that combination.
+- **Training offload:** the optimized path supports TMS `--offload-train` without requiring `--selective-offload`. You can also use `--offload-train --selective-offload`. Both modes finish the required snapshot in the foreground and write in the background; Adam copies do not overlap the next computation. See the TMS section for reference versions and results.
 - **Optimizer and hooks:** only recognized, eligible Adam state is deferred; other state is copied in the foreground. Optimizer CPU offload, custom before-step hooks and optimizer-state resets also disable this overlap.
+- **ModelOpt-converted models:** the optimization hook does not currently support converted ModelOpt models. All ranks reject the save before staging. Remove the optimization hook and choose a native save path supported by your image for these models.
 - **Incompatible options:** `--save-lora-only` does not support async saving. Megatron also rejects `--async-save` with chunked optimizer state offload when the actual offload fraction is greater than zero and optimizer state is saved.
 
 The CPT measurements are not a separate instruction-SFT benchmark. After changing model, precision or parallel layout, check host/GPU memory peaks and complete a save, native restore and continued training. Resume still uses `--load` with a committed Megatron checkpoint. These settings do not automatically make `--save-hf` exports asynchronous.

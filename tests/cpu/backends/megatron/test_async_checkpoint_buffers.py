@@ -166,7 +166,14 @@ def test_checkpoint_pending_copy_fences_training_optimizer_update(monkeypatch, c
             assert not torch.equal(parameter, saved_parameter)
             assert adam.state[parameter]["step"] == saved_state["step"] + 1
             assert scheduler_steps == [{"increment": 1}]
-            assert not hasattr(optimizer, "_relax_checkpoint_copy")
+
+            # Consuming a completed copy must not repeat the rank collective;
+            # either deleting or clearing the internal slot is acceptable.
+            def unexpected_collective(*args):
+                pytest.fail("A completed checkpoint copy was consumed twice")
+
+            monkeypatch.setattr(async_checkpoint, "_any_rank", unexpected_collective)
+            async_checkpoint.wait_for_checkpoint_copy(optimizer)
     finally:
         pending._finished.set()
         training.join(10)

@@ -10,6 +10,8 @@
 2. 训练继续运行，后台完成剩余 Adam 状态的 GPU → CPU 复制，再写盘。
 3. 下一次更新参数前，训练确认后台复制已完成，避免修改正在保存的数据。
 
+上述 Adam 复制与计算的重叠仅用于训练 Actor 常驻 GPU 的情况。开启训练 Offload 时，全部必要状态先完成 GPU → CPU 复制，再允许卸载；后台写盘仍可与后续流程重叠。
+
 这一优化不建立额外的 GPU 权重快照，主要容量成本在主机内存。保存调用返回时，checkpoint 可能还不能恢复；只有写入和框架提交完成后，它才成为新的恢复点。下一次保存及正常退出仍可能等待未完成的任务。
 
 ## 开启方式
@@ -67,11 +69,23 @@
 
 上述缓冲配置不是默认值：CPT、Colocate 启动时共预热 480 GiB，Fully Async 共预热 456 GiB。预热在启动时完成，不计入表中保存阻塞。应按主机容量选择预算，不能把表中的等待时间直接视为默认配置或其他模型、存储环境的保证。
 
+### TMS 训练 Offload
+
+同一 35B 模型在 TMS 0.0.10、NVRx 0.6.0 的配套镜像中，也使用 8 张 H20-3e、TP4 / EP8 / PP1 / CP1 和共享挂载盘测试。开启 `--offload-train`，关闭 `--selective-offload`，并启用优化 hook，保存与原生恢复后续训均可完成。以下使用相同的首次／后续平均口径，仅优化组每 rank 池预算和预热均为 60 GiB：
+
+| 保存方式 | 首次 / 后续平均（秒） |
+| --- | ---: |
+| 同步保存 | 458.04 / 478.56 |
+| 优化异步 | 19.10 / 12.92 |
+
+原生 NVRx 持久 worker 在上述 TMS、CPU SHM 关闭的组合中遇到 CUDA IPC 错误，未得到成功保存耗时。在上述版本中使用 TMS Offload 异步保存时，应启用本文的优化 hook，不能将优化路径的兼容结果套用于原生异步配置。
+
 ## 适用范围与限制
 
 - **后端与格式**：优化路径要求 CUDA Megatron、`torch_dist`、NVRx、持久 worker、每 rank 一个文件系统写线程，且 CPU SHM 关闭；不适用于 FSDP 后端或 HF 导出。
-- **训练 Offload**：需要卸载训练 Actor 时，可使用 `--offload-train --selective-offload`。此时仍可后台写盘，但 Adam 状态复制回到前台，不与下一步计算重叠。TMS 训练 Offload 组合尚未完成兼容验证，不能直接套用上表结果。
+- **训练 Offload**：优化路径可使用 TMS `--offload-train`，不要求开启 `--selective-offload`；也可选择 `--offload-train --selective-offload`。两种方式都在前台完成必要快照，再后台写盘，不将 Adam 复制与下一步计算重叠。TMS 的参考版本和结果见上节。
 - **优化器与 hook**：只有可识别且满足条件的 Adam 状态会延后复制；其他状态在前台复制。优化器 CPU offload、自定义 before-step hook、重置优化器状态等配置也会关闭这部分重叠。
+- **ModelOpt 转换模型**：优化 hook 暂不支持 ModelOpt 转换后的模型，会在准备快照前由所有 rank 一致拒绝保存。此类任务应移除优化 hook，选择镜像支持的原生保存方式。
 - **不能组合的选项**：`--save-lora-only` 不支持异步保存；chunked optimizer state offload 的实际卸载比例大于 0，且保存优化器状态时，Megatron 也不允许开启 `--async-save`。
 
 CPT 数据不代表指令 SFT 的独立性能结果。更换模型、精度或并行布局后，先检查主机内存与显存峰值，并完成一次保存、原生恢复和续训。恢复方式仍为 `--load` 指向已提交的 Megatron checkpoint；`--save-hf` 的导出不由本文配置自动异步化。

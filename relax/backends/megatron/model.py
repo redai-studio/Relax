@@ -34,7 +34,11 @@ from megatron.core.utils import get_model_config, unwrap_model
 from megatron.training.global_vars import get_args
 from megatron.training.training import get_model
 
-from relax.backends.megatron.async_checkpoint import checkpoint_source, wait_for_checkpoint_copy
+from relax.backends.megatron.async_checkpoint import (
+    checkpoint_source,
+    validate_checkpoint_model,
+    wait_for_checkpoint_copy,
+)
 from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.models.common.lora import finalize_lora_models
@@ -2211,6 +2215,7 @@ def save(
         optimizer (MegatronOptimizer): Optimizer instance.
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
     """
+    validate_checkpoint_model(model)
     args = get_args()
     role = getattr(model[0], "role", "actor")
     args.checkpoint_role = role

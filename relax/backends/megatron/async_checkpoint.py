@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Queue
 from threading import Event
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence
 
 import torch
 import torch.distributed as dist
@@ -48,6 +48,30 @@ def is_installed() -> bool:
     """Whether this process has installed the conservative checkpoint
     writer."""
     return _installed
+
+
+def validate_checkpoint_model(model: Sequence[torch.nn.Module]) -> None:
+    """Reject ModelOpt saves before staging or entering its collectives."""
+    if not _installed:
+        return
+    error = None
+    converted = False
+    try:
+        from megatron.training.checkpointing import has_nvidia_modelopt
+
+        if has_nvidia_modelopt:
+            from modelopt.torch.opt import ModeloptStateManager
+
+            converted = any(ModeloptStateManager.is_converted(chunk) for chunk in model)
+    except Exception as exc:
+        error = exc
+    if _any_rank(converted or error is not None, get_gloo_group()):
+        if error is not None:
+            raise error
+        raise ValueError(
+            "The async checkpoint optimization hook does not support ModelOpt-converted models. "
+            "Remove the hook and use the image's supported native checkpoint path."
+        )
 
 
 @contextmanager
