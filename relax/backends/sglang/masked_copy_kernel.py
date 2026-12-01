@@ -15,7 +15,7 @@ _WORD_FORMATS = {
 _has_names = getattr(torch.Tensor, "has_names", None)
 
 
-@triton.jit(do_not_specialize=["size"])
+@triton.jit(do_not_specialize=["size"], do_not_specialize_on_alignment=["src"])
 def _copy_present(
     dst, src, size, WORD: tl.constexpr, MAGNITUDE: tl.constexpr, INFINITY: tl.constexpr, BLOCK: tl.constexpr
 ):

@@ -7,6 +7,7 @@ from relax.backends.sglang import nan_mask
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="requires CUDA")
+@pytest.mark.parametrize("source_offset", [0, 1])
 @pytest.mark.parametrize(
     ("dtype", "word", "infinity", "sign"),
     [
@@ -15,20 +16,20 @@ from relax.backends.sglang import nan_mask
         (torch.float32, torch.int32, 0x7F800000, -(1 << 31)),
     ],
 )
-def test_native_cuda_mask_writes_only_present_words(dtype, word, infinity, sign):
+def test_native_cuda_mask_writes_only_present_words(dtype, word, infinity, sign, source_offset):
     from relax.backends.sglang.masked_copy_kernel import copy_present
 
     # Include both signs of zero, subnormals, infinities and NaNs with different payloads.
     words = torch.tensor(
         [0, sign, 1, sign + 1, infinity, sign + infinity, infinity + 1, sign + infinity + 3], dtype=word
     )
-    source = words.repeat(65)[:513].cuda().view(dtype)
+    source = words.repeat(65).cuda()[source_offset : source_offset + 513].view(dtype)
     original = torch.full((515,), infinity + 7, dtype=word)
     model = torch.nn.Module()
     model.register_buffer("weight", original.cuda().view(dtype))
     expected = original.clone()
-    present = torch.arange(source.numel()) % len(words) < 6
-    expected[1:-1][present] = words.repeat(65)[:513][present]
+    present = (torch.arange(source.numel()) + source_offset) % len(words) < 6
+    expected[1:-1][present] = words.repeat(65)[source_offset : source_offset + 513][present]
 
     destination = model.weight[1:-1]
     version = destination._version
