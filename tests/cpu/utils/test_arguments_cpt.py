@@ -34,8 +34,8 @@ def test_cpt_accepts_the_sft_causal_lm_backend(arguments_module):
 
 
 def test_default_sft_and_rl_are_unchanged(arguments_module):
-    arguments_module._validate_cpt_args(SimpleNamespace(loss_type="sft"))
-    arguments_module._validate_cpt_args(SimpleNamespace(loss_type="policy_loss"))
+    arguments_module._validate_cpt_args(SimpleNamespace(loss_type="sft", sft_cpt_template="raw"))
+    arguments_module._validate_cpt_args(SimpleNamespace(loss_type="policy_loss", sft_cpt_template="raw"))
 
 
 def test_qwen_template_requires_cpt_mode(arguments_module):

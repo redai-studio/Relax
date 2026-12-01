@@ -12,7 +12,7 @@ from argparse import Namespace
 from datetime import timedelta
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -404,6 +404,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
 
             with (
                 patch.object(device_direct, "init_process_group", create_raw_group),
+                patch.object(device_direct.dist, "destroy_process_group", Mock()) as retire_group,
                 patch.object(device_direct, "get_gloo_group", lambda: dist.group.WORLD),
                 patch.object(device_direct.ray, "get", lambda value: value),
                 patch.object(device_direct.device_module, "empty_cache", lambda: cache_releases.append(True)),
@@ -413,13 +414,19 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                         {
                             "global_rank": 0,
                             "world_size": world_size,
-                            "pp_groups": {"update_actor_pp_0": "tcp://receiver.invalid:1"},
+                            "update_id": f"update-{case_index}",
+                            "topology_id": f"members-{world_size}",
+                            "includes_reference": False,
+                            "pp_groups": {f"update_actor_pp_0_members-{world_size}": "tcp://receiver.invalid:1"},
                         }
                     )
                 # Source-only topologies do not create a raw receiver group.
                 expected_group = rank == 0 and topologies[0] > 1
                 assert group_creations == ([topologies[0]] if expected_group else [])
-                assert (backend._model_update_groups_for_actor_fwd_ref is not None) == expected_group
+                assert (backend._model_update_groups_for_actor_fwd_ref is not None) == (
+                    rank == 0 and topologies[-1] > 1
+                )
+                assert retire_group.call_count == int(rank == 0 and topologies == (2, 1))
                 for step in range(2):
                     table = torch.arange(24, dtype=torch.float32).reshape(12, 2) + 100 * (2 * case_index + step)
                     local_rows.data.copy_(table[rank * 6 : (rank + 1) * 6])
@@ -449,7 +456,13 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                         assert [name for name, _ in raw] == [PLE_NAME]
                         torch.testing.assert_close(raw[0][1], table)
                         assert metadata == [
-                            {"names": ["weight_updated_stop"], "dtypes": [], "shapes": [], "group_name": "end"}
+                            {
+                                "names": ["weight_updated_stop"],
+                                "dtypes": [],
+                                "shapes": [],
+                                "group_name": "end",
+                                "update_id": f"update-{case_index}",
+                            }
                         ]
                     else:
                         assert raw == metadata == []

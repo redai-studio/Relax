@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import torch
 
 from relax.components.advantages import Advantages
+from relax.components.recovery import RecoveryGate
 
 
 async def test_empty_queue_polling_is_bounded_and_resumes_on_arrival(monkeypatch):
@@ -26,6 +27,7 @@ async def test_empty_queue_polling_is_bounded_and_resumes_on_arrival(monkeypatch
         num_iters_per_train_update=1,
         use_health_check=False,
     )
+    obj._recovery = RecoveryGate(obj.config, "advantages")
     obj.step = 0
     obj._logger_instance = Mock()
     obj.healthy = Mock()

@@ -40,6 +40,7 @@ from relax.distributed.ray.rollout_scale_types import (
     ScaleOutStatus,
 )
 from relax.distributed.ray.rollout_validation import validate_server_group_gpu_indices
+from relax.distributed.settlement import UnsafeInferenceError, wait_all
 from relax.engine.rewards.async_eval import (
     DeferredReward,
     EvalJudgeError,
@@ -85,7 +86,7 @@ from relax.utils.training.train_dump_utils import (
 from relax.utils.types import Sample
 from relax.utils.utils import get_ray_accelerator_kwargs
 
-from .utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock, get_settled
+from .utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
 
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -995,14 +996,14 @@ class RolloutServer:
         handles = []
         for g in self.engine_groups:
             handles.extend(g.offload())
-        return get_settled(handles)
+        return wait_all(handles)
 
     def onload(self, tags: list[str] | None = None):
         """Resume memory occupation across all groups (concurrent)."""
         handles = []
         for g in self.engine_groups:
             handles.extend(g.onload(tags))
-        return get_settled(handles)
+        return wait_all(handles)
 
 
 # In-process singleton set inside RolloutManager.__init__. Only meaningful
@@ -1049,6 +1050,7 @@ class RolloutManager(ReloadableMixin):
     """
 
     _sft_predict_judge = None
+    _memory_operation_unknown = False
 
     # Scale-out weight-sync tunables; see relax.utils.env.Envs for semantics/defaults.
     _WEIGHT_SYNC_PORT_BASE = Envs.RELAX_WEIGHT_SYNC_PORT_BASE
@@ -1976,6 +1978,8 @@ class RolloutManager(ReloadableMixin):
     def _offload_local(self):
         """Sync body of offload(); safe to call directly from code running
         inside this actor's process (e.g. custom_reward_post_process)."""
+        if self._memory_operation_unknown:
+            raise UnsafeInferenceError("Previous engine memory operation is still unconfirmed; require global restart")
         if self.status == "offload":
             logger.info("Rollout already offloaded; skipping")
             return
@@ -1985,6 +1989,9 @@ class RolloutManager(ReloadableMixin):
         for srv in self.servers.values():
             try:
                 srv.offload()
+            except (UnsafeInferenceError, ray.exceptions.RayActorError) as exc:
+                self._memory_operation_unknown = True
+                error = exc
             except Exception as exc:
                 error = error or exc
         if error is not None:
@@ -1999,9 +2006,15 @@ class RolloutManager(ReloadableMixin):
         inside this actor's process (e.g. custom_reward_post_process)."""
         # A partial resume can already own GPU memory. Only a completed
         # release lets colocated training reclaim it.
+        if self._memory_operation_unknown:
+            raise UnsafeInferenceError("Previous engine memory operation is still unconfirmed; require global restart")
         self.status = "busy"
-        for srv in self.servers.values():
-            srv.onload(tags)
+        try:
+            for srv in self.servers.values():
+                srv.onload(tags)
+        except (UnsafeInferenceError, ray.exceptions.RayActorError):
+            self._memory_operation_unknown = True
+            raise
         # Full onload transitions status; per-tag calls leave status for the
         # dedicated wrappers below (onload_weights / onload_kv).
         if tags is None:
@@ -2030,7 +2043,7 @@ class RolloutManager(ReloadableMixin):
         self.status = "onload"
 
     def get_status(self):
-        return "busy" if self._sft_predict_judge is not None else self.status
+        return "busy" if self._sft_predict_judge is not None or self._memory_operation_unknown else self.status
 
     @ray.method(concurrency_group="recover_rollout_engines")
     def recover_rollout_engines(self, model_name: str | None = None):

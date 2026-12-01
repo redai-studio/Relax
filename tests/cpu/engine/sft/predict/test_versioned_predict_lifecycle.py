@@ -15,7 +15,18 @@ from relax.engine.sft.predict import runner
 @pytest.fixture
 def trainer(monkeypatch):
     initialize = pytest.importorskip("relax.backends.megatron.initialize")
-    actor = Mock(args=SimpleNamespace(offload_train=True, offload_rollout=True))
+    actor = Mock(
+        args=SimpleNamespace(
+            offload_train=True,
+            offload_rollout=True,
+            rm_type=None,
+            disable_eval_async_judge=False,
+            reward_key=None,
+            eval_reward_key=None,
+            reward_max_concurrency=None,
+            reward_num_workers=16,
+        )
+    )
     actor.genrm_manager = []
     monkeypatch.setattr(initialize, "is_megatron_main_rank", lambda: True)
     monkeypatch.setattr(runner, "get_gloo_group", lambda: None)
@@ -49,11 +60,11 @@ def test_partial_resume_settles_and_releases_before_training_wakes(monkeypatch, 
     events = []
     release_slow = Event()
 
-    def gather(refs):
-        return [ref.result() for ref in refs]
+    def gather(ref):
+        return ref.result()
 
-    def wait_all(refs, *, num_returns, fetch_local):
-        assert num_returns == len(refs)
+    def wait_all(refs, *, num_returns, timeout):
+        assert num_returns == len(refs) and 0 < timeout < float("inf")
         release_slow.set()
         for ref in refs:
             ref.exception(timeout=10)
@@ -106,6 +117,31 @@ def test_partial_resume_settles_and_releases_before_training_wakes(monkeypatch, 
             release_slow.set()
 
 
+@pytest.mark.parametrize("operation", ["onload", "offload"])
+def test_unsettled_memory_batch_stays_busy_through_cleanup(monkeypatch, operation):
+    from relax.distributed.ray.rollout import RolloutManager, RolloutServer
+    from relax.distributed.settlement import UnsafeInferenceError
+
+    manager = object.__new__(RolloutManager.__ray_metadata__.modified_class)
+    manager.status = "onload"
+    manager.health_monitoring_pause = Mock()
+    group = Mock()
+    getattr(group, operation).return_value = ["failed", "pending"]
+    manager.servers = {"policy": RolloutServer([group])}
+
+    def wait(refs, *, num_returns, timeout):
+        assert num_returns == len(refs) and 0 < timeout < float("inf")
+        return refs[:1], refs[1:]
+
+    monkeypatch.setattr(ray, "wait", wait)
+    with pytest.raises(UnsafeInferenceError, match="still running"):
+        asyncio.run(getattr(manager, operation)())
+    assert manager.get_status() == "busy"
+    with pytest.raises(UnsafeInferenceError, match="unconfirmed"):
+        asyncio.run(manager.offload())
+    assert manager.get_status() == "busy"
+
+
 async def placeholder_reward(args, sample, **kwargs):
     return 0.0
 
@@ -133,6 +169,7 @@ def test_managed_judge_scores_installed_weights_before_training_wakes(
     rollout_type = pytest.importorskip("relax.distributed.ray.rollout").RolloutManager.__ray_metadata__.modified_class
     args = trainer.args
     args.loss_type, args.rm_type, args.custom_rm_path = "sft", rm_type, custom
+    args.rm_type_infer, args.rm_type_fallback = False, None
     args.defer_reward_to_post_process = deferred
     args.custom_reward_post_process_path = "custom.post_process" if deferred else None
     args.save, args.weight_version_config = str(tmp_path), "source.json"
@@ -294,11 +331,10 @@ def test_judge_cleanup_failure_still_releases_rollout(monkeypatch, trainer):
     args.loss_type = "sft"
     release = AsyncMock(side_effect=[RuntimeError("judge still resident"), None])
     rollout_release = Mock()
-    manager = SimpleNamespace(
-        _sft_predict_judge=SimpleNamespace(offload=SimpleNamespace(remote=release)),
-        _offload_local=rollout_release,
-        status="offload",
-    )
+    manager = object.__new__(rollout_type)
+    manager._sft_predict_judge = SimpleNamespace(offload=SimpleNamespace(remote=release))
+    manager._offload_local = rollout_release
+    manager.status = "offload"
     rollout = SimpleNamespace(
         _logger=Mock(),
         healthy=Mock(),
