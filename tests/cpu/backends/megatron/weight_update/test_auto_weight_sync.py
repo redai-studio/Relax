@@ -302,8 +302,10 @@ def test_independent_engines_reuse_group_and_destroy_only_matching_generation(mo
         [baseline, dynamic], None, [2, 2], [0, 0], shared_engine_count=1, remote_group_name="next"
     )
     updater.disconnect_distributed_group("old")
-    assert updater._model_update_groups == "next-handle"
     assert disconnect.call_count == 1
+    updater.disconnect_distributed_group("next")
+    assert disconnect.call_count == 2
+    assert disconnect.call_args.args == (updater.args, "next", "next-handle", [dynamic])
 
 
 def test_failed_retirement_ack_does_not_destroy_the_local_group_twice(monkeypatch):

@@ -23,7 +23,7 @@
 Fully Async and Hybrid use dedicated Rollout GPUs. See [Fully Async Training Pipeline](./fully-async-training.md) and [Hybrid Training](./hybrid-training.md) for their training and weight-sync setup.
 :::
 
-Synchronous colocate requires a training Actor and `ray_native` scale-out. Use one pool of homogeneous regular SGLang engines with PP and DP both set to 1, GPU placement derived from Ray placement groups, and automatically assigned endpoints. Use full model weights and leave fault tolerance, LoRA adapter mode, and explicit expert routing disabled for scale-out.
+Synchronous colocate scale-out requires a training Actor, `ray_native` mode, and a Relax-managed Router. Use one pool of homogeneous regular SGLang engines with PP and DP both set to 1, GPU placement derived from Ray placement groups, and automatically assigned endpoints. Use full model weights and leave fault tolerance, LoRA adapter mode, and explicit expert routing disabled for scale-out.
 
 For a runnable Qwen3-4B setup with Autoscaler-based scaling and external
 graceful-eviction requirements, see the

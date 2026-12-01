@@ -836,7 +836,7 @@ def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch,
         "foreign": Mock(return_value=_Response(409)),
     }[registration]
     workers = {
-        "accepted": [[], [worker]],
+        "accepted": [[], [worker], []],
         "rejected": [[]],
         "lost": [[], [worker], []],
         "foreign": [[{**worker, "metadata": {"relax_actor_id": "other-actor"}}]],
@@ -851,7 +851,9 @@ def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch,
     assert engine.register_to_router(confirm=True) is (registration == "accepted")
     if registration == "accepted":
         assert get.call_count == 2
-        assert engine._router_worker_id == worker["id"]
+        assert engine.unregister_from_router(wait_for_removal=True)
+        delete.assert_called_once()
+        assert delete.call_args.args[0].endswith("/workers/elastic-worker")
     else:
         assert engine.unregister_from_router(wait_for_removal=True, allow_already_absent=True)
         engine.shutdown()

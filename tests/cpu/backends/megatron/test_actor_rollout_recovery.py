@@ -117,8 +117,8 @@ def test_baseline_snapshot_connects_with_legacy_ipc_arguments(monkeypatch, after
     assert actor._colocate_receivers is None
 
 
-@pytest.mark.parametrize("failing_operation", ["connect_rollout_engines", "update_weights"])
-def test_mixed_full_failure_is_reported_before_actor_raises(monkeypatch, failing_operation):
+@pytest.mark.parametrize("failing_operation", ["connect_rollout_engines", "update_weights", "backup"])
+def test_mixed_full_failure_is_reported_only_before_release(monkeypatch, failing_operation):
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor.args = SimpleNamespace(
         debug_train_only=False,
@@ -126,6 +126,7 @@ def test_mixed_full_failure_is_reported_before_actor_raises(monkeypatch, failing
         offload_train=False,
         offload_rollout=False,
         use_fault_tolerance=False,
+        ci_test=False,
     )
     actor._colocate_elastic = True
     actor._colocate_receivers = None
@@ -141,8 +142,16 @@ def test_mixed_full_failure_is_reported_before_actor_raises(monkeypatch, failing
     )
     actor.rollout_manager = SimpleNamespace(fail_colocate_full=Mock())
     actor.weight_updater = Mock()
-    getattr(actor.weight_updater, failing_operation).side_effect = RuntimeError("transport failed")
-    actor._publish_colocate_full = Mock()
+    actor.rollout_manager.publish_colocate_full = Mock()
+    actor.rollout_manager.publish_colocate_full.remote.return_value = None
+    actor.rollout_manager.release_colocate_full = Mock()
+    actor._advance_keep_old_actor_queue = Mock()
+    operation = (
+        actor._advance_keep_old_actor_queue
+        if failing_operation == "backup"
+        else getattr(actor.weight_updater, failing_operation)
+    )
+    operation.side_effect = RuntimeError(f"{failing_operation} failed")
     monkeypatch.setattr(actor_module, "run_on_training_rank_zero", lambda function, **kwargs: function())
     monkeypatch.setattr(actor_module, "print_memory", Mock())
     monkeypatch.setattr(actor_module, "get_gloo_group", lambda: "gloo")
@@ -150,11 +159,15 @@ def test_mixed_full_failure_is_reported_before_actor_raises(monkeypatch, failing
     monkeypatch.setattr(actor_module.dist, "barrier", Mock())
     monkeypatch.setattr(actor_module.ray, "get", lambda ref, **kwargs: ref)
 
-    with pytest.raises(RuntimeError, match="transport failed"):
+    with pytest.raises(RuntimeError, match=f"{failing_operation} failed"):
         actor_module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
 
-    actor.rollout_manager.fail_colocate_full.remote.assert_called_once_with("mixed")
-    actor._publish_colocate_full.assert_not_called()
+    if failing_operation == "backup":
+        actor.rollout_manager.release_colocate_full.remote.assert_called_once()
+        actor.rollout_manager.fail_colocate_full.remote.assert_not_called()
+    else:
+        actor.rollout_manager.fail_colocate_full.remote.assert_called_once_with("mixed")
+        actor.rollout_manager.publish_colocate_full.remote.assert_not_called()
 
 
 def test_failed_colocate_retirement_reports_failure_before_rethrowing(monkeypatch):
