@@ -63,9 +63,7 @@ def test_sft_rejects_zero_in_flight_steps(arguments_module):
 
 @pytest.mark.parametrize("loss_type", ["sft", "sft_loss", "sft-loss", "dpo", "rm"])
 def test_offline_loss_selects_dataset_training(arguments_module, loss_type):
-    arguments_module.RouterArgs = SimpleNamespace(
-        add_cli_args=lambda parser, **_kwargs: parser, eval_prompt_data=None, eval_size=None, sft_predict_interval=None
-    )
+    arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser)
     parser = argparse.ArgumentParser()
     arguments_module.get_slime_extra_args_provider()(parser)
     parsed = parser.parse_args(["--loss-type", loss_type])
@@ -204,9 +202,7 @@ def test_sft_epoch_interval_overrides_native_megatron_parser_type(arguments_modu
     parser = argparse.ArgumentParser()
     parser.add_argument("--save-interval", type=int)
     parser.add_argument("--eval-interval", type=int)
-    arguments_module.RouterArgs = SimpleNamespace(
-        add_cli_args=lambda parser, **_kwargs: parser, sft_predict_interval=None
-    )
+    arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser)
     arguments_module.get_slime_extra_args_provider()(parser)
     args = parser.parse_args(["--loss-type", "sft", "--save-interval", "epoch", "--eval-interval", "epoch"])
     assert args.save_interval == args.eval_interval == "epoch"
