@@ -31,12 +31,10 @@ def _parse_junit_xml(report: str) -> dict[str, str]:
         if len(properties) != 1:
             return {}
         path, _, selector = properties[0].get("value", "").partition("::")
-        # Convert collection scopes to the dataset's dotted keys, leaving the parameter ID intact.
-        scope, bracket, parameter = selector.partition("[")
-        parts = scope.split("::")
-        if not path.endswith(".py") or not all(parts):
+        scope = selector.partition("[")[0]
+        if not path.endswith(".py") or not all(scope.split("::")):
             return {}
-        test_id = ".".join(parts) + bracket + parameter
+        test_id = selector.replace("::", ".")
         if test_id in results:
             return {}
 

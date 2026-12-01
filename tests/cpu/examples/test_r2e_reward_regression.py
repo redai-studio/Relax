@@ -151,7 +151,7 @@ def test_real_pytest_junit_xml(tmp_path):
         "test_ok": "PASSED",
         "test_fail": "FAILED",
         "test_imported": "ERROR",
-        "TestMath.test_add[left - right::end]": "PASSED",
+        "TestMath.test_add[left - right.end]": "PASSED",
         "test_param[1]": "PASSED",
     }
     assert score(expected, xml) == 0.0
