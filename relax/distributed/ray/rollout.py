@@ -569,6 +569,12 @@ class EngineGroup:
                     "RELAX_HC_MCORE_PRECISION_SCOPE": "both",
                     "RELAX_GDN_MATCH_TRAINING_CONV": "0",
                     "RELAX_HC_MATCH_TRAINING": "0",
+                    "RELAX_MOE_MCORE_WEIGHTED_ACTIVATION": "0",
+                    "RELAX_QWEN38_PLE_MCORE_GATE": "0",
+                    "RELAX_QWEN38_HC_FIXED_DOWN": "0",
+                    "RELAX_GDN_STABLE_SOFTPLUS": "0",
+                    "RELAX_GDN_PREFILL_BETA_BF16": "0",
+                    "RELAX_GDN_PREFILL_FULLCORE": "0",
                     "RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT": "0",
                     "RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT": "0",
                     # Mooncake's default 15000-17000 overlaps allocated HTTP ports

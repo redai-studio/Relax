@@ -92,15 +92,19 @@ sysctl -w user.max_user_namespaces=65536
 
 外层Pod需要可写或已委派的`cpu`、`memory`和`pids` cgroup subtree。
 
-## Qwen3.8-Flash-Next：192 卡 7P9D 全异步 SC + Muon
+## Qwen3.8-Flash-Next：192 卡 8P8D 全异步 SC + Muon
 
-独立脚本 `scripts/run-qwen38-flash-next-192xgpu-7p9d-async-muon-sc.sh` 固定使用 64 卡 actor 和 128 卡 rollout，共 192 卡；优势计算使用 CPU。rollout 为 TP8 的 7 个 Prefill、9 个 Decode engine，Attention DP 为 2。Prefill 和 Decode HiCache 分别为每 rank 128 GB 和 64 GB；Decode KV 保持 FP8。当前配置不启用 L3，P→D 仍使用 Mooncake RDMA 传输。
+独立脚本 `scripts/run-qwen38-flash-next-192xgpu-8p8d-async-muon-sc.sh` 固定使用 64 卡 actor 和 128 卡 rollout，共 192 卡；优势计算使用 CPU。rollout 为 TP8 的 8 个 Prefill、8 个 Decode engine，Attention DP 为 2。Prefill 和 Decode HiCache 分别为每 rank 128 GB 和 64 GB；Decode KV 保持 FP8。当前配置不启用 L3，P→D 仍使用 Mooncake RDMA 传输。
+
+生产配置关闭 Prefill CUDA Graph，Decode CUDA Graph 保留，capture 的最大 batch size 为 64；P/D YAML 不另行覆盖这些选项。诊断入口曾使用的全局 graphs-off 设置不属于本脚本默认值。
+
+本脚本显式开启 GDN stable softplus、Prefill BF16 beta 与 coherent fullcore 路径（`RELAX_GDN_STABLE_SOFTPLUS=1`、`RELAX_GDN_PREFILL_BETA_BF16=1`、`RELAX_GDN_PREFILL_FULLCORE=1`；fullcore 要求 beta 同时开启），并开启 PLE FP32 gate、HC fixed down 和 MCore weighted activation（`RELAX_QWEN38_PLE_MCORE_GATE=1`、`RELAX_QWEN38_HC_FIXED_DOWN=1`、`RELAX_MOE_MCORE_WEIGHTED_ACTIVATION=1`）。这些开关经 Ray runtime env 和 worker 传播名单传入实际推理进程。HC precision scope 保持 `both`，旧 HC / routed / shared 匹配分支保持关闭；attention TP FP32 reduction 默认关闭（`RELAX_SG_ATTN_TP_FP32_REDUCE=0`）。
 
 `config.yaml` 的 `claude_code.max_context_tokens` 设为 131072，脚本读取该值并统一设置训练 sequence length、rollout 和 SGLang context length。默认每轮 64 个 prompt group、每组 8 个 session，共 512 个逻辑训练样本；SC 拒绝零方差组（全成功或全失败），由现有流水线继续补采，直到凑齐 64 个有效组、512 个逻辑 Session；被拒绝的组不占训练批次名额。混合奖励组只减组内均值，不除以标准差。
 
-默认 `AGENTIC_RUNTIME_GROUPS=120`、`AGENTIC_PREPARE_GROUPS=16`、`AGENTIC_CONCURRENCY=136`。Runtime 只计算已放行且尚未完成的组，Prepare、Reward 和完成缓冲不计入 120 组目标。组完成或受控失败后补位；每个训练 batch 仍收集 64 个完整组、512 个逻辑 Session，未完成组和 FIFO 完成缓冲交给后续 batch。
+默认 `AGENTIC_RUNTIME_GROUPS=144`、`AGENTIC_PREPARE_GROUPS=16`、`AGENTIC_CONCURRENCY=160`。Runtime 只计算已放行且尚未完成的组，Prepare、Reward 和完成缓冲不计入 144 组目标。组完成或受控失败后补位；每个训练 batch 仍收集 64 个完整组、512 个逻辑 Session，未完成组和 FIFO 完成缓冲交给后续 batch。
 
-Runtime、Reward、完成缓冲和在途交付共同使用有界输出预算，默认最多持有 `120 + 64 = 184` 个尚未交付的组；驻留上限仍为 136。普通 batch 边界在 TQ 和 staleness 条件允许时保持生成开启；权重更新、`max_staleness=2`、下游背压和最终收尾仍会限制补位或暂停。最后一个 batch 和 final backfill 只补足训练欠账。未设置 `--agentic-runtime-groups` 的其他 recipe 保持原调度行为。
+Runtime、Reward、完成缓冲和在途交付共同使用有界输出预算，默认最多持有 `144 + 64 = 208` 个尚未交付的组；驻留上限仍为 160。普通 batch 边界在 TQ 和 staleness 条件允许时保持生成开启；权重更新、`max_staleness=2`、下游背压和最终收尾仍会限制补位或暂停。最后一个 batch 和 final backfill 只补足训练欠账。未设置 `--agentic-runtime-groups` 的其他 recipe 保持原调度行为。
 
 `agentic/scheduler/` 指标分别记录 Runtime、Prepare、Reward、完成缓冲、TQ 在途组及驻留上限；`refill_blocked/` 区分权重更新、staleness、交付背压、完成缓冲压力和准备未就绪等原因。
 
@@ -135,13 +139,13 @@ export EXP_NAME=qwen38-flash-next-cc-harness-harbor-192xgpu-7p9d-async-muon-sc
 NUM_ROLLOUT=2 ROLLOUT_BATCH_SIZE=2 N_SAMPLES=8 \
 OVER_SAMPLING_BATCH_SIZE=3 AGENTIC_RUNTIME_GROUPS=3 AGENTIC_PREPARE_GROUPS=1 AGENTIC_CONCURRENCY=4 \
 bash scripts/entrypoint/ray-job.sh \
-  examples/claude_code_harbor/scripts/run-qwen38-flash-next-192xgpu-7p9d-async-muon-sc.sh \
+  examples/claude_code_harbor/scripts/run-qwen38-flash-next-192xgpu-8p8d-async-muon-sc.sh \
   --save-interval 1
 ```
 
 验收应确认至少完成 2 次 optimizer update、真实 Harbor 任务评分、训练权重同步到 rollout，以及 `${SAVE_DIR}/${EXP_NAME}` 下成功写入 checkpoint。通过后去掉小批量环境覆盖即可使用默认 512 样本批量；默认运行 200 轮，每 20 轮保存，最多保留 2 个 actor checkpoint。
 
-`--load` 和 `--save` 都使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，重启时保持这两个变量即可从已有 checkpoint 恢复；实验日志名带时间戳，但 checkpoint 路径不变。默认阻塞提交时，提交与 driver 输出位于 `examples/claude_code_harbor/scripts/log/${EXP_NAME}-<timestamp>.log`；设置 `RAY_NO_WAIT=1` 时该文件只保留提交输出，driver 日志用 `ray job logs --address="$RAY_DASHBOARD_ADDRESS" <job-id>` 查看。训练使用 ClearML 和 metrics service。ClearML 配置和凭证需要对 Ray worker 可见。
+8P8D 脚本的默认 `EXP_NAME` 继续使用原 `qwen38-flash-next-cc-harness-harbor-192xgpu-7p9d-async-muon-sc` 检查点名。`--load` 和 `--save` 都使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，重启时保持这两个变量即可从已有 checkpoint 恢复；实验日志名带时间戳，但 checkpoint 路径不变。默认阻塞提交时，提交与 driver 输出位于 `examples/claude_code_harbor/scripts/log/${EXP_NAME}-<timestamp>.log`；设置 `RAY_NO_WAIT=1` 时该文件只保留提交输出，driver 日志用 `ray job logs --address="$RAY_DASHBOARD_ADDRESS" <job-id>` 查看。训练使用 ClearML 和 metrics service。ClearML 配置和凭证需要对 Ray worker 可见。
 
 脚本不管理 GPU 占卡进程。本次验收由 `tmp` 内的外部监督器负责运行前释放占卡，以及结束或失败后恢复占卡。
 
@@ -152,26 +156,26 @@ bash scripts/entrypoint/ray-job.sh \
 组内已完成的 Session 不会单独触发逻辑 Group 补位。参考 Mini SWE 的执行器配额，
 可保留较大的逻辑 Group 窗口，同时单独限制每节点实际运行的 Harbor trial。
 
-7P9D 脚本默认 `HARBOR_SESSION_CAPACITY_PER_NODE=48`，通过 `session_command.py`
-限制每节点最多 48 个物理 Session。任务先在节点本地 FIFO 中等候，获得槽位后才启动原有
+8P8D 脚本默认 `HARBOR_SESSION_CAPACITY_PER_NODE=56`，通过 `session_command.py`
+限制每节点最多 56 个物理 Session。任务先在节点本地 FIFO 中等候，获得槽位后才启动原有
 Harbor agent。设为 0 可关闭物理池并使用原入口；逻辑 Group 窗口由上述参数单独控制。
 每个 Session 物理资源释放后即可归还槽位，不等待其同组其他 Session 结束。Train 和 Eval
 共享同一节点池，Prepare 中已启动的 trial 也占物理槽位；排队时间计入 Runtime 现有的
 1800 秒首请求期限。
 
-以下显式配置与 7P9D 脚本默认值相同，Runtime 为 120 组、Prepare 为 16 组：
+以下显式配置与 8P8D 脚本默认值相同，Runtime 为 144 组、Prepare 为 16 组：
 
 ```bash
-HARBOR_SESSION_CAPACITY_PER_NODE=48 \
-AGENTIC_RUNTIME_GROUPS=120 AGENTIC_PREPARE_GROUPS=16 AGENTIC_CONCURRENCY=136 \
+HARBOR_SESSION_CAPACITY_PER_NODE=56 \
+AGENTIC_RUNTIME_GROUPS=144 AGENTIC_PREPARE_GROUPS=16 AGENTIC_CONCURRENCY=160 \
 bash scripts/entrypoint/ray-job.sh \
-  examples/claude_code_harbor/scripts/run-qwen38-flash-next-192xgpu-7p9d-async-muon-sc.sh
+  examples/claude_code_harbor/scripts/run-qwen38-flash-next-192xgpu-8p8d-async-muon-sc.sh
 ```
 
-48 是本 recipe 的配额，尚未证明适合任意节点和任务。当前 SessionShard 可能只分布在部分 Ray 节点；
+56 是本 recipe 的配额，尚未证明适合任意节点和任务。当前 SessionShard 可能只分布在部分 Ray 节点；
 先核对实际宿主数量、每节点 CPU／祖先 cgroup 内存余量、任务峰值及 P/D HiCache。
 预启动的 Prepare 也会等待首个模型请求，不能让它耗尽某个宿主的全部物理槽位。
-此例不改变每组 8 个样本、GBS512、SC、128K、decode FP8 KV、7P9D 或 L3 的配置。
+此例不改变每组 8 个样本、GBS512、SC、128K、decode FP8 KV、8P8D 或 L3 的配置。
 
 池状态位于节点本地 `${HARBOR_SIF_CACHE_ROOT}/session-pools/<run-scope-hash>/`，
 作用域由本轮 submission ID 传入；所有参与进程必须使用相同配额。

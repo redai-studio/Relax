@@ -108,45 +108,6 @@ index 4e7b0681..c3503da1 100644
      )
  
      # Step 2: recompute_w_u
-diff --git a/python/sglang/kernels/ops/attention/fla/fused_recurrent.py b/python/sglang/kernels/ops/attention/fla/fused_recurrent.py
-index 1a59ad06..cdcccb60 100644
---- a/python/sglang/kernels/ops/attention/fla/fused_recurrent.py
-+++ b/python/sglang/kernels/ops/attention/fla/fused_recurrent.py
-@@ -2,6 +2,7 @@
- # -*- coding: utf-8 -*-
- # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
- 
-+import os
- from typing import Optional, Tuple
- 
- import torch
-@@ -209,6 +210,7 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
-     BV: tl.constexpr,
-     SOFTPLUS_THRESHOLD: tl.constexpr,
-     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
-+    ROUND_QK_TO_INPUT_DTYPE: tl.constexpr,
- ):
-     i_v, i_nh = tl.program_id(0), tl.program_id(1)
-     i_n, i_hv = i_nh // HV, i_nh % HV
-@@ -243,6 +245,10 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
-     if USE_QK_L2NORM_IN_KERNEL:
-         b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
-         b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
-+        if ROUND_QK_TO_INPUT_DTYPE:
-+            # FLA training/prefill materializes normalized Q/K in the input dtype.
-+            b_q = b_q.to(mixed_qkv.dtype.element_ty).to(tl.float32)
-+            b_k = b_k.to(mixed_qkv.dtype.element_ty).to(tl.float32)
-     b_q = b_q * scale
- 
-     a_val = tl.load(a + i_n * stride_a_tok + i_hv).to(tl.float32)
-@@ -397,6 +403,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
-         BV=BV,
-         SOFTPLUS_THRESHOLD=20.0,
-         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
-+        ROUND_QK_TO_INPUT_DTYPE=os.environ.get("RELAX_GDN_MATCH_TRAINING_QK_NORM", "0") == "1",
-         num_warps=num_warps,
-         num_stages=num_stages,
-     )
 diff --git a/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py b/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
 --- a/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
 +++ b/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
@@ -2925,58 +2886,6 @@ index 5895f2c7..506c1226 100644
  
      return StandardCombineInput(hidden_states=final_hidden_states)
  
-diff --git a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
-index d4baddfe..68210685 100644
---- a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
-+++ b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
-@@ -594,6 +594,17 @@ def _fused_moe_kernel_sequence(
-         and (not use_int4_w4a16)
-     )
- 
-+    match_training_reduction = (
-+        get_bool_env_var("RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT")
-+        and hidden_states.dtype == torch.bfloat16
-+        and not any((use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16, use_int4_w4a16))
-+        and not no_combine
-+        and not apply_router_weight_on_input
-+        and not use_fused_moe_sum_all_reduce
-+        and not down_moe_use_tma
-+        and hooks is None
-+    )
-+
-     if fuse_swiglu_interleaved:
-         _validate_fused_swiglu_interleaved(
-             activation=activation,
-@@ -837,7 +848,7 @@ def _fused_moe_kernel_sequence(
-     # hooks.after_down can inspect/modify it before reduction. Non-unit routed
-     # scaling also needs the intermediate because the reduction applies it.
-     _use_intermediate = not no_combine and (
--        topk != 1 or hooks or routed_scaling_factor not in (None, 1.0)
-+        topk != 1 or hooks or match_training_reduction or routed_scaling_factor not in (None, 1.0)
-     )
- 
-     out_slice = None
-@@ -866,7 +877,7 @@ def _fused_moe_kernel_sequence(
-         sorted_token_ids,
-         expert_ids,
-         num_tokens_post_padded,
--        not apply_router_weight_on_input and not no_combine,
-+        not apply_router_weight_on_input and not no_combine and not match_training_reduction,
-         1,
-         down_config or config,
-         compute_type=compute_type,
-@@ -895,6 +906,11 @@ def _fused_moe_kernel_sequence(
- 
-     if no_combine:
-         pass
-+    elif match_training_reduction:
-+        # Native AutoModel rounds the down projection to BF16, then weights
-+        # and sums expert slots in FP32 before the final BF16 output cast.
-+        weighted = intermediate_cache3.float() * topk_weights.float().unsqueeze(-1)
-+        out_hidden_states.copy_(weighted.sum(dim=1) * routed_scaling_factor)
-     elif _is_cuda or _is_musa:
-         if use_fused_moe_sum_all_reduce:
-             if routed_scaling_factor != 1.0:
 diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py b/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
 index e1214b46..2ce48da3 100644
 --- a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
@@ -14150,140 +14059,6 @@ diff --git a/python/sglang/kernels/ops/attention/fla/layernorm_gated.py b/python
              **pdl_kwargs,
          )
      return out, mean, rstd
-diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
---- a/python/sglang/srt/layers/hyperconnection.py
-+++ b/python/sglang/srt/layers/hyperconnection.py
-@@ -1,3 +1,4 @@
-+import os
- from typing import Optional
- 
- import msgspec
-@@ -160,6 +161,7 @@
-                 and lowrank % 8 == 0
-             )
-             self._mix_up_weight_padded = None
-+            self.input_mix_weight_up.weight.weight_loader = self._load_mix_up_weight
- 
-         if use_combine:
-             self.block_inject_weight = nn.Linear(
-@@ -194,10 +196,12 @@
-             input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
-             input_mix_weight = torch.sigmoid(input_mix_weight)
-             input_mix_weight = input_mix_weight.unflatten(-1, (hc, hs))
--            output = (
--                input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))
--            ).mean(dim=-2)
--            return output
-+            product = input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))
-+            if self._match_training:
-+                # Batch-invariant mean reduces BF16 values in BF16. Native Torch
-+                # accumulates in FP32 and rounds only the final average.
-+                return product.float().mean(dim=-2).to(product.dtype)
-+            return product.mean(dim=-2)
- 
-         def _combine_compute(
-             block_output: torch.Tensor,
-@@ -216,8 +220,44 @@
-             )
-             return (R + injection).flatten(-2)
- 
--        self._mix_compute = torch.compile(_mix_compute)
--        self._combine_compute = torch.compile(_combine_compute)
-+        # AutoModel eager HC has BF16 rounding at each operator boundary.
-+        # Fused/compiled inference kernels retain FP32 intermediates instead.
-+        # Match MCore native BF16 Linear boundaries and
-+        # FP32 post-Linear elementwise/reductions. The norm implementation stays unchanged.
-+        self._mcore_precision = os.environ.get("RELAX_HC_MCORE_PRECISION") == "1"
-+        self._mcore_scope = os.environ.get("RELAX_HC_MCORE_PRECISION_SCOPE", "both")
-+        if self._mcore_precision:
-+            assert self._mcore_scope in ("mix", "combine", "both")
-+        self._match_training = os.environ.get("RELAX_HC_MATCH_TRAINING") == "1"
-+        if self._mcore_precision and self._match_training:
-+            raise ValueError("MCore HC precision cannot be combined with legacy eager HC precision")
-+        if self._match_training:
-+            self._mix_compute = _mix_compute
-+            self._combine_compute = _combine_compute
-+        else:
-+            self._mix_compute = torch.compile(_mix_compute)
-+            self._combine_compute = torch.compile(_combine_compute)
-+
-+    def finalize_mix_weights(self) -> None:
-+        # Allocate during model loading, before memory-saver enrollment and
-+        # graph capture. Reloads must refresh the storage captured by graphs.
-+        if not getattr(self, "_jit_mix_ok", False) or self._match_training:
-+            return
-+        from sglang.kernels.ops.elementwise.hc_mix import permute_pad_up_weight
-+
-+        updated = permute_pad_up_weight(self.input_mix_weight_up.weight, self.hc_count)
-+        if self._mix_up_weight_padded is None:
-+            self._mix_up_weight_padded = updated
-+        else:
-+            self._mix_up_weight_padded.copy_(updated)
-+
-+    def _load_mix_up_weight(
-+        self, param: torch.Tensor, loaded_weight: torch.Tensor
-+    ) -> None:
-+        assert param.shape == loaded_weight.shape
-+        param.data.copy_(loaded_weight)
-+        if self._mix_up_weight_padded is not None:
-+            self.finalize_mix_weights()
- 
-     def mix(self, hyper_input: torch.Tensor):
-         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
-@@ -233,8 +273,22 @@
-             hyper_input_normed = self.hc_norm(
-                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
-             ).flatten(-2)
-+        if self._mcore_precision and self._mcore_scope in ("mix", "both"):
-+            assert hyper_input.dtype == self.params_dtype == torch.bfloat16
-+            assert hyper_input_normed.dtype == torch.bfloat16
-+            down = F.silu(self.input_mix_weight_down(hyper_input_normed).float() / self.hc_count)
-+            gate = torch.sigmoid(
-+                self.input_mix_weight_up(down.to(hyper_input_normed.dtype)).float()
-+            )
-+            product = gate.unflatten(-1, (self.hc_count, self.hidden_size)) * (
-+                hyper_input_normed.float().unflatten(-1, (self.hc_count, self.hidden_size))
-+            )
-+            mixed_input = product.mean(dim=-2).to(hyper_input.dtype)
-+            return mixed_input, (hyper_input, hyper_input_normed)
-+
-         if (
--            self._jit_mix_ok
-+            not self._match_training
-+            and self._jit_mix_ok
-             and hyper_input_normed.is_cuda
-             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
-             and hyper_input_normed.shape[0] <= 24
-@@ -255,7 +309,7 @@
-                 self.hc_count,
-                 self.hidden_size,
-             ).to(self.params_dtype)
--        elif fused_hc_mix_supported(
-+        elif not self._match_training and fused_hc_mix_supported(
-             hyper_input_normed,
-             self.input_mix_weight_down.weight,
-             self.input_mix_weight_up.weight,
-@@ -284,8 +338,19 @@
-         if block_output.shape[0] == 0:
-             return hyper_input.to(self.params_dtype)
- 
-+        if self._mcore_precision and self._mcore_scope in ("combine", "both"):
-+            assert hyper_input.dtype == block_output.dtype == self.params_dtype == torch.bfloat16
-+            assert hyper_input_normed.dtype == torch.bfloat16
-+            inject = 2.0 * torch.sigmoid(
-+                self.block_inject_weight(hyper_input_normed).float() / self.hc_count
-+            )
-+            update = inject.unsqueeze(-1) * block_output.float().unsqueeze(-2)
-+            result = hyper_input.float().unflatten(-1, (self.hc_count, self.hidden_size)) + update
-+            return result.flatten(-2).to(hyper_input.dtype)
-+
-         if (
--            self._jit_combine_ok
-+            not self._match_training
-+            and self._jit_combine_ok
-             and block_output.is_cuda
-             and block_output.dtype in (torch.bfloat16, torch.float16)
-             and hyper_input.dtype == block_output.dtype
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
@@ -14501,246 +14276,6 @@ diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qw
              and not use_intel_amx_backend(self.shared_expert_gate)
              and not is_npu()
          )
-diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
---- a/python/sglang/srt/models/qwen4_exp.py
-+++ b/python/sglang/srt/models/qwen4_exp.py
-@@ -1,6 +1,7 @@
- """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
- 
- import math
-+import os
- from contextlib import nullcontext
- from typing import Any, Iterable, Optional, Set, Tuple, Union
- 
-@@ -47,6 +48,7 @@
-     ModelOptMixedPrecisionConfig,
- )
- from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
-+from sglang.srt.layers.quantization.utils import is_layer_skipped
- from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
- from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
- from sglang.srt.model_executor.forward_batch_info import (
-@@ -72,8 +74,8 @@
-     make_ple_file_prefetcher,
-     make_ple_file_rss_trimmer,
- )
--from sglang.srt.runtime_context import get_forward, get_parallel
--from sglang.srt.utils import get_bool_env_var, is_hip, logger
-+from sglang.srt.runtime_context import get_forward, get_model, get_parallel
-+from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, logger
- 
- _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
- 
-@@ -94,7 +96,7 @@
-     if quant_config is None:
-         return False
-     if quant_config.get_name() == "fp8":
--        return True
-+        return not is_layer_skipped(prefix, quant_config.ignored_layers)
-     if isinstance(quant_config, ModelOptMixedPrecisionConfig):
-         return quant_config.resolve_quant_algo(prefix) == "FP8"
-     return False
-@@ -133,6 +135,7 @@
-     token_offsets: torch.Tensor
-     valid_tokens: torch.Tensor
-     state_indices: torch.Tensor
-+    query_start_loc: torch.Tensor | None
-     ngram_context: Optional[torch.Tensor]
-     ngram_eos_token_id: Optional[int]
- 
-@@ -171,6 +174,8 @@
-     processed_tokens = _get_processed_token_count(forward_batch, physical_tokens)
-     tokens = input_ids[:processed_tokens]
-     positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
-+
-+    packed_query_start_loc = None
- 
-     if mode.is_target_verify():
-         assert forward_batch.spec_info is not None
-@@ -219,6 +224,11 @@
-         query_start_loc = torch.cat(
-             [lengths.new_zeros(1), torch.cumsum(lengths, dim=0)]
-         )
-+        if mode in (
-+            ForwardMode.EXTEND,
-+            ForwardMode.MIXED,
-+        ):
-+            packed_query_start_loc = query_start_loc
-         sequence_count = lengths.shape[0]
-         req_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
-         if processed_tokens:
-@@ -296,6 +306,7 @@
-         token_offsets=token_offsets,
-         valid_tokens=valid_tokens,
-         state_indices=state_indices,
-+        query_start_loc=packed_query_start_loc,
-         ngram_context=ngram_context,
-         ngram_eos_token_id=ngram_eos_token_id,
-     )
-@@ -390,6 +401,44 @@
-     out = x.new_zeros((total_tokens, *x.shape[1:]))
-     out[: x.shape[0]] = x
-     return out
-+
-+
-+def _use_qwen4_varlen_prefill(
-+    mode: ForwardMode,
-+    query_start_loc: torch.Tensor | None,
-+    x: torch.Tensor,
-+    weight: torch.Tensor,
-+    state: torch.Tensor,
-+    state_indices: torch.Tensor,
-+    req_indices: torch.Tensor,
-+    token_offsets: torch.Tensor,
-+    dilation: int,
-+) -> bool:
-+    if (
-+        not envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
-+        or not is_cuda()
-+        or mode
-+        not in (
-+            ForwardMode.EXTEND,
-+            ForwardMode.MIXED,
-+        )
-+        or query_start_loc is None
-+    ):
-+        return False
-+    from sglang.kernels.ops.mamba.qwen4_short_conv import (
-+        can_fuse_qwen4_varlen_conv,
-+    )
-+
-+    return can_fuse_qwen4_varlen_conv(
-+        x,
-+        weight,
-+        state,
-+        state_indices,
-+        query_start_loc,
-+        req_indices,
-+        token_offsets,
-+        dilation,
-+    )
- 
- 
- def _use_attn_tp_ngram() -> bool:
-@@ -1018,6 +1067,37 @@
-         pool = get_req_to_token_pool()
-         conv_state = pool.short_conv_layer_cache(self.layer_id)
- 
-+        if _use_qwen4_varlen_prefill(
-+            batch.mode,
-+            batch.query_start_loc,
-+            x,
-+            self.conv1d.weight,
-+            conv_state,
-+            batch.state_indices,
-+            batch.req_indices,
-+            batch.token_offsets,
-+            self.short_conv_dilation,
-+        ):
-+            from sglang.kernels.ops.mamba.qwen4_short_conv import (
-+                fused_qwen4_varlen_conv,
-+            )
-+
-+            track = _ple_track_targets(forward_batch, batch)
-+            track_indices, track_offsets = track if track is not None else (None, None)
-+            conv_output = fused_qwen4_varlen_conv(
-+                x,
-+                self.conv1d.weight,
-+                conv_state,
-+                batch.state_indices,
-+                batch.query_start_loc,
-+                batch.req_indices,
-+                batch.token_offsets,
-+                self.short_conv_dilation,
-+                track_indices=track_indices,
-+                track_offsets=track_offsets,
-+            )
-+            return F.silu(conv_output)
-+
-         if batch.use_decode_fast_path:
-             # With row_width=1 the padded/transpose path is x.unsqueeze(-1),
-             # and each state boundary is a one-column shift; conv and SiLU stay native.
-@@ -1440,7 +1520,13 @@
-             attn_tp_chunks = list(hidden_states.tensor_split(attn_tp_size))
-             hidden_states = attn_tp_chunks[get_parallel().attn_tp_rank].contiguous()
- 
--        use_reduce_scatterv = use_dp_moe_gather and should_use_dp_reduce_scatterv()
-+        # The shared reduce-before-gate branch already returns both complete TP
-+        # sums. Only scatter copies to attention-DP ranks; never sum them again.
-+        use_reduce_scatterv = (
-+            use_dp_moe_gather
-+            and should_use_dp_reduce_scatterv()
-+            and not self.mlp.reduce_shared_before_gate
-+        )
-         with get_forward().scoped(mlp_reduce_scatter=use_reduce_scatterv):
-             hidden_states = self.mlp(hidden_states, forward_batch)
- 
-@@ -1626,7 +1712,10 @@
-             if attn_output.is_cuda:
-                 # The strided 3D gate view feeds the kernel directly, so the
-                 # gate reshape copy disappears along with the sigmoid + mul.
--                attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
-+                attn_output = fused_sigmoid_mul(
-+                    attn_output, gate, inplace=True,
-+                    round_gate=os.environ.get("RELAX_QSA_MATCH_TRAINING_OUTPUT_GATE") == "1",
-+                )
-             else:
-                 gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
-                 attn_output = attn_output * torch.sigmoid(gate)
-@@ -2006,11 +2095,15 @@
-                 local_start = ov_start - tp_start
-                 src_start = ov_start - row_start
-                 n_rows = ov_end - ov_start
--                emb.weight.data[local_start : local_start + n_rows].copy_(
--                    loaded_weight[src_start : src_start + n_rows].to(
--                        device=emb.weight.device, dtype=emb.weight.dtype
--                    )
--                )
-+                target = emb.weight.data[local_start : local_start + n_rows]
-+                source = loaded_weight[src_start : src_start + n_rows]
-+                if target.device.type == "cpu" and source.dtype == target.dtype:
-+                    # Copy directly into the host table, avoiding a pageable
-+                    # D2H temporary and a second CPU copy. Keep this blocking:
-+                    # the sender may release its IPC buffer after this call.
-+                    target.copy_(source)
-+                else:
-+                    target.copy_(source.to(device=target.device, dtype=target.dtype))
- 
-         def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
-             if ".ngram_embedding.shard_" not in name:
-@@ -2280,11 +2373,30 @@
-                 f"{skipped_visual_count} visual weights"
-             )
- 
-+        self._finalize_fused_in_proj()
-+        return loaded_params
-+
-+    def post_load_weights(self) -> None:
-+        # Dummy initialization randomizes floating-point state_dict buffers too.
-+        # The BF16 PLE table exported by training is already dequantized and has
-+        # no scale to reload, so preserve the constructor's identity scale.
-+        # Other loaders may have loaded a genuine non-unit FP8 checkpoint scale.
-+        if get_model().load_format == "dummy":
-+            for module in self.modules():
-+                if isinstance(module, Qwen4ExpNGramEmbedding):
-+                    module.ngram_embedding.weight_scale.fill_(1)
-+        for module in self.modules():
-+            if isinstance(module, GatedResidual):
-+                module.finalize_mix_weights()
-+        self._finalize_fused_in_proj()
-+
-+    def _finalize_fused_in_proj(self) -> None:
-+        # Dummy and other loaders that bypass load_weights invoke this hook too.
-+        # Establish the fused projection storage before CUDA graph capture and
-+        # memory-saver enrollment; later reloads must update the same storage.
-         for module in self.modules():
-             if isinstance(module, Qwen3_5GatedDeltaNet):
-                 module.finalize_fused_in_proj()
--
--        return loaded_params
- 
-     def precompile_kernels_after_loading(self) -> None:
-         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
 diff --git a/python/sglang/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py b/python/sglang/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py
 --- a/python/sglang/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py
 +++ b/python/sglang/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py
@@ -15543,3 +15078,2745 @@ diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disa
                  )
                  self._clean_hicache_prefetch_resources(decode_req)
                  self.scheduler.output_streamer.stream_output(
+diff --git a/python/sglang/srt/layers/moe/moe_runner/triton_utils/mcore_weighted_activation.py b/python/sglang/srt/layers/moe/moe_runner/triton_utils/mcore_weighted_activation.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/layers/moe/moe_runner/triton_utils/mcore_weighted_activation.py
+@@ -0,0 +1,91 @@
++"""Opt-in BF16 routed SwiGLU weighting before FC2.
++
++The two compiled expressions preserve MCore's unclamped, bias-free forward
++math without importing Megatron into the inference process. This path leaves
++the FC1/FC2 kernels and the existing local/global combine implementations alone.
++"""
++
++import os
++from typing import Any, Mapping
++
++import torch
++import torch.nn.functional as F
++
++
++@torch.compile
++def _swiglu(y):
++    y_1, y_2 = torch.chunk(y, 2, -1)
++    return F.silu(y_1) * y_2
++
++
++@torch.compile
++def _weighted_swiglu(y, weights):
++    dtype = y.dtype
++    res = _swiglu(y) * weights
++    return res.to(dtype)
++
++
++def _require(ok: bool, message: str) -> None:
++    if not ok:
++        raise RuntimeError("MCore weighted activation: " + message)
++
++
++def guard_sequence(a: Mapping[str, Any]) -> bool:
++    value = os.environ.get("RELAX_MOE_MCORE_WEIGHTED_ACTIVATION", "0")
++    _require(value in ("0", "1"), "opt-in must be 0 or 1")
++    if value == "0":
++        return False
++    h, w1, w2, p, ids = (
++        a[k] for k in ("hidden_states", "w1", "w2", "topk_weights", "topk_ids")
++    )
++    _require(
++        os.environ.get("RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT", "0") == "0"
++        and os.environ.get("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT", "0") == "0",
++        "legacy routed/shared expert modes must be disabled",
++    )
++    _require(h.dtype == w1.dtype == w2.dtype == torch.bfloat16, "BF16 hidden and weights only")
++    _require(p.dtype == torch.float32, "FP32 probabilities required without conversion")
++    _require(h.ndim == 2 and w1.ndim == 3 and w2.ndim == 3, "routed GEMM layouts")
++    _require(ids.ndim == 2 and p.shape == ids.shape and p.shape[0] == h.shape[0], "token x slot probabilities")
++    _require(p.is_contiguous() and ids.is_contiguous(), "contiguous token-major topk")
++    _require(a["activation"] == "silu" and a["is_gated"], "plain gated SiLU only")
++    _require(not a["apply_router_weight_on_input"] and not a["no_combine"], "pre-FC1/no-combine unsupported")
++    _require(not a["down_moe_use_tma"], "sorted/padded down-TMA layout unsupported")
++    _require(not a["fuse_swiglu_interleaved"], "fused FC1 SwiGLU unsupported")
++    _require(not a["use_fused_moe_sum_all_reduce"] and not a["match_training_reduction"], "alternate combine unsupported")
++    _require(a["hooks"] is None, "LoRA hooks unsupported")
++    for key in ("use_fp8_w8a8", "use_int8_w8a8", "use_int8_w8a16", "use_int4_w4a16", "per_channel_quant"):
++        _require(not a[key], "quantized path unsupported: " + key)
++    for key in (
++        "b1", "b2", "w1_scale", "w2_scale", "w1_zp", "w2_zp", "a1_scale", "a2_scale",
++        "block_shape", "a1_q", "gemm1_alpha", "gemm1_limit", "swiglu_limit",
++    ):
++        _require(a[key] is None, "bias/quantization/activation modifier unsupported: " + key)
++    _require(
++        w1.shape[1] % 2 == 0 and w2.shape[2] == w1.shape[1] // 2 and w1.shape[0] == w2.shape[0],
++        "gate/up half layout",
++    )
++    return True
++
++
++def apply_weighted_activation(
++    cache1: torch.Tensor, cache2: torch.Tensor, probabilities: torch.Tensor,
++    num_tokens: int, topk: int, width: int,
++) -> None:
++    _require(cache1.dtype == cache2.dtype == torch.bfloat16, "cache dtype")
++    _require(cache1.is_contiguous() and cache2.is_contiguous(), "cache contiguity")
++    _require(
++        tuple(cache1.shape) == (num_tokens * topk, width)
++        and tuple(cache2.shape) == (num_tokens * topk, width // 2),
++        "unsorted route-major cache shape",
++    )
++    _require(
++        probabilities.dtype == torch.float32
++        and tuple(probabilities.shape) == (num_tokens, topk)
++        and probabilities.is_contiguous(),
++        "route probability layout",
++    )
++    # Original SG cache row = token * topk + slot; FC2 still zeroes nonlocal rows.
++    output = _weighted_swiglu(cache1, probabilities.view(-1, 1))
++    _require(output.dtype == torch.bfloat16 and output.shape == cache2.shape, "weighted activation BF16 shape")
++    cache2.copy_(output)
+diff --git a/python/sglang/kernels/ops/attention/fla/chunk.py b/python/sglang/kernels/ops/attention/fla/chunk.py
+old mode 100664
+new mode 100644
+--- a/python/sglang/kernels/ops/attention/fla/chunk.py
++++ b/python/sglang/kernels/ops/attention/fla/chunk.py
+@@ -2,6 +2,7 @@
+ # -*- coding: utf-8 -*-
+ # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+ 
++import os
+ from typing import Optional
+ 
+ import torch
+@@ -212,6 +213,22 @@
+             cu_seqlens=cu_seqlens
+         )
+     """
++    fullcore = os.environ.get("RELAX_GDN_PREFILL_FULLCORE", "0")
++    beta_bf16 = os.environ.get("RELAX_GDN_PREFILL_BETA_BF16", "0")
++    if fullcore not in ("0", "1") or beta_bf16 not in ("0", "1"):
++        raise RuntimeError("GDN prefill flags must be 0 or 1")
++    if fullcore == "1":
++        if beta_bf16 != "1":
++            raise RuntimeError("Fullcore prefill requires BF16 beta carrier")
++        from .relax_fullcore.chunk import chunk_gated_delta_rule as fullcore_prefill
++
++        return fullcore_prefill(
++            q=q, k=k, v=v, g=g, beta=beta, scale=scale,
++            initial_state=initial_state, initial_state_indices=initial_state_indices,
++            cu_seqlens=cu_seqlens, head_first=head_first,
++            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
++            inplace_update=inplace_update,
++        )
+     assert q.dtype == k.dtype == v.dtype
+     assert q.dtype != torch.float32, (
+         "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16."
+@@ -251,6 +268,10 @@
+             )
+     if scale is None:
+         scale = k.shape[-1] ** -0.5
++    if beta_bf16 == "1":
++        if q.dtype != torch.bfloat16 or beta.dtype not in (torch.float32, torch.bfloat16):
++            raise RuntimeError("BF16 beta carrier requires BF16 QKV and FP32/BF16 beta")
++        beta = beta.to(torch.bfloat16)
+     o, h = ChunkGatedDeltaRuleFunction.apply(
+         q,
+         k,
+diff --git a/python/sglang/kernels/ops/attention/fla/fused_gdn_gating.py b/python/sglang/kernels/ops/attention/fla/fused_gdn_gating.py
+old mode 100664
+new mode 100644
+--- a/python/sglang/kernels/ops/attention/fla/fused_gdn_gating.py
++++ b/python/sglang/kernels/ops/attention/fla/fused_gdn_gating.py
+@@ -1,8 +1,10 @@
++import os
+ from typing import Tuple
+ 
+ import torch
+ import triton
+ import triton.language as tl
++from triton.language.extra.cuda import libdevice
+ 
+ 
+ # g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+@@ -22,6 +24,8 @@
+     beta: tl.constexpr,
+     threshold: tl.constexpr,
+     BLK_HEADS: tl.constexpr,
++    GDN_BF16_EXP: tl.constexpr,
++    STABLE_LOG1P: tl.constexpr,
+ ):
+     i_b, i_s, i_d = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+     head_off = i_d * BLK_HEADS + tl.arange(0, BLK_HEADS)
+@@ -32,10 +36,20 @@
+     blk_b = tl.load(b + i_b * stride_b + head_off, mask=mask)
+     blk_bias = tl.load(dt_bias + head_off, mask=mask)
+     x = blk_a.to(tl.float32) + blk_bias.to(tl.float32)
+-    softplus_x = tl.where(
+-        beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
+-    )
+-    blk_g = -tl.exp(blk_A_log.to(tl.float32)) * softplus_x
++    if STABLE_LOG1P:
++        softplus_x = tl.where(
++            beta * x <= threshold, (1 / beta) * libdevice.log1p(tl.exp(beta * x)), x
++        )
++    else:
++        softplus_x = tl.where(
++            beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
++        )
++    if GDN_BF16_EXP:
++        a_exp = tl.exp(blk_A_log.to(a.dtype.element_ty).to(tl.float32))
++        a_exp = a_exp.to(a.dtype.element_ty).to(tl.float32)
++    else:
++        a_exp = tl.exp(blk_A_log.to(tl.float32))
++    blk_g = -a_exp * softplus_x
+     tl.store(g + off, blk_g.to(g.dtype.element_ty), mask=mask)
+     blk_beta_output = tl.sigmoid(blk_b.to(tl.float32))
+     tl.store(beta_output + off, blk_beta_output.to(b.dtype.element_ty), mask=mask)
+@@ -70,6 +84,8 @@
+         beta,
+         threshold,
+         8,
++        GDN_BF16_EXP=(os.environ.get("RELAX_QWEN38_GDN_BF16_EXP", "0") == "1" and a.dtype == torch.bfloat16),
++        STABLE_LOG1P=(os.environ.get("RELAX_GDN_STABLE_SOFTPLUS", "0") == "1" and a.dtype == torch.bfloat16),
+         num_warps=1,
+     )
+     return g, beta_output
+diff --git a/python/sglang/kernels/ops/attention/fla/fused_recurrent.py b/python/sglang/kernels/ops/attention/fla/fused_recurrent.py
+old mode 100664
+new mode 100644
+--- a/python/sglang/kernels/ops/attention/fla/fused_recurrent.py
++++ b/python/sglang/kernels/ops/attention/fla/fused_recurrent.py
+@@ -2,11 +2,13 @@
+ # -*- coding: utf-8 -*-
+ # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+ 
++import os
+ from typing import Optional, Tuple
+ 
+ import torch
+ import triton
+ import triton.language as tl
++from triton.language.extra.cuda import libdevice
+ 
+ from sglang.kernels.ops.attention.fla.op import exp
+ from sglang.kernels.ops.attention.fla.utils import input_guard
+@@ -209,6 +211,9 @@
+     BV: tl.constexpr,
+     SOFTPLUS_THRESHOLD: tl.constexpr,
+     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
++    ROUND_QK_TO_INPUT_DTYPE: tl.constexpr,
++    GDN_BF16_EXP: tl.constexpr,
++    STABLE_LOG1P: tl.constexpr,
+ ):
+     i_v, i_nh = tl.program_id(0), tl.program_id(1)
+     i_n, i_hv = i_nh // HV, i_nh % HV
+@@ -243,6 +248,10 @@
+     if USE_QK_L2NORM_IN_KERNEL:
+         b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
+         b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
++        if ROUND_QK_TO_INPUT_DTYPE:
++            # FLA training/prefill materializes normalized Q/K in the input dtype.
++            b_q = b_q.to(mixed_qkv.dtype.element_ty).to(tl.float32)
++            b_k = b_k.to(mixed_qkv.dtype.element_ty).to(tl.float32)
+     b_q = b_q * scale
+ 
+     a_val = tl.load(a + i_n * stride_a_tok + i_hv).to(tl.float32)
+@@ -250,8 +259,16 @@
+     A_log_val = tl.load(A_log + i_hv).to(tl.float32)
+     dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
+     x = a_val + dt_bias_val
+-    softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
+-    g_val = -tl.exp(A_log_val) * softplus_x
++    if STABLE_LOG1P:
++        softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, libdevice.log1p(tl.exp(x)), x)
++    else:
++        softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
++    if GDN_BF16_EXP:
++        a_exp = tl.exp(A_log_val.to(a.dtype.element_ty).to(tl.float32))
++        a_exp = a_exp.to(a.dtype.element_ty).to(tl.float32)
++    else:
++        a_exp = tl.exp(A_log_val)
++    g_val = -a_exp * softplus_x
+     beta_val = tl.sigmoid(b_val).to(b.dtype.element_ty).to(tl.float32)
+ 
+     b_h *= exp(g_val)
+@@ -396,7 +413,10 @@
+         BK=BK,
+         BV=BV,
+         SOFTPLUS_THRESHOLD=20.0,
++        GDN_BF16_EXP=(os.environ.get("RELAX_QWEN38_GDN_BF16_EXP", "0") == "1" and a.dtype == torch.bfloat16),
++        STABLE_LOG1P=(os.environ.get("RELAX_GDN_STABLE_SOFTPLUS", "0") == "1" and a.dtype == torch.bfloat16),
+         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
++        ROUND_QK_TO_INPUT_DTYPE=os.environ.get("RELAX_GDN_MATCH_TRAINING_QK_NORM", "0") == "1",
+         num_warps=num_warps,
+         num_stages=num_stages,
+     )
+diff --git a/python/sglang/kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py b/python/sglang/kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py
+old mode 100664
+new mode 100644
+--- a/python/sglang/kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py
++++ b/python/sglang/kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py
+@@ -1,8 +1,10 @@
++import os
+ from typing import Optional
+ 
+ import torch
+ import triton
+ import triton.language as tl
++from triton.language.extra.cuda import libdevice
+ 
+ from sglang.kernels.jit.utils import is_arch_support_pdl
+ from sglang.srt.utils import is_gfx95_supported, is_hip
+@@ -78,6 +80,8 @@
+     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
+     IS_KDA: tl.constexpr,
++    GDN_BF16_EXP: tl.constexpr,
++    STABLE_LOG1P: tl.constexpr,
+     USE_LOWER_BOUND: tl.constexpr,
+     # Optional flags for target_verify support (default False for decode)
+     DISABLE_STATE_UPDATE: tl.constexpr = False,
+@@ -235,12 +239,24 @@
+             # Compute g = -exp(A_log) * softplus(a + dt_bias)
+             beta_x = softplus_beta * x
+             # Apply softplus with numerical stability
+-            softplus_x = tl.where(
+-                beta_x <= softplus_threshold,
+-                (1.0 / softplus_beta) * tl.log(1.0 + tl.exp(beta_x)),
+-                x,
+-            )
+-            b_g = -tl.exp(b_A_log) * softplus_x
++            if STABLE_LOG1P and not IS_KDA:
++                softplus_x = tl.where(
++                    beta_x <= softplus_threshold,
++                    (1.0 / softplus_beta) * libdevice.log1p(tl.exp(beta_x)),
++                    x,
++                )
++            else:
++                softplus_x = tl.where(
++                    beta_x <= softplus_threshold,
++                    (1.0 / softplus_beta) * tl.log(1.0 + tl.exp(beta_x)),
++                    x,
++                )
++            if GDN_BF16_EXP and not IS_KDA:
++                a_exp = tl.exp(b_A_log.to(a.dtype.element_ty).to(tl.float32))
++                a_exp = a_exp.to(a.dtype.element_ty).to(tl.float32)
++            else:
++                a_exp = tl.exp(b_A_log)
++            b_g = -a_exp * softplus_x
+ 
+         # Compute beta = sigmoid(b)
+         b_beta = 1.0 / (1.0 + tl.exp(-b_b))
+@@ -536,6 +552,13 @@
+         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+         IS_VARLEN=cu_seqlens is not None,
+         IS_KDA=is_kda,
++        GDN_BF16_EXP=(os.environ.get("RELAX_QWEN38_GDN_BF16_EXP", "0") == "1" and a.dtype == torch.bfloat16 and not is_kda),
++        STABLE_LOG1P=(
++            os.environ.get("RELAX_GDN_STABLE_SOFTPLUS", "0") == "1"
++            and a.dtype == torch.bfloat16 and not is_kda and T == 1
++            and not cache_ring and intermediate_states_buffer is None
++            and retrieve_parent_token is None
++        ),
+         USE_LOWER_BOUND=lower_bound is not None,
+         DISABLE_STATE_UPDATE=disable_state_update,
+         CACHE_INTERMEDIATE_STATES=intermediate_states_buffer is not None,
+diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/__init__.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/__init__.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/__init__.py
+@@ -0,0 +1 @@
++"""Opt-in coherent-log2 GDN prefill kernels; default SG paths stay unchanged."""
+diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk.py
+@@ -0,0 +1,281 @@
++# Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/gated_delta_rule/chunk.py
++# -*- coding: utf-8 -*-
++# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
++
++import os
++from typing import Optional
++
++import torch
++from einops import rearrange
++
++from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
++from .chunk_fwd import chunk_gated_delta_rule_fwd_intra
++from .chunk_o import chunk_fwd_o
++from sglang.kernels.ops.attention.fla.cumsum import chunk_local_cumsum
++from fla.ops.utils.index import prepare_chunk_indices
++from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
++from sglang.kernels.ops.attention.fla.utils import (
++    SUPPRESS_LEVEL,
++    autocast_custom_fwd,
++    input_guard,
++    is_intel,
++)
++
++if is_intel:
++    from sglang.srt.hardware_backend.xpu.kernels.fla.chunk_delta_h import (
++        chunk_gated_delta_rule_fwd_h,
++    )
++    from sglang.srt.hardware_backend.xpu.kernels.fla.chunk_fwd import (
++        chunk_gated_delta_rule_fwd_intra,
++    )
++
++CHUNK_SIZE = 64
++
++
++def chunk_gated_delta_rule_fwd(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    g: torch.Tensor,
++    beta: torch.Tensor,
++    scale: float,
++    initial_state: torch.Tensor,
++    initial_state_indices: torch.Tensor,
++    cu_seqlens: Optional[torch.LongTensor] = None,
++    chunk_indices: torch.LongTensor | None = None,
++    inplace_update: bool = True,
++):
++    g = chunk_local_cumsum(
++        g, chunk_size=CHUNK_SIZE, scale=1.4426950408889634, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
++    )
++
++    # fused kkt + solve_tril + recompute_w_u
++    w, u, A = chunk_gated_delta_rule_fwd_intra(
++        k=k,
++        v=v,
++        g=g,
++        beta=beta,
++        cu_seqlens=cu_seqlens,
++        chunk_indices=chunk_indices,
++    )
++
++    h, v_new = chunk_gated_delta_rule_fwd_h(
++        k=k,
++        w=w,
++        u=u,
++        g=g,
++        initial_state=initial_state,
++        initial_state_indices=initial_state_indices,
++        cu_seqlens=cu_seqlens,
++        chunk_indices=chunk_indices,
++        inplace_update=inplace_update,
++    )
++    o = chunk_fwd_o(
++        q=q,
++        k=k,
++        v=v_new,
++        h=h,
++        g=g,
++        scale=scale,
++        cu_seqlens=cu_seqlens,
++    )
++    if SUPPRESS_LEVEL < 3:
++        return g, o, A, None, h, None
++    elif SUPPRESS_LEVEL >= 3:
++        return g, o, A, w, h, v_new
++
++
++class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
++    @staticmethod
++    @input_guard
++    @autocast_custom_fwd
++    def forward(
++        ctx,
++        q: torch.Tensor,
++        k: torch.Tensor,
++        v: torch.Tensor,
++        g: torch.Tensor,
++        beta: torch.Tensor,
++        scale: float,
++        initial_state: torch.Tensor,
++        initial_state_indices: torch.Tensor,
++        cu_seqlens: Optional[torch.LongTensor] = None,
++        use_qk_l2norm_in_kernel: bool = False,
++        inplace_update: bool = True,
++    ):
++        q_orig = q
++        k_orig = k
++
++        if use_qk_l2norm_in_kernel:
++            q = l2norm_fwd(q)
++            k = l2norm_fwd(k)
++
++        chunk_indices = (
++            prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
++            if cu_seqlens is not None
++            else None
++        )
++        g, o, A, w, h, v_new = chunk_gated_delta_rule_fwd(
++            q=q,
++            k=k,
++            v=v,
++            g=g,
++            beta=beta,
++            scale=scale,
++            initial_state=initial_state,
++            initial_state_indices=initial_state_indices,
++            cu_seqlens=cu_seqlens,
++            chunk_indices=chunk_indices,
++            inplace_update=inplace_update,
++        )
++        return o.to(q.dtype), h
++
++
++@torch.compiler.disable
++def chunk_gated_delta_rule(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    g: torch.Tensor,
++    beta: torch.Tensor,
++    scale: float = None,
++    initial_state: torch.Tensor = None,
++    initial_state_indices: torch.Tensor = None,
++    cu_seqlens: Optional[torch.LongTensor] = None,
++    head_first: bool = False,
++    use_qk_l2norm_in_kernel: bool = False,
++    inplace_update: bool = True,
++):
++    r"""
++    Args:
++        q (torch.Tensor):
++            queries of shape `[B, T, H, K]` if `head_first=False` else `[B, H, T, K]`.
++        k (torch.Tensor):
++            keys of shape `[B, T, H, K]` if `head_first=False` else `[B, H, T, K]`.
++        v (torch.Tensor):
++            values of shape `[B, T, H, V]` if `head_first=False` else `[B, H, T, V]`.
++        g (torch.Tensor):
++            (forget) gating tensor (in log space!) of shape `[B, T, H]` if `head_first=False` else `[B, H, T]`.
++        beta (torch.Tensor):
++            betas of shape `[B, T, H]` if `head_first=False` else `[B, H, T]`.
++        scale (Optional[int]):
++            Scale factor for the RetNet attention scores.
++            If not provided, it will default to `1 / sqrt(K)`. Default: `None`.
++        initial_state (Optional[torch.Tensor]):
++            Initial state of shape `[N, H, V, K]` for `N` input sequences.
++            For equal-length input sequences, `N` equals the batch size `B`.
++            Default: `None`.
++        output_final_state (Optional[bool]):
++            Whether to output the final state of shape `[N, H, V, K]`. Default: `False`.
++        cu_seqlens (torch.LongTensor):
++            Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
++            consistent with the FlashAttention API.
++        head_first (Optional[bool]):
++            Whether the inputs are in the head-first format, which is not supported for variable-length inputs.
++            Default: `False`.
++        inplace_update (Optional[bool]):
++            Whether to write final states back to `initial_state`. Default: `True`.
++
++    Returns:
++        o (torch.Tensor):
++            Outputs of shape `[B, T, H, V]` if `head_first=False` else `[B, H, T, V]`.
++        final_state (torch.Tensor):
++            Final state of shape `[N, H, V, K]` if `output_final_state=True` else `None`.
++
++    Examples::
++        >>> import torch
++        >>> import torch.nn.functional as F
++        >>> from einops import rearrange
++        >>> from fla.ops.gated_delta_rule import chunk_gated_delta_rule
++        # inputs with equal lengths
++        >>> B, T, H, K, V = 4, 2048, 4, 512, 512
++        >>> q = torch.randn(B, T, H, K, dtype=torch.bfloat16, device='cuda')
++        >>> k = F.normalize(torch.randn(B, T, H, K, dtype=torch.bfloat16, device='cuda'), p=2, dim=-1)
++        >>> v = torch.randn(B, T, H, V, dtype=torch.bfloat16, device='cuda')
++        >>> beta = torch.rand(B, T, H, dtype=torch.bfloat16, device='cuda').sigmoid()
++        >>> g = F.logsigmoid(torch.rand(B, T, H, dtype=torch.bfloat16, device='cuda'))
++        >>> h0 = torch.randn(B, H, K, V, dtype=torch.bfloat16, device='cuda')
++        >>> o, ht = chunk_gated_delta_rule(
++            q, k, v, g, beta,
++            initial_state=h0,
++            output_final_state=True
++        )
++        # for variable-length inputs, the batch size `B` is expected to be 1 and `cu_seqlens` is required
++        >>> q, k, v, beta, g = map(lambda x: rearrange(x, 'b t ... -> 1 (b t) ...'), (q, k, v, beta, g))
++        # for a batch with 4 sequences, `cu_seqlens` with 5 start/end positions are expected
++        >>> cu_seqlens = q.new_tensor([0, 2048, 4096, 6144, 8192], dtype=torch.long)
++        >>> o_var, ht_var = chunk_gated_delta_rule(
++            q, k, v, g, beta,
++            initial_state=h0,
++            output_final_state=True,
++            cu_seqlens=cu_seqlens
++        )
++    """
++    assert q.dtype == k.dtype == v.dtype
++    assert q.dtype != torch.float32, (
++        "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16."
++    )
++    assert len(beta.shape) == 3, (
++        "beta must be of shape [B, T, H] if head_first=False, or [B, H, T] otherwise."
++    )
++
++    if head_first:
++        raise DeprecationWarning(
++            "head_first is deprecated and will be removed in a future version. "
++            "Please use head_first=False for now instead."
++        )
++        q, k, v, beta, g = map(
++            lambda x: rearrange(x, "b h t ... -> b t h ..."), (q, k, v, beta, g)
++        )
++    # if not head_first and q.shape[1] < q.shape[2]:
++    #     warnings.warn(
++    #         f"Input tensor shape suggests potential format mismatch: seq_len ({q.shape[1]}) < num_heads ({q.shape[2]}). "
++    #         "This may indicate the inputs were passed in head-first format [B, H, T, ...] "
++    #         "when head_first=False was specified. "
++    #         "Please verify your input tensor format matches the expected shape [B, T, H, ...]."
++    #     )
++    if cu_seqlens is not None:
++        if q.shape[0] != 1:
++            raise ValueError(
++                f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
++                f"Please flatten variable-length inputs before processing."
++            )
++        if (
++            initial_state_indices is not None
++            and initial_state_indices.shape[0] != len(cu_seqlens) - 1
++        ):
++            raise ValueError(
++                f"The number of initial states is expected to be equal to the number of input sequences, "
++                f"i.e., {len(cu_seqlens) - 1} rather than {initial_state_indices.shape[0]}."
++            )
++    if scale is None:
++        scale = k.shape[-1] ** -0.5
++    if os.environ.get("RELAX_GDN_PREFILL_BETA_BF16", "0") == "1":
++        if q.dtype != torch.bfloat16 or beta.dtype not in (torch.float32, torch.bfloat16):
++            raise RuntimeError("BF16 beta carrier requires BF16 QKV and FP32/BF16 beta")
++        beta = beta.to(torch.bfloat16)
++    if q.shape[1] == 0 and os.environ.get("RELAX_GDN_PREFILL_FULLCORE", "0") == "1":
++        # T0 avoids all recurrence/cumsum/output grids; perform the same packed
++        # state ABI validation and return native empty axes without pool writes.
++        empty_w = k.new_empty(q.shape[0], 0, v.shape[2], k.shape[-1])
++        empty_h, _ = chunk_gated_delta_rule_fwd_h(
++            k=k, w=empty_w, u=v, g=g, initial_state=initial_state,
++            initial_state_indices=initial_state_indices, cu_seqlens=cu_seqlens,
++            inplace_update=inplace_update)
++        return torch.empty_like(v), None, empty_h
++    o, h = ChunkGatedDeltaRuleFunction.apply(
++        q,
++        k,
++        v,
++        g,
++        beta,
++        scale,
++        initial_state,
++        initial_state_indices,
++        cu_seqlens,
++        use_qk_l2norm_in_kernel,
++        inplace_update,
++    )
++    if head_first:
++        o = rearrange(o, "b t h ... -> b h t ...")
++    return o, None, h
+diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_delta_h.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_delta_h.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_delta_h.py
+@@ -0,0 +1,108 @@
++"""Opt-in native FLA prefill state with the SG h/pool contract."""
++import os
++from typing import Optional
++import torch
++import triton
++import triton.language as tl
++from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h as FLA_STATE
++from .state_log2_native import chunk_gated_delta_rule_fwd_h as NATIVE_STATE
++from .state_log2_native import CHUNK_SIZE  # canonical backend ABI, original 64
++
++FLAG = 'RELAX_GDN_PREFILL_FULLCORE'
++
++
++def require(value, message):
++    if not value:
++        raise RuntimeError(message)
++
++
++def require_tensor(value, message):
++    # No new device-to-host read in the candidate's normal prefill path.
++    torch._assert_async(value, message)
++
++
++@triton.jit
++def _copyback_kernel(final_vk, pool, slots, WIDTH: tl.constexpr,
++                     SLOT_STRIDE: tl.constexpr, NSLOTS: tl.constexpr,
++                     BLOCK: tl.constexpr):
++    block, row = tl.program_id(0), tl.program_id(1)
++    slot = tl.load(slots + row).to(tl.int64)
++    offsets = block * BLOCK + tl.arange(0, BLOCK)
++    values = tl.load(final_vk + row * WIDTH + offsets, mask=offsets < WIDTH, other=0)
++    tl.store(pool + slot * SLOT_STRIDE + offsets, values,
++             mask=(offsets < WIDTH) & (slot >= 0) & (slot < NSLOTS))
++
++
++def _copyback(final_vk, pool, slots):
++    if pool.is_cuda:
++        width = final_vk.shape[1] * final_vk.shape[2] * final_vk.shape[3]
++        _copyback_kernel[(triton.cdiv(width, 256), slots.numel())](
++            final_vk, pool, slots, width, pool.stride(0), pool.shape[0], 256)
++    else:
++        # CPU contract uses actual index_copy; CUDA uses the bounded masked copy
++        # above so negative indices never read/write a reserved pool row.
++        valid = slots >= 0
++        pool.index_copy_(0, slots[valid].long(), final_vk[valid])
++
++
++def chunk_gated_delta_rule_fwd_h(
++    k: torch.Tensor, w: torch.Tensor, u: torch.Tensor,
++    g: Optional[torch.Tensor] = None, gk: Optional[torch.Tensor] = None,
++    initial_state: Optional[torch.Tensor] = None,
++    initial_state_indices: Optional[torch.Tensor] = None,
++    save_new_value: bool = True, cu_seqlens: Optional[torch.Tensor] = None,
++    chunk_indices: Optional[torch.Tensor] = None, use_exp2: bool = False,
++    inplace_update: bool = True, track_state: Optional[torch.Tensor] = None,
++    track_chunk_idx: Optional[torch.Tensor] = None,
++):
++    kwargs = dict(k=k,w=w,u=u,g=g,gk=gk,initial_state=initial_state,
++        initial_state_indices=initial_state_indices,save_new_value=save_new_value,
++        cu_seqlens=cu_seqlens,chunk_indices=chunk_indices,use_exp2=use_exp2,
++        inplace_update=inplace_update,track_state=track_state,track_chunk_idx=track_chunk_idx)
++    flag = os.environ.get(FLAG, '0')
++    if flag == '0':
++        return NATIVE_STATE(**kwargs)
++    require(flag == '1', 'Invalid fullcore prefill flag')
++    require(gk is None and not use_exp2, 'gk path is not this scalar-G prefill ABI')
++    # Actual TritonGDNKernel.extend does not forward these. Backend radix
++    # tracking consumes returned h/final pool after this function returns.
++    require(track_state is None and track_chunk_idx is None, 'Direct track buffer ABI is not implemented')
++    require(save_new_value and g is not None, 'Scalar log2 gate and v_new required')
++    require(k.ndim == 4 and k.shape[0] == 1, 'SG packed B=1 prefill ABI required')
++    _,T,Hg,K = k.shape
++    H,V = u.shape[-2:]
++    require(Hg > 0 and H % Hg == 0 and K <= 256, 'Invalid GQA/state geometry')
++    require(w.shape == (1,T,H,K) and u.shape == (1,T,H,V) and g.shape == (1,T,H), 'Packed input geometry mismatch')
++    require(k.dtype == w.dtype == u.dtype == torch.bfloat16 and g.dtype == torch.float32, 'Native BF16/F32 boundaries required')
++    require(initial_state is not None and initial_state.dtype == torch.float32, 'Complete FP32 initial pool required')
++    require(initial_state.ndim == 4 and initial_state.shape[1:] == (H,V,K), 'Native V,K pool layout')
++    require(initial_state.stride()[1:] == (V*K,K,1), 'Inner pool layout must be contiguous; envelope slot stride is supported')
++    require(initial_state_indices is not None and initial_state_indices.ndim == 1, 'Actual per-sequence slot indices required')
++    require(initial_state_indices.dtype in (torch.int32,torch.int64), 'Actual integer slots required')
++    require(cu_seqlens is not None and cu_seqlens.ndim == 1 and cu_seqlens.numel() == initial_state_indices.numel()+1, 'Actual packed cu_seqlens required')
++    require(cu_seqlens.dtype in (torch.int32,torch.int64), 'Integer packed coordinates required')
++    require_tensor(((initial_state_indices >= -1) & (initial_state_indices < initial_state.shape[0])).all(), 'Out-of-range slot')
++    require_tensor((cu_seqlens[0] == 0) & (cu_seqlens[-1] == T) & (cu_seqlens[1:] >= cu_seqlens[:-1]).all(), 'Invalid packed sequence coordinates')
++    # Real request slots are unique. Slot 0 is the backend's reserved padding
++    # row; -1 has the native zero-H0/no-copyback meaning. Do not define an
++    # arbitrary last-writer rule for duplicated live request slots.
++    sorted_slots = initial_state_indices.sort().values
++    require_tensor(((sorted_slots[1:] != sorted_slots[:-1]) | (sorted_slots[1:] <= 0)).all(), 'Duplicate live request slot')
++    if T == 0:
++        return k.new_empty(1,0,H,V,K), torch.empty_like(u)
++    slots = initial_state_indices.long()
++    valid = slots >= 0
++    selected_vk = initial_state.index_select(0, slots.clamp_min(0))
++    selected_vk = torch.where(valid[:,None,None,None], selected_vk, torch.zeros_like(selected_vk))
++    selected_kv = selected_vk.transpose(-1,-2).contiguous()
++    repeated_k = k.repeat_interleave(H//Hg,dim=2).contiguous()
++    h_kv,v_new,final_kv = FLA_STATE(k=repeated_k,w=w,u=u,g=g,gk=None,
++        initial_state=selected_kv,output_final_state=True,chunk_size=64,
++        save_new_value=True,state_v_first=False,cu_seqlens=cu_seqlens,
++        chunk_indices=chunk_indices)
++    require(h_kv.dtype == torch.bfloat16 and h_kv.shape[0] == 1 and h_kv.shape[2:] == (H,K,V), 'Native h contract changed')
++    require(v_new.dtype == u.dtype and v_new.shape == u.shape, 'Native v_new contract changed')
++    require(final_kv.dtype == torch.float32 and final_kv.shape == selected_kv.shape, 'Native full FP32 finalstate contract changed')
++    if inplace_update:
++        _copyback(final_kv.transpose(-1,-2).contiguous(),initial_state,slots)
++    return h_kv.transpose(-1,-2).contiguous(),v_new
+diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_fwd.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_fwd.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_fwd.py
+@@ -0,0 +1,424 @@
++# Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/gated_delta_rule/chunk_fwd.py
++# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
++
++import os
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
++from .op_log2 import safe_exp2 as safe_exp
++from sglang.kernels.ops.attention.fla.utils import (
++    autotune_cache_kwargs,
++    is_tf32_supported,
++)
++from .wy_fast import recompute_w_u_fwd
++
++# TF32 for the block-merge dot products (16x16 matmuls) is safe and ~2x faster on SM90.
++# The numerically sensitive forward-substitution uses scalar ops, not tl.dot.
++if is_tf32_supported:
++    _MERGE_DOT_PRECISION = tl.constexpr("tf32")
++else:
++    _MERGE_DOT_PRECISION = tl.constexpr("ieee")
++
++
++@triton.heuristics(
++    {
++        "USE_G": lambda args: args["g"] is not None,
++        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
++    }
++)
++@triton.autotune(
++    configs=[
++        triton.Config({"BK": BK}, num_warps=num_warps)
++        for BK in [32, 64]
++        for num_warps in [1, 2, 4]
++    ],
++    key=["H", "Hg", "K", "BC"],
++    **autotune_cache_kwargs,
++)
++@triton.jit(do_not_specialize=["T"])
++def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
++    k,
++    g,
++    beta,
++    A,
++    cu_seqlens,
++    chunk_indices,
++    T,
++    H: tl.constexpr,
++    Hg: tl.constexpr,
++    K: tl.constexpr,
++    BT: tl.constexpr,
++    BC: tl.constexpr,
++    MATCH_TRAINING_SOLVE: tl.constexpr,
++    BK: tl.constexpr,
++    USE_G: tl.constexpr,
++    IS_VARLEN: tl.constexpr,
++):
++    """
++    Fused kernel: compute beta * K @ K^T (lower triangular) + solve_tril (I+A)^{-1} in one pass.
++
++    This kernel fuses chunk_scaled_dot_kkt_fwd and solve_tril into a single kernel,
++    avoiding the HBM round-trip for the intermediate A matrix.
++
++    Steps:
++    1. Compute all 10 lower-triangular [BC, BC] blocks of beta * K @ K^T in registers
++    2. Apply gate and beta scaling
++    3. Forward substitution on diagonal blocks
++    4. Block merge to get full (I+A)^{-1}
++    5. Write result to A (output)
++    """
++    i_t, i_bh = tl.program_id(0), tl.program_id(1)
++    i_b, i_h = i_bh // H, i_bh % H
++
++    if IS_VARLEN:
++        i_n, i_t = (
++            tl.load(chunk_indices + i_t * 2).to(tl.int32),
++            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
++        )
++        bos, eos = (
++            tl.load(cu_seqlens + i_n).to(tl.int32),
++            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
++        )
++        T = eos - bos
++    else:
++        bos, eos = i_b * T, i_b * T + T
++
++    if i_t * BT >= T:
++        return
++
++    i_tc0 = i_t * BT
++    i_tc1 = i_t * BT + BC
++    i_tc2 = i_t * BT + 2 * BC
++    i_tc3 = i_t * BT + 3 * BC
++
++    k += (bos * Hg + i_h // (H // Hg)) * K
++    A += (bos * H + i_h) * BT
++
++    o_i = tl.arange(0, BC)
++    m_tc0 = (i_tc0 + o_i) < T
++    m_tc1 = (i_tc1 + o_i) < T
++    m_tc2 = (i_tc2 + o_i) < T
++    m_tc3 = (i_tc3 + o_i) < T
++
++    # load beta for each sub-chunk
++    p_b0 = tl.make_block_ptr(beta + bos * H + i_h, (T,), (H,), (i_tc0,), (BC,), (0,))
++    p_b1 = tl.make_block_ptr(beta + bos * H + i_h, (T,), (H,), (i_tc1,), (BC,), (0,))
++    p_b2 = tl.make_block_ptr(beta + bos * H + i_h, (T,), (H,), (i_tc2,), (BC,), (0,))
++    p_b3 = tl.make_block_ptr(beta + bos * H + i_h, (T,), (H,), (i_tc3,), (BC,), (0,))
++    b_b0 = tl.load(p_b0, boundary_check=(0,)).to(tl.float32)
++    b_b1 = tl.load(p_b1, boundary_check=(0,)).to(tl.float32)
++    b_b2 = tl.load(p_b2, boundary_check=(0,)).to(tl.float32)
++    b_b3 = tl.load(p_b3, boundary_check=(0,)).to(tl.float32)
++
++    # load gate if used
++    if USE_G:
++        p_g0 = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_tc0,), (BC,), (0,))
++        p_g1 = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_tc1,), (BC,), (0,))
++        p_g2 = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_tc2,), (BC,), (0,))
++        p_g3 = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_tc3,), (BC,), (0,))
++
++        b_g0 = tl.load(p_g0, boundary_check=(0,)).to(tl.float32)
++        b_g1 = tl.load(p_g1, boundary_check=(0,)).to(tl.float32)
++        b_g2 = tl.load(p_g2, boundary_check=(0,)).to(tl.float32)
++        b_g3 = tl.load(p_g3, boundary_check=(0,)).to(tl.float32)
++
++    ############################################################################
++    # Step 1: compute all 10 lower-triangular [BC, BC] blocks of K @ K^T
++    ############################################################################
++
++    # 4 diagonal blocks
++    b_A00 = tl.zeros([BC, BC], dtype=tl.float32)
++    b_A11 = tl.zeros([BC, BC], dtype=tl.float32)
++    b_A22 = tl.zeros([BC, BC], dtype=tl.float32)
++    b_A33 = tl.zeros([BC, BC], dtype=tl.float32)
++
++    # 6 off-diagonal blocks
++    b_A10 = tl.zeros([BC, BC], dtype=tl.float32)
++    b_A20 = tl.zeros([BC, BC], dtype=tl.float32)
++    b_A21 = tl.zeros([BC, BC], dtype=tl.float32)
++    b_A30 = tl.zeros([BC, BC], dtype=tl.float32)
++    b_A31 = tl.zeros([BC, BC], dtype=tl.float32)
++    b_A32 = tl.zeros([BC, BC], dtype=tl.float32)
++
++    for i_k in range(tl.cdiv(K, BK)):
++        p_k0 = tl.make_block_ptr(
++            k, (T, K), (Hg * K, 1), (i_tc0, i_k * BK), (BC, BK), (1, 0)
++        )
++        b_k0 = tl.load(p_k0, boundary_check=(0, 1))
++        # diagonal block 0
++        b_A00 += tl.dot(b_k0, tl.trans(b_k0))
++
++        if i_tc1 < T:
++            p_k1 = tl.make_block_ptr(
++                k, (T, K), (Hg * K, 1), (i_tc1, i_k * BK), (BC, BK), (1, 0)
++            )
++            b_k1 = tl.load(p_k1, boundary_check=(0, 1))
++            # diagonal block 1
++            b_A11 += tl.dot(b_k1, tl.trans(b_k1))
++            # off-diagonal (1,0)
++            b_A10 += tl.dot(b_k1, tl.trans(b_k0))
++
++            if i_tc2 < T:
++                p_k2 = tl.make_block_ptr(
++                    k, (T, K), (Hg * K, 1), (i_tc2, i_k * BK), (BC, BK), (1, 0)
++                )
++                b_k2 = tl.load(p_k2, boundary_check=(0, 1))
++                # diagonal block 2
++                b_A22 += tl.dot(b_k2, tl.trans(b_k2))
++                # off-diagonal (2,0), (2,1)
++                b_A20 += tl.dot(b_k2, tl.trans(b_k0))
++                b_A21 += tl.dot(b_k2, tl.trans(b_k1))
++
++                if i_tc3 < T:
++                    p_k3 = tl.make_block_ptr(
++                        k, (T, K), (Hg * K, 1), (i_tc3, i_k * BK), (BC, BK), (1, 0)
++                    )
++                    b_k3 = tl.load(p_k3, boundary_check=(0, 1))
++                    # diagonal block 3
++                    b_A33 += tl.dot(b_k3, tl.trans(b_k3))
++                    # off-diagonal (3,0), (3,1), (3,2)
++                    b_A30 += tl.dot(b_k3, tl.trans(b_k0))
++                    b_A31 += tl.dot(b_k3, tl.trans(b_k1))
++                    b_A32 += tl.dot(b_k3, tl.trans(b_k2))
++
++    ############################################################################
++    # Step 2: apply gate and beta scaling
++    ############################################################################
++
++    if USE_G:
++        # diagonal blocks: g_diff = g_i - g_j within sub-chunk
++        b_A00 *= safe_exp(b_g0[:, None] - b_g0[None, :])
++        b_A11 *= safe_exp(b_g1[:, None] - b_g1[None, :])
++        b_A22 *= safe_exp(b_g2[:, None] - b_g2[None, :])
++        b_A33 *= safe_exp(b_g3[:, None] - b_g3[None, :])
++
++        # off-diagonal blocks: g_diff = g_row - g_col (cross sub-chunk)
++        b_A10 *= safe_exp(b_g1[:, None] - b_g0[None, :])
++        b_A20 *= safe_exp(b_g2[:, None] - b_g0[None, :])
++        b_A21 *= safe_exp(b_g2[:, None] - b_g1[None, :])
++        b_A30 *= safe_exp(b_g3[:, None] - b_g0[None, :])
++        b_A31 *= safe_exp(b_g3[:, None] - b_g1[None, :])
++        b_A32 *= safe_exp(b_g3[:, None] - b_g2[None, :])
++
++    # apply beta to row dimension and mask
++    m_d = o_i[:, None] > o_i[None, :]
++    m_I = o_i[:, None] == o_i[None, :]
++
++    # diagonal blocks: strictly lower triangular within sub-chunk, scaled by beta
++    b_A00 = (
++        tl.where(m_d & (m_tc0[:, None] & m_tc0[None, :]), b_A00, 0.0) * b_b0[:, None]
++    )
++    b_A11 = (
++        tl.where(m_d & (m_tc1[:, None] & m_tc1[None, :]), b_A11, 0.0) * b_b1[:, None]
++    )
++    b_A22 = (
++        tl.where(m_d & (m_tc2[:, None] & m_tc2[None, :]), b_A22, 0.0) * b_b2[:, None]
++    )
++    b_A33 = (
++        tl.where(m_d & (m_tc3[:, None] & m_tc3[None, :]), b_A33, 0.0) * b_b3[:, None]
++    )
++
++    # off-diagonal blocks: full block, scaled by beta
++    b_A10 = b_A10 * b_b1[:, None]
++    b_A20 = b_A20 * b_b2[:, None]
++    b_A21 = b_A21 * b_b2[:, None]
++    b_A30 = b_A30 * b_b3[:, None]
++    b_A31 = b_A31 * b_b3[:, None]
++    b_A32 = b_A32 * b_b3[:, None]
++
++    ############################################################################
++    # Step 3: forward substitution on diagonal blocks -> (I + A_diag)^{-1}
++    #
++    # Same algorithm as solve_tril, but rows are extracted from in-register
++    # [BC, BC] tensor via tl.sum(tl.where(mask, tensor, 0), 0) instead of
++    # tl.load from HBM.
++    ############################################################################
++
++    b_Ai00 = -b_A00
++    b_Ai11 = -b_A11
++    b_Ai22 = -b_A22
++    b_Ai33 = -b_A33
++
++    for i in range(2, min(BC, T - i_tc0)):
++        b_a00 = tl.sum(tl.where((o_i == i)[:, None], -b_A00, 0.0), 0)
++        b_a00 = tl.where(o_i < i, b_a00, 0.0)
++        b_a00 = b_a00 + tl.sum(b_a00[:, None] * b_Ai00, 0)
++        b_Ai00 = tl.where((o_i == i)[:, None], b_a00, b_Ai00)
++    for i in range(2, min(BC, T - i_tc1)):
++        b_a11 = tl.sum(tl.where((o_i == i)[:, None], -b_A11, 0.0), 0)
++        b_a11 = tl.where(o_i < i, b_a11, 0.0)
++        b_a11 = b_a11 + tl.sum(b_a11[:, None] * b_Ai11, 0)
++        b_Ai11 = tl.where((o_i == i)[:, None], b_a11, b_Ai11)
++    for i in range(2, min(BC, T - i_tc2)):
++        b_a22 = tl.sum(tl.where((o_i == i)[:, None], -b_A22, 0.0), 0)
++        b_a22 = tl.where(o_i < i, b_a22, 0.0)
++        b_a22 = b_a22 + tl.sum(b_a22[:, None] * b_Ai22, 0)
++        b_Ai22 = tl.where((o_i == i)[:, None], b_a22, b_Ai22)
++    for i in range(2, min(BC, T - i_tc3)):
++        b_a33 = tl.sum(tl.where((o_i == i)[:, None], -b_A33, 0.0), 0)
++        b_a33 = tl.where(o_i < i, b_a33, 0.0)
++        b_a33 = b_a33 + tl.sum(b_a33[:, None] * b_Ai33, 0)
++        b_Ai33 = tl.where((o_i == i)[:, None], b_a33, b_Ai33)
++
++    b_Ai00 += m_I
++    b_Ai11 += m_I
++    b_Ai22 += m_I
++    b_Ai33 += m_I
++
++    ############################################################################
++    # Step 4: block merge -> full (I + A)^{-1}
++    ############################################################################
++
++    # Native FLA defaults to IEEE in its triangular solve block merge.
++    merge_precision: tl.constexpr = "ieee" if MATCH_TRAINING_SOLVE else _MERGE_DOT_PRECISION
++    b_Ai10 = -tl.dot(
++        tl.dot(b_Ai11, b_A10, input_precision=merge_precision),
++        b_Ai00,
++        input_precision=merge_precision,
++    )
++    b_Ai21 = -tl.dot(
++        tl.dot(b_Ai22, b_A21, input_precision=merge_precision),
++        b_Ai11,
++        input_precision=merge_precision,
++    )
++    b_Ai32 = -tl.dot(
++        tl.dot(b_Ai33, b_A32, input_precision=merge_precision),
++        b_Ai22,
++        input_precision=merge_precision,
++    )
++
++    b_Ai20 = -tl.dot(
++        b_Ai22,
++        tl.dot(b_A20, b_Ai00, input_precision=merge_precision)
++        + tl.dot(b_A21, b_Ai10, input_precision=merge_precision),
++        input_precision=merge_precision,
++    )
++    b_Ai31 = -tl.dot(
++        b_Ai33,
++        tl.dot(b_A31, b_Ai11, input_precision=merge_precision)
++        + tl.dot(b_A32, b_Ai21, input_precision=merge_precision),
++        input_precision=merge_precision,
++    )
++    b_Ai30 = -tl.dot(
++        b_Ai33,
++        tl.dot(b_A30, b_Ai00, input_precision=merge_precision)
++        + tl.dot(b_A31, b_Ai10, input_precision=merge_precision)
++        + tl.dot(b_A32, b_Ai20, input_precision=merge_precision),
++        input_precision=merge_precision,
++    )
++
++    ############################################################################
++    # Step 5: store full (I + A)^{-1} to output A
++    ############################################################################
++
++    p_A00 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc0, 0), (BC, BC), (1, 0))
++    p_A10 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc1, 0), (BC, BC), (1, 0))
++    p_A11 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc1, BC), (BC, BC), (1, 0))
++    p_A20 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc2, 0), (BC, BC), (1, 0))
++    p_A21 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc2, BC), (BC, BC), (1, 0))
++    p_A22 = tl.make_block_ptr(
++        A, (T, BT), (H * BT, 1), (i_tc2, 2 * BC), (BC, BC), (1, 0)
++    )
++    p_A30 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc3, 0), (BC, BC), (1, 0))
++    p_A31 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc3, BC), (BC, BC), (1, 0))
++    p_A32 = tl.make_block_ptr(
++        A, (T, BT), (H * BT, 1), (i_tc3, 2 * BC), (BC, BC), (1, 0)
++    )
++    p_A33 = tl.make_block_ptr(
++        A, (T, BT), (H * BT, 1), (i_tc3, 3 * BC), (BC, BC), (1, 0)
++    )
++
++    tl.store(p_A00, b_Ai00.to(A.dtype.element_ty), boundary_check=(0, 1))
++    tl.store(p_A10, b_Ai10.to(A.dtype.element_ty), boundary_check=(0, 1))
++    tl.store(p_A11, b_Ai11.to(A.dtype.element_ty), boundary_check=(0, 1))
++    tl.store(p_A20, b_Ai20.to(A.dtype.element_ty), boundary_check=(0, 1))
++    tl.store(p_A21, b_Ai21.to(A.dtype.element_ty), boundary_check=(0, 1))
++    tl.store(p_A22, b_Ai22.to(A.dtype.element_ty), boundary_check=(0, 1))
++    tl.store(p_A30, b_Ai30.to(A.dtype.element_ty), boundary_check=(0, 1))
++    tl.store(p_A31, b_Ai31.to(A.dtype.element_ty), boundary_check=(0, 1))
++    tl.store(p_A32, b_Ai32.to(A.dtype.element_ty), boundary_check=(0, 1))
++    tl.store(p_A33, b_Ai33.to(A.dtype.element_ty), boundary_check=(0, 1))
++
++
++def chunk_gated_delta_rule_fwd_intra(
++    k: torch.Tensor,
++    v: torch.Tensor,
++    g: torch.Tensor | None = None,
++    beta: torch.Tensor | None = None,
++    cu_seqlens: torch.LongTensor | None = None,
++    chunk_size: int = 64,
++    chunk_indices: torch.LongTensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    r"""
++    GDN intra-chunk forward: fused kkt + solve_tril + recompute_w_u.
++
++    Equivalent to:
++        A = chunk_scaled_dot_kkt_fwd(k, g, beta, ...)       # kernel 1
++        A = solve_tril(A, ...)                                # kernel 2
++        w, u = recompute_w_u_fwd(k, v, beta, A, g, ...)      # kernel 3
++
++    Fuses kernels 1+2 into a single kernel, reducing from 3 to 2 kernel launches
++    and eliminating the HBM round-trip for the intermediate A matrix.
++
++    Args:
++        k (torch.Tensor):
++            The key tensor of shape `[B, T, H, K]`.
++        v (torch.Tensor):
++            The value tensor of shape `[B, T, H, V]`.
++        g (torch.Tensor):
++            The cumulative sum of the gate tensor of shape `[B, T, H]`. Default: `None`.
++        beta (torch.Tensor):
++            The beta tensor of shape `[B, T, H]`.
++        cu_seqlens (torch.LongTensor):
++            The cumulative sequence lengths. Default: `None`.
++        chunk_size (int):
++            The chunk size. Default: 64.
++        chunk_indices (torch.LongTensor):
++            Precomputed chunk indices. Default: `None`.
++
++    Returns:
++        w (torch.Tensor): shape `[B, T, H, K]`
++        u (torch.Tensor): shape `[B, T, H, V]`
++        A (torch.Tensor): shape `[B, T, H, BT]`, the solved (I+A)^{-1} matrix
++    """
++    B, T, Hg, K = k.shape
++    H = beta.shape[-1]
++    BT = chunk_size
++    BC = 16
++
++    if chunk_indices is None and cu_seqlens is not None:
++        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
++    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
++
++    # Step 1: fused kkt + solve_tril
++    A = torch.zeros(B, T, H, BT, device=k.device, dtype=k.dtype)
++    chunk_gated_delta_rule_fwd_kkt_solve_kernel[(NT, B * H)](
++        k=k,
++        g=g,
++        beta=beta,
++        A=A,
++        cu_seqlens=cu_seqlens,
++        chunk_indices=chunk_indices,
++        T=T,
++        H=H,
++        Hg=Hg,
++        K=K,
++        BT=BT,
++        BC=BC,
++        MATCH_TRAINING_SOLVE=os.environ.get("RELAX_GDN_MATCH_TRAINING_SOLVE") == "1",
++    )
++
++    # Step 2: recompute_w_u
++    w, u = recompute_w_u_fwd(
++        k=k,
++        v=v,
++        beta=beta,
++        A=A,
++        g_cumsum=g,
++        cu_seqlens=cu_seqlens,
++        chunk_indices=chunk_indices,
++    )
++    return w, u, A
+diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_o.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_o.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/chunk_o.py
+@@ -0,0 +1,177 @@
++# Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/common/chunk_o.py
++# -*- coding: utf-8 -*-
++# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
++
++from typing import Optional
++
++import torch
++import triton
++import triton.language as tl
++
++from fla.ops.utils.index import prepare_chunk_indices
++from sglang.kernels.ops.attention.fla.op import exp2 as exp
++from .op_log2 import safe_exp2 as safe_exp
++from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_hopper
++
++BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
++NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
++
++
++# @triton.autotune(
++#     configs=[
++#         triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
++#         for BK in BKV_LIST
++#         for BV in BKV_LIST
++#         for num_warps in NUM_WARPS
++#         for num_stages in [2, 3, 4]
++#     ],
++#     key=["H", "K", "V", "BT"],
++# )
++@triton.jit(do_not_specialize=["T"])
++def chunk_fwd_kernel_o(
++    q,
++    k,
++    v,
++    h,
++    g,
++    o,
++    cu_seqlens,
++    chunk_indices,
++    scale,
++    T,
++    H: tl.constexpr,
++    Hg: tl.constexpr,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BT: tl.constexpr,
++    BK: tl.constexpr,
++    BV: tl.constexpr,
++    USE_G: tl.constexpr,
++    IS_VARLEN: tl.constexpr,
++):
++    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++    i_b, i_h = i_bh // H, i_bh % H
++
++    if IS_VARLEN:
++        i_tg = i_t
++        i_n, i_t = (
++            tl.load(chunk_indices + i_t * 2).to(tl.int32),
++            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
++        )
++        bos, eos = (
++            tl.load(cu_seqlens + i_n).to(tl.int32),
++            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
++        )
++        T = eos - bos
++        NT = tl.cdiv(T, BT)
++    else:
++        NT = tl.cdiv(T, BT)
++        i_tg = i_b * NT + i_t
++        bos, eos = i_b * T, i_b * T + T
++
++    # offset calculation
++    q += (bos * Hg + i_h // (H // Hg)) * K
++    k += (bos * Hg + i_h // (H // Hg)) * K
++    v += (bos * H + i_h) * V
++    o += (bos * H + i_h) * V
++    h += (i_tg * H + i_h).to(tl.int64) * V * K
++
++    b_o = tl.zeros([BT, BV], dtype=tl.float32)
++    b_A = tl.zeros([BT, BT], dtype=tl.float32)
++
++    for i_k in range(tl.cdiv(K, BK)):
++        p_q = tl.make_block_ptr(
++            q, (T, K), (Hg * K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0)
++        )
++        p_k = tl.make_block_ptr(
++            k, (K, T), (1, Hg * K), (i_k * BK, i_t * BT), (BK, BT), (0, 1)
++        )
++        p_h = tl.make_block_ptr(
++            h, (V, K), (K, 1), (i_v * BV, i_k * BK), (BV, BK), (1, 0)
++        )
++        # [BT, BK]
++        b_q = tl.load(p_q, boundary_check=(0, 1))
++        # [BK, BT]
++        b_k = tl.load(p_k, boundary_check=(0, 1))
++        # [BV, BK]
++        b_h = tl.load(p_h, boundary_check=(0, 1))
++
++        # [BT, BK] @ [BK, BV] -> [BT, BV]
++        b_o += tl.dot(b_q, tl.trans(b_h))
++        # [BT, BK] @ [BK, BT] -> [BT, BT]
++        b_A += tl.dot(b_q, b_k)
++
++    if USE_G:
++        g += bos * H + i_h
++        p_g = tl.make_block_ptr(g, (T,), (H,), (i_t * BT,), (BT,), (0,))
++        b_g = tl.load(p_g, boundary_check=(0,))
++        b_o = b_o * exp(b_g)[:, None]
++        b_A = b_A * safe_exp(b_g[:, None] - b_g[None, :])
++
++    o_i = tl.arange(0, BT)
++    m_A = o_i[:, None] >= o_i[None, :]
++    b_A = tl.where(m_A, b_A, 0)
++
++    p_v = tl.make_block_ptr(
++        v, (T, V), (H * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
++    )
++    p_o = tl.make_block_ptr(
++        o, (T, V), (H * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
++    )
++    b_v = tl.load(p_v, boundary_check=(0, 1))
++
++    # to fix mma -> mma layout conversion
++    # already solved by triton v3.2 or higher
++    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
++    tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0, 1))
++
++
++def chunk_fwd_o(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    h: torch.Tensor,
++    g: Optional[torch.Tensor] = None,  # cumsum of log decay
++    scale: Optional[float] = None,
++    cu_seqlens: Optional[torch.LongTensor] = None,
++    chunk_size: int = 64,
++) -> torch.Tensor:
++    B, T, Hg, K, V = *q.shape, v.shape[-1]
++    H = v.shape[-2]
++    BT = min(chunk_size, max(16, triton.next_power_of_2(T)))
++    chunk_indices = (
++        prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
++    )
++    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
++    if scale is None:
++        scale = k.shape[-1] ** -0.5
++
++    o = torch.zeros_like(v)
++
++    def grid(meta):
++        return (triton.cdiv(V, meta["BV"]), NT, B * H)
++
++    chunk_fwd_kernel_o[grid](
++        q,
++        k,
++        v,
++        h,
++        g,
++        o,
++        cu_seqlens,
++        chunk_indices,
++        scale,
++        T=T,
++        H=H,
++        Hg=Hg,
++        K=K,
++        V=V,
++        BT=BT,
++        BK=128,
++        BV=64,
++        USE_G=g is not None,
++        IS_VARLEN=cu_seqlens is not None,
++        num_warps=4,
++        num_stages=2,
++    )
++    return o
+diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/op_log2.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/op_log2.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/op_log2.py
+@@ -0,0 +1,8 @@
++"""Scalar-g log2 counterpart of native safe_exp; masking is unchanged."""
++import triton
++import triton.language as tl
++from sglang.kernels.ops.attention.fla.op import exp2
++
++@triton.jit
++def safe_exp2(x):
++    return exp2(tl.where(x <= 0, x, float("-inf")))
+diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/state_log2_native.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/state_log2_native.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/state_log2_native.py
+@@ -0,0 +1,438 @@
++# Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/common/chunk_delta_h.py
++# -*- coding: utf-8 -*-
++# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
++
++import os
++from typing import Optional, Tuple
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.attention.fla.index import (
++    prepare_chunk_indices,
++    prepare_chunk_offsets,
++)
++from sglang.kernels.ops.attention.fla.op import exp, exp2, safe_exp
++from .op_log2 import safe_exp2
++from sglang.kernels.ops.attention.fla.utils import (
++    autotune_cache_kwargs,
++    is_nvidia_hopper,
++)
++
++NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
++CHUNK_SIZE = 64
++GDN_CHUNK_H_BV = int(os.getenv("SGLANG_GDN_CHUNK_H_BV", "32"))
++GDN_CHUNK_H_NUM_WARPS = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS", "4"))
++GDN_CHUNK_H_NUM_STAGES = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", "2"))
++
++
++@triton.autotune(
++    # Single hardcoded config. The kernel writes ht (final state) back into
++    # initial_state in-place; with multiple configs, triton's autotune benchmark
++    # phase invokes the kernel many times for timing and corrupts the cache pool,
++    # producing silently wrong output on the first user request. Restoring via
++    # `restore_value=["initial_state"]` works for unit tests but OOMs on
++    # production-scale models (e.g. Kimi-Linear-48B at default mem_fraction)
++    # because cloning the cache pool for each benchmark exceeds available memory.
++    # NT_BUCKET is kept in the autotune key for forward-compatibility (allows
++    # future per-bucket configs once the kernel is refactored to write final
++    # state to a separate output buffer). The env knobs keep this single-config
++    # property while allowing model/hardware-local validation of the selected
++    # tile without corrupting the state pool through multi-config autotune.
++    configs=[
++        triton.Config(
++            {"BV": GDN_CHUNK_H_BV},
++            num_warps=GDN_CHUNK_H_NUM_WARPS,
++            num_stages=GDN_CHUNK_H_NUM_STAGES,
++        )
++    ],
++    key=["H", "K", "V", "BT", "USE_GK", "NT_BUCKET"],
++    **autotune_cache_kwargs,
++)
++@triton.jit(do_not_specialize=["T"])
++def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
++    k,
++    v,
++    w,
++    v_new,
++    g,
++    gk,
++    h,
++    initial_state,
++    initial_state_indices,
++    stride_init_state,
++    cu_seqlens,
++    chunk_offsets,
++    track_state,
++    track_chunk_idx,
++    stride_track_state,
++    T,
++    H: tl.constexpr,
++    Hg: tl.constexpr,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BT: tl.constexpr,
++    BV: tl.constexpr,
++    USE_G: tl.constexpr,
++    USE_GK: tl.constexpr,
++    USE_INITIAL_STATE: tl.constexpr,
++    INPLACE_UPDATE: tl.constexpr,
++    SAVE_NEW_VALUE: tl.constexpr,
++    IS_VARLEN: tl.constexpr,
++    NT_BUCKET: tl.constexpr,
++    USE_EXP2: tl.constexpr,
++    TRACK_STATE: tl.constexpr,
++):
++    i_v, i_nh = tl.program_id(0), tl.program_id(1)
++    i_n, i_h = i_nh // H, i_nh % H
++    if IS_VARLEN:
++        bos, eos = (
++            tl.load(cu_seqlens + i_n).to(tl.int32),
++            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
++        )
++        T = eos - bos
++        NT = tl.cdiv(T, BT)
++        boh = tl.load(chunk_offsets + i_n).to(tl.int32)
++    else:
++        bos, eos = i_n * T, i_n * T + T
++        NT = tl.cdiv(T, BT)
++        boh = i_n * NT
++
++    # [BV, BK]
++    b_h1 = tl.zeros([BV, 64], dtype=tl.float32)
++    if K > 64:
++        b_h2 = tl.zeros([BV, 64], dtype=tl.float32)
++    if K > 128:
++        b_h3 = tl.zeros([BV, 64], dtype=tl.float32)
++    if K > 192:
++        b_h4 = tl.zeros([BV, 64], dtype=tl.float32)
++
++    # calculate offset
++    h += ((boh * H + i_h) * V * K).to(tl.int64)
++    v += ((bos * H + i_h) * V).to(tl.int64)
++    k += ((bos * Hg + i_h // (H // Hg)) * K).to(tl.int64)
++    w += ((bos * H + i_h) * K).to(tl.int64)
++    if SAVE_NEW_VALUE:
++        v_new += ((bos * H + i_h) * V).to(tl.int64)
++    stride_v = H * V
++    stride_h = H * V * K
++    stride_k = Hg * K
++    stride_w = H * K
++
++    # Slot stride comes from the caller (initial_state.stride(0)): the state pool
++    # may be an envelope-strided view (page-major / unified memory), where the
++    # per-slot pitch spans ALL layers' state, not H*V*K. int64: envelope pitches
++    # overflow an int32 index product.
++    index = tl.load(initial_state_indices + i_n).to(tl.int64)
++    # Padded rows carry the -1 sentinel; the decode kernel guards on it
++    # (fused_recurrent.py), the chunked extend path did not.
++    valid_state = index >= 0
++    h0 = initial_state + index * stride_init_state
++    ht = initial_state + index * stride_init_state
++    if USE_INITIAL_STATE:
++        h0 = h0 + i_h * V * K
++    if INPLACE_UPDATE:
++        ht = ht + i_h * V * K
++
++    if TRACK_STATE:
++        i_track = tl.load(track_chunk_idx + i_n).to(tl.int32)
++        p_track_base = track_state + (i_n * stride_track_state + i_h * V * K).to(
++            tl.int64
++        )
++    else:
++        i_track = -1
++        p_track_base = track_state
++
++    # load initial state
++    if USE_INITIAL_STATE and valid_state:
++        p_h0_1 = tl.make_block_ptr(h0, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0))
++        b_h1 += tl.load(p_h0_1, boundary_check=(0, 1)).to(tl.float32)
++        if K > 64:
++            p_h0_2 = tl.make_block_ptr(
++                h0, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
++            )
++            b_h2 += tl.load(p_h0_2, boundary_check=(0, 1)).to(tl.float32)
++        if K > 128:
++            p_h0_3 = tl.make_block_ptr(
++                h0, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0)
++            )
++            b_h3 += tl.load(p_h0_3, boundary_check=(0, 1)).to(tl.float32)
++        if K > 192:
++            p_h0_4 = tl.make_block_ptr(
++                h0, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
++            )
++            b_h4 += tl.load(p_h0_4, boundary_check=(0, 1)).to(tl.float32)
++
++    # main recurrence
++    for i_t in range(NT):
++        p_h1 = tl.make_block_ptr(
++            h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0)
++        )
++        tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), boundary_check=(0, 1))
++        if K > 64:
++            p_h2 = tl.make_block_ptr(
++                h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
++            )
++            tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), boundary_check=(0, 1))
++        if K > 128:
++            p_h3 = tl.make_block_ptr(
++                h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0)
++            )
++            tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), boundary_check=(0, 1))
++        if K > 192:
++            p_h4 = tl.make_block_ptr(
++                h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
++            )
++            tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), boundary_check=(0, 1))
++
++        if TRACK_STATE and i_t == i_track:
++            p_t1 = tl.make_block_ptr(
++                p_track_base, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0)
++            )
++            tl.store(p_t1, b_h1, boundary_check=(0, 1))
++            if K > 64:
++                p_t2 = tl.make_block_ptr(
++                    p_track_base, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
++                )
++                tl.store(p_t2, b_h2, boundary_check=(0, 1))
++            if K > 128:
++                p_t3 = tl.make_block_ptr(
++                    p_track_base, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0)
++                )
++                tl.store(p_t3, b_h3, boundary_check=(0, 1))
++            if K > 192:
++                p_t4 = tl.make_block_ptr(
++                    p_track_base, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
++                )
++                tl.store(p_t4, b_h4, boundary_check=(0, 1))
++
++        p_w = tl.make_block_ptr(
++            w, (T, K), (stride_w, 1), (i_t * BT, 0), (BT, 64), (1, 0)
++        )
++        b_w = tl.load(p_w, boundary_check=(0, 1))
++        b_v = tl.dot(b_w, tl.trans(b_h1).to(b_w.dtype))
++        if K > 64:
++            p_w = tl.make_block_ptr(
++                w, (T, K), (stride_w, 1), (i_t * BT, 64), (BT, 64), (1, 0)
++            )
++            b_w = tl.load(p_w, boundary_check=(0, 1))
++            b_v += tl.dot(b_w, tl.trans(b_h2).to(b_w.dtype))
++        if K > 128:
++            p_w = tl.make_block_ptr(
++                w, (T, K), (stride_w, 1), (i_t * BT, 128), (BT, 64), (1, 0)
++            )
++            b_w = tl.load(p_w, boundary_check=(0, 1))
++            b_v += tl.dot(b_w, tl.trans(b_h3).to(b_w.dtype))
++        if K > 192:
++            p_w = tl.make_block_ptr(
++                w, (T, K), (stride_w, 1), (i_t * BT, 192), (BT, 64), (1, 0)
++            )
++            b_w = tl.load(p_w, boundary_check=(0, 1))
++            b_v += tl.dot(b_w, tl.trans(b_h4).to(b_w.dtype))
++        p_v = tl.make_block_ptr(
++            v, (T, V), (stride_v, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
++        )
++        b_v = tl.load(p_v, boundary_check=(0, 1)) - b_v
++
++        if SAVE_NEW_VALUE:
++            p_v = tl.make_block_ptr(
++                v_new, (T, V), (stride_v, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
++            )
++            tl.store(p_v, b_v.to(p_v.dtype.element_ty), boundary_check=(0, 1))
++
++        last_idx = min((i_t + 1) * BT, T) - 1
++        if USE_G:
++            b_g_last = tl.load(g + bos * H + last_idx * H + i_h)
++            p_g = tl.make_block_ptr(
++                g + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,)
++            )
++            b_g = tl.load(p_g, boundary_check=(0,))
++            b_v = b_v * safe_exp2(b_g_last - b_g)[:, None]
++            b_g_last = exp2(b_g_last)
++            b_h1 = b_h1 * b_g_last
++            if K > 64:
++                b_h2 = b_h2 * b_g_last
++            if K > 128:
++                b_h3 = b_h3 * b_g_last
++            if K > 192:
++                b_h4 = b_h4 * b_g_last
++
++        if USE_GK:
++            o_k1 = tl.arange(0, 64)
++            b_gk_last1 = tl.load(
++                gk + (bos + last_idx) * H * K + i_h * K + o_k1,
++                mask=(o_k1 < K),
++                other=0.0,
++            )
++            if USE_EXP2:
++                b_h1 *= exp2(b_gk_last1)[None, :]
++            else:
++                b_h1 *= exp(b_gk_last1)[None, :]
++            if K > 64:
++                o_k2 = 64 + o_k1
++                b_gk_last2 = tl.load(
++                    gk + (bos + last_idx) * H * K + i_h * K + o_k2,
++                    mask=(o_k2 < K),
++                    other=0.0,
++                )
++                if USE_EXP2:
++                    b_h2 *= exp2(b_gk_last2)[None, :]
++                else:
++                    b_h2 *= exp(b_gk_last2)[None, :]
++            if K > 128:
++                o_k3 = 128 + o_k1
++                b_gk_last3 = tl.load(
++                    gk + (bos + last_idx) * H * K + i_h * K + o_k3,
++                    mask=(o_k3 < K),
++                    other=0.0,
++                )
++                if USE_EXP2:
++                    b_h3 *= exp2(b_gk_last3)[None, :]
++                else:
++                    b_h3 *= exp(b_gk_last3)[None, :]
++            if K > 192:
++                o_k4 = 192 + o_k1
++                b_gk_last4 = tl.load(
++                    gk + (bos + last_idx) * H * K + i_h * K + o_k4,
++                    mask=(o_k4 < K),
++                    other=0.0,
++                )
++                if USE_EXP2:
++                    b_h4 *= exp2(b_gk_last4)[None, :]
++                else:
++                    b_h4 *= exp(b_gk_last4)[None, :]
++        b_v = b_v.to(k.dtype.element_ty)
++
++        p_k = tl.make_block_ptr(
++            k, (K, T), (1, stride_k), (0, i_t * BT), (64, BT), (0, 1)
++        )
++        b_k = tl.load(p_k, boundary_check=(0, 1))
++        b_h1 += tl.trans(tl.dot(b_k, b_v))
++        if K > 64:
++            p_k = tl.make_block_ptr(
++                k, (K, T), (1, stride_k), (64, i_t * BT), (64, BT), (0, 1)
++            )
++            b_k = tl.load(p_k, boundary_check=(0, 1))
++            b_h2 += tl.trans(tl.dot(b_k, b_v))
++        if K > 128:
++            p_k = tl.make_block_ptr(
++                k, (K, T), (1, stride_k), (128, i_t * BT), (64, BT), (0, 1)
++            )
++            b_k = tl.load(p_k, boundary_check=(0, 1))
++            b_h3 += tl.trans(tl.dot(b_k, b_v))
++        if K > 192:
++            p_k = tl.make_block_ptr(
++                k, (K, T), (1, stride_k), (192, i_t * BT), (64, BT), (0, 1)
++            )
++            b_k = tl.load(p_k, boundary_check=(0, 1))
++            b_h4 += tl.trans(tl.dot(b_k, b_v))
++
++    # epilogue
++    if INPLACE_UPDATE and valid_state:
++        p_ht = tl.make_block_ptr(ht, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0))
++        tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
++        if K > 64:
++            p_ht = tl.make_block_ptr(
++                ht, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
++            )
++            tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
++        if K > 128:
++            p_ht = tl.make_block_ptr(
++                ht, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0)
++            )
++            tl.store(p_ht, b_h3.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
++        if K > 192:
++            p_ht = tl.make_block_ptr(
++                ht, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
++            )
++            tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
++
++
++def chunk_gated_delta_rule_fwd_h(
++    k: torch.Tensor,
++    w: torch.Tensor,
++    u: torch.Tensor,
++    g: Optional[torch.Tensor] = None,
++    gk: Optional[torch.Tensor] = None,
++    initial_state: Optional[torch.Tensor] = None,
++    initial_state_indices: Optional[torch.Tensor] = None,
++    save_new_value: bool = True,
++    cu_seqlens: Optional[torch.LongTensor] = None,
++    chunk_indices: Optional[torch.LongTensor] = None,
++    use_exp2: bool = False,
++    inplace_update: bool = True,
++    track_state: Optional[torch.Tensor] = None,
++    track_chunk_idx: Optional[torch.Tensor] = None,
++) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    assert not (use_exp2 and g is not None), (
++        "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
++    )
++    assert (track_state is None) == (track_chunk_idx is None), (
++        "track_state and track_chunk_idx must be passed together"
++    )
++    if track_state is not None:
++        # The caller rounds once to the pool dtype; a narrower buffer would
++        # silently double-round the snapshot.
++        assert track_state.dtype == torch.float32, (
++            f"track_state must be fp32, got {track_state.dtype}"
++        )
++    B, T, Hg, K, V = *k.shape, u.shape[-1]
++    H = u.shape[-2]
++    BT = CHUNK_SIZE
++
++    if chunk_indices is None and cu_seqlens is not None:
++        chunk_indices = prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
++    # N: the actual number of sequences in the batch with either equal or variable lengths
++    if cu_seqlens is None:
++        N, NT, chunk_offsets = B, triton.cdiv(T, BT), None
++    else:
++        N, NT, chunk_offsets = (
++            len(cu_seqlens) - 1,
++            len(chunk_indices),
++            prepare_chunk_offsets(cu_seqlens, BT),
++        )
++    assert K <= 256, "current kernel does not support head dimension larger than 256."
++
++    h = k.new_empty(B, NT, H, V, K)
++
++    v_new = torch.empty_like(u) if save_new_value else None
++
++    def grid(meta):
++        return (triton.cdiv(V, meta["BV"]), N * H)
++
++    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
++        k=k,
++        v=u,
++        w=w,
++        v_new=v_new,
++        g=g,
++        gk=gk,
++        h=h,
++        initial_state=initial_state,
++        initial_state_indices=initial_state_indices,
++        # Envelope-strided state pools (page-major / unified memory) have a
++        # per-slot pitch != H*V*K; contiguous pools pass exactly H*V*K.
++        stride_init_state=(initial_state.stride(0) if initial_state is not None else 0),
++        cu_seqlens=cu_seqlens,
++        chunk_offsets=chunk_offsets,
++        track_state=track_state,
++        track_chunk_idx=track_chunk_idx,
++        stride_track_state=(track_state.stride(0) if track_state is not None else 0),
++        T=T,
++        H=H,
++        Hg=Hg,
++        K=K,
++        V=V,
++        BT=BT,
++        USE_G=g is not None,
++        USE_GK=gk is not None,
++        USE_INITIAL_STATE=initial_state is not None,
++        INPLACE_UPDATE=inplace_update,
++        SAVE_NEW_VALUE=v_new is not None,
++        IS_VARLEN=cu_seqlens is not None,
++        NT_BUCKET=(0 if NT <= 32 else (1 if NT <= 128 else 2)),
++        USE_EXP2=use_exp2,
++        TRACK_STATE=track_state is not None,
++    )
++    return h, v_new
+diff --git a/python/sglang/kernels/ops/attention/fla/relax_fullcore/wy_fast.py b/python/sglang/kernels/ops/attention/fla/relax_fullcore/wy_fast.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/fla/relax_fullcore/wy_fast.py
+@@ -0,0 +1,158 @@
++# Adapt from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/gated_delta_rule/wy_fast.py
++# -*- coding: utf-8 -*-
++# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
++
++from typing import Optional, Tuple
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
++
++
++# @triton.autotune(
++#     configs=[
++#         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
++#         for num_warps in [2, 4, 8]
++#         for num_stages in [2, 3, 4]
++#     ],
++#     key=["H", "K", "V", "BT", "BK", "BV", "IS_VARLEN"],
++# )
++@triton.jit(do_not_specialize=["T"])
++def recompute_w_u_fwd_kernel(
++    k,
++    v,
++    beta,
++    w,
++    u,
++    A,
++    g,
++    cu_seqlens,
++    chunk_indices,
++    T,
++    H: tl.constexpr,
++    Hg: tl.constexpr,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BT: tl.constexpr,
++    BK: tl.constexpr,
++    BV: tl.constexpr,
++    IS_VARLEN: tl.constexpr,
++):
++    i_t, i_bh = tl.program_id(0), tl.program_id(1)
++    i_b, i_h = i_bh // H, i_bh % H
++    if IS_VARLEN:
++        i_n, i_t = (
++            tl.load(chunk_indices + i_t * 2).to(tl.int32),
++            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
++        )
++        bos, eos = (
++            tl.load(cu_seqlens + i_n).to(tl.int32),
++            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
++        )
++        T = eos - bos
++    else:
++        bos, eos = i_b * T, i_b * T + T
++    p_beta = tl.make_block_ptr(
++        beta + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,)
++    )
++    p_g = tl.make_block_ptr(g + (bos * H + i_h), (T,), (H,), (i_t * BT,), (BT,), (0,))
++    p_A = tl.make_block_ptr(
++        A + (bos * H + i_h) * BT, (T, BT), (H * BT, 1), (i_t * BT, 0), (BT, BT), (1, 0)
++    )
++    b_beta = tl.load(p_beta, boundary_check=(0,))
++    b_A = tl.load(p_A, boundary_check=(0, 1))
++    b_g = tl.math.exp2(tl.load(p_g, boundary_check=(0,)))
++
++    for i_v in range(tl.cdiv(V, BV)):
++        p_v = tl.make_block_ptr(
++            v + (bos * H + i_h) * V,
++            (T, V),
++            (H * V, 1),
++            (i_t * BT, i_v * BV),
++            (BT, BV),
++            (1, 0),
++        )
++        p_u = tl.make_block_ptr(
++            u + (bos * H + i_h) * V,
++            (T, V),
++            (H * V, 1),
++            (i_t * BT, i_v * BV),
++            (BT, BV),
++            (1, 0),
++        )
++        b_v = tl.load(p_v, boundary_check=(0, 1))
++        b_vb = (b_v * b_beta[:, None]).to(b_v.dtype)
++        b_u = tl.dot(b_A, b_vb, allow_tf32=False)
++        tl.store(p_u, b_u.to(p_u.dtype.element_ty), boundary_check=(0, 1))
++
++    for i_k in range(tl.cdiv(K, BK)):
++        p_k = tl.make_block_ptr(
++            k + (bos * Hg + i_h // (H // Hg)) * K,
++            (T, K),
++            (Hg * K, 1),
++            (i_t * BT, i_k * BK),
++            (BT, BK),
++            (1, 0),
++        )
++        p_w = tl.make_block_ptr(
++            w + (bos * H + i_h) * K,
++            (T, K),
++            (H * K, 1),
++            (i_t * BT, i_k * BK),
++            (BT, BK),
++            (1, 0),
++        )
++        b_k = tl.load(p_k, boundary_check=(0, 1))
++        b_kb = (b_k * b_beta[:, None] * b_g[:, None]).to(b_k.dtype)
++        b_w = tl.dot(b_A, b_kb)
++        tl.store(p_w, b_w.to(p_w.dtype.element_ty), boundary_check=(0, 1))
++
++
++def recompute_w_u_fwd(
++    k: torch.Tensor,
++    v: torch.Tensor,
++    beta: torch.Tensor,
++    g_cumsum: torch.Tensor,
++    A: torch.Tensor,
++    cu_seqlens: Optional[torch.LongTensor],
++    chunk_indices: torch.LongTensor | None = None,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    B, T, Hg, K, V = *k.shape, v.shape[-1]
++    H = v.shape[-2]
++    BT = A.shape[-1]
++
++    if chunk_indices is None and cu_seqlens is not None:
++        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
++    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
++    BK = 64
++    BV = 64
++    u = torch.empty_like(v)
++    w = k.new_empty(B, T, H, K)
++    recompute_w_u_fwd_kernel[(NT, B * H)](
++        k=k,
++        v=v,
++        beta=beta,
++        w=w,
++        u=u,
++        A=A,
++        g=g_cumsum,
++        cu_seqlens=cu_seqlens,
++        chunk_indices=chunk_indices,
++        T=T,
++        H=H,
++        Hg=Hg,
++        K=K,
++        V=V,
++        BT=BT,
++        BK=BK,
++        BV=BV,
++        IS_VARLEN=cu_seqlens is not None,
++        num_warps=4,
++        num_stages=3,
++    )
++    return w, u
++
++
++fwd_recompute_w_u = recompute_w_u_fwd
+diff --git a/python/sglang/kernels/ops/gemm/hc_fixed_down.py b/python/sglang/kernels/ops/gemm/hc_fixed_down.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/kernels/ops/gemm/hc_fixed_down.py
+@@ -0,0 +1,262 @@
++# Copyright 2025 Thinking Machines Lab
++# Persistent GEMM adapted from thinking-machines-lab/batch_invariant_ops,
++# as used by MCore batch_invariant_kernels.py (f38dd80f).
++# The five persistent-GEMM functions below retain that implementation exactly.
++# This HC-only leaf does not import or enable Megatron batch-invariant mode.
++import logging
++from collections.abc import Callable
++from typing import Any, Dict
++
++import torch
++import triton
++import triton.language as tl
++
++_LOGGER = logging.getLogger(__name__)
++
++def _matmul_launch_metadata(
++    grid: Callable[..., Any], kernel: Any, args: Dict[str, Any]
++) -> Dict[str, Any]:
++    """Build launch metadata for Triton matmul kernels used in BIK matmul."""
++    ret = {}
++    m, n, k = args["M"], args["N"], args["K"]
++    ret["name"] = f"{kernel.name} [M={m}, N={n}, K={k}]"
++    if "tiles_per_update" in args:
++        ret["name"] = (
++            f"{kernel.name} [M={m}, N={n}, K={k}, tiles_per_update={args['tiles_per_update']:02}]"
++        )
++    if "c_ptr" in args:
++        bytes_per_elem = args["c_ptr"].element_size()
++    else:
++        bytes_per_elem = 1 if args["FP8_OUTPUT"] else 2
++    ret[f"flops{bytes_per_elem * 8}"] = 2.0 * m * n * k
++    ret["bytes"] = bytes_per_elem * (m * k + n * k + m * n)
++    return ret
++
++
++
++@triton.jit
++def _compute_pid(tile_id, num_pid_in_group, num_pid_m, GROUP_SIZE_M, NUM_SMS):
++    group_id = tile_id // num_pid_in_group
++    first_pid_m = group_id * GROUP_SIZE_M
++    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
++    pid_m = first_pid_m + (tile_id % group_size_m)
++    pid_n = (tile_id % num_pid_in_group) // group_size_m
++    return pid_m, pid_n
++
++
++
++@triton.jit(launch_metadata=_matmul_launch_metadata)
++def matmul_kernel_persistent(
++    a_ptr,
++    b_ptr,
++    c_ptr,  #
++    bias_ptr,
++    M,
++    N,
++    K,  #
++    stride_am,
++    stride_ak,
++    stride_bk,
++    stride_bn,
++    stride_cm,
++    stride_cn,
++    BLOCK_SIZE_M: tl.constexpr,  #
++    BLOCK_SIZE_N: tl.constexpr,  #
++    BLOCK_SIZE_K: tl.constexpr,  #
++    GROUP_SIZE_M: tl.constexpr,  #
++    NUM_SMS: tl.constexpr,  #
++    A_LARGE: tl.constexpr,
++    B_LARGE: tl.constexpr,
++    C_LARGE: tl.constexpr,
++    HAS_BIAS: tl.constexpr,
++):
++    """Persistent matmul Triton kernel backing `matmul_persistent`."""
++    start_pid = tl.program_id(axis=0)
++    num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
++    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
++    k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
++    num_tiles = num_pid_m * num_pid_n
++
++    tile_id_c = start_pid - NUM_SMS
++
++    offs_k_for_mask = tl.arange(0, BLOCK_SIZE_K)
++    num_pid_in_group = GROUP_SIZE_M * num_pid_n
++
++    for tile_id in tl.range(start_pid, num_tiles, NUM_SMS, flatten=True):
++        pid_m, pid_n = _compute_pid(tile_id, num_pid_in_group, num_pid_m, GROUP_SIZE_M, NUM_SMS)
++        start_m = pid_m * BLOCK_SIZE_M
++        start_n = pid_n * BLOCK_SIZE_N
++        offs_am = start_m + tl.arange(0, BLOCK_SIZE_M)
++        offs_bn = start_n + tl.arange(0, BLOCK_SIZE_N)
++        if A_LARGE:
++            offs_am = offs_am.to(tl.int64)
++        if B_LARGE:
++            offs_bn = offs_bn.to(tl.int64)
++        offs_am = tl.where(offs_am < M, offs_am, 0)
++        offs_bn = tl.where(offs_bn < N, offs_bn, 0)
++        offs_am = tl.max_contiguous(tl.multiple_of(offs_am, BLOCK_SIZE_M), BLOCK_SIZE_M)
++        offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
++
++        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
++        for ki in range(k_tiles):
++            if A_LARGE or B_LARGE:
++                offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
++            else:
++                offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
++            a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
++            b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
++
++            a = tl.load(a_ptrs, mask=offs_k_for_mask[None, :] < K - ki * BLOCK_SIZE_K, other=0.0)
++            b = tl.load(b_ptrs, mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K, other=0.0)
++            accumulator = tl.dot(a, b, accumulator)
++
++        tile_id_c += NUM_SMS
++        pid_m, pid_n = _compute_pid(tile_id_c, num_pid_in_group, num_pid_m, GROUP_SIZE_M, NUM_SMS)
++        offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
++        offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
++        if C_LARGE:
++            offs_cm = offs_cm.to(tl.int64)
++            offs_cn = offs_cn.to(tl.int64)
++        c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
++        c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
++        if HAS_BIAS:
++            bias_ptrs = bias_ptr + offs_cn
++            bias = tl.load(bias_ptrs, mask=offs_cn < N, other=0.0).to(tl.float32)
++            accumulator += bias
++        c = accumulator.to(c_ptr.dtype.element_ty)
++        tl.store(c_ptrs, c, mask=c_mask)
++
++
++
++def get_compute_units():
++    """
++    Returns the number of streaming multiprocessors (SMs) or equivalent compute units
++    for the available accelerator. Assigns the value to NUM_SMS.
++    """
++    NUM_SMS = None
++    device_type = getattr(torch.accelerator.current_accelerator(), "type", "cpu")
++
++    # Use match/case for device-specific logic (Python 3.10+)
++    match device_type:
++        case "cuda":
++            device_properties = torch.cuda.get_device_properties(0)
++            NUM_SMS = device_properties.multi_processor_count
++        case "xpu":
++            device_properties = torch.xpu.get_device_properties(0)
++            NUM_SMS = device_properties.max_compute_units
++        case _:
++            _LOGGER.warning("No CUDA or XPU device available. Using CPU.")
++            # For CPU, you might want to use the number of CPU cores
++            NUM_SMS = torch.get_num_threads()
++
++    return NUM_SMS
++
++
++
++def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None):
++    """Persistent matmul kernel used by batch-invariant GEMM."""
++    # Check constraints.
++    assert a.shape[1] == b.shape[0], "Incompatible dimensions"
++    assert a.dtype == b.dtype, "Incompatible dtypes"
++    assert (
++        bias is None or bias.dim() == 1
++    ), "Currently assuming bias is 1D, let Horace know if you run into this"
++
++    NUM_SMS = get_compute_units()
++    M, K = a.shape
++    K, N = b.shape
++    dtype = a.dtype
++    # Allocates output.
++    c = torch.empty((M, N), device=a.device, dtype=dtype)
++
++    # 1D launch kernel where each block gets its own program.
++    def grid(META):
++        blocks_m = triton.cdiv(M, META["BLOCK_SIZE_M"])
++        blocks_n = triton.cdiv(N, META["BLOCK_SIZE_N"])
++        return (min(NUM_SMS, blocks_m * blocks_n),)
++
++    configs = {
++        torch.bfloat16: {
++            "BLOCK_SIZE_M": 128,
++            "BLOCK_SIZE_N": 128,
++            "BLOCK_SIZE_K": 64,
++            "GROUP_SIZE_M": 8,
++            "num_stages": 3,
++            "num_warps": 8,
++        },
++        torch.float16: {
++            "BLOCK_SIZE_M": 128,
++            "BLOCK_SIZE_N": 256,
++            "BLOCK_SIZE_K": 64,
++            "GROUP_SIZE_M": 8,
++            "num_stages": 3,
++            "num_warps": 8,
++        },
++        torch.float32: {
++            "BLOCK_SIZE_M": 128,
++            "BLOCK_SIZE_N": 128,
++            "BLOCK_SIZE_K": 32,
++            "GROUP_SIZE_M": 8,
++            "num_stages": 3,
++            "num_warps": 8,
++        },
++    }
++    matmul_kernel_persistent[grid](
++        a,
++        b,
++        c,  #
++        bias,
++        M,
++        N,
++        K,  #
++        a.stride(0),
++        a.stride(1),  #
++        b.stride(0),
++        b.stride(1),  #
++        c.stride(0),
++        c.stride(1),  #
++        NUM_SMS=NUM_SMS,  #
++        A_LARGE=a.numel() > 2**31,
++        B_LARGE=b.numel() > 2**31,
++        C_LARGE=c.numel() > 2**31,
++        HAS_BIAS=bias is not None,
++        **configs[dtype],
++    )
++    return c
++
++
++def _check_hc_inputs(x: torch.Tensor, weight: torch.Tensor) -> None:
++    if x.ndim != 2 or weight.ndim != 2:
++        raise ValueError("HC fixed down requires two-dimensional inputs")
++    if x.shape[1] != 10240 or weight.shape != (320, 10240):
++        raise ValueError("HC fixed down requires Qwen3.8 n4/h2560/down320 geometry")
++    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
++        raise ValueError("HC fixed down requires BF16 activation and weight")
++    if x.device != weight.device:
++        raise ValueError("HC fixed down activation and weight devices differ")
++    if x.stride(-1) != 1 or weight.stride(-1) != 1:
++        raise ValueError("HC fixed down requires contiguous inner dimensions")
++
++
++@torch.library.custom_op("sglang::hc_fixed_down", mutates_args=(), device_types="cuda")
++def _hc_fixed_down(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    _check_hc_inputs(x, weight)
++    if x.shape[0] == 0:
++        return x.new_empty((0, weight.shape[0]))
++    return matmul_persistent(x, weight.t(), bias=None)
++
++
++@_hc_fixed_down.register_fake
++def _hc_fixed_down_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    _check_hc_inputs(x, weight)
++    return x.new_empty((x.shape[0], weight.shape[0]))
++
++
++def fixed_down_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    """Inference-only HC down leaf; the original Parameter is never replaced."""
++    _check_hc_inputs(x, weight)
++    if x.device.type != "cuda":
++        raise ValueError("HC fixed down requires CUDA")
++    if torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad):
++        raise RuntimeError("HC fixed down is an inference-only leaf")
++    return _hc_fixed_down(x, weight)
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+old mode 100664
+new mode 100644
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -1,3 +1,4 @@
++import os
+ from typing import Optional
+ 
+ import msgspec
+@@ -160,6 +161,7 @@
+                 and lowrank % 8 == 0
+             )
+             self._mix_up_weight_padded = None
++            self.input_mix_weight_up.weight.weight_loader = self._load_mix_up_weight
+ 
+         if use_combine:
+             self.block_inject_weight = nn.Linear(
+@@ -194,10 +196,12 @@
+             input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
+             input_mix_weight = torch.sigmoid(input_mix_weight)
+             input_mix_weight = input_mix_weight.unflatten(-1, (hc, hs))
+-            output = (
+-                input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))
+-            ).mean(dim=-2)
+-            return output
++            product = input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))
++            if self._match_training:
++                # Batch-invariant mean reduces BF16 values in BF16. Native Torch
++                # accumulates in FP32 and rounds only the final average.
++                return product.float().mean(dim=-2).to(product.dtype)
++            return product.mean(dim=-2)
+ 
+         def _combine_compute(
+             block_output: torch.Tensor,
+@@ -216,8 +220,53 @@
+             )
+             return (R + injection).flatten(-2)
+ 
+-        self._mix_compute = torch.compile(_mix_compute)
+-        self._combine_compute = torch.compile(_combine_compute)
++        # AutoModel eager HC has BF16 rounding at each operator boundary.
++        # Fused/compiled inference kernels retain FP32 intermediates instead.
++        # Match MCore native BF16 Linear boundaries and
++        # FP32 post-Linear elementwise/reductions. The norm implementation stays unchanged.
++        self._mcore_precision = os.environ.get("RELAX_HC_MCORE_PRECISION") == "1"
++        self._mcore_scope = os.environ.get("RELAX_HC_MCORE_PRECISION_SCOPE", "both")
++        if self._mcore_precision:
++            assert self._mcore_scope in ("mix", "combine", "both")
++        self._match_training = os.environ.get("RELAX_HC_MATCH_TRAINING") == "1"
++        self._fixed_down = (
++            os.environ.get("RELAX_QWEN38_HC_FIXED_DOWN") == "1"
++            and self.hc_count == 4
++            and self.hidden_size == 2560
++        )
++        if self._fixed_down and not (
++            self._mcore_precision and self._mcore_scope in ("mix", "both")
++        ):
++            raise ValueError("Qwen3.8 fixed HC down requires MCore mix precision")
++        if self._mcore_precision and self._match_training:
++            raise ValueError("MCore HC precision cannot be combined with legacy eager HC precision")
++        if self._match_training:
++            self._mix_compute = _mix_compute
++            self._combine_compute = _combine_compute
++        else:
++            self._mix_compute = torch.compile(_mix_compute)
++            self._combine_compute = torch.compile(_combine_compute)
++
++    def finalize_mix_weights(self) -> None:
++        # Allocate during model loading, before memory-saver enrollment and
++        # graph capture. Reloads must refresh the storage captured by graphs.
++        if not getattr(self, "_jit_mix_ok", False) or self._match_training:
++            return
++        from sglang.kernels.ops.elementwise.hc_mix import permute_pad_up_weight
++
++        updated = permute_pad_up_weight(self.input_mix_weight_up.weight, self.hc_count)
++        if self._mix_up_weight_padded is None:
++            self._mix_up_weight_padded = updated
++        else:
++            self._mix_up_weight_padded.copy_(updated)
++
++    def _load_mix_up_weight(
++        self, param: torch.Tensor, loaded_weight: torch.Tensor
++    ) -> None:
++        assert param.shape == loaded_weight.shape
++        param.data.copy_(loaded_weight)
++        if self._mix_up_weight_padded is not None:
++            self.finalize_mix_weights()
+ 
+     def mix(self, hyper_input: torch.Tensor):
+         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
+@@ -233,8 +282,32 @@
+             hyper_input_normed = self.hc_norm(
+                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
+             ).flatten(-2)
++        if self._mcore_precision and self._mcore_scope in ("mix", "both"):
++            assert hyper_input.dtype == self.params_dtype == torch.bfloat16
++            assert hyper_input_normed.dtype == torch.bfloat16
++            if self._fixed_down:
++                from sglang.kernels.ops.gemm.hc_fixed_down import fixed_down_linear
++
++                if self.input_mix_weight_down.bias is not None:
++                    raise ValueError("Qwen3.8 fixed HC down does not support bias")
++                down_projection = fixed_down_linear(
++                    hyper_input_normed, self.input_mix_weight_down.weight
++                )
++            else:
++                down_projection = self.input_mix_weight_down(hyper_input_normed)
++            down = F.silu(down_projection.float() / self.hc_count)
++            gate = torch.sigmoid(
++                self.input_mix_weight_up(down.to(hyper_input_normed.dtype)).float()
++            )
++            product = gate.unflatten(-1, (self.hc_count, self.hidden_size)) * (
++                hyper_input_normed.float().unflatten(-1, (self.hc_count, self.hidden_size))
++            )
++            mixed_input = product.mean(dim=-2).to(hyper_input.dtype)
++            return mixed_input, (hyper_input, hyper_input_normed)
++
+         if (
+-            self._jit_mix_ok
++            not self._match_training
++            and self._jit_mix_ok
+             and hyper_input_normed.is_cuda
+             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
+             and hyper_input_normed.shape[0] <= 24
+@@ -255,7 +328,7 @@
+                 self.hc_count,
+                 self.hidden_size,
+             ).to(self.params_dtype)
+-        elif fused_hc_mix_supported(
++        elif not self._match_training and fused_hc_mix_supported(
+             hyper_input_normed,
+             self.input_mix_weight_down.weight,
+             self.input_mix_weight_up.weight,
+@@ -284,8 +357,21 @@
+         if block_output.shape[0] == 0:
+             return hyper_input.to(self.params_dtype)
+ 
++        if self._mcore_precision and self._mcore_scope in ("combine", "both"):
++            assert hyper_input.dtype == block_output.dtype == self.params_dtype == torch.bfloat16
++            assert hyper_input_normed.dtype == torch.bfloat16
++            # Keep the BF16 projection boundary while accumulating inject in FP32.
++            inject_projection = F.linear(
++                hyper_input_normed.float(), self.block_inject_weight.weight.float()
++            ).to(hyper_input_normed.dtype)
++            inject = 2.0 * torch.sigmoid(inject_projection.float() / self.hc_count)
++            update = inject.unsqueeze(-1) * block_output.float().unsqueeze(-2)
++            result = hyper_input.float().unflatten(-1, (self.hc_count, self.hidden_size)) + update
++            return result.flatten(-2).to(hyper_input.dtype)
++
+         if (
+-            self._jit_combine_ok
++            not self._match_training
++            and self._jit_combine_ok
+             and block_output.is_cuda
+             and block_output.dtype in (torch.bfloat16, torch.float16)
+             and hyper_input.dtype == block_output.dtype
+diff --git a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
+old mode 100664
+new mode 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
++++ b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
+@@ -27,6 +27,10 @@
+ )
+ from sglang.srt.layers.dp_attention import is_allocation_symmetric
+ from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
++from sglang.srt.layers.moe.moe_runner.triton_utils.mcore_weighted_activation import (
++    apply_weighted_activation as _apply_mcore_weighted_activation,
++    guard_sequence as _guard_mcore_weighted_activation,
++)
+ from sglang.srt.layers.moe.utils import get_moe_padding_size, get_moe_runner_backend
+ from sglang.srt.runtime_context import get_exec, get_parallel
+ from sglang.srt.utils import (
+@@ -594,6 +598,19 @@
+         and (not use_int4_w4a16)
+     )
+ 
++    match_training_reduction = (
++        get_bool_env_var("RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT")
++        and hidden_states.dtype == torch.bfloat16
++        and not any((use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16, use_int4_w4a16))
++        and not no_combine
++        and not apply_router_weight_on_input
++        and not use_fused_moe_sum_all_reduce
++        and not down_moe_use_tma
++        and hooks is None
++    )
++
++    mcore_weighted_activation = _guard_mcore_weighted_activation(locals())
++
+     if fuse_swiglu_interleaved:
+         _validate_fused_swiglu_interleaved(
+             activation=activation,
+@@ -671,7 +688,11 @@
+         )
+ 
+     # Activation function with multiplication
+-    if fuse_swiglu_interleaved:
++    if mcore_weighted_activation:
++        _apply_mcore_weighted_activation(
++            intermediate_cache1, intermediate_cache2, topk_weights, num_tokens, topk, N
++        )
++    elif fuse_swiglu_interleaved:
+         # silu(gate) * up was already applied by the up-GEMM epilogue.
+         pass
+     elif activation == "silu_rounded" and is_gated:
+@@ -837,7 +858,7 @@
+     # hooks.after_down can inspect/modify it before reduction. Non-unit routed
+     # scaling also needs the intermediate because the reduction applies it.
+     _use_intermediate = not no_combine and (
+-        topk != 1 or hooks or routed_scaling_factor not in (None, 1.0)
++        topk != 1 or hooks or match_training_reduction or routed_scaling_factor not in (None, 1.0)
+     )
+ 
+     out_slice = None
+@@ -866,7 +887,10 @@
+         sorted_token_ids,
+         expert_ids,
+         num_tokens_post_padded,
+-        not apply_router_weight_on_input and not no_combine,
++        not apply_router_weight_on_input
++        and not no_combine
++        and not match_training_reduction
++        and not mcore_weighted_activation,
+         1,
+         down_config or config,
+         compute_type=compute_type,
+@@ -895,6 +919,11 @@
+ 
+     if no_combine:
+         pass
++    elif match_training_reduction:
++        # Native AutoModel rounds the down projection to BF16, then weights
++        # and sums expert slots in FP32 before the final BF16 output cast.
++        weighted = intermediate_cache3.float() * topk_weights.float().unsqueeze(-1)
++        out_hidden_states.copy_(weighted.sum(dim=1) * routed_scaling_factor)
+     elif _is_cuda or _is_musa:
+         if use_fused_moe_sum_all_reduce:
+             if routed_scaling_factor != 1.0:
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+old mode 100664
+new mode 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -1,6 +1,7 @@
+ """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
+ 
+ import math
++import os
+ from contextlib import nullcontext
+ from typing import Any, Iterable, Optional, Set, Tuple, Union
+ 
+@@ -47,6 +48,7 @@
+     ModelOptMixedPrecisionConfig,
+ )
+ from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
++from sglang.srt.layers.quantization.utils import is_layer_skipped
+ from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+ from sglang.srt.model_executor.forward_batch_info import (
+@@ -72,8 +74,8 @@
+     make_ple_file_prefetcher,
+     make_ple_file_rss_trimmer,
+ )
+-from sglang.srt.runtime_context import get_forward, get_parallel
+-from sglang.srt.utils import get_bool_env_var, is_hip, logger
++from sglang.srt.runtime_context import get_forward, get_model, get_parallel
++from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, logger
+ 
+ _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+ 
+@@ -94,7 +96,7 @@
+     if quant_config is None:
+         return False
+     if quant_config.get_name() == "fp8":
+-        return True
++        return not is_layer_skipped(prefix, quant_config.ignored_layers)
+     if isinstance(quant_config, ModelOptMixedPrecisionConfig):
+         return quant_config.resolve_quant_algo(prefix) == "FP8"
+     return False
+@@ -133,6 +135,7 @@
+     token_offsets: torch.Tensor
+     valid_tokens: torch.Tensor
+     state_indices: torch.Tensor
++    query_start_loc: torch.Tensor | None
+     ngram_context: Optional[torch.Tensor]
+     ngram_eos_token_id: Optional[int]
+ 
+@@ -171,6 +174,8 @@
+     processed_tokens = _get_processed_token_count(forward_batch, physical_tokens)
+     tokens = input_ids[:processed_tokens]
+     positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
++
++    packed_query_start_loc = None
+ 
+     if mode.is_target_verify():
+         assert forward_batch.spec_info is not None
+@@ -219,6 +224,11 @@
+         query_start_loc = torch.cat(
+             [lengths.new_zeros(1), torch.cumsum(lengths, dim=0)]
+         )
++        if mode in (
++            ForwardMode.EXTEND,
++            ForwardMode.MIXED,
++        ):
++            packed_query_start_loc = query_start_loc
+         sequence_count = lengths.shape[0]
+         req_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
+         if processed_tokens:
+@@ -296,6 +306,7 @@
+         token_offsets=token_offsets,
+         valid_tokens=valid_tokens,
+         state_indices=state_indices,
++        query_start_loc=packed_query_start_loc,
+         ngram_context=ngram_context,
+         ngram_eos_token_id=ngram_eos_token_id,
+     )
+@@ -390,6 +401,44 @@
+     out = x.new_zeros((total_tokens, *x.shape[1:]))
+     out[: x.shape[0]] = x
+     return out
++
++
++def _use_qwen4_varlen_prefill(
++    mode: ForwardMode,
++    query_start_loc: torch.Tensor | None,
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    state: torch.Tensor,
++    state_indices: torch.Tensor,
++    req_indices: torch.Tensor,
++    token_offsets: torch.Tensor,
++    dilation: int,
++) -> bool:
++    if (
++        not envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
++        or not is_cuda()
++        or mode
++        not in (
++            ForwardMode.EXTEND,
++            ForwardMode.MIXED,
++        )
++        or query_start_loc is None
++    ):
++        return False
++    from sglang.kernels.ops.mamba.qwen4_short_conv import (
++        can_fuse_qwen4_varlen_conv,
++    )
++
++    return can_fuse_qwen4_varlen_conv(
++        x,
++        weight,
++        state,
++        state_indices,
++        query_start_loc,
++        req_indices,
++        token_offsets,
++        dilation,
++    )
+ 
+ 
+ def _use_attn_tp_ngram() -> bool:
+@@ -1018,6 +1067,37 @@
+         pool = get_req_to_token_pool()
+         conv_state = pool.short_conv_layer_cache(self.layer_id)
+ 
++        if _use_qwen4_varlen_prefill(
++            batch.mode,
++            batch.query_start_loc,
++            x,
++            self.conv1d.weight,
++            conv_state,
++            batch.state_indices,
++            batch.req_indices,
++            batch.token_offsets,
++            self.short_conv_dilation,
++        ):
++            from sglang.kernels.ops.mamba.qwen4_short_conv import (
++                fused_qwen4_varlen_conv,
++            )
++
++            track = _ple_track_targets(forward_batch, batch)
++            track_indices, track_offsets = track if track is not None else (None, None)
++            conv_output = fused_qwen4_varlen_conv(
++                x,
++                self.conv1d.weight,
++                conv_state,
++                batch.state_indices,
++                batch.query_start_loc,
++                batch.req_indices,
++                batch.token_offsets,
++                self.short_conv_dilation,
++                track_indices=track_indices,
++                track_offsets=track_offsets,
++            )
++            return F.silu(conv_output)
++
+         if batch.use_decode_fast_path:
+             # With row_width=1 the padded/transpose path is x.unsqueeze(-1),
+             # and each state boundary is a one-column shift; conv and SiLU stay native.
+@@ -1247,7 +1327,15 @@
+             and batch.mode.is_target_verify()
+             and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
+         )
+-        if fused_gate_reduce:
++        if get_bool_env_var("RELAX_QWEN38_PLE_MCORE_GATE"):
++            gate = (key_normed.float() * query_normed.float()).sum(
++                dim=-1, keepdim=True
++            ) / math.sqrt(hidden_size)
++            gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
++            gated_value = (
++                torch.sigmoid(gate) * value.unsqueeze(-2).float()
++            ).to(hidden_states.dtype)
++        elif fused_gate_reduce:
+             gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
+         else:
+             gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
+@@ -1440,7 +1528,13 @@
+             attn_tp_chunks = list(hidden_states.tensor_split(attn_tp_size))
+             hidden_states = attn_tp_chunks[get_parallel().attn_tp_rank].contiguous()
+ 
+-        use_reduce_scatterv = use_dp_moe_gather and should_use_dp_reduce_scatterv()
++        # The shared reduce-before-gate branch already returns both complete TP
++        # sums. Only scatter copies to attention-DP ranks; never sum them again.
++        use_reduce_scatterv = (
++            use_dp_moe_gather
++            and should_use_dp_reduce_scatterv()
++            and not self.mlp.reduce_shared_before_gate
++        )
+         with get_forward().scoped(mlp_reduce_scatter=use_reduce_scatterv):
+             hidden_states = self.mlp(hidden_states, forward_batch)
+ 
+@@ -1626,7 +1720,10 @@
+             if attn_output.is_cuda:
+                 # The strided 3D gate view feeds the kernel directly, so the
+                 # gate reshape copy disappears along with the sigmoid + mul.
+-                attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
++                attn_output = fused_sigmoid_mul(
++                    attn_output, gate, inplace=True,
++                    round_gate=os.environ.get("RELAX_QSA_MATCH_TRAINING_OUTPUT_GATE") == "1",
++                )
+             else:
+                 gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
+                 attn_output = attn_output * torch.sigmoid(gate)
+@@ -2006,11 +2103,15 @@
+                 local_start = ov_start - tp_start
+                 src_start = ov_start - row_start
+                 n_rows = ov_end - ov_start
+-                emb.weight.data[local_start : local_start + n_rows].copy_(
+-                    loaded_weight[src_start : src_start + n_rows].to(
+-                        device=emb.weight.device, dtype=emb.weight.dtype
+-                    )
+-                )
++                target = emb.weight.data[local_start : local_start + n_rows]
++                source = loaded_weight[src_start : src_start + n_rows]
++                if target.device.type == "cpu" and source.dtype == target.dtype:
++                    # Copy directly into the host table, avoiding a pageable
++                    # D2H temporary and a second CPU copy. Keep this blocking:
++                    # the sender may release its IPC buffer after this call.
++                    target.copy_(source)
++                else:
++                    target.copy_(source.to(device=target.device, dtype=target.dtype))
+ 
+         def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
+             if ".ngram_embedding.shard_" not in name:
+@@ -2280,11 +2381,30 @@
+                 f"{skipped_visual_count} visual weights"
+             )
+ 
++        self._finalize_fused_in_proj()
++        return loaded_params
++
++    def post_load_weights(self) -> None:
++        # Dummy initialization randomizes floating-point state_dict buffers too.
++        # The BF16 PLE table exported by training is already dequantized and has
++        # no scale to reload, so preserve the constructor's identity scale.
++        # Other loaders may have loaded a genuine non-unit FP8 checkpoint scale.
++        if get_model().load_format == "dummy":
++            for module in self.modules():
++                if isinstance(module, Qwen4ExpNGramEmbedding):
++                    module.ngram_embedding.weight_scale.fill_(1)
++        for module in self.modules():
++            if isinstance(module, GatedResidual):
++                module.finalize_mix_weights()
++        self._finalize_fused_in_proj()
++
++    def _finalize_fused_in_proj(self) -> None:
++        # Dummy and other loaders that bypass load_weights invoke this hook too.
++        # Establish the fused projection storage before CUDA graph capture and
++        # memory-saver enrollment; later reloads must update the same storage.
+         for module in self.modules():
+             if isinstance(module, Qwen3_5GatedDeltaNet):
+                 module.finalize_fused_in_proj()
+-
+-        return loaded_params
+ 
+     def precompile_kernels_after_loading(self) -> None:
+         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
