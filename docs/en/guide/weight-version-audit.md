@@ -10,7 +10,7 @@ The audit consumes two streams of the Agentic observability JSONL (directory lay
 |---|---|---|
 | `trajectories/*.jsonl` | `lineage[].weight_version_spans` | Per resp node and per backend generate attempt: the committed token interval and the engine's weight version at generation time; `null` when the engine did not report. Coordinates are **node-relative** (each turn starts at 0). |
 | `train/*.jsonl` | `samples[].consumed_weight_version` | The actor's weight version (publication ordinal, monotonically increasing per policy) when training actually consumed the sample; `null` when not captured. |
-| `train/*.jsonl` | `samples[].loss_mask.ranges` | The loss mask training actually applied (half-open intervals over the response). Token-weighted metrics count only these tokens. |
+| `train/*.jsonl` | `samples[].loss_mask.ranges` | The loss mask snapshotted when the training input was captured (half-open intervals over the response; input scope — OPSM/TIS can zero more tokens downstream of that snapshot, see the mask note below). Token-weighted metrics count only these tokens. |
 
 The streams join on `sample_export_id`. The audit first shifts every resp node's spans into response coordinates (by the response tokens committed before that node, including the interleaved tool observations), so a span and the loss mask cover the same tokens. Version numbers use whichever sequence generation itself reports: colocate/hybrid modes use `weight_updater.weight_version`; the traditional DCS path uses `DeviceDirectBackend.weight_version` (a sync that only refreshes actor_fwd and publishes nothing to rollout does not advance it, so one real publish never reads as two); managed LoRA publication uses its confirmed publication ordinal — the same source as the Session's `lora_binding.version_id`, where a `capacity_skipped` publication does not advance it. The publisher labels versions from its sync-attempt counter, so a skipped attempt leaves a gap between ids; pass `--lora-artifact-dir` and the audit differences consecutive successful-publication ordinals instead of raw ids (published 0, skipped 1, published 2 is **one** successful release, not two). A version missing from that mapping leaves its age unknown rather than falling back to the gapped id.
 
@@ -93,6 +93,7 @@ An agent generates over several turns while two weight updates land during tool 
   "span_missing_rate": 0.0,
   "token_missing_rate": 0.0,
   "sample_missing_rate": 0.0,
+  "mask_space": "training_input",
   "unconfirmed_sample_count": 0,
   "optimizer_filter_applied": true
 }

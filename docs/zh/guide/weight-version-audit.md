@@ -10,7 +10,7 @@
 |---|---|---|
 | `trajectories/*.jsonl` | `lineage[].weight_version_spans` | 每 resp 节点、每次后端 generate attempt 成功提交的 token 区间与生成时引擎权重版本；引擎未上报为 `null`。坐标是**节点内相对坐标**（每轮从 0 起算）。 |
 | `train/*.jsonl` | `samples[].consumed_weight_version` | 训练实际消费该样本时 actor 的权重版本（发布序号，每 policy 单调递增；未采集为 `null`）。 |
-| `train/*.jsonl` | `samples[].loss_mask.ranges` | 训练实际生效的 loss mask（response 空间左闭右开区间）。token 加权指标只统计这些 token。 |
+| `train/*.jsonl` | `samples[].loss_mask.ranges` | 采集训练输入时快照的 loss mask（response 空间左闭右开区间；输入口径，OPSM/TIS 会在快照之后继续屏蔽 token，见下方口径要点）。token 加权指标只统计这些 token。 |
 
 两流按 `sample_export_id` join。审计先把 lineage 中每个 resp 节点的 span 平移到 response 坐标（加上该节点之前已提交的 response token，包括中间的工具观测），使 span 与 loss mask 指同一批 token。版本号取"生成侧看到的那一个"：colocate/hybrid 模式取 `weight_updater.weight_version`；DCS 传统路径取 `DeviceDirectBackend.weight_version`（仅刷新 actor_fwd、不向 rollout 发布的同步不计入，避免把一次实际发布差算成两个）；managed LoRA publication 模式取该发布器已确认发布的序号（与 Session 的 `lora_binding.version_id` 同源，`capacity_skipped` 的发布不推进序号）。发布器的版本号来自同步尝试计数，被跳过的尝试会在相邻 id 之间留下空档；用 `--lora-artifact-dir` 指向产物目录后，审计对「连续成功发布序号」做差而不是对原始 id 做差（成功发布 0、跳过 1、再成功发布 2 只算**一次**新发布，不是两次）。映射中缺失的版本按年龄未知处理，不回退到带空档的 id。
 
@@ -93,6 +93,7 @@ Agent 多轮生成，工具等待期间经历两次权重更新（v1 → v3）�
   "span_missing_rate": 0.0,
   "token_missing_rate": 0.0,
   "sample_missing_rate": 0.0,
+  "mask_space": "training_input",
   "unconfirmed_sample_count": 0,
   "optimizer_filter_applied": true
 }
