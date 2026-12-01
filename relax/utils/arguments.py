@@ -3020,6 +3020,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
         parser = add_genrm_arguments(parser)
         parser = add_rollout_buffer_arguments(parser)
         parser = add_mtp_training_arguments(parser)
+        from examples.chunkflow.arguments import add_arguments as add_chunkflow_arguments
+
+        parser = add_chunkflow_arguments(parser)
         parser = add_ci_arguments(parser)
         parser = add_autoscaler_arguments(parser)
         parser = add_custom_megatron_plugins_arguments(parser)
@@ -4922,6 +4925,9 @@ def relax_validate_args(args):
     validate_save_lora_only_args(args)
     _normalize_mtp_detach_paths(args)
     _normalize_mtp_only_training_args(args)
+    from examples.chunkflow.arguments import validate_args as validate_chunkflow_args
+
+    validate_chunkflow_args(args)
 
     if args.enable_mtp_training:
         assert args.mtp_num_layers, "mtp_num_layers must be set when enable_mtp_training is set"
