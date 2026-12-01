@@ -655,7 +655,6 @@ class MegatronTrainRayActor(TrainRayActor):
                             role=role,
                             with_ref=with_ref,
                             with_teacher=with_opd_teacher,
-                            requested=True,
                         )
                         if reason is None:
                             try:
@@ -3082,10 +3081,6 @@ class MegatronTrainRayActor(TrainRayActor):
                 return weights, backup_done
 
             weights, backup_done = run_with_distributed_error_check(prepare_actor_weights_for_sync, get_gloo_group())
-            # Send from the unchanged GPU weights. The CPU backup may still be
-            # copying on another stream when overlap is enabled.
-            self.weight_updater.weights_getter = lambda: weights
-            self.weight_updater.actor_weight_retention_active = True
 
         if getattr(self, "_use_dcs_hybrid_weight_sync", False):
             if self.args.offload_train:
@@ -3166,7 +3161,7 @@ class MegatronTrainRayActor(TrainRayActor):
         with self._train_state_offloader.disable_during_update():
             print_memory("before update_weights")
             if retain_actor_weights:
-                self.weight_updater.update_weights(backup_done=backup_done)
+                self.weight_updater.update_weights(live_weights=weights, backup_done=backup_done)
 
                 # Receiver ACKs cover CUDA completion and closing source mappings.
                 def release_actor_weights_after_sync():
@@ -3174,8 +3169,6 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.weights_backuper.reuse_actor_cpu_backup(snapshot)
 
                 run_with_distributed_error_check(release_actor_weights_after_sync, get_gloo_group())
-                self.weight_updater.weights_getter = lambda: self.weights_backuper.get("actor")
-                self.weight_updater.actor_weight_retention_active = False
                 self._actor_weights_pending_sync = False
             else:
                 self.weight_updater.update_weights()

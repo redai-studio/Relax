@@ -2,7 +2,6 @@
 """Overlap contracts: published backing, reader completion, and safe
 rejection."""
 
-from collections import UserDict
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -28,7 +27,7 @@ def test_retention_checks_contracts_and_integration_gaps_not_training_recipe():
 
     def check(**changes):
         return validate_actor_weight_retention(
-            SimpleNamespace(**(args | changes)), role="actor", with_ref=False, with_teacher=False, requested=True
+            SimpleNamespace(**(args | changes)), role="actor", with_ref=False, with_teacher=False
         )
 
     assert check(optimizer="adam", decoupled_weight_decay=True) is None
@@ -83,11 +82,16 @@ def test_native_receiver_fence_rejects_payload_and_waits_all_streams(monkeypatch
 
 
 @pytest.mark.parametrize(
-    ("source_device", "export_device", "device_waits", "stream_waits"),
-    [("cpu", "cuda", 2, 0), ("cuda", "cuda", 0, 2), ("cpu", "cpu", 0, 0)],
+    ("source_device", "export_device", "retained", "device_waits", "stream_waits"),
+    [
+        ("cpu", "cuda", False, 2, 0),
+        ("cuda", "cuda", False, 2, 0),
+        ("cuda", "cuda", True, 0, 2),
+        ("cpu", "cpu", False, 0, 0),
+    ],
 )
-def test_bridge_export_reuses_source_device_across_buckets(
-    monkeypatch, source_device, export_device, device_waits, stream_waits
+def test_bridge_export_preserves_native_fence_unless_source_is_retained(
+    monkeypatch, source_device, export_device, retained, device_waits, stream_waits
 ):
     pytest.importorskip("megatron.core", reason="Bridge export requires Megatron Core", exc_type=ImportError)
     from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
@@ -105,10 +109,9 @@ def test_bridge_export_reuses_source_device_across_buckets(
     info = SimpleNamespace(name="model.weight", src_rank=0, shape=(2, 2), dtype=torch.float32, attrs={})
     source = SimpleNamespace(device=torch.device(source_device), to=Mock(return_value=torch.ones(2, 2)))
 
-    weights = UserDict(weight=source)
-    weights.values = Mock(wraps=weights.values)
     iterator = bridge.HfWeightIteratorBridge.__new__(bridge.HfWeightIteratorBridge)
-    iterator.args = SimpleNamespace()
+    iterator.args = SimpleNamespace(update_weight_buffer_size=32)
+    iterator._bf16_expert_buckets = iterator._expert_router = iterator.quantization_config = None
     iterator.lora_merge_mode = iterator._async_weight_gather = False
     iterator._vanilla_key_map = {info.name: "weight"}
     iterator._bridge_converter = Mock(convert=lambda name, tensor: [(name, tensor)])
@@ -116,11 +119,81 @@ def test_bridge_export_reuses_source_device_across_buckets(
     iterator._expert_broadcast_caches = [None]
     iterator._non_expert_buckets = [[info]]
 
-    exported = list(iterator._iter_hf_params(weights))
+    chunks = iterator.get_hf_weight_chunks({"weight": source}, backup_done=Mock() if retained else None)
+    exported = [item for chunk in chunks for item in chunk]
     assert len(exported) == 2 and all(torch.equal(tensor, torch.ones(2, 2)) for _, tensor in exported)
-    assert weights.values.call_count == int(export_device != "cpu")
     assert device_sync.call_count == device_waits
     assert stream.synchronize.call_count == stream_waits
+
+
+@pytest.mark.parametrize(
+    "mode,quantized,backup_pending",
+    [
+        ("retained", False, False),
+        ("retained", True, True),
+        ("native", False, False),
+        ("native", True, False),
+        ("bf16_experts", False, False),
+    ],
+)
+def test_bridge_large_buckets_follow_retained_native_path(monkeypatch, mode, quantized, backup_pending):
+    pytest.importorskip("megatron.core", reason="Bridge export requires Megatron Core", exc_type=ImportError)
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+
+    events = []
+    budget = 8
+    infos = [
+        SimpleNamespace(name=name, attrs={"tensor_model_parallel": True}, size=8, dtype=torch.bfloat16)
+        for name in ("embedding", "head")
+    ]
+    iterator = object.__new__(bridge.HfWeightIteratorBridge)
+    iterator.args = SimpleNamespace(update_weight_buffer_size=budget)
+    iterator._expert_router = None
+    iterator.quantization_config = {"quant_method": "fp8"} if quantized else None
+    iterator._bf16_expert_buckets = [infos] if mode == "bf16_experts" else None
+    iterator._packed_expert_sync = iterator.lora_merge_mode = False
+    iterator._expert_buckets = iterator._expert_broadcast_caches = []
+    iterator._vanilla_key_map = iterator._gdn_split_sizes = {}
+    iterator._non_expert_buckets = [[info] for info in infos]
+    iterator._async_weight_gather = True
+    iterator._iter_bf16_expert_chunks = lambda _: iter([[("experts.weight", torch.zeros(4))]])
+    iterator._bridge_converter = Mock(convert=lambda name, value: [(name, value)])
+
+    def gather(pairs, *, gdn_split_sizes, contiguous_output_min_bytes):
+        [(info, _)] = pairs
+        events.append(("gather", info.name, contiguous_output_min_bytes))
+        return [torch.zeros(4, dtype=torch.bfloat16)]
+
+    monkeypatch.setattr(bridge.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(bridge.device_utils, "make_current_torch_device", lambda: torch.device("cuda", 0))
+    monkeypatch.setattr(bridge.mpu, "get_tensor_model_parallel_world_size", lambda: 1 if quantized else 2)
+    monkeypatch.setattr(bridge, "_load_and_broadcast", lambda *args, **kwargs: [torch.zeros(2)])
+    monkeypatch.setattr(bridge, "all_gather_params_async", gather)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append(("trim",)))
+
+    backup_done = None if mode == "native" else Mock()
+    if backup_done is not None:
+        backup_done.query.side_effect = [False, True] if backup_pending else [True]
+    for chunk in iterator.get_hf_weight_chunks({}, backup_done=backup_done):
+        events.append(("yield", *(name for name, _ in chunk)))
+
+    if mode == "retained":
+        threshold = None if quantized else budget
+        expected = [
+            ("gather", "embedding", threshold),
+            ("yield", "embedding"),
+            ("gather", "head", threshold),
+            ("yield", "head"),
+        ]
+        expected.insert(2 if backup_pending else 0, ("trim",))
+    else:
+        expected = [("gather", "embedding", None), ("gather", "head", None), ("yield", "embedding"), ("yield", "head")]
+        if mode == "bf16_experts":
+            expected.append(("yield", "experts.weight"))
+            backup_done.query.assert_not_called()
+    assert events == expected
 
 
 def test_actor_snapshot_is_unreadable_until_complete_backing_is_adopted():

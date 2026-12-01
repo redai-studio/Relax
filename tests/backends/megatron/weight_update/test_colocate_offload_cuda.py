@@ -29,9 +29,9 @@ def test_gpu_adam_state_restores_across_serial_and_overlapped_transitions(monkey
     consumer_stream, consumer_done = torch.cuda.Stream(), torch.cuda.Event()
     release = offloader._release_parameter_storage
 
-    def release_after_readers(buffers):
+    def release_after_readers(buffer):
         assert consumer_done.query() and offloader._cpu_backup_done.query()
-        release(buffers)
+        release(buffer)
 
     monkeypatch.setattr(offloader, "_release_parameter_storage", release_after_readers)
     for step, overlap in enumerate((True, False, True)):
@@ -67,3 +67,19 @@ def test_gpu_adam_state_restores_across_serial_and_overlapped_transitions(monkey
         assert torch.equal(optimizer.state[master]["step"], expected_optimizer.state[control]["step"])
         for name in ("exp_avg", "exp_avg_sq"):
             assert torch.equal(optimizer.state[master][name], expected_optimizer.state[control][name])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires resident CUDA parameter and gradient storage")
+def test_exported_buffer_aliasing_gradients_is_rejected_before_offload():
+    grad = torch.ones(8, device="cuda")
+    module = torch.nn.Module()
+    module.register_buffer("running_stat", grad[2:6])
+    buffer = SimpleNamespace(param_data=torch.zeros_like(grad), grad_data=grad)
+    ddp = SimpleNamespace(buffers=[buffer])
+    offloader = _SelectiveOffloadStrategy([ddp], None, SimpleNamespace(optimizer_cpu_offload=True))
+
+    with pytest.raises(RuntimeError, match="alias"):
+        offloader.begin_weight_sync(dict(module.named_buffers()), overlap=True)
+
+    assert grad.untyped_storage().nbytes() == grad.numel() * grad.element_size()
+    torch.testing.assert_close(module.running_stat, torch.ones_like(module.running_stat))

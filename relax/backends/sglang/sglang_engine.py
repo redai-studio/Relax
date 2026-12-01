@@ -2322,19 +2322,15 @@ def _compute_server_args(
         kwargs["disable_shared_experts_fusion"] = True
 
     if "custom_weight_loader" in server_arg_field_names:
-        from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER
+        from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 
         # Register alongside user loaders. The sender negotiates this exact
         # capability from server_info before emitting partial native tensors.
         loaders = list(kwargs.get("custom_weight_loader") or [])
         if EXPERT_SLICE_LOADER not in loaders:
             loaders.append(EXPERT_SLICE_LOADER)
-        if getattr(args, "colocate", False) and Envs.RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP:
-            # Empty updates through this loader wait for CUDA reads before ACK.
-            from relax.backends.sglang.weight_loader import NATIVE_SYNC_FENCE_LOADER
-
-            if NATIVE_SYNC_FENCE_LOADER not in loaders:
-                loaders.append(NATIVE_SYNC_FENCE_LOADER)
+        if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
+            loaders.append(NATIVE_SYNC_FENCE_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names

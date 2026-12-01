@@ -49,7 +49,7 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
     gdn_split_sizes = {dense_names[0]: (1,)} if dense_names else {}
     async_calls, sync_calls, produced_shards = [], [], []
 
-    def gather_async(pairs: list, *, gdn_split_sizes: dict) -> list[torch.Tensor]:
+    def gather_async(pairs: list, *, gdn_split_sizes: dict, contiguous_output_min_bytes=None) -> list[torch.Tensor]:
         assert gdn_split_sizes is actor._gdn_split_sizes
         assert [info.name for info, _ in pairs] == dense_names
         async_calls.append(dense_names)

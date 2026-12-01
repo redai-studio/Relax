@@ -84,13 +84,8 @@ def _gather_tp_weights(
         if "linear_fc1" not in name:
             assert getattr(param, "partition_stride", 1) == 1, f"Unsupported partition stride for {name}"
         partition_dim = param.partition_dim
-        if (
-            reuse_tp1_buffer
-            and size == 1
-            and name not in split_sizes
-            and "linear_fc1.weight" not in name
-            and "linear_fc2.weight" not in name
-        ):
+        plain_layout = name not in split_sizes and "linear_fc1.weight" not in name and "linear_fc2.weight" not in name
+        if reuse_tp1_buffer and size == 1 and plain_layout:
             tasks.append((name, param.data, None, None))
             continue
         if (
@@ -98,9 +93,7 @@ def _gather_tp_weights(
             and size > 1
             and partition_dim == 0
             and getattr(param, "partition_stride", 1) == 1
-            and name not in split_sizes
-            and "linear_fc1.weight" not in name
-            and "linear_fc2.weight" not in name
+            and plain_layout
             and param.numel() * param.element_size() * size > contiguous_output_min_bytes
             and dist.get_backend(group) == dist.Backend.NCCL
         ):

@@ -8,6 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from relax.backends.megatron.weight_update.utils import validate_sglang_weight_sync_support
+
 
 pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
 
@@ -539,22 +541,24 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
 
 
 @pytest.mark.parametrize(
-    "existing,colocate,fusion",
+    "existing,colocate",
     [
-        (None, True, False),
-        ([], True, False),
-        (["custom.loader"], True, False),
-        (["relax.backends.sglang.weight_loader.load_expert_slices"], True, False),
-        (["custom.loader"], True, True),
-        (["custom.loader"], False, True),
+        (None, True),
+        (["custom.loader"], True),
+        (["relax.backends.sglang.weight_loader.fence_native_weights"], True),
+        (["custom.loader"], False),
     ],
 )
-def test_expert_slice_loader_registration_preserves_user_loaders(
-    monkeypatch, sglang_engine_module, existing, colocate, fusion
+def test_colocate_loader_registration_supports_retention_without_overlap(
+    monkeypatch, sglang_engine_module, existing, colocate
 ):
     module = sglang_engine_module
-    monkeypatch.setattr(module.Envs, "RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP", fusion, raising=False)
-    monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", [("custom_weight_loader", list, None)]))
+    monkeypatch.setattr(module.Envs, "RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP", False, raising=False)
+    monkeypatch.setattr(
+        module,
+        "ServerArgs",
+        make_dataclass("ServerArgs", [("custom_weight_loader", list, None), ("tp_size", int, 1), ("pp_size", int, 1)]),
+    )
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda value: value)
     args = SimpleNamespace(
         rollout_num_gpus_per_engine=2,
@@ -579,18 +583,13 @@ def test_expert_slice_loader_registration_preserves_user_loaders(
         base_gpu_id=0,
         sglang_overrides={"custom_weight_loader": existing},
     )
-    expected = list(
-        dict.fromkeys(
-            [
-                *(existing or []),
-                "relax.backends.sglang.weight_loader.load_expert_slices",
-            ]
-        )
+    loaders = result["custom_weight_loader"]
+    assert loaders is not existing and all(loaders.count(name) == 1 for name in existing or [])
+    assert loaders.count("relax.backends.sglang.weight_loader.load_expert_slices") == 1
+    reason = validate_sglang_weight_sync_support(
+        ["local", "local"], ["local"], [2], [0], [dict(result, device="cuda")], 2
     )
-    if colocate and fusion:
-        expected.append("relax.backends.sglang.weight_loader.fence_native_weights")
-    assert result["custom_weight_loader"] == expected
-    assert result["custom_weight_loader"] is not existing
+    assert (reason is None) == colocate
 
 
 @pytest.mark.parametrize("worker_type", ["prefill", "decode"])

@@ -28,7 +28,7 @@
 
 import os
 from contextlib import nullcontext
-from typing import ContextManager, Iterable, Iterator, List, Optional, Protocol
+from typing import ContextManager, Iterator, List, Optional, Protocol
 
 import torch
 
@@ -145,6 +145,8 @@ class _SelectiveOffloadStrategy:
     def __init__(self, model: Optional[List], optimizer, args) -> None:
         self.model = model
         self.optimizer = optimizer
+        self._actor_weights_pending_release = False
+        self._standalone_cpu_weights: dict[str, torch.Tensor] = {}
         # When Megatron's --optimizer-cpu-offload is active, HybridDeviceOptimizer
         # manages its own CPU/GPU tensor placement; moving optimizer state ourselves
         # would break its invariants (_fused_adam device mismatch).
@@ -212,8 +214,8 @@ class _SelectiveOffloadStrategy:
         parameters for sync."""
         for buffer in self._iter_ddp_buffers():
             if not retain_parameters:
-                self._copy_parameters_to_cpu((buffer,), non_blocking=False)
-                self._release_parameter_storage((buffer,))
+                self._copy_parameter_buffer_to_cpu(buffer, non_blocking=False)
+                self._release_parameter_storage(buffer)
             if buffer.grad_data is not None and buffer.grad_data.storage().size() > 0:
                 buffer.grad_data_size = buffer.grad_data.storage().size()
                 buffer.grad_data.storage().resize_(0)
@@ -274,38 +276,36 @@ class _SelectiveOffloadStrategy:
                 return "optimizer state aliases model parameters/gradients"
         return None
 
-    def _copy_parameters_to_cpu(self, buffers: Iterable, *, non_blocking: bool) -> None:
-        """Copy DDP parameter buffers to reusable CPU storage."""
-        for buffer in buffers:
-            param = buffer.param_data
-            if param is None or param.storage().size() == 0:
-                continue
-            cpu = getattr(param, "cpu_data", None)
-            if cpu is None:
-                cpu = torch.empty_like(param, device="cpu", pin_memory=_PIN_MEMORY)
-                param.cpu_data = cpu
-            if cpu.shape != param.shape or cpu.dtype != param.dtype:
-                raise RuntimeError("Train-state CPU backing no longer matches the parameter buffer")
-            cpu.copy_(param, non_blocking=non_blocking)
-            buffer.param_data_size = param.storage().size()
+    def _copy_parameter_buffer_to_cpu(self, buffer, *, non_blocking: bool) -> None:
+        """Copy a DDP parameter buffer to reusable CPU storage."""
+        param = buffer.param_data
+        if param is None or param.storage().size() == 0:
+            return
+        cpu = getattr(param, "cpu_data", None)
+        if cpu is None:
+            cpu = torch.empty_like(param, device="cpu", pin_memory=_PIN_MEMORY)
+            param.cpu_data = cpu
+        if cpu.shape != param.shape or cpu.dtype != param.dtype:
+            raise RuntimeError("Train-state CPU backing no longer matches the parameter buffer")
+        cpu.copy_(param, non_blocking=non_blocking)
+        buffer.param_data_size = param.storage().size()
 
-    def _release_parameter_storage(self, buffers: Iterable) -> None:
-        """Expose completed CPU copies, then free the DDP buffers' GPU
+    def _release_parameter_storage(self, buffer) -> None:
+        """Expose the completed CPU copy, then free the DDP buffer's GPU
         storage."""
-        for buffer in buffers:
-            param = buffer.param_data
-            if param is None or param.storage().size() == 0:
-                continue
-            for tensor, (start, end, *_rest) in self._param_index_map(buffer).items():
-                if end - start == tensor.numel():
-                    tensor._relax_cpu_offload_data = param.cpu_data[start:end].view(tensor.shape)
-            param.storage().resize_(0)
+        param = buffer.param_data
+        if param is None or param.storage().size() == 0:
+            return
+        for tensor, (start, end, *_rest) in self._param_index_map(buffer).items():
+            if end - start == tensor.numel():
+                tensor._relax_cpu_offload_data = param.cpu_data[start:end].view(tensor.shape)
+        param.storage().resize_(0)
 
     @torch.no_grad()
     def offload(self) -> None:
         import gc
 
-        if getattr(self, "_actor_weights_pending_release", False):
+        if self._actor_weights_pending_release:
             raise RuntimeError("A source weight transfer still owns the training parameters")
         self._clear_moe_dispatcher_caches()
         self._offload_training_state()
@@ -323,16 +323,21 @@ class _SelectiveOffloadStrategy:
         returning. In both modes, keep GPU weights unchanged until the caller
         receives every receiver ACK and calls finish_weight_sync.
         """
-        if getattr(self, "_actor_weights_pending_release", False):
+        if self._actor_weights_pending_release:
             raise RuntimeError("A source weight transfer is already pending")
         buffers = list(self._iter_ddp_buffers())
         if not buffers or any(b.param_data is None or b.param_data.storage().size() == 0 for b in buffers):
             raise RuntimeError("Source weight sync requires resident DDP parameter allocations")
-        parameter_storages = {b.param_data.untyped_storage().data_ptr() for b in buffers}
-        if any(
-            b.grad_data is not None and b.grad_data.untyped_storage().data_ptr() in parameter_storages for b in buffers
+        by_storage = {b.param_data.untyped_storage().data_ptr(): b.param_data for b in buffers}
+        gradient_storages = {
+            b.grad_data.untyped_storage().data_ptr()
+            for b in buffers
+            if b.grad_data is not None and b.grad_data.untyped_storage().nbytes()
+        }
+        if not gradient_storages.isdisjoint(by_storage) or not gradient_storages.isdisjoint(
+            tensor.untyped_storage().data_ptr() for tensor in weights.values()
         ):
-            raise RuntimeError("Source weight sync cannot release gradients that alias model parameters")
+            raise RuntimeError("Source weight sync cannot release gradients that alias retained parameters or buffers")
         if any(t.device.type != "cuda" for t in weights.values()):
             raise RuntimeError("Source weight sync requires all exported parameters/buffers on CUDA")
         reason = self.validate_optimizer_storage_aliases()
@@ -348,10 +353,9 @@ class _SelectiveOffloadStrategy:
         self._cpu_backup_stream = torch.cuda.Stream()
         self._cpu_backup_stream.wait_stream(torch.cuda.current_stream())
         snapshot = {}
-        extras = getattr(self, "_standalone_cpu_weights", {})
         with torch.cuda.stream(self._cpu_backup_stream):
-            self._copy_parameters_to_cpu(buffers, non_blocking=True)
-            by_storage = {b.param_data.untyped_storage().data_ptr(): b.param_data for b in buffers}
+            for buffer in buffers:
+                self._copy_parameter_buffer_to_cpu(buffer, non_blocking=True)
             for name, tensor in weights.items():
                 flat = by_storage.get(tensor.untyped_storage().data_ptr())
                 if flat is not None:
@@ -360,17 +364,16 @@ class _SelectiveOffloadStrategy:
                     offset = tensor.storage_offset() - flat.storage_offset()
                     snapshot[name] = flat.cpu_data.as_strided(tensor.shape, tensor.stride(), offset)
                 else:
-                    cpu = extras.get(name)
+                    cpu = self._standalone_cpu_weights.get(name)
                     if cpu is None:
                         cpu = torch.empty_like(tensor, device="cpu", pin_memory=True)
-                        extras[name] = cpu
+                        self._standalone_cpu_weights[name] = cpu
                     if cpu.shape != tensor.shape or cpu.dtype != tensor.dtype:
                         raise RuntimeError("Standalone parameter layout changed during source weight sync")
                     cpu.copy_(tensor.detach(), non_blocking=True)
                     snapshot[name] = cpu
             self._cpu_backup_done = torch.cuda.Event()
             self._cpu_backup_done.record()
-        self._standalone_cpu_weights = extras
         self._cpu_weight_snapshot = snapshot
         if not overlap:
             self._cpu_backup_done.synchronize()
@@ -385,10 +388,11 @@ class _SelectiveOffloadStrategy:
         CUDA reads and closure of IPC mappings. This method does not wait for
         receivers itself.
         """
-        if not getattr(self, "_actor_weights_pending_release", False):
+        if not self._actor_weights_pending_release:
             raise RuntimeError("No source weight transfer is pending")
         self._cpu_backup_done.synchronize()
-        self._release_parameter_storage(self._iter_ddp_buffers())
+        for buffer in self._iter_ddp_buffers():
+            self._release_parameter_storage(buffer)
         self._actor_weights_pending_release = False
         snapshot, self._cpu_weight_snapshot = self._cpu_weight_snapshot, None
         device_module.empty_cache()
@@ -398,7 +402,7 @@ class _SelectiveOffloadStrategy:
     def reload(self) -> None:
         import gc
 
-        if getattr(self, "_actor_weights_pending_release", False):
+        if self._actor_weights_pending_release:
             raise RuntimeError("Cannot reload while a source weight transfer is pending")
         device = device_utils.make_current_torch_device()
         # 1. Model DDP flat buffers.

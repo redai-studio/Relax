@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 from relax.backends.sglang.weight_loader import NATIVE_SYNC_FENCE_LOADER
 from relax.engine.sft.runtime import is_offline_mode
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
@@ -17,9 +16,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-def validate_actor_weight_retention(
-    args, *, role: str, with_ref: bool, with_teacher: bool, requested: bool | None = None
-) -> str | None:
+def validate_actor_weight_retention(args, *, role: str, with_ref: bool, with_teacher: bool) -> str | None:
     """Check whether Actor GPU weights can be kept until weight sync finishes.
 
     After training, keep these weights unchanged until both the CPU backup
@@ -29,10 +26,6 @@ def validate_actor_weight_retention(
     Return None if supported, otherwise a reason to use the normal offload
     and sync path. This check does not enable retention or change offloading.
     """
-    if requested is None:
-        requested = Envs.RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP
-    if not requested:
-        return "disabled by configuration"
     # Required lifecycle: one Actor snapshot, consumed by synchronous rollout.
     if is_offline_mode(args) or getattr(args, "fully_async", False) or getattr(args, "hybrid", False):
         return "requires the synchronous Actor-to-rollout lifecycle"
@@ -82,32 +75,18 @@ def validate_actor_weight_retention(
     return None
 
 
-def agree_actor_weight_retention(
-    reason: str | None, group, *, requested: bool, active: bool = False, records: list | None = None
-) -> bool:
-    """Agree across Actor ranks whether to keep GPU weights for sync.
-
-    Return False if any rank rejects the configuration before retention starts.
-    Raise if settings disagree or support is lost after retention was enabled.
-    All ranks must call this; records may reuse an earlier all-gather result.
-    """
+def agree_actor_weight_retention(requested: bool, statuses: Sequence[tuple[str | None, bool]], group) -> bool:
+    """Apply all ranks' eligibility decisions; reject loss of an enabled
+    capability."""
     import torch.distributed as dist
 
-    mode = (
-        requested,
-        Envs.RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP,
-    )
-    if records is None:
-        records = [None] * dist.get_world_size(group)
-        dist.all_gather_object(records, (mode, reason, active), group=group)
-    if any(record[0] != mode for record in records):
-        raise RuntimeError("Actor ranks disagree on weight retention settings")
-    reasons = sorted({record[1] for record in records if record[1] is not None})
-    if reasons and dist.get_rank(group) == 0:
-        logger.info("Actor GPU weight retention disabled: %s", "; ".join(reasons))
-    if reasons and any(record[2] for record in records):
+    reasons = sorted({reason for reason, _ in statuses if reason is not None})
+    enabled = requested and not reasons
+    if not enabled and any(was_enabled for _, was_enabled in statuses):
         raise RuntimeError("A receiver lost its capability after Actor GPU weight retention was enabled")
-    return not reasons
+    if requested and reasons and dist.get_rank(group) == 0:
+        logger.info("Actor GPU weight retention disabled: %s", "; ".join(reasons))
+    return enabled
 
 
 def validate_sglang_weight_sync_support(

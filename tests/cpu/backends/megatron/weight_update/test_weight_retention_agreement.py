@@ -1,10 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import json
 import os
 import time
 from datetime import timedelta
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,13 +11,11 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
-def _receiver_agreement_worker(rank, rendezvous, directory, fault):
+def _receiver_agreement_worker(rank, rendezvous, fault):
     from relax.backends.megatron.weight_update import update_weight_from_tensor as module
 
-    for name in ("OVERLAP_WEIGHT_BACKUP",):
-        os.environ["RELAX_COLOCATE_" + name] = "1" if name == "OVERLAP_WEIGHT_BACKUP" else "0"
-    if fault in ("disabled", "serial") or (fault == "switch" and rank == 1):
-        del os.environ["RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP"]
+    overlap = fault not in ("disabled", "serial") and not (fault == "switch" and rank == 1)
+    os.environ["RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP"] = str(int(overlap))
     dist.init_process_group(
         "gloo", init_method="file://" + rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15)
     )
@@ -31,17 +27,16 @@ def _receiver_agreement_worker(rank, rendezvous, directory, fault):
             "unsupported offloader" if fault == "requested" and rank == 1 else None
         )
         updater.actor_weight_retention_enabled = fault == "receiver" and rank == 0
-        updater.actor_weight_retention_active = False
         updater.quantization_config = None
         updater.lora_enabled = False
         updater._route_experts = False
         updater.args = SimpleNamespace(rollout_num_gpus_per_engine=2)
-        queries = []
-        gathers = []
+        queries, gathers = 0, 0
         original_gather = dist.all_gather_object
 
         def gather(output, local, **kwargs):
-            gathers.append(local)
+            nonlocal gathers
+            gathers += 1
             return original_gather(output, local, **kwargs)
 
         module.dist.all_gather_object = gather
@@ -62,17 +57,16 @@ def _receiver_agreement_worker(rank, rendezvous, directory, fault):
             },
         }
 
-        def query():
-            queries.append(rank)
-            if fault in ("receiver", "serial", "cold_reject"):
-                return node_ref
-            raise NativeQueryReached
+        def query_layout():
+            nonlocal queries
+            queries += 1
+            return layout_ref
 
         module.ray.get = lambda refs: [results[ref] for ref in refs]
         module.ray.get_runtime_context = lambda: SimpleNamespace(get_node_id=lambda: "local-node")
         engine = SimpleNamespace(
-            get_pid_and_node_id=SimpleNamespace(remote=query),
-            get_expert_weight_sync_layout=SimpleNamespace(remote=lambda: layout_ref),
+            get_pid_and_node_id=SimpleNamespace(remote=lambda: node_ref),
+            get_expert_weight_sync_layout=SimpleNamespace(remote=query_layout),
         )
 
         def qualified():
@@ -91,18 +85,13 @@ def _receiver_agreement_worker(rank, rendezvous, directory, fault):
         except RuntimeError as exception:
             error = str(exception)
         if fault in ("requested", "disabled", "serial", "cold_reject"):
-            assert (
-                error is None and updater.actor_weight_retention_enabled == (fault == "serial") and len(queries) == 1
-            )
-            assert updater.actor_weight_retention_requested == (fault != "disabled")
+            assert error is None and updater.actor_weight_retention_enabled == (fault == "serial")
         else:
-            assert error is not None and len(queries) == int(fault == "receiver")
+            assert error is not None
             assert ("lost its capability" if fault == "receiver" else "disagree") in error
-        assert len(gathers) == 1 + int(
-            fault in ("receiver", "serial", "cold_reject")
-        )  # Node gather, plus opt-in receiver qualification.
-        if fault == "disabled":
-            assert gathers == ["local-node"]  # Native payload; no fusion capability RPCs.
+        checks_receivers = fault in ("receiver", "serial", "cold_reject")
+        assert queries == int(checks_receivers and rank == 0)
+        assert gathers == 1 + int(checks_receivers)
         if fault == "receiver":
             from relax.backends.megatron.weight_update.utils import run_with_distributed_error_check
 
@@ -134,18 +123,13 @@ def _receiver_agreement_worker(rank, rendezvous, directory, fault):
         marker = torch.ones(1, dtype=torch.int32)
         dist.all_reduce(marker, group=dist.group.WORLD)
         assert marker.item() == 2 and not torch.cuda.is_initialized()
-        Path(directory, f"rank-{rank}.json").write_text(
-            json.dumps({"fault": fault, "queries": len(queries), "error": error})
-        )
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("fault", ["disabled", "switch", "requested", "receiver", "serial", "cold_reject"])
 def test_receiver_request_is_agreed_before_queries(tmp_path, fault):
-    context = mp.spawn(
-        _receiver_agreement_worker, args=(str(tmp_path / "rendezvous"), str(tmp_path), fault), nprocs=2, join=False
-    )
+    context = mp.spawn(_receiver_agreement_worker, args=(str(tmp_path / "rendezvous"), fault), nprocs=2, join=False)
     try:
         deadline = time.monotonic() + 45
         while not context.join(timeout=1):
@@ -156,5 +140,3 @@ def test_receiver_request_is_agreed_before_queries(tmp_path, fault):
                 process.terminate()
         for process in context.processes:
             process.join(timeout=5)
-    records = [json.loads((tmp_path / f"rank-{rank}.json").read_text()) for rank in range(2)]
-    assert all(record["fault"] == fault for record in records)

@@ -120,7 +120,7 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
 
     updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=chunks)
 
-    def send(tensors, *, dispatch_errors=None):
+    def send(tensors, *, dispatch_errors=None, retained=False):
         events.append(("send", {}))
         if fail_load == "dispatch":
             dispatch_errors.append("dispatch failed")
@@ -195,7 +195,7 @@ def test_retained_sync_requires_matching_native_quantization(
     }
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater.actor_weight_retention_requested = True
-    updater.actor_weight_retention_enabled = updater.actor_weight_retention_active = False
+    updater.actor_weight_retention_enabled = False
     updater.lora_enabled = updater._route_experts = False
     updater.quantization_config = {"quant_method": sender}
     updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1)
@@ -233,14 +233,15 @@ def test_retained_sync_fences_before_closing_receiver_session(module, quant_meth
         )
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater._route_experts = False
-    updater.actor_weight_retention_enabled = updater.actor_weight_retention_active = True
     updater.lora_enabled = updater.lora_adapter_mode = False
     updater.quantization_config = {"quant_method": quant_method} if quant_method else None
     updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1)
     updater.rollout_engines, updater.distributed_rollout_engines = [engine], []
     updater.weight_version = 0
-    updater.weights_getter = lambda: {}
-    updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=lambda weights: iter([[("weight", object())]]))
+    updater.weights_getter = Mock(side_effect=AssertionError("retained sync accessed CPU backup"))
+    updater._hf_weight_iterator = SimpleNamespace(
+        get_hf_weight_chunks=lambda weights, *, backup_done: iter([[("weight0", object())], [("weight1", object())]])
+    )
     weight_ack = {"success": True}
 
     def get(refs):
@@ -273,13 +274,14 @@ def test_retained_sync_fences_before_closing_receiver_session(module, quant_meth
     ):
         if failed_stage:
             with pytest.raises(RuntimeError, match="Routed weight load failed"):
-                updater.update_weights()
+                updater.update_weights(live_weights={}, backup_done=object())
         else:
-            updater.update_weights()
+            updater.update_weights(live_weights={}, backup_done=object())
     expected = ["pause_generation", "flush_cache"]
     if quant_method == "compressed-tensors":
         expected.append("restore")
-    expected.extend(["begin_weight_update", "send", "data_ack", "update_weights_from_tensor"])
+    # Submit the second bucket while the first is in flight, then drain both before the fence.
+    expected.extend(["begin_weight_update", "send", "send", "data_ack", "data_ack", "update_weights_from_tensor"])
     if quant_method == "compressed-tensors":
         expected.append("repack")
     if not failed_stage:
@@ -289,130 +291,6 @@ def test_retained_sync_fences_before_closing_receiver_session(module, quant_meth
     )
     assert [method for method, _ in events] == expected
     engine.continue_generation.remote.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "retained",
-        "retained_pending",
-        "retained_quantized",
-        "retained_quantized_pending",
-        "noop_gpu",
-        "noop_quantized",
-        "bf16_expert_hf",
-    ],
-)
-def test_weight_export_optimizes_only_retained_ordinary_ipc(module, monkeypatch, mode):
-    from types import SimpleNamespace
-
-    import torch
-
-    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-
-    events = []
-    inflight = set()
-    inflight_before_send = []
-    budget = 8
-    cuda = torch.device("cuda", 0)
-    quantized = "quantized" in mode
-    backup_pending = mode.endswith("_pending")
-    info = [
-        SimpleNamespace(name=name, attrs={"tensor_model_parallel": True}, size=8, dtype=torch.bfloat16)
-        for name in ("embedding", "head")
-    ]
-    standalone = mode == "bf16_expert_hf"
-    iterator = object.__new__(bridge.HfWeightIteratorBridge)
-    iterator.args = SimpleNamespace(colocate=True, update_weight_buffer_size=budget)
-    iterator._expert_router = iterator._direct_expert_layout = None
-    iterator.quantization_config = {"quant_method": "fp8"} if quantized else None
-    iterator._bf16_expert_buckets = [[info[0]]] if standalone else None
-    iterator._packed_expert_sync = iterator.lora_merge_mode = False
-    iterator._expert_buckets = iterator._expert_broadcast_caches = []
-    iterator._vanilla_key_map = iterator._gdn_split_sizes = {}
-    iterator._non_expert_buckets = [[item] for item in info]
-    iterator._async_weight_gather = True
-    iterator._iter_bf16_expert_chunks = lambda _: iter([[("experts.weight", torch.zeros(4))]])
-    iterator._bridge_converter = SimpleNamespace(
-        init_tasks=lambda: None,
-        broadcast_and_apply_configs=lambda: None,
-        convert=lambda name, value: [(name, value)],
-    )
-
-    def gather(pairs, *, gdn_split_sizes, contiguous_output_min_bytes=None):
-        ((param, _),) = pairs
-        events.append(("gather", param.name, contiguous_output_min_bytes))
-        return [torch.zeros(4, dtype=torch.bfloat16)]
-
-    updater = object.__new__(module.UpdateWeightFromTensor)
-    updater._hf_weight_iterator = iterator
-    updater._route_experts = updater.use_distribute = updater.lora_enabled = False
-    updater.actor_weight_retention_enabled = updater.actor_weight_retention_active = not mode.startswith("noop_")
-    updater.quantization_config = iterator.quantization_config
-    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1)
-    updater.weights_getter = lambda: {"backing": SimpleNamespace(device=cuda)}
-    updater.rollout_engines = updater.distributed_rollout_engines = []
-    updater.weight_version = 0
-    updater._routed_engine_call = Mock()
-
-    def wait(refs, *, error=None):
-        inflight.difference_update(refs)
-
-    updater._wait_for_ipc = wait
-
-    def send(chunk, *, dispatch_errors):
-        events.append(("send", *(name for name, _ in chunk)))
-        refs = [chunk[0][0]]
-        inflight_before_send.append(len(inflight))
-        inflight.update(refs)
-        return refs, None
-
-    updater._send_hf_params = send
-    monkeypatch.setenv("RELAX_COLOCATE_OVERLAP_WEIGHT_BACKUP", "1")
-    monkeypatch.setattr(module.ray, "get", lambda refs: refs)
-    monkeypatch.setattr(module.dist, "barrier", Mock())
-    monkeypatch.setattr(module.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(module, "get_gloo_group", lambda: "gloo")
-    monkeypatch.setattr(module.device_utils, "maybe_backend_barrier_on_weight_chunk", Mock())
-    monkeypatch.setattr(module.MultiprocessingSerializer, "serialize", Mock(return_value="fence"))
-    monkeypatch.setattr(bridge.device_utils, "make_current_torch_device", lambda: cuda)
-    monkeypatch.setattr(bridge.mpu, "get_tensor_model_parallel_world_size", lambda: 1 if quantized else 2)
-    monkeypatch.setattr(bridge, "_load_and_broadcast", lambda *args, **kwargs: [torch.zeros(2)])
-    monkeypatch.setattr(bridge, "all_gather_params_async", gather)
-    monkeypatch.setattr(torch.version, "hip", None)
-    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append(("trim",)))
-
-    backup_done = Mock()
-    backup_done.query.side_effect = [False, True] if backup_pending else [True]
-    updater.update_weights(backup_done=backup_done)
-    assert not inflight
-
-    if mode.startswith("retained"):
-        contiguous_min_bytes = None if quantized else budget
-        expected = [
-            ("gather", "embedding", contiguous_min_bytes),
-            ("send", "embedding"),
-            ("gather", "head", contiguous_min_bytes),
-            ("send", "head"),
-        ]
-        expected.insert(2 if backup_pending else 0, ("trim",))
-        assert events == expected
-        assert backup_done.query.call_count == (2 if backup_pending else 1)
-        assert inflight_before_send == [0, 1]
-    else:
-        backup_done.query.assert_not_called()
-        expected = [
-            ("gather", "embedding", None),
-            ("gather", "head", None),
-            ("send", "embedding"),
-            ("send", "head"),
-        ]
-        if mode == "noop_quantized":
-            assert inflight_before_send == [0, 1]
-        if standalone:
-            expected.append(("send", "experts.weight"))
-        assert events == expected
 
 
 def test_retained_quantized_large_tensor_flush_preserves_fused_pair(module):

@@ -88,11 +88,16 @@ def test_retained_weights_release_after_both_readers_and_never_resume_on_failure
         events.append("begin")
         return backup_event
 
-    def update(*, backup_done=None):
+    def update(*, live_weights=None, backup_done=None):
         assert backup_done is (backup_event if retain_actor_weights else None)
         # Simulate a checkpoint having destroyed NCCL groups before this call.
         assert "reload_groups" in events
-        assert set(actor.weight_updater.weights_getter()) == set(expected)
+        if retain_actor_weights:
+            assert all(live_weights[name] is tensor for name, tensor in getter())
+            with pytest.raises(RuntimeError, match="awaiting completion"):
+                actor.weight_updater.weights_getter()
+        else:
+            assert live_weights is None and set(actor.weight_updater.weights_getter()) == set(expected)
         if failure == "update":
             raise RuntimeError("injected update failure")
         events.append("copy_and_close_ack")
@@ -113,7 +118,6 @@ def test_retained_weights_release_after_both_readers_and_never_resume_on_failure
         weight_version=1,
         weights_getter=lambda: actor.weights_backuper.get("actor"),
         actor_weight_retention_enabled=retain_actor_weights,
-        actor_weight_retention_active=False,
         update_weights=update,
         resume_generation_after_sync=lambda: events.append("continue"),
     )
@@ -209,7 +213,6 @@ def test_retained_weights_release_after_both_readers_and_never_resume_on_failure
         assert not {"begin", "release_actor", "continue"}.intersection(events)
     assert actor.weights_backuper.get("actor") is expected
     assert actor._actor_weights_pending_sync is False
-    assert actor.weight_updater.actor_weight_retention_active is False
     assert cleanup == [not (retain_actor_weights and overlap)]
 
     if recovery:

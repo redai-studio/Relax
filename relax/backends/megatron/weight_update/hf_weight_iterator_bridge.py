@@ -4,7 +4,8 @@ import dataclasses
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from itertools import chain
 
 import torch
 import torch.distributed as dist
@@ -399,48 +400,27 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 router.replicated_bytes,
             )
 
-    def get_hf_weight_chunks(
-        self,
-        megatron_local_weights,
-        *,
-        retained_ordinary_ipc: bool = False,
-        backup_done: torch.cuda.Event | None = None,
-    ):
+    def get_hf_weight_chunks(self, megatron_local_weights, *, backup_done: torch.cuda.Event | None = None):
+        native_export = self._bf16_expert_buckets is None and self._expert_router is None
+        params = self._iter_hf_params(megatron_local_weights, include_experts=native_export, backup_done=backup_done)
+        chunk_size = self.args.update_weight_buffer_size
         if self._bf16_expert_buckets is not None:
+            expert_chunks = self._iter_bf16_expert_chunks(megatron_local_weights)
             if self._packed_expert_sync:
-                yield from _chunk_with_mla_pairing(
-                    self._iter_hf_params(megatron_local_weights, include_experts=False),
-                    chunk_size=self.args.update_weight_buffer_size,
-                )
-                # Yield each native projection/range immediately
-                # instead of materializing the next layer through chunk lookahead.
-                yield from self._iter_bf16_expert_chunks(megatron_local_weights)
+                yield from _chunk_with_mla_pairing(params, chunk_size)
+                # Packed projections are already split into native IPC chunks.
+                yield from expert_chunks
                 return
-            yield from _chunk_with_mla_pairing(
-                self._iter_bf16_expert_params(megatron_local_weights), chunk_size=self.args.update_weight_buffer_size
-            )
-            return
-        if self._expert_router is not None:
+            params = chain(params, chain.from_iterable(expert_chunks))
+        elif self._expert_router is not None:
             yield from self._iter_routed_expert_chunks(megatron_local_weights)
+        retained_native = native_export and backup_done is not None
         yield from _chunk_with_mla_pairing(
-            self._iter_hf_params(
-                megatron_local_weights,
-                include_experts=self._expert_router is None,
-                retained_ordinary_ipc=retained_ordinary_ipc,
-                backup_done=backup_done,
-            ),
-            chunk_size=self.args.update_weight_buffer_size,
-            yield_full_buckets=retained_ordinary_ipc,
-            yield_large_singletons=backup_done is not None and bool(self.quantization_config),
+            params,
+            chunk_size,
+            yield_full_buckets=retained_native and not self.quantization_config,
+            yield_large_singletons=retained_native and bool(self.quantization_config),
         )
-
-    def _iter_bf16_expert_params(self, megatron_local_weights, *, include_non_experts=True):
-        # Preserve the current GDN and vision conversion; only expert ownership
-        # and transport differ. ETP1 owners already hold complete expert tensors.
-        if include_non_experts:
-            yield from self._iter_hf_params(megatron_local_weights, include_experts=False)
-        for chunk in self._iter_bf16_expert_chunks(megatron_local_weights):
-            yield from chunk
 
     def _iter_bf16_expert_chunks(self, megatron_local_weights):
         group = mpu.get_expert_model_parallel_group()
@@ -467,7 +447,6 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         megatron_local_weights,
         *,
         include_experts=True,
-        retained_ordinary_ipc: bool = False,
         backup_done: torch.cuda.Event | None = None,
     ):
         """Yield individual (name, tensor) pairs for all params.
@@ -485,24 +464,21 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         t_start = time.monotonic()
         device = device_utils.make_current_torch_device()
         rank = dist.get_rank()
-        # Inspect the shared source once, including ranks with no owned weights in a bucket.
-        full_device_sync = device.type != "cpu" and any(
-            weight.device.type == "cpu" for weight in megatron_local_weights.values()
+        retained_native = include_experts and backup_done is not None
+        retained_quantized = retained_native and bool(self.quantization_config)
+        contiguous_min_bytes = (
+            self.args.update_weight_buffer_size
+            if retained_native and not retained_quantized and self._async_weight_gather
+            else None
         )
-        gather_options = {}
-        if retained_ordinary_ipc and self._async_weight_gather:
-            gather_options["contiguous_output_min_bytes"] = self.args.update_weight_buffer_size
-        trim_quantized_cache = backup_done is not None and bool(self.quantization_config)
+        trim_tp_size = 0
         if (
-            (gather_options or trim_quantized_cache)
-            and backup_done is not None
+            (contiguous_min_bytes is not None or retained_quantized)
             and device.type == "cuda"
             and torch.version.hip is None
             and torch.cuda.memory.get_allocator_backend() == "native"
         ):
             trim_tp_size = mpu.get_tensor_model_parallel_world_size()
-        else:
-            trim_tp_size = 0
         # Eagerly init bridge converter so all ranks are ready before broadcast.
         self._bridge_converter.init_tasks()
         self._bridge_converter.broadcast_and_apply_configs()
@@ -526,7 +502,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 self._vanilla_key_map,
                 device,
                 rank,
-                full_device_sync=full_device_sync,
+                full_device_sync=backup_done is None,
                 merge_fn=merge_fn,
             )
             all_converted = []
@@ -549,30 +525,16 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
 
         # --- Non-expert weights: original path ---
         for bucket_infos in self._non_expert_buckets:
-            if trim_tp_size and backup_done is not None:
-                for info in bucket_infos:
-                    if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX):
-                        continue
-                    sharded = (
-                        info.attrs.get("tensor_model_parallel", False)
-                        and info.attrs.get("parallel_mode") != "duplicated"
-                    )
-                    size = info.size * (trim_tp_size if sharded else 1)
-                    if trim_quantized_cache:
-                        large = info.dtype == torch.bfloat16 and 2 * size >= self.args.update_weight_buffer_size
-                    else:
-                        large = (
-                            len(bucket_infos) == 1
-                            and sharded
-                            and trim_tp_size > 1
-                            and size > self.args.update_weight_buffer_size
-                        )
-                    if large:
-                        if backup_done.query():
-                            # Clear inactive export storage before PP broadcast or TP gather grows the next bucket.
-                            torch.cuda.empty_cache()
-                            trim_tp_size = 0
-                        break
+            if (
+                trim_tp_size
+                and _needs_export_cache_trim(
+                    bucket_infos, trim_tp_size, self.args.update_weight_buffer_size, retained_quantized
+                )
+                and backup_done.query()
+            ):
+                # Reclaim inactive storage once the backup has finished, before a large gather.
+                torch.cuda.empty_cache()
+                trim_tp_size = 0
             t_b0 = time.monotonic()
             params = _load_and_broadcast(
                 bucket_infos,
@@ -580,7 +542,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 self._vanilla_key_map,
                 device,
                 rank,
-                full_device_sync=full_device_sync,
+                full_device_sync=backup_done is None,
                 merge_fn=merge_fn,
             )
             t_b1 = time.monotonic()
@@ -597,7 +559,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                             if not info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
                         ],
                         gdn_split_sizes=self._gdn_split_sizes,
-                        **gather_options,
+                        contiguous_output_min_bytes=contiguous_min_bytes,
                     )
                 )
                 t_gather_total += time.monotonic() - t_g0
@@ -622,7 +584,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 if gathered_params is not None:
                     gathered = next(gathered_params)
                 elif (
-                    trim_quantized_cache
+                    retained_quantized
                     and rank != info.src_rank
                     and param.dtype == torch.bfloat16
                     and 2 * param.nbytes >= self.args.update_weight_buffer_size
@@ -886,10 +848,24 @@ def _bucket_by_size(infos, args, *, buffer_size: int | None = None):
     return buckets
 
 
+def _needs_export_cache_trim(infos: Sequence[ParamInfo], tp_size: int, budget: int, quantized: bool) -> bool:
+    for info in infos:
+        if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX):
+            continue  # PLE streams individual shards.
+        sharded = info.attrs.get("tensor_model_parallel", False) and info.attrs.get("parallel_mode") != "duplicated"
+        gathered_size = info.size * (tp_size if sharded else 1)
+        if quantized:
+            if info.dtype == torch.bfloat16 and 2 * gathered_size >= budget:
+                return True
+        elif len(infos) == 1 and sharded and tp_size > 1 and gathered_size > budget:
+            return True
+    return False
+
+
 def _load_to_gpu(
     bucket_infos, megatron_local_weights, vanilla_key_map, device, rank, *, full_device_sync: bool, merge_fn=None
 ):
-    """Load params from CPU dict to GPU.
+    """Materialize a bucket from the Actor weight source on the export device.
 
     No broadcast. When ``merge_fn`` is given (LoRA merge mode), each owned
     param is passed through it to fold in its LoRA adapter before the
@@ -898,10 +874,8 @@ def _load_to_gpu(
     params = []
     for info in bucket_infos:
         if rank == info.src_rank:
-            vanilla_key = vanilla_key_map[info.name]
-            cpu_tensor = megatron_local_weights[vanilla_key]
-            gpu_tensor = cpu_tensor.to(device=device, non_blocking=_NON_BLOCKING)
-            param = torch.nn.Parameter(gpu_tensor, requires_grad=False)
+            source = megatron_local_weights[vanilla_key_map[info.name]]
+            param = torch.nn.Parameter(source.to(device=device, non_blocking=_NON_BLOCKING), requires_grad=False)
         else:
             param = torch.nn.Parameter(torch.empty(info.shape, dtype=info.dtype, device=device), requires_grad=False)
         for key, value in info.attrs.items():
@@ -909,8 +883,7 @@ def _load_to_gpu(
         if merge_fn is not None and rank == info.src_rank:
             param = merge_fn(info, param, megatron_local_weights, device)
         params.append(param)
-    # CPU snapshots retain the native full-device fence on every rank.
-    # Retained GPU sources only wait for export preparation, leaving D2H backup in flight.
+    # Retained sources can leave D2H in flight. Every other device export uses the native fence.
     if device.type != "cpu":
         if full_device_sync:
             device_module.synchronize()
