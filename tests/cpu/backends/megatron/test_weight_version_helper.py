@@ -25,8 +25,8 @@ def test_consumed_weight_version_helper_selects_source_by_mode():
     assert actor_module._consumed_weight_version(None, engine_client) == "3"
     # Offline SFT: no weight publisher exists; the consumption point is unknown.
     assert actor_module._consumed_weight_version(None, None) is None
-    # Backend not yet initialized carries no version.
-    assert actor_module._consumed_weight_version(None, SimpleNamespace(backend=SimpleNamespace())) is None
+    # Backend published nothing yet: the property returns None, not a number.
+    assert actor_module._consumed_weight_version(None, SimpleNamespace(backend=SimpleNamespace(published_weight_version=None))) is None
 
 
 def test_published_version_joins_the_managed_sequence_not_attempts():

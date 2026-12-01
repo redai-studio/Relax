@@ -382,7 +382,9 @@ def _consumed_weight_version(updater: Any, engine_client: Any) -> str | None:
     if updater is not None:
         return str(updater.weight_version)
     if engine_client is not None:
-        version = getattr(engine_client.backend, "published_weight_version", None)
+        # create_client() constructs the backend at startup, so it always
+        # exists here; a ``None`` version means no publication is confirmed yet.
+        version = engine_client.backend.published_weight_version
         return str(version) if version is not None else None
     return None
 

@@ -659,6 +659,24 @@ def test_cli_reports_samples_with_no_loss_mask_as_unknown(tmp_path, capsys):
     assert summary["oldest_lag_max"] == 6  # version-level metric unaffected
 
 
+def test_cli_rejects_a_non_object_record(tmp_path, capsys):
+    # json.loads(b"null") succeeds with None, which is the same sentinel as a
+    # skipped torn tail. A complete-but-wrong-shaped line must be an error, not
+    # a silent disappearance of one train record.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    train = root / "train" / "step_00000003_dp_000.jsonl"
+    train.parent.mkdir(parents=True)
+    train.write_bytes(b"null\n" + json.dumps(TRAIN_ROW).encode("utf-8") + b"\n")
+    _write_committed_stage(root)
+
+    assert main([str(root)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"{train}:1" in captured.err
+    assert "non-object JSON" in captured.err
+
+
 def test_cli_rejects_a_corrupt_line_that_is_not_the_tail(tmp_path, capsys):
     # A crash can only tear the FINAL line. A damaged record in the middle of
     # the train stream means the consumption evidence is incomplete; skipping

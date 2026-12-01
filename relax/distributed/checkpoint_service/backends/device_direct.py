@@ -272,7 +272,7 @@ class DeviceDirectBackend(CommBackend):
         which this reports rather than the attempt count. The traditional path
         has no such sequence and uses ``weight_version``.
         """
-        publisher = getattr(self, "_managed_lora_publisher", None)
+        publisher = self._managed_lora_publisher
         if publisher is None:
             return self.weight_version
         return publisher.published_version

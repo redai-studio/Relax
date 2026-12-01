@@ -271,7 +271,7 @@ def _non_blank_lines(handle: Any) -> Iterator[tuple[int, bytes]]:
             yield line_number, raw
 
 
-def _parse_line(path: Path, line_number: int, raw: bytes, *, is_last: bool) -> dict[str, Any]:
+def _parse_line(path: Path, line_number: int, raw: bytes, *, is_last: bool) -> dict[str, Any] | None:
     """Parse one line, tolerating a torn tail and rejecting corrupt interiors.
 
     Lines are read as raw bytes and decoded inside the guard: writers emit
@@ -280,10 +280,14 @@ def _parse_line(path: Path, line_number: int, raw: bytes, *, is_last: bool) -> d
     Text-mode iteration would raise UnicodeDecodeError from the line iterator
     itself, before any json guard; ``json.loads`` on bytes performs the decode
     and raises the same error inside this try block.
+
+    A line that parses but is not a JSON object is corrupt, not a torn tail:
+    ``json.loads(b"null")`` succeeds with ``None``, which would otherwise be
+    indistinguishable from the skipped tail and silently drop a whole record.
     """
 
     try:
-        return json.loads(raw)
+        row = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         if not is_last:
             raise CorruptStreamError(path, line_number, type(error).__name__) from error
@@ -292,6 +296,11 @@ def _parse_line(path: Path, line_number: int, raw: bytes, *, is_last: bool) -> d
         # on a crashed run is exactly this audit's use case.
         logger.warning("version_audit: skipping torn tail line %s:%d", path, line_number)
         return None
+    if not isinstance(row, dict):
+        # Not a torn tail: the bytes are complete but the record is the wrong
+        # shape, so skipping it would lose consumption evidence.
+        raise CorruptStreamError(path, line_number, f"non-object JSON {type(row).__name__}")
+    return row
 
 
 def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
