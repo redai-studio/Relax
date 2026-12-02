@@ -3,7 +3,7 @@
 # Adapted from Miles (Apache-2.0):
 # https://github.com/radixark/miles/blob/6f52e0b3021484e8d6ad0d43c1074100adc8e4b9/tools/convert_deepseek_v4_1_to_bf16.py
 
-"""Prepare V4.1 BF16 HF weights, optionally retaining the native vision branch.
+"""Prepare a DeepSeek-V4.1 Flash-1017 BF16 HF checkpoint with its native vision branch.
 
 Process one tensor at a time; raw tensors (including the large Engram tables)
 are streamed without loading them into Torch. No Miles or GPU dependency.
@@ -54,7 +54,7 @@ def read_header(path: Path) -> tuple[dict[str, Any], int]:
 
 
 def convert_config(
-    config: dict[str, Any], *, keep_vision: bool = False, decoder_layers: int | None = None
+    config: dict[str, Any], *, keep_vision: bool = True, decoder_layers: int | None = None
 ) -> dict[str, Any]:
     if config.get("model_type") != "deepseek_v41" or not config.get("text_config"):
         raise ValueError("Expected an original V4.1 composite checkpoint with text_config.")
@@ -66,10 +66,10 @@ def convert_config(
     if decoder_layers is not None and (
         not keep_vision or not 1 <= decoder_layers <= config["text_config"]["num_hidden_layers"]
     ):
-        raise ValueError("--decoder-layers requires --keep-vision and a nonempty prefix within the original decoder.")
+        raise ValueError("--decoder-layers requires a multimodal conversion and a nonempty prefix within the decoder.")
     if keep_vision:
         if not config.get("vision_config"):
-            raise ValueError("--keep-vision requires the original composite vision_config.")
+            raise ValueError("Expected vision_config in the original multimodal checkpoint.")
         text = {k: v for k, v in config["text_config"].items() if not k.startswith("dspark_")}
         text.pop("quantization_config", None)
         text["num_nextn_predict_layers"] = 0
@@ -115,7 +115,7 @@ def converted_entry(name: str, entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def plan_conversion(
-    src: Path, *, keep_vision: bool = False, decoder_layers: int | None = None
+    src: Path, *, keep_vision: bool = True, decoder_layers: int | None = None
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Inspect all headers, scales and indexed tensors before writing anything."""
     config = convert_config(
@@ -290,7 +290,7 @@ def convert(
     device: str = "cpu",
     resume: bool = False,
     check_only: bool = False,
-    keep_vision: bool = False,
+    keep_vision: bool = True,
     decoder_layers: int | None = None,
 ) -> None:
     src, dst = src.resolve(), dst.resolve()
@@ -390,8 +390,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--keep-vision",
-        action="store_true",
-        help="Retain native vision weights, image router biases, renderer and processor in a composite BF16 model.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep native vision weights, image router biases, renderer and processor (default: enabled).",
     )
     parser.add_argument(
         "--decoder-layers",

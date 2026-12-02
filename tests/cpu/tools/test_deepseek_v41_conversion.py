@@ -148,10 +148,10 @@ def _checkpoint(
 def test_conversion_preserves_text_weights_and_frozen_engram(converter: ModuleType, tmp_path: Path) -> None:
     src, dst = tmp_path / "source", tmp_path / "converted"
     expected = _checkpoint(src)
-    converter.convert(src, dst, check_only=True)
+    converter.convert(src, dst, keep_vision=False, check_only=True)
     assert not dst.exists()
 
-    converter.convert(src, dst)
+    converter.convert(src, dst, keep_vision=False)
     index = json.loads((dst / "model.safetensors.index.json").read_text())
     assert index["weight_map"].keys() == expected.keys()
     assert index["metadata"]["total_size"] == sum(
@@ -188,34 +188,34 @@ def test_missing_scale_is_rejected_before_writing(converter: ModuleType, tmp_pat
     src, dst = tmp_path / "source", tmp_path / "converted"
     _checkpoint(src, omit_dense_scale=True)
     with pytest.raises(ValueError, match="Missing or incompatible scale.*layers.0.attn.wq_a.weight"):
-        converter.convert(src, dst)
+        converter.convert(src, dst, keep_vision=False)
     assert not dst.exists()
 
 
 def test_resume_retains_completed_shards_and_rejects_another_source(converter: ModuleType, tmp_path: Path) -> None:
     src, dst = tmp_path / "source", tmp_path / "converted"
     _checkpoint(src)
-    converter.convert(src, dst)
+    converter.convert(src, dst, keep_vision=False)
     before = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in dst.glob("*.safetensors")}
-    converter.convert(src, dst, resume=True)
+    converter.convert(src, dst, keep_vision=False, resume=True)
     after = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in dst.glob("*.safetensors")}
     assert after == before
 
     other = tmp_path / "another-source"
     shutil.copytree(src, other)
     with pytest.raises(ValueError, match="matching conversion.json"):
-        converter.convert(other, dst, resume=True)
+        converter.convert(other, dst, keep_vision=False, resume=True)
     assert json.loads((dst / "conversion.json").read_text())["complete"] is True
 
 
 def test_resume_rejects_a_truncated_output_shard(converter: ModuleType, tmp_path: Path) -> None:
     src, dst = tmp_path / "source", tmp_path / "converted"
     _checkpoint(src)
-    converter.convert(src, dst)
+    converter.convert(src, dst, keep_vision=False)
     shard = dst / "model-00001-of-00002.safetensors"
     shard.write_bytes(shard.read_bytes()[:-1])
     with pytest.raises(ValueError, match="Existing shard is incomplete or incompatible"):
-        converter.convert(src, dst, resume=True)
+        converter.convert(src, dst, keep_vision=False, resume=True)
     assert json.loads((dst / "conversion.json").read_text())["complete"] is False
 
 
@@ -227,14 +227,14 @@ def test_frozen_vision_sft_checkpoint_roundtrip(converter: ModuleType, tmp_path:
 
     src, base, dcp_dir, output = (tmp_path / name for name in ("src", "base", "iter_0000001", "export"))
     source = _checkpoint(src, multimodal=True)
-    converter.convert(src, base, keep_vision=True, decoder_layers=1, check_only=True)
+    converter.convert(src, base, decoder_layers=1, check_only=True)
     assert not base.exists()
-    converter.convert(src, base, keep_vision=True, decoder_layers=1)
-    converter.convert(src, base, keep_vision=True, decoder_layers=1, resume=True)
+    converter.convert(src, base, decoder_layers=1)
+    converter.convert(src, base, decoder_layers=1, resume=True)
     with pytest.raises(ValueError, match="matching conversion.json"):
         other = tmp_path / "other"
         shutil.copytree(src, other)
-        converter.convert(other, base, resume=True, decoder_layers=1, keep_vision=True)
+        converter.convert(other, base, resume=True, decoder_layers=1)
     config = json.loads((base / "config.json").read_text())
     assert config["image_token_id"] == 7
     assert "quantization_config" not in config
