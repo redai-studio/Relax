@@ -190,6 +190,8 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
     cu_seqlens instead of the pre-split + cp-multiplied form, and by model.py
     to route those through the forward.
     """
+    if getattr(args, "qwen38_sft_mok_packing", False) and not getattr(model, "supports_qwen38_sft_mok_packing", False):
+        raise ValueError("--qwen38-sft-mok-packing needs a Bridge model that consumes qwen38_sft_document_alignment")
     if getattr(model, "uses_unsplit_forward", False):
         args.uses_unsplit_forward = True
         return

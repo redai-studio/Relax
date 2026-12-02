@@ -46,7 +46,13 @@ def test_index_workers_default_override_and_validation(tmp_path, monkeypatch, wo
 
 def _args(path):
     return Namespace(
-        loss_type="sft", prompt_data=path, rollout_batch_size=2, num_epoch=1, num_rollout=None, eval_size=None
+        loss_type="sft",
+        prompt_data=path,
+        rollout_batch_size=2,
+        num_epoch=1,
+        num_rollout=None,
+        eval_size=None,
+        generation_task=None,
     )
 
 
@@ -152,7 +158,7 @@ def test_controller_limits_offsets_references_to_sft_config(role):
 
     def service(cls, **kwargs):
         seen.append(kwargs["config"])
-        return SimpleNamespace()
+        return SimpleNamespace(generation_task=None)
 
     ns = {
         "threading": threading,
@@ -162,10 +168,14 @@ def test_controller_limits_offsets_references_to_sft_config(role):
         "logger": Mock(),
     }
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), ns)
-    config = Namespace(prompt_data="train.jsonl")
+    config = Namespace(prompt_data="train.jsonl", generation_task=None)
     cache = {"train.jsonl": object()}
     owner = SimpleNamespace(
-        config=config, _sft_line_offsets_cache=cache, _health_manager=SimpleNamespace(status=None), runtime_env=None
+        config=config,
+        _sft_line_offsets_cache=cache,
+        _health_manager=SimpleNamespace(status=None, generation_task=None),
+        runtime_env=None,
+        generation_task=None,
     )
     result = ns["_create_service_task"](owner, role, object, 0, None, None, defer_deploy=True)
     assert result[2] is None
