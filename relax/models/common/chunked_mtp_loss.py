@@ -41,6 +41,9 @@ def _roll_mtp_labels_and_mask(
     packed_seq_params=None,
     sequence_roll_context=None,
     roll_depth: int = 0,
+    *,
+    label_field: str = "labels",
+    **layout_kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Preserve packed CP roll metadata while supporting the legacy scalar
     API."""
@@ -52,8 +55,9 @@ def _roll_mtp_labels_and_mask(
             cp_group=cp_group,
             packed_seq_params=packed_seq_params,
             roll_context=sequence_roll_context,
-            sequence_fields=["labels", "loss_mask"],
+            sequence_fields=[label_field, "loss_mask"],
             roll_depth=roll_depth,
+            **layout_kwargs,
         )
         return labels, loss_mask, loss_mask.sum()
 
@@ -201,10 +205,20 @@ def _chunked_head_ce(
 
 
 def _save_mtp_loss_to_tracker(
-    mtp_loss, num_tokens, layer_number, config, correct=None, total=None, *, global_num_tokens=None, cp_size=1
+    mtp_loss,
+    num_tokens,
+    layer_number,
+    config,
+    correct=None,
+    total=None,
+    *,
+    global_num_tokens=None,
+    cp_size=1,
+    avg_group=None,
 ):
     """Log MTP loss across the legacy and token-aware tracker APIs."""
-    avg_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
+    if avg_group is None:
+        avg_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
     denominator = num_tokens if global_num_tokens is None else global_num_tokens
     # Preserve the Qwen3.8 baseline's mean of per-microbatch raw CEs,
     # independently of the new runtime's token-weighted objective tracker.
@@ -258,21 +272,29 @@ def _resolve_chunk_size() -> int:
     return cs if cs > 0 else 1024
 
 
-def _chunked_mtp_enabled() -> bool:
-    """Gate: chunk MTP heads only for the MTP + sft-chunked-logits SFT run.
+def _chunked_mtp_enabled(args=None) -> bool:
+    """Check the SFT opt-in, including callers on the legacy MCore patch."""
+    if args is None:
+        try:
+            from megatron.training.global_vars import get_args
 
-    MUST match the mtp_output_layer_calls==0 gate in relax/backends/megatron/
-    model.py (single source of truth for the _passthrough accounting).
-    """
-    try:
-        from megatron.training.global_vars import get_args
-
-        args = get_args()
-    except Exception:
-        return False
+            args = get_args()
+        except Exception:
+            return False
     if args is None:
         return False
     return bool(getattr(args, "enable_mtp_training", False)) and bool(getattr(args, "sft_chunked_logits", False))
+
+
+def should_chunk_mtp_loss(config, *, args=None) -> bool:
+    """Select the same MTP head path for Core and Relax's output bypass."""
+    if (
+        getattr(config, "mtp_loss_type", "ce") == "e2e_tv"
+        or getattr(config, "mtp_loss_early_backward", False)
+        or (config.cross_entropy_loss_fusion and config.cross_entropy_fusion_impl == "linear")
+    ):
+        return False
+    return _chunked_mtp_enabled() if args is None else _chunked_mtp_enabled(args)
 
 
 def _main_update_token_normalization_enabled() -> bool:
@@ -330,6 +352,9 @@ def process_mtp_loss(
     # ---- chunked native path ----
     hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
     hidden_states = hidden_states_list[0] if main_hidden_states is None else main_hidden_states
+    layout_kwargs = (
+        {"cp_layout": getattr(config, "attention_cp_layout", None)} if "cp_layout" in _ROLL_TENSOR_PARAMETERS else {}
+    )
 
     derived_labels_from_input_ids = labels is None
     if derived_labels_from_input_ids:
@@ -344,6 +369,7 @@ def process_mtp_loss(
             roll_context=sequence_roll_context,
             sequence_fields=["input_ids", "loss_mask"],
             roll_depth=0,
+            **layout_kwargs,
         )
     mtp_labels = labels.clone()
     if loss_mask is None:
@@ -430,6 +456,8 @@ def process_mtp_loss(
             packed_seq_params=packed_seq_params,
             sequence_roll_context=sequence_roll_context,
             roll_depth=mtp_layer_number + int(derived_labels_from_input_ids),
+            label_field="input_ids" if derived_labels_from_input_ids else "labels",
+            **layout_kwargs,
         )
 
         layer_loss_mask = loss_mask
@@ -442,6 +470,7 @@ def process_mtp_loss(
                 roll_context=sequence_roll_context,
                 sequence_fields=["mtp_input_mask"],
                 roll_depth=mtp_layer_number,
+                **layout_kwargs,
             )
             cumulative_mtp_input_mask = (
                 mtp_input_mask if cumulative_mtp_input_mask is None else cumulative_mtp_input_mask & mtp_input_mask
@@ -485,6 +514,7 @@ def process_mtp_loss(
                 total,
                 global_num_tokens=global_num_tokens,
                 cp_size=cp_size,
+                avg_group=metric_avg_group,
             )
         mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
         if config.calculate_per_token_loss:

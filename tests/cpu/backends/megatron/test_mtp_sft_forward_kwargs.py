@@ -144,17 +144,25 @@ def test_hybrid_sft_keeps_mtp_supervision_separate_from_main_labels(monkeypatch,
 
     from relax.backends.megatron.model import _bypass_output_layer, _native_mtp_output_calls
 
-    args = Namespace(enable_mtp_training=True, sft_chunked_logits=True)
+    args = Namespace(enable_mtp_training=True, sft_chunked_logits=True, sft_logits_chunk_size=2)
     monkeypatch.setattr(global_vars, "get_args", lambda: args)
     monkeypatch.setattr(native.MTPLossLoggingHelper, "should_collect_acceptance", lambda: False)
-    monkeypatch.setattr(native.MTPLossLoggingHelper, "save_loss_to_tracker", lambda *a, **k: None)
+    monkeypatch.setattr(native.MTPLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0))
+    metric_group = object()
+    tracked_losses = []
+
+    def track_loss(loss_sum, num_tokens, *args, avg_group, **kwargs):
+        assert avg_group is metric_group
+        tracked_losses.append(loss_sum.detach() / num_tokens)
+
+    monkeypatch.setattr(native.MTPLossLoggingHelper, "save_loss_to_tracker", track_loss)
 
     batch = SimpleNamespace(
         tokens=torch.tensor([[1, 2, 3, 4]]),
         shifted_labels=torch.tensor([[8, 7, 6, 0]]),
-        mask=torch.tensor([[True, True, False, False]]),
+        mask=torch.tensor([[True, True, True, True]]),
         conditioning=torch.tensor([[True, True, False, True]]),
-        hidden=torch.randn(4, 1, 2, requires_grad=True),
+        hidden=(torch.arange(8).reshape(4, 1, 2).float() / 8).requires_grad_(),
     )
     config = SimpleNamespace(
         fine_grained_activation_offloading=False,
@@ -164,7 +172,9 @@ def test_hybrid_sft_keeps_mtp_supervision_separate_from_main_labels(monkeypatch,
         freeze_base_model_for_mtp=False,
         mtp_num_layers=1,
         mtp_loss_scaling_factor=1.0,
-        cross_entropy_loss_fusion=False,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="native",
+        mtp_detach_lm_head=False,
         cuda_graph_impl="none",
         calculate_per_token_loss=False,
         use_mup=False,
@@ -180,7 +190,7 @@ def test_hybrid_sft_keeps_mtp_supervision_separate_from_main_labels(monkeypatch,
         def __call__(self, *, input_ids, hidden_states, mtp_input_mask, **kwargs):
             torch.testing.assert_close(input_ids, batch.tokens)
             torch.testing.assert_close(mtp_input_mask, batch.conditioning)
-            return torch.cat([hidden_states, hidden_states + 2])
+            return torch.cat([hidden_states - 3, hidden_states + 2])
 
     class Head(torch.nn.Module):
         sequence_parallel = False
@@ -222,7 +232,7 @@ def test_hybrid_sft_keeps_mtp_supervision_separate_from_main_labels(monkeypatch,
         mtp_process=True,
         mtp=mtp,
         post_process=True,
-        pg_collection=SimpleNamespace(cp=None, dp_cp=object()),
+        pg_collection=SimpleNamespace(cp=None, dp_cp=object(), dp_cp_gtp_remat=metric_group),
         tp_group=None,
         decoder=lambda *, hidden_states, **kwargs: hidden_states,
         embedding=None,
@@ -249,7 +259,21 @@ def test_hybrid_sft_keeps_mtp_supervision_separate_from_main_labels(monkeypatch,
             },
         )
 
-    [mtp_logits] = ce_logits
-    torch.testing.assert_close(mtp_logits, (batch.hidden + 2) @ head.weight.T)
+    assert [logits.shape[0] for logits in ce_logits] == [2, 2]
     torch.testing.assert_close(output, batch.hidden)
-    torch.testing.assert_close(project(output)[0], batch.hidden @ head.weight.T)
+    main_logits = project(output)[0]
+
+    reference_hidden = batch.hidden.detach().clone().requires_grad_()
+    reference_weight = head.weight.detach().clone().requires_grad_()
+    reference_main = torch.nn.functional.linear(reference_hidden, reference_weight)
+    # The rolled conditioning mask keeps rows 0 and 2, whose next labels are 7 and 0.
+    reference_mtp = torch.nn.functional.cross_entropy(
+        torch.nn.functional.linear(reference_hidden[[0, 2], 0] + 2, reference_weight), torch.tensor([7, 0])
+    )
+    [actual_mtp] = tracked_losses
+    torch.testing.assert_close(actual_mtp, reference_mtp.detach())
+    torch.testing.assert_close(main_logits, reference_main)
+    main_logits.square().mean().backward()
+    (reference_main.square().mean() + reference_mtp).backward()
+    torch.testing.assert_close(batch.hidden.grad, reference_hidden.grad)
+    torch.testing.assert_close(head.weight.grad, reference_weight.grad)
