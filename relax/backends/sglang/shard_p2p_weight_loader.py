@@ -120,22 +120,25 @@ def _prepare_delivery(model: torch.nn.Module, command: dict) -> dict:
         raise ValueError("Expert delivery logical checksum differs")
     if binding["delivery"]["routes"]["nixl"]:
         raise ValueError("Local expert IPC requires every source on the receiver host")
-    return dict(identity=_delivery_identity(command), **binding)
+    return dict(
+        identity=_delivery_identity(command), geometry=command["geometry"], writes=command["writes"], **binding
+    )
 
 
 def _accept_delivery(model: torch.nn.Module, command: dict) -> dict | None:
-    binding = command.get("delivery")
-    if binding is None:
-        if (
-            getattr(model, "_relax_expert_delivery", None) is not None
-            or getattr(model, "_relax_expert_ipc", {}).get("delivery_hash") is not None
-        ):
+    pending = getattr(model, "_relax_expert_delivery", None)
+    if "delivery_hash" not in command:
+        if pending is not None or getattr(model, "_relax_expert_ipc", {}).get("delivery_hash") is not None:
             raise ValueError("Prepared expert delivery cannot be omitted from its seed")
         return None
-    pending = getattr(model, "_relax_expert_delivery", None)
-    if pending is None or pending != dict(identity=_delivery_identity(command), **binding):
+    if (
+        pending is None
+        or pending["identity"] != _delivery_identity(command)
+        or pending["plan_hash"] != command["delivery_hash"]
+        or pending["logical_plan_hash"] != command["plan_hash"]
+    ):
         raise ValueError("Expert delivery was not prepared by this receiver")
-    return json.loads(json.dumps(binding))
+    return pending
 
 
 def _copy_mode(command: dict) -> tuple[bool, bool]:
@@ -167,8 +170,6 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
     ):
         raise ValueError("Invalid expert IPC target or transfer identity")
     state = getattr(model, "_relax_expert_ipc", None)
-    geometry = command.get("geometry", {}) if command["op"] == "seed" else state["geometry"] if state else {}
-    parameters = _parameters(model, geometry)
     if command["op"] == "seed":
         if state is not None and (
             state["failed"]
@@ -184,9 +185,14 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
             raise RuntimeError("An expert IPC session is already bound or cannot be safely reseeded")
         cached, batched = _copy_mode(command)
         audit_native = command.get("audit_native", False)
-        # Own the seed description; later commands cannot mutate a compiled
-        # plan or the geometry used for fresh native parameter qualification.
-        description = json.loads(json.dumps(dict(geometry=command["geometry"], writes=command["writes"])))
+        binding = _accept_delivery(model, command)
+        # The prepare RPC decoded and owns its plan. A direct seed call still
+        # needs an independent description.
+        description = (
+            binding
+            if binding is not None
+            else json.loads(json.dumps(dict(geometry=command["geometry"], writes=command["writes"])))
+        )
         geometry, writes = description["geometry"], description["writes"]
         if (
             type(geometry.get("tp_size")) is not int
@@ -197,11 +203,7 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
             or not 0 <= tp_rank < geometry["tp_size"]
         ):
             raise ValueError("Expert IPC requires valid source and receiver coordinates")
-        validate_expert_targets(writes, parameters, geometry)
-        plan_hash = fingerprint(dict(geometry=geometry, writes=writes))
-        binding = _accept_delivery(model, command)
-        if command["plan_hash"] != plan_hash or binding is not None and binding["logical_plan_hash"] != plan_hash:
-            raise ValueError("Expert IPC seed plan checksum differs")
+        parameters = _parameters(model, geometry)
         compiled_plan = None
         if cached:
             compiled_plan = CompiledIPC(
@@ -212,8 +214,12 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
                 owner_rotation=command["engine"] * geometry["tp_size"] + tp_rank,
                 write_ids=frozenset(binding["delivery"]["routes"]["cuda_ipc"]) if binding is not None else None,
             )
-            if compiled_plan.plan_hash != plan_hash:
-                raise ValueError("Compiled expert IPC plan checksum differs")
+            plan_hash = compiled_plan.plan_hash
+        else:
+            validate_expert_targets(writes, parameters, geometry)
+            plan_hash = fingerprint(dict(geometry=geometry, writes=writes))
+        if command["plan_hash"] != plan_hash:
+            raise ValueError("Expert IPC seed plan checksum differs")
         torch.cuda.synchronize()
         audit_parameters = dict(parameters)
         # The compiled copy compares every source bit with the still-intact
@@ -263,6 +269,8 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
     ):
         raise RuntimeError("Stale, failed or misrouted expert IPC update")
     state["failed"] = True
+    geometry = state["geometry"]
+    parameters = _parameters(model, geometry)
     bindings = {}
     for item in command["bindings"]:
         key = (item["source_rank"], item["source"])
@@ -335,11 +343,12 @@ def _decode_command(model: torch.nn.Module, weights: Sequence[tuple[str, torch.T
     if len(weights) != 1 or weights[0][1].numel() != 0:
         raise ValueError("Expert IPC control requires exactly one empty tensor")
     command = json.loads(weights[0][0])
-    geometry = (
-        command.get("geometry", {})
-        if command["op"] in ("describe_tp", "prepare", "seed")
-        else getattr(model, "_relax_expert_ipc", {}).get("geometry", {})
-    )
+    if command["op"] == "seed":
+        geometry = getattr(model, "_relax_expert_delivery", {}).get("geometry", {})
+    elif command["op"] in ("describe_tp", "prepare"):
+        geometry = command.get("geometry", {})
+    else:
+        geometry = getattr(model, "_relax_expert_ipc", {}).get("geometry", {})
     if geometry.get("tp_size") != args.tp_size:
         raise ValueError("Expert IPC layout differs from the running receiver TP")
     return command
@@ -387,13 +396,13 @@ def _control_tp(
             command.get("tp_rank") != tp_rank
             or command.get("op") not in ("describe_tp", "prepare", "seed", "apply")
             or command.get("op") == "seed"
-            and "delivery" not in command
+            and "delivery_hash" not in command
             or "tp" in command
             or "remote" in command
         ):
             raise ValueError("Missing or misrouted cold expert command")
         header = tuple(command.get(key) for key in ("session", "engine", "op", "version", "previous_version"))
-        header += ("delivery" in command,)
+        header += ("delivery_hash" in command,)
         if command["op"] == "seed":
             header += _copy_mode(command)
             header += (command.get("audit_native", False),)

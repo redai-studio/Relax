@@ -120,27 +120,24 @@ def test_physical_expert_prepare_seed_and_warm_audit(transfer, delivery):
     control(model, probe)
     assert not hasattr(model, "_relax_expert_ipc")
     assert all(torch.equal(parameters[name], value) for name, value in expected.items())
-    feedback = json.loads(json.dumps(model._relax_expert_delivery))
+    feedback = model._relax_expert_delivery
     reply = json.loads(model._relax_weight_sync_reply)["shard_p2p_receivers"][0]
     assert reply["identity"] == feedback["identity"] and reply["plan_hash"] == feedback["plan_hash"]
-    binding = {key: value for key, value in feedback.items() if key != "identity"}
-    seed["delivery"] = binding
+    seed["delivery_hash"] = reply["plan_hash"]
+    del seed["geometry"], seed["writes"]
     control(model, seed)
-    assert not hasattr(model, "_relax_bind_delivery")
+    assert not hasattr(model, "_relax_expert_delivery")
     assert all(torch.isnan(value).all() for value in parameters.values())
-    update["delivery_hash"] = binding["plan_hash"]
+    update["delivery_hash"] = seed["delivery_hash"]
     apply_command(model, update, 0)
     assert all(torch.equal(parameters[name], value) for name, value in expected.items())
-    legacy = {key: value for key, value in seed.items() if key != "delivery"}
+    legacy = {key: value for key, value in seed.items() if key != "delivery_hash"}
     legacy.update(version=8, previous_version=7, nonce="legacy-reseed")
     state = model._relax_expert_ipc
     with pytest.raises(ValueError, match="cannot be omitted"):
         apply_command(model, legacy, 0)
     assert model._relax_expert_ipc is state and not state["failed"]
     assert all(torch.equal(parameters[name], value) for name, value in expected.items())
-    # The warm identity is private and remains bound to this incarnation.
-    seed["delivery"]["delivery"]["receiver"]["pid"] = 999
-    assert model._relax_expert_ipc["delivery"]["receiver"]["pid"] == 120
     update.update(version=8, nonce="next-version", delivery_hash="another-worker")
     with pytest.raises(RuntimeError, match="misrouted"):
         apply_command(model, update, 0)
@@ -246,7 +243,8 @@ def _tp_control_error_worker(rank, rendezvous, output):
             if fault in ("decode", "reply"):
                 command.update(op="prepare", geometry=dict(tp_size=2))
             elif fault == "mode":
-                command.update(op="seed", geometry=dict(tp_size=2), delivery={}, batched=True, cache_plan=rank == 0)
+                model._relax_expert_delivery = {"geometry": {"tp_size": 2}}
+                command.update(op="seed", delivery_hash="p", batched=True, cache_plan=rank == 0)
             elif fault == "header" and rank == 1:
                 command["version"] += 1
             payload = "{" if fault == "decode" and rank == 1 else json.dumps(command)

@@ -405,15 +405,16 @@ class ShardP2PSynchronizer:
                         plan_hash=binding["plan_hash"],
                     ):
                         raise ValueError("Expert receiver feedback differs from the actual source delivery")
-                    command["delivery"] = binding
+                    command["delivery_hash"] = binding["plan_hash"]
                     bindings.append(binding)
                     if binding["delivery"]["routes"]["nixl"]:
                         raise ValueError("Local expert IPC cannot import remote source allocations")
                     local = set(binding["delivery"]["routes"]["cuda_ipc"])
                     by_source = [set() for _ in needed]
-                    for write in command["writes"]:
+                    for write in command.pop("writes"):
                         if write["id"] in local:
                             by_source[write["source_rank"]].add(write["source"])
+                    del command["geometry"]
                     for slots, keys in zip(needed, by_source, strict=True):
                         slots.append(frozenset(keys))
             width = len(commands[0])
