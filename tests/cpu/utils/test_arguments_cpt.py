@@ -34,13 +34,19 @@ def test_cpt_accepts_the_sft_causal_lm_backend(arguments_module):
 
 
 def test_default_sft_and_rl_are_unchanged(arguments_module):
-    arguments_module._validate_cpt_args(SimpleNamespace(loss_type="sft", sft_cpt_template="raw"))
-    arguments_module._validate_cpt_args(SimpleNamespace(loss_type="policy_loss", sft_cpt_template="raw"))
+    arguments_module._validate_cpt_args(
+        SimpleNamespace(loss_type="sft", sft_cpt_template="raw", sft_predict_interval=None)
+    )
+    arguments_module._validate_cpt_args(
+        SimpleNamespace(loss_type="policy_loss", sft_cpt_template="raw", sft_predict_interval=None)
+    )
 
 
 def test_qwen_template_requires_cpt_mode(arguments_module):
     with pytest.raises(ValueError, match="requires --sft-training-mode cpt"):
-        arguments_module._validate_cpt_args(SimpleNamespace(loss_type="sft", sft_cpt_template="qwen3_5"))
+        arguments_module._validate_cpt_args(
+            SimpleNamespace(loss_type="sft", sft_cpt_template="qwen3_5", sft_predict_interval=None)
+        )
 
 
 @pytest.mark.parametrize(

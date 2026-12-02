@@ -74,6 +74,7 @@ def _args(*, calculate_per_token_loss):
         m2po_kl2_budget=0.01,
         m2po_miniclip_low=0.3,
         m2po_miniclip_high=0.5,
+        mtp_only_training=False,
     )
 
 

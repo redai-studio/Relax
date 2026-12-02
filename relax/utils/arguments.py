@@ -3411,7 +3411,7 @@ def _supports_mtp_repeated_layer(args=None) -> bool:
 
 def _normalize_mtp_only_training_args(args) -> None:
     """Resolve the public MTP-only mode into existing training primitives."""
-    if not getattr(args, "mtp_only_training", False):
+    if not args.mtp_only_training:
         return
 
     if not is_sft_mode(args):
@@ -3472,7 +3472,7 @@ def _validate_sft_epoch_eval_args(args) -> None:
     if epoch_interval and getattr(args, "global_batch_size", None) != getattr(args, "rollout_batch_size", None):
         raise ValueError("Epoch intervals require rollout_batch_size == global_batch_size for SFT.")
     if (
-        getattr(args, "sft_predict_interval", None)
+        args.sft_predict_interval
         or getattr(args, "debug_train_only", False)
         or getattr(args, "debug_rollout_only", False)
         or getattr(args, "load_debug_rollout_data", None) is not None
@@ -3511,7 +3511,7 @@ def _validate_cpt_args(args) -> None:
         "--sft-loss-last-turn-only": args.sft_loss_last_turn_only,
         "--sft-ignore-empty-think": args.sft_ignore_empty_think,
         "--sft-mask-reasoning": args.sft_mask_reasoning,
-        "--sft-predict-interval": getattr(args, "sft_predict_interval", None),
+        "--sft-predict-interval": args.sft_predict_interval,
         "--custom-dataset-class": getattr(args, "custom_dataset_class_path", None),
         "--sft-oversize-strategy custom": getattr(args, "sft_oversize_strategy", None) == "custom",
     }
@@ -4439,13 +4439,11 @@ def relax_validate_args(args):
     if args.save_interval is not None:
         assert args.save is not None, "'--save' is required when save_interval is set."
 
-    if getattr(args, "sft_predict_interval", None) is not None:
+    if args.sft_predict_interval is not None:
         assert is_sft_mode(args), "--sft-predict-interval is only meaningful under --loss-type sft."
         assert args.sft_predict_interval > 0, "--sft-predict-interval must be positive."
         assert args.save is not None, "--sft-predict-interval requires --save (predictions land in <save>/predict/)."
-        has_eval_source = bool(getattr(args, "eval_prompt_data", None)) or (
-            getattr(args, "eval_size", None) is not None
-        )
+        has_eval_source = bool(args.eval_prompt_data) or (args.eval_size is not None)
         assert has_eval_source, (
             "--sft-predict-interval requires either --eval-prompt-data or --eval-size "
             "(the predict pass reuses the SFT eval data source)."
@@ -4930,6 +4928,13 @@ def relax_validate_args(args):
     # Custom YAML is applied late and may override any checkpoint or MTP option, so
     # validate these modes only after those overrides settle.
     validate_save_lora_only_args(args)
+    if (
+        not args.debug_rollout_only
+        and getattr(args, "custom_megatron_init_path", None) == "relax.backends.megatron.async_checkpoint.install"
+    ):
+        from relax.backends.megatron.async_checkpoint import validate_args as validate_async_checkpoint_args
+
+        validate_async_checkpoint_args(args)
     _normalize_mtp_detach_paths(args)
     _normalize_mtp_only_training_args(args)
 
