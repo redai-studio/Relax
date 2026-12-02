@@ -483,7 +483,6 @@ class MegatronTrainRayActor(TrainRayActor):
         monkey_patch_torch_dist(args)
         if getattr(args, "use_megatron_fsdp", False):
             _patch_clip_grad_for_fsdp_empty_grads()
-            check_fsdp_pp_checkpoint_support(args, role)
         from relax.utils.checkpoint_write_patch import patch_checkpoint_write
 
         patch_checkpoint_write()
@@ -559,6 +558,8 @@ class MegatronTrainRayActor(TrainRayActor):
             self.args.lr = self.args.critic_lr
             self.args.lr_warmup_iters = self.args.critic_lr_warmup_iters
 
+        if role in ("actor", "critic") and args.save:
+            check_fsdp_pp_checkpoint_support(args)
         self._resident_sft_params_pending = False
         if getattr(args, "moe_flex_dispatcher_backend", None) == "hybridep":
             from .hybridep_preflight import validate_hybridep_worker_group

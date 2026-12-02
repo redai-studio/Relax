@@ -670,6 +670,9 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
     exist = state["exists"]
 
     if state["megatron"]:
+        from relax.backends.megatron.fsdp_pp_patch import check_fsdp_pp_checkpoint_support
+
+        check_fsdp_pp_checkpoint_support(args)
         current_is_rm = is_rm_mode(args) and getattr(ddp_model[0], "role", "actor") == "actor"
         iter_dir = state["iteration_dir"]
         # A Megatron release checkpoint is explicitly a weights-only source.

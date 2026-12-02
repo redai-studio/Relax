@@ -51,6 +51,7 @@ def heads(monkeypatch):
     weight = SimpleNamespace(device=device, dtype=torch.bfloat16, ndim=2, shape=(512, 64), is_contiguous=lambda: True)
     return SimpleNamespace(
         supported=lambda layer: fused_linear_ce.supported(layer, hidden, weight),
+        weight=weight,
         Column=Column,
         Native=Native,
         Adapter=Adapter,
@@ -90,7 +91,14 @@ def test_old_runtime_without_native_head_remains_supported(heads, monkeypatch):
 def test_hopper_requires_quack_epilogue_runtime(heads, monkeypatch, runtime_available):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (9, 0))
     monkeypatch.setattr(heads.module, "_hopper_runtime_available", lambda: runtime_available)
-    assert heads.supported(heads.Native()) is runtime_available
+    layer = heads.Native()
+    assert heads.supported(layer) is runtime_available
+    layer.weight = heads.weight
+    layer.gradient_accumulation_fusion = True
+    heads.module.enable_mfsdp_persistent_head()
+    monkeypatch.setattr(heads.module, "_mfsdp_nonunit_bucket", lambda *args, **kwargs: (object(), 0))
+    heads.module.configure_mfsdp_persistent_head(layer)
+    assert layer.gradient_accumulation_fusion is (not runtime_available)
 
 
 def test_other_architectures_retain_native_head_fallback(heads, monkeypatch):

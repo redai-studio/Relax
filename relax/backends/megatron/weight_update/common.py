@@ -85,7 +85,7 @@ def fsdp_gather_local_param(param, name: str = ""):
     engine — non-TP params return straight from here, skipping the TP all-gather
     and the bridge shape checks that would otherwise catch it.
     """
-    data = getattr(param, "data", param)
+    data = param.data
     from torch.distributed.tensor import DTensor  # local import: only needed under Megatron-FSDP
 
     if not isinstance(data, DTensor):
@@ -100,9 +100,7 @@ def fsdp_gather_local_param(param, name: str = ""):
     # FSDP dims are every mesh dim NOT named like TP. Deciding by mesh dim name
     # (identical on all ranks) avoids per-parameter attribute skew that would make
     # ranks issue mismatched collectives.
-    fsdp_dims = [
-        i for i, n in enumerate(dim_names) if not ("tp" in (n or "").lower() and "dp" not in (n or "").lower())
-    ]
+    fsdp_dims = [i for i, n in enumerate(dim_names) if not _is_tp_mesh_dim(n)]
     fsdp_shard_dims = [i for i in fsdp_dims if isinstance(placements[i], Shard)]
     if len(fsdp_shard_dims) > 1:
         raise NotImplementedError(
@@ -119,7 +117,12 @@ def fsdp_gather_local_param(param, name: str = ""):
         fsdp_group = mesh.get_group(fsdp_shard_dims[0])
         local = _allgather_dim0_uneven(local, fsdp_group)
 
-    _check_fsdp_gathered_shape(local, data, mesh, placements, fsdp_dims, name)
+    expected = fsdp_tp_local_shape(data)
+    if local.shape != expected:
+        raise RuntimeError(
+            f"[FSDP weight sync] {name}: gathered shape {local.shape}, expected TP-local shape {expected}; "
+            f"global_shape={data.shape} mesh_dim_names={dim_names} placements={placements}"
+        )
 
     local = local.detach()
     # Preserve Megatron TP metadata that all_gather_param / bridge convert read.
@@ -129,35 +132,26 @@ def fsdp_gather_local_param(param, name: str = ""):
     return local
 
 
-def _check_fsdp_gathered_shape(local, data, mesh, placements, fsdp_dims, name: str) -> None:
-    """Verify the FSDP dim(s) were undone exactly, leaving the per-TP-rank
-    param.
+def fsdp_tp_local_shape(param: torch.Tensor) -> torch.Size:
+    """Shape after undoing DP sharding, keeping this rank's TP or ETP slice."""
+    from torch.distributed.tensor import DTensor, Shard
 
-    Expected dim 0 is the DTensor's global dim 0 divided by every *non*-FSDP
-    (i.e. TP) mesh dim that shards dim 0 — those splits must survive, since the
-    caller hands the result to the existing TP all-gather. Purely local
-    arithmetic, no collective. Raises rather than asserts so ``python -O``
-    cannot turn a silent weight corruption back on.
-    """
-    from torch.distributed.tensor import Shard
+    if not isinstance(param, DTensor):
+        return param.shape
+    shape = list(param.shape)
+    mesh = param.device_mesh
+    for i, name in enumerate(mesh.mesh_dim_names or ()):
+        placement = param.placements[i]
+        if _is_tp_mesh_dim(name) and isinstance(placement, Shard):
+            # Megatron constructs the global shape by multiplying the native
+            # TP-local dimension by the size of its TP mesh.
+            shape[placement.dim] //= mesh.size(i)
+    return torch.Size(shape)
 
-    if data.dim() == 0:  # scalar params carry no dim-0 split to verify
-        return
 
-    expected_dim0 = data.shape[0]
-    for i, placement in enumerate(placements):
-        if i not in fsdp_dims and isinstance(placement, Shard) and placement.dim == 0:
-            expected_dim0 //= mesh.size(i)
-
-    if local.shape[0] != expected_dim0:
-        raise RuntimeError(
-            f"[FSDP weight sync] {name}: gathered dim0={local.shape[0]} but expected {expected_dim0}. "
-            f"Megatron-FSDP's shard-sum invariant is broken at this boundary; refusing to publish "
-            f"possibly padded/truncated weights. "
-            f"global_shape={tuple(data.shape)} local_shape={tuple(local.shape)} "
-            f"mesh_dim_names={getattr(mesh, 'mesh_dim_names', None)} placements={placements} "
-            f"fsdp_dims={fsdp_dims}"
-        )
+def _is_tp_mesh_dim(name: str) -> bool:
+    name = (name or "").lower()
+    return "tp" in name and "dp" not in name
 
 
 def gdn_component_sizes(config, tp_size: int, name: str) -> tuple[int, ...] | None:
@@ -328,8 +322,17 @@ def _maybe_get_cpu_backup(x: torch.Tensor) -> torch.Tensor:
     # so torch_memory_saver_preloaded() is False here and this branch is skipped —
     # i.e. LD_PRELOAD is the single source of truth for "TMS is the active mechanism".
     if torch_memory_saver_preloaded():
+        from torch.distributed.tensor import DTensor
         from torch_memory_saver import torch_memory_saver
 
+        if isinstance(x, DTensor):
+            local = x.to_local().detach()
+            if local.numel() == 0:
+                return DTensor(local.cpu(), x._spec, requires_grad=False)
+            cpu_tensor = torch_memory_saver.get_cpu_backup(local)
+            if cpu_tensor is None:
+                return x
+            return DTensor(cpu_tensor, x._spec, requires_grad=False)
         if (cpu_tensor := torch_memory_saver.get_cpu_backup(x)) is not None:
             return cpu_tensor
 

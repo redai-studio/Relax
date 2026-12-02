@@ -35,6 +35,7 @@ from .common import (
     all_gather_param,
     all_gather_params_async,
     fsdp_gather_local_param,
+    fsdp_tp_local_shape,
     gdn_component_sizes,
     named_params_and_buffers,
 )
@@ -677,9 +678,8 @@ def _build_param_info_buckets(args, model, buffer_is_mapped: Callable[[str], boo
     on top of the FSDP dim it actually shards. ``ParamInfo.shape`` must instead be
     the Megatron-native, still-TP-sharded per-rank shape — the wire format
     ``_pp_broadcast``/``_ep_broadcast`` place on the wire and non-owning ranks
-    allocate receive buffers for (#19) — so every owned param is routed through
-    ``fsdp_gather_local_param`` (a no-op for non-FSDP tensors) before its shape is
-    recorded.
+    allocate receive buffers for. Derive this from the mesh placements without
+    gathering any weights during bucket construction.
     """
     rank = dist.get_rank()
     pp_size = mpu.get_pipeline_model_parallel_world_size()
@@ -703,18 +703,18 @@ def _build_param_info_buckets(args, model, buffer_is_mapped: Callable[[str], boo
             elif ".linear_out." in g_name:
                 slot["out"] = v_name
             continue
-        wire_param = fsdp_gather_local_param(v_param, g_name)
+        wire_shape = fsdp_tp_local_shape(v_param)
         local_infos[g_name] = ParamInfo(
             name=g_name,
             dtype=v_param.dtype,
-            shape=wire_param.shape,
+            shape=wire_shape,
             attrs={
                 "tensor_model_parallel": getattr(v_param, "tensor_model_parallel", False),
                 "partition_dim": getattr(v_param, "partition_dim", -1),
                 "partition_stride": getattr(v_param, "partition_stride", 1),
                 "parallel_mode": getattr(v_param, "parallel_mode", None),
             },
-            size=wire_param.numel() * v_param.element_size(),
+            size=wire_shape.numel() * v_param.element_size(),
             src_rank=rank,
         )
         vanilla_key_map[g_name] = v_name

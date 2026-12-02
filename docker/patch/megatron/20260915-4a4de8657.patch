@@ -10361,6 +10361,92 @@ diff --git a/megatron/core/distributed/distributed_data_parallel.py b/megatron/c
              bucket_group.reset()
 
      def broadcast_params(self):
+diff --git a/megatron/bridge/models/conversion/model_bridge.py b/megatron/bridge/models/conversion/model_bridge.py
+--- a/megatron/bridge/models/conversion/model_bridge.py
++++ b/megatron/bridge/models/conversion/model_bridge.py
+@@ -1715,5 +1715,6 @@
+                 )
+
+-                megatron_weights = uneven_dtensor_to_full_tensor(task.param_weight)
++                # PP broadcasts one TP-local shard. The mapping owns TP reconstruction.
++                megatron_weights = uneven_dtensor_to_full_tensor(task.param_weight, keep_tp_sharded=True)
+             else:
+                 megatron_weights = task.param_weight
+diff --git a/megatron/bridge/models/conversion/param_mapping.py b/megatron/bridge/models/conversion/param_mapping.py
+--- a/megatron/bridge/models/conversion/param_mapping.py
++++ b/megatron/bridge/models/conversion/param_mapping.py
+@@ -1362,5 +1362,5 @@
+         megatron_weights = self.maybe_dequantize(megatron_weights)
+
+-        if self.tp_size == 1 or _module_uses_fsdp(megatron_module):
++        if self.tp_size == 1:
+             full_weights = megatron_weights
+         else:
+@@ -1563,5 +1563,5 @@
+         megatron_weights = self.maybe_dequantize(megatron_weights)
+
+-        if self.tp_size == 1 or len(megatron_weights.shape) == 1 or _module_uses_fsdp(megatron_module):
++        if self.tp_size == 1 or len(megatron_weights.shape) == 1:
+             # bias is unsharded in row parallel, so we can just return it
+             full_weights = megatron_weights
+@@ -3205,9 +3205,5 @@
+
+         else:
+-            if _module_uses_fsdp(megatron_module):
+-                gathered_shards = torch.chunk(megatron_weights, self.tp_size, dim=0)
+-            else:
+-                # Gather shards from all TP ranks
+-                gathered_shards = self.gather_from_tp_ranks(megatron_weights)
++            gathered_shards = self.gather_from_tp_ranks(megatron_weights)
+
+             # Split each shard back into gate and up parts
+diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/uneven_dtensor.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/uneven_dtensor.py
+--- a/megatron/core/distributed/fsdp/src/megatron_fsdp/uneven_dtensor.py
++++ b/megatron/core/distributed/fsdp/src/megatron_fsdp/uneven_dtensor.py
+@@ -254,5 +254,5 @@
+
+
+-def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
++def uneven_dtensor_to_full_tensor(dtensor: DTensor, *, keep_tp_sharded: bool = False) -> torch.Tensor:
+     """
+     Gather a DTensor with potentially uneven sharding across ranks into a full tensor.
+@@ -265,4 +265,5 @@
+         dtensor (DTensor): The distributed tensor to gather. Must have chunk metadata
+             available (either pre-existing or will be computed).
++        keep_tp_sharded: Reconstruct only the native TP/ETP slice for Bridge mappings.
+
+     Returns:
+@@ -315,7 +316,12 @@
+     local_buffer = dtensor.to_local().contiguous().view(-1)
+
+-    # Iterate through device mesh dimensions and gather across sharded dimensions
++    # MCore dense and expert meshes both name the tensor-parallel dimension "tp".
++    mesh_names = dtensor.device_mesh.mesh_dim_names or ()
++    local_tp_dim = None
+     for mesh_dim, placement in enumerate(dtensor.placements):
+         if isinstance(placement, (Shard, _StridedShard)):
++            if keep_tp_sharded and mesh_names and mesh_names[mesh_dim] in ("tp", "etp"):
++                local_tp_dim = placement.dim
++                continue
+             # Get the process group for this mesh dimension
+             shard_group = dtensor.device_mesh.get_group(mesh_dim)
+@@ -358,5 +364,15 @@
+
+     # Reconstruct the full tensor by placing chunks at their correct offsets
+-    full_tensor = torch.zeros(dtensor.shape, dtype=dtensor.dtype, device=dtensor.device)
++    shape = list(dtensor.shape)
++    if local_tp_dim is not None:
++        # Chunk offsets are global, including when DP and TP both shard dim 0.
++        dim = local_tp_dim
++        start = min(chunk["offset"][dim] for chunk in local_chunks_info)
++        shape[dim] = max(chunk["offset"][dim] + chunk["shape"][dim] for chunk in local_chunks_info) - start
++        for chunk in local_chunks_info:
++            offset = list(chunk["offset"])
++            offset[dim] -= start
++            chunk["offset"] = offset
++    full_tensor = torch.zeros(shape, dtype=dtensor.dtype, device=dtensor.device)
+     for chunk_info, local_chunk in zip(local_chunks_info, all_local_chunks):
+         offset = chunk_info["offset"]
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py

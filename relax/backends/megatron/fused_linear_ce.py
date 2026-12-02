@@ -107,13 +107,13 @@ def configure_mfsdp_persistent_head(layer: torch.nn.Module | None) -> None:
     head."""
     if not _mfsdp_persistent_head_enabled or not Envs.RELAX_SFT_FUSED_LINEAR_CE or layer is None:
         return
-    if not _is_native_head(layer) or layer.bias is not None or layer.gather_output:
+    if not _is_native_head(layer) or layer.gather_output:
         return
     # After wrapping, the head can expose its optimizer DTensor until the first
     # forward. Bucket membership is indexed by the original BF16 parameter.
     published = layer.weight
     weight = getattr(published, "orig_param", published)
-    if weight is None or weight.dtype != torch.bfloat16:
+    if weight is None or not _supports_fused_head(layer, weight, mfsdp=True):
         return
     if _mfsdp_nonunit_bucket(weight, owner=getattr(published, "_megatron_fsdp_model", None)) is None:
         return
@@ -126,9 +126,7 @@ def supported(
 ) -> bool:
     if not Envs.RELAX_SFT_FUSED_LINEAR_CE or not hidden.is_cuda or weight is None:
         return False
-    if not _is_native_head(layer):
-        return False
-    if layer.bias is not None or (gather_output if gather_output is not None else layer.gather_output):
+    if not _is_native_head(layer) or (gather_output if gather_output is not None else layer.gather_output):
         return False
     mfsdp = _mfsdp_persistent_head_enabled and (
         getattr(weight, "_megatron_fsdp_model", None) is not None
@@ -137,6 +135,18 @@ def supported(
     if mfsdp and (
         weight is not layer.weight or layer.gradient_accumulation_fusion or _mfsdp_nonunit_bucket(weight) is None
     ):
+        return False
+    return (
+        hidden.device == weight.device
+        and _supports_fused_head(layer, weight, mfsdp=mfsdp)
+        and hidden.shape[-1] == weight.shape[-1]
+    )
+
+
+def _supports_fused_head(layer: Any, weight: torch.Tensor, *, mfsdp: bool) -> bool:
+    """Shared static eligibility before changing the main and MTP head's wgrad
+    policy."""
+    if layer.bias is not None or weight.device.type != "cuda":
         return False
     if layer._backward_hooks or layer._backward_pre_hooks:
         return False
@@ -169,15 +179,13 @@ def supported(
             return False
     if getattr(layer.config, "defer_embedding_wgrad_compute", False):
         return False
-    architecture = torch.cuda.get_device_capability(hidden.device)[0]
+    architecture = torch.cuda.get_device_capability(weight.device)[0]
     if architecture not in (9, 10) or (architecture == 9 and not _hopper_runtime_available()):
         return False
     return (
-        hidden.device == weight.device
-        and weight.dtype == torch.bfloat16
+        weight.dtype == torch.bfloat16
         and weight.ndim == 2
         and weight.is_contiguous()
-        and hidden.shape[-1] == weight.shape[-1]
         and weight.shape[0] % 8 == weight.shape[1] % 8 == 0
     )
 

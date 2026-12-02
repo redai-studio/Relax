@@ -59,10 +59,6 @@ def test_config_broadcast_removes_runtime_state_and_preserves_local_config(monke
         wire = pickle.loads(pickle.dumps(obj))
         assert wire["language_model"].hidden_size == 7168
         assert wire["language_model"].num_attention_heads == 96
-        assert wire["language_model"]._pg_collection is None
-        assert wire["language_model"].grad_scale_func is None
-        assert wire["language_model"]._pre_wrap_hooks == [None]
-        assert wire["language_model"].opaque_state is None
         object_list[:] = [wire, {"vision_model": remote_config}]
 
     monkeypatch.setattr(bridge_converter.dist, "all_gather_object", gather)

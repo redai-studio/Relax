@@ -30,6 +30,7 @@ def test_deepep_buffer_initializes_once_on_first_use(monkeypatch):
     if dist.is_initialized():
         group = dist.new_group([dist.get_rank()], backend="nccl", use_local_synchronization=True)
     else:
+        monkeypatch.setattr(sys, "excepthook", sys.excepthook)
         dist.init_process_group("nccl", store=dist.HashStore(), rank=0, world_size=1)
         group = dist.group.WORLD
     try:

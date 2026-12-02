@@ -1007,6 +1007,7 @@ def test_bridge_distributed_model_requires_mok_packing_support_on_every_chunk(mo
 
 
 def test_bridge_distributed_model_keeps_pipeline_output_deallocation(monkeypatch):
+    schedules = pytest.importorskip("megatron.core.pipeline_parallel.schedules")
     first, last = torch.nn.Identity(), torch.nn.Identity()
     first.post_process, last.post_process = False, True
     module, provider = _load_model_provider(monkeypatch, _FakeProvider([first, last]))
@@ -1019,8 +1020,12 @@ def test_bridge_distributed_model_keeps_pipeline_output_deallocation(monkeypatch
     # Only the intermediate stage hands its result to pipeline P2P. Its final
     # neighbor retains the ordinary head/loss object and normal backward.
     values = torch.randn(3, requires_grad=True)
-    assert chunks[1](values) is values
-    assert len(first._forward_hooks) == 1 and not last._forward_hooks
+    view = values.view(1, -1)
+    assert chunks[1](view) is view
+    output = chunks[0](view)
+    schedules.deallocate_output_tensor(output, provider.deallocate_pipeline_outputs)
+    schedules.custom_backward(output, torch.ones_like(view))
+    torch.testing.assert_close(values.grad, torch.ones_like(values))
 
 
 def test_bridge_distributed_model_leaves_pipeline_output_dealloc_alone_at_pp1(monkeypatch):

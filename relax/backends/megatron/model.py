@@ -1608,7 +1608,12 @@ def train_one_step(
             # Megatron invokes the loss callback only on the final physical and
             # virtual pipeline stage, so VPP chunks count each microbatch once.
             packing_metrics.add(batch, mpu.get_context_parallel_world_size())
-            return loss_callback(logits)
+            loss, num_tokens, metrics = loss_callback(logits)
+            if lm_head_forward is not None and getattr(args, "use_megatron_fsdp", False) and loss.requires_grad:
+                # The deferred head is outside FSDP.forward. Start the microbatch
+                # before its dW hook can mark a gradient bucket ready.
+                loss.register_hook(lambda _grad: model.module.pre_backward(skip_backward_hook=False))
+            return loss, num_tokens, metrics
 
         return output_tensor, loss_callback_with_packing_metrics
 
