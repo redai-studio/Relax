@@ -223,7 +223,7 @@ def test_mtp_only_sft_reaches_train_without_weight_backuper(monkeypatch, prepack
     assert should_skip_sft_weight_management(actor.args)
     assert not hasattr(actor, "weights_backuper")
 
-    iterator = SimpleNamespace(close=Mock())
+    iterator = SimpleNamespace(close=Mock(), sft_predict_interval=None)
     data_iterator, num_microbatches = [iterator], [1]
     make_iterator = Mock(return_value=(data_iterator, num_microbatches))
     train = Mock(side_effect=ReachedTrain)
