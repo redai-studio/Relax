@@ -5,9 +5,11 @@ Only external process, generation HTTP and Ray transport are substituted.
 """
 
 import asyncio
+import threading
+import weakref
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -19,6 +21,7 @@ from relax.agentic.pipeline import runtime as runtime_module
 from relax.agentic.pipeline.prepare import PrepareDomain
 from relax.agentic.pipeline.runtime import BackendGenerateResult, EncodedMessages, RuntimeDomain, _SessionShardBinding
 from relax.agentic.runner import AgentExecutionError
+from relax.agentic.runner.ipc import SessionOutput
 from relax.agentic.session import service as service_module
 from relax.agentic.session.service import AgenticSessionShard, SessionPhase
 from relax.utils.types import Sample
@@ -34,12 +37,11 @@ async def eventually(predicate):
 
 
 @asynccontextmanager
-async def harness(*, mode="train", **overrides):
+async def harness(*, mode="train", concurrency=1, **overrides):
     args = Namespace(
         fully_async=False,
         partial_rollout=False,
         partial_rollout_max_aborted_count=None,
-        use_slime_router=False,
         rollout_global_dataset=False,
         agentic_program_admission=False,
         agentic_admission_scope="all",
@@ -69,6 +71,7 @@ async def harness(*, mode="train", **overrides):
     shard._generation_gate_lock = asyncio.Lock()
     shard._state_revision, shard._state_changed = 0, asyncio.Event()
     shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
+    shard._pending_backend_cleanups = {}
     shard._admission_client = None
     shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
@@ -86,6 +89,9 @@ async def harness(*, mode="train", **overrides):
             self.error = None
             self.cleanup_error = None
             processes[session_id] = self
+
+        def configure_observability(self, path):
+            self.log_path = path
 
         async def wait(self):
             await self.exit.wait()
@@ -139,10 +145,12 @@ async def harness(*, mode="train", **overrides):
             return SimpleNamespace(remote=lambda *a, **kw: asyncio.create_task(getattr(shard, name)(*a, **kw)))
 
     binding = _SessionShardBinding("owner", Handle())
-    runtime = RuntimeDomain(args, mode, [binding], concurrency=1)
+    runtime = RuntimeDomain(args, mode, [binding], concurrency=concurrency)
 
     async def prepare(group_id="g"):
-        return await runtime.prepare_group(GroupInput(group_id, [Sample(prompt="p", index=i) for i in range(2)]))
+        return await runtime.prepare_group(
+            GroupInput(group_id, [Sample(prompt="p", index=i) for i in range(args.n_samples_per_prompt)])
+        )
 
     async def chat(session):
         return await shard.chat(
@@ -166,7 +174,7 @@ async def harness(*, mode="train", **overrides):
         prepare=prepare,
         chat=chat,
     )
-    shard._export_slots = asyncio.Semaphore(1)
+    shard._export_slot = asyncio.Lock()
     shard._inflight_exports = set()
     with ThreadPoolExecutor(max_workers=1) as shard._export_executor:
         try:
@@ -179,6 +187,130 @@ async def harness(*, mode="train", **overrides):
             while tasks := shard._agent_cleanup_tasks | shard._inflight_exports:
                 await asyncio.gather(*tasks, return_exceptions=True)
             await shard._trajectory_recorder.aclose()
+
+
+@contextmanager
+def pause_forest_export(monkeypatch, forest):
+    """Hold real Forest assembly at a deterministic point while the Shard
+    handles other work."""
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    build_sample = forest.build_sample
+
+    def gated(**kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5), "export blocked the event loop"
+        return build_sample(**kwargs)
+
+    monkeypatch.setattr(forest, "build_sample", gated)
+    try:
+        yield started
+    finally:
+        release.set()
+
+
+async def leased_sessions(h, group_id="g"):
+    stream = await h.prepare(group_id)
+    await h.runtime.resume_generation(7)
+    await h.runtime.lease_group(stream, 7)
+    return stream, *h.shard._groups[stream.group_id].sessions
+
+
+async def test_export_keeps_shard_responsive_and_freezes_forest(monkeypatch, tmp_path):
+    async with harness(dump_agentic_obs=str(tmp_path)) as h:
+        stream, first, late = await leased_sessions(h)
+        await h.chat(first)
+        request_id = next(iter(first.resp_state_hash_by_request_id))
+        with pause_forest_export(monkeypatch, first.forest) as started:
+            h.processes[first.session_id].exit.set()
+            await asyncio.wait_for(started.wait(), 3)
+            assert (await h.shard.health())["ok"]
+            assert (await h.chat(late))["message"]["content"] == "a"
+            assert not await h.shard.mark_chat_service_response_ready(
+                session_id=first.session_id,
+                request_id=request_id,
+                remote_return_at=1.0,
+                response_ready_at=1.0,
+                http_return_at=1.0,
+            )
+            h.shard._mark_group_timing(first.group, "late_event_at")
+            assert "late_event_at" not in first.forest.static_metadata["agentic_trace"]["events"]
+            assert "late_event_at" in late.forest.static_metadata["agentic_trace"]["events"]
+        h.processes[late.session_id].exit.set()
+        group = await asyncio.wait_for(h.runtime.collect_group(stream), 3)
+        assert [s.tokens for s in group.samples] == [[112, 97], [112, 97]]
+        assert all(s.loss_mask == [1] and s.rollout_log_probs == [-0.5] for s in group.samples)
+
+
+async def test_drop_releases_other_groups_queued_forests_while_export_runs(monkeypatch):
+    async with harness(concurrency=2, n_samples_per_prompt=1) as h:
+        stream, running = await leased_sessions(h)
+        await h.chat(running)
+        previous_id = h.shard._trajectory_recorder.next_sample_export_id()
+        with pause_forest_export(monkeypatch, running.forest) as started:
+            h.processes[running.session_id].exit.set()
+            await asyncio.wait_for(started.wait(), 3)
+            for index in range(2):
+                abandoned, queued = await leased_sessions(h, f"drop-{index}")
+                await h.chat(queued)
+                forest = weakref.ref(queued.forest)
+                h.processes[queued.session_id].exit.set()
+                await eventually(lambda: queued.export_task is not None)
+                await asyncio.wait_for(h.runtime.drop_group(abandoned), 2)
+                await eventually(lambda: forest() is None)
+                assert queued.result_cell.dropped
+                assert (await h.shard.debug_state())["pending_export_count"] == 1
+        result = await asyncio.wait_for(h.runtime.collect_group(stream), 3)
+        assert [s.sample_export_id for s in result.samples] == [previous_id + 1]
+
+
+@pytest.mark.parametrize("bad_output", [True, False])
+async def test_export_rejects_invalid_agent_output_without_hiding_infrastructure_failure(monkeypatch, bad_output):
+    async with harness(n_samples_per_prompt=1) as h:
+        stream, session = await leased_sessions(h)
+        await h.chat(session)
+        process = h.processes[session.session_id]
+        if bad_output:
+            process.output = SessionOutput.from_records(
+                [{"name": "invalid", "messages": [{"role": "user", "content": "not committed"}]}]
+            )
+        else:
+
+            def broken_decoder(*args, **kwargs):
+                raise OSError("tokenizer unavailable")
+
+            monkeypatch.setattr(h.shard._generation_backend.tokenizer, "decode", broken_decoder)
+        process.exit.set()
+        if bad_output:
+            assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
+        else:
+            with pytest.raises(service_module.RuntimeGroupError, match="tokenizer unavailable"):
+                await asyncio.wait_for(h.runtime.collect_group(stream), 3)
+
+
+@pytest.mark.parametrize("expire_grace", [False, True])
+async def test_shutdown_drains_retired_export_within_cleanup_grace(monkeypatch, expire_grace):
+    async with harness() as h:
+        stream, running, _ = await leased_sessions(h)
+        await h.chat(running)
+        previous_id = h.shard._trajectory_recorder.next_sample_export_id()
+        with pause_forest_export(monkeypatch, running.forest) as started:
+            h.processes[running.session_id].exit.set()
+            await asyncio.wait_for(started.wait(), 3)
+            await h.shard.drop_group(stream.group_id)
+            assert not h.shard._session_records and running.result_cell.dropped
+            if expire_grace:
+                monkeypatch.setattr(service_module, "_SHUTDOWN_CLEANUP_GRACE_S", 0.02)
+            shutdown = asyncio.create_task(h.shard.shutdown())
+            if expire_grace:
+                await asyncio.wait_for(shutdown, 1)
+                assert (await h.shard.debug_state())["pending_export_count"] == 1
+            else:
+                done, _ = await asyncio.wait({shutdown}, timeout=0.05)
+                assert not done
+        await asyncio.wait_for(shutdown, 3)
+        await eventually(lambda: not h.shard._inflight_exports)
+        assert running.result_cell.dropped and h.shard._trajectory_recorder.next_sample_export_id() == previous_id + 1
 
 
 @pytest.mark.parametrize("mode", ["train", "eval"])
@@ -264,14 +396,22 @@ async def test_failed_member_drops_siblings_and_compensates_inflight_permits():
         first, sibling = tuple(h.shard._groups[stream.group_id].sessions)
         await h.runtime.resume_generation(0)
         await h.runtime.lease_group(stream, 0)
+        backend = h.shard._generation_backend
+        backend.generate = AsyncMock(wraps=backend.generate)
         h.generation_gate.clear()
         pending = asyncio.create_task(h.chat(sibling))
-        await eventually(lambda: bool(h.held_permits))
+        await eventually(lambda: h.generated == [sibling.session_id])
+        assert h.held_permits
+        request_id = backend.generate.await_args.kwargs["request_id"]
         h.processes[sibling.session_id].cleanup.clear()
         h.processes[first.session_id].error = AgentExecutionError("agent failed")
         h.processes[first.session_id].exit.set()
         assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
         assert (await asyncio.wait_for(pending, 3))["error"]["code"] == "session_discarded"
+        await eventually(lambda: backend.abort_request.await_count)
+        backend.abort_request.assert_awaited_once_with(request_id)
+        # The worker returns its in-flight response after receiving the abort.
+        h.generation_gate.set()
         await eventually(lambda: not h.held_permits)
         assert not h.runtime.resident_group_count and not h.shard._session_records
 

@@ -34,6 +34,11 @@ from megatron.core.utils import get_model_config, unwrap_model
 from megatron.training.global_vars import get_args
 from megatron.training.training import get_model
 
+from relax.backends.megatron.async_checkpoint import (
+    checkpoint_source,
+    validate_checkpoint_model,
+    wait_for_checkpoint_copy,
+)
 from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.models.common.lora import finalize_lora_models
@@ -506,8 +511,8 @@ def _configure_chunked_head_grad_sync(args: Namespace, model: Sequence[DDP]) -> 
     """Install the chunked head's completion policy after DDP builds
     buckets."""
     if not (
-        getattr(args, "loss_type", None) == "sft"
-        and getattr(args, "sft_chunked_logits", False)
+        args.loss_type == "sft"
+        and args.sft_chunked_logits
         and getattr(args, "recompute_loss_function", False)
         and getattr(args, "overlap_grad_reduce", False)
     ):
@@ -578,15 +583,14 @@ def setup_model_and_optimizer(
     # which causes duplicate RoutingReplay registrations. Rebuild the list from
     # the actual model modules to remove stale (orphaned) entries.
     if Envs.ENABLE_ROUTING_REPLAY:
-        from relax.utils.training.routing_replay import RoutingReplay
+        from relax.distributed.replay_manager.backend.megatron import RoutingReplay
 
         active_replays = []
         for model_chunk in model:
             for module in model_chunk.modules():
                 if hasattr(module, "routing_replay") and module.routing_replay is not None:
                     active_replays.append(module.routing_replay)
-        if active_replays:
-            RoutingReplay.all_routing_replays = active_replays
+        RoutingReplay.all_routing_replays = active_replays
 
     _patch_gdn_cu_seqlens_validation()
     if getattr(args, "dynamic_context_parallel", False) or getattr(args, "context_parallel_size", 1) > 1:
@@ -919,6 +923,40 @@ def force_param_sync(model_chunks: Sequence[DDP]) -> None:
         model_chunk.start_param_sync(force_sync=True)
 
 
+@torch.no_grad()
+def _sync_loaded_mxfp8_params(optimizer: MegatronOptimizer) -> None:
+    from megatron.core.optimizer import ChainedOptimizer, DistributedOptimizer
+    from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
+
+    owners = (
+        optimizer.chained_optimizers
+        if isinstance(optimizer, ChainedOptimizer) and not isinstance(optimizer, LayerWiseDistributedOptimizer)
+        else [optimizer]
+    )
+    dist_owners = [
+        owner for owner in owners if isinstance(owner, DistributedOptimizer) and not owner.is_stub_optimizer
+    ]
+    # Dense and expert optimizers can share a DDP chunk. Clear it once before
+    # filling any shards, and gather it once after all children have staged.
+    chunks = list(dict.fromkeys(chunk for owner in dist_owners for chunk in owner.model_chunks))
+    for chunk in chunks:
+        chunk.zero_grad_buffer()
+    for owner in dist_owners:
+        owner._copy_main_params_to_param_buffer()
+    if chunks:
+        DistributedOptimizer.start_param_sync_for_model_chunks(chunks, force_sync=True)
+    for owner in owners:
+        if isinstance(owner, LayerWiseDistributedOptimizer):
+            for child in owner.chained_optimizers:
+                if not child.is_stub_optimizer:
+                    child._copy_main_params_to_model_params()
+            # Compact Muon owns whole parameters, including on ranks that receive
+            # them from peers. Its DDP buckets do not implement DistOpt gathering.
+            owner.allgather_params()
+        elif not isinstance(owner, DistributedOptimizer):
+            raise TypeError(f"Unsupported MXFP8 parameter synchronization owner: {type(owner).__name__}")
+
+
 def _restore_micro_batch_output_order(values: list, micro_batch_indices: list[list[int]]) -> list:
     """Restore per-sample outputs from packed micro-batch order."""
     origin_indices = sum(micro_batch_indices, [])
@@ -1011,6 +1049,7 @@ def forward_only(
             args.qkv_format,
             args.allgather_cp,
             is_vl_model,
+            model_chunk=model,
         )
         unconcat_tokens = batch["unconcat_tokens"]
         tokens = batch["tokens"]
@@ -1303,6 +1342,19 @@ def train_one_step(
         and gradient norm for logging.
     """
     args = get_args()
+    from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
+    from relax.distributed.replay_manager.backend.megatron import RoutingReplay
+
+    bind_routing_replay = None
+    if (
+        (kinds := rollout_kinds(args))
+        and args.fully_async
+        and not args.hybrid
+        and getattr(model[0], "role", None) == "actor"
+    ):
+        consumer = replay_data_manager.register_consumer(kinds)
+        bind_routing_replay = consumer.streaming_binding(args, model, f"train_{rollout_id}")
+
     use_indexer_replay = getattr(args, "use_rollout_indexer_replay", False)
     if use_indexer_replay:
         from relax.utils.training.indexer_replay import IndexerReplay
@@ -1363,7 +1415,7 @@ def train_one_step(
 
         nonlocal main_loss_has_tokens
         is_vl_model = getattr(args, "is_vl_model", False)
-        mtp_only = getattr(args, "mtp_only_training", False)
+        mtp_only = args.mtp_only_training
         # Get the batch.
         with timer(f"get_data_batch_{uuid.uuid4().hex[:8]}", keep=False):
             _opd_keys: list[str] = []
@@ -1401,14 +1453,14 @@ def train_one_step(
                 args.qkv_format,
                 args.allgather_cp,
                 is_vl_model,
+                model_chunk=model,
             )
+        if bind_routing_replay is not None:
+            bind_routing_replay(model, batch)
         note_microbatch_tokens(batch.get("total_lengths"))
         if args.ci_test and args.enable_mtp_training:
             main_loss_has_tokens = main_loss_has_tokens or _main_loss_has_tokens(batch)
 
-        if Envs.ENABLE_ROUTING_REPLAY:
-            old_stage = os.environ["ROUTING_REPLAY_STAGE"]
-            os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
         # set in the SFT branch below; left as None for return_schedule_plan or
         # the non-SFT path so the original loss_function is used.
         lm_head_forward = None
@@ -1473,8 +1525,8 @@ def train_one_step(
 
             # Score Centering upcasts response blocks internally.
             if (
-                getattr(args, "loss_type", None) == "policy_loss"
-                and getattr(args, "advantage_estimator", None) == "score_centering"
+                args.loss_type == "policy_loss"
+                and args.advantage_estimator == "score_centering"
                 and (args.bf16 or args.fp16)
             ):
                 forward_kwargs["fp32_output"] = False
@@ -1507,13 +1559,13 @@ def train_one_step(
                 fused_linear = (
                     head_config.cross_entropy_loss_fusion and head_config.cross_entropy_fusion_impl == "linear"
                 )
-                chunked_mtp_on = mtp_enabled and getattr(args, "sft_chunked_logits", False) and not fused_linear
+                chunked_mtp_on = mtp_enabled and args.sft_chunked_logits and not fused_linear
                 mtp_output_layer_calls = (
                     0 if chunked_mtp_on else (int(getattr(args, "mtp_num_layers", 0) or 0) if mtp_enabled else 0)
                 )
                 # Chunked SFT returns hidden states. Keep the full sequence in
                 # model precision; the loss upcasts each bounded logits chunk.
-                if getattr(args, "sft_chunked_logits", False) and (args.fp16 or args.bf16):
+                if args.sft_chunked_logits and (args.fp16 or args.bf16):
                     forward_kwargs["fp32_output"] = False
                 with _bypass_output_layer(
                     model,
@@ -1533,9 +1585,6 @@ def train_one_step(
                         output_tensor = model(**forward_kwargs)
                 else:
                     output_tensor = model(**forward_kwargs)
-
-        if Envs.ENABLE_ROUTING_REPLAY:
-            os.environ["ROUTING_REPLAY_STAGE"] = old_stage
 
         output_tensor = _unwrap_single_sequence_cp_output(output_tensor, batch)
 
@@ -1566,7 +1615,7 @@ def train_one_step(
     # Forward pass.
     use_streaming = (
         getattr(args, "use_dynamic_batch_size", False)
-        and getattr(args, "fully_async", False)
+        and args.fully_async
         and mpu.get_virtual_pipeline_model_parallel_world_size() is None
         and isinstance(data_iterator[0], StreamingTQIterator)
     )
@@ -1589,6 +1638,8 @@ def train_one_step(
     timers = straggler_timers("train", model, num_microbatches)
     if timers is not None:
         get_model_config(model[0]).timers = timers
+    if Envs.ENABLE_ROUTING_REPLAY:
+        forward_step = RoutingReplay.forward_stage()(forward_step)
     losses_reduced = forward_backward_func(
         forward_step_func=forward_step,
         data_iterator=data_iterator,
@@ -1599,6 +1650,8 @@ def train_one_step(
         decoder_seq_length=args.decoder_seq_length,
         forward_only=False,
     )
+    if bind_routing_replay is not None:
+        RoutingReplay.clear_all()
 
     if _dcp_orig_cp_group is not None:
         inner.pg_collection.cp = _dcp_orig_cp_group
@@ -1631,6 +1684,7 @@ def train_one_step(
 
     valid_step = True
     skipped_nonfinite_grad = False
+    wait_for_checkpoint_copy(optimizer)
     if _is_global_zero_token_step(losses_reduced):
         # No effective loss tokens anywhere in the global batch. Gradients are
         # exactly zero (the loss is zero-connected), so skip both the parameter
@@ -1732,7 +1786,7 @@ def train_one_step(
 
         loss_reduced = packing_metrics.reduce(mpu.get_data_parallel_group(with_context_parallel=True), values.device)
         values = values.tolist()
-        is_sequence_classification = getattr(args, "task_type", "causal_lm") == "seq_cls"
+        is_sequence_classification = args.task_type == "seq_cls"
         num_samples_or_tokens = (
             values[0] if args.calculate_per_token_loss or is_sequence_classification else step_global_batch_size
         )
@@ -1762,8 +1816,13 @@ def train_one_step(
 
 
 def should_disable_forward_pre_hook(args: Namespace) -> bool:
-    """Block forward pre-hook for certain configurations."""
-    return args.use_distributed_optimizer and args.overlap_param_gather
+    """Toggle DDP's optimizer gather hooks.
+
+    Megatron FSDP manages its own unshard hooks.
+    """
+    return (
+        args.use_distributed_optimizer and args.overlap_param_gather and not getattr(args, "use_megatron_fsdp", False)
+    )
 
 
 def train(
@@ -1792,11 +1851,18 @@ def train(
     if is_data_iterator:
         for iterator in data_iterator:
             iterator.reset()
+    elif len(data_iterator) > 1 and all(loader is data_iterator[0] for loader in data_iterator):
+        from itertools import tee
+
+        # The fixed TQ loader has one consuming cursor. VPP chunks must see the
+        # same physical rows, and get_batch rewrites each chunk's batch dict.
+        def chunk_batches(iterator):
+            for batch, meta in iterator:
+                yield batch.copy(), meta
+
+        data_iterator = [chunk_batches(it) for it in tee(iter(data_iterator[0]), len(data_iterator))]
     else:
-        data_iter = []
-        for iterator in data_iterator:
-            data_iter.append(iter(iterator))  # type: ignore
-        data_iterator = data_iter
+        data_iterator = [iter(loader) for loader in data_iterator]
     # Turn on training mode which enables dropout.
     for model_module in model:
         model_module.train()
@@ -1808,7 +1874,8 @@ def train(
     # train() is invoked once per rollout in Relax (vs. once per run upstream),
     # so guard the sync-func setup to be idempotent — re-assigning would trip
     # Megatron's "no_sync_func must be None" assert on rollout 1+.
-    if isinstance(model[0], DDP) and args.overlap_grad_reduce and config.no_sync_func is None:
+    handles_grad_sync = isinstance(model[0], DDP) or getattr(args, "use_megatron_fsdp", False)
+    if handles_grad_sync and args.overlap_grad_reduce and config.no_sync_func is None:
         config.no_sync_func = [model_chunk.no_sync for model_chunk in model]
         if len(model) == 1:
             config.no_sync_func = config.no_sync_func[0]
@@ -2138,6 +2205,7 @@ def save(
     opt_param_scheduler: OptimizerParamScheduler,
     *,
     lora_only: bool = False,
+    checkpointing_context: dict[str, Any] | None = None,
 ) -> None:
     """Persist a training checkpoint safely with forward hooks disabled.
 
@@ -2147,6 +2215,7 @@ def save(
         optimizer (MegatronOptimizer): Optimizer instance.
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
     """
+    validate_checkpoint_model(model)
     args = get_args()
     role = getattr(model[0], "role", "actor")
     args.checkpoint_role = role
@@ -2154,8 +2223,10 @@ def save(
         args.head_type = REWARD_MODEL_HEAD_TYPE
     elif role == "critic":
         args.head_type = "critic_value_terminal_v1"
-    elif getattr(args, "task_type", "causal_lm") == "seq_cls":
+    elif args.task_type == "seq_cls":
         args.head_type = "sequence_classification_v1"
+    elif args.task_type == "embedding":
+        args.head_type = "embedding_v1"
     else:
         args.head_type = "causal_lm_v1"
     if should_disable_forward_pre_hook(args):
@@ -2165,17 +2236,18 @@ def save(
     memory_before = available_memory()
     clear_memory()
     logger.info("Checkpoint cache release: before=%s after=%s", memory_before, available_memory())
-    save_checkpoint(
-        iteration,
-        model,
-        optimizer,
-        opt_param_scheduler,
-        num_floating_point_operations_so_far=0,
-        checkpointing_context=None,
-        train_data_iterator=None,
-        preprocess_common_state_dict_fn=None,
-        lora_only=lora_only,
-    )
+    with checkpoint_source(optimizer):
+        save_checkpoint(
+            iteration,
+            model,
+            optimizer,
+            opt_param_scheduler,
+            num_floating_point_operations_so_far=0,
+            checkpointing_context=checkpointing_context,
+            train_data_iterator=None,
+            preprocess_common_state_dict_fn=None,
+            lora_only=lora_only,
+        )
     # The native Megatron checkpoint above already contains the LoRA parameters
     # and is the resume artifact. Do not additionally gather a portable HF adapter
     # here: for large MoE LoRA runs the world-size ``gather_object`` retains every
@@ -2205,6 +2277,7 @@ def _install_streaming_fp8_writer(bridge, strategy, block_size):
         strategy,
         block_size,
         device="cuda",
+        source_config=bridge.hf_pretrained.config.to_dict() if hasattr(bridge.hf_pretrained, "config") else None,
     )
     original_save_generator = source.save_generator
     source.save_generator = writer.save_generator
@@ -2215,7 +2288,7 @@ def _install_streaming_fp8_writer(bridge, strategy, block_size):
     return writer, restore
 
 
-def _reference_vision_tensors(reference_hf_dir, key_to_filename_map):
+def _reference_vision_tensors(reference_hf_dir, key_to_filename_map, bf16_weight=None):
     """Yield ``(key, tensor)`` for every vision weight the reference declares.
 
     Rank-gated because only rank 0 writes; the rest just drain the generator.
@@ -2227,14 +2300,14 @@ def _reference_vision_tensors(reference_hf_dir, key_to_filename_map):
 
     by_file: dict[str, list[str]] = {}
     for key in sorted(key_to_filename_map):
-        if "vision" in key.lower():
+        if "vision" in key.lower() and not (bf16_weight and key.endswith("_scale_inv")):
             by_file.setdefault(key_to_filename_map[key], []).append(key)
 
     count = 0
     for filename, keys in sorted(by_file.items()):
         with safetensors.safe_open(os.path.join(reference_hf_dir, filename), framework="pt", device="cpu") as handle:
             for key in keys:
-                yield key, handle.get_tensor(key)
+                yield key, bf16_weight(key) if bf16_weight else handle.get_tensor(key)
                 count += 1
     logger.info(f"Supplemented {count} vision tensor(s) from {reference_hf_dir}")
 
@@ -2257,12 +2330,16 @@ def _install_vision_supplement(bridge, reference_hf_dir):
         )
         return None
 
+    from relax.models.qwen3_8.precision import get_bf16_reference_loader
+
+    bf16_weight = get_bf16_reference_loader(bridge)
     original_save_generator = source.save_generator
 
     def save_generator(generator, *args, **kwargs):
         # *args/**kwargs so Bridge can add keyword arguments without breaking us.
+        vision = _reference_vision_tensors(reference_hf_dir, source.key_to_filename_map, bf16_weight)
         return original_save_generator(
-            itertools.chain(generator, _reference_vision_tensors(reference_hf_dir, source.key_to_filename_map)),
+            itertools.chain(generator, vision),
             *args,
             **kwargs,
         )
@@ -2287,6 +2364,9 @@ def _apply_fp8_quantization_config(config_path, strategy, block_size, modules_to
     with open(config_path) as f:
         cfg = json.load(f)
     cfg["quantization_config"] = build_quantization_config(strategy, block_size, modules_to_not_convert)
+    if cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text"):
+        # The Qwen export policy retains the trainable PLE table in BF16.
+        cfg.get("text_config", cfg)["ple_embedding_dtype"] = "bfloat16"
     with open(config_path, "w") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
@@ -2304,7 +2384,7 @@ def _invoke_save_hf_post_hook(args, hf_path, rollout_id, *, is_lora, force_sync=
     background work is still in flight. ``flush()`` is best-effort: absent
     attr is a no-op, and exceptions are swallowed.
     """
-    hook_path = getattr(args, "save_hf_post_hook_path", None)
+    hook_path = args.save_hf_post_hook_path
     if not hook_path:
         return
     try:
@@ -2315,7 +2395,7 @@ def _invoke_save_hf_post_hook(args, hf_path, rollout_id, *, is_lora, force_sync=
             args,
             str(hf_path),
             rollout_id,
-            dtype=getattr(args, "save_hf_dtype", "bf16"),
+            dtype=args.save_hf_dtype,
             is_lora=is_lora,
         )
     except Exception:
@@ -2349,7 +2429,7 @@ def _hf_export_reference(args: Namespace) -> str:
     rollout."""
     reference = args.hf_checkpoint
     ref_load = getattr(args, "ref_load", None)
-    if getattr(args, "save_hf_dtype", "bf16") == "fp8" or not ref_load:
+    if args.save_hf_dtype == "fp8" or not ref_load:
         return reference
     config_path = Path(reference) / "config.json"
     ref_config_path = Path(ref_load) / "config.json"
@@ -2380,13 +2460,20 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         if should_log:
             logger.info(f"Saving model in HuggingFace format to {path}")
 
+        from relax.models.qwen3_8.precision import get_bf16_reference_loader, is_qwen_fp8_source
+        from relax.utils.hf_export import write_bf16_export_config
+
         export_reference = _hf_export_reference(args)
         bridge = AutoBridge.from_hf_pretrained(export_reference, trust_remote_code=True)
+        save_fp8 = args.save_hf_dtype == "fp8"
+        bf16_reference = None if save_fp8 else get_bf16_reference_loader(bridge)
+        bf16_artifacts = bf16_reference is not None
         if export_reference != args.hf_checkpoint:
             # Only shard keys come from ref_load; tokenizer, processor and templates
             # must retain the actor checkpoint's semantics. Both bridges load lazily.
             actor_bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
             bridge.hf_pretrained.save_artifacts = actor_bridge.hf_pretrained.save_artifacts
+            bf16_artifacts = is_qwen_fp8_source(actor_bridge)
 
         path.mkdir(parents=True, exist_ok=True)
 
@@ -2409,7 +2496,6 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
             get_model_config(model[0]), "vision_config"
         )
 
-        save_fp8 = getattr(args, "save_hf_dtype", "bf16") == "fp8"
         fp8_writer = None
         restore_save_generator = None
         supplementing_vision = False
@@ -2436,6 +2522,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
                     model,
                     path=path,
                     strict=strict,
+                    **({"weight_dtype": torch.bfloat16} if bf16_reference is not None else {}),
                 )
         finally:
             if restore_save_generator is not None:
@@ -2454,8 +2541,14 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         )
         if (allow_missing_mtp_keys or allow_missing_vision_keys) and is_export_writer and not save_fp8:
             reconcile_hf_export_index(
-                str(path), reference_hf_dir=export_reference, supplement_mtp=allow_missing_mtp_keys
+                str(path),
+                reference_hf_dir=export_reference,
+                supplement_mtp=allow_missing_mtp_keys,
+                bf16_reference_weight=bf16_reference,
             )
+
+        if bf16_artifacts and is_export_writer:
+            write_bf16_export_config(path / "config.json")
 
         if save_fp8 and is_export_writer and fp8_writer is not None:
             _apply_fp8_quantization_config(
@@ -2507,7 +2600,7 @@ def initialize_model_and_optimizer(
     classification_head_param_ids = ()
     if role == "critic":
         value_head_param_ids = validate_critic_value_head_registration(model, optimizer)
-    if role == "actor" and getattr(args, "task_type", "causal_lm") == "seq_cls":
+    if role == "actor" and args.task_type == "seq_cls":
         classification_head_param_ids = validate_sequence_classification_head_registration(model, optimizer, args)
     if role == "actor" and is_rm_mode(args):
         reward_head_param_ids = validate_reward_model_head_registration(model, optimizer)
@@ -2519,6 +2612,14 @@ def initialize_model_and_optimizer(
         checkpointing_context={},
         skip_load_to_model_and_opt=False,
     )
+    if (
+        optimizer is not None
+        and getattr(args, "fp8_param_gather", False)
+        and getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False)
+    ):
+        # Native checkpoints serialize dequantized model tensors. Recreate both
+        # MXFP8 layouts from restored FP32 masters before the first forward.
+        _sync_loaded_mxfp8_params(optimizer)
     if role == "critic":
         release_critic_lm_heads(model)
         loaded_value_head_param_ids = validate_critic_value_head_registration(model, optimizer)
@@ -2532,7 +2633,7 @@ def initialize_model_and_optimizer(
         assert loaded_reward_head_param_ids == reward_head_param_ids, (
             "reward-model head parameter identities changed during checkpoint loading"
         )
-    if role == "actor" and getattr(args, "task_type", "causal_lm") == "seq_cls":
+    if role == "actor" and args.task_type == "seq_cls":
         release_sequence_classification_lm_heads(model)
         loaded_classification_head_param_ids = validate_sequence_classification_head_registration(
             model, optimizer, args

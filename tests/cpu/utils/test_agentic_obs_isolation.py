@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""CPU-only fault injection: no Ray cluster, torch, Megatron or GPU
-required."""
+"""CPU-only fault injection: no Ray cluster, Megatron or GPU required."""
 
 from __future__ import annotations
 
@@ -13,7 +12,6 @@ import subprocess
 import sys
 import threading
 import time
-import weakref
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -24,7 +22,7 @@ from relax.agentic.observability import SessionObservation, ShardTrajectoryRecor
 from relax.agentic.stage_recorder import StageRecorder
 from relax.utils.agentic_obs import AsyncJsonlAppender, merge_train_updates, writers
 from relax.utils.agentic_obs import train_hooks as hooks
-from relax.utils.agentic_obs.records import UNASSIGNED_SAMPLE_EXPORT_ID, ExportStageRecord, encode_group_ids
+from relax.utils.agentic_obs.records import ExportStageRecord
 
 
 @pytest.fixture(autouse=True)
@@ -32,98 +30,6 @@ def drain():
     yield
     hooks.close_train_appenders()
     writers.close_observation_writers()
-
-
-@pytest.mark.parametrize("observe", [False, True])
-@pytest.mark.parametrize("failure", [None, "validation", "compaction", "routing"])
-def test_session_export_compacts_incrementally_before_publishing(observe, failure):
-    path = Path(__file__).resolve().parents[3] / "relax/agentic/session/service.py"
-    tree = ast.parse(path.read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AgenticSessionShard")
-    cls.body = [
-        node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name in {"_prepare_session_exports", "_build_session_export_transport"}
-    ]
-    cls.bases, cls.decorator_list = [], []
-    hashes = iter(["leaf", "missing" if failure == "validation" else "leaf", "leaf", "leaf"])
-    scope = {
-        "copy": copy,
-        "time": time,
-        "cast": lambda typ, value: value,
-        "SessionForest": object,
-        "SessionExportTransport": NS,
-        "_NonFinalizableExportError": ValueError,
-        "_merge_export_metadata": lambda target, patch: target.update(patch),
-        "_messages_tools_template_state_hash": lambda *args: next(hashes),
-        "normalize_template_kwargs": lambda value: value,
-    }
-    exec("from __future__ import annotations\n" + ast.unparse(cls), scope)
-    shard = scope["AgenticSessionShard"]()
-    shard.args = NS(use_rollout_routing_replay=failure == "routing", num_layers=1, moe_router_topk=1)
-    shard._generation_backend = NS(compiler=NS(apply_chat_template_kwargs={}))
-    live_samples, payloads, recorded = [], [], []
-
-    class Sample:
-        def __init__(self, metadata):
-            self.metadata = metadata
-
-    def build_sample(**kwargs):
-        # Assignment can still own the preceding Sample while constructing this one.
-        assert sum(ref() is not None for ref in live_samples) <= 1
-        sample = Sample(kwargs["metadata"])
-        live_samples.append(weakref.ref(sample))
-        return sample
-
-    def compact(*, name, sample):
-        if failure == "compaction" and payloads:
-            raise ValueError("compaction failed")
-        payload = {
-            "name": name,
-            "sample_payload": {
-                "sample_export_id": UNASSIGNED_SAMPLE_EXPORT_ID,
-                "metadata": copy.deepcopy(sample.metadata),
-                "tokens": [1, 2],
-                "rollout_routed_experts": None,
-            },
-        }
-        payloads.append(payload)
-        return payload
-
-    def record(**kwargs):
-        assert len(payloads) == 4  # All exports must succeed before the first record.
-        assert not any(ref() is not None for ref in live_samples)
-        if observe:
-            recorded.append(kwargs)
-
-    shard._build_sample, shard._export_payload = build_sample, compact
-    shard._trajectory_recorder = NS(next_sample_export_id=iter(range(4)).__next__, record=record)
-    session = NS(
-        forest=NS(nodes_by_hash={"leaf": None}), group=NS(group_id="g", rollout_mode="train"), observation=NS()
-    )
-    records = tuple({"name": str(i), "metadata": {"export": i}, "messages": []} for i in range(4))
-
-    def export():
-        prepared = shard._prepare_session_exports(
-            forest=session.forest,
-            rollout_mode="train",
-            reward=None,
-            metadata={},
-            output_records=records,
-            finalize_events={},
-        )
-        return shard._build_session_export_transport(session=session, prepared=prepared)
-
-    if failure is not None:
-        with pytest.raises(ValueError):
-            export()
-        assert not recorded
-    else:
-        transport = export()
-        assert [item["sample_payload"]["sample_export_id"] for item in transport.exports] == list(range(4))
-        assert session.observation.export_ids == list(range(4))
-        assert [row["metadata"]["export"] for row in recorded] == (list(range(4)) if observe else [])
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
@@ -680,27 +586,14 @@ def test_six_streams_keep_prompt_session_export_and_update_links(args, mpu):
 
 
 @pytest.mark.parametrize("ids", [None, [7], [2**70, 7], [7.0, 7], [99, 7], [8, 7]])
-def test_custom_converter_identity_failure_keeps_business_rows(ids):
-    # Run the real converter branch without importing its unrelated GPU stack.
-    path = Path(__file__).resolve().parents[3] / "relax/utils/utils.py"
-    tree = ast.parse(path.read_text())
-    function = next(
-        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "convert_samples_to_train_data"
-    )
+def test_custom_converter_identity_failure_keeps_business_rows(ids, monkeypatch):
+    from relax.utils import utils
+
     converted = {"total_lengths": [2, 3], "sample_indices": [5, 6], "sample_export_ids": ids}
-    scope = {
-        "torch": NS(Tensor=type("Tensor", (), {})),
-        "TensorDict": type("TensorDict", (), {}),
-        "UNASSIGNED_SAMPLE_EXPORT_ID": UNASSIGNED_SAMPLE_EXPORT_ID,
-        "encode_group_ids": encode_group_ids,
-        "agentic_obs_enabled": lambda args: True,
-        "load_function": lambda path: lambda args, samples: converted,
-        "logger": writers.logger,
-    }
-    exec("from __future__ import annotations\n" + ast.unparse(function), scope)
+    monkeypatch.setattr(utils, "load_function", lambda path: lambda args, samples: converted)
     samples = [NS(sample_export_id=7, agentic_group_id="a"), NS(sample_export_id=8, agentic_group_id="b")]
-    result = scope["convert_samples_to_train_data"](
-        Namespace(custom_convert_samples_to_train_data_path="custom"), samples
+    result = utils.convert_samples_to_train_data(
+        Namespace(custom_convert_samples_to_train_data_path="custom", dump_agentic_obs="observations"), samples
     )
     assert result is converted and result["total_lengths"] == [2, 3] and result["sample_indices"] == [5, 6]
     assert result["sample_export_ids"] == ([8, 7] if ids == [8, 7] else [-1, -1])

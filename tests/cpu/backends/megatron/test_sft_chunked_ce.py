@@ -402,7 +402,7 @@ def test_chunked_loss_delegates_to_get_log_probs_and_entropy(monkeypatch):
     monkeypatch.setattr(_loss_mod, "get_log_probs_and_entropy", spy_glpae)
 
     lm_head_marker = object()
-    args = Namespace(qkv_format="thd", calculate_per_token_loss=False)
+    args = Namespace(qkv_format="thd", calculate_per_token_loss=False, mtp_only_training=False)
     batch = {
         "unconcat_tokens": [torch.zeros(3, dtype=torch.long)],
         "total_lengths": [3],
@@ -448,12 +448,15 @@ def test_loss_function_forwards_recompute_checkpoint_mode(monkeypatch, configure
 
     args = Namespace(
         loss_type="sft",
+        advantage_estimator=None,
+        task_type="causal_lm",
         recompute_loss_function=True,
         sft_chunked_logits=False,
         qkv_format="thd",
         calculate_per_token_loss=True,
         allgather_cp=False,
         global_batch_size=1,
+        mtp_only_training=False,
     )
     if configured_value is not None:
         args.recompute_loss_function_use_reentrant = configured_value
@@ -490,6 +493,7 @@ def test_should_use_sft_chunked(loss_type, chunked_flag, expected):
     args = Namespace(
         loss_type=loss_type,
         sft_chunked_logits=chunked_flag,
+        mtp_only_training=False,
     )
     assert should_use_sft_chunked(args) is expected
 

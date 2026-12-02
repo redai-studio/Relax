@@ -16,7 +16,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from functools import partial
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional, Tuple, cast
 from uuid import uuid4
@@ -56,10 +55,12 @@ from relax.agentic.runner import (
     ManagedAgentLauncher,
     ManagedAgentProcess,
     SessionInput,
+    SessionOutput,
     load_agent_app_spec_from_args,
 )
 from relax.agentic.session.admission import compute_reservation_tokens
 from relax.agentic.session.admission_coordinator import AdmissionCoordinator, RayAdmissionClient
+from relax.agentic.session.replay import ReplayHoldings, validate_reference_exports
 from relax.agentic.session.state import (
     InflightRequest,
     MsgNode,
@@ -73,6 +74,8 @@ from relax.agentic.session.state import (
     normalize_template_kwargs,
     normalize_tools,
 )
+from relax.distributed import replay_manager
+from relax.distributed.replay_manager.producer import prepare_replay_export
 from relax.engine.lora_versions.identity import VersionIdentity
 from relax.engine.lora_versions.manager import SessionKey
 from relax.utils.agentic_obs.records import utc_now
@@ -114,10 +117,6 @@ _AGENT_CLEANUP_TIMEOUT_S = 150.0
 _FIRST_IR_TIMEOUT_S = 1800.0
 _SHUTDOWN_CLEANUP_GRACE_S = 5.0
 _ADMISSION_SHUTDOWN_TIMEOUT_S = 5.0
-# Sample assembly runs off the Shard event loop on this many threads. The work
-# is GIL-bound Python plus tokenizer decode, so extra threads would mostly
-# contend with the event loop for the GIL instead of exporting faster.
-_SESSION_EXPORT_WORKERS = 1
 
 # Identity sentinels encode the complete result-cell state machine without a
 # parallel status field. They must remain unique objects and must never cross a
@@ -1369,7 +1368,7 @@ class GroupOwnership(Enum):
 
 
 _SessionResultPayload = SessionExportTransport | RuntimeGroupError | None
-_PreparedSessionExports = tuple[tuple[str, dict[str, Any]], ...]
+_PreparedSessionExports = list[tuple[str, dict[str, Any]]]
 
 
 @dataclass(eq=False)
@@ -1428,6 +1427,7 @@ class ResidentGroup:
     drop_task: Optional[asyncio.Task[None]] = None
     stop_reason: tuple[str, str, str] | None = None
     drop_committed: bool = False
+    replay: ReplayHoldings = field(default_factory=ReplayHoldings)
     first_ir_seen_session_ids: set[str] = field(default_factory=set)
 
     @property
@@ -1493,6 +1493,7 @@ class _SessionRecord:
     resources: Optional[SessionResources] = None
     finish_task: Optional["asyncio.Task[None]"] = None
     export_task: Optional["asyncio.Task[_PreparedSessionExports]"] = None
+    cleanup_task: Optional["asyncio.Task[None]"] = None
     protection_pending_until_resume: bool = False
     protected_until_finalize: bool = False
     lora_key: Optional[SessionKey] = None
@@ -1500,6 +1501,7 @@ class _SessionRecord:
     lora_bind_task: Optional[asyncio.Task] = None
     observation: SessionObservation | None = None
     first_ir_ready: asyncio.Event = field(default_factory=asyncio.Event)
+    replay: ReplayHoldings = field(default_factory=ReplayHoldings)
 
     @property
     def interrupted(self) -> bool:
@@ -1545,6 +1547,7 @@ class AgenticSessionShard:
         self._train_generation_open = False
         self._generation_gate_lock = asyncio.Lock()
         self._agent_cleanup_tasks: set[asyncio.Task[None]] = set()
+        self._pending_backend_cleanups: dict[str, _SessionRecord] = {}
         self._state_revision = 0
         self._state_changed = asyncio.Event()
         self._sglang_request_limiter = admission_coordinator
@@ -1554,11 +1557,8 @@ class AgenticSessionShard:
         self._lifecycle_close_count = 0
         self._lifecycle_close_failure_count = 0
         self._generation_backend = SGLangBackendAdapter(args)
-        self._export_executor = ThreadPoolExecutor(
-            max_workers=_SESSION_EXPORT_WORKERS,
-            thread_name_prefix="agentic-session-export",
-        )
-        self._export_slots = asyncio.Semaphore(_SESSION_EXPORT_WORKERS)
+        self._export_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agentic-session-export")
+        self._export_slot = asyncio.Lock()
         self._inflight_exports: set[asyncio.Task[_PreparedSessionExports]] = set()
         self._agent_launcher = ManagedAgentLauncher(
             load_agent_app_spec_from_args(args),
@@ -1895,7 +1895,14 @@ class AgenticSessionShard:
 
         async def abort_owned_request(session: _SessionRecord, request_id: str) -> None:
             try:
-                await self._generation_backend.abort_request(request_id)
+                # A pause ACK can precede generation. Keep tracking this RID until the response arrives.
+                await finish_before_cancellation(
+                    asyncio.wait_for(
+                        self._generation_backend.abort_request(request_id, retain_request=True),
+                        _SESSION_CLOSE_TIMEOUT_S,
+                    ),
+                    f"backend-pause:{request_id}",
+                )
             except BaseException as error:
                 cancelled = isinstance(error, asyncio.CancelledError) or _is_ray_task_cancelled(error)
                 if cancelled and session.phase is SessionPhase.FINALIZING:
@@ -2019,6 +2026,8 @@ class AgenticSessionShard:
         """
 
         group = self._groups[group_id]
+        if group.drop_task is not None and group.replay:
+            raise RuntimeGroupError(f"cannot take results from a group being discarded: {group_id}")
         return tuple(group.result_cells[session_id].take() for session_id in session_ids)
 
     async def release_group(self, group_id: str) -> None:
@@ -2026,6 +2035,8 @@ class AgenticSessionShard:
         available."""
 
         group = self._groups[group_id]
+        if group.drop_task is not None and group.replay:
+            raise RuntimeGroupError(f"cannot release a group being discarded: {group_id}")
         self._raise_group_error(group)
         if not group.terminal:
             raise RuntimeGroupError(f"cannot release unfinished group: {group_id}")
@@ -2039,14 +2050,16 @@ class AgenticSessionShard:
         if group is None:
             # Driver cancellation may retry after the remote release committed.
             return
-        if group.drop_task is None:
+        task = group.drop_task
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
             group.stop_reason = reason
-            group.drop_task = asyncio.create_task(
+            task = asyncio.create_task(
                 self._drop_group(group),
                 name=f"drop-group:{group.group_id}",
             )
+            group.drop_task = task
         await finish_before_cancellation(
-            group.drop_task,
+            task,
             f"drop-group:{group.group_id}",
         )
 
@@ -2245,7 +2258,7 @@ class AgenticSessionShard:
         """Drop resident groups, then release the Shard-owned backend."""
 
         task = getattr(self, "_shutdown_task", None)
-        if task is None:
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
             task = asyncio.create_task(self._shutdown_once())
             self._shutdown_task = task
         await asyncio.shield(task)
@@ -2258,7 +2271,8 @@ class AgenticSessionShard:
                 await self.drop_group(group.group_id, reason=("shutdown", "selection", "shard shut down"))
             except Exception as error:
                 logger.warning("Group cleanup failed during shutdown group_id=%s: %s", group.group_id, error)
-        # Retired sessions may still have worker jobs draining after cancellation.
+        for session in tuple(self._pending_backend_cleanups.values()):
+            self._schedule_agent_cleanup(session, session.result_cell.payload)
         tasks = self._agent_cleanup_tasks | self._permit_cleanup_tasks | self._inflight_exports
         if tasks:
             done, pending = await asyncio.wait(tasks, timeout=_SHUTDOWN_CLEANUP_GRACE_S)
@@ -2271,6 +2285,8 @@ class AgenticSessionShard:
                 logger.warning("Shard shutdown leaving %s unfinished cleanup tasks", len(pending))
                 # Session cleanup finally publishes its terminal observation.
                 await asyncio.sleep(0)
+        if self._pending_backend_cleanups:
+            raise RuntimeGroupError("Backend cleanup is unconfirmed; retain request and version ownership")
 
         self._export_executor.shutdown(wait=all(task.done() for task in self._inflight_exports), cancel_futures=True)
 
@@ -2390,6 +2406,7 @@ class AgenticSessionShard:
                 history_backend_image_data=prefix.backend_image_data,
                 history_backend_audio_data=prefix.backend_audio_data,
                 history_backend_video_data=prefix.backend_video_data,
+                pending_routed_experts=prefix.route_spans,
             )
             profile = agentic_trace_events(ir.pending_export_metadata_patch)
             profile.update(copy.deepcopy(compiler_timing))
@@ -2600,6 +2617,9 @@ class AgenticSessionShard:
     ) -> None:
         """Release one failed IR, wake its caller, and continue sibling IRs."""
 
+        logger.error(
+            "Agentic request failed session_id=%s request_id=%s", session.session_id, ir.request_id, exc_info=error
+        )
         self._observe_session(
             session,
             "request",
@@ -2713,6 +2733,28 @@ class AgenticSessionShard:
             except Exception as error:
                 raise RuntimeGroupError(f"SGLang permit release failed: {type(error).__name__}: {error}") from error
 
+    async def _abort_backend_ir(self, ir: InflightRequest) -> None:
+        """Keep one abort owner until the original backend attempt
+        acknowledges."""
+
+        if not ir.backend_started:
+            return
+        request_id = _backend_request_id(ir)
+        task = ir.backend_abort_task
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+
+            async def abort() -> None:
+                await asyncio.wait_for(
+                    self._generation_backend.abort_request(request_id), timeout=_SESSION_CLOSE_TIMEOUT_S
+                )
+
+                ir.backend_started = False
+
+            task = asyncio.create_task(abort(), name=f"backend-abort:{request_id}")
+            ir.backend_abort_task = task
+
+        await finish_before_cancellation(task, f"backend-abort:{request_id}")
+
     async def _run_ir(
         self,
         session: _SessionRecord,
@@ -2725,10 +2767,8 @@ class AgenticSessionShard:
 
         group = session.group
         runner_task = asyncio.current_task()
-        router_recovery_enabled = (
-            group.rollout_mode == "train"
-            and (self.args.fully_async or self.args.partial_rollout)
-            and not self.args.use_slime_router
+        router_recovery_enabled = group.rollout_mode == "train" and (
+            self.args.fully_async or self.args.partial_rollout
         )
 
         def is_current() -> bool:
@@ -2772,6 +2812,7 @@ class AgenticSessionShard:
                                 self._notify_state_change(group)
                                 return
                             backend_request_id = _backend_request_id(ir)
+                            ir.backend_abort_task = None
                             ir.backend_started = True
                             remaining_tokens = int(ir.sampling_params["max_new_tokens"]) - len(ir.pending_token_delta)
                             mark_agentic_event(
@@ -2798,9 +2839,21 @@ class AgenticSessionShard:
                                 video_data=ir.history_backend_video_data,
                                 return_logprob=group.rollout_mode == "train" or ir.logprobs,
                                 collect_score_centering=group.rollout_mode == "train",
+                                evaluation=group.rollout_mode == "eval",
+                                routed_experts_start_len=ir.referenced_route_rows,
                                 fail_fast_no_workers=router_recovery_enabled,
                                 **managed_kwargs,
                             )
+                            # Capture ownership before releasing the generate permit,
+                            # which can await while a Session is being finalized.
+                            if group.rollout_mode == "train" and not await session.replay.adopt_response(
+                                self.args,
+                                session.session_id,
+                                result.meta_info,
+                                is_current,
+                                cleanup_timeout=_AGENT_CLEANUP_TIMEOUT_S,
+                            ):
+                                return
                             if session.lora_binding is not None:
                                 result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
                                 result.meta_info["weight_version"] = str(session.lora_binding.version_id)
@@ -2835,26 +2888,11 @@ class AgenticSessionShard:
                                     reason_code=type(error).__name__,
                                 )
                             if not router_unavailable:
-                                if (
-                                    not managed_kwargs
-                                    or not isinstance(error, Exception)
-                                    or isinstance(error, BackendContextLengthExceededError)
-                                ):
-                                    raise
-                                if isinstance(error, httpx.HTTPStatusError):
-                                    raise RuntimeGroupError(f"managed generation rejected: {error}") from error
-                                # A transport failure may follow acceptance. End
-                                # this Session and target the original rid before
-                                # dropping its request ownership.
-                                async with session.lock:
-                                    session.phase = SessionPhase.FINALIZING
-                                try:
-                                    await self._generation_backend.abort_request(backend_request_id)
-                                except Exception as abort_error:
-                                    raise RuntimeGroupError(
-                                        f"managed generation failed ({error}); abort failed ({abort_error})"
-                                    ) from error
-                                raise RuntimeGroupError(f"managed generation failed: {error}") from error
+                                if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 400:
+                                    # A definitive parameter rejection owns no live
+                                    # generation and must only fail this IR.
+                                    ir.backend_started = False
+                                raise
                         finally:
                             if observation_attempt is not None:
                                 observation_attempt["finished_at"] = utc_now()
@@ -2882,10 +2920,13 @@ class AgenticSessionShard:
                 await asyncio.sleep(wait_s)
         except asyncio.CancelledError:
             async with session.lock:
-                expected_runtime_cancel = session.phase is not SessionPhase.ACTIVE or ir.runner_task is not runner_task
+                expected_runtime_cancel = (
+                    session.result_cell.terminal
+                    or session.finish_task is not None
+                    or ir.runner_task is not runner_task
+                )
                 if not expected_runtime_cancel:
                     ir.runner_task = None
-                    ir.backend_started = False
             if not expected_runtime_cancel:
                 self._observe_session(
                     session,
@@ -2923,15 +2964,18 @@ class AgenticSessionShard:
                         self._dispatch_queued_irs_locked(session)
             self._notify_state_change(group)
             return
-        except RuntimeGroupError as error:
+        except Exception as error:
             async with session.lock:
-                # A managed transport failure freezes the Session before aborting.
-                # An already published result still fences every late callback.
-                if session.result_cell.terminal or ir not in session.live_irs or ir.runner_task is not runner_task:
+                if not is_current():
                     return
+                if not ir.backend_started and not isinstance(error, RuntimeGroupError):
+                    self._fail_ir_locked(session, ir, error)
+                    self._notify_state_change(group)
+                    return
+                # Publish the logical failure without waiting for a remote abort.
+                # Physical cleanup owns this IR until its acknowledgement arrives.
+                session.phase = SessionPhase.FINALIZING
                 ir.runner_task = None
-                ir.backend_started = False
-                finalizing = session.finish_task is not None
             self._observe_session(
                 session,
                 "request",
@@ -2941,14 +2985,7 @@ class AgenticSessionShard:
                 category="infra",
                 reason=str(error),
             )
-            if not finalizing:
-                await self._handle_infra_failure(session, error)
-            return
-        except Exception as error:
-            async with session.lock:
-                if is_current():
-                    ir.backend_started = False
-                    self._fail_ir_locked(session, ir, error)
+            await self._handle_infra_failure(session, error)
             self._notify_state_change(group)
             return
 
@@ -2958,7 +2995,7 @@ class AgenticSessionShard:
             ir.runner_task = None
             ir.backend_started = False
             try:
-                self._apply_generate_result(ir, result)
+                self._apply_generate_result(ir, result, session=session)
                 finish_type = result.finish_type
                 if _last_token_is_stop_token(
                     token_ids=result.new_tokens,
@@ -3031,6 +3068,8 @@ class AgenticSessionShard:
         self,
         ir: InflightRequest,
         result: Any,
+        *,
+        session: _SessionRecord | None = None,
     ) -> None:
         """Accumulate one backend attempt on the stable IR ref."""
 
@@ -3046,6 +3085,10 @@ class AgenticSessionShard:
         ir.pending_generation_elapsed_s += result.elapsed
         ir.latest_backend_meta = dict(result.meta_info)
         self._accumulate_request_meta(ir, meta_info=result.meta_info)
+        if replay_manager.replay_data_manager.uses_references and replay_manager.rollout_kinds(self.args):
+            if session is not None and session.group.rollout_mode == "train":
+                session.replay.apply_response(self.args, ir, result)
+            return
         routed_experts = _decode_routed_experts(
             args=self.args,
             meta_info=result.meta_info,
@@ -3139,6 +3182,7 @@ class AgenticSessionShard:
             generation_elapsed_s=ir.pending_generation_elapsed_s,
             status=ir.pending_status,
             rollout_routed_experts=ir.pending_routed_experts,
+            rollout_mm_embedding_refs=ir.pending_mm_embedding_refs,
             export_metadata_patch=ir.pending_export_metadata_patch,
         )
         session.resp_state_hash_by_request_id[ir.request_id] = response_node.state_hash
@@ -3261,46 +3305,22 @@ class AgenticSessionShard:
         finalize_arrive_at = time.time()
         outcome: _SessionResultPayload
         failure = None
-        export: asyncio.Task[_PreparedSessionExports] | None = None
-        try:
-            async with session.lock:
-                finalize_lock_acquired_at = time.time()
-                if session.phase is not SessionPhase.ACTIVE:
-                    return
-                # FINALIZING excludes Forest writes while the worker reads it.
-                session.phase = SessionPhase.FINALIZING
-                output = cast(SessionResources, session.resources).process.output
-                prepare = partial(
-                    self._prepare_session_exports,
-                    forest=cast(SessionForest, session.forest),
-                    rollout_mode=session.group.rollout_mode,
-                    reward=output.reward,
-                    metadata=output.metadata,
-                    output_records=output.records,
-                    finalize_events={
-                        "finalize_arrive_at": finalize_arrive_at,
-                        "finalize_lock_acquired_at": finalize_lock_acquired_at,
-                    },
-                )
-                export = asyncio.create_task(
-                    self._run_session_export(session, prepare), name=f"session-export:{session.session_id}"
-                )
-                session.export_task = export
-                self._inflight_exports.add(export)
-                export.add_done_callback(self._inflight_exports.discard)
-            prepared = await asyncio.shield(export)
-            if session.finish_task is not None:
-                # Cleanup owns this Session now; do not record a late export.
+        async with session.lock:
+            if session.phase is not SessionPhase.ACTIVE:
                 return
+            # Once frozen, neither request completion nor group timing may write the Forest.
+            session.phase = SessionPhase.FINALIZING
+            events = {"finalize_arrive_at": finalize_arrive_at, "finalize_lock_acquired_at": time.time()}
+            export = session.export_task = asyncio.create_task(self._run_session_export(session, events))
+            self._inflight_exports.add(export)
+        try:
+            prepared = await export
+            if session.finish_task is not None:
+                return  # A dropped Session must not publish trajectories or take export IDs.
             outcome = self._build_session_export_transport(session=session, prepared=prepared)
         except asyncio.CancelledError:
-            if export is not None and export.cancelled() and session.finish_task is not None:
+            if session.finish_task is not None:
                 return
-            if export is not None:
-                export.cancel()
-                await finish_before_cancellation(
-                    asyncio.gather(export, return_exceptions=True), f"drain-export:{session.session_id}"
-                )
             raise
         except AgentExecutionError as error:
             logger.error(
@@ -3318,42 +3338,35 @@ class AgenticSessionShard:
             )
             failure = ("export_failed", "infra", str(outcome))
         finally:
-            if export is not None:
-                session.export_task = None
+            session.export_task = None
+            self._inflight_exports.discard(export)
         await self._finish_session(session, outcome, failure=failure)
 
-    async def _run_session_export(
-        self, session: _SessionRecord, prepare: Callable[[], _PreparedSessionExports]
-    ) -> _PreparedSessionExports:
-        # Wait outside the pool: cancelling a queued executor Future does not
-        # release its arguments until the worker dequeues it.
-        async with self._export_slots:
+    async def _run_session_export(self, session: _SessionRecord, events: dict[str, float]) -> _PreparedSessionExports:
+        # Queue on the loop: dropping a waiter releases its Forest without waiting for the busy worker.
+        async with self._export_slot:
             if session.finish_task is not None:
                 raise asyncio.CancelledError
-            work = asyncio.get_running_loop().run_in_executor(self._export_executor, prepare)
+            work = asyncio.get_running_loop().run_in_executor(
+                self._export_executor,
+                self._prepare_session_exports,
+                cast(SessionForest, session.forest),
+                session.group.rollout_mode,
+                cast(SessionResources, session.resources).process.output,
+                events,
+            )
             return await finish_before_cancellation(work, f"export-worker:{session.session_id}")
 
     def _prepare_session_exports(
-        self,
-        *,
-        forest: SessionForest,
-        rollout_mode: str,
-        reward: Any,
-        metadata: dict[str, Any],
-        output_records: tuple[dict[str, Any], ...],
-        finalize_events: dict[str, float],
+        self, forest: SessionForest, rollout_mode: str, output: SessionOutput, finalize_events: dict[str, float]
     ) -> _PreparedSessionExports:
-        """Build and validate compact payloads on the Shard's export worker.
-
-        Reads the frozen Forest and agent output. Only this job may merge
-        metadata into the implicit export's leaf node.
-        """
+        """Build and validate compact exports from the frozen Forest."""
 
         finalize_events["finalize_start_at"] = time.time()
-        prepared: list[tuple[str, dict[str, Any]]] = []
-        if output_records:
-            for output_record in output_records:
-                unit_metadata = copy.deepcopy(metadata)
+        prepared: _PreparedSessionExports = []
+        if output.records:
+            for output_record in output.records:
+                unit_metadata = copy.deepcopy(output.metadata)
                 _merge_export_metadata(unit_metadata, output_record["metadata"])
                 state_hash = _messages_tools_template_state_hash(
                     output_record["messages"],
@@ -3381,15 +3394,20 @@ class AgenticSessionShard:
             sample = self._build_sample(
                 forest=forest,
                 state_hash=state_hash,
-                reward=reward,
-                metadata=metadata,
+                reward=output.reward,
+                metadata=output.metadata,
                 mutate_node=True,
                 finalize_events=finalize_events,
             )
             prepared.append((state_hash, self._export_payload(name=None, sample=sample)))
         # Retain only compact payloads; full Samples contain long training arrays.
         del sample
-        if rollout_mode == "train" and self.args.use_rollout_routing_replay:
+        if rollout_mode == "train" and replay_manager.replay_data_manager.uses_references:
+            try:
+                validate_reference_exports(self.args, [payload for _, payload in prepared])
+            except ValueError as error:
+                raise _NonFinalizableExportError(str(error)) from error
+        elif rollout_mode == "train" and self.args.use_rollout_routing_replay:
             # NOTE(wulumeng): An observation leaf has no routed experts (None). Samples should never end there, so this safeguard should never trigger.
             for _, export_payload in prepared:
                 sample_payload = export_payload["sample_payload"]
@@ -3400,7 +3418,7 @@ class AgenticSessionShard:
                     raise _NonFinalizableExportError(
                         f"R3 export routed-experts shape {actual_shape} does not match expected {expected_shape}"
                     )
-        return tuple(prepared)
+        return prepared
 
     def _build_session_export_transport(
         self, *, session: _SessionRecord, prepared: _PreparedSessionExports
@@ -3446,6 +3464,7 @@ class AgenticSessionShard:
             _merge_export_metadata(node.export_metadata_patch, metadata)
             agentic_trace_events(node.export_metadata_patch).update(finalize_events)
         sample = forest.build_sample(leaf_state_hash=state_hash, tokenizer=self._generation_backend.tokenizer)
+        prepare_replay_export(sample, self.args)
         if reward is not None:
             sample.reward = copy.deepcopy(reward)
         if not mutate_node:
@@ -3498,6 +3517,8 @@ class AgenticSessionShard:
         group = session.group
         if session.export_task is not None:
             session.export_task.cancel()
+        if session.replay and isinstance(outcome, SessionExportTransport):
+            session.replay.transfer_exports(group.replay, outcome.exports)
         group.sessions.remove(session)
         self._session_records.pop(session.session_id, None)
         if outcome is None or isinstance(outcome, RuntimeGroupError):
@@ -3506,18 +3527,22 @@ class AgenticSessionShard:
         for ir in session.live_irs:
             if not ir.waiter.done():
                 ir.waiter.set_result(_error_from_exception(_session_discarded_error(session.session_id)))
-            # Cancellation runs the runner's exact permit/lease compensation.
-            # Backend abort is independent of joining that runner.
-            if ir.runner_task is not None:
+            # Keep the HTTP send observable until terminal cleanup aborts it.
+            # A worker can ACK an abort before it receives the generation request.
+            if ir.runner_task is not None and not ir.backend_started:
                 ir.runner_task.cancel()
         session.result_cell.publish(outcome)
         self._schedule_agent_cleanup(session, outcome)
         self._notify_state_change(group)
 
     def _schedule_agent_cleanup(self, session: _SessionRecord, outcome: _SessionResultPayload) -> None:
+        if session.cleanup_task is not None and not session.cleanup_task.done():
+            return
+        self._pending_backend_cleanups[session.session_id] = session
         task = asyncio.create_task(
             self._cleanup_session_once(session, outcome), name=f"agent-cleanup:{session.session_id}"
         )
+        session.cleanup_task = task
         self._agent_cleanup_tasks.add(task)
 
         def expire() -> None:
@@ -3539,19 +3564,25 @@ class AgenticSessionShard:
         irs = tuple(session.live_irs)
         resources = session.resources
         runner_tasks = tuple(ir.runner_task for ir in irs if ir.runner_task is not None)
-        request_ids = tuple(_backend_request_id(ir) for ir in irs if ir.backend_started)
         if resources is not None:
             resources.watcher_task.cancel()
 
         async def cleanup_backend() -> None:
             abort_outcomes = await asyncio.gather(
-                *(self._generation_backend.abort_request(request_id) for request_id in request_ids),
+                *(self._abort_backend_ir(ir) for ir in irs if ir.backend_started),
+                session.replay.discard(),
                 return_exceptions=True,
             )
             for error in abort_outcomes:
                 if isinstance(error, BaseException):
-                    logger.warning("Agent backend abort failed for session_id=%s: %s", session.session_id, error)
+                    # The retained Session owns both unfinished requests and any
+                    # fixed-version lease. Neither can be released before ACK.
+                    raise RuntimeGroupError(
+                        f"Agent backend cleanup failed for {session.session_id}: {error}"
+                    ) from error
             await asyncio.gather(*runner_tasks, return_exceptions=True)
+            # Draining the runners can deliver a final replay response.
+            await session.replay.discard()
             if self.args.agentic_session_lifecycle:
                 self._lifecycle_close_count += 1
                 closed = False
@@ -3582,7 +3613,8 @@ class AgenticSessionShard:
                     logger.warning("LoRA backend close failed for session_id=%s: %s", session.session_id, error)
             release_error = await self._release_lora_session(session)
             if release_error is not None:
-                logger.warning("LoRA session release failed for session_id=%s: %s", session.session_id, release_error)
+                raise RuntimeGroupError(f"LoRA session release failed for {session.session_id}: {release_error}")
+            self._pending_backend_cleanups.pop(session.session_id, None)
 
         operations = [asyncio.create_task(cleanup_backend(), name=f"backend-cleanup:{session.session_id}")]
         if resources is not None:
@@ -3605,9 +3637,9 @@ class AgenticSessionShard:
             if resources is not None:
                 resources.process_wait.cancel()
             for ir in irs:
-                ir.runner_task = None
-                ir.backend_started = False
-            session.live_irs.clear()
+                if not ir.backend_started:
+                    ir.runner_task = None
+            session.live_irs.difference_update(ir for ir in irs if not ir.backend_started)
             session.queued_irs.clear()
             session.forest = None
             session.resp_state_hash_by_request_id.clear()
@@ -3651,6 +3683,8 @@ class AgenticSessionShard:
             *(self._finish_session(session, None, failure=failure) for session in sessions),
             return_exceptions=True,
         )
+        if group.replay:
+            await asyncio.wait_for(group.replay.discard(), _AGENT_CLEANUP_TIMEOUT_S)
         # Driver-side drop accounting can only see delivered results. Retire
         # successful exports still owned by this shard before deleting them.
         # A result already taken by an RPC is the driver's responsibility.
@@ -3683,6 +3717,8 @@ def create_agentic_session_shards(
 
     shard_entries: list[tuple[str, Any]] = []
     shard_config = shard_generation_args(config)
+    # The driver can join an existing Ray job before choosing its replay run.
+    shard_env = {**_AGENTIC_SHARD_ALLOCATOR_ENV, **replay_manager.reference_environment()}
     try:
         for placement in range(_DEFAULT_SESSION_SHARD_COUNT):
             actor_name = agentic_session_shard_name(placement)
@@ -3692,7 +3728,7 @@ def create_agentic_session_shards(
                 num_cpus=0.25,
                 max_restarts=0,
                 scheduling_strategy="SPREAD",
-                runtime_env={"env_vars": dict(_AGENTIC_SHARD_ALLOCATOR_ENV)},
+                runtime_env={"env_vars": shard_env},
             ).remote(
                 shard_config,
                 admission_coordinator,
