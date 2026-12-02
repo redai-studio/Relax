@@ -128,7 +128,19 @@ def test_reset_allows_original_actor_fwd_group_initializer_to_rebuild(monkeypatc
     init = Mock(return_value=object())
     monkeypatch.setattr(device_direct.dist, "destroy_process_group", Mock())
     monkeypatch.setattr(device_direct, "init_process_group", init)
-    topology = {"world_size": 3, "pp_groups": {"update_actor_pp_0": "tcp://127.0.0.1:12345"}}
+    group_name = "update_actor_pp_0_generation"
+    topology = dict(
+        world_size=3,
+        global_rank=0,
+        update_id="step",
+        topology_id="generation",
+        includes_reference=False,
+        pp_groups={group_name: "tcp://127.0.0.1:12345"},
+    )
+    backend._forward_group_cache = {
+        False: ("generation", backend._model_update_groups_for_actor_fwd_ref),
+        True: ("with-ref", object()),
+    }
 
     backend.init_process_groups_for_actor_fwd_ref(topology)
     init.assert_not_called()
@@ -136,7 +148,9 @@ def test_reset_allows_original_actor_fwd_group_initializer_to_rebuild(monkeypatc
     backend.init_process_groups_for_actor_fwd_ref(topology)
     assert backend._model_update_groups_for_actor_fwd_ref is init.return_value
     assert init.call_args.kwargs["world_size"] == 3
-    assert init.call_args.kwargs["group_name"] == "update_actor_pp_0"
+    assert init.call_args.kwargs["group_name"] == group_name
+    assert backend._forward_group_cache == {False: ("generation", init.return_value)}
+    assert device_direct.dist.destroy_process_group.call_count == 2
 
 
 @pytest.mark.parametrize("role,rank,clear_count", [("actor_fwd", 0, 1), ("actor_fwd", 1, 0), ("rollout", 0, 0)])

@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import argparse
+import asyncio
 from argparse import Namespace
 from unittest.mock import Mock
 
@@ -85,7 +86,7 @@ def test_hybrid_init_weight_sync_routes_elastic_and_skips_offline(enabled, loss_
     manager = Mock()
     manager.get_lora_training_config.remote.return_value = None
     monkeypatch.setattr("ray.get", lambda value: value)
-    actor.set_rollout_manager(manager)
+    asyncio.run(actor.set_rollout_manager(manager))
     actor.actor_model.set_rollout_manager.assert_called_once_with(manager)
     if loss_type != "policy_loss":
         actor.actor_model.update_weights.assert_not_called()
@@ -127,6 +128,6 @@ def test_full_async_does_not_add_hybrid_init_sync(config_path, monkeypatch):
     manager = Mock()
     manager.get_lora_training_config.remote.return_value = None
     monkeypatch.setattr("ray.get", lambda value: value)
-    actor.set_rollout_manager(manager)
+    asyncio.run(actor.set_rollout_manager(manager))
     actor.actor_model.update_weights.assert_not_called()
     actor.actor_model.update_weights_fully_async.assert_not_called()

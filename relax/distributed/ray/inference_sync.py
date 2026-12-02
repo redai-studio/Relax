@@ -161,8 +161,11 @@ def complete_inference_step(
         settle(train_group.async_inference_call("finish_training_metrics", step))
         return
     asynchronous = config.fully_async or config.hybrid
+    versioned = bool(getattr(config, "weight_version_config", None))
+    managed = managed or versioned
     if asynchronous:
-        wait_for_previous_eval()
+        if not versioned:
+            wait_for_previous_eval()
         started = time.monotonic()
         rollout_only, actor_fwd_only = check_services_health(config, managed=managed)
         settle(train_group.async_inference_call("record_inference_wait", time.monotonic() - started))

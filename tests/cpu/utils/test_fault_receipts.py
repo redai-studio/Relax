@@ -404,16 +404,17 @@ def test_sender_never_replaces_unconfirmed_request_and_queue_stays_bounded(monke
 
 
 @pytest.mark.parametrize("failure", ["creation", "enqueue"])
-def test_ordinary_component_calls_start_no_sender_and_observer_failure_keeps_exception(monkeypatch, failure):
+async def test_ordinary_component_calls_start_no_sender_and_observer_failure_keeps_exception(monkeypatch, failure):
     import ast
+    import asyncio
 
     from relax.utils.fault_events import receipts
 
     ROOT = Path(__file__).resolve().parents[3]
     source = ast.parse((ROOT / "relax/components/actor.py").read_text())
     cls = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "Actor")
-    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "update_weights_fully_async")
-    ns = {}
+    fn = next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "update_weights_fully_async")
+    ns = {"asyncio": asyncio}
     module = ast.Module(body=ast.parse("from __future__ import annotations").body + [fn], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), "Actor", "exec"), ns)
     calls = []
@@ -421,7 +422,7 @@ def test_ordinary_component_calls_start_no_sender_and_observer_failure_keeps_exc
         actor_model=SimpleNamespace(async_inference_call=lambda *a, **k: calls.append(k)),
         _recovery=SimpleNamespace(state=None, wait_for_maintenance=lambda refs: refs),
     )
-    ns[fn.name](owner)
+    await ns[fn.name](owner)
     assert calls == [{"rollout_only": False, "actor_fwd_only": False}]
     assert not hasattr(owner, "_fault_receipt_sender")
 
@@ -436,11 +437,11 @@ def test_ordinary_component_calls_start_no_sender_and_observer_failure_keeps_exc
     else:
         owner._fault_receipt_sender = SimpleNamespace(emit=broken_sender)
     token = {"run_id": new_id(), "recovery_id": new_id(), "recovery_generation": 1}
-    ns[fn.name](owner, recovery_token=token)
+    await ns[fn.name](owner, recovery_token=token)
     assert len(calls) == 2
     owner.actor_model.async_inference_call = broken_worker
     with pytest.raises(ValueError, match="original worker error"):
-        ns[fn.name](owner, recovery_token=token)
+        await ns[fn.name](owner, recovery_token=token)
 
 
 @pytest.mark.parametrize("field,value", [("token", {}), ("operation", "unknown"), ("outcome", True)])
