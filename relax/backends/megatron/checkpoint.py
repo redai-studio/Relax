@@ -12,6 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
+from megatron.training import global_vars
 
 # TODO: may need to copy those 2 functions and do refactoring.
 from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
@@ -608,6 +609,45 @@ def _checkpoint_base_check(model):
     return getattr(config, "relax_checkpoint_base_check", None)
 
 
+def _checkpoint_hybrid_pattern(model) -> str | None:
+    """Read the built decoder's global Hybrid layout."""
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+
+    for chunk in model:
+        while chunk is not None:
+            for candidate in (chunk, getattr(chunk, "language_model", None)):
+                if isinstance(candidate, HybridModel) and candidate.hybrid_layer_pattern:
+                    return candidate.hybrid_layer_pattern
+            chunk = getattr(chunk, "module", None)
+    return None
+
+
+def _infer_unmarked_qwen_hybrid_pattern(common: dict, directory: Path, runtime_pattern: str) -> str | None:
+    """Recognize split Qwen3.5 decoder keys in pre-fix Hybrid checkpoints."""
+    from megatron.core.dist_checkpointing import load_tensors_metadata
+
+    saved_args = common.get("args")
+    if (
+        not saved_args
+        or _metadata_value(saved_args, "hybrid_layer_pattern")
+        or _metadata_value(saved_args, "hybrid_override_pattern")
+    ):
+        return None
+
+    main_pattern = runtime_pattern.partition("/")[0].replace("|", "")
+    if "G" not in main_pattern or not re.fullmatch(r"(?:[G*][-E])+", main_pattern):
+        return None
+    if _metadata_value(saved_args, "num_layers") != len(main_pattern) // 2:
+        return None
+
+    # The last split FFN owns a physical position beyond the saved HF block
+    # count. A legacy GPT checkpoint using that same count has no such layer.
+    tail = f"decoder.layers.{len(main_pattern) - 1}.mlp."
+    if any(key.startswith((tail, f"language_model.{tail}")) for key in load_tensors_metadata(directory)):
+        return runtime_pattern
+    return None
+
+
 def save_checkpoint(*args, lora_only: bool = False, **kwargs):
     """Save either the regular full DCP or a resumable LoRA-only DCP."""
     model = args[1] if len(args) > 1 else kwargs["model"]
@@ -623,6 +663,15 @@ def save_checkpoint(*args, lora_only: bool = False, **kwargs):
                 check_base(directory, record=True)
 
         _collective_checkpoint_probe(record_base)
+    # Older Core images may not have HybridModel or the layout-aware loader.
+    if "checkpoint_hybrid_pattern" in inspect.signature(_load_checkpoint_megatron).parameters:
+        if (pattern := _checkpoint_hybrid_pattern(model)) is not None:
+            get_args().hybrid_layer_pattern = pattern
+    scheduler = args[3] if len(args) > 3 else kwargs.get("opt_param_scheduler")
+    get_train_state = getattr(global_vars, "get_train_state", None)
+    if scheduler is not None and get_train_state is not None and (train_state := get_train_state()) is not None:
+        # Scheduler units are successful logical samples, independent of checkpoint iteration.
+        train_state.consumed_train_samples = scheduler.num_steps
     if not lora_only:
         return _save_checkpoint_megatron(*args, **kwargs)
 
@@ -699,8 +748,11 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
         load_optimizer = load_optimizer and not release
         resume_kwargs = {}
         # ROCm Core 4a4de865 lacks this keyword. Remove the probe when all supported loaders accept it.
-        if "restore_training_state" in inspect.signature(_load_checkpoint_megatron).parameters:
+        native_parameters = inspect.signature(_load_checkpoint_megatron).parameters
+        if "restore_training_state" in native_parameters:
             resume_kwargs["restore_training_state"] = load_optimizer
+        if "preserve_scheduler_progress" in native_parameters:
+            resume_kwargs["preserve_scheduler_progress"] = True
         if not state["valid_iteration"]:
             if current_is_rm:
                 raise RuntimeError(f"RM resume requires an existing checkpoint iteration: {iter_dir}")
@@ -716,6 +768,12 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                 f"Checkpoint {iter_dir} contains no optimizer state (saved with --no-save-optim). "
                 "Use --no-load-optim or --finetune for intentional weights-only loading."
             )
+
+        runtime_pattern = (
+            _checkpoint_hybrid_pattern(ddp_model) if "checkpoint_hybrid_pattern" in native_parameters else None
+        )
+        if runtime_pattern is not None:
+            args.hybrid_layer_pattern = runtime_pattern
 
         _alias_renamed_transfer_queue_enum()
         if (
@@ -740,6 +798,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     if (Path(iter_dir) / marker).is_file():
                         raise ValueError(f"This DCP requires {requirement}.")
             common = _load_checkpoint_metadata(args, ddp_model, Path(iter_dir))
+            recovered_pattern = None
             if (Path(iter_dir) / ".metadata").is_file():
                 common = validate_native_checkpoint(
                     iter_dir,
@@ -752,9 +811,13 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     ),
                     common_state=common or None,
                 )
-            return _metadata_value(common.get("args"), _LORA_CHECKPOINT_METADATA_ATTR)
+                if runtime_pattern is not None and (Path(iter_dir) / "metadata.json").is_file():
+                    recovered_pattern = _infer_unmarked_qwen_hybrid_pattern(common, Path(iter_dir), runtime_pattern)
+            return _metadata_value(common.get("args"), _LORA_CHECKPOINT_METADATA_ATTR), recovered_pattern
 
-        lora_metadata = _collective_checkpoint_probe(probe_metadata)
+        lora_metadata, recovered_pattern = _collective_checkpoint_probe(probe_metadata)
+        if recovered_pattern is not None:
+            resume_kwargs["checkpoint_hybrid_pattern"] = recovered_pattern
         try:
             if lora_metadata is None:
                 step_context = (
