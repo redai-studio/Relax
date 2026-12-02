@@ -582,6 +582,7 @@ class MegatronTrainRayActor(TrainRayActor):
             )
         # Set after training; blocks sleep until weight sync and CPU backup finish.
         self._actor_weights_pending_sync = False
+        self._prepared_actor_weight_sync: tuple[dict[str, torch.Tensor], torch.cuda.Event] | None = None
 
         start_rollout_id = loaded_rollout_id + 1
 
@@ -2361,6 +2362,13 @@ class MegatronTrainRayActor(TrainRayActor):
         if should_save_checkpoint(self.args, rollout_id + 1):
             self.save_model(rollout_id, force_sync=is_train_done)
         if (
+            self._actor_weights_pending_sync
+            and self.args.use_shard_p2p_weight_sync
+            and getattr(self.args, "inference_recovery", False)
+        ):
+            # Prepare only the local source. The recovery gate still owns all Rollout access.
+            self._prepared_actor_weight_sync = self._prepare_actor_weight_sync()
+        if (
             self._per_step_rollout
             and self.args.offload_train
             and not getattr(self, "_actor_weights_pending_sync", False)
@@ -2946,7 +2954,13 @@ class MegatronTrainRayActor(TrainRayActor):
 
             # Admission was denied before any receiver could read these weights.
             # Every rank needs a current CPU snapshot before entering sleep().
-            run_with_distributed_error_check(lambda: self.weights_backuper.backup("actor"), get_gloo_group())
+            finish_backup = (
+                self._release_actor_weight_sync
+                if self._prepared_actor_weight_sync is not None
+                else lambda: self.weights_backuper.backup("actor")
+            )
+            run_with_distributed_error_check(finish_backup, get_gloo_group())
+            self._prepared_actor_weight_sync = None
             self._actor_weights_pending_sync = False
             self.sleep()
         self.finish_training_metrics(rollout_id)
@@ -3174,6 +3188,21 @@ class MegatronTrainRayActor(TrainRayActor):
         self.train(rollout_id)
         self.update_weights(wait_for_train_ranks=True)
 
+    def _prepare_actor_weight_sync(self) -> tuple[dict[str, torch.Tensor], torch.cuda.Event]:
+        if self._active_model_tag != "actor" or set(self.weights_backuper.backup_tags) != {"actor"}:
+            raise RuntimeError("Source weight sync requires the live actor version")
+        weights = self._live_weights_for_sync()
+        # Finish optimizer/parameter-gather writes before backup or transport reads the weights.
+        device_module.synchronize()
+        backup_done = self._train_state_offloader.begin_weight_sync(
+            weights, overlap=self.args.use_direct_gpu_weight_sync
+        )
+        return weights, backup_done
+
+    def _release_actor_weight_sync(self) -> None:
+        snapshot = self._train_state_offloader.finish_weight_sync()
+        self.weights_backuper.reuse_actor_cpu_backup(snapshot)
+
     @timer
     def update_weights(self, *, wait_for_train_ranks: bool = False) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
@@ -3187,16 +3216,7 @@ class MegatronTrainRayActor(TrainRayActor):
             def prepare_actor_weights_for_sync():
                 if not retain_actor_weights:
                     return None
-                if self._active_model_tag != "actor" or set(self.weights_backuper.backup_tags) != {"actor"}:
-                    raise RuntimeError("Source weight sync requires the live actor version")
-                weights = self._live_weights_for_sync()
-                # Finish optimizer/parameter-gather writes before the CPU backup
-                # and weight sender read the same GPU parameters.
-                device_module.synchronize()
-                backup_done = self._train_state_offloader.begin_weight_sync(
-                    weights, overlap=self.args.use_direct_gpu_weight_sync
-                )
-                return weights, backup_done
+                return self._prepared_actor_weight_sync or self._prepare_actor_weight_sync()
 
             prepared = run_with_distributed_error_check(prepare_actor_weights_for_sync, get_gloo_group())
             if retain_actor_weights:
@@ -3289,11 +3309,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 self.weight_updater.update_weights(live_weights=weights, backup_done=backup_done)
 
                 # Receiver ACKs cover CUDA completion and closing source mappings.
-                def release_actor_weights_after_sync():
-                    snapshot = self._train_state_offloader.finish_weight_sync()
-                    self.weights_backuper.reuse_actor_cpu_backup(snapshot)
-
-                run_with_distributed_error_check(release_actor_weights_after_sync, get_gloo_group())
+                run_with_distributed_error_check(self._release_actor_weight_sync, get_gloo_group())
+                self._prepared_actor_weight_sync = None
                 self._actor_weights_pending_sync = False
             else:
                 self.weight_updater.update_weights()

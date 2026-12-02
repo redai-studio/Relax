@@ -52,6 +52,7 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
     }
 
     actor._active_model_tag, actor._actor_weights_pending_sync = "actor", False
+    actor._prepared_actor_weight_sync = None
     actor._keep_train_process_groups = keep_process_groups
     actor._resident_sft_params_pending = actor._training_state_parked = False
     actor.genrm_manager = None
@@ -72,7 +73,7 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
         events.append("ack")
 
     def finish():
-        assert events[-1] == "ack"
+        assert events[-1] == ("backup" if failure == "skipped" else "ack")
         if failure == "backup":
             raise RuntimeError("injected backup error")
         events.append("release")
@@ -105,6 +106,9 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
     monkeypatch.setattr(module, "print_memory", lambda *a, **kw: None)
 
     module.MegatronTrainRayActor._backup_actor_weights_after_train.__wrapped__(actor)
+    if failure == "skipped" or keep_process_groups:
+        actor._prepared_actor_weight_sync = actor._prepare_actor_weight_sync()
+        assert events == ["backup"]
     with pytest.raises(RuntimeError, match="Cannot sleep"):
         module.MegatronTrainRayActor.sleep.__wrapped__(actor)
     if failure == "skipped":
@@ -112,8 +116,9 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
         actor.finish_training_metrics = Mock()
         actor.finish_training_after_skipped_sync(0)
         assert not actor._actor_weights_pending_sync
-        assert len(events) == 1 and events[0][0] == "sleep"
-        torch.testing.assert_close(events[0][1], snapshot)
+        assert events[:-1] == ["backup", "release"]
+        assert events[-1][0] == "sleep"
+        torch.testing.assert_close(events[-1][1], snapshot)
     elif failure == "training":
         error = RuntimeError("injected training error")
         actor.train = Mock(side_effect=error)
@@ -132,3 +137,5 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
         assert destroy_groups.call_count == (0 if keep_process_groups else 1)
         assert actor.weights_backuper.get("actor") is snapshot
         assert not actor._actor_weights_pending_sync and actor._training_state_parked
+    if failure in (None, "skipped"):
+        assert actor._prepared_actor_weight_sync is None
