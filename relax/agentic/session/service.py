@@ -3362,32 +3362,68 @@ class AgenticSessionShard:
         the query would be a pure extra RPC: skip it. With observability on,
         the wait stays bounded by ``_COMPLETION_VERSION_TIMEOUT_S`` — a queued
         or slow status reply must not delay the normal export.
+
+        Managed LoRA Sessions read the runtime's default version (the ordinal
+        the publisher confirmed). Every other Session (colocate/hybrid and
+        traditional DCS) never had a runtime to ask, so with observability on
+        we probe one rollout worker's engine-side default version instead.
+        That probe reads the label the engines themselves stamp: colocate and
+        hybrid stamp the updater's version on every publish, and traditional
+        DCS stamps the published ordinal only after each adapter publish (the
+        A-lite convention) — runs predating that stamping keep the engines at
+        the first base-sync ordinal, so their completion snapshot is only as
+        fresh as that label. One worker, no fan-out: this is a bypass
+        observation, not a consistency read.
         """
 
         # getattr, not attribute access: a half-constructed shard (no __init__,
         # e.g. test harnesses) must not crash the finalize path.
         runtime = getattr(self, "_lora_runtime", None)
-        if runtime is None or not self._trajectory_recorder.enabled:
+        if not self._trajectory_recorder.enabled:
+            # Observability off: no query at all — the recorder-disabled short
+            # circuit precedes every other branch.
             return None
+        if runtime is not None:
+            try:
+                status = await asyncio.wait_for(runtime.status.remote(), timeout=_COMPLETION_VERSION_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "agentic_obs: completion weight version timed out after %ss for session_id=%s",
+                    _COMPLETION_VERSION_TIMEOUT_S,
+                    session.session_id,
+                )
+                return None
+            except Exception as error:  # noqa: BLE001 - observability must not fail finalization
+                logger.warning(
+                    "agentic_obs: completion weight version unavailable for session_id=%s: %s: %s",
+                    session.session_id,
+                    type(error).__name__,
+                    error,
+                )
+                return None
+            default = status.get("default_version") if isinstance(status, dict) else None
+            return None if default is None else str(default)
         try:
-            status = await asyncio.wait_for(runtime.status.remote(), timeout=_COMPLETION_VERSION_TIMEOUT_S)
+            version = await asyncio.wait_for(
+                self._generation_backend.get_default_weight_version(),
+                timeout=_COMPLETION_VERSION_TIMEOUT_S,
+            )
         except asyncio.TimeoutError:
             logger.warning(
-                "agentic_obs: completion weight version timed out after %ss for session_id=%s",
+                "agentic_obs: engine completion weight version timed out after %ss for session_id=%s",
                 _COMPLETION_VERSION_TIMEOUT_S,
                 session.session_id,
             )
             return None
         except Exception as error:  # noqa: BLE001 - observability must not fail finalization
             logger.warning(
-                "agentic_obs: completion weight version unavailable for session_id=%s: %s: %s",
+                "agentic_obs: engine completion weight version unavailable for session_id=%s: %s: %s",
                 session.session_id,
                 type(error).__name__,
                 error,
             )
             return None
-        default = status.get("default_version") if isinstance(status, dict) else None
-        return None if default is None else str(default)
+        return version
 
     def _build_session_export_transport(
         self,

@@ -795,6 +795,33 @@ class SGLangBackendAdapter:
             self._session_endpoints.pop(session_id, None)
         return all(not isinstance(outcome, BaseException) for outcome in outcomes)
 
+    async def get_default_weight_version(self) -> str | None:
+        """Current engine-side default weight version, probed on one worker.
+
+        Serves the completion snapshot for Sessions that generated without a
+        managed LoRA runtime (colocate/hybrid and traditional DCS): those
+        Sessions saw the engines' weights, so the engines' default version at
+        probe time is the release in force. The value is only as good as the
+        engine label — colocate/hybrid stamp it from the weight updater on
+        every publish (the ci_test parity check asserts engine == updater),
+        and the traditional DCS adapter mode stamps the published ordinal on
+        the engines only after each adapter publish; engines never stamped
+        per publish keep labeling generation with the first base sync, and a
+        snapshot taken there inherits that staleness.
+
+        One discovered worker, one GET, no retries: this is a bypass
+        observability probe, not a consistency read, so workers are not
+        fanned out and a slow or failing probe must surface as unknown. The
+        caller bounds the whole probe — the managed client has no timeout.
+        """
+
+        urls = await self._worker_urls()
+        if not urls:
+            return None
+        response = await get(f"{urls[0]}/get_weight_version", max_retries=1, client=self._managed_http)
+        version = response.get("weight_version") if isinstance(response, dict) else None
+        return None if version is None else str(version)
+
     async def _worker_urls(self) -> list[str]:
         """Include unhealthy workers: health is not proof that a request
         ended."""

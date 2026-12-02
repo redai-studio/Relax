@@ -129,6 +129,52 @@ async def test_rejected_generate_400_releases_wire_owner(monkeypatch, context_er
 
 
 @pytest.mark.asyncio
+async def test_default_weight_version_probes_one_worker_once(monkeypatch):
+    """The ordinary-path completion snapshot reads the engine default version.
+
+    Discovery finds two workers; the probe must query exactly one of them —
+    this is a bypass observation, not a consistency read, so no fan-out. A
+    missing version key must surface as unknown (None), never a guess.
+    """
+
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.host)
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": [{"url": "http://first"}, {"url": "http://second"}]})
+        if request.url.host == "first" and request.url.path == "/get_weight_version":
+            return httpx.Response(200, json={"weight_version": 5})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        backend = adapter(monkeypatch, client)
+        assert await backend.get_default_weight_version() == "5"
+    assert calls == ["router", "first"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workers_payload", [{"workers": []}, {"workers": [{"url": "http://first"}]}])
+async def test_default_weight_version_missing_or_failing_is_unknown(monkeypatch, workers_payload):
+    """Empty discovery and an unreported version both yield None.
+
+    The finalize path treats these as an unknown completion boundary rather
+    than failing the export; the caller's warning covers them.
+    """
+
+    def handle(request):
+        if request.url.path == "/workers":
+            return httpx.Response(200, json=workers_payload)
+        # The worker answers but does not report a version (pre-stamping runs
+        # keep the field at its initial value; a missing key is the same story).
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        backend = adapter(monkeypatch, client)
+        assert await backend.get_default_weight_version() is None
+
+
+@pytest.mark.asyncio
 async def test_terminal_abort_reaches_worker_while_generate_holds_only_connection(monkeypatch):
     from aiohttp import web
     from aiohttp.test_utils import TestServer

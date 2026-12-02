@@ -166,8 +166,10 @@ async def test_completion_weight_version_skips_rpc_when_observability_off():
     shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
     assert not shard._trajectory_recorder.enabled
     shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=AsyncMock()))
+    shard._generation_backend = SimpleNamespace(get_default_weight_version=AsyncMock())
     assert await shard._completion_weight_version(session) is None
     shard._lora_runtime.status.remote.assert_not_awaited()
+    shard._generation_backend.get_default_weight_version.assert_not_awaited()
 
 
 async def test_completion_weight_version_returns_none_on_hung_rpc(monkeypatch):
@@ -196,6 +198,47 @@ async def test_completion_weight_version_reports_default_version(tmp_path):
         status=SimpleNamespace(remote=AsyncMock(return_value={"default_version": 3}))
     )
     assert await shard._completion_weight_version(session) == "3"
+
+
+async def test_completion_weight_version_probes_engine_without_lora_runtime(tmp_path):
+    # No managed LoRA runtime: colocate/hybrid and traditional-DCS Sessions
+    # never had a runtime to ask, so the completion boundary comes from one
+    # engine-side default-version probe. The adapter already normalizes the
+    # JSON value to the audit's string contract.
+    shard, session = _completion_version_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(
+        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
+    )
+    assert shard._trajectory_recorder.enabled
+    shard._lora_runtime = None
+    shard._generation_backend = SimpleNamespace(get_default_weight_version=AsyncMock(return_value="5"))
+    assert await shard._completion_weight_version(session) == "5"
+    shard._generation_backend.get_default_weight_version.assert_awaited_once()
+
+
+async def test_completion_weight_version_engine_probe_failure_is_unknown(tmp_path, monkeypatch):
+    # A dead worker, an empty discovery, or a slow probe must never fail or
+    # delay finalization: the version exports as unknown, like the runtime
+    # status failures above.
+    monkeypatch.setattr(service_module, "_COMPLETION_VERSION_TIMEOUT_S", 0.05)
+    shard, session = _completion_version_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(
+        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
+    )
+    assert shard._trajectory_recorder.enabled
+    shard._lora_runtime = None
+    hung = asyncio.get_running_loop().create_future()
+    shard._generation_backend = SimpleNamespace(get_default_weight_version=Mock(return_value=hung))
+    started = time.monotonic()
+    assert await shard._completion_weight_version(session) is None
+    assert time.monotonic() - started < 1.0
+    shard._generation_backend.get_default_weight_version.assert_called_once()
+
+    # A hard probe failure (discovery down, HTTP error) follows the same rule.
+    shard._generation_backend = SimpleNamespace(
+        get_default_weight_version=AsyncMock(side_effect=RuntimeError("router unreachable"))
+    )
+    assert await shard._completion_weight_version(session) is None
 
 
 async def test_apply_generate_result_records_span_per_attempt():

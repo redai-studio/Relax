@@ -54,7 +54,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 | token 加权滞后 `token_weighted_lag` | `Σ((current − v_i) × len_i) / Σ len_i`，仅已知版本的 span，`len_i` 为有效 token 数 |
 | run 级 token 加权均值 `token_weighted_lag_mean` | 把所有样本的分子与分母分别求和后再相除：`Σ lag_token_sum / Σ lag_token_count`，即整次运行按 token 加权，而不是对每个样本的加权值再取算术平均 |
 | 最新片段滞后 `newest_segment_lag` | 等于 `newest_lag`：**最新一个生成片段**到消费时的年龄 |
-| 等待滞后 `post_generation_lag` | `current − completion`，`completion` 是 Session 生成完成时记录的版本（`agentic_trace.events.generation_complete_weight_version`）；未采集到该边界时为 `null` |
+| 等待滞后 `post_generation_lag` | `current − completion`，`completion` 是 Session 生成完成时记录的版本（`agentic_trace.events.generation_complete_weight_version`）；未采集到该边界时为 `null`。采集来源：managed LoRA 模式读 runtime status 的默认版本；普通路径（colocate/hybrid 与 DCS 传统模式）在观测开启时向一个 rollout worker 查询一次引擎默认版本（超限或失败时为 `null`，查询本身有 2s 上限）。注意引擎标签自身的口径边界：colocate/hybrid 每次发布都把 updater 版本打到引擎；DCS 传统 adapter 模式只在每次 adapter 发布成功后打戳，早于该打戳机制的 run 其引擎标签停留在首次底座同步序号，该字段随之失真 |
 | 有效 token 数 `effective_token_count` | 所有 span 落在 loss mask 内的 token 数；无 mask 证据时为 `null`。汇总以 `mask_space: "training_input"` 标明口径 |
 | 缺失率（span 级） | 未知版本 span 数 / 总 span 数 |
 | 缺失率（token 加权） | 未知版本有效 token 数 / 有效 token 数 |
