@@ -212,6 +212,7 @@ RAY_RESOURCE_ARGS=(
    --max-staleness 0
    --num-data-storage-units 1
    --colocate
+   --use-direct-gpu-weight-sync
    # --use-health-check
 )
 
