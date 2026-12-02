@@ -449,12 +449,12 @@ def test_pp1_native_loss_callback_preserves_head_gradients_and_token_count(monke
 
         logs = chunkflow_forward_backward_no_pipelining(
             forward_step_func=forward_step,
-            data_iterator=SimpleNamespace(get_next=lambda keys: parent, mtp_only_training=False),
+            data_iterator=SimpleNamespace(get_next=lambda keys: parent),
             model=model,
             num_microbatches=1,
             seq_length=325,
             micro_batch_size=1,
-            pg_collection=SimpleNamespace(mtp_only_training=False),
+            pg_collection=SimpleNamespace(),
         )
         expected_count = parent["full_loss_masks"].sum()
         assert len(finalized) == 1

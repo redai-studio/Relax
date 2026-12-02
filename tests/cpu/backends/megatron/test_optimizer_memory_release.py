@@ -70,11 +70,9 @@ def test_train_one_step_releases_cache_before_optimizer_collectives(monkeypatch,
         return True, 2.0, 0
 
     monkeypatch.setattr(module, "get_forward_backward_func", lambda: forward_backward)
-    optimizer = SimpleNamespace(
-        zero_grad=lambda: events.append("clear_optimizer_grads"), step=optimizer_step, mtp_only_training=False
-    )
-    scheduler = SimpleNamespace(step=lambda **_: events.append("scheduler"), mtp_only_training=False)
-    model = SimpleNamespace(zero_grad_buffer=lambda: events.append("clear_model_grads"), mtp_only_training=False)
+    optimizer = SimpleNamespace(zero_grad=lambda: events.append("clear_optimizer_grads"), step=optimizer_step)
+    scheduler = SimpleNamespace(step=lambda **_: events.append("scheduler"))
+    model = SimpleNamespace(zero_grad_buffer=lambda: events.append("clear_model_grads"))
     result = module.train_one_step(args, 1, 0, [], [model], optimizer, scheduler, 1, 8)
     expected = ["clear_model_grads", "clear_optimizer_grads", "backward"]
     expected += (["release"] if level else []) + ["optimizer", "scheduler"]
@@ -158,8 +156,8 @@ def test_train_one_step_offloads_between_updates_before_forward(monkeypatch, mod
             optimizer_state_offload_fraction=0.0 if mode == "zero_fraction" else 1.0,
             mtp_only_training=False,
         )
-    scheduler = SimpleNamespace(step=Mock(), mtp_only_training=False)
-    model = SimpleNamespace(zero_grad_buffer=lambda: events.append("clear_model_grads"), mtp_only_training=False)
+    scheduler = SimpleNamespace(step=Mock())
+    model = SimpleNamespace(zero_grad_buffer=lambda: events.append("clear_model_grads"))
     for step_id in range(2):
         events.clear()
         assert module.train_one_step(args, 1, step_id, [], [model], optimizer, scheduler, 1, 8) == ({}, 2.0)
