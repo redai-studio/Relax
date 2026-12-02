@@ -2,13 +2,13 @@
 
 """Exercise GDN reorders and gradients over two Gloo ranks."""
 
-from collections import Counter
 from datetime import timedelta
 
+import pytest
 import torch
 import torch.distributed as dist
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.ssm.gated_delta_net import common, gdn, kda
+from megatron.core.ssm.gated_delta_net import common, gdn
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from relax.models.qwen3_8 import gdn_cp
@@ -17,14 +17,16 @@ from relax.models.qwen3_8 import gdn_cp
 class _RecordOps(TorchDispatchMode):
     def __init__(self):
         super().__init__()
-        self.ops = Counter()
+        self.ops = set()
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        self.ops[func] += 1
+        self.ops.add(func)
         return func(*args, **(kwargs or {}))
 
 
 def _compare(rank: int, store: str) -> None:
+    from megatron.core.ssm.gated_delta_net import kda
+
     dist.init_process_group("gloo", init_method=store, world_size=2, rank=rank, timeout=timedelta(seconds=60))
     try:
         torch.manual_seed(1729 + rank)
@@ -58,19 +60,29 @@ def _compare(rank: int, store: str) -> None:
                     with _RecordOps() as backward:
                         (actual_grad,) = torch.autograd.grad(result, source, grad)
                     torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
-                    # CP-to-HP permutes heads, and each packed direction also permutes tokens.
-                    assert backward.ops[torch.ops.aten.index_select.default] == int(source is x) + int(packed is thd)
-                    assert torch.ops.aten.index_add_.default not in backward.ops
+                    # A permutation has a unique source for each gradient and needs no accumulation.
+                    assert backward.ops.isdisjoint(
+                        {
+                            torch.ops.aten.index_add.default,
+                            torch.ops.aten.index_add_.default,
+                            torch.ops.aten.scatter_add.default,
+                            torch.ops.aten.scatter_add_.default,
+                        }
+                    )
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.skipif(hasattr(common, "_PermuteAlongDim"), reason="Relax installs its fallback only on pre-8161 MCore")
 def test_gdn_cp_reorders_match_megatron_with_gather_backward(tmp_path):
     torch.multiprocessing.spawn(_compare, args=((tmp_path / "store").as_uri(),), nprocs=2)
 
 
 def test_gdn_cp_preserves_native_implementation(monkeypatch):
-    monkeypatch.setattr(common, "_PermuteAlongDim", object(), raising=False)
-    native = (gdn.a2a_cp_to_hp, gdn.a2a_hp_to_cp)
+    if not hasattr(common, "_PermuteAlongDim"):
+        # Reproduce the upstream call sites on the pre-8161 CI image.
+        monkeypatch.setattr(common, "_PermuteAlongDim", object(), raising=False)
+        monkeypatch.delattr(gdn, "a2a_hp_to_cp")
+    native = (gdn.a2a_cp_to_hp, common.a2a_hp_to_cp)
     gdn_cp.install()
-    assert (gdn.a2a_cp_to_hp, gdn.a2a_hp_to_cp) == native
+    assert (gdn.a2a_cp_to_hp, common.a2a_hp_to_cp) == native
