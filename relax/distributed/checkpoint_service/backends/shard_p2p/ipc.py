@@ -241,10 +241,8 @@ def copy_rectangle(source: torch.Tensor, destination: torch.Tensor, write: dict)
     destination_view.copy_(source_view)
 
 
-def validate_targets(
-    writes: list[dict], parameters: Mapping[str, torch.Tensor], expected: dict, *, source_world_size: int
-) -> None:
-    """Require exact coverage of both native matrices in every MoE layer."""
+def validate_target_layouts(parameters: Mapping[str, torch.Tensor], expected: dict) -> dict:
+    """Check the native target geometry and physical storage ranges."""
     if set(parameters) != set(expected):
         raise ValueError("Expert IPC geometry does not describe the complete native parameter set")
     layouts, allocations = {}, {}
@@ -266,6 +264,14 @@ def validate_targets(
         ranges.sort()
         if any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
             raise ValueError("Native expert parameters physically overlap")
+    return layouts
+
+
+def validate_targets(
+    writes: list[dict], parameters: Mapping[str, torch.Tensor], expected: dict, *, source_world_size: int
+) -> None:
+    """Require exact plan coverage of the native target storage."""
+    layouts = validate_target_layouts(parameters, expected)
     covered = validate_coverage(writes, layouts, source_world_size=source_world_size)
     if covered != set(layouts):
         raise ValueError("Expert IPC plan does not cover every native parameter")

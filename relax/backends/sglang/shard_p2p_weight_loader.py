@@ -5,7 +5,6 @@ agreement."""
 import json
 import re
 from collections.abc import Sequence
-from math import prod
 from uuid import uuid4
 
 import torch
@@ -13,7 +12,12 @@ import torch
 from relax.backends.sglang.weight_loader import EXPERT_IPC_LOADER as EXPERT_IPC_LOADER
 from relax.backends.sglang.weight_loader import TP_IPC_LOADER as TP_IPC_LOADER
 from relax.distributed.checkpoint_service.backends.shard_p2p.common import snapshot_digests, worker_identity
-from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import CompiledIPC, apply_ipc_plan, validate_targets
+from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import (
+    CompiledIPC,
+    apply_ipc_plan,
+    validate_target_layouts,
+    validate_targets,
+)
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import ExpertGeometry
 from relax.distributed.checkpoint_service.backends.shard_p2p.plan import bind_delivery, fingerprint
 from relax.utils.logging_utils import get_logger
@@ -105,7 +109,7 @@ def _prepare_delivery(model: torch.nn.Module, command: dict) -> dict:
     ):
         raise ValueError("Invalid expert delivery identity")
     parameters = _parameters(model, command["geometry"])
-    validate_expert_targets(command["writes"], parameters, command["geometry"])
+    layouts = validate_target_layouts(parameters, target_shapes(command["geometry"]))
     devices = {value.device for value in parameters.values()}
     if len(devices) != 1:
         raise ValueError("Expert delivery requires one actual receiver device")
@@ -114,7 +118,7 @@ def _prepare_delivery(model: torch.nn.Module, command: dict) -> dict:
         command["geometry"],
         command["sources"],
         worker_identity(uuid4().hex, next(iter(devices))),
-        layouts={name: dict(nbytes=prod(shape) * 2) for name, shape in target_shapes(command["geometry"]).items()},
+        layouts=layouts,
     )
     if binding["logical_plan_hash"] != command["plan_hash"]:
         raise ValueError("Expert delivery logical checksum differs")

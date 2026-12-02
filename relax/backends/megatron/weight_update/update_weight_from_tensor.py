@@ -720,12 +720,6 @@ class UpdateWeightFromTensor:
 
         megatron_local_weights = live_weights if retained else self.weights_getter()
         cold_direct = expert_ipc is not None and expert_ipc.needs_seed
-        overlap_direct = (
-            expert_ipc is not None
-            and not cold_direct
-            and not expert_ipc.disabled
-            and self.args.pipeline_model_parallel_size == 1
-        )
         ordinary = expert_ipc is not None and expert_ipc.source.has_ordinary
         if cold_direct and ordinary:
             expert_ipc._phase(expert_ipc.source.begin_native_seed)
@@ -735,6 +729,12 @@ class UpdateWeightFromTensor:
                 expert_ipc.prepare(megatron_local_weights, version=self.weight_version, audit_native=False)
                 cold_direct = False
         native_seed = cold_direct and (ordinary or Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK)
+        overlap_direct = (
+            expert_ipc is not None
+            and not cold_direct
+            and not expert_ipc.disabled
+            and self.args.pipeline_model_parallel_size == 1
+        )
 
         if self.lora_enabled and self.lora_merge_mode:
             renamed = {strip_param_name_prefix(k): v for k, v in megatron_local_weights.items()}

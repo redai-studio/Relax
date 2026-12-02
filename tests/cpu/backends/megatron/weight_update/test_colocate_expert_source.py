@@ -39,7 +39,8 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
     updater._route_experts, updater.quantization_config = False, None
     updater.lora_enabled = updater.lora_merge_mode = updater.lora_adapter_mode = updater.use_distribute = False
     updater.rollout_engines, updater.distributed_rollout_engines = [object()], []
-    updater.args, updater.weight_version = SimpleNamespace(rollout_num_gpus_per_engine=1), 0
+    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, pipeline_model_parallel_size=1)
+    updater.weight_version = 0
     weights = {"expert": torch.ones(1)}
     updater.weights_getter = Mock(side_effect=AssertionError("Shard P2P must read the live Actor weights"))
     events = []
@@ -54,6 +55,7 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
 
     helper = object.__new__(ShardP2PSynchronizer)
     helper.needs_seed, helper.failed, helper._pending = True, False, None
+    helper.disabled = False
     helper.source = SimpleNamespace(
         has_experts=True,
         has_ordinary=has_initial_specs,
@@ -78,6 +80,9 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
 
     helper.prepare = lambda current, **kwargs: transfer(current, "prepare")
     helper.update = lambda current, **kwargs: transfer(current, "copy")
+    helper.start = helper.update
+    helper.wait_for_apply = Mock()
+    helper.finish = Mock()
     updater._colocate_expert_ipc = helper
     monkeypatch.setattr(module.dist, "get_rank", lambda *args: 0)
     monkeypatch.setattr(module.dist, "barrier", lambda **kwargs: None)
@@ -92,6 +97,10 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
         assert events.index("prepare") < events.index("copy") < events.index("end_weight_update")
         assert events.index("end_weight_update") < events.index("update_weight_version")
         assert events.count("update_weights_from_tensor") == 1
+        if has_initial_specs:
+            assert events.index("copy") < events.index("ack")
+            helper.wait_for_apply.assert_called_once_with(version=1)
+            helper.finish.assert_called_once_with(version=1)
     assert updater.weight_version == 1
     updater.weights_getter.assert_not_called()
     assert updater._initial_native_tp_specs is None

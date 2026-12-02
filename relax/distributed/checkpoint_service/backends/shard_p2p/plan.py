@@ -336,7 +336,7 @@ class TransferPlan:
         Each call still validates the actual receiver and produces its own
         routes and physical hash. No caller-owned dictionary is cached.
         """
-        description = copy.deepcopy(self.as_dict())
+        description = self.as_dict()
         endpoints = copy.deepcopy(dict(sources))
         for rank, endpoint in endpoints.items():
             if type(rank) is not int or not 0 <= rank < self.source_world_size:
