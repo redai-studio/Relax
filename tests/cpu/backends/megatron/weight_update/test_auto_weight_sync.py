@@ -346,7 +346,7 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
             raise RuntimeError("next conversion failed")
         yield []
 
-    def send(tensors, *, dispatch_errors, live_weights=None):
+    def send(tensors, *, dispatch_errors, pack_error_group=None):
         key = "chunk" + str(len(alive))
         storage = Storage()
         alive[key] = weakref.ref(storage)

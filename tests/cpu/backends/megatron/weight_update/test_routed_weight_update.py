@@ -18,6 +18,35 @@ def module():
     return update_weight_from_tensor
 
 
+def test_cpu_snapshot_recovery_reconnects_after_receiver_loses_fence(module, monkeypatch):
+    from types import SimpleNamespace
+
+    updater = object.__new__(module.UpdateWeightFromTensor)
+    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, offload_train=False, use_direct_gpu_weight_sync=True)
+    updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = True
+    updater.lora_enabled = updater._route_experts = False
+    updater.actor_weight_retention_fallback_reason = updater.quantization_config = None
+    updater._ipc_placement = updater._ipc_gather_group = updater._ipc_gather_src = updater._ipc_engine = None
+    updater._model_update_groups = None
+    updater._configure_direct_experts = Mock()
+    replacement = Mock()
+    replacement.get_pid_and_node_id.remote.return_value = {"node_id": "local"}
+    replacement.get_expert_weight_sync_layout.remote.return_value = {"device": "cuda", "tp_size": 1}
+    monkeypatch.setattr(module.ray, "get", lambda refs: refs)
+    monkeypatch.setattr(module.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "local"))
+    monkeypatch.setattr(module, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(module.dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(module.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(module.dist, "broadcast_object_list", Mock())
+    monkeypatch.setattr(module.dist, "all_gather_object", lambda out, local, **kw: out.__setitem__(0, local))
+    monkeypatch.setattr(module.dist, "new_group", Mock(return_value="ipc"))
+    with pytest.raises(RuntimeError, match="lost its capability"):
+        updater.connect_rollout_engines([replacement], None, [1], [0])
+    updater.prepare_for_recovery([replacement], None, [1], [0])
+    assert updater._ipc_engine is replacement
+    assert not updater.actor_weight_retention_enabled
+
+
 @pytest.mark.parametrize("failure", [False, True, "exception"])
 def test_routed_ipc_wait_checks_receiver_results(module, failure):
     updater = object.__new__(module.UpdateWeightFromTensor)
@@ -120,7 +149,7 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
 
     updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=chunks)
 
-    def send(tensors, *, dispatch_errors=None, live_weights=None):
+    def send(tensors, *, dispatch_errors=None, pack_error_group=None):
         events.append(("send", {}))
         if fail_load == "dispatch":
             dispatch_errors.append("dispatch failed")
@@ -194,6 +223,7 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
     updater.rollout_engines, updater.distributed_rollout_engines = [engine], []
     updater.weight_version = 0
     updater.weights_getter = Mock(side_effect=AssertionError("retained sync read CPU backup"))
+    updater._ipc_engine = None
     updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=lambda *a, **kw: iter([[], []]))
     data_ack = {"success": True}
 
@@ -253,9 +283,9 @@ def test_native_large_bf16_singleton_can_use_export_storage(module, shareable, s
     original = live.clone()
     scratch = live.clone()
     tensor = {"scratch": scratch, "transposed": scratch.T, "live": live, "offset": live[1:]}[source]
-    allocator = module.IpcBucketAllocator(live.device, [live])
+    allocator = module.IpcBucketAllocator(live.device, [live], reuse_singleton_min_bytes=12)
     allocator.source_allocations_shareable = shareable
-    payload = module._pack_native_bucket([("weight", tensor)], allocator, reuse_singleton_min_bytes=12)
+    payload = module._pack_native_bucket([("weight", tensor)], allocator)
     aliases = payload["flattened_tensor"].untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr()
     assert aliases == (shareable and source == "scratch")
     [(name, restored)] = module.FlattenedTensorBucket(**payload).reconstruct_tensors()

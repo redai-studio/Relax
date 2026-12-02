@@ -26,8 +26,15 @@ class IpcBucketAllocator:
     bucket.
     """
 
-    def __init__(self, device: torch.device, live_sources: Iterable[torch.Tensor] = ()) -> None:
+    def __init__(
+        self,
+        device: torch.device,
+        live_sources: Iterable[torch.Tensor] = (),
+        *,
+        reuse_singleton_min_bytes: int | None = None,
+    ) -> None:
         self.live_storage_ptrs = {t.untyped_storage().data_ptr() for t in live_sources if t.device == device}
+        self.reuse_singleton_min_bytes = reuse_singleton_min_bytes
         self.source_allocations_shareable = False
         self._enabled = False
         self._depth = 0
