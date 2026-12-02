@@ -10,6 +10,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from inspect import signature
+from itertools import chain
 from pathlib import Path
 from queue import Queue
 from threading import Event
@@ -438,16 +440,28 @@ def _write_cpu_snapshot(
     results: Queue,
 ) -> None:
     """Write CPU snapshots without changing process-wide GC."""
-    from megatron.core.dist_checkpointing.strategies.filesystem_async import FileSystemWriterAsync
+    from torch.distributed.checkpoint import filesystem
 
-    # Skip only the native worker's GC decorator. Keep synchronous=True so
-    # the image's writer compacts views into reusable CPU storage before saving.
-    write_bucket = FileSystemWriterAsync.write_preloaded_data.__wrapped__
+    parameters = signature(filesystem._write_item).parameters
+    write_args = transforms if "transforms" in parameters else []
+    write_kwargs = {}
+    if "serialization_format" in parameters:
+        write_kwargs["serialization_format"] = filesystem.SerializationFormat.TORCH_SAVE
     outputs = {}
-    for index, bucket in enumerate(buckets):
-        _, output = write_bucket(transforms, index, bucket, None, None, True, synchronous=True)
-        if isinstance(output, Exception):
-            raise output
+    for index, (path, storage_key, (byte_items, tensor_items)) in enumerate(buckets):
+        output = []
+        with open(path, "wb") as stream:
+            for item, data in chain(byte_items, tensor_items):
+                if isinstance(data, torch.Tensor):
+                    assert data.is_cpu
+                    # torch.save serializes the backing storage of an arena view.
+                    # Compact only the tensor currently being written.
+                    if data.untyped_storage().nbytes() != data.nbytes:
+                        data = data.clone()
+                output.append(filesystem._write_item(*write_args, stream, data, item, storage_key, **write_kwargs))
+                del data
+            stream.flush()
+            os.fsync(stream.fileno())
         outputs[index] = output
     results.put(outputs)
 
@@ -605,12 +619,14 @@ def install(args: Namespace) -> None:
 
     if async_utils._async_calls_queue is not None:
         raise RuntimeError("Install async checkpoint before the Megatron save queue is initialized")
+    original_strategy = getattr(megatron_dcp, "get_async_strategy", None)
+    if original_strategy is None and not hasattr(megatron_dcp.TorchDistSaveShardedStrategy, "async_writer_class"):
+        raise RuntimeError("The Megatron runtime lacks the async checkpoint writer hook")
 
     group = get_gloo_group()
     device = torch.device("cuda", torch.cuda.current_device())
     copy_stream = torch.cuda.Stream(device=device)
     pool = _create_pinned_pool(group)
-    original_strategy = megatron_dcp.get_async_strategy
 
     class SnapshotWriter(FileSystemWriterAsync):
         def prepare_write_data(self, plan: SavePlan, planner: SavePlanner) -> None:
@@ -710,12 +726,22 @@ def install(args: Namespace) -> None:
                 self.persistent_caller = _ThreadCaller(group)
             return self.persistent_caller
 
-    def get_async_strategy(async_strategy: str = "nvrx", module: str | None = None) -> tuple[str, Any]:
-        strategy, modules = original_strategy(async_strategy)
-        if strategy == "nvrx":
-            modules = {**modules, "FileSystemWriterAsync": SnapshotWriter, "AsyncCallsQueue": SnapshotAsyncCallsQueue}
-        return strategy, modules if not module else modules[module]
+    if original_strategy is None:
+        # The new Core uses NVRx directly and owns the queue in async_utils.
+        megatron_dcp.TorchDistSaveShardedStrategy.async_writer_class = SnapshotWriter
+        async_utils._async_calls_queue = SnapshotAsyncCallsQueue(persistent=True)
+    else:
 
-    megatron_dcp.get_async_strategy = get_async_strategy
-    async_utils.get_async_strategy = get_async_strategy
+        def get_async_strategy(async_strategy: str = "nvrx", module: str | None = None) -> tuple[str, Any]:
+            strategy, modules = original_strategy(async_strategy)
+            if strategy == "nvrx":
+                modules = {
+                    **modules,
+                    "FileSystemWriterAsync": SnapshotWriter,
+                    "AsyncCallsQueue": SnapshotAsyncCallsQueue,
+                }
+            return strategy, modules if not module else modules[module]
+
+        megatron_dcp.get_async_strategy = get_async_strategy
+        async_utils.get_async_strategy = get_async_strategy
     _installed = True

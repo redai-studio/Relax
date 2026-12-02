@@ -242,10 +242,6 @@ def test_async_checkpoint_write_failure_releases_pool_and_reports_error():
 
 @pytest.mark.parametrize("gc_enabled", [True, False], ids=["gc-enabled", "gc-disabled"])
 def test_async_checkpoint_cpu_writer_preserves_gc_and_compacts_views(tmp_path, monkeypatch, gc_enabled):
-    writer_module = pytest.importorskip("megatron.core.dist_checkpointing.strategies.filesystem_async")
-    if not hasattr(writer_module.FileSystemWriterAsync, "_stage_sync_tensor"):
-        pytest.skip("requires the matching Relax Megatron CPU-view compaction patch")
-
     from torch.distributed.checkpoint import FileSystemWriter, load
     from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
     from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX

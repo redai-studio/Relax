@@ -1923,13 +1923,13 @@ index fb268a0..fbe5970 100644
  
          return output, bias
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-index cd7f896..86ad7eb 100644
+index cd7f896..aec9fcf 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
 @@ -90,6 +90,24 @@ def _scatter_padding_mask_to_sequence_parallel_region(
      )
- 
- 
+
+
 +def _select_packed_cp_if_full_sequence(
 +    val: torch.Tensor | None,
 +    index: torch.Tensor,
@@ -1951,7 +1951,33 @@ index cd7f896..86ad7eb 100644
  def _get_packed_seq_padding_mask(
      packed_seq_params: PackedSeqParams | None,
      *,
-@@ -307,6 +325,8 @@ class Qwen3VLModel(MegatronModule):
+@@ -148,6 +166,17 @@ def _split_if_full_sequence(
+     return split_data_cp_rank(val, cp_size, seq_dim, cp_rank), True
+
+
++def _pack_bshd_ids(input_ids, keep, pg_collection, alignment, padding_mask):
++    if alignment is not None and padding_mask is None:
++        # Keep bits travel with IDs through document padding and CP zigzag.
++        # Token ID zero is valid and cannot itself identify padding.
++        values = torch.stack((input_ids, keep.bool()), dim=-1)
++        packed, _ = preprocess_packed_seqs(values, keep, pg_collection=pg_collection, alignment=alignment)
++        return packed[..., 0].contiguous(), ~packed[..., 1].bool()
++    ids, _ = preprocess_packed_seqs(input_ids, keep, pg_collection=pg_collection, alignment=alignment)
++    return ids, padding_mask
++
++
+ def _is_packed_input_pre_sharded(
+     input_ids: torch.Tensor | None,
+     packed_seq_params: PackedSeqParams | None,
+@@ -294,6 +323,7 @@ class Qwen3VLModel(MegatronModule):
+     """
+
+     language_model_class = Qwen3VLGPTModel
++    supports_qwen38_sft_mok_packing = True
+
+     def __init__(
+         self,
+@@ -307,6 +337,8 @@ class Qwen3VLModel(MegatronModule):
          add_decoder: bool = True,
          pg_collection: ProcessGroupCollection = None,
          mtp_block_spec: Optional[ModuleSpec] = None,
@@ -1960,7 +1986,7 @@ index cd7f896..86ad7eb 100644
          vp_stage: Optional[int] = None,
          model_config: Optional[ModelConfig] = None,
          language_model_kwargs: dict[str, Any] | None = None,
-@@ -424,6 +444,8 @@ class Qwen3VLModel(MegatronModule):
+@@ -424,6 +456,8 @@ class Qwen3VLModel(MegatronModule):
                  share_embeddings_and_output_weights=settings.share_embeddings_and_output_weights,
                  scatter_embedding_sequence_parallel=False,
                  mtp_block_spec=mtp_block_spec,
@@ -1969,7 +1995,74 @@ index cd7f896..86ad7eb 100644
                  vp_stage=vp_stage,
                  pg_collection=pg_collection,
                  **(language_model_kwargs or {}),
-@@ -1011,10 +1033,13 @@ class Qwen3VLModel(MegatronModule):
+@@ -650,7 +684,9 @@ class Qwen3VLModel(MegatronModule):
+             and input_ids.dim() == 2
+             and (input_ids.size(0) > 1 or (attention_mask is not None and position_ids is None))
+         )
+-        packed_input_pre_sharded = _is_packed_input_pre_sharded(
++        alignment = getattr(packed_seq_params, "qwen38_sft_document_alignment", None)
++        # The marked producer sends complete BSHD documents, including singletons.
++        packed_input_pre_sharded = (alignment is None or not legacy_packed_bshd) and _is_packed_input_pre_sharded(
+             input_ids,
+             packed_seq_params,
+             cp_size=cp_size,
+@@ -839,12 +875,9 @@ class Qwen3VLModel(MegatronModule):
+                 if legacy_packed_bshd:
+                     if attention_mask is None:
+                         attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
+-                    lm_input_ids = preprocess_packed_seqs(
+-                        input_ids,
+-                        attention_mask,
+-                        pre_process=True,
+-                        pg_collection=self.pg_collection,
+-                    )[0]
++                    lm_input_ids, padding_mask = _pack_bshd_ids(
++                        input_ids, attention_mask, self.pg_collection, alignment, padding_mask
++                    )
+                     _, _, vision_mask_thd = reorganize_inputs(
+                         input_ids=lm_input_ids,
+                         pixel_values=pixel_values,
+@@ -868,6 +901,7 @@ class Qwen3VLModel(MegatronModule):
+                                 attention_mask,
+                                 pre_process=True,
+                                 pg_collection=self.pg_collection,
++                                alignment=alignment,
+                             )[0]
+                             new_deepstack_feature_lists.append(tmp_embeddings_thd[vision_mask_thd].contiguous())
+                         deepstack_feature_lists = new_deepstack_feature_lists
+@@ -879,6 +913,7 @@ class Qwen3VLModel(MegatronModule):
+                             attention_mask,
+                             pre_process=True,
+                             pg_collection=self.pg_collection,
++                            alignment=alignment,
+                         )[0]
+                         .transpose(0, 1)
+                         .contiguous()
+@@ -917,12 +952,9 @@ class Qwen3VLModel(MegatronModule):
+             if legacy_packed_bshd:
+                 if attention_mask is None:
+                     attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
+-                lm_input_ids = preprocess_packed_seqs(
+-                    input_ids,
+-                    attention_mask,
+-                    pre_process=True,
+-                    pg_collection=self.pg_collection,
+-                )[0]
++                lm_input_ids, padding_mask = _pack_bshd_ids(
++                    input_ids, attention_mask, self.pg_collection, alignment, padding_mask
++                )
+             elif packed_cp_index is not None:
+                 lm_input_ids = _select_sequence(input_ids, packed_cp_index, seq_dim=1)
+
+@@ -978,6 +1010,7 @@ class Qwen3VLModel(MegatronModule):
+                         attention_mask,
+                         pre_process=True,
+                         pg_collection=self.pg_collection,
++                        alignment=alignment,
+                     )[0]
+                     .permute(2, 0, 1)
+                     .contiguous()
+@@ -1011,10 +1044,13 @@ class Qwen3VLModel(MegatronModule):
          return_sliced_loss_mask = False
          if packed_seq_params is not None:
              if packed_cp_index is not None:
@@ -1986,10 +2079,10 @@ index cd7f896..86ad7eb 100644
          elif cp_size > 1:
              labels, _ = _split_if_full_sequence(
                  labels,
-@@ -1032,6 +1057,27 @@ class Qwen3VLModel(MegatronModule):
+@@ -1032,6 +1068,27 @@ class Qwen3VLModel(MegatronModule):
                      full_sequence_length=full_sequence_length,
                  )
- 
+
 +        if kwargs.get("mtp_kwargs") is not None:
 +            mtp_kwargs = dict(kwargs["mtp_kwargs"])
 +            if packed_cp_index is not None:
@@ -2589,7 +2682,7 @@ index 0000000..a5a0a83
 +
 +    return BoundedWriter(checkpoint_dir, thread_count=1)
 diff --git a/megatron/core/dist_checkpointing/strategies/torch.py b/megatron/core/dist_checkpointing/strategies/torch.py
-index 53b41e8..6ee208d 100644
+index 53b41e8..2878529 100644
 --- a/megatron/core/dist_checkpointing/strategies/torch.py
 +++ b/megatron/core/dist_checkpointing/strategies/torch.py
 @@ -527,10 +527,12 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
@@ -2618,10 +2711,19 @@ index 53b41e8..6ee208d 100644
          ]
          try:
              # Temporarily set sizes to expected shapes
-@@ -765,7 +767,18 @@ class TorchDistSaveShardedStrategy:
+@@ -688,6 +690,8 @@ class TorchDistSaveShardedStrategy:
+     provided by the FileSystemWriterAsync writer.
+     """
+
++    async_writer_class = None
++
+     def __init__(
+         self,
+         backend: str = "torch_dist",
+@@ -765,7 +769,18 @@ class TorchDistSaveShardedStrategy:
          )
          pyt_state_dict = mcore_to_pyt_state_dict(sharded_state_dict, False)
- 
+
 -        writer = _get_filesystem_writer(checkpoint_dir, thread_count=self.thread_count)
 +        bounded = os.environ.get("MEGATRON_SYNC_SAVE_BOUNDED_STAGING", "0")
 +        if bounded not in {"0", "1"}:
@@ -2635,12 +2737,39 @@ index 53b41e8..6ee208d 100644
 +        writer = _get_filesystem_writer(
 +            checkpoint_dir, thread_count=self.thread_count, stage_bytes=stage_bytes
 +        )
- 
+
          checkpoint.save(
              pyt_state_dict,
-@@ -886,13 +899,18 @@ class TorchDistSaveShardedStrategy:
- 
- 
+@@ -798,6 +813,8 @@ class TorchDistSaveShardedStrategy:
+                 save_state_dict_async_plan,
+             )
+
++            writer_class = self.async_writer_class or FileSystemWriterAsync
++
+             # Translate the state dict
+             sharded_state_dict, flat_mapping, rename_mapping = (
+                 _replace_state_dict_keys_with_sharded_keys(
+@@ -823,7 +840,7 @@ class TorchDistSaveShardedStrategy:
+             if self.cpu_shm_mode:
+                 if (
+                     "use_cpu_shm_for_gpu_tensors"
+-                    in inspect.signature(FileSystemWriterAsync.__init__).parameters
++                    in inspect.signature(writer_class.__init__).parameters
+                 ):
+                     async_writer_kwargs["use_cpu_shm_for_gpu_tensors"] = True
+                 else:
+@@ -836,7 +853,7 @@ class TorchDistSaveShardedStrategy:
+             state_dict_saver_kwargs["metadata_cache"] = self._metadata_cache
+
+             # Use PyT saving mechanism
+-            writer = FileSystemWriterAsync(
++            writer = writer_class(
+                 checkpoint_dir,
+                 separation_hint=self.separation_hint,
+                 thread_count=self.thread_count,
+@@ -886,13 +903,18 @@ class TorchDistSaveShardedStrategy:
+
+
  def _get_filesystem_writer(
 -    checkpoint_dir: Union[str, Path], thread_count: int = 1
 +    checkpoint_dir: Union[str, Path], thread_count: int = 1, *, stage_bytes: Optional[int] = None
@@ -2653,14 +2782,14 @@ index 53b41e8..6ee208d 100644
 +
 +    if stage_bytes is not None:
 +        from .bounded_staging import make_bounded_writer
- 
+
 -    return FileSystemWriter(checkpoint_dir, thread_count=thread_count)
 +        return make_bounded_writer(writer_type, checkpoint_dir, stage_bytes)
 +    return writer_type(checkpoint_dir, thread_count=thread_count)
- 
- 
+
+
  def _get_filesystem_reader(
-@@ -976,6 +994,7 @@ class TorchDistLoadShardedStrategy:
+@@ -976,6 +998,7 @@ class TorchDistLoadShardedStrategy:
                  shapes_validation_sharded_tensors=flexible_shape_sharded_tensors,
                  allow_shape_mismatch_sharded_tensors=allow_shape_mismatch_sharded_tensors,
                  stream_ckpt_dequant=self.stream_ckpt_dequant,
@@ -9661,6 +9790,58 @@ index dcdf012..adccf85 100644
                          del param.grad
  
              if param.grad_added_to_main_grad and param.grad is not None:
+diff --git a/megatron/bridge/training/utils/packed_seq_utils.py b/megatron/bridge/training/utils/packed_seq_utils.py
+index cf58f88..27880db 100644
+--- a/megatron/bridge/training/utils/packed_seq_utils.py
++++ b/megatron/bridge/training/utils/packed_seq_utils.py
+@@ -376,6 +376,7 @@ def preprocess_packed_seqs(
+     pre_process: bool = True,
+     pg_collection: ProcessGroupCollection | None = None,
+     use_fp8_padding: bool = False,
++    alignment: int | None = None,
+ ) -> tuple[torch.Tensor, PackedSeqParams]:
+     """Preprocess packed sequences into THD layout.
+
+@@ -401,6 +402,10 @@ def preprocess_packed_seqs(
+         cp_size = mpu.get_context_parallel_world_size()
+         cp_rank = mpu.get_context_parallel_rank()
+     align_size = tp_size * cp_size * 2 if cp_size > 1 else tp_size
++    if alignment is not None:
++        if alignment <= 0 or alignment % align_size:
++            raise ValueError(f"alignment must be a positive multiple of {align_size}, got {alignment}")
++        align_size = alignment
+     if use_fp8_padding:
+         total_align = align_size * 128
+         align_size = math.lcm(16, align_size)
+diff --git a/megatron/core/distributed/distributed_data_parallel.py b/megatron/core/distributed/distributed_data_parallel.py
+index 07be971..1f1c96a 100644
+--- a/megatron/core/distributed/distributed_data_parallel.py
++++ b/megatron/core/distributed/distributed_data_parallel.py
+@@ -750,6 +750,15 @@ class DistributedDataParallel(_BaseDataParallel):
+         Zeros out all grad buffers. Needs to be called at the beginning of each
+         training iteration.
+         """
++        bucket_groups = self.bucket_groups + self.expert_parallel_bucket_groups
++        for bucket_group in bucket_groups:
++            # LayerWise gathers stage new parameters in the gradient buffer.
++            if (
++                not bucket_group.ddp_config.use_distributed_optimizer
++                and bucket_group.param_gather_handle is not None
++            ):
++                bucket_group.start_param_sync(force_sync=True)
++
+         if getattr(self.config, 'cuda_graph_impl', 'none') != 'transformer_engine':
+             # Don't reset grad_added_to_main_grad when CUDA Graph is used.
+             # Because in CUDA Graph it no longer has the opportunity to set it back
+@@ -758,7 +767,7 @@ class DistributedDataParallel(_BaseDataParallel):
+                 param.grad_added_to_main_grad = False
+         for buffer in self.buffers + self.expert_parallel_buffers:
+             buffer.reset()
+-        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
++        for bucket_group in bucket_groups:
+             bucket_group.reset()
+
+     def broadcast_params(self):
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py

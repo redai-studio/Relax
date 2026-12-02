@@ -100,6 +100,7 @@ def test_checkpoint_modelopt_is_rejected_on_all_ranks_before_staging(tmp_path):
 
 def _handoff_rank(rank, directory):
     from megatron.core.dist_checkpointing.strategies import torch as strategy
+    from megatron.training import async_utils
     from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncRequest
     from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
     from torch.distributed.checkpoint.filesystem import _StoragePrefix
@@ -132,13 +133,18 @@ def _handoff_rank(rank, directory):
                     offload_train=True,
                 )
             )
-            modules = strategy.get_async_strategy("nvrx")[1]
-            queue = modules["AsyncCallsQueue"](persistent=True)
+            if hasattr(strategy, "get_async_strategy"):
+                modules = strategy.get_async_strategy("nvrx")[1]
+                writer_class = modules["FileSystemWriterAsync"]
+                queue = modules["AsyncCallsQueue"](persistent=True)
+            else:
+                writer_class = strategy.TorchDistSaveShardedStrategy.async_writer_class
+                queue = async_utils._async_calls_queue
             planner = DefaultSavePlanner()
             planner.set_up_planner({"model": torch.tensor([3.0, 9.0])})
             plan = replace(planner.create_local_plan(), storage_data=_StoragePrefix(f"__{rank}_"))
             for _ in range(2):
-                writer = modules["FileSystemWriterAsync"](directory, thread_count=1)
+                writer = writer_class(directory, thread_count=1)
                 with pytest.raises((OSError, RuntimeError), match="before writer submission"):
                     with checkpoint.checkpoint_source(SimpleNamespace()):
                         writer.prepare_write_data(plan, planner)
