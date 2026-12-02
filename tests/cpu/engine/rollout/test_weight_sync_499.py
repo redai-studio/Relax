@@ -544,7 +544,6 @@ async def test_eval_excludes_aborted_scored_and_unscored_samples(monkeypatch, gr
         eval_reward_key="eval_score",
         reward_key="score",
         sglang_enable_deterministic_inference=False,
-        custom_generate_function_path=None,
     )
     cfg = SimpleNamespace(
         cache_key=("audit",),
@@ -846,7 +845,6 @@ async def test_eval_discards_whole_aborted_reward_group(monkeypatch):
         eval_reward_key=None,
         reward_key=None,
         sglang_enable_deterministic_inference=False,
-        custom_generate_function_path=None,
     )
     cfg = SimpleNamespace(
         cache_key=("group-audit",),
@@ -900,7 +898,6 @@ async def test_eval_keeps_original_complete_prompt_groups(monkeypatch, group_rm,
         eval_reward_key=None,
         reward_key=None,
         sglang_enable_deterministic_inference=False,
-        custom_generate_function_path=None,
     )
     cfg = SimpleNamespace(
         cache_key=("partial-eval",),
