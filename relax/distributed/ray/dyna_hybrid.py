@@ -4,10 +4,18 @@
 
 import asyncio
 import math
+import time
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Any
 
+import ray
 import requests
+
+from relax.utils.logging_utils import get_logger
+
+
+logger = get_logger(__name__)
 
 
 def validate_dyna_hybrid(args: Any, resources: dict[str, int]) -> None:
@@ -105,3 +113,144 @@ async def _wait_for_healthy_workers(router: str, urls: set[str]) -> None:
     async with asyncio.timeout(60):
         while not urls.issubset(await asyncio.to_thread(healthy_workers)):
             await asyncio.sleep(0.25)
+
+
+class DynaHybridRolloutMixin:
+    """RolloutManager RPCs and state for the trainer-side GPU pool."""
+
+    def _init_dyna_hybrid(self, args: Any) -> None:
+        self._dyna_hybrid_group = getattr(args, "_dyna_hybrid_group", None)
+        if self._dyna_hybrid_group is not None:
+            args._dyna_hybrid_group = None
+        self._dyna_hybrid_active = False
+
+    def _dyna_hybrid_groups(self) -> list:
+        group = getattr(self, "_dyna_hybrid_group", None)
+        return [] if group is None else [group]
+
+    def _groups_for_status(self, server: Any) -> list:
+        groups = list(server.engine_groups)
+        temporary = self._dyna_hybrid_groups()
+        if temporary and server is self._get_server("default"):
+            groups.extend(temporary)
+        return groups
+
+    def _dyna_hybrid_worker_type(self, group: Any) -> str:
+        if group is getattr(self, "_dyna_hybrid_group", None):
+            return "dyna_hybrid"
+        return group.worker_type
+
+    def _dyna_hybrid_engine_status(self, group: Any, engine: Any) -> str:
+        if engine is None:
+            return "dead"
+        if group is getattr(self, "_dyna_hybrid_group", None) and not self._dyna_hybrid_active:
+            return "parked"
+        return "active"
+
+    def _set_dyna_hybrid_publication_pause(self, is_updating: bool) -> None:
+        if getattr(self.args, "dyna_hybrid_pause_dispatch_during_publication", False):
+            from relax.engine.rollout.sglang_rollout import set_hybrid_publication_pause
+            from relax.utils.async_utils import run
+
+            run(set_hybrid_publication_pause(self.args, is_updating))
+
+    async def dyna_hybrid_prepare_training(self, step: int) -> None:
+        started = time.monotonic()
+        while await self.dyna_hybrid_needs_rollout(step):
+            await asyncio.sleep(0.2)
+        logger.info("Dyna Hybrid train_%s data ready after %.2fs", step, time.monotonic() - started)
+        await self.dyna_hybrid_park(step, f"train_{step}")
+
+    async def dyna_hybrid_needs_rollout(self, step: int) -> bool:
+        return not await self.data_system_client.async_check_production_completed(f"train_{step}")
+
+    async def dyna_hybrid_park(self, step: int, target: str) -> None:
+        if not self._dyna_hybrid_active:
+            return
+        started = time.monotonic()
+        logger.info("Hybrid GPU phase step=%s phase=rollout_park", step)
+        await self._set_dyna_hybrid_request_capacity(
+            self.args.rollout_num_gpus // self.args.rollout_num_gpus_per_engine
+        )
+        await park_engines(self._dyna_hybrid_group)
+        self._dyna_hybrid_active = False
+        logger.info("Dyna Hybrid parked before %s in %.2fs", target, time.monotonic() - started)
+
+    async def dyna_hybrid_resume(self, next_step: int) -> bool:
+        started = time.monotonic()
+        group = self._dyna_hybrid_group
+        if self._dyna_hybrid_active:
+            return True
+        if not await self.dyna_hybrid_needs_rollout(next_step):
+            logger.info("Dyna Hybrid stays parked because train_%s is already ready", next_step)
+            return False
+        version = await self._get_current_weight_version()
+        if version is None or version == "default":
+            raise RuntimeError("Dyna Hybrid cannot identify the published rollout weights")
+        logger.info("Hybrid GPU phase step=%s phase=rollout_resume", next_step)
+        sync_weights = self._sync_weights_from_seed_engine
+        if getattr(self.args, "dyna_hybrid_parallel_seed_sync", False):
+            sync_weights = partial(sync_weights, expected_seed_version=str(version))
+        await resume_engines(group, version, sync_weights)
+        self._dyna_hybrid_active = True
+        permanent_replicas = self.args.rollout_num_gpus // self.args.rollout_num_gpus_per_engine
+        await self._set_dyna_hybrid_request_capacity(permanent_replicas + len(group.engines))
+        logger.info("Dyna Hybrid admitted version %s in %.2fs", version, time.monotonic() - started)
+        logger.info("Hybrid GPU phase step=%s phase=rollout_serving", next_step)
+        return True
+
+    async def _set_dyna_hybrid_request_capacity(self, replicas: int) -> None:
+        from relax.engine.rollout.sglang_rollout import set_dyna_hybrid_replica_count
+        from relax.utils.async_utils import run
+
+        await asyncio.to_thread(run, set_dyna_hybrid_replica_count(self.args, replicas))
+
+
+def start_dyna_hybrid_group(
+    args: Any,
+    group_type: Callable,
+    engine_offset: int,
+    router_ip: str,
+    router_port: int,
+    started_groups: list,
+    init_handles: list,
+    port_cursors: dict,
+) -> dict:
+    temporary_pg = getattr(args, "_dyna_hybrid_pg", None)
+    if temporary_pg is not None:
+        gpus_per_engine = args.rollout_num_gpus_per_engine
+        group = group_type(
+            args=args,
+            pg=temporary_pg,
+            all_engines=[None] * (len(temporary_pg[2]) // gpus_per_engine),
+            num_gpus_per_engine=gpus_per_engine,
+            num_new_engines=0,
+            rank_offset=engine_offset,
+            sglang_overrides={"enable_memory_saver": True},
+            router_ip=router_ip,
+            router_port=router_port,
+            skip_dcs_registration=True,
+            skip_router_registration=True,
+        )
+        started_groups.append(group)
+        handles, port_cursors = group.start_engines(port_cursors)
+        init_handles.extend(handles)
+        args._dyna_hybrid_group = group
+
+    return port_cursors
+
+
+def park_initial_dyna_hybrid_group(args: Any) -> None:
+    temporary_pg = getattr(args, "_dyna_hybrid_pg", None)
+    if temporary_pg is not None:
+        ray.get(args._dyna_hybrid_group.offload())
+        logger.info("Dyna Hybrid initialized and offloaded on %s training GPUs", len(temporary_pg[2]))
+
+
+async def validated_seed_pool(seeds: list, validate: Callable, version: str) -> list:
+    validated = await asyncio.gather(*(validate(seed) for seed in seeds))
+    return [
+        (seed, item[1])
+        for seed, item in zip(seeds, validated, strict=True)
+        if item is not None and str(item[0]) == version
+    ]
