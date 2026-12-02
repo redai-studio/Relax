@@ -9743,6 +9743,167 @@ diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimi
 +        for model_chunk in model_chunks:
              for bucket_group in (
                  model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
+index cfbaefe..6ff4b9c 100644
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
+@@ -151,6 +151,17 @@ def _split_if_full_sequence(
+     return split_data_cp_rank(val, cp_size, seq_dim, cp_rank), True
+
+
++def _pack_bshd_ids(input_ids, keep, pg_collection, alignment, padding_mask):
++    if alignment is not None and padding_mask is None:
++        # Keep bits travel with IDs through document padding and CP zigzag.
++        # Token ID zero is valid and cannot itself identify padding.
++        values = torch.stack((input_ids, keep.bool()), dim=-1)
++        packed, _ = preprocess_packed_seqs(values, keep, pg_collection=pg_collection, alignment=alignment)
++        return packed[..., 0].contiguous(), ~packed[..., 1].bool()
++    ids, _ = preprocess_packed_seqs(input_ids, keep, pg_collection=pg_collection, alignment=alignment)
++    return ids, padding_mask
++
++
+ def _is_packed_input_pre_sharded(
+     input_ids: torch.Tensor | None,
+     packed_seq_params: PackedSeqParams | None,
+@@ -291,6 +302,8 @@ class Qwen3VLModel(MegatronModule):
+             will live on only a subset of the pipeline stages (specifically, every stage after the first one).
+     """
+
++    supports_qwen38_sft_mok_packing = True
++
+     def __init__(
+         self,
+         language_transformer_config: Qwen3VLTransformerConfig,
+@@ -644,7 +657,9 @@ class Qwen3VLModel(MegatronModule):
+             and input_ids.dim() == 2
+             and (input_ids.size(0) > 1 or (attention_mask is not None and position_ids is None))
+         )
+-        packed_input_pre_sharded = _is_packed_input_pre_sharded(
++        alignment = getattr(packed_seq_params, "qwen38_sft_document_alignment", None)
++        # The marked producer sends complete BSHD documents, including singletons.
++        packed_input_pre_sharded = (alignment is None or not legacy_packed_bshd) and _is_packed_input_pre_sharded(
+             input_ids,
+             packed_seq_params,
+             cp_size=cp_size,
+@@ -825,12 +840,9 @@ class Qwen3VLModel(MegatronModule):
+                 if legacy_packed_bshd:
+                     if attention_mask is None:
+                         attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
+-                    lm_input_ids = preprocess_packed_seqs(
+-                        input_ids,
+-                        attention_mask,
+-                        pre_process=True,
+-                        pg_collection=self.pg_collection,
+-                    )[0]
++                    lm_input_ids, padding_mask = _pack_bshd_ids(
++                        input_ids, attention_mask, self.pg_collection, alignment, padding_mask
++                    )
+                     _, _, vision_mask_thd = reorganize_inputs(
+                         input_ids=lm_input_ids,
+                         pixel_values=pixel_values,
+@@ -854,6 +866,7 @@ class Qwen3VLModel(MegatronModule):
+                                 attention_mask,
+                                 pre_process=True,
+                                 pg_collection=self.pg_collection,
++                                alignment=alignment,
+                             )[0]
+                             new_deepstack_feature_lists.append(tmp_embeddings_thd[vision_mask_thd].contiguous())
+                         deepstack_feature_lists = new_deepstack_feature_lists
+@@ -865,6 +878,7 @@ class Qwen3VLModel(MegatronModule):
+                             attention_mask,
+                             pre_process=True,
+                             pg_collection=self.pg_collection,
++                            alignment=alignment,
+                         )[0]
+                         .transpose(0, 1)
+                         .contiguous()
+@@ -908,12 +922,9 @@ class Qwen3VLModel(MegatronModule):
+             if legacy_packed_bshd:
+                 if attention_mask is None:
+                     attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
+-                lm_input_ids = preprocess_packed_seqs(
+-                    input_ids,
+-                    attention_mask,
+-                    pre_process=True,
+-                    pg_collection=self.pg_collection,
+-                )[0]
++                lm_input_ids, padding_mask = _pack_bshd_ids(
++                    input_ids, attention_mask, self.pg_collection, alignment, padding_mask
++                )
+             elif packed_cp_index is not None:
+                 lm_input_ids = _select_sequence(input_ids, packed_cp_index, seq_dim=1)
+
+@@ -969,6 +980,7 @@ class Qwen3VLModel(MegatronModule):
+                         attention_mask,
+                         pre_process=True,
+                         pg_collection=self.pg_collection,
++                        alignment=alignment,
+                     )[0]
+                     .permute(2, 0, 1)
+                     .contiguous()
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py
+index 9f7c579..7e190da 100644
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py
+@@ -705,6 +705,7 @@ def preprocess_packed_seqs(
+     attention_mask: torch.Tensor,
+     pre_process: bool = True,
+     pg_collection: Optional[ProcessGroupCollection] = None,
++    alignment: Optional[int] = None,
+ ) -> tuple[torch.Tensor, PackedSeqParams]:
+     """
+     Preprocess packed sequences
+@@ -730,6 +731,11 @@ def preprocess_packed_seqs(
+         cp_rank = mpu.get_context_parallel_rank()
+     align_size = tp_size * cp_size * 2 if cp_size > 1 else tp_size
+
++    if alignment is not None:
++        if alignment <= 0 or alignment % align_size:
++            raise ValueError(f"alignment must be a positive multiple of {align_size}, got {alignment}")
++        align_size = alignment
++
+     pad_size = (align_size - seqlens_in_batch % align_size) % align_size
+     seqlens_in_batch_padded = seqlens_in_batch + pad_size
+
+diff --git a/megatron/core/transformer/transformer_layer.py b/megatron/core/transformer/transformer_layer.py
+--- a/megatron/core/transformer/transformer_layer.py
++++ b/megatron/core/transformer/transformer_layer.py
+@@ -2642,4 +2642,6 @@
+
+-        hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
++        if self.mlp_norm_manager is not None:
++            hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
++            self.mlp_norm_manager = None
+
+         output = make_viewless_tensor(
+diff --git a/megatron/core/distributed/distributed_data_parallel.py b/megatron/core/distributed/distributed_data_parallel.py
+--- a/megatron/core/distributed/distributed_data_parallel.py
++++ b/megatron/core/distributed/distributed_data_parallel.py
+@@ -633,6 +633,15 @@
+         Zeros out all grad buffers. Needs to be called at the beginning of each
+         training iteration.
+         """
++        bucket_groups = self.bucket_groups + self.expert_parallel_bucket_groups
++        for bucket_group in bucket_groups:
++            # LayerWise gathers stage new parameters in the gradient buffer.
++            if (
++                not bucket_group.ddp_config.use_distributed_optimizer
++                and bucket_group.param_gather_handle is not None
++            ):
++                bucket_group.start_param_sync(force_sync=True)
++
+         if getattr(self.config, 'cuda_graph_impl', 'none') != 'transformer_engine':
+             # Don't reset grad_added_to_main_grad when CUDA Graph is used.
+             # Because in CUDA Graph it no longer has the opportunity to set it back
+@@ -641,7 +650,7 @@
+                 param.grad_added_to_main_grad = False
+         for buffer in self.buffers + self.expert_parallel_buffers:
+             buffer.reset()
+-        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
++        for bucket_group in bucket_groups:
+             bucket_group.reset()
+
+     def broadcast_params(self):
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py

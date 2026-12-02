@@ -63,13 +63,40 @@ class _TensorBackuperNormal(TensorBackuper):
     def __init__(self, source_getter):
         super().__init__(source_getter=source_getter)
         self._backups: dict[str, dict[str, torch.Tensor]] = defaultdict(dict)
+        self._actor_backup_pending = False
 
     @property
     def backup_tags(self):
         return list(self._backups)
 
     def get(self, tag: str):
+        if tag == "actor" and self._actor_backup_pending:
+            raise RuntimeError("Actor CPU backup is awaiting completion of weight sync")
         return self._backups[tag]
+
+    def mark_actor_backup_pending(self) -> None:
+        """Block reads of the old CPU backup until the new backup is ready."""
+        if self._backups.keys() != {"actor"}:
+            raise RuntimeError("Reusing the CPU backup requires a single actor snapshot")
+        self._actor_backup_pending = True
+
+    def reuse_actor_cpu_backup(self, tensors: dict[str, torch.Tensor]) -> None:
+        """Use completed offloader CPU tensors as the Actor backup without
+        copying.
+
+        The caller must wait for the CPU copy to finish before passing tensors.
+        """
+        current = self._backups.get("actor")
+        if len(self._backups) != 1 or current is None or tensors.keys() != current.keys():
+            raise RuntimeError("CPU backup must contain every weight from the current Actor snapshot")
+        for name, tensor in tensors.items():
+            previous = current[name]
+            if tensor.device.type != "cpu":
+                raise ValueError("Actor weight backup must be on CPU")
+            if tensor.shape != previous.shape or tensor.dtype != previous.dtype:
+                raise ValueError("Actor CPU backup shape/dtype changed")
+        self._backups["actor"] = tensors
+        self._actor_backup_pending = False
 
     @torch.no_grad()
     def backup(self, tag: str, *, on_device: bool = False) -> None:
@@ -102,15 +129,20 @@ class _TensorBackuperNormal(TensorBackuper):
         for name, param in self._source_getter():
             backup_dict[name].copy_(param.detach(), non_blocking=_NON_BLOCKING)
         device_module.synchronize()
+        if tag == "actor":
+            self._actor_backup_pending = False
 
     @torch.no_grad()
     def copy(self, *, src_tag: str, dst_tag: str):
-        for name in self._backups[dst_tag]:
-            self._backups[dst_tag][name].copy_(self._backups[src_tag][name])
+        destination = self._backups[dst_tag]
+        if destination:
+            source = self.get(src_tag)
+            for name, tensor in destination.items():
+                tensor.copy_(source[name])
 
     @torch.no_grad()
     def restore(self, tag: str) -> None:
-        backup_dict = self._backups[tag]
+        backup_dict = self.get(tag)
         for name, param in self._source_getter():
             assert name in backup_dict
             param.copy_(backup_dict[name], non_blocking=_NON_BLOCKING)
