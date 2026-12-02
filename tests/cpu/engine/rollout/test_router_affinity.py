@@ -68,6 +68,8 @@ async def test_generate_routes_prompt_groups_and_sessions(monkeypatch, router_ar
         use_rollout_indexer_replay=False,
         lora_rank=0,
         lora_adapter_mode=False,
+        prefill_num_servers=None,
+        rollout_external=False,
     )
     vars(args).update(router_args)
     await _assert_generation_routing(monkeypatch, args, expected_keys)
@@ -97,6 +99,8 @@ async def test_generate_uses_primary_yaml_model_topology(monkeypatch, tmp_path, 
         use_rollout_indexer_replay=False,
         lora_rank=0,
         lora_adapter_mode=False,
+        prefill_num_servers=None,
+        rollout_external=False,
     )
     _resolve_sglang_config(args)
     expected_keys = ["first", "second", "third", "ungrouped"] if first_model_pd else ["0", "0", "1", "ungrouped"]

@@ -633,6 +633,7 @@ def test_hf_loader_passes_original_values_to_optimizer_and_releases_capture(chec
         megatron_to_hf_mode="bridge",
         hf_checkpoint="source",
         ref_load=None,
+        warm_hf_checkpoint_page_cache=False,
         fp8_param_gather=case in {"fp8_storage", "fsdp_storage", "critic", "seq_cls"},
         use_megatron_fsdp=case == "fsdp_storage",
         fp16=False,
