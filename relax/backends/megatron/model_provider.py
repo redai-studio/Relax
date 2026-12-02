@@ -119,6 +119,10 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
     return provider
 
 
+def _is_qwen38_provider(provider: Any) -> bool:
+    return bool(getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "ple_layer_ids", None))
+
+
 def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -> Any:
     """Configure a Bridge provider shared by ordinary DDP and Megatron-FSDP."""
     if provider is None:
@@ -388,6 +392,11 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     if not dist.is_initialized() or dist.get_rank(group=dist.group.WORLD) == 0:
         save_path = getattr(args, "save", None) or "/tmp/relax"
         _dump_provider_config(provider, save_path)
+
+    if _is_qwen38_provider(provider) and provider.context_parallel_size > 1:
+        from relax.models.qwen3_8.gdn_cp import install as install_gdn_cp
+
+        install_gdn_cp()
     return provider
 
 
@@ -400,7 +409,7 @@ def _configure_bridge_model(
 ) -> None:
     """Set detach paths and task heads before PEFT, freezing or distributed
     wrapping."""
-    if getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "ple_layer_ids", None):
+    if _is_qwen38_provider(provider):
         from relax.models.qwen3_8.precision import configure_fp8
 
         configure_fp8(model, args)
