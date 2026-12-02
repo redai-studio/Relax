@@ -158,8 +158,58 @@ def test_adapter_delta_skip_does_not_publish_a_new_weight_version(rollout_backen
     # The rollout pause/resume control-plane calls still happen around a weight
     # sync; what must not happen is any adapter transfer to the engines.
     assert "/update_lora_from_distributed" not in broadcast_calls
+    assert "/update_weight_version" not in broadcast_calls
     assert backend.weight_version == 0  # delta-skipped: no new published ordinal
     assert backend.weight_sync_attempts == 1  # the attempt happened and is counted
+
+
+def test_adapter_publish_stamps_the_engine_version(rollout_backend, monkeypatch):
+    """A pushed adapter moves the engines' generation label to the new ordinal.
+
+    The adapter payload carries no version field, so the push alone leaves the
+    engines labeling generation with the first base ordinal forever while
+    ``weight_version`` advances every publish — every consumption age would
+    read the publish count too high. The stamp must ride after the engines
+    confirm the load (the ordinal describes served weights, not a hope) and
+    before generation resumes, inside the lock and the try block so a failure
+    keeps the adapter push's fail-every-rank-while-paused contract.
+
+    Runs the real ``_push_lora_adapter_distributed`` with the collective export
+    and NCCL broadcast stubbed at their real call boundaries.
+    """
+    backend, events, _ = rollout_backend
+    backend._lora_adapter_mode = True
+    backend.weight_version = 3
+    backend.args.update_weight_buffer_size = 1024
+    backend._megatron = SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: iter(()))
+    adapter = {"lora_A.weight": torch.ones(2, 2)}
+    backend._lora_sync = SimpleNamespace(
+        base_sync_done=True,
+        adapter_loaded=True,
+        prev_state=None,
+        should_skip=lambda all_params: (False, {}),
+        export_local_adapter=lambda all_params: adapter,
+        gather_full_adapter=lambda local, all_gather: adapter,
+        config_dict=lambda: {"r": 8},
+    )
+    backend.model = []
+    backend.device = torch.device("cpu")
+    backend._model_update_groups = object()
+    backend.lock = Mock()
+    backend.lock.acquire.remote.return_value = True
+    backend.lock.release.remote.return_value = True
+    # The fixture's ray.get returns None, which the lock-acquire spin loop reads
+    # as "not acquired"; pass values through so the acquired lock exits the loop.
+    monkeypatch.setattr(device_direct.ray, "get", lambda refs: refs)
+    calls = []
+    backend._batch_request = lambda endpoint, payload=None: calls.append((endpoint, payload)) or [endpoint]
+    with patch.object(device_direct.dist, "broadcast"):
+        backend._push_lora_adapter_distributed(first_sync=False)
+
+    assert calls[0][0] == "/update_lora_from_distributed"
+    assert calls[1] == ("/update_weight_version", {"new_version": "3", "abort_all_requests": False})
+    assert len(calls) == 2
+    assert backend._lora_sync.prev_state == {}  # success path stores the fresh snapshot
 
 
 def test_quantized_adapter_delta_does_not_restore_or_repack_frozen_base(rollout_backend):

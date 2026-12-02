@@ -1597,6 +1597,11 @@ class DeviceDirectBackend(CommBackend):
         network-FS write (rank 0) + per-engine read (``/load_lora_adapter``) round-trip
         of the previous disk path. Same-name replacement is handled server-side.
 
+        After the engines confirm the load, rank 0 stamps the published ordinal on them
+        via ``/update_weight_version``: unlike the base-weight payload, the adapter
+        payload carries no version, so this call is what lets generation labels follow
+        each adapter publish instead of staying at the first base sync forever.
+
         The broadcast is bucketed by ``--update-weight-buffer-size`` so peak device memory
         is one bucket rather than the whole (multi-GB, per-expert) adapter, on this rank and
         on every engine. The bucket boundaries travel in the payload as ``bucket_sizes``.
@@ -1674,6 +1679,19 @@ class DeviceDirectBackend(CommBackend):
                     bucket.clear()
                     offset += count
                 ray.get(futures)
+                # The adapter payload carries no version, so without this the engines keep
+                # labeling generation with the first base ordinal while ``weight_version``
+                # advances every push — every consumption age would read that push count too
+                # high. Stamp the just-published ordinal before generation resumes; failure
+                # flows into the caller's push_error path (fail on every rank, stay paused).
+                # ``abort_all_requests=False`` mirrors the ``sglang_engine`` wrapper: generation
+                # is already paused here, so no in-flight request needs aborting.
+                ray.get(
+                    self._batch_request(
+                        "/update_weight_version",
+                        {"new_version": str(self.weight_version), "abort_all_requests": False},
+                    )
+                )
                 logger.info(
                     "[lora-adapter] broadcast %d tensors in %d bucket(s) over %s",
                     len(names),
