@@ -112,6 +112,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             collect_adapters=collect_adapters,
         )
         self._expert_buckets, self._non_expert_buckets, self._vanilla_key_map, self._adapter_map = buckets_result
+        self.skip_experts = any(self.param_filter.matches(info.name) for b in self._expert_buckets for info in b)
         self._expert_broadcast_caches = [({}, {}) for _ in self._expert_buckets]
         self._expert_router: ExpertRouter | None = None
         self._async_weight_gather = (
@@ -142,6 +143,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         # continue through Bridge's existing PP/TP/quantization/LoRA path.
         if (
             torch.cuda.is_available()
+            and not self.skip_experts
             and not self.quantization_config
             and not self.lora_merge_mode
             and not self.lora_adapter_mode
@@ -499,6 +501,10 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             else getattr(self, "_unrouted_expert_broadcast_caches", [])
         )
         for bucket_infos, phase_caches in zip(expert_buckets, caches, strict=True):
+            if self.param_filter.active:
+                bucket_infos = [info for info in bucket_infos if not self.param_filter.should_skip(info.name)]
+            if not bucket_infos:
+                continue
             t_c0 = time.monotonic()
             params = load_bucket(bucket_infos)
             all_converted = []
@@ -524,6 +530,9 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             backup_done if native_expert_export and (self._async_weight_gather or self.quantization_config) else None
         )
         for bucket_infos in self._non_expert_buckets:
+            bucket_infos = [info for info in bucket_infos if not self.param_filter.should_skip(info.name)]
+            if not bucket_infos:
+                continue
             if trim_event is not None and any(_is_lm_head(info.name) for info in bucket_infos):
                 if torch.cuda.memory.get_allocator_backend() == "native" and trim_event.query():
                     torch.cuda.empty_cache()

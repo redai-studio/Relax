@@ -340,8 +340,15 @@ class _SelectiveOffloadStrategy:
             tensor.untyped_storage().data_ptr() for tensor in weights.values()
         ):
             raise RuntimeError("Source weight sync cannot release gradients that alias retained parameters or buffers")
-        if any(t.device.type != "cuda" for t in weights.values()):
-            raise RuntimeError("Source weight sync requires all exported parameters/buffers on CUDA")
+        host_ple_names = {
+            name
+            for name, tensor in weights.items()
+            if name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight")
+            and tensor.device.type == "cpu"
+            and not tensor.requires_grad
+        }
+        if any(t.device.type != "cuda" and name not in host_ple_names for name, t in weights.items()):
+            raise RuntimeError("Source weight sync requires CUDA weights except frozen host PLE tables")
         reason = self.validate_optimizer_storage_aliases()
         if reason is not None:
             raise RuntimeError(f"Optimizer state can no longer be offloaded safely: {reason}")
@@ -359,6 +366,10 @@ class _SelectiveOffloadStrategy:
             for buffer in buffers:
                 self._copy_parameter_buffer_to_cpu(buffer, non_blocking=True)
             for name, tensor in weights.items():
+                if name in host_ple_names:
+                    # The immutable host table already is its own CPU backup.
+                    snapshot[name] = tensor.detach()
+                    continue
                 flat = by_storage.get(tensor.untyped_storage().data_ptr())
                 if flat is not None:
                     if tensor.dtype != flat.dtype:

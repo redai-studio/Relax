@@ -12,7 +12,7 @@ from megatron.core.transformer.transformer_layer import get_transformer_layer_of
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.megatron.weight_update.train_offload import torch_memory_saver_preloaded
-from relax.utils.device import is_npu_available
+from relax.utils.device import is_npu_available, make_current_torch_device
 from relax.utils.misc import get_hf_config
 from relax.utils.types import ParamInfo
 
@@ -62,6 +62,14 @@ def _gather_tp_weights(named_params, *, split_sizes, async_op):
         if "expert_bias" in name:
             tasks.append((name, param, None, None))
             continue
+        if name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight") and not getattr(
+            param, "tensor_model_parallel", False
+        ):
+            # Pinned host PLE buffers are TP row shards without Parameter metadata.
+            param = param.to(make_current_torch_device())
+            param.tensor_model_parallel = True
+            param.partition_dim = 0
+            param.partition_stride = 1
         if not hasattr(param, "tensor_model_parallel"):
             multimodal = any(part in name for part in (".audio_model.", ".vision_model.", ".video_model."))
             assert multimodal or not isinstance(param, torch.nn.Parameter), f"{name} lacks TP metadata"

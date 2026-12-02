@@ -19,6 +19,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as multiprocessing
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
 from relax.models.deepseek_v4.weight_sync import split_fused_weight_pairs
@@ -30,6 +31,8 @@ PLE_NAME = "module.module.decoder.layers.0.per_layer_embedding.ple_embedding.ngr
 def _backend(converter, gather, send_hf, send_raw, *, source=True, skip_base=False, control_group=None):
     backend = DeviceDirectBackend.__new__(DeviceDirectBackend)
     backend.args = Namespace(update_weight_buffer_size=8)
+    backend.param_filter = WeightSyncFilter(backend.args, [])
+    backend._raw_sync_world_size = 1
     backend._is_pp_src_rank = source
     backend._use_bridge = True
     backend._bridge_converter = converter
@@ -326,8 +329,11 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
             ((1,), False, True, False, False),
             # A cached source PG must not preserve obsolete receiver presence.
             ((2, 1), False, False, False, True),
+            ((1,), True, False, False, True),
+            ((2,), False, False, True, True),
         ]
         for case_index, (topologies, rollout_only, actor_fwd_only, expect_raw, expect_hf) in enumerate(cases):
+            skip_ple = case_index >= 6
             local_rows = torch.nn.Parameter(torch.zeros(6, 2), requires_grad=False)
             emitted, raw, gathered, exported, requests, metadata, converter_calls, cache_releases = (
                 [] for _ in range(8)
@@ -384,6 +390,8 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                 broadcast_and_apply_configs=lambda: converter_calls.append("configs"),
             )
             backend = _backend(converter, gather, send_hf, send_raw, source=rank == 0)
+            if skip_ple:
+                backend.param_filter = WeightSyncFilter(Namespace(weight_sync_skip_params=["ngram_embedding"]), [])
             backend.role_info = SimpleNamespace(role_name="actor")
             backend.backend_type = "gloo"
             backend._model_update_groups_for_actor_fwd_ref = None
@@ -420,8 +428,22 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                 expected_group = rank == 0 and topologies[0] > 1
                 assert group_creations == ([topologies[0]] if expected_group else [])
                 assert (backend._model_update_groups_for_actor_fwd_ref is not None) == expected_group
-                for step in range(2):
-                    table = torch.arange(24, dtype=torch.float32).reshape(12, 2) + 100 * (2 * case_index + step)
+                for step in range(4 if skip_ple else 2):
+                    if skip_ple and step == 2:
+                        if expect_raw:
+                            # A reference consumer joins after rollout/actor_fwd bootstrap.
+                            backend.init_process_groups_for_actor_fwd_ref(
+                                {
+                                    "global_rank": 0,
+                                    "world_size": 3,
+                                    "pp_groups": {"update_actor_pp_0": "tcp://receiver.invalid:1"},
+                                }
+                            )
+                        elif rank == 0:
+                            # One PP source discovers a new engine independently.
+                            backend.param_filter.reset()
+                    skipped = skip_ple and step in (1, 3)
+                    table = torch.arange(24, dtype=torch.float32).reshape(12, 2) + 100 * (4 * case_index + step)
                     local_rows.data.copy_(table[rank * 6 : (rank + 1) * 6])
                     event_lists = (
                         emitted,
@@ -437,17 +459,18 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                         events.clear()
                     backend.update_weights_for_rollout(rollout_only, actor_fwd_only)
 
-                    assert gathered == ([PLE_NAME] if expect_raw else [])
-                    assert exported == (list(range(3)) if expect_hf else [])
-                    if rank == 0 and expect_hf:
+                    assert gathered == ([PLE_NAME] if expect_raw and not skipped else [])
+                    assert exported == (list(range(3)) if expect_hf and not skipped else [])
+                    if rank == 0 and expect_hf and not skipped:
                         assert [name for name, _ in emitted] == [f"hf.ple.shard_{i}.weight" for i in range(3)]
                         for index, (_, tensor) in enumerate(emitted):
                             torch.testing.assert_close(tensor, table[index * 4 : (index + 1) * 4])
                     else:
                         assert emitted == []
                     if rank == 0 and expect_raw:
-                        assert [name for name, _ in raw] == [PLE_NAME]
-                        torch.testing.assert_close(raw[0][1], table)
+                        assert [name for name, _ in raw] == ([] if skipped else [PLE_NAME])
+                        if not skipped:
+                            torch.testing.assert_close(raw[0][1], table)
                         assert metadata == [
                             {"names": ["weight_updated_stop"], "dtypes": [], "shapes": [], "group_name": "end"}
                         ]
@@ -456,6 +479,8 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     expected_requests = (
                         ["/pause_generation", "/continue_generation"] if rank == 0 and expect_hf else []
                     )
+                    if skipped and expected_requests:
+                        expected_requests.insert(1, "/update_weight_version")
                     assert requests == expected_requests
                     if expect_raw or expect_hf:
                         assert converter_calls == ["init", "configs"]
@@ -465,6 +490,52 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                         assert converter_calls == cache_releases == []
                         assert backend.weight_version == 0
                     dist.barrier(group=dist.group.WORLD)
+        from relax.backends.megatron.weight_update import common
+        from relax.distributed.checkpoint_service import utils as checkpoint_utils
+
+        table = torch.arange(24, dtype=torch.float32).reshape(12, 2)
+        with (
+            patch.object(common, "make_current_torch_device", lambda: torch.device("cpu")),
+            patch.object(common.mpu, "get_tensor_model_parallel_world_size", lambda: 2),
+            patch.object(common.mpu, "get_tensor_model_parallel_rank", lambda: rank),
+            patch.object(common.mpu, "get_tensor_model_parallel_group", lambda: dist.group.WORLD),
+        ):
+            for snapshot in (False, True):
+                rows = table[rank * 6 : (rank + 1) * 6].clone()
+                if snapshot:
+                    rows.tensor_model_parallel = False
+                full = common.all_gather_param(Namespace(), PLE_NAME, rows)
+                torch.testing.assert_close(full, table)
+                target = torch.empty_like(rows)
+                if snapshot:
+                    target.tensor_model_parallel = False
+                local = checkpoint_utils.chunk_param(Namespace(), PLE_NAME, target, full)
+                torch.testing.assert_close(local, table[rank * 6 : (rank + 1) * 6])
+
+        # A regex selecting just one EP owner's expert must not remove an EP
+        # gather slot on only that rank. Filter the globally gathered list.
+        raw, hf = [], []
+        backend = _backend(
+            SimpleNamespace(convert=lambda name, tensor: [(name, tensor)]),
+            None,
+            lambda weights, pbar: hf.extend(weights),
+            lambda weights: raw.extend(weights),
+            source=rank == 0,
+        )
+        backend.device = torch.device("cpu")
+        backend._megatron.mpu.get_expert_model_parallel_world_size = lambda: 2
+        backend._megatron.mpu.get_expert_model_parallel_group = lambda: dist.group.WORLD
+        backend.param_filter = WeightSyncFilter(Namespace(weight_sync_skip_params=[r"weight0$"]), [])
+        backend.param_filter.active = True
+        backend._update_expert_bucket_weights_from_distributed(
+            [(f"decoder.layers.0.mlp.experts.linear_fc2.weight{rank}", torch.full((2, 2), float(rank)))],
+        )
+        if rank == 0:
+            assert [name for name, _ in raw] == ["decoder.layers.0.mlp.experts.linear_fc2.weight1"]
+            assert [name for name, _ in hf] == [name for name, _ in raw]
+            torch.testing.assert_close(raw[0][1], torch.ones(2, 2))
+        else:
+            assert raw == hf == []
     finally:
         dist.destroy_process_group()
 

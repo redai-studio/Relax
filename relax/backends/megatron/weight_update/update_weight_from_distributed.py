@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
 import socket
 import time
 from argparse import Namespace
@@ -19,6 +21,7 @@ from relax.utils.logging_utils import get_logger
 
 from ..weight_conversion import convert_to_hf
 from .common import all_gather_param, named_params_and_buffers
+from .param_filter import WeightSyncFilter
 
 
 logger = get_logger(__name__)
@@ -49,6 +52,7 @@ class UpdateWeightFromDistributed:
         self.model_name = model_name
         self.quantization_config = quantization_config
         self.weight_version = 0
+        self.param_filter = WeightSyncFilter(args, model)
         self._model_update_groups = None
 
     def connect_rollout_engines(
@@ -62,6 +66,8 @@ class UpdateWeightFromDistributed:
 
         Lock prevents concurrent broadcasts.
         """
+        if list(rollout_engines) != getattr(self, "rollout_engines", []):
+            self.param_filter.reset()
         self.rollout_engines = rollout_engines
         self.rollout_engine_lock = rollout_engine_lock
         self._engine_gpu_counts = engine_gpu_counts
@@ -103,6 +109,7 @@ class UpdateWeightFromDistributed:
         Progress on PP source.
         """
         self.weight_version += 1
+        self.param_filter.begin(("rollout",), get_gloo_group())
 
         if dist.get_rank() == 0:
             ray.get([engine.pause_generation.remote() for engine in self.rollout_engines])
@@ -123,7 +130,7 @@ class UpdateWeightFromDistributed:
         pbar = tqdm(desc=f"[{self._group_name}] Update weights", total=0) if self._is_pp_src_rank else None
 
         for name, param in named_params_and_buffers(self.args, self.model):
-            if ".experts." in name:
+            if ".experts." in name or self.param_filter.should_skip(name):
                 continue
             buffer_size = self._update_weight_from_distributed(
                 name, param, converted_named_tensors, buffer_size, pbar=pbar
@@ -155,8 +162,14 @@ class UpdateWeightFromDistributed:
                     post_process_quantization=True,
                     rollout_engines=self.rollout_engines,
                 )
+            if self.param_filter.active:
+                ray.get(
+                    [engine.update_weight_version.remote(str(self.weight_version)) for engine in self.rollout_engines]
+                )
             ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
+
+        self.param_filter.complete(("rollout",))
 
     def _update_weight_from_distributed(
         self,
@@ -241,9 +254,12 @@ class UpdateWeightFromDistributed:
         all_gathered_params = sum(all_gathered_params, [])
         converted_hf_tensors = []
         for name, param in all_gathered_params:
+            if self.param_filter.should_skip(name):
+                continue
             converted_hf_tensors += convert_to_hf(self.args, self.model_name, name, param, self.quantization_config)
 
-        self._update_bucket_weights_from_distributed(converted_hf_tensors, pbar)
+        if converted_hf_tensors:
+            self._update_bucket_weights_from_distributed(converted_hf_tensors, pbar)
 
     def _update_bucket_weights_from_distributed(
         self, converted_named_tensors: list[tuple[str, torch.Tensor]], pbar: tqdm | None = None
