@@ -162,7 +162,7 @@ def grouped_rms_norm(
     x: torch.Tensor,
     weight: torch.Tensor,
     group_size: int,
-    eps: float = 1e-6,
+    eps: float,
     zero_centered: bool = True,
 ) -> torch.Tensor:
     return _GroupedRMSNorm.apply(x, weight, group_size, eps, zero_centered)
@@ -226,11 +226,9 @@ def hc_scale_silu(x: torch.Tensor, scale: float) -> torch.Tensor:
     return _HCScaleSiLU.apply(x, scale)
 
 
-@triton.jit(do_not_specialize=["M"])
-def _hc_mix_and_reduce_fwd(UP, NORM, Y, M, N: tl.constexpr, C: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit
+def _hc_mix_and_reduce_fwd(UP, NORM, Y, N: tl.constexpr, C: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
-    if row >= M:
-        return
     c = tl.arange(0, BLOCK)
     mask = c < C
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
@@ -243,11 +241,9 @@ def _hc_mix_and_reduce_fwd(UP, NORM, Y, M, N: tl.constexpr, C: tl.constexpr, BLO
     tl.store(Y + row * C + c, y.to(Y.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["M"])
-def _hc_mix_and_reduce_bwd(UP, NORM, DY, DUP, DNORM, M, N: tl.constexpr, C: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit
+def _hc_mix_and_reduce_bwd(UP, NORM, DY, DUP, DNORM, N: tl.constexpr, C: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
-    if row >= M:
-        return
     c = tl.arange(0, BLOCK)
     mask = c < C
     dy = tl.load(DY + row * C + c, mask=mask, other=0.0).to(tl.float32) * (1.0 / N)
@@ -274,7 +270,7 @@ class _HCMixAndReduce(torch.autograd.Function):
         block = triton.next_power_of_2(C)
         n_warps = 4 if block <= 1024 else 8
         if M > 0:
-            _hc_mix_and_reduce_fwd[(M,)](up_2d, norm_2d, y, M, N=N, C=C, BLOCK=block, num_warps=n_warps)
+            _hc_mix_and_reduce_fwd[(M,)](up_2d, norm_2d, y, N=N, C=C, BLOCK=block, num_warps=n_warps)
         ctx.save_for_backward(up_2d, norm_2d)
         ctx.N = N
         ctx.C = C
@@ -295,9 +291,7 @@ class _HCMixAndReduce(torch.autograd.Function):
         block = triton.next_power_of_2(C)
         n_warps = 4 if block <= 1024 else 8
         if M > 0:
-            _hc_mix_and_reduce_bwd[(M,)](
-                up_2d, norm_2d, dy_2d, dup, dnorm, M, N=N, C=C, BLOCK=block, num_warps=n_warps
-            )
+            _hc_mix_and_reduce_bwd[(M,)](up_2d, norm_2d, dy_2d, dup, dnorm, N=N, C=C, BLOCK=block, num_warps=n_warps)
         return dup.reshape(ctx.up_shape), dnorm.reshape(ctx.norm_shape), None
 
 

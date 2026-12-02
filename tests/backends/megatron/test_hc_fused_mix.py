@@ -4,6 +4,7 @@
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -180,13 +181,19 @@ def test_hc_fusion_fp32_fallback_and_output_mixer(runtime):
 @pytest.mark.parametrize(("combine", "triton"), [(False, False), (True, False), (True, True)])
 def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine, triton):
     make, original = runtime
-    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "1" if triton else "0")
+    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "true" if triton else "0")
+    if triton:
+        from relax.models.qwen3_8.ops import hc_triton_mix
+
+        triton_spy = Mock(wraps=hc_triton_mix.triton_mix)
+        monkeypatch.setattr(hc_triton_mix, "triton_mix", triton_spy)
     torch.manual_seed(42)
     model = make(combine, hidden_size=2560, rank=320)
-    for rows in (11, 19):
-        if rows == 19:
-            # Reuse the compiled graph after FSDP republishes an existing
-            # Parameter at a one-element offset in a contiguous BF16 buffer.
+    # With 513 rows, the 256 RMSNorm splits must accumulate across rows.
+    republished_rows = 513 if triton else 19
+    for rows in (11, republished_rows):
+        if rows == republished_rows:
+            # FSDP can republish a Parameter at a one-element offset in a contiguous BF16 buffer.
             norm = model.hc_norm.weight
             flat = norm.new_empty(norm.numel() + 1)
             with torch.no_grad():
@@ -194,7 +201,9 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine
             assert norm.data_ptr() % 16 == norm.element_size()
         x = torch.randn(rows, 1, 10240, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         expected = tuple(t for t in original(model, x) if t is not None)
-        outputs = checkpoint(model._mix, x, use_reentrant=False) if triton and rows == 19 else model._mix(x)
+        outputs = (
+            checkpoint(model._mix, x, use_reentrant=False) if triton and rows == republished_rows else model._mix(x)
+        )
         actual = tuple(t for t in outputs if t is not None)
         assert tuple(t.dtype for t in actual) == tuple(t.dtype for t in expected)
         upstream = tuple(torch.randn_like(t) * 0.01 for t in expected)
@@ -202,6 +211,9 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine
         actual_grads = torch.autograd.grad(actual, [x, *model.parameters()], grad_outputs=upstream)
         for a, b in zip((*actual, *actual_grads), (*expected, *expected_grads)):
             _close(a, b)
+        if triton:
+            triton_spy.assert_called()
+            triton_spy.reset_mock()
 
 
 @gpu
