@@ -1494,7 +1494,8 @@ class _SessionRecord:
     cleanup_task: Optional["asyncio.Task[None]"] = None
     protection_pending_until_resume: bool = False
     protected_until_finalize: bool = False
-    # Set before the finalizer queues for ``lock``; it leaves ACTIVE once it holds it.
+    # Set before the finalizer queues for the export slot and ``lock``; it
+    # leaves ACTIVE once it holds both.
     finalize_pending: bool = False
     lora_key: Optional[SessionKey] = None
     lora_binding: Optional[VersionIdentity] = None
@@ -1527,6 +1528,8 @@ class AgenticSessionShard:
 
     # Started by the first export; see ``_build_session_export_transport``.
     _export_executor: Optional[ThreadPoolExecutor] = None
+    # Admits one finalizer to the export worker; see ``_finalize_terminal_session``.
+    _export_slot: Optional[asyncio.Semaphore] = None
 
     def __init__(
         self,
@@ -2296,9 +2299,9 @@ class AgenticSessionShard:
                 # Session cleanup finally publishes its terminal observation.
                 await asyncio.sleep(0)
         if self._export_executor is not None:
-            # Each finalizer holds its Session lock until its export returns,
-            # and dropping the groups above waited for those locks, so this
-            # join only stops the idle worker thread.
+            # A running export holds its Session lock, which dropping the groups
+            # above waited for, and a queued finalizer finds its Session retired
+            # and never submits, so this join only stops the idle worker thread.
             self._export_executor.shutdown(wait=True)
         if self._pending_backend_cleanups:
             raise RuntimeGroupError("Backend cleanup is unconfirmed; retain request and version ownership")
@@ -3322,7 +3325,11 @@ class AgenticSessionShard:
         failure = None
         # Step-boundary operations that queue after this point skip the Session.
         session.finalize_pending = True
-        async with session.lock:
+        if self._export_slot is None:
+            self._export_slot = asyncio.Semaphore(1)
+        # Wait for the export worker without the Session lock, so a drop can
+        # retire this Session meanwhile; it then finds it retired and never exports.
+        async with self._export_slot, session.lock:
             finalize_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
                 return

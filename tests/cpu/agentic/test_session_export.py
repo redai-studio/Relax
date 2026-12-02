@@ -235,12 +235,13 @@ class _GatedMaterialize:
         self.real = shard._materialize_session_exports
         self.gate = threading.Event()
         self.started = threading.Semaphore(0)
-        self.active = self.max_active = 0
+        self.active = self.max_active = self.calls = 0
         self.threads: set[str] = set()
         self.lock = threading.Lock()
 
     def __call__(self, **kwargs):
         with self.lock:
+            self.calls += 1
             self.active += 1
             self.max_active = max(self.max_active, self.active)
             self.threads.add(threading.current_thread().name)
@@ -330,6 +331,44 @@ def test_step_gate_skips_a_session_that_is_exporting(queued_behind_request):
 
     asyncio.run(scenario())
     assert isinstance(exporting.result_cell.payload, service.SessionExportTransport)
+
+
+def test_drop_retires_a_queued_export_without_waiting_for_the_worker():
+    shard = _shard()
+    gated = _GatedMaterialize(shard)
+    shard._materialize_session_exports = gated
+    running, queued = _session(shard, "s0"), _session(shard, "s1")
+
+    def finalize(session):
+        return finish_before_cancellation(
+            shard._finalize_terminal_session(session), f"session-finalize:{session.session_id}"
+        )
+
+    async def queued_for_worker():
+        while not queued.finalize_pending:
+            await asyncio.sleep(0.001)
+
+    async def scenario():
+        first = asyncio.create_task(finalize(running))
+        watcher = None
+        try:
+            await asyncio.wait_for(_wait_started(gated), 1)
+            queued.resources.watcher_task = watcher = asyncio.create_task(finalize(queued))
+            await asyncio.wait_for(queued_for_worker(), 1)
+            # The running export is still held in the worker.
+            await asyncio.wait_for(shard._drop_group(queued.group), 1)
+            assert queued.group.group_id not in shard._groups and queued.result_cell.dropped
+            assert not running.result_cell.terminal
+        finally:
+            gated.gate.set()
+        await asyncio.wait_for(first, 10)
+        await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), 10)
+        await _drain_cleanup(shard)
+
+    asyncio.run(scenario())
+    # Only the running export was assembled; the dropped one never reached the worker.
+    assert gated.calls == 1
+    assert isinstance(running.result_cell.payload, service.SessionExportTransport)
 
 
 def test_cancelled_finalize_finishes_export_before_propagating():
