@@ -74,14 +74,15 @@ def _gather_tp_weights(named_params, *, split_sizes, async_op):
             size, group = mpu.get_expert_tensor_parallel_world_size(), mpu.get_expert_tensor_parallel_group()
         else:
             size, group = mpu.get_tensor_model_parallel_world_size(), mpu.get_tensor_model_parallel_group()
+        stride = getattr(param, "partition_stride", 1)
         if "linear_fc1" not in name:
-            assert param.partition_stride == 1, f"Unsupported partition stride for {name}"
+            assert stride == 1, f"Unsupported partition stride for {name}"
         partition_dim = param.partition_dim
         plain_layout = name not in split_sizes and "linear_fc1.weight" not in name and "linear_fc2.weight" not in name
         if size == 1 and plain_layout:
             tasks.append((name, param.detach().contiguous(), None, None))
             continue
-        if partition_dim == 0 and param.partition_stride == 1 and plain_layout:
+        if partition_dim == 0 and stride == 1 and plain_layout:
             # A row-concatenated result is also the native all-gather layout.
             # Avoid keeping a second, full-sized list of partitions for torch.cat.
             source = param.detach().contiguous()

@@ -141,6 +141,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
      --max-staleness 0 \
      --num-data-storage-units 1 \
      --colocate \
+     --use-direct-gpu-weight-sync \
      --use-health-check \
      --balance-data \
      "${MODEL_ARGS[@]}" \
