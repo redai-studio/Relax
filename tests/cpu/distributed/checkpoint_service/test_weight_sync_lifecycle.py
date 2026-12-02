@@ -163,6 +163,59 @@ def test_adapter_delta_skip_does_not_publish_a_new_weight_version(rollout_backen
     assert backend.weight_sync_attempts == 1  # the attempt happened and is counted
 
 
+def _wire_adapter_publish(backend, monkeypatch, *, adapter_loaded, fail_receipt=None):
+    """Drive the adapter-publish path with receipts that must actually be awaited.
+
+    Returns ``(timeline, requests)`` where ``timeline`` interleaves every HTTP
+    fan-out (``("request", endpoint)``) with every ``ray.get`` receipt wait
+    (``("await", receipt)``), so a missing wait shows up as ordering, and
+    ``requests`` maps endpoint to the last payload sent.
+    """
+    backend._lora_adapter_mode = True
+    backend.args.update_weight_buffer_size = 1024
+    backend._megatron = SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: iter(()))
+    adapter = {"lora_A.weight": torch.ones(2, 2)}
+    backend._lora_sync = SimpleNamespace(
+        base_sync_done=True,
+        adapter_loaded=adapter_loaded,
+        prev_state={"stale": True},
+        should_skip=lambda all_params: (False, {}),
+        export_local_adapter=lambda all_params: adapter,
+        gather_full_adapter=lambda local, all_gather: adapter,
+        config_dict=lambda: {"r": 8},
+    )
+    backend.model = []
+    backend.device = torch.device("cpu")
+    backend._model_update_groups = object()
+    backend.lock = Mock()
+    backend.lock.acquire.remote.return_value = "lock_acquired"
+    backend.lock.release.remote.return_value = "lock_released"
+    backend.rollout_engines[0].flush_cache.remote.side_effect = lambda: "flush_cache"
+    timeline = []
+    requests = {}
+
+    def batch_request(endpoint, payload=None, get_rank=False):
+        timeline.append(("request", endpoint))
+        requests[endpoint] = payload
+        return [("receipt", endpoint)]
+
+    backend._batch_request = batch_request
+
+    def fake_get(refs):
+        # The lock spin loop reads this result, so pass every value through.
+        if isinstance(refs, list) and refs and isinstance(refs[0], tuple) and refs[0][0] == "receipt":
+            awaited = refs[0][1]
+        else:
+            awaited = refs
+        timeline.append(("await", awaited))
+        if fail_receipt is not None and awaited == fail_receipt:
+            raise RuntimeError(f"{fail_receipt} receipt failed")
+        return refs
+
+    monkeypatch.setattr(device_direct.ray, "get", fake_get)
+    return timeline, requests
+
+
 def test_adapter_publish_stamps_the_engine_version(rollout_backend, monkeypatch):
     """A pushed adapter moves the engines' generation label to the new ordinal.
 
@@ -174,42 +227,80 @@ def test_adapter_publish_stamps_the_engine_version(rollout_backend, monkeypatch)
     before generation resumes, inside the lock and the try block so a failure
     keeps the adapter push's fail-every-rank-while-paused contract.
 
-    Runs the real ``_push_lora_adapter_distributed`` with the collective export
-    and NCCL broadcast stubbed at their real call boundaries.
+    Enters through ``update_weights_for_rollout`` so the real orchestration
+    runs: pause/flush, adapter push, and the resume. The receipts are objects
+    ``ray.get`` must unwrap (the lock spin loop reads its return value), so
+    an implementation that fires the requests without awaiting engine
+    confirmation cannot produce the recorded timeline.
     """
-    backend, events, _ = rollout_backend
-    backend._lora_adapter_mode = True
+    backend, _, _ = rollout_backend
     backend.weight_version = 3
-    backend.args.update_weight_buffer_size = 1024
-    backend._megatron = SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: iter(()))
-    adapter = {"lora_A.weight": torch.ones(2, 2)}
-    backend._lora_sync = SimpleNamespace(
-        base_sync_done=True,
-        adapter_loaded=True,
-        prev_state=None,
-        should_skip=lambda all_params: (False, {}),
-        export_local_adapter=lambda all_params: adapter,
-        gather_full_adapter=lambda local, all_gather: adapter,
-        config_dict=lambda: {"r": 8},
-    )
-    backend.model = []
-    backend.device = torch.device("cpu")
-    backend._model_update_groups = object()
-    backend.lock = Mock()
-    backend.lock.acquire.remote.return_value = True
-    backend.lock.release.remote.return_value = True
-    # The fixture's ray.get returns None, which the lock-acquire spin loop reads
-    # as "not acquired"; pass values through so the acquired lock exits the loop.
-    monkeypatch.setattr(device_direct.ray, "get", lambda refs: refs)
-    calls = []
-    backend._batch_request = lambda endpoint, payload=None: calls.append((endpoint, payload)) or [endpoint]
+    timeline, requests = _wire_adapter_publish(backend, monkeypatch, adapter_loaded=True)
     with patch.object(device_direct.dist, "broadcast"):
-        backend._push_lora_adapter_distributed(first_sync=False)
+        backend.update_weights_for_rollout(rollout_only=True)
 
-    assert calls[0][0] == "/update_lora_from_distributed"
-    assert calls[1] == ("/update_weight_version", {"new_version": "3", "abort_all_requests": False})
-    assert len(calls) == 2
+    # The stamp rides between the load confirmation and the resume, all inside
+    # the lock (acquired before /update_lora_from_distributed is even sent).
+    assert timeline == [
+        ("request", "/pause_generation"),
+        ("await", "/pause_generation"),
+        ("await", "flush_cache"),
+        ("await", "lock_acquired"),
+        ("request", "/update_lora_from_distributed"),
+        ("await", "/update_lora_from_distributed"),
+        ("request", "/update_weight_version"),
+        ("await", "/update_weight_version"),
+        ("await", "lock_released"),
+        ("request", "/continue_generation"),
+        ("await", "/continue_generation"),
+    ]
+    assert requests["/update_weight_version"] == {"new_version": "4", "abort_all_requests": False}
     assert backend._lora_sync.prev_state == {}  # success path stores the fresh snapshot
+    assert backend.weight_version == 4
+    assert backend.weight_sync_attempts == 1
+    assert backend.lock.release.remote.called
+
+
+def test_adapter_stamp_receipt_failure_keeps_generation_paused(rollout_backend, monkeypatch):
+    """A failed stamp receipt fails every rank while generation stays paused.
+
+    The stamp is what lets generation labels follow each adapter publish, so a
+    stamp the engines never confirmed must not look published: the push error
+    is shared to every rank, the lock is still released, generation is never
+    resumed, and the next sync re-pushes the adapter (``adapter_loaded`` stays
+    unset on the first sync). ``weight_version`` stays at the failed call's
+    ordinal: the counter advances per call (the attempt did happen), and the
+    retry that eventually succeeds publishes from that same ordinal.
+    """
+    backend, _, _ = rollout_backend
+    backend.weight_version = 3
+    timeline, _ = _wire_adapter_publish(
+        backend, monkeypatch, adapter_loaded=False, fail_receipt="/update_weight_version"
+    )
+    with patch.object(device_direct.dist, "broadcast"):
+        with pytest.raises(RuntimeError, match="LoRA adapter push to the rollout engines failed"):
+            backend.update_weights_for_rollout(rollout_only=True)
+
+    # The load was confirmed, but the stamp receipt raised inside the try
+    # block, so the push unwound through the finally: the lock is released
+    # even though nothing resumes generation afterwards.
+    assert timeline == [
+        ("request", "/pause_generation"),
+        ("await", "/pause_generation"),
+        ("await", "flush_cache"),
+        ("await", "lock_acquired"),
+        ("request", "/update_lora_from_distributed"),
+        ("await", "/update_lora_from_distributed"),
+        ("request", "/update_weight_version"),
+        ("await", "/update_weight_version"),
+        ("await", "lock_released"),
+    ]
+    assert backend.lock.release.remote.called
+    assert all(e != ("request", "/continue_generation") for e in timeline)  # generation stays paused
+    assert not backend._lora_sync.adapter_loaded  # first sync: the adapter is re-pushed next time
+    assert backend._lora_sync.prev_state == {"stale": True}  # the failed push stored no snapshot
+    assert backend.weight_version == 4  # the attempt was counted; production code keeps the advance
+    assert backend.weight_sync_attempts == 1
 
 
 def test_quantized_adapter_delta_does_not_restore_or_repack_frozen_base(rollout_backend):
