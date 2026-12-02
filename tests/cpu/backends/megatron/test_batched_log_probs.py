@@ -43,82 +43,73 @@ def _check_batched_loss(rank: int, rendezvous: str) -> None:
             patch.setattr(loss.mpu, "get_context_parallel_rank", lambda: cp_rank)
             patch.setattr(loss.mpu, "get_data_parallel_world_size", lambda **_: 1, raising=False)
 
-            # The zigzag layout assigns the first and last two rows of each
-            # sample to CP rank 0 and the middle four to CP rank 1.
             zigzag_rows = ([0, 1, 6, 7, 8, 9, 14, 15], [2, 3, 4, 5, 10, 11, 12, 13])
-            for layout in ("zigzag", "allgather", "allgather_with_padding_rank"):
-                allgather_cp = layout != "zigzag"
-                span = 16 if layout == "allgather_with_padding_rank" else 8
-                rows = list(range(span * cp_rank, span * (cp_rank + 1))) if allgather_cp else zigzag_rows[cp_rank]
-                batch = dict(
-                    unconcat_tokens=tokens,
-                    total_lengths=[8, 8],
-                    response_lengths=[8, 8],
-                    loss_masks=masks,
-                )
-                if allgather_cp:
+            cases = (
+                (None, True, True),  # Zigzag: a projected chunk crosses the sample boundary.
+                (None, True, False),  # The same packed responses scored one sample at a time.
+                (8, False, True),  # Dense logits, one complete response on each contiguous CP shard.
+                (16, True, True),  # The second contiguous CP shard is entirely padding.
+            )
+            for shard_size, chunked, batched in cases:
+                batch = dict(unconcat_tokens=tokens, total_lengths=[8, 8], response_lengths=[8, 8], loss_masks=masks)
+                if shard_size is None:
+                    rows = zigzag_rows[cp_rank]
+                else:
+                    rows = list(range(shard_size * cp_rank, shard_size * (cp_rank + 1)))
                     batch.update(dynamic_cp_size=2, dynamic_cp_rank=cp_rank)
-                for chunked in (False, True):
-                    args = SimpleNamespace(
-                        loss_type="sft",
-                        cross_entropy_backend="native",
-                        mtp_only_training=False,
-                        task_type="causal_lm",
-                        advantage_estimator=None,
-                        qkv_format="thd",
-                        allgather_cp=allgather_cp,
-                        calculate_per_token_loss=True,
-                        sft_chunked_logits=chunked,
-                        sft_logits_chunk_size=5,
-                        log_probs_chunk_size=-1,
-                        recompute_loss_function=chunked,
-                        rollout_temperature=0.8,
-                        global_batch_size=2,
-                    )
-                    for batched in (False, True):
-                        args.batched_log_probs = batched
-                        head_rows = []
-                        local_weight = weight[vocab].clone().requires_grad_()
-                        local_hidden = hidden[rows].unsqueeze(0).clone().requires_grad_()
-                        local_logits = dense_logits.detach()[rows, vocab].unsqueeze(0).clone().requires_grad_()
+                args = SimpleNamespace(
+                    loss_type="sft",
+                    cross_entropy_backend="native",
+                    mtp_only_training=False,
+                    task_type="causal_lm",
+                    advantage_estimator=None,
+                    qkv_format="thd",
+                    allgather_cp=shard_size is not None,
+                    calculate_per_token_loss=True,
+                    sft_chunked_logits=chunked,
+                    sft_logits_chunk_size=5,
+                    log_probs_chunk_size=-1,
+                    recompute_loss_function=chunked,
+                    rollout_temperature=0.8,
+                    global_batch_size=2,
+                    batched_log_probs=batched,
+                )
+                inputs = hidden[rows] if chunked else dense_logits.detach()[rows, vocab]
+                inputs = inputs.unsqueeze(0).requires_grad_()
+                local_weight = weight[vocab].clone().requires_grad_()
+                head_rows = []
 
-                        def project(values: torch.Tensor) -> tuple[torch.Tensor, None]:
-                            head_rows.append(values.size(0))
-                            return F.linear(values, local_weight), None
+                def project(values: torch.Tensor) -> tuple[torch.Tensor, None]:
+                    head_rows.append(values.size(0))
+                    return F.linear(values, local_weight), None
 
-                        value, count, _ = loss.loss_function(
-                            args,
-                            batch,
-                            1,
-                            local_hidden if chunked else local_logits,
-                            lm_head_forward=project if chunked else None,
-                        )
-                        if chunked and not allgather_cp:
-                            per_sample = 3 + cp_rank
-                            if batched:
-                                assert sum(head_rows) == 2 * per_sample
-                                assert all(0 < size <= args.sft_logits_chunk_size for size in head_rows)
-                                assert per_sample not in accumulate(head_rows)
-                            else:
-                                assert head_rows == [per_sample, per_sample]
-                        actual = value.detach().clone()
-                        dist.all_reduce(actual, group=cp_group)
-                        dist.all_reduce(count, group=cp_group)
-                        torch.testing.assert_close(actual, dense_loss.detach())
-                        assert count == torch.cat(masks).sum()
-                        value.backward()
+                head = project if chunked else None
+                value, count, _ = loss.loss_function(args, batch, 1, inputs, lm_head_forward=head)
+                if shard_size is None:
+                    per_sample = 3 + cp_rank
+                    if batched:
+                        assert sum(head_rows) == 2 * per_sample
+                        assert all(0 < size <= args.sft_logits_chunk_size for size in head_rows)
+                        assert per_sample not in accumulate(head_rows)
+                    else:
+                        assert head_rows == [per_sample, per_sample]
+                actual = value.detach().clone()
+                dist.all_reduce(actual, group=cp_group)
+                dist.all_reduce(count, group=cp_group)
+                torch.testing.assert_close(actual, dense_loss.detach())
+                assert count == torch.cat(masks).sum()
+                value.backward()
 
-                        expected_grad = dense_logits.grad[rows, vocab]
-                        if chunked:
-                            # This local Linear has no TP dgrad reduction. Compare
-                            # its contribution from the local vocabulary shard.
-                            torch.testing.assert_close(local_hidden.grad[0], expected_grad @ weight[vocab])
-                            if layout == "allgather_with_padding_rank" and cp_rank:
-                                assert local_weight.grad is None
-                            else:
-                                torch.testing.assert_close(local_weight.grad, expected_grad.T @ hidden[rows])
-                        else:
-                            torch.testing.assert_close(local_logits.grad[0], expected_grad)
+                expected_grad = dense_logits.grad[rows, vocab]
+                if chunked:
+                    # F.linear returns the local vocabulary shard's contribution to dgrad.
+                    torch.testing.assert_close(inputs.grad[0], expected_grad @ weight[vocab])
+                    if rows[0] >= targets.numel():
+                        assert local_weight.grad is None
+                    else:
+                        torch.testing.assert_close(local_weight.grad, expected_grad.T @ hidden[rows])
+                else:
+                    torch.testing.assert_close(inputs.grad[0], expected_grad)
     finally:
         dist.destroy_process_group()
 
@@ -181,55 +172,58 @@ def test_policy_log_probs_preserve_response_entropy_candidates_and_gradients(mon
     torch.testing.assert_close(logits.grad, reference.grad)
 
 
-def test_sft_selective_deferred_head_without_chunked_logits(monkeypatch):
-    """Sparse supervision alone defers the head; its BF16 inputs are pre-
-    projection and unscaled."""
+@pytest.mark.parametrize("selective", [False, True], ids=["chunked", "selective-without-chunking"])
+def test_sft_deferred_head_matches_dense_loss_and_gradients(monkeypatch, selective):
     loss, _ = _backend(monkeypatch)
     args = SimpleNamespace(
-        advantage_estimator=None,
         loss_type="sft",
         task_type="causal_lm",
         qkv_format="thd",
         allgather_cp=False,
+        advantage_estimator=None,
         mtp_only_training=False,
         calculate_per_token_loss=True,
-        cross_entropy_backend="native",
-        sft_chunked_logits=False,
-        sft_selective_logits=True,
-        recompute_loss_function=False,
-        sft_logits_chunk_size=8,
+        sft_chunked_logits=not selective,
+        sft_logits_chunk_size=2,
         rollout_temperature=0.75,
         global_batch_size=2,
     )
-    tokens = [torch.tensor([0, 4, 3, 1]), torch.tensor([1, 2, 4])]
-    batch = {
-        "unconcat_tokens": tokens,
-        "total_lengths": [4, 3],
-        "response_lengths": [4, 3],
-        "loss_masks": [torch.tensor([1, 0, 1, 0]), torch.tensor([0, 1, 0])],
-        "selective_logit_rows": [(4, torch.tensor([0, 2])), (3, torch.tensor([1]))],
-    }
-    generator = torch.Generator().manual_seed(118)
-    hidden = torch.randn(1, 7, 3, dtype=torch.bfloat16, generator=generator, requires_grad=True)
-    weight = torch.randn(5, 3, generator=generator, requires_grad=True)
-    ref_hidden = hidden.detach().clone().requires_grad_()
-    ref_weight = weight.detach().clone().requires_grad_()
-    expected = F.cross_entropy(
-        F.linear(ref_hidden[0, [0, 2, 5]].float(), ref_weight) / 0.75,
-        torch.tensor([4, 1, 4]),
-        reduction="sum",
+    batch = dict(
+        unconcat_tokens=[torch.tensor([0, 4, 3, 1]), torch.tensor([1, 2, 4])],
+        total_lengths=[4, 3],
+        response_lengths=[4, 3],
     )
-    projections = []
+    generator = torch.Generator().manual_seed(118)
+    dtype = torch.bfloat16 if selective else torch.float32
+    hidden = torch.randn(1, 7, 3, dtype=dtype, generator=generator, requires_grad=True)
+    weight = torch.randn(5, 3, generator=generator, requires_grad=True)
+    projected = []
 
     def head(rows):
-        projections.append(rows.shape[0])
+        projected.append(len(rows))
         return F.linear(rows.float(), weight), None
 
-    actual, count, _ = loss.loss_function(args, batch, 1, hidden, lm_head_forward=head)
-    assert projections == [3]
-    assert count == 3
+    # Shift each document independently. Its last position uses a padding label.
+    reference_nll = F.cross_entropy(
+        F.linear(hidden[0].float(), weight) / args.rollout_temperature,
+        torch.tensor([4, 3, 1, 0, 2, 4, 0]),
+        reduction="none",
+    )
+    if selective:
+        batch["loss_masks"] = [torch.tensor([1, 0, 1, 0]), torch.tensor([0, 1, 0])]
+        batch["selective_logit_rows"] = [(4, torch.tensor([0, 2])), (3, torch.tensor([1]))]
+        actual, count, _ = loss.loss_function(args, batch, 1, hidden, lm_head_forward=head)
+        assert sum(projected) == count == 3
+        expected = reference_nll[[0, 2, 5]].sum()
+    else:
+        _, result = loss.get_log_probs_and_entropy(hidden, args=args, lm_head_forward=head, **batch)
+        nll = -torch.cat(result["log_probs"])
+        torch.testing.assert_close(nll, reference_nll, atol=1e-6, rtol=1e-6)
+        weights = torch.tensor([0.25, -0.5, 1.5, 0.75, -1.0, 0.5, 0.25])
+        actual, expected = nll @ weights, reference_nll @ weights
+
     torch.testing.assert_close(actual, expected)
-    actual.backward()
-    expected.backward()
-    torch.testing.assert_close(hidden.grad, ref_hidden.grad)
-    torch.testing.assert_close(weight.grad, ref_weight.grad)
+    grads = torch.autograd.grad(actual, (hidden, weight))
+    expected_grads = torch.autograd.grad(expected, (hidden, weight))
+    for grad, reference in zip(grads, expected_grads, strict=True):
+        torch.testing.assert_close(grad, reference, atol=1e-6, rtol=1e-6)

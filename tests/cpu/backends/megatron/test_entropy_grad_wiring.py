@@ -130,57 +130,6 @@ def test_policy_checkpoint_entropy_matches_eager(monkeypatch, coef, reentrant, r
     assert [call.kwargs["with_entropy"] for call in kernel.call_args_list] == [True, True, replay_entropy]
 
 
-def test_sft_chunked_lm_head_matches_log_softmax_gradients(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_group", lambda: None)
-
-    torch.manual_seed(0)
-    hidden = torch.randn(1, 4, 3, dtype=torch.float32, requires_grad=True)
-    weight = torch.randn(5, 3, dtype=torch.float32, requires_grad=True)
-    tokens = torch.tensor([2, 4, 1, 3], dtype=torch.long)
-    loss_weights = torch.tensor([0.25, -0.5, 1.5, 0.75], dtype=torch.float32)
-    temperature = 0.7
-    args = Namespace(
-        allgather_cp=False,
-        entropy_coef=0.0,
-        loss_type="sft",
-        advantage_estimator=None,
-        opd_log_prob_top_k=0,
-        qkv_format="thd",
-        rollout_temperature=temperature,
-        sft_chunked_logits=True,
-        sft_logits_chunk_size=2,
-        mtp_only_training=False,
-    )
-
-    def lm_head_forward(hidden_sub: torch.Tensor) -> tuple[torch.Tensor, None]:
-        return torch.nn.functional.linear(hidden_sub, weight), None
-
-    _, result = loss_module.get_log_probs_and_entropy(
-        hidden,
-        args=args,
-        unconcat_tokens=[tokens],
-        total_lengths=[4],
-        response_lengths=[4],
-        lm_head_forward=lm_head_forward,
-    )
-    actual_log_probs = result["log_probs"][0]
-    (actual_log_probs * loss_weights).sum().backward()
-
-    reference_hidden = hidden.detach().clone().requires_grad_()
-    reference_weight = weight.detach().clone().requires_grad_()
-    reference_logits = torch.nn.functional.linear(reference_hidden.squeeze(0), reference_weight) / temperature
-    shifted_tokens = torch.cat([tokens[1:], tokens.new_zeros(1)])
-    expected_log_probs = (
-        torch.log_softmax(reference_logits, dim=-1).gather(-1, shifted_tokens.unsqueeze(-1)).squeeze(-1)
-    )
-    (expected_log_probs * loss_weights).sum().backward()
-
-    torch.testing.assert_close(actual_log_probs, expected_log_probs, atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(hidden.grad, reference_hidden.grad, atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(weight.grad, reference_weight.grad, atol=1e-6, rtol=1e-6)
-
-
 def test_sft_chunked_allgather_cp_padding_rank_keeps_graph(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 4)
     monkeypatch.setattr(loss_module.mpu, "get_context_parallel_rank", lambda: 3)
