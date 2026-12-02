@@ -150,7 +150,6 @@ class RewardDomain:
         if asyncio.iscoroutine(result):
             result = await result
         if result is None:
-            self._metric_gatherer.on_custom_advantage_drop()
             self._log_filtered_group()
             return False
         for session_result, session in zip(result, group.sessions, strict=True):

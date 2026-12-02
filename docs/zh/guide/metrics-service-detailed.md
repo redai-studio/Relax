@@ -94,10 +94,9 @@ Ray 会在 writer 所在节点启动补传 actor，在 writer 退出后同步剩
 
 | 指标 | 含义 |
 | --- | --- |
-| `rollout/groups_total` | 自上次上报后完成的保留/过滤判定数，等于 accepted + filtered |
-| `rollout/groups_accepted` | 通过已配置筛选阶段的组数 |
-| `rollout/groups_filtered` | 被 custom advantage 或动态过滤拒绝的组数 |
-| `rollout/groups_filtered_custom_advantage` | custom advantage 返回 `None` 的组数，包括 SC 零方差组 |
+| `rollout/groups_total` | 自上次上报后到达最终动态过滤判定的组数，等于 accepted + filtered |
+| `rollout/groups_accepted` | 通过最终动态过滤阶段的组数 |
+| `rollout/groups_filtered` | 被动态过滤拒绝的组数 |
 | `rollout/groups_filtered_dynamic` | 动态过滤拒绝的组数，包括未提供 reason 的过滤器 |
 | `rollout/groups_filter_ratio` | filtered / total；空统计窗口为 0 |
 | `rollout/groups_delivered` | 该 rollout step 实际交付的逻辑组数，包括回填和被接纳的额外组 |

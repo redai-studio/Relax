@@ -52,7 +52,7 @@ def test_sc_centers_logical_sessions_without_std_normalization():
 
 
 @pytest.mark.asyncio
-async def test_custom_advantage_and_dynamic_filter_group_metrics_reset_between_reports():
+async def test_dynamic_filter_group_metrics_reset_between_reports():
     args = _runtime_args(agentic_custom_advantage_path="examples.claude_code_harbor.advantage.advantage_func")
     reward = RewardDomain(args, "train", group_filter=lambda samples: samples[0].metadata["keep"])
 
@@ -90,14 +90,13 @@ async def test_custom_advantage_and_dynamic_filter_group_metrics_reset_between_r
 
     metrics = reward.collect_metrics()
     expected_counts = {
-        "rollout/groups_total": 3,
+        "rollout/groups_total": 2,
         "rollout/groups_accepted": 1,
-        "rollout/groups_filtered": 2,
-        "rollout/groups_filtered_custom_advantage": 1,
+        "rollout/groups_filtered": 1,
         "rollout/groups_filtered_dynamic": 1,
     }
     assert {key: metrics[key] for key in expected_counts} == expected_counts
-    assert metrics["rollout/groups_filter_ratio"] == pytest.approx(2 / 3)
+    assert metrics["rollout/groups_filter_ratio"] == 0.5
     # Legacy boolean filters have no reason string, but must still be counted.
     assert not any(key.startswith("rollout/dynamic_filter/drop_") for key in metrics)
 
@@ -238,7 +237,6 @@ async def test_dynamic_zero_variance_filter_controls_replenishment(monkeypatch, 
         assert output.metrics["rollout/groups_total"] == decided_groups
         assert output.metrics["rollout/groups_accepted"] == 64
         assert output.metrics["rollout/groups_filtered"] == filtered_groups
-        assert output.metrics["rollout/groups_filtered_custom_advantage"] == 0
         assert output.metrics["rollout/groups_filtered_dynamic"] == filtered_groups
         assert output.metrics["rollout/groups_filter_ratio"] == pytest.approx(filtered_groups / decided_groups)
         assert output.metrics["rollout/groups_delivered"] == 64

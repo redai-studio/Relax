@@ -95,10 +95,9 @@ multiple exported contexts from one Session do not create additional Groups.
 
 | Metric | Meaning |
 | --- | --- |
-| `rollout/groups_total` | Completed keep/drop decisions since the previous report; accepted + filtered |
-| `rollout/groups_accepted` | Groups that passed the configured selection stages |
-| `rollout/groups_filtered` | Groups rejected by custom advantage or dynamic filtering |
-| `rollout/groups_filtered_custom_advantage` | Groups for which custom advantage returned `None`, including SC zero-variance groups |
+| `rollout/groups_total` | Groups reaching the final dynamic-filter decision since the previous report; accepted + filtered |
+| `rollout/groups_accepted` | Groups accepted by the final dynamic-filter stage |
+| `rollout/groups_filtered` | Groups rejected by dynamic filtering |
 | `rollout/groups_filtered_dynamic` | Groups rejected by dynamic filtering, including filters without a reason string |
 | `rollout/groups_filter_ratio` | Filtered / total; zero for an empty reporting window |
 | `rollout/groups_delivered` | Logical Groups delivered by this rollout step, including backfill and accepted extra Groups |
