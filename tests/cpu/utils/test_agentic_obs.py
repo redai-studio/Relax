@@ -267,11 +267,11 @@ def test_startup_preserves_unknown_epochs_and_configured_resume(tmp_path, steps_
 def test_startup_disabled_and_write_failure_do_not_affect_training(tmp_path):
     from relax.utils.agentic_obs.startup import record_run_startup
 
-    record_run_startup(Namespace())
+    record_run_startup(Namespace(start_rollout_id=None))
     assert not list(tmp_path.iterdir())
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory")
-    record_run_startup(Namespace(dump_agentic_obs=str(blocker)))
+    record_run_startup(Namespace(dump_agentic_obs=str(blocker), start_rollout_id=None))
 
 
 @pytest.fixture(autouse=True)
