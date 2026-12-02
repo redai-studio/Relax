@@ -29,7 +29,7 @@ _skip_reload_for_fsdp = False
 
 def monkey_patch_torch_dist(args=None):
     global _wrap_low_level_call_enabled, _skip_reload_for_fsdp
-    _wrap_low_level_call_enabled = getattr(args, "enable_cuda_memory_check", False) if args is not None else False
+    _wrap_low_level_call_enabled = args.enable_cuda_memory_check if args is not None else False
     _skip_reload_for_fsdp = getattr(args, "use_megatron_fsdp", False) if args is not None else False
 
     pid = os.getpid()

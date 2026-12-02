@@ -230,17 +230,17 @@ def validate_fsdp_turbo_args(args) -> None:
         problems.append("fsdp_turbo SFT only supports --task-type causal_lm")
     if getattr(args, "loss_type", None) not in ("sft", "policy_loss"):
         problems.append("only --loss-type sft and policy_loss are supported")
-    if not getattr(args, "colocate", False):
+    if not args.colocate:
         problems.append("--colocate is required (fsdp_turbo is colocate-only)")
     if getattr(args, "fully_async", False):
         problems.append("--fully-async is not supported")
     if getattr(args, "hybrid", False):
         problems.append("--hybrid is not supported")
-    if getattr(args, "sft_predict_interval", None) is not None:
+    if args.sft_predict_interval is not None:
         problems.append("--sft-predict-interval is not supported (SFT on fsdp_turbo runs no rollout service)")
     if getattr(args, "kl_coef", 0.0) != 0:
         problems.append("--kl-coef must be 0 (reference model is not supported)")
-    if getattr(args, "use_kl_loss", False):
+    if args.use_kl_loss:
         problems.append("--use-kl-loss is not supported")
     if not is_sft and algorithm_needs_critic(args):
         problems.append("critic-based advantage estimators are not supported; use a GRPO-family estimator")

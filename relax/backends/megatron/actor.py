@@ -878,7 +878,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and getattr(self, "rollout_manager", None) is None
             and getattr(self, "_active_model_tag", None) == "actor"
             and set(self.weights_backuper.backup_tags) == {"actor"}
-            and getattr(self.args, "sft_predict_interval", None) is None
+            and self.args.sft_predict_interval is None
             and not any(
                 getattr(self.args, flag, False)
                 for flag in (
@@ -1079,7 +1079,7 @@ class MegatronTrainRayActor(TrainRayActor):
         from relax.utils.quant_cast import resolve_receiver_quantization_config
 
         args = self.args
-        default_path = getattr(args, "sglang_hf_checkpoint", None) or args.hf_checkpoint
+        default_path = args.sglang_hf_checkpoint or args.hf_checkpoint
         global_overrides = getattr(args, "sglang_json_model_override_args", None)
         global_quantization = getattr(args, "sglang_quantization", None)
         recipients = [("default", default_path, global_overrides, global_quantization)]
@@ -3023,7 +3023,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
     def _advance_keep_old_actor_queue(self) -> None:
         # Advance after either push backend so old_actor does not stay at initialization.
-        if not getattr(self.args, "keep_old_actor", False):
+        if not self.args.keep_old_actor:
             return
         if self.args.update_weights_interval == 1:
             logger.info("updating model queue: rollout_actor -> old_actor, actor -> rollout_actor")
@@ -3206,7 +3206,7 @@ class MegatronTrainRayActor(TrainRayActor):
     def _onload_rollout_kv(self, *, include_kv: bool = True) -> None:
         if dist.get_rank() == 0:
             handles = [self.rollout_manager.onload_kv.remote()] if include_kv and self._per_step_rollout else []
-            if self.genrm_manager is not None and not getattr(self.args, "defer_reward_to_post_process", False):
+            if self.genrm_manager is not None and not self.args.defer_reward_to_post_process:
                 handles.extend(manager.onload.remote() for manager in self.genrm_manager)
             if handles:
                 ray.get(handles)

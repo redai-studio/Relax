@@ -114,6 +114,7 @@ def forward(
     if size <= 1:
         raise ValueError("CuTe CP selector requires CP > 1")
     select_impl = "auto" if selector_backend == "radix" else selector_backend
+    ordinal = selector_backend == "dosa" and Envs.RELAX_QSA_EXACT_FRESH_MODE == "ordinal-full"
     if selector_backend == "dosa" and os.environ.get("QWEN38_DOSA_VARIANT") == "boundary":
         # CuTe builds canonical membership metadata. Checkpoint replay reuses
         # the frozen selection and has no dependency on its score order.
@@ -185,6 +186,17 @@ def forward(
                             shard_ids[target : target + last - first] = select_ids(
                                 q[first:last], pooled, positions[first:last], self.block_topk, impl="torch"
                             )
+                elif ordinal:
+                    from relax.models.qwen3_8.ops.qsa_cute.cp_ordinal import select_cp_ordinal
+
+                    select_cp_ordinal(
+                        q[offset : offset + rows],
+                        pooled,
+                        local_positions,
+                        selected[offset : offset + rows],
+                        rank,
+                        size,
+                    )
                 else:
                     selected[offset : offset + rows] = select_ids(
                         q[offset : offset + rows],

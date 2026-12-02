@@ -297,6 +297,15 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         provider.fp8_param = bool(args.fp8_param_gather)
 
     # Handle name-mismatched attributes that require explicit mapping
+    # Bridge selects the activation from the checkpoint. MCore's fused
+    # SwiGLU requires gated SiLU with zero linear offset and no TE activation.
+    if (
+        provider.activation_func is torch.nn.functional.silu
+        and provider.gated_linear_unit
+        and provider.glu_linear_offset == 0.0
+        and not provider.use_te_activation_func
+    ):
+        provider.bias_activation_fusion = args.bias_swiglu_fusion
     if getattr(args, "decoder_first_pipeline_num_layers", None) is not None:
         provider.num_layers_in_first_pipeline_stage = args.decoder_first_pipeline_num_layers
     if getattr(args, "decoder_last_pipeline_num_layers", None) is not None:
@@ -502,6 +511,10 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
     to route those through the forward.
     """
     chunks = model if isinstance(model, (list, tuple)) else [model]
+    if getattr(args, "qwen38_sft_mok_packing", False) and not all(
+        getattr(chunk, "supports_qwen38_sft_mok_packing", False) for chunk in chunks
+    ):
+        raise ValueError("--qwen38-sft-mok-packing needs a Bridge model that consumes qwen38_sft_document_alignment")
     if any(getattr(chunk, "uses_unsplit_forward", False) for chunk in chunks):
         args.uses_unsplit_forward = True
         return
