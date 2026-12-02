@@ -17,6 +17,8 @@ def partitioner():
     names = {
         "get_first_fit_partitions",
         "get_binpack_partitions",
+        "vl_cp_document_alignment",
+        "padded_document_length",
         "get_minimum_num_micro_batch_size",
         "_get_first_fit_partitions",
         "_partitions_fit_capacity_or_singleton_oversize",

@@ -34,6 +34,11 @@ from megatron.core.utils import get_model_config, unwrap_model
 from megatron.training.global_vars import get_args
 from megatron.training.training import get_model
 
+from relax.backends.megatron.async_checkpoint import (
+    checkpoint_source,
+    validate_checkpoint_model,
+    wait_for_checkpoint_copy,
+)
 from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.models.common.lora import finalize_lora_models
@@ -1410,7 +1415,7 @@ def train_one_step(
 
         nonlocal main_loss_has_tokens
         is_vl_model = getattr(args, "is_vl_model", False)
-        mtp_only = getattr(args, "mtp_only_training", False)
+        mtp_only = args.mtp_only_training
         # Get the batch.
         with timer(f"get_data_batch_{uuid.uuid4().hex[:8]}", keep=False):
             _opd_keys: list[str] = []
@@ -1679,6 +1684,7 @@ def train_one_step(
 
     valid_step = True
     skipped_nonfinite_grad = False
+    wait_for_checkpoint_copy(optimizer)
     if _is_global_zero_token_step(losses_reduced):
         # No effective loss tokens anywhere in the global batch. Gradients are
         # exactly zero (the loss is zero-connected), so skip both the parameter
@@ -2199,6 +2205,7 @@ def save(
     opt_param_scheduler: OptimizerParamScheduler,
     *,
     lora_only: bool = False,
+    checkpointing_context: dict[str, Any] | None = None,
 ) -> None:
     """Persist a training checkpoint safely with forward hooks disabled.
 
@@ -2208,6 +2215,7 @@ def save(
         optimizer (MegatronOptimizer): Optimizer instance.
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
     """
+    validate_checkpoint_model(model)
     args = get_args()
     role = getattr(model[0], "role", "actor")
     args.checkpoint_role = role
@@ -2228,17 +2236,18 @@ def save(
     memory_before = available_memory()
     clear_memory()
     logger.info("Checkpoint cache release: before=%s after=%s", memory_before, available_memory())
-    save_checkpoint(
-        iteration,
-        model,
-        optimizer,
-        opt_param_scheduler,
-        num_floating_point_operations_so_far=0,
-        checkpointing_context=None,
-        train_data_iterator=None,
-        preprocess_common_state_dict_fn=None,
-        lora_only=lora_only,
-    )
+    with checkpoint_source(optimizer):
+        save_checkpoint(
+            iteration,
+            model,
+            optimizer,
+            opt_param_scheduler,
+            num_floating_point_operations_so_far=0,
+            checkpointing_context=checkpointing_context,
+            train_data_iterator=None,
+            preprocess_common_state_dict_fn=None,
+            lora_only=lora_only,
+        )
     # The native Megatron checkpoint above already contains the LoRA parameters
     # and is the resume artifact. Do not additionally gather a portable HF adapter
     # here: for large MoE LoRA runs the world-size ``gather_object`` retains every
@@ -2375,7 +2384,7 @@ def _invoke_save_hf_post_hook(args, hf_path, rollout_id, *, is_lora, force_sync=
     background work is still in flight. ``flush()`` is best-effort: absent
     attr is a no-op, and exceptions are swallowed.
     """
-    hook_path = getattr(args, "save_hf_post_hook_path", None)
+    hook_path = args.save_hf_post_hook_path
     if not hook_path:
         return
     try:
@@ -2386,7 +2395,7 @@ def _invoke_save_hf_post_hook(args, hf_path, rollout_id, *, is_lora, force_sync=
             args,
             str(hf_path),
             rollout_id,
-            dtype=getattr(args, "save_hf_dtype", "bf16"),
+            dtype=args.save_hf_dtype,
             is_lora=is_lora,
         )
     except Exception:
@@ -2420,7 +2429,7 @@ def _hf_export_reference(args: Namespace) -> str:
     rollout."""
     reference = args.hf_checkpoint
     ref_load = getattr(args, "ref_load", None)
-    if getattr(args, "save_hf_dtype", "bf16") == "fp8" or not ref_load:
+    if args.save_hf_dtype == "fp8" or not ref_load:
         return reference
     config_path = Path(reference) / "config.json"
     ref_config_path = Path(ref_load) / "config.json"
@@ -2456,7 +2465,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
 
         export_reference = _hf_export_reference(args)
         bridge = AutoBridge.from_hf_pretrained(export_reference, trust_remote_code=True)
-        save_fp8 = getattr(args, "save_hf_dtype", "bf16") == "fp8"
+        save_fp8 = args.save_hf_dtype == "fp8"
         bf16_reference = None if save_fp8 else get_bf16_reference_loader(bridge)
         bf16_artifacts = bf16_reference is not None
         if export_reference != args.hf_checkpoint:

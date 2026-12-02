@@ -190,6 +190,8 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
     cu_seqlens instead of the pre-split + cp-multiplied form, and by model.py
     to route those through the forward.
     """
+    if getattr(args, "qwen38_sft_mok_packing", False) and not getattr(model, "supports_qwen38_sft_mok_packing", False):
+        raise ValueError("--qwen38-sft-mok-packing needs a Bridge model that consumes qwen38_sft_document_alignment")
     if getattr(model, "uses_unsplit_forward", False):
         args.uses_unsplit_forward = True
         return
@@ -515,7 +517,25 @@ def get_model_provider_func(
         if getattr(provider, "vision_dp_when_cp", False):
             _install_bridge_vision_cp_all_gather_compat()
 
+        # MoK constructs its MXFP8 weights before DDP from the provider config.
+        if (
+            getattr(args, "moe_megakernel_backend", None) == "mok"
+            and getattr(args, "fp8_recipe", None) == "mxfp8"
+            and getattr(args, "optimizer", None) == "muon"
+            and getattr(args, "use_layer_wise_distributed_optimizer", False)
+        ):
+            provider.fp8_param = bool(args.fp8_param_gather)
+
         # Handle name-mismatched attributes that require explicit mapping
+        # Bridge selects the activation from the checkpoint. MCore's fused
+        # SwiGLU requires gated SiLU with zero linear offset and no TE activation.
+        if (
+            provider.activation_func is torch.nn.functional.silu
+            and provider.gated_linear_unit
+            and provider.glu_linear_offset == 0.0
+            and not provider.use_te_activation_func
+        ):
+            provider.bias_activation_fusion = args.bias_swiglu_fusion
         if getattr(args, "decoder_first_pipeline_num_layers", None) is not None:
             provider.num_layers_in_first_pipeline_stage = args.decoder_first_pipeline_num_layers
         if getattr(args, "decoder_last_pipeline_num_layers", None) is not None:

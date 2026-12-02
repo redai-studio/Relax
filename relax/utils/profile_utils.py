@@ -14,7 +14,7 @@ import torch
 
 from relax.utils import device as device_utils
 from relax.utils.env import Envs
-from relax.utils.http_utils import router_worker_base_urls
+from relax.utils.http_utils import get_router_worker_urls
 from relax.utils.logging_utils import get_logger
 from relax.utils.memory_utils import print_memory
 
@@ -121,7 +121,7 @@ def _get_trace_base_dir(args):
         from datetime import datetime
 
         task_name = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return os.path.join(getattr(args, "profile_output_dir", None) or "traces", task_name)
+    return os.path.join(args.profile_output_dir or "traces", task_name)
 
 
 def _get_train_trace_dir(args):
@@ -198,7 +198,7 @@ class _BaseMemoryProfiler:
         return c(args)
 
     def __init__(self, args):
-        snapshot_dir = getattr(args, "memory_snapshot_dir", None)
+        snapshot_dir = args.memory_snapshot_dir
         if snapshot_dir is None:
             snapshot_dir = os.path.join(_get_trace_base_dir(args), "memory_snapshot")
         os.makedirs(snapshot_dir, exist_ok=True)
@@ -328,17 +328,7 @@ def _should_profile_sglang(args, rollout_id: int) -> bool:
 
 async def _get_sglang_worker_urls(args) -> list[str]:
     """Discover SGLang worker URLs from the router."""
-    import sglang_router
-    from packaging.version import parse
-
-    from relax.utils.http_utils import get
-
-    if parse(sglang_router.__version__) <= parse("0.2.1") or getattr(args, "use_slime_router", False):
-        response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/list_workers")
-        return router_worker_base_urls(response["urls"])
-    else:
-        response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/workers")
-        return router_worker_base_urls(worker["url"] for worker in response["workers"])
+    return await get_router_worker_urls(f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
 
 
 async def start_sglang_profile(args, rollout_id: int) -> None:

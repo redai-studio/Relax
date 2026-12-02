@@ -11803,3 +11803,44 @@ index 603ea38..f21b349 100644
          event=asyncio.Event(),
          dispatched=dispatched,
          abort_sent=False,
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 7bcfefb..f1c6c40 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -757,7 +757,7 @@ async def health_generate(request: Request) -> Response:
+     # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
+     tic = time.time()
+     while time.time() < tic + HEALTH_CHECK_TIMEOUT:
+-        await asyncio.sleep(1)
++        await asyncio.sleep(0.01)
+         if _global_state.tokenizer_manager.last_receive_tstamp > tic:
+             task.cancel()
+             _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 3e8224e..a70090e 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2313,14 +2313,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             if obj.mode != "abort":
+                 await self._async_dispatch_to_scheduler(obj)
+             else:
+-                # we are using the model_update_lock to check if there is still on-going requests.
+-                while True:
+-                    # TODO: maybe make it async instead of fire-and-forget
+-                    self.abort_request(abort_all=True)
+-                    is_locked = await self.model_update_lock.is_locked()
+-                    if not is_locked:
+-                        break
+-                    await asyncio.sleep(1.0)
++                # Check for drained requests promptly while keeping abort retries one second apart.
++                self.abort_request(abort_all=True)
++                next_abort = time.monotonic() + 1.0
++                while await self.model_update_lock.is_locked():
++                    now = time.monotonic()
++                    if now >= next_abort:
++                        self.abort_request(abort_all=True)
++                        next_abort = now + 1.0
++                    await asyncio.sleep(0.01)
+ 
+     async def continue_generation(self, obj: ContinueGenerationReqInput):
+         async with self.is_pause_cond:

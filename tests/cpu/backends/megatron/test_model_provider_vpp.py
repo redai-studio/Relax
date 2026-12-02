@@ -38,6 +38,11 @@ class _FakeProvider:
         self.bf16 = False
         self.params_dtype = None
         self.vision_dp_when_cp = False
+        self.activation_func = torch.nn.functional.gelu
+        self.gated_linear_unit = False
+        self.glu_linear_offset = 0.0
+        self.use_te_activation_func = False
+        self.bias_activation_fusion = False
 
     def finalize(self):
         self.finalized = True
@@ -168,6 +173,7 @@ def _bridge_args(**overrides):
         "dsa_indexer_use_sparse_loss": None,
         "attention_softmax_in_fp32": True,
         "bias_dropout_fusion": True,
+        "bias_swiglu_fusion": True,
         "apply_rope_fusion": False,
         "recompute_granularity": None,
         "recompute_method": None,
@@ -210,6 +216,28 @@ def test_bridge_provider_receives_virtual_pipeline_size(monkeypatch):
     assert provider.virtual_pipeline_model_parallel_size == 2
     assert provider.finalized
     assert provider.calls == [{"pre_process": True, "post_process": False, "vp_stage": 1}]
+
+
+@pytest.mark.parametrize(
+    "provider_overrides,fusion_flag,expected",
+    [
+        pytest.param({}, True, True, id="enable-swiglu"),
+        pytest.param({}, False, False, id="disable-swiglu"),
+        pytest.param({"use_te_activation_func": True}, True, False, id="te-activation"),
+        pytest.param({"gated_linear_unit": False}, True, False, id="ungated-silu"),
+        pytest.param({"activation_func": torch.nn.functional.gelu}, False, True, id="geglu"),
+        pytest.param({"glu_linear_offset": 1.0}, True, False, id="offset-glu"),
+    ],
+)
+def test_bridge_swiglu_fusion(monkeypatch, provider_overrides, fusion_flag, expected):
+    provider = _FakeProvider()
+    provider.activation_func = torch.nn.functional.silu
+    provider.gated_linear_unit = True
+    provider.bias_activation_fusion = not fusion_flag
+    vars(provider).update(provider_overrides)
+    module, provider = _load_model_provider(monkeypatch, provider)
+    module.get_model_provider_func(_bridge_args(bias_swiglu_fusion=fusion_flag))
+    assert provider.bias_activation_fusion is expected
 
 
 @pytest.mark.parametrize("inherited_backend", ["none", "cudnn"])
@@ -805,6 +833,36 @@ def test_bridge_provider_receives_packed_sequence_limits(monkeypatch, max_tokens
     )
     assert provider.max_seqlen_per_dp_cp_rank == max_tokens
     assert provider.pad_packed_seq_alignment == alignment
+
+
+@pytest.mark.parametrize("te_config", [None, "per-module.yaml"])
+def test_bridge_sets_layerwise_muon_fp8_param_before_construction(monkeypatch, te_config):
+    provider = _FakeProvider()
+    provider.qsa_indexer_n_heads = 4
+    provider.ple_layer_ids = [1]
+    provider.fp8_param = False
+    module, provider = _load_model_provider(monkeypatch, provider=provider)
+    args = _bridge_args(
+        moe_megakernel_backend="mok",
+        tensor_model_parallel_size=1,
+        bf16=True,
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        fp8_param_gather=True,
+        overlap_param_gather=True,
+        optimizer="muon",
+        use_distributed_optimizer=False,
+        use_layer_wise_distributed_optimizer=True,
+        reuse_grad_buf_for_mxfp8_param_ag=True,
+        te_precision_config_file=te_config,
+    )
+    build = module.get_model_provider_func(args)
+    assert provider.finalized and provider.fp8_param
+    if te_config:
+        with pytest.raises(ValueError, match="separate TE precision config"):
+            build(pre_process=True, post_process=True)
+    else:
+        assert build(pre_process=True, post_process=True) is provider.model
 
 
 def test_bridge_provider_preserves_native_offload_policy(monkeypatch):
