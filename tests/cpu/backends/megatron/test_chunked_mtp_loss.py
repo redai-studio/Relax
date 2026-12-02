@@ -443,9 +443,10 @@ def test_chunked_mtp_acceptance_obeys_logging_gate(monkeypatch, is_training, col
                 assert torch.equal(correct, total)
 
 
+@pytest.mark.parametrize("chunk_size", [None, 3])
 @pytest.mark.parametrize("implementation", ["native", "te"])
 @pytest.mark.parametrize("collect_acceptance", [False, True])
-def test_chunked_mtp_acceptance_survives_inplace_ce(monkeypatch, implementation, collect_acceptance):
+def test_mtp_acceptance_survives_inplace_ce(monkeypatch, implementation, collect_acceptance, chunk_size):
     """Acceptance reads predictions before TE CE replaces logits with
     gradients."""
 
@@ -476,11 +477,12 @@ def test_chunked_mtp_acceptance_survives_inplace_ce(monkeypatch, implementation,
     labels[0, 0] = (labels[0, 0] + 1) % V
     mask = torch.ones_like(labels, dtype=torch.float32)
     mask[1, 1::2] = 0
+    dense_head_calls = []
+    head.register_forward_pre_hook(lambda _module, inputs: dense_head_calls.append(inputs[0].shape[0]))
     expected_loss = _stub_clml(labels, expected_logits)
     expected_counts = counts(expected_logits, labels, mask)
     expected_gradients = torch.autograd.grad((expected_loss * mask).sum(), (hidden, head.weight))
 
-    monkeypatch.setenv("RELAX_MTP_CE_IMPL", implementation)
     monkeypatch.setattr(_patch, "te_cross_entropy", lambda logits, labels, group: InplaceCE.apply(logits, labels))
     monkeypatch.setattr(_patch, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", counts)
     loss, correct, total = _patch._chunked_head_ce(
@@ -491,14 +493,16 @@ def test_chunked_mtp_acceptance_survives_inplace_ce(monkeypatch, implementation,
         None,
         _stub_clml,
         lambda logits: logits * 0.7,
-        3,
+        chunk_size,
         tp_group=object(),
         loss_mask=mask if collect_acceptance else None,
+        ce_backend=implementation,
     )
     gradients = torch.autograd.grad((loss * mask).sum(), (hidden, head.weight))
 
     torch.testing.assert_close(loss, expected_loss)
     torch.testing.assert_close(gradients, expected_gradients)
+    assert dense_head_calls == ([hidden.shape[0]] if chunk_size is None else [])
     if collect_acceptance:
         torch.testing.assert_close((correct, total), expected_counts)
     else:

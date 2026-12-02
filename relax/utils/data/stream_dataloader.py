@@ -1204,12 +1204,16 @@ def post_process_rollout_data(args, rollout_data):
 
     replay_consumer = replay_data_manager.register_consumer(rollout_kinds(args))
     replay_consumer.receive_references(rollout_data)
-    if Envs.RELAX_SFT_SELECTIVE_LOGITS and args.loss_type == "sft":
+    if (
+        args.loss_type == "sft"
+        and getattr(args, "sft_selective_logits", True)
+        and getattr(args, "task_type", "causal_lm") == "causal_lm"
+    ):
         masks = rollout_data["loss_masks"]
         # Per-rank fetch supplies CPU masks. Never copy CUDA masks back in the
         # training path; unsupported producers simply retain the original head.
         if all(not isinstance(mask, torch.Tensor) or mask.device.type == "cpu" for mask in masks):
-            rollout_data["selective_loss_masks_cpu"] = [torch.as_tensor(mask, dtype=torch.int) for mask in masks]
+            rollout_data["selective_loss_masks_cpu"] = [torch.as_tensor(mask) for mask in masks]
 
     cuda_dev = device_utils.make_current_torch_device()
     rollout_data["tokens"] = [torch.as_tensor(t, dtype=torch.long, device=cuda_dev) for t in rollout_data["tokens"]]

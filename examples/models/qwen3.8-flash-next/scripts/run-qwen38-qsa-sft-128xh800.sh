@@ -105,12 +105,7 @@ ENV_ARGS=(
     RELAX_QWEN38_QSA_TP_SELECTOR=0
     "RELAX_QWEN38_RETAIN_QSA_ATTENTION=${RELAX_QWEN38_RETAIN_QSA_ATTENTION:-1}"
     "RELAX_QWEN38_QSA_RETENTION_POLICY=${RELAX_QWEN38_QSA_RETENTION_POLICY:-last_stage_l48}"
-    RELAX_SFT_FUSED_LINEAR_CE=0
-    RELAX_SFT_SELECTIVE_LOGITS=1
-    RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS=1
     RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT=1
-    RELAX_LOGPROB_CE_IMPL=te
-    RELAX_MTP_CE_IMPL=te
 )
 TRAIN_ENV_JSON=$(python3 - "${ENV_ARGS[@]}" <<'PYENV'
 import json
@@ -203,6 +198,8 @@ PARALLEL_ARGS=(
     --moe-grouped-gemm
     --colocate
     --no-offload-train
+    --cross-entropy-backend te
+    --sft-selective-multimodal-logits
     --sft-chunked-logits
     --sft-logits-chunk-size 3072
     --recompute-granularity full

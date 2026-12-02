@@ -1547,7 +1547,10 @@ def train_one_step(
             # SFT chunking defers the main lm_head into the loss. MTP-only
             # bypasses that main head entirely while preserving the preceding
             # MTP head calls that build the auxiliary-loss autograd graph.
-            if should_bypass_main_output_layer(args):
+            # With chunking off, retain the ordinary head for fully supervised batches.
+            plans = batch.get("selective_logit_rows")
+            selective_head = plans is not None and any(0 < rows.numel() < full for full, rows in plans)
+            if should_bypass_main_output_layer(args) or selective_head:
                 # The chunked-MTP patch runs the MTP heads via the class-level
                 # forward, bypassing _passthrough, so MTP consumes ZERO intercepted
                 # calls. This gate MUST match _chunked_mtp_enabled() in that patch.
@@ -1565,7 +1568,7 @@ def train_one_step(
                 )
                 # Chunked SFT returns hidden states. Keep the full sequence in
                 # model precision; the loss upcasts each bounded logits chunk.
-                if args.sft_chunked_logits and (args.fp16 or args.bf16):
+                if (args.sft_chunked_logits or selective_head) and (args.fp16 or args.bf16):
                     forward_kwargs["fp32_output"] = False
                 with _bypass_output_layer(
                     model,

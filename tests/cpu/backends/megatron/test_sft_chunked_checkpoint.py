@@ -30,12 +30,13 @@ class _MainGradLinear(torch.autograd.Function):
         return grad @ weight, torch.zeros_like(weight)
 
 
-def _setup(monkeypatch, labels, chunk_size, temperature):
+def _setup(monkeypatch, chunk_size, temperature):
     monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_group", lambda: None)
     monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 1)
     monkeypatch.setattr(loss_module, "validate_opd_topk_gather", lambda *_: None)
-    monkeypatch.setattr(loss_module, "get_responses", lambda hidden, **_: iter([(hidden.squeeze(0), labels)]))
     return Namespace(
+        qkv_format="thd",
+        cross_entropy_backend="native",
         sft_logits_chunk_size=chunk_size,
         rollout_temperature=temperature,
         entropy_coef=0,
@@ -54,6 +55,7 @@ def _run(args, hidden, weight, labels, *, main_grad=False):
         hidden.unsqueeze(0),
         args=args,
         unconcat_tokens=[labels],
+        pre_shifted_labels=[labels],
         total_lengths=[len(labels)],
         response_lengths=[len(labels)],
         with_entropy=False,
@@ -64,12 +66,12 @@ def _run(args, hidden, weight, labels, *, main_grad=False):
 
 @pytest.mark.parametrize("frozen_hidden", [False, True])
 def test_sft_fused_ce_keeps_response_rows_temperature_without_duplicate_recompute(monkeypatch, frozen_hidden):
-    monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "1")
     torch.manual_seed(36)
     hidden = torch.randn(13, 9, requires_grad=not frozen_hidden)
     weight = torch.randn(31, 9, requires_grad=True)
     labels = torch.randint(0, 31, (13,))
-    args = _setup(monkeypatch, labels, 5, 0.7)
+    args = _setup(monkeypatch, 5, 0.7)
+    args.cross_entropy_backend = "fused_linear_ce"
     calls = []
 
     def head(_):
@@ -86,6 +88,7 @@ def test_sft_fused_ce_keeps_response_rows_temperature_without_duplicate_recomput
         hidden.unsqueeze(0),
         args=args,
         unconcat_tokens=[labels],
+        pre_shifted_labels=[labels],
         total_lengths=[13],
         response_lengths=[13],
         with_entropy=False,
@@ -113,14 +116,9 @@ def test_sft_chunk_checkpoint_loss_and_gradients(monkeypatch, chunk_size, temper
     weight = torch.randn(31, 9, requires_grad=True)
     labels = torch.randint(0, 31, (17,))
     mask = (torch.arange(17) % 3 != 0).float()
-    args = _setup(monkeypatch, labels, chunk_size, temperature)
+    args = _setup(monkeypatch, chunk_size, temperature)
     args.recompute_loss_function = recompute
     labels_per_sample = list(labels.split([7, 10]))
-    monkeypatch.setattr(
-        loss_module,
-        "get_responses",
-        lambda hidden, **_: iter(zip(hidden.squeeze(0).split([7, 10]), labels_per_sample, strict=True)),
-    )
     expected = F.cross_entropy(F.linear(hidden, weight) / temperature, labels, reduction="none")
     params = (weight,) if frozen_hidden else (hidden, weight)
     expected_grad = torch.autograd.grad((expected * mask).sum(), params)
@@ -128,6 +126,7 @@ def test_sft_chunk_checkpoint_loss_and_gradients(monkeypatch, chunk_size, temper
         hidden.unsqueeze(0),
         args=args,
         unconcat_tokens=labels_per_sample,
+        pre_shifted_labels=labels_per_sample,
         total_lengths=[7, 10],
         response_lengths=[7, 10],
         with_entropy=False,
@@ -147,7 +146,7 @@ def test_sft_chunk_checkpoint_bf16_loss_and_gradients(monkeypatch):
     hidden = torch.randn(256, 32, dtype=torch.bfloat16).requires_grad_()
     weight = (torch.randn(64, 32, dtype=torch.bfloat16) * 0.02).requires_grad_()
     labels = torch.randint(0, 64, (256,))
-    args = _setup(monkeypatch, labels, 64, 1.0)
+    args = _setup(monkeypatch, 64, 1.0)
     expected = F.cross_entropy(F.linear(hidden, weight).float(), labels)
     expected_grads = torch.autograd.grad(expected, (hidden, weight))
 
@@ -165,7 +164,7 @@ def test_sft_chunk_checkpoint_retains_no_vocab_activations(monkeypatch):
     hidden = torch.randn(257, 9, requires_grad=True)
     weight = torch.randn(127, 9, requires_grad=True)
     labels = torch.randint(0, 127, (257,))
-    args = _setup(monkeypatch, labels, 16, 1.0)
+    args = _setup(monkeypatch, 16, 1.0)
     saved_shapes = []
 
     def pack(tensor):
@@ -188,7 +187,7 @@ def test_sft_chunk_checkpoint_accumulates_main_grad_once(monkeypatch):
     weight = torch.randn(31, 9, requires_grad=True)
     weight.main_grad = torch.zeros_like(weight)
     labels = torch.randint(0, 31, (23,))
-    args = _setup(monkeypatch, labels, 7, 1.0)
+    args = _setup(monkeypatch, 7, 1.0)
     expected = F.cross_entropy(F.linear(hidden, weight), labels, reduction="sum")
     grad_hidden, grad_weight = torch.autograd.grad(expected, (hidden, weight))
     actual = -_run(args, hidden, weight, labels, main_grad=True).sum()
@@ -202,7 +201,7 @@ def test_sft_chunk_checkpoint_eval_needs_no_grad(monkeypatch):
     torch.manual_seed(39)
     hidden, weight = torch.randn(23, 9), torch.randn(31, 9)
     labels = torch.randint(0, 31, (23,))
-    args = _setup(monkeypatch, labels, 7, 1.0)
+    args = _setup(monkeypatch, 7, 1.0)
     with torch.no_grad():
         actual = -_run(args, hidden, weight, labels)
     expected = F.cross_entropy(F.linear(hidden, weight), labels, reduction="none")
@@ -219,7 +218,7 @@ def test_sft_chunk_checkpoint_eval_needs_no_grad(monkeypatch):
 )
 def test_sft_chunk_checkpoint_rejects_unsupported_backward_mode(monkeypatch, flag, value):
     labels = torch.zeros(3, dtype=torch.long)
-    args = _setup(monkeypatch, labels, 2, 1.0)
+    args = _setup(monkeypatch, 2, 1.0)
     setattr(args, flag, value)
     with pytest.raises(ValueError, match="Chunked SFT recomputation requires"):
         _run(args, torch.zeros(3, 4, requires_grad=True), torch.ones(7, 4, requires_grad=True), labels)
@@ -229,7 +228,6 @@ def test_sft_chunk_checkpoint_rejects_unsupported_backward_mode(monkeypatch, fla
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("frozen_hidden", [False, True])
 def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enabled, frozen_hidden):
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", str(int(enabled)))
     torch.manual_seed(71)
     hidden = torch.randn(23, 9, requires_grad=not frozen_hidden)
     weight = torch.randn(31, 9, requires_grad=True)
@@ -245,7 +243,8 @@ def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enable
     elif mask_kind == "one":
         mask.zero_()[7] = 1
     indices = mask.nonzero(as_tuple=True)[0]
-    args = _setup(monkeypatch, labels, 7, 0.7)
+    args = _setup(monkeypatch, 7, 0.7)
+    args.sft_selective_logits = enabled
     expected = F.cross_entropy(F.linear(hidden, weight) / 0.7, labels, reduction="none")
     params = (weight,) if frozen_hidden else (hidden, weight)
     expected_grads = torch.autograd.grad((expected * mask).sum(), params)
@@ -259,6 +258,7 @@ def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enable
         hidden.unsqueeze(0),
         args=args,
         unconcat_tokens=[labels],
+        pre_shifted_labels=[labels],
         total_lengths=[23],
         response_lengths=[23],
         with_entropy=False,

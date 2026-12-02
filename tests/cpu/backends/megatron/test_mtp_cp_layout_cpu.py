@@ -65,7 +65,7 @@ def production_namespace(cp_size, rank, tp_size=2):
         ),
         "pad_sequence": pad_sequence,
         "move_tensors_to_device": lambda batch, device: batch,
-        "ce_implementation": lambda _: "native",
+        "_training_args": lambda: Namespace(enable_mtp_training=True),
         "_COMPUTE_MTP_ACCEPTANCE_COUNTS": None,
     }
     load_functions(ROOT / "relax/backends/megatron/cp_utils.py", ["slice_with_cp"], namespace)

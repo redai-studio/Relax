@@ -140,7 +140,6 @@ ENV_ARGS=(
     # Recompute HC intermediates for long inputs and output heads.
     "RELAX_QWEN38_HC_RECOMPUTE=${RELAX_QWEN38_HC_RECOMPUTE:-1}"
     "RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS=${RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS:-65536}"
-    RELAX_SFT_SELECTIVE_LOGITS=1
     RELAX_QWEN38_QSA_TP_SELECTOR=1
     RELAX_QWEN38_QSA_FUSED_SELECTOR=0
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS=4
@@ -149,7 +148,6 @@ ENV_ARGS=(
     USE_MNNVL=0
     RELAX_QWEN38_HC_FUSED_COMBINE=1
     RELAX_QWEN38_PLE_FUSED_CONV=1
-    RELAX_SFT_FUSED_LINEAR_CE=1
     "QWEN38_RUN_DIR=${SAVE_DIR}"
     RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN=0
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES=3
@@ -196,6 +194,7 @@ PARALLEL_ARGS=(
     --moe-grouped-gemm
     --colocate
     --no-rope-fusion
+    --cross-entropy-backend fused_linear_ce
     --sft-chunked-logits
     --sft-logits-chunk-size 2048
     --recompute-granularity full

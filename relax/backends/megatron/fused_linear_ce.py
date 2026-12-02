@@ -18,7 +18,6 @@ import torch
 import torch.distributed as dist
 from torch.autograd.function import once_differentiable
 
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
@@ -42,7 +41,7 @@ def _hopper_runtime_available() -> bool:
 def supported(
     layer: Any, hidden: torch.Tensor, weight: torch.Tensor | None, gather_output: bool | None = None
 ) -> bool:
-    if not Envs.RELAX_SFT_FUSED_LINEAR_CE or not hidden.is_cuda or weight is None:
+    if not hidden.is_cuda or weight is None:
         return False
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 
@@ -206,8 +205,8 @@ def linear_cross_entropy(
     caller's job."""
     # The backport uses Blackwell TCGEN05/TMEM instructions. Hopper instead
     # reuses the Quack epilogues below, which have an SM90 GEMM backend.
-    hopper = hidden.is_cuda and torch.cuda.get_device_capability(hidden.device)[0] == 9
-    if Envs.RELAX_SFT_FUSED_LINEAR_CE and temperature == 1.0 and not hopper:
+    blackwell = hidden.is_cuda and torch.cuda.get_device_capability(hidden.device)[0] == 10
+    if temperature == 1.0 and blackwell:
         from .kernels.linear_cross_entropy import linear_cross_entropy as backport_linear_cross_entropy
 
         return backport_linear_cross_entropy(

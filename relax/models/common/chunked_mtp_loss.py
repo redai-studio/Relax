@@ -3,6 +3,7 @@
 MCore entry point."""
 
 import inspect
+from functools import lru_cache
 
 import torch
 from megatron.core import parallel_state
@@ -15,7 +16,7 @@ from megatron.core.transformer.multi_token_prediction import (
 
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
-from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
+from relax.utils.training.fused_ce import te_cross_entropy
 
 
 logger = get_logger(__name__)
@@ -41,6 +42,7 @@ def _roll_mtp_labels_and_mask(
     packed_seq_params=None,
     sequence_roll_context=None,
     roll_depth: int = 0,
+    label_field: str = "labels",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Preserve packed CP roll metadata while supporting the legacy scalar
     API."""
@@ -52,7 +54,7 @@ def _roll_mtp_labels_and_mask(
             cp_group=cp_group,
             packed_seq_params=packed_seq_params,
             roll_context=sequence_roll_context,
-            sequence_fields=["labels", "loss_mask"],
+            sequence_fields=[label_field, "loss_mask"],
             roll_depth=roll_depth,
         )
         return labels, loss_mask, loss_mask.sum()
@@ -62,6 +64,11 @@ def _roll_mtp_labels_and_mask(
         loss_mask, shifts=-1, dims=-1, cp_group=cp_group, packed_seq_params=packed_seq_params
     )
     return labels, loss_mask, num_tokens
+
+
+@lru_cache(maxsize=None)
+def _log_mtp_ce_backend(backend: str, chunked: bool) -> None:
+    logger.info("MTP cross entropy executed: backend=%s, chunked=%s", backend, chunked)
 
 
 @torch._dynamo.disable
@@ -77,6 +84,7 @@ def _chunked_head_ce(
     tp_group=None,
     loss_mask=None,
     selected_rows=None,
+    ce_backend: str = "native",
 ):
     """Per-depth head+CE in sequence chunks -> per-token loss [b, s].
 
@@ -99,6 +107,45 @@ def _chunked_head_ce(
     head_forward = type(output_layer).forward  # bypass _passthrough (instance-level)
     apply_logit_scaling = scale_logits_fn is not None
     collect_acceptance = _COMPUTE_MTP_ACCEPTANCE_COUNTS is not None and loss_mask is not None
+
+    def projected_loss(logits, labels, mask):
+        if apply_logit_scaling:
+            logits = scale_logits_fn(logits)
+        counts = None
+        if collect_acceptance:
+            counts = _COMPUTE_MTP_ACCEPTANCE_COUNTS(
+                logits, labels, mask, output_layer, runtime_gather_output, tp_group
+            )
+        if ce_backend == "native":
+            head_config = getattr(output_layer, "config", None)
+            if (
+                getattr(head_config, "cross_entropy_loss_fusion", False)
+                and head_config.cross_entropy_fusion_impl == "te"
+            ):
+                from megatron.core.tensor_parallel import vocab_parallel_cross_entropy
+
+                loss = vocab_parallel_cross_entropy(logits, labels.T.contiguous(), tp_group=tp_group).T.contiguous()
+            else:
+                loss = compute_language_model_loss(labels, logits)
+        else:
+            # An unsupported fused linear head already produced logits; use TE for the CE.
+            group = tp_group
+            if group is None:
+                group = parallel_state.get_tensor_model_parallel_group()
+            gathered = (
+                getattr(output_layer, "gather_output", False)
+                if runtime_gather_output is None
+                else runtime_gather_output
+            )
+            loss = te_cross_entropy(logits, labels.T, None if gathered else group).T.contiguous()
+            _log_mtp_ce_backend("te", chunk_size is not None)
+        return loss, counts
+
+    if chunk_size is None:
+        # Preserve the original module call and its pre-hooks for dense MTP.
+        logits, _ = output_layer(mtp_hidden, weight=output_weight, runtime_gather_output=runtime_gather_output)
+        loss, counts = projected_loss(logits, mtp_labels, loss_mask)
+        return (loss, *counts) if counts is not None else (loss, None, None)
 
     sp_enabled = bool(getattr(output_layer, "sequence_parallel", False))
     with torch._dynamo.config.patch(disable=True):
@@ -149,15 +196,13 @@ def _chunked_head_ce(
                 hidden = mtp_hidden[rows]
                 labels = mtp_labels[:, rows]
 
-                def acceptance(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
-                    if not collect_acceptance:
-                        return None
-                    return _COMPUTE_MTP_ACCEPTANCE_COUNTS(
-                        logits, labels, loss_mask[:, rows], output_layer, runtime_gather_output, tp_group
-                    )
-
+                mask = loss_mask[:, rows] if collect_acceptance else None
                 weight = output_weight if output_weight is not None else output_layer.weight
-                if not apply_logit_scaling and supported(output_layer, hidden, weight, runtime_gather_output):
+                if (
+                    ce_backend == "fused_linear_ce"
+                    and not apply_logit_scaling
+                    and supported(output_layer, hidden, weight, runtime_gather_output)
+                ):
                     loss, logits = linear_cross_entropy(
                         hidden,
                         weight,
@@ -167,22 +212,23 @@ def _chunked_head_ce(
                         return_logits=collect_acceptance,
                     )
                     loss = loss.T.contiguous()
-                    counts = acceptance(logits.view(*hidden.shape[:2], -1)) if collect_acceptance else None
+                    counts = None
+                    if collect_acceptance:
+                        counts = _COMPUTE_MTP_ACCEPTANCE_COUNTS(
+                            logits.view(*hidden.shape[:2], -1),
+                            labels,
+                            mask,
+                            output_layer,
+                            runtime_gather_output,
+                            tp_group,
+                        )
+                    _log_mtp_ce_backend("fused_linear_ce", True)
                     return loss, counts
 
                 logits, _ = head_forward(
                     output_layer, hidden, weight=output_weight, runtime_gather_output=runtime_gather_output
                 )
-                if apply_logit_scaling:
-                    logits = scale_logits_fn(logits)
-                if ce_implementation("MTP") == "te":
-                    # TE overwrites logits, so read the predictions before computing the loss.
-                    counts = acceptance(logits)
-                    group = tp_group if tp_group is not None else parallel_state.get_tensor_model_parallel_group()
-                    return te_cross_entropy(logits, labels.T, group).T.contiguous(), counts
-
-                loss = compute_language_model_loss(labels, logits)
-                return loss, acceptance(logits)
+                return projected_loss(logits, labels, mask)
 
             for start in range(0, seq_len, chunk_size):
                 loss, counts = loss_for_chunk(slice(start, start + chunk_size))
@@ -246,44 +292,40 @@ def _save_mtp_loss_to_tracker(
     )
 
 
-def _resolve_chunk_size() -> int:
-    """MTP head chunk size = --sft-logits-chunk-size (default 1024)."""
+def _training_args():
     try:
         from megatron.training.global_vars import get_args
 
-        args = get_args()
-    except Exception:
-        args = None
-    cs = int(getattr(args, "sft_logits_chunk_size", 1024) or 1024) if args is not None else 1024
-    return cs if cs > 0 else 1024
+        return get_args()
+    except (AssertionError, ImportError):
+        # The patched MCore entry point is also used outside a Relax training job.
+        return None
+
+
+def _resolve_chunk_size() -> int | None:
+    """Leave the dense head intact unless the SFT logits memory option is
+    enabled."""
+    args = _training_args()
+    if args is not None and not getattr(args, "sft_chunked_logits", False):
+        return None
+    size = int(getattr(args, "sft_logits_chunk_size", 1024) or 1024)
+    return size if size > 0 else 1024
 
 
 def _chunked_mtp_enabled() -> bool:
-    """Gate: chunk MTP heads only for the MTP + sft-chunked-logits SFT run.
+    """Entry hook in MCore. Relax selects the CE backend for dense and chunked
+    MTP.
 
-    MUST match the mtp_output_layer_calls==0 gate in relax/backends/megatron/
-    model.py (single source of truth for the _passthrough accounting).
+    MCore keeps its specialized linear-fusion preset before invoking our
+    implementation.
     """
-    try:
-        from megatron.training.global_vars import get_args
-
-        args = get_args()
-    except Exception:
-        return False
-    if args is None:
-        return False
-    return bool(getattr(args, "enable_mtp_training", False)) and bool(getattr(args, "sft_chunked_logits", False))
+    return bool(getattr(_training_args(), "enable_mtp_training", False))
 
 
 def _main_update_token_normalization_enabled() -> bool:
     """Opt in to the AutoModel SFT MTP denominator for precision alignment."""
-    try:
-        from megatron.training.global_vars import get_args
-
-        args = get_args()
-    except (ImportError, AssertionError):
-        return False
-    mode = getattr(args, "mtp_loss_normalization", None) if args is not None else None
+    args = _training_args()
+    mode = getattr(args, "mtp_loss_normalization", None)
     if mode is None:
         return False
     if mode != "main_update_tokens":
@@ -320,14 +362,11 @@ def process_mtp_loss(
     metric_avg_group=None,
     main_hidden_states=None,
 ):
-    """Compute the chunked native-CE path selected by MCore's static entry
-    point.
-
-    The caller retains the native implementation for gate-off and fused-linear
-    CE.
-    """
+    """Compute auxiliary losses and acceptance with the configured Relax CE
+    backend."""
+    args = _training_args()
+    ce_backend = getattr(args, "cross_entropy_backend", "native")
     main_update_tokens = _main_update_token_normalization_enabled()
-    # ---- chunked native path ----
     hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
     hidden_states = hidden_states_list[0] if main_hidden_states is None else main_hidden_states
 
@@ -381,7 +420,8 @@ def process_mtp_loss(
     # Keep the runtime layer mask for loss weighting and acceptance counts.
     selected_rows_by_depth = None
     if (
-        Envs.RELAX_SFT_SELECTIVE_LOGITS
+        chunk_size is not None
+        and getattr(args, "sft_selective_logits", False)
         and not derived_labels_from_input_ids
         and is_training
         and labels.ndim == 2
@@ -424,6 +464,7 @@ def process_mtp_loss(
             packed_seq_params=packed_seq_params,
             sequence_roll_context=sequence_roll_context,
             roll_depth=mtp_layer_number + int(derived_labels_from_input_ids),
+            label_field="input_ids" if derived_labels_from_input_ids else "labels",
         )
 
         layer_loss_mask = loss_mask
@@ -444,7 +485,7 @@ def process_mtp_loss(
             num_tokens = layer_loss_mask.sum()
 
         selected_rows = selected_rows_by_depth[mtp_layer_number] if selected_rows_by_depth is not None else None
-        if selected_rows is not None and Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
+        if selected_rows is not None and getattr(args, "sft_selective_multimodal_logits", False):
             kept = torch.zeros_like(layer_loss_mask, dtype=torch.bool).index_fill_(1, selected_rows, True)
             torch._assert_async(((layer_loss_mask == 0) | kept).all(), "Selective MTP logits omit supervised rows")
 
@@ -461,6 +502,7 @@ def process_mtp_loss(
             tp_group=tp_group,
             loss_mask=layer_loss_mask if collect_acceptance else None,
             selected_rows=selected_rows,
+            ce_backend=ce_backend,
         )
 
         # ---- identical to upstream from here (operates on [b, s], no vocab dim) ----

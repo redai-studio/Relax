@@ -53,7 +53,6 @@ def test_mtp_acceptance_uses_logits_before_te_ce_overwrites_them(monkeypatch):
     def acceptance(logits, labels, mask, *_args):
         return ((logits.argmax(dim=-1).T == labels) & mask.bool()).sum(), mask.bool().sum()
 
-    monkeypatch.setenv("RELAX_MTP_CE_IMPL", "te")
     monkeypatch.setattr(fused_ce, "_te_ce", lambda: in_place_ce)
     monkeypatch.setattr(patch, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", acceptance)
     loss, correct, total = patch._chunked_head_ce(
@@ -68,6 +67,7 @@ def test_mtp_acceptance_uses_logits_before_te_ce_overwrites_them(monkeypatch):
         tp_group=SimpleNamespace(size=lambda: 1),
         loss_mask=mask,
         selected_rows=rows,
+        ce_backend="te",
     )
     assert correct == total == 3
     expected = ce(labels, reference_logits)
@@ -119,6 +119,7 @@ def test_fused_mtp_preserves_selective_mask_gradients_and_acceptance(monkeypatch
         3,
         loss_mask=mask,
         selected_rows=rows,
+        ce_backend="fused_linear_ce",
     )
     expected_logits = F.linear(hidden, head.weight)
     expected = ce(labels, expected_logits)
@@ -234,7 +235,7 @@ def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     # Model the pinned image's acceptance API even when running on older MCore.
     monkeypatch.setattr(patch, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", lambda *_args: None)
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "0" if fallback == "disabled" else "1")
+    monkeypatch.setattr(patch, "_training_args", lambda: SimpleNamespace(sft_selective_logits=fallback != "disabled"))
     monkeypatch.setattr(patch, "_chunked_mtp_enabled", lambda: True)
     monkeypatch.setattr(patch, "_main_update_token_normalization_enabled", lambda: False)
     monkeypatch.setattr(patch, "_resolve_chunk_size", lambda: 3)
@@ -359,7 +360,7 @@ def test_teacher_mask_multi_depth_loss_gradients_and_acceptance(monkeypatch, all
     head = Head()
     outputs = []
     for enabled in (False, True):
-        monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", str(int(enabled)))
+        monkeypatch.setattr(patch, "_training_args", lambda: SimpleNamespace(sft_selective_logits=enabled))
         scaled.clear()
         tracked.clear()
         head.rows.clear()

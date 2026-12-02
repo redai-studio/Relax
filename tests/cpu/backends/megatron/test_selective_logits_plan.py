@@ -63,13 +63,13 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
     from relax.backends.megatron.selective_logits import prepare_selective_logits_from_cpu_masks
     from relax.utils.data import stream_dataloader
 
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", "1" if case == "vl_with_images" else "0")
     args = Namespace(
         loss_type="sft",
         task_type="causal_lm",
         qkv_format="thd",
         sft_chunked_logits=True,
+        sft_selective_logits=True,
+        sft_selective_multimodal_logits=case == "vl_with_images",
         enable_mtp_training=True,
         mtp_num_layers=2,
         allgather_cp=allgather_cp,

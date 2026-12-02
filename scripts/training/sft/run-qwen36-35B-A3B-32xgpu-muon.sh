@@ -97,10 +97,7 @@ def build_environment() -> dict[str, str]:
             "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED": "0",
             "NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM": "0",
             "NVTE_CUTEDSL_FUSED_GROUPED_MLP": "0",
-            "RELAX_SFT_SELECTIVE_LOGITS": "1",
             "RELAX_DISABLE_VISION_BRANCH_SYNC": "0",
-            "RELAX_LOGPROB_CE_IMPL": "native",
-            "RELAX_MTP_CE_IMPL": "native",
             "RELAX_LOGPROB_FAST_PATH": "0",
             "OMP_NUM_THREADS": "24",
             "MKL_NUM_THREADS": "24",
@@ -200,6 +197,7 @@ SFT_ARGS=(
     --sft-prefetch-chunk-size 128
     --sft-prefetch-num-workers 96
     --sft-tq-timeout-minutes 60
+    --cross-entropy-backend native
     --sft-chunked-logits
     --sft-logits-chunk-size 1024
     --eval-size 0.01

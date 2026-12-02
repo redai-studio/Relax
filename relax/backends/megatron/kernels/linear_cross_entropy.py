@@ -49,7 +49,7 @@ from relax.utils.logging_utils import get_logger
 
 _KERNEL_IMPORT_ERROR: ImportError | None = None
 
-# This module is loaded only when RELAX_SFT_FUSED_LINEAR_CE is enabled. Stream
+# This module is loaded only for the fused linear CE backend. Stream
 # creation and compilation remain deferred until the first kernel invocation.
 try:
     import cuda.bindings.driver as cuda
