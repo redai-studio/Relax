@@ -807,6 +807,7 @@ def test_raw_provider_uses_supplied_config_and_process_groups(monkeypatch, expli
 @pytest.mark.parametrize(
     "name,value",
     [
+        ("deterministic_mode", True),
         ("moe_hybridep_pad_variable_tokens", True),
         ("moe_megakernel_backend", "mok"),
         ("moe_megakernel_backend_config", {"shared_expert_mode": "native", "fwd_num_comm_sms": 40}),
@@ -814,7 +815,7 @@ def test_raw_provider_uses_supplied_config_and_process_groups(monkeypatch, expli
         ("gdn_conv_pad_alignment", 8192),
     ],
 )
-def test_bridge_forwards_blackwell_runtime_configuration(monkeypatch, name, value):
+def test_bridge_forwards_runtime_configuration(monkeypatch, name, value):
     provider = _FakeProvider()
     setattr(provider, name, None)
     module, provider = _load_model_provider(monkeypatch, provider)

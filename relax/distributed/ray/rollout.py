@@ -532,6 +532,9 @@ class EngineGroup:
         engine_args._fsdp_turbo_policy_engine = self.is_policy_engine
         RolloutRayActor = ray.remote(_resolve_rollout_engine_class(self.args))
 
+        deterministic_inference = self.sglang_overrides.get(
+            "enable_deterministic_inference", getattr(self.args, "sglang_enable_deterministic_inference", False)
+        )
         rollout_engines = []
         for i in slots if slots is not None else range(len(self.all_engines)):
             if self.all_engines[i] is not None:
@@ -576,7 +579,9 @@ class EngineGroup:
                     # so setting them re-enables the check. Set ENABLE=false directly.
                     "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "false",
                     "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
-                    "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
+                    "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": (
+                        "false" if deterministic_inference else "true"
+                    ),
                     "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
                     "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
                     "SLIME_ENABLE_PROFILING": "true",
