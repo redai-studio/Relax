@@ -148,6 +148,8 @@ def _find_lm_output_layer(model: torch.nn.Module) -> torch.nn.Module | None:
 
 
 def _native_mtp_output_calls(args: Namespace, model: torch.nn.Module) -> int:
+    from relax.models.common.chunked_mtp_loss import should_chunk_mtp_loss
+
     if not getattr(args, "enable_mtp_training", False):
         return 0
     owner = _find_lm_output_layer_owner(model)
@@ -165,14 +167,8 @@ def _native_mtp_output_calls(args: Namespace, model: torch.nn.Module) -> int:
         return 0
     if getattr(config, "mtp_loss_type", "ce") == "e2e_tv":
         return depth + 1  # The native TV loss also projects the teacher.
-    if args.sft_chunked_logits:
-        from megatron.core.models.hybrid.hybrid_model import HybridModel
-
-        # Core keeps the native head when Hybrid supplies a separate main
-        # hidden tensor, or when CE is fused into the linear projection.
-        fused_linear = config.cross_entropy_loss_fusion and config.cross_entropy_fusion_impl == "linear"
-        if not isinstance(owner, HybridModel) and not fused_linear:
-            return 0
+    if should_chunk_mtp_loss(config, args=args):
+        return 0
     return depth
 
 
