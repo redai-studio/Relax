@@ -554,3 +554,18 @@ def test_sequence_workload_rejects_invalid_moe_topk():
     config.text_config.num_experts_per_tok = config.text_config.num_experts + 1
     with pytest.raises(ValueError, match="num_experts_per_tok"):
         SequenceFlopsEstimator.from_config(config)
+@pytest.mark.parametrize("nested", [False, True])
+def test_heterogeneous_fallback_does_not_read_global_dimensions(nested):
+    class HeterogeneousConfig:
+        model_type = "custom_heterogeneous_text"
+        per_layer_config = {"full_attention": {}, "sliding_attention": {}}
+
+        @property
+        def num_attention_heads(self):
+            raise ValueError("Attention heads must be read per layer")
+
+    config = HeterogeneousConfig()
+    if nested:
+        config = types.SimpleNamespace(model_type="custom_heterogeneous", text_config=config)
+    estimated, _ = FlopsCounter(config).estimate([128, 256], delta_time=1.0)
+    assert math.isnan(estimated)

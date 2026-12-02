@@ -1,7 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
+import sys
 import threading
+from copy import copy
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +22,19 @@ if not hasattr(transfer_queue, "StreamingTokenBudgetSampler"):
 
 controller = load_controller_with_stubbed_dependencies("_test_controller_s3_model_cleanup_controller")
 ROLES = controller.ROLES
+
+
+def controller_shell():
+    instance = controller.Controller.__new__(controller.Controller)
+    instance._model_cache_node_ids = set()
+    instance._inference_recovery = None
+    instance._terminal_eval_error = None
+    instance._restart_lock = threading.Lock()
+    instance._training_wait_done = threading.Event()
+    instance._metrics_service_enabled = False
+    instance._startup_abort_event = threading.Event()
+    instance._startup_services = []
+    return instance
 
 
 def test_train_start_config_attaches_remote_model_config_without_mutating_args(monkeypatch):
@@ -81,7 +98,7 @@ class _FakeCleanupTask:
 def test_controller_s3_cleanup_runs_once_on_each_alive_node(monkeypatch):
     monkeypatch.setenv("RELAX_S3_MODEL_CLEANUP_TASK_TIMEOUT_S", "17.5")
     config = SimpleNamespace(model_source=SimpleNamespace(uri="s3://bucket/model/"), disable_s3_model_cleanup=False)
-    instance = controller.Controller.__new__(controller.Controller)
+    instance = controller_shell()
     instance.config = config
     instance.serve_dict = {}
     cleanup_task = _FakeCleanupTask()
@@ -179,7 +196,7 @@ def test_controller_s3_cleanup_requires_model_source():
 def test_controller_s3_cleanup_timeout_cancels_pending_tasks(monkeypatch):
     monkeypatch.setenv("RELAX_S3_MODEL_CLEANUP_CANCEL_TIMEOUT_S", "2.5")
     config = SimpleNamespace(model_source=SimpleNamespace(uri="s3://bucket/model/"), disable_s3_model_cleanup=False)
-    instance = controller.Controller.__new__(controller.Controller)
+    instance = controller_shell()
     instance.config = config
     instance.serve_dict = {}
     cleanup_task = _FakeCleanupTask()
@@ -211,7 +228,7 @@ def test_controller_s3_cleanup_timeout_cancels_pending_tasks(monkeypatch):
 
 def test_controller_s3_cleanup_timeout_raises_when_cancel_remains_pending(monkeypatch):
     config = SimpleNamespace(model_source=SimpleNamespace(uri="s3://bucket/model/"), disable_s3_model_cleanup=False)
-    instance = controller.Controller.__new__(controller.Controller)
+    instance = controller_shell()
     instance.config = config
     instance.serve_dict = {}
     cleanup_task = _FakeCleanupTask()
@@ -232,7 +249,7 @@ def test_controller_s3_cleanup_timeout_raises_when_cancel_remains_pending(monkey
 def test_controller_s3_cleanup_rejects_non_positive_task_timeout(monkeypatch, value):
     monkeypatch.setenv("RELAX_S3_MODEL_CLEANUP_TASK_TIMEOUT_S", value)
     config = SimpleNamespace(model_source=SimpleNamespace(uri="s3://bucket/model/"), disable_s3_model_cleanup=False)
-    instance = controller.Controller.__new__(controller.Controller)
+    instance = controller_shell()
     instance.config = config
     instance.serve_dict = {}
     cleanup_task = _FakeCleanupTask()
@@ -246,7 +263,7 @@ def test_controller_s3_cleanup_rejects_non_positive_task_timeout(monkeypatch, va
 
 def test_controller_s3_cleanup_disable_skips_node_discovery(monkeypatch):
     config = SimpleNamespace(model_source=SimpleNamespace(), disable_s3_model_cleanup=True)
-    instance = controller.Controller.__new__(controller.Controller)
+    instance = controller_shell()
     instance.config = config
     monkeypatch.setattr(controller.ray, "nodes", lambda: (_ for _ in ()).throw(AssertionError("must not run")))
 
@@ -258,7 +275,7 @@ def test_controller_local_model_source_skips_node_discovery(monkeypatch):
         model_source=SimpleNamespace(uri="/models/local"),
         disable_s3_model_cleanup=False,
     )
-    instance = controller.Controller.__new__(controller.Controller)
+    instance = controller_shell()
     instance.config = config
     monkeypatch.setattr(controller.ray, "nodes", lambda: (_ for _ in ()).throw(AssertionError("must not run")))
 
@@ -304,7 +321,7 @@ def test_controller_prepares_then_deploys_service(monkeypatch):
         def deploy(self):
             events.append(("deploy", self.pgs))
 
-    instance = controller.Controller.__new__(controller.Controller)
+    instance = controller_shell()
     instance.config = SimpleNamespace()
     instance.runtime_env = None
     instance._health_manager = SimpleNamespace(status=object())
@@ -327,7 +344,7 @@ def test_controller_prepares_then_deploys_service(monkeypatch):
 
 
 def test_controller_service_phase_preserves_fully_async_concurrency():
-    instance = controller.Controller.__new__(controller.Controller)
+    instance = controller_shell()
     instance.config = SimpleNamespace(fully_async=True)
     barrier = threading.Barrier(2)
 
@@ -358,7 +375,7 @@ def test_controller_uses_staged_startup_only_for_s3(model_source, expected):
 
 
 def test_controller_local_model_uses_constructor_immediate_deploy(monkeypatch):
-    instance = controller.Controller.__new__(controller.Controller)
+    instance = controller_shell()
     instance.config = SimpleNamespace(model_source=SimpleNamespace(uri="/models/qwen"))
     instance.serve_dict = {}
     service = object()
@@ -382,7 +399,7 @@ def test_controller_local_model_uses_constructor_immediate_deploy(monkeypatch):
 
 
 def test_controller_s3_model_allocates_prefetches_then_deploys(monkeypatch):
-    instance = controller.Controller.__new__(controller.Controller)
+    instance = controller_shell()
     instance.config = SimpleNamespace(model_source=SimpleNamespace(uri="s3://bucket/qwen"))
     instance.serve_dict = {}
     prepared = SimpleNamespace(pgs=("pg", [0], [0]))
@@ -430,13 +447,15 @@ def test_controller_s3_cleanup_runs_after_initial_sync_before_service_run(monkey
         async def set_rollout_manager(self, _manager):
             events.append("set_rollout_manager")
 
-        def update_weights_fully_async(self):
+        def update_weights_fully_async(self, *, rollout_only, recovery_token=None):
+            assert not rollout_only
+
             async def update():
                 events.append("update_weights")
 
             return update()
 
-        def recv_weight_fully_async(self):
+        def recv_weight_fully_async(self, recovery_token=None):
             async def receive():
                 events.append(f"receive_{self.role.value}")
 
@@ -452,7 +471,7 @@ def test_controller_s3_cleanup_runs_after_initial_sync_before_service_run(monkey
             events.append(f"run_{self.role.value}")
             return None
 
-    instance = controller.Controller.__new__(controller.Controller)
+    instance = controller_shell()
     instance.config = SimpleNamespace(
         debug_train_only=False,
         debug_rollout_only=False,
@@ -482,3 +501,207 @@ def test_controller_s3_cleanup_runs_after_initial_sync_before_service_run(monkey
 
 async def _async_noop():
     return None
+
+
+@pytest.mark.parametrize("use_agentic_rollout", [False, True])
+def test_controller_startup_preserves_tokenizer_caches(monkeypatch, tmp_path, use_agentic_rollout):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
+    from relax.utils import s3_model_loader
+    from relax.utils.data.processing_utils import load_tokenizer
+    from relax.utils.model_source import ModelSource
+
+    # Keep real cache publication, cleanup and tokenizer loading. Only the S3
+    # transport and Ray scheduling/service boundaries are replaced.
+    source = tmp_path / "source"
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]")),
+        unk_token="[UNK]",
+    )
+    tokenizer.save_pretrained(source)
+    (source / "config.json").write_text('{"model_type": "bert"}')
+    objects = {f"model/{path.name}": path.read_bytes() for path in source.iterdir()}
+    client = SimpleNamespace(
+        get_paginator=lambda _name: SimpleNamespace(
+            paginate=lambda **_kwargs: [{"Contents": [{"Key": k, "Size": len(v)} for k, v in objects.items()]}]
+        ),
+        head_object=lambda **kwargs: {"ContentLength": len(objects[kwargs["Key"]])},
+        get_object=lambda **kwargs: {
+            "Body": SimpleNamespace(iter_chunks=lambda **_kwargs: [objects[kwargs["Key"]]], close=lambda: None)
+        },
+    )
+    monkeypatch.setattr(s3_model_loader, "_make_s3_client", lambda **_kwargs: client)
+    cache_root = tmp_path / "shm"
+    cache_root.mkdir()
+    stale = cache_root / "relax_model_0123456789abcdef"
+    stale.mkdir()
+    (stale / "abandoned.part").write_bytes(b"old job")
+
+    config = SimpleNamespace(
+        model_source=ModelSource(uri="s3://bucket/model/"),
+        hf_checkpoint="s3://bucket/model/",
+        s3_model_shm_root=str(cache_root),
+        s3_model_download_workers=1,
+        advantage_estimator="grpo",
+        loss_type="policy_loss",
+        use_agentic_rollout=use_agentic_rollout,
+        debug_train_only=False,
+        debug_rollout_only=True,
+        colocate=False,
+        fully_async=False,
+        hybrid=False,
+        resource={ROLES.rollout: (1, 0)},
+        data_source_path="test.data_source",
+        num_rollout=2,
+    )
+    agentic_paths = []
+
+    def create_data_source(args, _cls):
+        # Resume a shard reader before a later data-source download could hide
+        # an intervening deletion by republishing the same cache path.
+        for path in agentic_paths:
+            assert load_tokenizer(path, local_files_only=True).encode("hello") == [1]
+        return s3_model_loader.prepare_model_maybe_update_args(copy(args), completeness="metadata").path
+
+    def deploy_agentic(*, config, runtime_env):
+        agentic_paths.append(create_data_source(config, None))
+
+    class Task:
+        def __init__(self, func):
+            self.func = func
+
+        def options(self, **_kwargs):
+            return self
+
+        def remote(self, *args):
+            return partial(self.func, *args)
+
+    class Service:
+        def __init__(self, _cls, *, data_source, **_kwargs):
+            self.pgs = None
+            self.path = data_source
+
+        def deploy(self):
+            # Resume the asynchronous data-source constructor after resource
+            # allocation/prefetch. A late stale cleanup deletes this path.
+            self.tokens = load_tokenizer(self.path, local_files_only=True).encode("hello")
+
+    monkeypatch.setattr(controller.ray, "remote", lambda **_kwargs: Task)
+    monkeypatch.setattr(controller.ray, "get", lambda refs: [ref() for ref in refs])
+    monkeypatch.setattr(
+        controller.ray, "nodes", lambda: [{"Alive": True, "NodeID": "a" * 56, "Resources": {"GPU": 1}}]
+    )
+    monkeypatch.setattr(controller.device_utils, "get_ray_accelerator_name", lambda: "GPU")
+    monkeypatch.setattr(controller, "Service", Service)
+    monkeypatch.setattr(
+        controller,
+        "HealthManager",
+        lambda **_kwargs: SimpleNamespace(status=None, mark_healthy=lambda _role: None),
+    )
+    monkeypatch.setattr(controller.Controller, "_initialize_data_system", lambda self: None)
+    monkeypatch.setattr(controller, "create_dcs_deployment", lambda **_kwargs: (None, "test-coordinator"))
+    monkeypatch.setattr(controller, "deploy_agentic_chat_api_services", deploy_agentic)
+    monkeypatch.setitem(
+        sys.modules,
+        "relax.core.registry",
+        SimpleNamespace(resolve_algorithm=lambda _config: {ROLES.rollout: object}),
+    )
+    monkeypatch.setattr(controller, "maybe_start_managed_opd_teacher", lambda *_args, **_kwargs: (None, None))
+    monkeypatch.setattr(controller, "load_function", lambda _path: object)
+    monkeypatch.setattr(controller, "create_data_source_actor", create_data_source)
+    monkeypatch.setattr(controller.relax_utils, "report_train_start", lambda _config: None)
+    monkeypatch.setattr(controller, "_build_train_start_config", lambda args: args)
+    monkeypatch.setattr(controller.Controller, "_cleanup_aborted_service", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(controller.Controller, "_validate_gpu_resources", lambda *_args: None)
+
+    instance = controller.Controller(config)
+
+    service = instance.serve_dict[ROLES.rollout]
+    assert service.tokens == [1]
+    assert Path(service.path, "tokenizer.json").is_file()
+    assert not stale.exists()
+    assert len(agentic_paths) == int(use_agentic_rollout)
+    for path in agentic_paths:
+        assert load_tokenizer(path, local_files_only=True).encode("hello") == [1]
+
+
+@pytest.mark.parametrize("outcome", ["success", "pending", ROLES.actor, ROLES.actor_fwd])
+def test_recovery_initial_sync_observes_results_before_cleanup_and_training(monkeypatch, outcome):
+    events = []
+    roles = (ROLES.actor, ROLES.actor_fwd)
+    started, release = asyncio.Event(), asyncio.Event()
+    if outcome != "pending":
+        release.set()
+
+    async def submit(role, recovery_token=None, rollout_only=False):
+        events.append(("submit", role))
+
+        async def result():
+            assert all(("submit", peer) in events for peer in roles)
+            events.append(("result", role))
+            if all(("result", peer) in events for peer in roles):
+                started.set()
+            if outcome == role:
+                raise ValueError(f"initial-sync-{role.value}")
+            await release.wait()
+
+        await asyncio.sleep(0)
+        return await result()
+
+    def begin_sync(*, maintenance):
+        assert maintenance is True
+        events.append("begin")
+        return True
+
+    async def get_step():
+        return 0
+
+    async def drive(coro):
+        task = asyncio.create_task(coro)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert events[:3] == ["begin", *(("submit", role) for role in roles)]
+        assert events.count("begin") == 1
+        if outcome == "pending":
+            assert not task.done()
+            assert "end" not in events and "cleanup" not in events
+            assert not any(("run", role) in events for role in roles)
+            release.set()
+        return await task
+
+    instance = controller_shell()
+    instance.config = SimpleNamespace(debug_train_only=False, debug_rollout_only=False, fully_async=True, hybrid=False)
+    instance._inference_recovery = SimpleNamespace(
+        begin_sync=SimpleNamespace(remote=begin_sync),
+        end_sync=SimpleNamespace(remote=lambda: events.append("end")),
+    )
+    instance.serve_dict = {
+        role: SimpleNamespace(
+            role=role,
+            update_weights_fully_async=partial(submit, role),
+            recv_weight_fully_async=partial(submit, role),
+            get_step=get_step,
+            set_step=lambda _step: _async_noop(),
+            run=partial(events.append, ("run", role)),
+        )
+        for role in roles
+    }
+    instance._teacher_manager = None
+    instance._pending_task_refs, instance._pending_task_refs_lock = [], threading.Lock()
+    instance._restarting = False
+    monkeypatch.setattr(instance, "_cleanup_s3_model_weights_after_init", lambda: events.append("cleanup"))
+    monkeypatch.setattr(instance, "_report_error_to_metrics_service", lambda _error: None)
+    monkeypatch.setattr(controller, "set_managed_opd_teacher_on_actor_service", lambda *_args: _async_noop())
+    monkeypatch.setattr(controller.ray, "get", lambda value: value)
+    monkeypatch.setattr(controller, "run", lambda coro: asyncio.run(drive(coro)))
+
+    if outcome in roles:
+        with pytest.raises(ValueError, match=f"initial-sync-{outcome.value}"):
+            instance.training_loop()
+        assert "end" not in events and "cleanup" not in events
+        assert not any(("run", role) in events for role in roles)
+    else:
+        instance.training_loop()
+        assert events.index("end") < events.index("cleanup")
+        assert all(events.index("cleanup") < events.index(("run", role)) for role in roles)

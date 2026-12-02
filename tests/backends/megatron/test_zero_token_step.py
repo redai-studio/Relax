@@ -197,6 +197,10 @@ def _make_args() -> SimpleNamespace:
         micro_batch_size=1,
         decoder_seq_length=512,
         attention_backend="flash",
+        task_type="causal_lm",
+        loss_type="policy_loss",
+        advantage_estimator=None,
+        mtp_only_training=False,
     )
 
 
@@ -219,8 +223,8 @@ def test_train_one_step_preserves_logical_batch_and_capture(
 
     args = _make_args()
     args.calculate_per_token_loss = calculate_per_token_loss
-    args.task_type = "causal_lm"
-    args.loss_type = "rm" if reward_model else "policy_loss"
+    if reward_model:
+        args.loss_type = "rm"
     calls = {"optimizer": 0, "scheduler": [], "capture_begin": 0, "capture_end": 0, "critic_update_successful": []}
     token_count = 0.0 if zero_tokens else 4.0
     numerator = 0.0 if zero_tokens else 12.0
@@ -247,8 +251,9 @@ def test_train_one_step_preserves_logical_batch_and_capture(
         step=lambda: calls.__setitem__("optimizer", calls["optimizer"] + 1) or (True, 1.0, 0),
         zero_grad=lambda: None,
         param_groups=[],
+        mtp_only_training=False,
     )
-    scheduler = SimpleNamespace(step=lambda increment: calls["scheduler"].append(increment))
+    scheduler = SimpleNamespace(step=lambda increment: calls["scheduler"].append(increment), mtp_only_training=False)
     optimizer_observations = []
     monkeypatch.setattr(train_hooks, "record_optimizer_result", optimizer_observations.append)
     monkeypatch.setattr(model_module, "get_args", lambda: args)
@@ -293,7 +298,7 @@ def test_train_one_step_preserves_logical_batch_and_capture(
         rollout_id=0,
         step_id=3,
         data_iterator=[[]],
-        model=[SimpleNamespace(zero_grad_buffer=lambda: None)],
+        model=[SimpleNamespace(zero_grad_buffer=lambda: None, mtp_only_training=False)],
         optimizer=optimizer,
         opt_param_scheduler=scheduler,
         num_microbatches=1,
@@ -328,6 +333,7 @@ def test_train_one_step_preserves_logical_batch_and_capture(
 def _make_opd_policy_args(clip: str, per_token: bool, use_tis: bool = False) -> SimpleNamespace:
     return SimpleNamespace(
         loss_type="policy_loss",
+        task_type="causal_lm",
         advantage_estimator="grpo",
         calculate_per_token_loss=per_token,
         qkv_format="thd",
@@ -352,6 +358,7 @@ def _make_opd_policy_args(clip: str, per_token: bool, use_tis: bool = False) -> 
         opd_log_prob_top_k=0,
         opd_per_token_clip=0.5 if clip == "per_token" else None,
         opd_is_clip=1.0 if clip == "is" else None,
+        mtp_only_training=False,
     )
 
 

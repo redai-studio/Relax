@@ -56,6 +56,7 @@ def _stub_policy_forward(monkeypatch, log_probs):
 def _args(*, calculate_per_token_loss):
     return SimpleNamespace(
         loss_type="policy_loss",
+        task_type="causal_lm",
         advantage_estimator="m2po",
         calculate_per_token_loss=calculate_per_token_loss,
         qkv_format="thd",
@@ -73,6 +74,7 @@ def _args(*, calculate_per_token_loss):
         m2po_kl2_budget=0.01,
         m2po_miniclip_low=0.3,
         m2po_miniclip_high=0.5,
+        mtp_only_training=False,
     )
 
 

@@ -170,7 +170,7 @@ GENRM_ARGS=(
    --genrm-model-path ${MODEL_DIR}/Qwen3.5-397B-A17B-FP8/
    --genrm-num-gpus 16
    --genrm-num-gpus-per-engine 8
-   --genrm-engine-config '{"context_length": 10240, "mem_fraction_static": 0.85, "dp_size": 8, "ep_size": 8, "enable_dp_attention": true, "moe_dense_tp_size": 1, "enable_dp_lm_head": true, "disable_cuda_graph": true, "server_concurrency": 1024, "watchdog_timeout": 3600}'
+   --genrm-engine-config '{"context_length": 10240, "mem_fraction_static": 0.90, "mm_feature_transport": "cpu", "dp_size": 8, "ep_size": 8, "enable_dp_attention": true, "moe_dense_tp_size": 1, "enable_dp_lm_head": true, "disable_cuda_graph": true, "server_concurrency": 1024, "watchdog_timeout": 3600}'
    --genrm-sampling-config '{"temperature": 0.1, "top_p": 1.0, "top_k": -1, "max_response_len": 32, "chat_template_kwargs": {"enable_thinking": false}}'
 )
 

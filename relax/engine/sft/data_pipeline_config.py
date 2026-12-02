@@ -5,12 +5,13 @@
 from argparse import Namespace
 
 from relax.engine.sft.image_preprocessing_config import configure_image_preprocessing
-from relax.engine.sft.runtime import is_offline_mode, is_sft_mode
+from relax.engine.sft.runtime import is_embedding_task, is_offline_mode, is_sft_mode
+from relax.models.qwen3_5.recipe import enabled as qwen35_recipe_enabled
 from relax.utils.data.wholepack_policy import enabled as wholepack_enabled
 
 
 def configure_sft_data_pipeline(args: Namespace) -> None:
-    is_sft = is_sft_mode(args) or getattr(args, "loss_type", None) in ("sft_loss", "sft-loss")
+    is_sft = is_sft_mode(args) or args.loss_type in ("sft_loss", "sft-loss")
     if is_sft or is_offline_mode(args):
         args.per_rank_fetch = args.train_backend == "megatron"
         lookahead = args.per_rank_fetch and args.max_staleness >= 1
@@ -20,16 +21,21 @@ def configure_sft_data_pipeline(args: Namespace) -> None:
             is_sft
             # Wholepack owns the packing plan and requires raw prefetched batches.
             and not wholepack_enabled(args)
+            # The optimized recipe consumes raw batches even without wholepack.
+            and not qwen35_recipe_enabled(args)
             and lookahead
-            and "image" not in (getattr(args, "multimodal_keys", None) or {})
+            # Embedding pairs are packed by their task-specific forward path;
+            # the generic prepacker cannot concatenate anchor/positive dicts.
+            and not is_embedding_task(args)
+            and "image" not in (args.multimodal_keys or {})
             and args.distributed_backend == "nccl"
             and args.qkv_format == "thd"
             and args.pipeline_model_parallel_size == 1
             and args.context_parallel_size == 1
             and (getattr(args, "virtual_pipeline_model_parallel_size", None) or 1) == 1
             and not getattr(args, "dynamic_context_parallel", False)
-            and not getattr(args, "use_routing_replay", False)
-            and not getattr(args, "use_rollout_routing_replay", False)
+            and not args.use_routing_replay
+            and not args.use_rollout_routing_replay
             and not getattr(args, "use_rollout_indexer_replay", False)
         )
         args.sft_train_data_prefetch = lookahead and not args.sft_async_prepack

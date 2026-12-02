@@ -430,12 +430,14 @@ before = bindings()
 assert not any(name.startswith(prefix) for name in sys.modules)
 from relax.backends.megatron import model_provider
 for precision in (None, 'e4m3'):
-    provider = SimpleNamespace(fp8=None, fp8_recipe='delayed', provide=lambda **kw: None)
+    provider = SimpleNamespace(fp8=None, fp8_recipe='delayed', provide=lambda **kw: None,
+        activation_func=torch.nn.functional.gelu, gated_linear_unit=False,
+        glu_linear_offset=0.0, use_te_activation_func=False)
     provider.finalize = lambda: setattr(provider, 'finalized', True)
     bridge = SimpleNamespace(to_megatron_provider=lambda **kw: provider)
     args = SimpleNamespace(custom_model_provider_path=None, megatron_to_hf_mode='bridge',
-        hf_checkpoint='unused', fp16=False, bf16=True, fp8=precision,
-        fp8_recipe='blockwise' if precision else 'delayed')
+        hf_checkpoint='unused', fp16=False, bf16=True, fp8=precision, vision_dp_when_tp=False,
+        bias_swiglu_fusion=True, fp8_recipe='blockwise' if precision else 'delayed')
     with patch.object(AutoBridge, 'from_hf_pretrained', return_value=bridge), \
          patch.object(model_provider, '_dump_provider_config'):
         selected = model_provider.get_model_provider_func(args)
