@@ -102,9 +102,9 @@ sysctl -w user.max_user_namespaces=65536
 
 `config.yaml` 的 `claude_code.max_context_tokens` 设为 131072，脚本读取该值并统一设置训练 sequence length、rollout 和 SGLang context length。默认每轮 64 个 prompt group、每组 8 个 session，共 512 个逻辑训练样本；SC 拒绝零方差组（全成功或全失败），由现有流水线继续补采，直到凑齐 64 个有效组、512 个逻辑 Session；被拒绝的组不占训练批次名额。混合奖励组只减组内均值，不除以标准差。
 
-默认 `AGENTIC_RUNTIME_GROUPS=144`、`AGENTIC_PREPARE_GROUPS=16`、`AGENTIC_CONCURRENCY=160`。Runtime 只计算已放行且尚未完成的组，Prepare、Reward 和完成缓冲不计入 144 组目标。组完成或受控失败后补位；每个训练 batch 仍收集 64 个完整组、512 个逻辑 Session，未完成组和 FIFO 完成缓冲交给后续 batch。
+默认 `AGENTIC_RUNTIME_GROUPS=128`、`AGENTIC_PREPARE_GROUPS=8`、`AGENTIC_CONCURRENCY=136`。Runtime 只计算已放行且尚未完成的组，Prepare、Reward 和完成缓冲不计入 128 组目标。组完成或受控失败后补位；每个训练 batch 仍收集 64 个完整组、512 个逻辑 Session，未完成组和 FIFO 完成缓冲交给后续 batch。
 
-Runtime、Reward、完成缓冲和在途交付共同使用有界输出预算，默认最多持有 `144 + 64 = 208` 个尚未交付的组；驻留上限仍为 160。普通 batch 边界在 TQ 和 staleness 条件允许时保持生成开启；权重更新、`max_staleness=2`、下游背压和最终收尾仍会限制补位或暂停。最后一个 batch 和 final backfill 只补足训练欠账。未设置 `--agentic-runtime-groups` 的其他 recipe 保持原调度行为。
+Runtime、Reward、完成缓冲和在途交付共同使用有界输出预算，默认最多持有 `128 + 64 = 192` 个尚未交付的组；驻留上限仍为 136。普通 batch 边界在 TQ 和 staleness 条件允许时保持生成开启；权重更新、`max_staleness=2`、下游背压和最终收尾仍会限制补位或暂停。最后一个 batch 和 final backfill 只补足训练欠账。未设置 `--agentic-runtime-groups` 的其他 recipe 保持原调度行为。
 
 `agentic/scheduler/` 指标分别记录 Runtime、Prepare、Reward、完成缓冲、TQ 在途组及驻留上限；`refill_blocked/` 区分权重更新、staleness、交付背压、完成缓冲压力和准备未就绪等原因。
 
@@ -163,11 +163,11 @@ Harbor agent。设为 0 可关闭物理池并使用原入口；逻辑 Group 窗�
 共享同一节点池，Prepare 中已启动的 trial 也占物理槽位；排队时间计入 Runtime 现有的
 1800 秒首请求期限。
 
-以下显式配置与 8P8D 脚本默认值相同，Runtime 为 144 组、Prepare 为 16 组：
+以下显式配置与 8P8D 脚本默认值相同，Runtime 为 128 组、Prepare 为 8 组：
 
 ```bash
 HARBOR_SESSION_CAPACITY_PER_NODE=56 \
-AGENTIC_RUNTIME_GROUPS=144 AGENTIC_PREPARE_GROUPS=16 AGENTIC_CONCURRENCY=160 \
+AGENTIC_RUNTIME_GROUPS=128 AGENTIC_PREPARE_GROUPS=8 AGENTIC_CONCURRENCY=136 \
 bash scripts/entrypoint/ray-job.sh \
   examples/claude_code_harbor/scripts/run-qwen38-flash-next-192xgpu-8p8d-async-muon-sc.sh
 ```
