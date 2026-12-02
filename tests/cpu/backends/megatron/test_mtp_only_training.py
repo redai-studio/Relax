@@ -78,6 +78,7 @@ def test_mtp_only_freeze_exposes_only_mtp_parameters(arguments_module, monkeypat
     model = _MtpOnlyModel()
     args = Namespace(
         mtp_only_training=True,
+        task_type="causal_lm",
         loss_type="sft",
         only_train_params_name_list=None,
         freeze_params_name_list=None,
@@ -104,7 +105,9 @@ def test_mtp_only_trainable_validation_accepts_frozen_backbone():
     model = _MtpOnlyModel()
     freeze_model_params(
         model,
-        Namespace(only_train_params_name_list=[r"(^|\.)mtp(\.|$)"], freeze_params_name_list=None),
+        Namespace(
+            task_type="causal_lm", only_train_params_name_list=[r"(^|\.)mtp(\.|$)"], freeze_params_name_list=None
+        ),
     )
 
     validate_mtp_only_trainable_params(Namespace(mtp_only_training=True), [model])

@@ -864,55 +864,6 @@ def _patch_scatter_dtype_cast():
         dist.scatter = original_scatter
 
 
-def _sync_fsdp_model_weights_to_main_weights(model) -> None:
-    """Refresh Megatron-FSDP fp32 main weights from the (just-loaded) model
-    weights.
-
-    Megatron-FSDP populates its high-precision main-weight buffer from the model
-    weights only when the FSDP buffers are constructed, and does not implement a
-    model->main copy: ``optimizer.reload_model_params()`` raises NotImplementedError
-    ("Megatron-FSDP does not implement a model-to-main parameter update"), and
-    upstream Megatron-Bridge guards that call with ``not use_megatron_fsdp``.
-
-    In Relax's flow the HF checkpoint is loaded into the model *compute* weights
-    after the FSDP buffers (and optimizer) already exist, so the fp32 main weights
-    the optimizer actually trains on would otherwise keep their init values.
-    Mirror ``ParamAndGradBuffer.copy_main_weights_to_model_weights()`` in reverse.
-    """
-    from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import (
-        is_blockwise_float8tensor,
-        is_float8tensor,
-    )
-    from megatron.core.utils import to_local_if_dtensor
-
-    for model_chunk in model:
-        buffer = getattr(model_chunk, "param_and_grad_buffer", None)
-        if buffer is None:
-            raise RuntimeError("Megatron-FSDP model chunk has no param_and_grad_buffer; cannot sync main weights")
-        for pg in buffer.parameter_groups:
-            mbuf = pg.main_weight_buffer
-            wbuf = pg.model_weight_buffer
-            if mbuf is None:
-                continue
-            for param in pg.params:
-                if is_float8tensor(param) or is_blockwise_float8tensor(param):
-                    raise NotImplementedError(
-                        "Relax does not yet support Megatron-FSDP model->main weight sync for FP8 params"
-                    )
-                item_id = mbuf.param_idx[param]
-                if wbuf is not None and (wbuf.is_data_distributed or mbuf.is_data_distributed):
-                    model_param = wbuf.get_item(item_id, only_shard=True)
-                    main_weight = mbuf.get_item(item_id, only_shard=True)
-                elif wbuf is not None:
-                    model_param = wbuf.get_item(item_id)
-                    main_weight = mbuf.get_item(item_id)
-                else:
-                    model_param = to_local_if_dtensor(param)
-                    main_weight = mbuf.get_item(item_id)
-                if main_weight.numel() > 0:
-                    main_weight.data.copy_(model_param.view(main_weight.shape))
-
-
 def _select_hf_load_source(args: Namespace, load_path: str | None) -> str:
     """Choose an HF source after Megatron resume has been ruled out."""
     # Prefer ref_load (if it's an HF dir) over hf_checkpoint on fallback. INT4 QAT
@@ -970,9 +921,6 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
             update_task_head_master_weights(ddp_model, original_weights)
             optimizer.reload_model_params(state_dict=original_weights)
             bridge.unquantized_state_dict = None
-        elif getattr(args, "use_megatron_fsdp", False):
-            # Megatron-FSDP has no model->main copy in the optimizer; sync manually.
-            _sync_fsdp_model_weights_to_main_weights(ddp_model)
         else:
             optimizer.reload_model_params()
 
