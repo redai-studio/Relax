@@ -3171,10 +3171,11 @@ class MegatronTrainRayActor(TrainRayActor):
     def update_weights(self) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
+        from .weight_update.utils import run_rank0_rpc_calls, run_with_distributed_error_check
+
         self._flush_resident_sft_parameters()
         retain_actor_weights = getattr(self, "_actor_weights_pending_sync", False)
         if retain_actor_weights:
-            from .weight_update.utils import run_rank0_rpc_calls, run_with_distributed_error_check
 
             def prepare_actor_weights_for_sync():
                 if self._active_model_tag != "actor" or set(self.weights_backuper.backup_tags) != {"actor"}:
@@ -3268,8 +3269,6 @@ class MegatronTrainRayActor(TrainRayActor):
         if not retain_actor_weights and isinstance(self.weight_updater, UpdateWeightFromTensor):
             initial = self._restore_initial_shard_source()
             if initial is not None:
-                from .weight_update.utils import run_with_distributed_error_check
-
                 weights, backup_done = initial
                 retain_actor_weights = True
 
