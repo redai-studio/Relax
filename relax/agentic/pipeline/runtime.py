@@ -798,16 +798,19 @@ class SGLangBackendAdapter:
     async def get_default_weight_version(self) -> str | None:
         """Current engine-side default weight version, probed on one worker.
 
-        Serves the completion snapshot for Sessions that generated without a
-        managed LoRA runtime (colocate/hybrid and traditional DCS): those
-        Sessions saw the engines' weights, so the engines' default version at
-        probe time is the release in force. The value is only as good as the
-        engine label — colocate/hybrid stamp it from the weight updater on
-        every publish (the ci_test parity check asserts engine == updater),
-        and the traditional DCS adapter mode stamps the published ordinal on
-        the engines only after each adapter publish; engines never stamped
-        per publish keep labeling generation with the first base sync, and a
-        snapshot taken there inherits that staleness.
+        Serves a separate late observation next to the completion boundary for
+        Sessions that generated without a managed LoRA runtime (colocate/hybrid
+        and traditional DCS): the completion boundary itself comes from the
+        release the Session's last backend attempt already reported, while this
+        probe reads what the engines serve at finalize time. The two can differ
+        by exactly the publications that landed after generation finished, which
+        is why the probe must never be folded into the wait metric. Its value is
+        only as good as the engine label — colocate/hybrid stamp it from the
+        weight updater on every publish (the ci_test parity check asserts engine
+        == updater), and the traditional DCS adapter mode stamps the published
+        ordinal on the engines only after each adapter publish; engines never
+        stamped per publish keep labeling generation with the first base sync,
+        and a snapshot taken there inherits that staleness.
 
         One discovered worker, one GET, no retries: this is a bypass
         observability probe, not a consistency read, so workers are not

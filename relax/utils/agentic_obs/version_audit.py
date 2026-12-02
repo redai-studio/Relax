@@ -146,6 +146,7 @@ def compute_sample_stats(
     effective_ranges: list[tuple[int, int]] | None = None,
     ordinals: VersionOrdinals | None = None,
     completion_weight_version: str | None = None,
+    engine_default_weight_version: str | None = None,
 ) -> dict[str, Any]:
     """Per-sample staleness stats over that sample's weight version spans.
 
@@ -161,6 +162,14 @@ def compute_sample_stats(
     ``post_generation_lag`` is the wait after generation completed rather than
     an upper bound derived from the newest segment; when it is missing that lag
     is ``None``.
+
+    ``engine_default_weight_version`` is the separate late observation the
+    finalizer probes after the completion boundary (managed runtime status or
+    one engine's default version). It is kept as its own
+    ``engine_default_lag`` column, never as the wait: the probe runs after the
+    boundary, so releases that landed in between would otherwise disappear
+    from the wait. Absent (``None``) when observability was off or the probe
+    failed or timed out.
 
     ``ordinals`` converts raw publication ids to consecutive-success ordinals,
     so a ``capacity_skipped`` hole is not counted as a release. Without a
@@ -232,9 +241,16 @@ def compute_sample_stats(
         # force at that boundary rather than from the newest segment. Unknown
         # when the boundary was not captured - never silently replaced by
         # ``newest_segment_lag``, which counts releases that landed while the
-        # last tool call was still returning.
+        # last tool call was still returning, nor by the late engine probe
+        # below, which counts releases that landed after generation finished.
         completion = ordinals.ordinal(completion_weight_version)
         stats["post_generation_lag"] = current - completion if completion is not None else None
+        # The separately-probed engine default at finalize time: an
+        # approximation of the boundary when the exact one is unknown, kept
+        # apart because it also swallows every release that landed between
+        # completion and the probe.
+        engine_default = ordinals.ordinal(engine_default_weight_version)
+        stats["engine_default_lag"] = current - engine_default if engine_default is not None else None
         # Zero-effective known spans (fully masked out, or token_start ==
         # token_end) leave nothing to weight: undefined, reported as None
         # rather than a division crash.
@@ -249,6 +265,7 @@ def compute_sample_stats(
         stats["newest_lag"] = None
         stats["newest_segment_lag"] = None
         stats["post_generation_lag"] = None
+        stats["engine_default_lag"] = None
         # The numerator and its denominator travel with the lag so a run-level
         # mean can weight by tokens instead of by sample.
         stats["lag_token_sum"] = None
@@ -686,6 +703,25 @@ def _completion_version(trajectory: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _engine_default_version(trajectory: dict[str, Any]) -> str | None:
+    """Engine default version the finalizer probed after the boundary.
+
+    A separate late observation (managed runtime status, or one engine's
+    default version), not the completion boundary: the probe happens after
+    generation finished, so it also reflects releases that landed in between.
+    Absent when observability was off or the probe failed or timed out.
+    """
+
+    trace = trajectory.get("agentic_trace")
+    if not isinstance(trace, dict):
+        return None
+    events = trace.get("events")
+    if not isinstance(events, dict):
+        return None
+    value = events.get("engine_default_weight_version")
+    return value if isinstance(value, str) else None
+
+
 def _detail_row(
     trajectory: dict[str, Any], consumed: ConsumedSample, *, ordinals: VersionOrdinals | None = None
 ) -> dict[str, Any]:
@@ -704,6 +740,7 @@ def _detail_row(
         consumed.effective_ranges,
         ordinals,
         completion_weight_version=_completion_version(trajectory),
+        engine_default_weight_version=_engine_default_version(trajectory),
     )
     return {
         "sample_export_id": trajectory.get("sample_export_id"),

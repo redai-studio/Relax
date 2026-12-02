@@ -1502,6 +1502,10 @@ class _SessionRecord:
     observation: SessionObservation | None = None
     first_ir_ready: asyncio.Event = field(default_factory=asyncio.Event)
     replay: ReplayHoldings = field(default_factory=ReplayHoldings)
+    # Last confirmed release the Session itself observed while generating, in
+    # the order attempts landed (see ``_apply_generate_result``). None when the
+    # engine never reported one — an unreported boundary, not version "0".
+    last_seen_weight_version: Optional[str] = None
 
     @property
     def interrupted(self) -> bool:
@@ -3090,6 +3094,11 @@ class AgenticSessionShard:
                 )
             )
         ir.weight_version_attempt_count += 1
+        if weight_version is not None and session is not None:
+            # A confirmed release this Session itself observed while generating.
+            # Later attempts can overwrite earlier ones: the value must be the
+            # newest release seen at generation time, not the first.
+            session.last_seen_weight_version = str(weight_version)
         self._accumulate_request_meta(ir, meta_info=result.meta_info)
         if replay_manager.replay_data_manager.uses_references and replay_manager.rollout_kinds(self.args):
             if session is not None and session.group.rollout_mode == "train":
@@ -3312,7 +3321,7 @@ class AgenticSessionShard:
         finalize_arrive_at = time.time()
         outcome: _SessionResultPayload
         failure = None
-        completion_version = await self._completion_weight_version(session)
+        completion_version, engine_default_version = await self._completion_weight_version(session)
         async with session.lock:
             finalize_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
@@ -3325,6 +3334,12 @@ class AgenticSessionShard:
                     "finalize_lock_acquired_at": finalize_lock_acquired_at,
                     "finalize_start_at": time.time(),
                 }
+                if engine_default_version is not None:
+                    # Separate late observation, deliberately not the
+                    # completion boundary: the probe runs after the boundary,
+                    # so a publication landing in between must stay visible
+                    # here instead of being folded into the wait.
+                    finalize_events["engine_default_weight_version"] = engine_default_version
                 outcome = self._build_session_export_transport(
                     session=session,
                     reward=output.reward,
@@ -3350,30 +3365,31 @@ class AgenticSessionShard:
                 failure = ("export_failed", "infra", str(outcome))
         await self._finish_session(session, outcome, failure=failure)
 
-    async def _completion_weight_version(self, session: _SessionRecord) -> str | None:
+    async def _completion_weight_version(self, session: _SessionRecord) -> tuple[str | None, str | None]:
         """Release in force when this Session finished generating.
 
         Sampled before any export work so a publication landing during
         finalization is not attributed to the wait. Unknown (``None``) rather
-        than guessed when the runtime cannot report it: the audit then reports
-        the post-generation wait as unknown instead of inflating it.
+        than guessed when no confirmed release can be attributed to the
+        boundary: the audit then reports the post-generation wait as unknown
+        instead of inflating it.
 
+        The boundary comes from the Session's own generation records — the
+        confirmed release its last backend attempt reported (``None`` when the
+        engine never reported one). That value is comparable with the
+        publication records the audit diffs against, because generation itself
+        carried it: it is what the spans were labeled with, so a publication
+        landing after the last attempt can no longer masquerade as the
+        completion boundary.
+
+        The managed runtime and the late engine probe are kept only as a
+        separate ``engine_default_weight_version`` observation: both are read
+        at finalize time, after the boundary, so a publication landing between
+        completion and the read would otherwise be misattributed to the wait.
         The version only feeds trajectory auditing, so with observability off
-        the query would be a pure extra RPC: skip it. With observability on,
-        the wait stays bounded by ``_COMPLETION_VERSION_TIMEOUT_S`` — a queued
-        or slow status reply must not delay the normal export.
-
-        Managed LoRA Sessions read the runtime's default version (the ordinal
-        the publisher confirmed). Every other Session (colocate/hybrid and
-        traditional DCS) never had a runtime to ask, so with observability on
-        we probe one rollout worker's engine-side default version instead.
-        That probe reads the label the engines themselves stamp: colocate and
-        hybrid stamp the updater's version on every publish, and traditional
-        DCS stamps the published ordinal only after each adapter publish (the
-        A-lite convention) — runs predating that stamping keep the engines at
-        the first base-sync ordinal, so their completion snapshot is only as
-        fresh as that label. One worker, no fan-out: this is a bypass
-        observation, not a consistency read.
+        those queries would be pure extra RPCs: skip them. With observability
+        on, the reads stay bounded by ``_COMPLETION_VERSION_TIMEOUT_S`` — a
+        queued or slow reply must not delay the normal export.
         """
 
         # getattr, not attribute access: a half-constructed shard (no __init__,
@@ -3382,7 +3398,7 @@ class AgenticSessionShard:
         if not self._trajectory_recorder.enabled:
             # Observability off: no query at all — the recorder-disabled short
             # circuit precedes every other branch.
-            return None
+            return None, None
         if runtime is not None:
             try:
                 status = await asyncio.wait_for(runtime.status.remote(), timeout=_COMPLETION_VERSION_TIMEOUT_S)
@@ -3392,7 +3408,7 @@ class AgenticSessionShard:
                     _COMPLETION_VERSION_TIMEOUT_S,
                     session.session_id,
                 )
-                return None
+                return None, None
             except Exception as error:  # noqa: BLE001 - observability must not fail finalization
                 logger.warning(
                     "agentic_obs: completion weight version unavailable for session_id=%s: %s: %s",
@@ -3400,30 +3416,30 @@ class AgenticSessionShard:
                     type(error).__name__,
                     error,
                 )
-                return None
+                return None, None
             default = status.get("default_version") if isinstance(status, dict) else None
-            return None if default is None else str(default)
+            return session.last_seen_weight_version, None if default is None else str(default)
         try:
-            version = await asyncio.wait_for(
+            probed = await asyncio.wait_for(
                 self._generation_backend.get_default_weight_version(),
                 timeout=_COMPLETION_VERSION_TIMEOUT_S,
             )
         except asyncio.TimeoutError:
             logger.warning(
-                "agentic_obs: engine completion weight version timed out after %ss for session_id=%s",
+                "agentic_obs: engine default weight version timed out after %ss for session_id=%s",
                 _COMPLETION_VERSION_TIMEOUT_S,
                 session.session_id,
             )
-            return None
+            return session.last_seen_weight_version, None
         except Exception as error:  # noqa: BLE001 - observability must not fail finalization
             logger.warning(
-                "agentic_obs: engine completion weight version unavailable for session_id=%s: %s: %s",
+                "agentic_obs: engine default weight version unavailable for session_id=%s: %s: %s",
                 session.session_id,
                 type(error).__name__,
                 error,
             )
-            return None
-        return version
+            return session.last_seen_weight_version, None
+        return session.last_seen_weight_version, probed
 
     def _build_session_export_transport(
         self,

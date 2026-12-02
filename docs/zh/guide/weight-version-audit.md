@@ -54,7 +54,8 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 | token 加权滞后 `token_weighted_lag` | `Σ((current − v_i) × len_i) / Σ len_i`，仅已知版本的 span，`len_i` 为有效 token 数 |
 | run 级 token 加权均值 `token_weighted_lag_mean` | 把所有样本的分子与分母分别求和后再相除：`Σ lag_token_sum / Σ lag_token_count`，即整次运行按 token 加权，而不是对每个样本的加权值再取算术平均 |
 | 最新片段滞后 `newest_segment_lag` | 等于 `newest_lag`：**最新一个生成片段**到消费时的年龄 |
-| 等待滞后 `post_generation_lag` | `current − completion`，`completion` 是 Session 生成完成时记录的版本（`agentic_trace.events.generation_complete_weight_version`）；未采集到该边界时为 `null`。采集来源：managed LoRA 模式读 runtime status 的默认版本；普通路径（colocate/hybrid 与 DCS 传统模式）在观测开启时向一个 rollout worker 查询一次引擎默认版本（超限或失败时为 `null`，查询本身有 2s 上限）。注意引擎标签自身的口径边界：colocate/hybrid 每次发布都把 updater 版本打到引擎；DCS 传统 adapter 模式只在每次 adapter 发布成功后打戳，早于该打戳机制的 run 其引擎标签停留在首次底座同步序号，该字段随之失真 |
+| 等待滞后 `post_generation_lag` | `current − completion`，`completion` 是 Session 生成完成时**最后一次生成尝试已确认的发布**（`agentic_trace.events.generation_complete_weight_version`，与片段标签同源）；引擎从未上报时为 `null`。该取值发生在完成边界本身，与发布记录可比：终止之后才落地的发布不会混入等待 |
+| 引擎默认滞后 `engine_default_lag` | `current − engine_default`，`engine_default` 是 finalize 时另行探测的引擎默认版本（`agentic_trace.events.engine_default_weight_version`；managed LoRA 走 runtime status，普通路径向一个 rollout worker 查询一次，2s 上限，失败/超时为 `null`）。**独立近似指标，不是等待**：探测发生在完成边界之后，会把终止后才落地的发布一并吞掉。口径边界：colocate/hybrid 每次发布都把 updater 版本打到引擎；DCS 传统 adapter 模式只在每次 adapter 发布成功后打戳，早于该打戳机制的 run 其引擎标签停留在首次底座同步序号，该字段随之失真 |
 | 有效 token 数 `effective_token_count` | 所有 span 落在 loss mask 内的 token 数；无 mask 证据时为 `null`。汇总以 `mask_space: "training_input"` 标明口径 |
 | 缺失率（span 级） | 未知版本 span 数 / 总 span 数 |
 | 缺失率（token 加权） | 未知版本有效 token 数 / 有效 token 数 |
@@ -68,7 +69,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 - **缺失 mask 记为未知，而非按全长统计**：旧记录没有 `loss_mask` 时不参与任何 token 指标——`effective_token_count`、`token_weighted_lag`、`token_missing_rate` 均为 `null`，并在汇总的 `mask_missing_sample_count` 中计数。按 span 全长统计会把训练从未使用的 token 算进去，且缺失 mask 绝不能与全零 mask 混为一谈。
 - **无有效 token 的样本单列**：若某样本有 mask 但其中没有有效 token（全零 mask），其 `token_weighted_lag` 与 `token_missing_rate` 为 `null`，并计入汇总的 `zero_effective_sample_count`，不贡献 `lag_token_count`，因此也不影响 token 加权均值。
 - **读法**：生成期跨度大说明生成过程跨越了多次发布（如工具等待期间被多次 update_weights 超过）；`newest_segment_lag` 大说明样本在最后一段生成之后、被消费之前等待过久。
-- **两个等待口径刻意分列**：`newest_segment_lag` 从**最新片段**算起，会把最后一次工具调用返回期间落地的发布也算进去；`post_generation_lag` 从生成完成边界算起，才是真实等待。最后一段是 v3、返回期间发布 v4、训练在 v5 消费时，两者分别为 2 和 1。早于该字段的导出其 `post_generation_lag` 为 `null`——绝不用片段口径顶替。
+- **两个等待口径刻意分列**：`newest_segment_lag` 从**最新片段**算起，会把最后一次工具调用返回期间落地的发布也算进去；`post_generation_lag` 从生成完成边界算起，才是真实等待。最后一段是 v3、返回期间发布 v4、训练在 v5 消费时，两者分别为 2 和 1。早于该字段的导出其 `post_generation_lag` 为 `null`——绝不用片段口径或 `engine_default_lag` 顶替。
 - 明细行的 token 区间是 response 坐标，可直接与训练 loss mask 对照；`Sample.weight_version_spans` 使用同一坐标系。
 
 ### 示例

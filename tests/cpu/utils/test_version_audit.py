@@ -160,10 +160,46 @@ class TestPostGenerationLag:
         assert stats["newest_segment_lag"] == 2
         assert stats["post_generation_lag"] is None
 
+    def test_late_engine_probe_never_replaces_the_wait(self):
+        """A release landing after termination must not vanish from the wait.
+
+        The Session finished generating at v4; while the finalize-time probe
+        (worker discovery plus one GET) was in flight, v5 was published, so
+        the probe answers 5. Treating the probe as the boundary would report
+        the wait as 0 when consumption at v5 actually crossed one post-
+        termination release: the true wait is 1, and the probe value lives in
+        its own column.
+        """
+
+        stats = compute_sample_stats(
+            [_span("4", 0, 2)],
+            consumed_weight_version="5",
+            effective_ranges=_full_mask(2),
+            completion_weight_version="4",
+            engine_default_weight_version="5",
+        )
+        assert stats["post_generation_lag"] == 1  # 5 - 4: the boundary the Session saw
+        assert stats["engine_default_lag"] == 0  # 5 - 5: the late approximation
+
+    def test_engine_default_approximates_when_the_boundary_is_unknown(self):
+        # The engine never reported a version to the Session itself: the wait
+        # stays unknown rather than being rescued by the late probe, which
+        # remains visible as its own approximation.
+        stats = compute_sample_stats(
+            [_span("4", 0, 2)],
+            consumed_weight_version="5",
+            effective_ranges=_full_mask(2),
+            engine_default_weight_version="4",
+        )
+        assert stats["post_generation_lag"] is None
+        assert stats["engine_default_lag"] == 1
+
     def test_cli_reads_the_completion_version_from_the_trajectory(self, tmp_path, capsys):
         root = tmp_path / "run-1"
         row = json.loads(json.dumps(TRAJECTORY_ROW))
-        row["agentic_trace"] = {"events": {"generation_complete_weight_version": "4"}}
+        row["agentic_trace"] = {
+            "events": {"generation_complete_weight_version": "4", "engine_default_weight_version": "5"}
+        }
         _write_jsonl(root / "trajectories" / "shard_00.jsonl", [row])
         _write_jsonl(
             root / "train" / "step_00000003_dp_000.jsonl",
@@ -173,9 +209,10 @@ class TestPostGenerationLag:
 
         main([str(root), "--jsonl"])
         (detail,) = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-        # Spans are v1 and v3, consumed at 7, completed at v4.
+        # Spans are v1 and v3, consumed at 7, completed at v4, probe read 5.
         assert detail["newest_segment_lag"] == 4  # 7 - 3
         assert detail["post_generation_lag"] == 3  # 7 - 4
+        assert detail["engine_default_lag"] == 2  # 7 - 5: the late observation
 
 
 class TestVersionOrdinals:
