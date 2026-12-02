@@ -202,8 +202,12 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
 def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch, failure):
     from types import SimpleNamespace
 
+    import torch
+
     events = []
     engine = Mock()
+    data_acks = ("first_ack", "second_ack")
+    pending_acks = iter(data_acks)
 
     def record(method, success=True):
         events.append(method)
@@ -215,34 +219,34 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
         "restore" if kw["restore_weights_before_load"] else "repack",
         kw["restore_weights_before_load"] or failure != "repack",
     )
-    engine.update_weights_from_tensor.remote.side_effect = lambda **kw: record("fence", failure != "fence")
+
+    def receive(**kwargs):
+        if kwargs["load_format"] == module.NATIVE_SYNC_FENCE_LOADER:
+            return record("fence", failure != "fence")
+        events.append("send")
+        return next(pending_acks)
+
+    engine.update_weights_from_tensor.remote.side_effect = receive
     updater = object.__new__(module.UpdateWeightFromTensor)
-    updater._route_experts = updater.lora_enabled = updater.lora_adapter_mode = False
+    updater._route_experts = updater.lora_enabled = updater.use_distribute = False
     updater.quantization_config = {"quant_method": "compressed-tensors"}
-    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1)
+    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, update_weight_buffer_size=16)
     updater.rollout_engines, updater.distributed_rollout_engines = [engine], []
     updater.weight_version = 0
     updater.weights_getter = Mock(side_effect=AssertionError("retained sync read CPU backup"))
-    updater._ipc_engine = None
-    updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=lambda *a, **kw: iter([[], []]))
-    data_ack = {"success": True}
+    updater._ipc_engine, updater._ipc_gather_src, updater._ipc_gather_group = engine, 0, object()
+    chunk = [("weight", torch.ones(1))]
+    updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=lambda *a, **kw: iter([chunk, chunk]))
 
-    def send(*args, **kwargs):
-        events.append("send")
-        return [data_ack], None
-
-    def get(refs):
-        if isinstance(refs, list) and any(ref is data_ack for ref in refs):
-            events.append("data_ack")
-        return refs
-
-    updater._send_hf_params = send
-    monkeypatch.setattr(module.ray, "get", get)
-    serialize = Mock(return_value="empty")
-    monkeypatch.setattr(module.MultiprocessingSerializer, "serialize", serialize)
+    monkeypatch.setattr(module.ray, "get", lambda refs: [record(ref) if ref in data_acks else ref for ref in refs])
+    monkeypatch.setattr(module, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(module.MultiprocessingSerializer, "serialize", Mock(return_value="empty"))
     monkeypatch.setattr(module, "get_gloo_group", lambda: None)
-    monkeypatch.setattr(module.dist, "get_rank", lambda *_: 0)
+    monkeypatch.setattr(module.dist, "get_rank", lambda group=None: 0)
     monkeypatch.setattr(module.dist, "get_world_size", lambda *_: 1)
+    monkeypatch.setattr(
+        module.dist, "gather_object", lambda value, object_gather_list, **kw: object_gather_list.__setitem__(0, value)
+    )
     monkeypatch.setattr(module.dist, "all_reduce", lambda *a, **kw: None)
     monkeypatch.setattr(module.dist, "barrier", lambda **kw: None)
     monkeypatch.setattr(module.dist, "all_gather_object", lambda out, value, **kw: out.__setitem__(0, value))
@@ -259,8 +263,7 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
         "begin_weight_update",
         "send",
         "send",
-        "data_ack",
-        "data_ack",
+        *data_acks,
         "fence",
     ]
     if failure != "fence":
@@ -268,8 +271,8 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
     if failure is None:
         expected.append("end_weight_update")
     assert events == expected
-    serialize.assert_called_once_with([], output_str=True)
-    engine.update_weights_from_tensor.remote.assert_called_once_with(
+    module.MultiprocessingSerializer.serialize.assert_called_with([], output_str=True)
+    engine.update_weights_from_tensor.remote.assert_called_with(
         serialized_named_tensors=["empty"], load_format=module.NATIVE_SYNC_FENCE_LOADER, flush_cache=False
     )
     engine.continue_generation.remote.assert_not_called()
