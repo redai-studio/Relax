@@ -222,6 +222,43 @@ def test_draft_weights_cpu_backup_follows_mtp_and_speculative_config(
     assert _enable_draft_weights_cpu_backup(args, overrides) is expected
 
 
+@pytest.mark.parametrize("kind", ["generic", "qwen38", "disabled", "reject_override"])
+def test_skipped_weights_survive_rollout_offload_configuration(monkeypatch, sglang_engine_module, kind):
+    module = sglang_engine_module
+    # Offload may be configured only in the training actor's environment.
+    monkeypatch.delenv("QWEN38_PLE_CPU_OFFLOAD", raising=False)
+    monkeypatch.setattr(
+        module, "ServerArgs", make_dataclass("ServerArgs", [("enable_weights_cpu_backup", bool, False)])
+    )
+    monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
+    args = SimpleNamespace(
+        rollout_num_gpus_per_engine=2,
+        num_gpus_per_node=8,
+        hf_checkpoint="/test/model",
+        seed=42,
+        offload_rollout=True,
+        sglang_pp_size=1,
+        sglang_dp_size=1,
+        sglang_ep_size=1,
+        use_rollout_routing_replay=False,
+        fp16=False,
+        weight_sync_skip_params=["ngram_embedding"] if kind in ("generic", "reject_override") else [],
+        qwen38_skip_frozen_ple_sync=kind == "qwen38",
+    )
+    overrides = {"enable_weights_cpu_backup": False} if kind == "reject_override" else None
+    if kind == "reject_override":
+        with pytest.raises(ValueError, match="requires enable_weights_cpu_backup"):
+            module._compute_server_args(
+                args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0, sglang_overrides=overrides
+            )
+    else:
+        result, checked = module._compute_server_args(
+            args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0
+        )
+        assert result.get("enable_weights_cpu_backup", False) is (kind != "disabled")
+        assert ("enable_weights_cpu_backup" in checked) is (kind != "disabled")
+
+
 @pytest.mark.parametrize("omni", [False, True])
 def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engine_module, omni):
     from relax.utils import misc

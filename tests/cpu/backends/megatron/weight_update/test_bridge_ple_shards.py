@@ -14,7 +14,10 @@ def ple_converter(monkeypatch, request):
     from megatron.bridge.models.conversion.param_mapping import mpu
     from megatron.bridge.models.qwen.qwen4_exp_bridge import PLENGramEmbeddingMapping
 
+    from relax.backends.megatron.weight_update import bridge_converter
     from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+
+    monkeypatch.setattr(bridge_converter.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
 
     owner, tp_rank = request.param
     tp_group = SimpleNamespace(size=lambda: 4, rank=lambda: tp_rank)

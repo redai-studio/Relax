@@ -2336,6 +2336,13 @@ def _compute_server_args(
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"
+    skip_weight_sync = bool(
+        getattr(args, "weight_sync_skip_params", None) or getattr(args, "qwen38_skip_frozen_ple_sync", False)
+    )
+    if args.offload_rollout and skip_weight_sync:
+        # Training-only env overrides are not visible here. Preserve weights
+        # whenever skipping is requested so they survive release/resume.
+        kwargs["enable_weights_cpu_backup"] = True
     external_engine_need_check_fields = [k for k in kwargs.keys() if k not in _EXTERNAL_ENGINE_SKIP_CHECK_FIELDS]
 
     server_arg_field_names = _server_arg_field_names()
@@ -2355,6 +2362,9 @@ def _compute_server_args(
                 logger.info(f"sglang_overrides: overriding {key}={kwargs[key]} -> {value} (rank={rank})")
             kwargs[key] = value
             unused_keys.discard(key)
+
+    if skip_weight_sync and kwargs.get("enable_memory_saver") and not kwargs.get("enable_weights_cpu_backup"):
+        raise ValueError("Weight-sync parameter skipping with rollout offload requires enable_weights_cpu_backup")
 
     # Use CUDA IPC only for engines confined to one node; multi-node engines
     # retain SGLang's auto policy, including CUDA VMM where supported. SGLang
