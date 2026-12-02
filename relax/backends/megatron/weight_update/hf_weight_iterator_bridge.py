@@ -418,16 +418,36 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 router.replicated_bytes,
             )
 
-    def get_hf_weight_chunks(self, megatron_local_weights, *, backup_done: torch.cuda.Event | None = None):
+    def get_non_expert_hf_weight_chunks(self, megatron_local_weights, *, skip_names: frozenset[str] = frozenset()):
+        """Export the weights which still use the native loader."""
+        yield from _chunk_with_mla_pairing(
+            self._iter_hf_params(megatron_local_weights, native_expert_export=False, skip_names=skip_names),
+            self.args.update_weight_buffer_size,
+        )
+
+    def iter_initial_hf_weights(self, megatron_local_weights):
+        """Read native ordinary shapes without materializing a send bucket."""
+        yield from self._iter_hf_params(megatron_local_weights, native_expert_export=False, serial_non_experts=True)
+
+    def get_hf_weight_chunks(
+        self,
+        megatron_local_weights,
+        *,
+        backup_done: torch.cuda.Event | None = None,
+        skip_names: frozenset[str] = frozenset(),
+    ):
         native_expert_export = self._bf16_expert_buckets is None and self._expert_router is None
         params = self._iter_hf_params(
-            megatron_local_weights, native_expert_export=native_expert_export, backup_done=backup_done
+            megatron_local_weights,
+            native_expert_export=native_expert_export,
+            backup_done=backup_done,
+            skip_names=skip_names,
         )
         chunk_size = self.args.update_weight_buffer_size
         if self._bf16_expert_buckets is not None:
             expert_chunks = self._iter_bf16_expert_chunks(megatron_local_weights)
             if self._packed_expert_sync:
-                yield from _chunk_with_mla_pairing(params, chunk_size)
+                yield from self.get_non_expert_hf_weight_chunks(megatron_local_weights, skip_names=skip_names)
                 # Packed projections are already split into native IPC chunks.
                 yield from expert_chunks
                 return
@@ -466,6 +486,8 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         *,
         native_expert_export=True,
         backup_done: torch.cuda.Event | None = None,
+        skip_names: frozenset[str] = frozenset(),
+        serial_non_experts: bool = False,
     ):
         """Yield individual (name, tensor) pairs for all params.
 
@@ -535,7 +557,15 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         trim_event = (
             backup_done if native_expert_export and (self._async_weight_gather or self.quantization_config) else None
         )
-        for bucket_infos in self._non_expert_buckets:
+        buckets = self._non_expert_buckets
+        if serial_non_experts:
+            buckets = ([info] for bucket in buckets for info in bucket)
+        for bucket_infos in buckets:
+            if skip_names:
+                # The plan selects PP-global names on every rank before export collectives.
+                bucket_infos = [info for info in bucket_infos if info.name not in skip_names]
+                if not bucket_infos:
+                    continue
             if trim_event is not None and any(_is_lm_head(info.name) for info in bucket_infos):
                 if torch.cuda.memory.get_allocator_backend() == "native" and trim_event.query():
                     torch.cuda.empty_cache()
@@ -554,7 +584,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             t_bcast_total += t_b1 - t_b0
 
             gathered_params = None
-            if self._async_weight_gather:
+            if self._async_weight_gather and not serial_non_experts:
                 t_g0 = time.monotonic()
                 gathered_params = iter(
                     all_gather_params_async(

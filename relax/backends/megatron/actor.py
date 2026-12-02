@@ -685,6 +685,8 @@ class MegatronTrainRayActor(TrainRayActor):
                         except (AttributeError, TypeError, ValueError) as error:
                             reason = f"Unsupported offloader capability: {error}"
                     self.weight_updater.actor_weight_retention_fallback_reason = reason
+                    if self.args.use_shard_p2p_weight_sync:
+                        self._collect_initial_shard_specs(reason, push_quant_config)
         elif not skip_weight_management:
             self.checkpoint_engine_client = self._create_checkpoint_engine_client(role)
         else:
@@ -3102,6 +3104,69 @@ class MegatronTrainRayActor(TrainRayActor):
         finally:
             destroy_process_groups()
 
+    def _live_weights_for_sync(self) -> dict[str, torch.Tensor]:
+        return dict(
+            named_params_and_buffers(
+                self.args, self.model, convert_to_global_name=False, include_persistent_buffers=True
+            )
+        )
+
+    def _collect_initial_shard_specs(self, fallback_reason: str | None, quantization_config) -> None:
+        from .weight_update.utils import run_with_distributed_error_check
+
+        group = get_gloo_group()
+        ready = torch.tensor(
+            [int(fallback_reason is None and self._per_step_rollout and not quantization_config)],
+            dtype=torch.int32,
+            device="cpu",
+        )
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
+        if ready.item():
+
+            def prepare_weights():
+                weights = self._live_weights_for_sync()
+                self._train_state_offloader.release_initial_gradients(weights)
+                return weights
+
+            weights = run_with_distributed_error_check(prepare_weights, group)
+            self.weight_updater.collect_initial_tp_specs(weights)
+
+    def _restore_initial_shard_source(self) -> tuple[dict[str, torch.Tensor], torch.cuda.Event] | None:
+        if not self.weight_updater.can_sync_initial_shards or Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK:
+            return None
+        from .weight_update.utils import run_with_distributed_error_check
+
+        group = get_gloo_group()
+        offloader = self._train_state_offloader
+
+        def prepare_inputs():
+            weights, snapshot = self._live_weights_for_sync(), self.weights_backuper.get("actor")
+            return weights, snapshot, offloader.initial_weight_sync_supported(weights, snapshot)
+
+        weights, snapshot, supported = run_with_distributed_error_check(prepare_inputs, group)
+        ready = torch.tensor([int(supported)], dtype=torch.int32, device="cpu")
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
+        if not ready.item():
+            return None
+
+        def restore():
+            event = offloader.begin_initial_weight_sync(weights, snapshot)
+            self.weights_backuper.mark_actor_backup_pending()
+            return event
+
+        try:
+            event = run_with_distributed_error_check(restore, group)
+        except Exception:
+            # Some ranks may have restored their source successfully, but no receiver has read it.
+            def rollback():
+                offloader.abort_initial_weight_sync()
+                self.weights_backuper.reuse_actor_cpu_backup(snapshot)
+
+            run_with_distributed_error_check(rollback, group)
+            raise
+        self._actor_weights_pending_sync = True
+        return weights, event
+
     @timer
     def update_weights(self) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
@@ -3114,11 +3179,7 @@ class MegatronTrainRayActor(TrainRayActor):
             def prepare_actor_weights_for_sync():
                 if self._active_model_tag != "actor" or set(self.weights_backuper.backup_tags) != {"actor"}:
                     raise RuntimeError("Source weight sync requires the live actor version")
-                weights = dict(
-                    named_params_and_buffers(
-                        self.args, self.model, convert_to_global_name=False, include_persistent_buffers=True
-                    )
-                )
+                weights = self._live_weights_for_sync()
                 # Finish optimizer/parameter-gather writes before the CPU backup
                 # and weight sender read the same GPU parameters.
                 device_module.synchronize()
@@ -3203,6 +3264,14 @@ class MegatronTrainRayActor(TrainRayActor):
             dist.barrier(group=get_gloo_group())
             if dist.get_rank() == 0:
                 ray.get(self.rollout_manager.clear_num_new_engines.remote())
+
+        if not retain_actor_weights and isinstance(self.weight_updater, UpdateWeightFromTensor):
+            initial = self._restore_initial_shard_source()
+            if initial is not None:
+                from .weight_update.utils import run_with_distributed_error_check
+
+                weights, backup_done = initial
+                retain_actor_weights = True
 
         with self._train_state_offloader.disable_during_update():
             print_memory("before update_weights")

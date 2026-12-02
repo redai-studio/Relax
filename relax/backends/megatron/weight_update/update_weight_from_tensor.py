@@ -14,11 +14,17 @@ from ray import ObjectRef
 from ray.actor import ActorHandle
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
-from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
+from relax.backends.sglang.weight_loader import (
+    EXPERT_IPC_LOADER,
+    EXPERT_SLICE_LOADER,
+    NATIVE_SYNC_FENCE_LOADER,
+    TP_IPC_LOADER,
+)
 from relax.utils import device as device_utils
 from relax.utils import megatron_bridge_utils
 from relax.utils.device import make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     LORA_ADAPTER_NAME,
@@ -84,7 +90,10 @@ class UpdateWeightFromTensor:
         self.weight_version = 0
         # requested: a consumer needs GPU weights kept until sync completes.
         # enabled: all Actor ranks and SGLang receivers passed the checks.
-        self.actor_weight_retention_requested = getattr(args, "use_direct_gpu_weight_sync", False)
+        self.shard_p2p_requested = getattr(args, "use_shard_p2p_weight_sync", False)
+        self.actor_weight_retention_requested = self.shard_p2p_requested or getattr(
+            args, "use_direct_gpu_weight_sync", False
+        )
         self.actor_weight_retention_enabled = False
         self.actor_weight_retention_fallback_reason = "Actor GPU weight retention has not been validated"
         self._ipc_allocator_version: int | None = None
@@ -129,6 +138,11 @@ class UpdateWeightFromTensor:
         )
 
         self._direct_expert_layout: DirectExpertLayout | None = None
+        self._expert_ipc_receiver_support = False
+        self._colocate_expert_ipc_enabled = False
+        self._colocate_tp_ipc_enabled = False
+        self._colocate_expert_ipc = None
+        self._initial_native_tp_specs = None
 
         self._ipc_gather_group = None
         self._ipc_placement = None
@@ -136,6 +150,29 @@ class UpdateWeightFromTensor:
         self._ipc_engine = None
         self._model_update_groups = None
         self.distributed_rollout_engines: list[ActorHandle] = []
+
+    @torch.no_grad()
+    def collect_initial_tp_specs(self, weights: Mapping[str, torch.Tensor]) -> None:
+        from .tp_shard_source import observe_native_specs
+
+        specs = {}
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            for weight in self._hf_weight_iterator.iter_initial_hf_weights(weights):
+                if specs is not None:
+                    try:
+                        observe_native_specs(specs, (weight,))
+                    except ValueError:
+                        # Even if the catalogue is unusable, consume all export collectives.
+                        specs = None
+                del weight
+        ready = torch.tensor([int(bool(specs))], dtype=torch.int32, device="cpu")
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=get_gloo_group())
+        if ready.item():
+            self._initial_native_tp_specs = specs
+
+    @property
+    def can_sync_initial_shards(self) -> bool:
+        return self.weight_version == 0 and self._colocate_tp_ipc_enabled and bool(self._initial_native_tp_specs)
 
     def prepare_for_recovery(
         self,
@@ -177,6 +214,9 @@ class UpdateWeightFromTensor:
         if getattr(self, "_auto_expert_routing", False):
             self._hf_weight_iterator.configure_expert_routing(None)
             self._route_experts = self._auto_expert_routing = False
+        expert_ipc = getattr(self, "_colocate_expert_ipc", None)
+        if expert_ipc is not None:
+            expert_ipc.invalidate_receivers(rollout_engines)
         if self._route_experts and (engine_gpu_counts is None or engine_gpu_offsets is None):
             raise ValueError("Expert routing requires explicit engine GPU counts and offsets")
 
@@ -196,7 +236,14 @@ class UpdateWeightFromTensor:
         node = ray.get_runtime_context().get_node_id()
         requested = self.actor_weight_retention_requested
         receiver_inputs = (
-            (engine_gpu_counts, engine_gpu_offsets, self.args.rollout_num_gpus_per_engine, self.quantization_config)
+            (
+                engine_gpu_counts,
+                engine_gpu_offsets,
+                self.args.rollout_num_gpus_per_engine,
+                self.quantization_config,
+                getattr(self.args, "use_direct_gpu_weight_sync", False),
+                getattr(self, "shard_p2p_requested", False),
+            )
             if requested
             else None
         )
@@ -313,6 +360,7 @@ class UpdateWeightFromTensor:
         self._configure_direct_experts(
             colocate_gpu_counts, receiver_layouts=receiver_layouts if self.actor_weight_retention_enabled else None
         )
+        self._configure_colocate_expert_ipc(gathered_actor_node_ids, receiver_layouts)
 
         # Create IPC Gloo gather groups (only on first call; partitioning is
         # fixed across reconnects).
@@ -367,6 +415,14 @@ class UpdateWeightFromTensor:
             )
             if ready:
                 groups = configure()
+                if (
+                    getattr(self, "shard_p2p_requested", False)
+                    and self.actor_weight_retention_enabled
+                    and mpu.get_expert_data_parallel_world_size() > 1
+                ):
+                    groups.append(mpu.get_expert_data_parallel_group())
+                if self.shard_p2p_requested and mpu.get_data_parallel_world_size(with_context_parallel=True) > 1:
+                    groups.append(mpu.get_data_parallel_group(with_context_parallel=True))
         except (AttributeError, RuntimeError, TypeError):
             ready = False
         agreed = torch.tensor([int(ready)], dtype=torch.int32, device="cpu")
@@ -379,7 +435,7 @@ class UpdateWeightFromTensor:
                 "Weight sync communicator plan: %s",
                 "full reload"
                 if self.process_groups_for_update is None
-                else f"retain {len(self.process_groups_for_update)} PP/EP/TP/ETP groups",
+                else f"retain {len(self.process_groups_for_update)} weight-sync groups",
             )
 
     def _configure_auto_expert_routing(self, gpu_counts: Sequence[int], gpu_offsets: Sequence[int]) -> None:
@@ -506,6 +562,104 @@ class UpdateWeightFromTensor:
     def update_weights(
         self, *, live_weights: dict[str, torch.Tensor] | None = None, backup_done: torch.cuda.Event | None = None
     ) -> None:
+        expert_ipc = None
+        if getattr(self, "shard_p2p_requested", False) and self.actor_weight_retention_enabled:
+            self._agree_expert_dispatch(live_weights is not None)
+            if live_weights is not None and (self._colocate_expert_ipc_enabled or self._colocate_tp_ipc_enabled):
+                if self._colocate_expert_ipc is None:
+                    from .shard_p2p_source import create_shard_p2p_synchronizer
+
+                    self._colocate_expert_ipc = create_shard_p2p_synchronizer(self)
+                expert_ipc = self._colocate_expert_ipc
+
+        if expert_ipc is None:
+            self._update_weights_native(live_weights=live_weights, backup_done=backup_done)
+            return
+
+        try:
+            self._update_weights_native(live_weights=live_weights, backup_done=backup_done, expert_ipc=expert_ipc)
+        except Exception:
+            expert_ipc.abort()
+            raise
+
+    def _configure_colocate_expert_ipc(self, actor_nodes: Sequence[str], receiver_layouts: list[dict] | None) -> None:
+        self._colocate_expert_ipc_enabled = False
+        self._colocate_tp_ipc_enabled = False
+        self._expert_ipc_receiver_support = False
+        if not getattr(self, "shard_p2p_requested", False):
+            return
+
+        self._expert_ipc_receiver_support = bool(receiver_layouts) and all(
+            {EXPERT_IPC_LOADER, TP_IPC_LOADER} <= set(receiver.get("custom_weight_loader") or [])
+            for receiver in receiver_layouts
+        )
+        local_receivers = (
+            self.actor_weight_retention_enabled
+            and self._expert_ipc_receiver_support
+            and bool(actor_nodes)
+            and all(actor_nodes)
+            and len(set(actor_nodes)) == 1
+        )
+        layout = self._direct_expert_layout
+        experts = (
+            local_receivers
+            and layout is not None
+            and (layout.ep_size, layout.moe_dp_size) == (1, 1)
+            and all(
+                getattr(self.args, name, None) == 1
+                for name in ("pipeline_model_parallel_size", "context_parallel_size", "expert_tensor_parallel_size")
+            )
+        )
+        group = get_gloo_group()
+        ordinary = (
+            local_receivers
+            and not (self.lora_enabled or self.quantization_config or self._route_experts or self.use_distribute)
+            and self.args.megatron_to_hf_mode == "bridge"
+            and self.args.rollout_num_gpus_per_engine * len(self.rollout_engines) == dist.get_world_size(group)
+            and all(receiver.get("ordinary_tp_protocol") == 1 for receiver in receiver_layouts)
+        )
+        decision = torch.tensor([int(experts), int(ordinary)], dtype=torch.int32, device="cpu")
+        dist.all_reduce(decision, op=dist.ReduceOp.MIN, group=group)
+        self._colocate_expert_ipc_enabled, self._colocate_tp_ipc_enabled = map(bool, decision.tolist())
+        if self._colocate_expert_ipc is not None:
+            source = self._colocate_expert_ipc.source
+            if (source.has_experts, source.has_ordinary) != (
+                self._colocate_expert_ipc_enabled,
+                self._colocate_tp_ipc_enabled,
+            ):
+                raise RuntimeError("Shard P2P receiver capabilities changed after activation")
+        if dist.get_rank(group) == 0:
+            logger.info(
+                "Colocate Shard P2P eligible: experts=%s, ordinary TP=%s",
+                self._colocate_expert_ipc_enabled,
+                self._colocate_tp_ipc_enabled,
+            )
+
+    def _agree_expert_dispatch(self, retained: bool) -> None:
+        helper = self._colocate_expert_ipc
+        state = (
+            retained,
+            self._colocate_expert_ipc_enabled,
+            self._colocate_tp_ipc_enabled,
+            helper is not None,
+            helper is None or helper.needs_seed,
+            self._initial_native_tp_specs is not None,
+            Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK,
+            helper is not None and helper.failed,
+        )
+        group = get_gloo_group()
+        states = [None] * dist.get_world_size(group)
+        dist.all_gather_object(states, state, group=group)
+        if any(item != state for item in states) or state[-1]:
+            raise RuntimeError(f"Expert dispatch disagreed or failed: {states}")
+
+    def _update_weights_native(
+        self,
+        *,
+        live_weights: dict[str, torch.Tensor] | None,
+        backup_done: torch.cuda.Event | None,
+        expert_ipc=None,
+    ) -> None:
         """version++, flush caches, process buckets with pipelining.
 
         Pipelining: overlap chunk N's IPC transfer with chunk N+1's HF
@@ -565,6 +719,22 @@ class UpdateWeightFromTensor:
         dist.barrier(group=get_gloo_group())
 
         megatron_local_weights = live_weights if retained else self.weights_getter()
+        cold_direct = expert_ipc is not None and expert_ipc.needs_seed
+        overlap_direct = (
+            expert_ipc is not None
+            and not cold_direct
+            and not expert_ipc.disabled
+            and self.args.pipeline_model_parallel_size == 1
+        )
+        ordinary = expert_ipc is not None and expert_ipc.source.has_ordinary
+        if cold_direct and ordinary:
+            expert_ipc._phase(expert_ipc.source.begin_native_seed)
+            specs, self._initial_native_tp_specs = self._initial_native_tp_specs, None
+            if specs and self.weight_version <= 2 and not Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK:
+                expert_ipc.source.ordinary.native_specs = specs
+                expert_ipc.prepare(megatron_local_weights, version=self.weight_version, audit_native=False)
+                cold_direct = False
+        native_seed = cold_direct and (ordinary or Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK)
 
         if self.lora_enabled and self.lora_merge_mode:
             renamed = {strip_param_name_prefix(k): v for k, v in megatron_local_weights.items()}
@@ -598,16 +768,36 @@ class UpdateWeightFromTensor:
         current_refs: list[ObjectRef] = []
         long_lived_tensors = None
         try:
+            if overlap_direct:
+                expert_ipc.start(megatron_local_weights, version=self.weight_version)
             with export_ctx:
-                hf_chunks = (
-                    self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights, backup_done=backup_done)
-                    if retained
-                    else self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights)
-                )
+                iterator = self._hf_weight_iterator
+                if expert_ipc is not None:
+                    skip_names = expert_ipc.source.native_skip_names if ordinary and not cold_direct else frozenset()
+                    if expert_ipc.source.has_experts and not native_seed:
+                        hf_chunks = iterator.get_non_expert_hf_weight_chunks(
+                            megatron_local_weights, skip_names=skip_names
+                        )
+                    else:
+                        hf_chunks = iterator.get_hf_weight_chunks(
+                            megatron_local_weights, backup_done=backup_done, skip_names=skip_names
+                        )
+                elif retained:
+                    hf_chunks = iterator.get_hf_weight_chunks(megatron_local_weights, backup_done=backup_done)
+                else:
+                    hf_chunks = iterator.get_hf_weight_chunks(megatron_local_weights)
                 for hf_named_tensors in hf_chunks:
+                    if overlap_direct:
+                        # The fallback conversion can overlap direct writes, but receiver writes stay ordered.
+                        expert_ipc.wait_for_apply(version=self.weight_version)
+                    if cold_direct and ordinary:
+                        expert_ipc._phase(lambda: expert_ipc.source.observe_native(hf_named_tensors))
                     dispatch_errors = []
                     current_refs, long_lived_tensors = self._send_hf_params(
-                        hf_named_tensors, dispatch_errors=dispatch_errors, pack_error_group=pack_error_group
+                        hf_named_tensors,
+                        dispatch_errors=dispatch_errors,
+                        pack_error_group=pack_error_group,
+                        defer_version=expert_ipc is not None,
                     )
                     if self._route_experts:
                         self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors) or None)
@@ -631,6 +821,16 @@ class UpdateWeightFromTensor:
                     device_utils.maybe_backend_barrier_on_weight_chunk(group=get_gloo_group())
                 self._wait_for_ipc(prev_refs, all_ranks=retained)
                 prev_refs = []
+                if expert_ipc is not None:
+                    prev_long_lived_tensors = long_lived_tensors = None
+                    if expert_ipc.needs_seed:
+                        expert_ipc.prepare(
+                            megatron_local_weights, version=self.weight_version, audit_native=native_seed
+                        )
+                    if overlap_direct:
+                        expert_ipc.finish(version=self.weight_version)
+                    else:
+                        expert_ipc.update(megatron_local_weights, version=self.weight_version)
         finally:
             # Conversion or ACK failures must not release storage while an
             # already submitted receiver is still reading it. No additional
@@ -664,7 +864,7 @@ class UpdateWeightFromTensor:
             call_engines("post_process_weights", restore_weights_before_load=False, post_process_quantization=True)
         if not explicit_expert_routing:
             call_engines("end_weight_update")
-        if self._route_experts:
+        if self._route_experts or expert_ipc is not None:
             call_engines("update_weight_version", weight_version=str(self.weight_version))
         if not defer_generation and (self._route_experts or not retained):
             call_engines("continue_generation")
@@ -976,6 +1176,7 @@ class UpdateWeightFromTensor:
         *,
         dispatch_errors: list[str] | None = None,
         pack_error_group=None,
+        defer_version: bool = False,
     ) -> tuple[list[ObjectRef], Any]:
         all_refs = []
 
@@ -990,7 +1191,7 @@ class UpdateWeightFromTensor:
                 bucket_allocator=self._ipc_bucket_allocator,
                 ipc_gather_src=self._ipc_gather_src,
                 ipc_gather_group=self._ipc_gather_group,
-                weight_version=None if self._route_experts else self.weight_version,
+                weight_version=None if self._route_experts or defer_version else self.weight_version,
                 dispatch_errors=dispatch_errors,
                 direct_layout=getattr(self, "_direct_expert_layout", None),
                 pack_error_group=pack_error_group,

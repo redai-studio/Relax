@@ -111,6 +111,28 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
         http_server.launch_server.assert_not_called()
 
 
+def test_expert_loader_installs_native_guard_before_reference_scheduler(monkeypatch, sglang_engine_module):
+    from relax.backends.sglang import weight_sync_guard
+    from relax.backends.sglang.weight_loader import EXPERT_IPC_LOADER
+    from relax.distributed.replay_manager.backend import sglang as reference
+
+    module = sglang_engine_module
+    events = []
+    http_server = ModuleType("sglang.srt.entrypoints.http_server")
+    http_server.launch_server = Mock()
+    monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints.http_server", http_server)
+    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
+    monkeypatch.setattr(weight_sync_guard, "install_native_weight_guard", lambda: events.append("guard"))
+    monkeypatch.setattr(reference, "run_reference_scheduler", lambda *args, **kwargs: events.append("reference"))
+
+    server_args = SimpleNamespace(custom_weight_loader=[EXPERT_IPC_LOADER])
+    module._launch_server_with_patches(server_args, module.os.getppid(), reference_publication=True)
+    launched = http_server.launch_server.call_args.kwargs
+    assert launched["run_detokenizer_process_func"] is reference.run_reference_detokenizer
+    launched["run_scheduler_process_func"](server_args)
+    assert events == ["guard", "reference"]
+
+
 def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module):
     module = sglang_engine_module
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)
@@ -498,9 +520,18 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
 
 
 @pytest.mark.parametrize(
-    "existing", [None, [], ["custom.loader"], ["relax.backends.sglang.weight_loader.load_expert_slices"]]
+    ("existing", "shard_p2p"),
+    [
+        (None, False),
+        ([], False),
+        (["custom.loader"], False),
+        (["relax.backends.sglang.weight_loader.load_expert_slices"], False),
+        (["custom.loader"], True),
+    ],
 )
-def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sglang_engine_module, existing):
+def test_expert_slice_loader_registration_preserves_user_loaders(
+    monkeypatch, sglang_engine_module, existing, shard_p2p
+):
     module = sglang_engine_module
     monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", [("custom_weight_loader", list, None)]))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda value: value)
@@ -516,6 +547,7 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         use_rollout_routing_replay=False,
         fp16=False,
         colocate=True,
+        use_shard_p2p_weight_sync=shard_p2p,
     )
     result, _ = module._compute_server_args(
         args,
@@ -527,9 +559,16 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         base_gpu_id=0,
         sglang_overrides={"custom_weight_loader": existing},
     )
-    from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
+    from relax.backends.sglang.weight_loader import (
+        EXPERT_IPC_LOADER,
+        EXPERT_SLICE_LOADER,
+        NATIVE_SYNC_FENCE_LOADER,
+        TP_IPC_LOADER,
+    )
 
     expected = list(dict.fromkeys([*(existing or []), EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER]))
+    if shard_p2p:
+        expected.extend([EXPERT_IPC_LOADER, TP_IPC_LOADER])
     assert result["custom_weight_loader"] == expected
     assert result["custom_weight_loader"] is not existing
 
