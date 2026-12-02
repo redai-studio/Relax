@@ -3364,10 +3364,13 @@ class AgenticSessionShard:
         or slow status reply must not delay the normal export.
         """
 
-        if self._lora_runtime is None or not self._trajectory_recorder.enabled:
+        # getattr, not attribute access: a half-constructed shard (no __init__,
+        # e.g. test harnesses) must not crash the finalize path.
+        runtime = getattr(self, "_lora_runtime", None)
+        if runtime is None or not self._trajectory_recorder.enabled:
             return None
         try:
-            status = await asyncio.wait_for(self._lora_runtime.status.remote(), timeout=_COMPLETION_VERSION_TIMEOUT_S)
+            status = await asyncio.wait_for(runtime.status.remote(), timeout=_COMPLETION_VERSION_TIMEOUT_S)
         except asyncio.TimeoutError:
             logger.warning(
                 "agentic_obs: completion weight version timed out after %ss for session_id=%s",
