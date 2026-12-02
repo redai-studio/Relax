@@ -209,18 +209,17 @@ class TestVersionOrdinals:
         assert stats["newest_lag"] == 2
 
     @pytest.mark.parametrize(
-        ("content", "reason"),
+        "content",
         [
-            pytest.param(None, "file missing", id="missing_file"),
-            pytest.param("{bad", "corrupt JSON", id="corrupt_json"),
-            pytest.param("[1, 2]", "not a dict", id="not_a_dict"),
-            pytest.param("{}", "empty mapping", id="empty_dict"),
+            pytest.param(None, id="missing_file"),
+            pytest.param("{bad", id="corrupt_json"),
+            pytest.param("[1, 2]", id="not_a_dict"),
+            pytest.param("{}", id="empty_dict"),
         ],
     )
-    def test_unreadable_mapping_in_required_mode_reports_unknown_ages(self, tmp_path, content, reason):
-        # A user who passes --lora-artifact-dir says the run is managed LoRA,
-        # whose ids carry capacity-skip holes. When the mapping cannot be read
-        # ({reason}) the ages must be unknown, not differenced raw ids.
+    def test_unreadable_mapping_in_required_mode_reports_unknown_ages(self, tmp_path, content):
+        # Managed LoRA ids carry capacity-skip holes. If the mapping cannot
+        # be read, report unknown ages.
         artifacts = tmp_path / "artifacts"
         artifacts.mkdir()
         if content is not None:
@@ -237,7 +236,7 @@ class TestVersionOrdinals:
         assert stats["oldest_version"] is None
         assert stats["span_missing_rate"] == 1.0
 
-    def test_cli_warns_when_the_required_mapping_is_unreadable(self, tmp_path, capsys, monkeypatch):
+    def test_cli_warns_when_the_required_mapping_is_unreadable(self, tmp_path, monkeypatch):
         # End to end through main(): the CLI must say why every age reads as
         # unknown instead of silently differencing raw ids.
         records = []
