@@ -355,6 +355,21 @@ def test_drop_retires_a_queued_export_without_waiting_for_the_worker():
             await asyncio.wait_for(_wait_started(gated), 1)
             queued.resources.watcher_task = watcher = asyncio.create_task(finalize(queued))
             await asyncio.wait_for(queued_for_worker(), 1)
+            # The queued Session is sealed: a late request is refused and leaves its trajectory as it ended.
+            nodes = len(queued.forest.nodes_by_hash)
+            with pytest.raises(service.AgenticChatRequestError) as refused:
+                await shard._chat(
+                    session=queued,
+                    messages=[{"role": "user", "content": "late"}],
+                    tools=[],
+                    chat_template_kwargs={},
+                    max_completion_tokens=None,
+                    stop=None,
+                    seed=None,
+                    logprobs=False,
+                )
+            assert refused.value.code == "session_discarded"
+            assert len(queued.forest.nodes_by_hash) == nodes
             # The running export is still held in the worker.
             await asyncio.wait_for(shard._drop_group(queued.group), 1)
             assert queued.group.group_id not in shard._groups and queued.result_cell.dropped
