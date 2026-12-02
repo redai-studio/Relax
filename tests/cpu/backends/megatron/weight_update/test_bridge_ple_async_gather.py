@@ -112,3 +112,34 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
         next(stream)
     assert async_calls == ([dense_names] if async_mode else [])
     assert sync_calls == ([] if async_mode else dense_names)
+
+
+@pytest.mark.parametrize("use_hf", [False, True])
+def test_hf_loaded_ple_only_excludes_frozen_ngram_weights(monkeypatch, use_hf):
+    from relax.backends.megatron.weight_update import common
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+
+    model = torch.nn.Module()
+    model.config = SimpleNamespace()
+    model.layers = torch.nn.ModuleList()
+    for trainable in (False, True):
+        layer = torch.nn.Module()
+        layer.ple = torch.nn.Module()
+        layer.ple.ple_embedding = torch.nn.Linear(1, 1, bias=False).requires_grad_(trainable)
+        layer.ple.projection = torch.nn.Linear(1, 1, bias=False).requires_grad_(False)
+        layer.ple.register_buffer("layer_multipliers", torch.ones(1))
+        model.layers.append(layer)
+
+    monkeypatch.setattr(bridge.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(bridge.mpu, "get_expert_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(bridge.mpu, "get_expert_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(bridge.mpu, "get_pipeline_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(bridge.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(common, "get_transformer_layer_offset", lambda config: 0)
+    args = SimpleNamespace(num_experts=0, update_weight_buffer_size=1024, rollout_load_frozen_ple_from_hf=use_hf)
+    _, buckets, _, _ = bridge._build_param_info_buckets(args, [model], buffer_is_mapped=lambda name: True)
+
+    expected = {name for name, _ in model.named_parameters()} | {name for name, _ in model.named_buffers()}
+    if use_hf:
+        expected.remove("layers.0.ple.ple_embedding.weight")
+    assert {info.name.removeprefix("module.") for bucket in buckets for info in bucket} == expected

@@ -675,6 +675,15 @@ def _build_param_info_buckets(args, model, buffer_is_mapped: Callable[[str], boo
     for (v_name, v_param), (g_name, _g_param) in zip(vanilla_iter, global_iter, strict=True):
         if not isinstance(v_param, torch.nn.Parameter) and not buffer_is_mapped(g_name):
             continue
+        if (
+            getattr(args, "rollout_load_frozen_ple_from_hf", False)
+            and g_name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
+            and isinstance(v_param, torch.nn.Parameter)
+            and not v_param.requires_grad
+        ):
+            if rank == 0:
+                logger.info("Rollout loads frozen PLE table %s from HF; omitting it from weight sync", g_name)
+            continue
         if collect_adapters and is_lora_adapter_param(g_name):
             # LoRA adapter param: keep it out of the conversion buckets (no standalone
             # bridge mapping) and record its vanilla key for load-time merging.

@@ -1155,6 +1155,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             # update weight
             parser.add_argument(
+                "--rollout-load-frozen-ple-from-hf",
+                action="store_true",
+                help="Load frozen Qwen PLE n-gram tables from the same HF checkpoint on actor and rollout. "
+                "Omit only these tables from all colocated Bridge weight updates, including the first.",
+            )
+            parser.add_argument(
                 "--update-weight-buffer-size",
                 type=int,
                 default=512 * 1024**2,
@@ -3242,6 +3248,28 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
         args.train_backend != "megatron" or not args.colocate or args.megatron_to_hf_mode != "bridge"
     ):
         raise ValueError("--colocate-expert-weight-routing requires colocated Megatron Bridge training")
+
+    if getattr(args, "rollout_load_frozen_ple_from_hf", False):
+        if args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or not args.colocate:
+            raise ValueError("--rollout-load-frozen-ple-from-hf requires colocated Megatron Bridge weight updates")
+        if args.rollout_external or args.lora_rank or args.hybrid or args.fully_async:
+            raise ValueError("--rollout-load-frozen-ple-from-hf requires native colocated policy updates without LoRA")
+        if os.environ.get("QWEN4_EXP_PLE_TABLE_IN_DCP", "0").strip().lower() not in {"0", "false", "no", "off"}:
+            raise ValueError("--rollout-load-frozen-ple-from-hf requires QWEN4_EXP_PLE_TABLE_IN_DCP=0")
+
+        from relax.backends.megatron.checkpoint import (
+            _is_hf_checkpoint,
+            _select_hf_load_source,
+            is_megatron_checkpoint,
+        )
+
+        if not (args.load and is_megatron_checkpoint(args.load)):
+            hf_load = args.load if args.load and _is_hf_checkpoint(args.load) else None
+            actor_source = _select_hf_load_source(args, hf_load)
+            if os.path.realpath(actor_source) != os.path.realpath(args.hf_checkpoint):
+                raise ValueError(
+                    "--rollout-load-frozen-ple-from-hf requires the actor to load PLE from --hf-checkpoint"
+                )
 
     # Only fully-async mode relies on the newer TransferQueue streaming sampler.
     if args.fully_async:

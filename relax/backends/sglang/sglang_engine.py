@@ -725,6 +725,15 @@ class SGLangEngine(RayActor):
             if self._is_scaled_out:
                 server_args_dict = _materialize_scaled_out_s3_model(server_args_dict, self.args)
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
+            if getattr(self.args, "rollout_load_frozen_ple_from_hf", False) and self.is_policy_engine:
+                if server_args_dict["load_format"] != "auto" or not server_args_dict.get("enable_weights_cpu_backup"):
+                    raise ValueError(
+                        "--rollout-load-frozen-ple-from-hf requires auto loading and SGLang weights CPU backup"
+                    )
+                if os.path.realpath(server_args_dict["model_path"]) != os.path.realpath(self.args.hf_checkpoint):
+                    raise ValueError(
+                        "--rollout-load-frozen-ple-from-hf requires the policy engine to load --hf-checkpoint"
+                    )
             if (
                 getattr(self.args, "train_backend", None) == "fsdp_turbo"
                 and not getattr(self.args, "debug_rollout_only", False)
