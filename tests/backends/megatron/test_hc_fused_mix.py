@@ -177,9 +177,10 @@ def test_hc_fusion_fp32_fallback_and_output_mixer(runtime):
 
 
 @gpu
-@pytest.mark.parametrize("combine", [False, True])
-def test_hc_fusion_production_width_dynamic_tokens(runtime, combine):
+@pytest.mark.parametrize(("combine", "triton"), [(False, False), (True, False), (True, True)])
+def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine, triton):
     make, original = runtime
+    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "1" if triton else "0")
     torch.manual_seed(42)
     model = make(combine, hidden_size=2560, rank=320)
     for rows in (11, 19):
@@ -193,7 +194,9 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, combine):
             assert norm.data_ptr() % 16 == norm.element_size()
         x = torch.randn(rows, 1, 10240, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         expected = tuple(t for t in original(model, x) if t is not None)
-        actual = tuple(t for t in model._mix(x) if t is not None)
+        outputs = checkpoint(model._mix, x, use_reentrant=False) if triton and rows == 19 else model._mix(x)
+        actual = tuple(t for t in outputs if t is not None)
+        assert tuple(t.dtype for t in actual) == tuple(t.dtype for t in expected)
         upstream = tuple(torch.randn_like(t) * 0.01 for t in expected)
         expected_grads = torch.autograd.grad(expected, [x, *model.parameters()], grad_outputs=upstream)
         actual_grads = torch.autograd.grad(actual, [x, *model.parameters()], grad_outputs=upstream)

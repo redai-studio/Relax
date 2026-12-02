@@ -205,7 +205,7 @@ if not is_text:
         RELAX_QWEN38_HC_RECOMPUTE="1",
         RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS="16384" if is_1m else "65536",
     )
-for key in ("CUDA_HOME", "CLEARML_OFFLINE_MODE"):
+for key in ("CUDA_HOME", "CLEARML_OFFLINE_MODE", "RELAX_QWEN38_HC_TRITON_MIX"):
     if os.environ.get(key):
         worker_env[key] = os.environ[key]
 
