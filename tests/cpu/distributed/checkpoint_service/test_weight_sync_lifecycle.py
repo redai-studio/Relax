@@ -175,6 +175,23 @@ def test_rollout_health_can_probe_without_generating(monkeypatch, generate):
     request.assert_called_once_with(f"http://engine/{'health_generate' if generate else 'get_server_info'}", timeout=7)
 
 
+def test_rollout_cache_flush_waits_for_aborted_requests_to_settle(monkeypatch):
+    cls = device_direct.RolloutEngine.__ray_metadata__.modified_class
+    engine = cls.__new__(cls)
+    engine.base_url = "http://engine"
+    engine.rank = 0
+    request = Mock(side_effect=[SimpleNamespace(status_code=400), SimpleNamespace(status_code=200)])
+    sleep = Mock()
+    monkeypatch.setattr(device_direct.requests, "get", request)
+    monkeypatch.setattr(device_direct.time, "sleep", sleep)
+
+    engine.flush_cache()
+
+    assert request.call_count == 2
+    assert all(call.kwargs["timeout"] == 5.0 for call in request.call_args_list)
+    sleep.assert_called_once_with(0.25)
+
+
 @pytest.mark.parametrize(
     "sources,expected,rank,incomplete",
     [

@@ -30,6 +30,12 @@ from relax.core.node_group_affinity import (
     get_scale_out_node_group,
     with_control_plane_affinity,
 )
+from relax.distributed.ray.dyna_hybrid import (
+    DynaHybridRolloutMixin,
+    park_initial_dyna_hybrid_group,
+    start_dyna_hybrid_group,
+    validated_seed_pool,
+)
 from relax.distributed.ray.rollout_scale_types import (
     ScaleInRequest,
     ScaleInStatus,
@@ -1003,7 +1009,7 @@ def get_local_rollout_manager() -> "RolloutManager":
         "lora_publication": 1,
     }
 )
-class RolloutManager(ReloadableMixin):
+class RolloutManager(DynaHybridRolloutMixin, ReloadableMixin):
     """The class to run rollout and convert rollout data to training data.
 
     Inherits ReloadableMixin to provide hot-reload capabilities, supporting:
@@ -1069,6 +1075,7 @@ class RolloutManager(ReloadableMixin):
             previous_routers = len(_get_launched_router_processes())
             self.servers = start_rollout_servers(args, pg)
             self._recovery_router_processes = _get_launched_router_processes()[previous_routers:]
+        self._init_dyna_hybrid(args)
         self.rollout_engine_lock = Lock.options(
             **with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})
         ).remote()
@@ -1077,6 +1084,7 @@ class RolloutManager(ReloadableMixin):
         self._tokenizer = None  # Lazy-initialized tokenizer for debug data saving
         self._engine_lifecycle_lock = threading.RLock()
         existing_groups = [group for srv in self.servers.values() for group in srv.engine_groups]
+        existing_groups.extend(self._dyna_hybrid_groups())
         self._next_engine_rank = max(
             (group.rank_offset + len(group.all_engines) for group in existing_groups),
             default=0,
@@ -1501,6 +1509,8 @@ class RolloutManager(ReloadableMixin):
                     if engine is not None:
                         all_engines.append(engine)
 
+        for group in self._dyna_hybrid_groups():
+            all_engines.extend(group.engines)
         if not all_engines:
             return
 
@@ -3614,6 +3624,8 @@ class RolloutManager(ReloadableMixin):
         model_name: str = "default",
         run_precheck: bool = False,
         reason_sink: list[ScaleOutFailure] | None = None,
+        *,
+        expected_seed_version: str | None = None,
     ) -> bool:
         if not new_engines:
             logger.info("[ScaleOut][WeightSync] No new engines to sync")
@@ -3725,6 +3737,19 @@ class RolloutManager(ReloadableMixin):
                 # were admitted by precheck.
                 seed_candidates = [precheck_seed]
 
+            seed_pool = []
+            if expected_seed_version is not None:
+                seed_pool = await validated_seed_pool(
+                    seed_candidates, self._validate_seed_engine, expected_seed_version
+                )
+                if not seed_pool:
+                    _record(ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, "no seed at required version"))
+                    return False
+                seed_candidates = [seed for seed, _ in seed_pool]
+                logger.info(
+                    "Dyna Hybrid copying version %s from %d rollout seeds", expected_seed_version, len(seed_pool)
+                )
+
             start_time = time.time()
             pending_engines = [(i, e) for i, e in enumerate(new_engines) if e is not None]
             synced_indices: set[int] = set()
@@ -3740,11 +3765,14 @@ class RolloutManager(ReloadableMixin):
                     logger.warning("[ScaleOut][WeightSync] Overall timeout reached")
                     break
 
-                validated = await self._validate_seed_engine(seed_engine)
-                if validated is None:
-                    logger.warning(f"[ScaleOut][WeightSync] Seed candidate {seed_idx} invalid, trying next")
-                    continue
-                seed_weight_version, master_address = validated
+                if seed_pool:
+                    seed_weight_version, master_address = expected_seed_version, seed_pool[seed_idx][1]
+                else:
+                    validated = await self._validate_seed_engine(seed_engine)
+                    if validated is None:
+                        logger.warning(f"[ScaleOut][WeightSync] Seed candidate {seed_idx} invalid, trying next")
+                        continue
+                    seed_weight_version, master_address = validated
 
                 logger.info(
                     f"[ScaleOut][WeightSync] Using seed candidate {seed_idx} "
@@ -3757,6 +3785,8 @@ class RolloutManager(ReloadableMixin):
                 remaining = max(30.0, timeout - (time.time() - start_time))
 
                 async def _sync_one(idx, engine, _seed=seed_engine, _addr=master_address, _rem=remaining):
+                    if seed_pool:
+                        _seed, _addr = seed_pool[(idx + seed_idx) % len(seed_pool)]
                     async with semaphore:
                         return await self._sync_single_engine_weights(
                             seed_engine=_seed,
@@ -3993,10 +4023,10 @@ class RolloutManager(ReloadableMixin):
                 "total_engines": 0,
             }
 
-            for i, group in enumerate(list(srv.engine_groups)):
+            for i, group in enumerate(self._groups_for_status(srv)):
                 group_info = {
                     "group_index": i,
-                    "worker_type": group.worker_type,
+                    "worker_type": self._dyna_hybrid_worker_type(group),
                     "num_gpus_per_engine": group.num_gpus_per_engine,
                     "num_new_engines": group.num_new_engines,
                     "engines": [],
@@ -4006,7 +4036,7 @@ class RolloutManager(ReloadableMixin):
                     record = group.engine_init_records.get(j)
                     engine_info = {
                         "rank": group.rank_offset + j,
-                        "status": "active" if engine is not None else "dead",
+                        "status": self._dyna_hybrid_engine_status(group, engine),
                     }
                     metadata, state, issue = _read_engine_metadata(group, j, engine, record, self._engine_actor_states)
                     engine_info["actor_state"] = state
@@ -4218,6 +4248,7 @@ class RolloutManager(ReloadableMixin):
                 for group in srv.engine_groups
             ):
                 return False
+            self._set_dyna_hybrid_publication_pause(is_updating)
             self._training_weight_updating = is_updating
             return True
 
@@ -5663,6 +5694,10 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             engine_offset += num_engines
             gpu_offset += group_cfg.num_gpus
 
+        port_cursors = start_dyna_hybrid_group(
+            args, EngineGroup, engine_offset, router_ip, router_port, started_groups, all_init_handles, port_cursors
+        )
+
         if all_init_handles:
             _wait_engine_init_with_progress(
                 all_init_handles,
@@ -5670,6 +5705,8 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
                 timeout=args.rollout_engine_init_timeout,
                 log_interval=60.0,
             )
+
+        park_initial_dyna_hybrid_group(args)
 
         if defer_router:
             router_ip, router_port = _start_managed_pd_router(args, engine_groups, force_new=(model_idx > 0))

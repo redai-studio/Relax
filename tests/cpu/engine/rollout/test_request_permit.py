@@ -21,8 +21,25 @@ from types import SimpleNamespace
 
 import pytest
 
-from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
+from relax.engine.rollout.request_permit import GenerationAborted, GenerationDispatchGate, InferencePermitManager
 from relax.utils.types import Sample
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort", [False, True])
+async def test_dispatch_waits_for_publication_and_honors_rollout_abort(abort):
+    gate = GenerationDispatchGate(paused=True)
+    aborted = asyncio.Event()
+    dispatch = asyncio.create_task(gate.wait(aborted))
+    await asyncio.sleep(0)
+    assert not dispatch.done()
+    if abort:
+        aborted.set()
+        with pytest.raises(GenerationAborted):
+            await asyncio.wait_for(dispatch, timeout=1)
+    else:
+        gate.set_paused(False)
+        await asyncio.wait_for(dispatch, timeout=1)
 
 
 try:
@@ -96,6 +113,43 @@ async def test_permit_bounds_concurrency() -> None:
     assert peak <= 4
     assert in_flight == 0
     assert not mgr.semaphore.locked()
+
+
+async def test_hybrid_permits_expand_and_shrink_without_cancelling_inflight() -> None:
+    permits = InferencePermitManager(capacity=1, resizable=True)
+    second_waiting = asyncio.Event()
+    second_entered = asyncio.Event()
+    release_second = asyncio.Event()
+    third_waiting = asyncio.Event()
+    third_entered = asyncio.Event()
+
+    async def second():
+        second_waiting.set()
+        async with permits.permit():
+            second_entered.set()
+            await release_second.wait()
+
+    async def third():
+        third_waiting.set()
+        async with permits.permit():
+            third_entered.set()
+
+    async with permits.permit():
+        task_two = asyncio.create_task(second())
+        await second_waiting.wait()
+        assert not second_entered.is_set()
+        permits.resize(2)
+        await asyncio.wait_for(second_entered.wait(), timeout=1)
+        permits.resize(1)
+        task_three = asyncio.create_task(third())
+        await third_waiting.wait()
+        assert not third_entered.is_set()
+        release_second.set()
+        await task_two
+        assert not third_entered.is_set()
+
+    await asyncio.wait_for(task_three, timeout=1)
+    assert third_entered.is_set()
 
 
 async def test_capacity_one_short_request_interleaves() -> None:

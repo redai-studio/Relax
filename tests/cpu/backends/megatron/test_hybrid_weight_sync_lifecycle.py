@@ -82,6 +82,25 @@ def hybrid_actor(monkeypatch, request):
     return actor, state
 
 
+@pytest.mark.parametrize("elapsed", [0.5, 3.0])
+def test_cuda_hybrid_overlaps_nccl_cooldown_with_offload(hybrid_actor, monkeypatch, elapsed):
+    actor, state = hybrid_actor
+    actor.args.dyna_hybrid_rollout = True
+    actor.args.dyna_hybrid_overlap_nccl_cooldown = True
+    monkeypatch.setattr(actor_module.device_utils, "is_cuda_available", True)
+    monkeypatch.setattr(actor_module.time, "monotonic", Mock(side_effect=[10.0, 10.0 + elapsed]))
+    monkeypatch.setattr(actor_module.time, "sleep", lambda seconds: state.events.append(("wait", seconds)))
+    destroy = Mock(side_effect=lambda **_: state.events.append("destroy_groups"))
+    monkeypatch.setattr(actor_module, "destroy_process_groups", destroy)
+
+    actor.sleep()
+    actor.wake_up()
+
+    destroy.assert_called_once_with(post_destroy_delay=0.0)
+    cooldown = [("wait", 2.0 - elapsed)] if elapsed < 2 else []
+    assert state.events == ["destroy_groups", "offload", "reload", *cooldown, "reload_groups"]
+
+
 @pytest.mark.parametrize("offload_train", [False, True])
 @pytest.mark.parametrize("fail_sync", [False, True])
 def test_hybrid_dcs_restores_explicit_rollout_offload(hybrid_actor, monkeypatch, offload_train, fail_sync):
@@ -118,6 +137,153 @@ def test_hybrid_dcs_restores_explicit_rollout_offload(hybrid_actor, monkeypatch,
         expected = ["reload", "reload_groups", *expected, "destroy_groups", "offload"]
     assert state.events == expected
     actor.rollout_manager.onload_kv.remote.assert_not_called()
+
+
+@pytest.mark.parametrize("fail_sync", [False, True])
+@pytest.mark.parametrize("park_after", [False, True])
+def test_dyna_hybrid_sync_reuses_resident_training_state(hybrid_actor, fail_sync, park_after):
+    actor, state = hybrid_actor
+    actor.args.dyna_hybrid_rollout = True
+    actor.args.dyna_hybrid_reuse_resident_training = True
+    actor._training_state_parked = False
+
+    def publish(*_args, **_kwargs):
+        assert state.awake and state.updating
+        state.events.append("push")
+        if fail_sync:
+            raise RuntimeError("sync failed")
+
+    actor.update_weights_fully_async = publish
+    if fail_sync:
+        with pytest.raises(RuntimeError, match="sync failed"):
+            actor.update_weights(park_after=park_after)
+    else:
+        actor.update_weights(park_after=park_after)
+
+    assert state.events == ["push"] + (["destroy_groups", "offload"] if fail_sync or park_after else [])
+    assert actor._training_state_parked is (fail_sync or park_after)
+
+
+def test_hybrid_actor_can_save_then_publish_with_resident_groups(hybrid_actor, monkeypatch):
+    actor, state = hybrid_actor
+    actor.args.dyna_hybrid_rollout = True
+    actor.args.dyna_hybrid_reuse_resident_training = True
+    actor.args.async_save = actor.args.save_lora_only = False
+    actor.args.save_hf = None
+    actor._training_state_parked = False
+    actor.model = actor.optimizer = actor.opt_param_scheduler = None
+    monkeypatch.setattr(actor_module, "get_gloo_group", object)
+    monkeypatch.setattr(actor_module.dist, "barrier", Mock())
+    monkeypatch.setattr(actor_module.dist, "get_rank", lambda *, group: 0)
+    monkeypatch.setattr(actor_module, "rotate_ckpt", Mock())
+
+    live_group = state.tp_group
+    monkeypatch.setattr(actor_module, "reload_process_groups", lambda: None)
+
+    def checkpoint(*_args, **_kwargs):
+        assert state.awake and state.tp_group is live_group
+        state.events.append("checkpoint")
+
+    def publish(*_args, **_kwargs):
+        assert state.updating and state.tp_group is live_group
+        state.events.append("push")
+
+    monkeypatch.setattr(actor_module, "save", checkpoint)
+    actor.update_weights_fully_async = publish
+
+    actor.save_model(0, force_sync=True)
+    actor.update_weights(park_after=False)
+    assert state.events == ["checkpoint", "push"]
+    actor.sleep()
+    assert state.tp_group is None
+    assert state.events[-2:] == ["destroy_groups", "offload"]
+
+
+@pytest.mark.parametrize("reuse_resident", [False, True])
+def test_hybrid_actor_lends_only_after_training_has_offloaded(hybrid_actor, monkeypatch, reuse_resident):
+    actor, state = hybrid_actor
+    if not reuse_resident:
+        actor.sleep()
+        state.events.clear()
+
+    def resume(next_step):
+        assert next_step == 1
+        assert not state.awake
+        state.events.append("resume_rollout")
+        return True
+
+    def park(step, target):
+        assert (step, target) == (0, "publication_0")
+        state.events.append("park_rollout")
+
+    service = SimpleNamespace(
+        step=0,
+        config=SimpleNamespace(num_rollout=2, dyna_hybrid_reuse_resident_training=reuse_resident),
+        rollout_manager=SimpleNamespace(
+            dyna_hybrid_needs_rollout=SimpleNamespace(remote=lambda _step: True),
+            dyna_hybrid_resume=SimpleNamespace(remote=resume),
+            dyna_hybrid_park=SimpleNamespace(remote=park),
+        ),
+        actor_model=SimpleNamespace(async_inference_call=lambda method: getattr(actor, method)()),
+        _recovery=SimpleNamespace(wait=lambda result: result),
+        _logger=Mock(),
+    )
+    monkeypatch.setattr(actor_module.ray, "get", lambda result: result)
+
+    reclaim = Actor.func_or_class._lend_hybrid_gpus_while_waiting(service)
+    assert reclaim is not None
+    reclaim()
+    expected_offload = ["destroy_groups", "offload"] if reuse_resident else []
+    assert state.events == [*expected_offload, "resume_rollout", "park_rollout"]
+
+
+def test_hybrid_total_switch_skips_borrowing_and_residency(monkeypatch):
+    actor_service = Actor.func_or_class
+
+    def disallowed_resume(_step):
+        pytest.fail("ordinary Hybrid attempted to restore its nonexistent temporary rollout pool")
+
+    service = SimpleNamespace(
+        config=SimpleNamespace(
+            num_critic_only_steps=0,
+            num_rollout=2,
+            hybrid=True,
+            fully_async=True,
+            train_backend="megatron",
+            debug_train_only=False,
+            debug_rollout_only=False,
+            dyna_hybrid_rollout=False,
+            dyna_hybrid_publication_lend_grace_s=0,
+            dyna_hybrid_lend_during_publication_wait=True,
+            dyna_hybrid_reuse_resident_training=True,
+        ),
+        step=0,
+        rollout_manager=SimpleNamespace(
+            dyna_hybrid_needs_rollout=SimpleNamespace(remote=lambda _step: True),
+            dyna_hybrid_resume=SimpleNamespace(remote=disallowed_resume),
+        ),
+        actor_model=Mock(),
+        _managed_lora_publication=False,
+        _recovery=SimpleNamespace(wait=lambda _refs: None, synchronize=lambda run: run() or True),
+        _logger=Mock(),
+    )
+    service._lend_hybrid_gpus_while_waiting = lambda: actor_service._lend_hybrid_gpus_while_waiting(service)
+    service._hybrid_next_training_partition_is_ready = lambda: actor_service._hybrid_next_training_partition_is_ready(
+        service
+    )
+    monkeypatch.setattr(inference_sync, "wait_for_previous_eval", Mock())
+    monkeypatch.setattr(inference_sync, "_evaluate_rollout", Mock())
+    monkeypatch.setattr(actor_module.ray, "get", lambda result: result)
+
+    def check_readiness(_config, *, managed, on_rollout_wait=None):
+        if on_rollout_wait is not None:
+            on_rollout_wait()
+        return True, False
+
+    monkeypatch.setattr(inference_sync, "check_services_health", check_readiness)
+    assert actor_service._execute_training(service)
+    service.actor_model.train_hybrid.assert_called_once_with(0)
+    service.actor_model.async_update_weights.assert_called_once_with()
 
 
 @pytest.mark.parametrize("offload_train", [False, True])

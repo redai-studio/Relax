@@ -350,6 +350,25 @@ class TestSyncWeightsFromSeedEngine:
             e.flush_cache.remote.assert_called()
 
     @pytest.mark.asyncio
+    async def test_hybrid_distributes_copies_across_seeds_at_the_expected_version(self, patch_async_helpers):
+        first = make_mock_engine(url="http://first:1", weight_version="v2")
+        stale = make_mock_engine(url="http://stale:2", weight_version="v1")
+        second = make_mock_engine(url="http://second:3", weight_version="v2")
+        group = make_engine_group(engines=[first, stale, second])
+        manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[group])})
+        receivers = [make_mock_engine(), make_mock_engine()]
+        with patch.object(
+            manager, "_sync_single_engine_weights", new_callable=AsyncMock, side_effect=[False, True, True]
+        ) as sync:
+            assert await manager._sync_weights_from_seed_engine(receivers, timeout=60, expected_seed_version="v2")
+
+        assert [(call.kwargs["seed_engine"], call.kwargs["new_engine"]) for call in sync.await_args_list] == [
+            (first, receivers[0]),
+            (second, receivers[1]),
+            (second, receivers[0]),
+        ]
+
+    @pytest.mark.asyncio
     async def test_seed_fallback_on_failure(self, patch_async_helpers):
         """When the primary seed fails, the next candidate is tried."""
         # First seed: valid but sync will fail

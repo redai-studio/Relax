@@ -32,7 +32,6 @@ import requests
 import torch
 import torch.distributed as dist
 from tqdm import tqdm
-from urllib3.exceptions import NewConnectionError
 
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.checkpoint_service.backends.base import CommBackend, TensorFusion
@@ -793,7 +792,8 @@ class DeviceDirectBackend(CommBackend):
             rollout_only = True
         self.weight_version += 1
         managed = self.managed_lora_publication_enabled
-        if managed:
+        dyna_hybrid = getattr(self.args, "dyna_hybrid_rollout", False)
+        if managed or dyna_hybrid:
             from relax.engine.lora_versions.training import run_on_training_rank_zero
 
         if managed and self._lora_sync.base_sync_done and rollout_only and not actor_fwd_only:
@@ -859,11 +859,12 @@ class DeviceDirectBackend(CommBackend):
 
                 # Flush cache on all rollout nodes
                 logger.info("Flushing cache on all rollout nodes...")
-                for rank, engine in self.rollout_engines.items():
-                    ray.get(engine.flush_cache.remote())
+                ray.get([engine.flush_cache.remote() for engine in self.rollout_engines.values()])
 
             if managed:
                 run_on_training_rank_zero(pause_and_flush, phase="initial LoRA base pause")
+            elif dyna_hybrid:
+                run_on_training_rank_zero(pause_and_flush, phase="Hybrid rollout publication pause")
             elif dist.get_rank() == 0:
                 pause_and_flush()
             dist.barrier(group=get_gloo_group())
@@ -1686,23 +1687,18 @@ class RolloutEngine:
             raise
         return response.json()
 
-    def flush_cache(self) -> None:
-        """Poll the remote server until its cache is flushed or timeout.
-
-        Retries for a short period and raises on timeout.
-        """
-        # flush_cache may return non-200 while there are pending requests
+    def flush_cache(self, timeout: float = 120.0) -> None:
+        """Wait for aborted requests and cache I/O to settle after pause."""
         url = f"{self.base_url}/flush_cache"
-        for _ in range(60):
+        deadline = time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
-                response = requests.get(url)
+                response = requests.get(url, timeout=min(remaining, 5.0))
                 if response.status_code == 200:
-                    break
-            except NewConnectionError:
-                raise
-            except Exception as e:
+                    return
+                if response.status_code != 400:
+                    response.raise_for_status()
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
                 logger.info(f"Error flushing cache: {e}")
-                time.sleep(1)
-                continue
-        else:
-            raise TimeoutError("Timeout while flushing cache.")
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+        raise TimeoutError(f"Timeout while flushing cache on rollout rank {self.rank}.")

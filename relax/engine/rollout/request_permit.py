@@ -28,6 +28,67 @@ class GenerationAborted(Exception):
     """
 
 
+class GenerationDispatchGate:
+    """Keep unsent requests in the rollout process during weight
+    publication."""
+
+    def __init__(self, paused: bool = False) -> None:
+        self.open = asyncio.Event()
+        self.deferred = 0
+        self.set_paused(paused)
+
+    def set_paused(self, paused: bool) -> None:
+        if paused:
+            self.open.clear()
+        else:
+            self.open.set()
+
+    async def wait(self, aborted: asyncio.Event) -> None:
+        if aborted.is_set():
+            raise GenerationAborted
+        if not self.open.is_set():
+            self.deferred += 1
+        while not self.open.is_set():
+            waiting = (asyncio.create_task(self.open.wait()), asyncio.create_task(aborted.wait()))
+            try:
+                await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in waiting:
+                    task.cancel()
+                await asyncio.gather(*waiting, return_exceptions=True)
+            if aborted.is_set():
+                raise GenerationAborted
+        if aborted.is_set():
+            raise GenerationAborted
+
+
+class ResizableInferenceSemaphore:
+    """Resize on the generation loop without cancelling in-flight requests."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.in_flight = 0
+        self.available = asyncio.Event()
+
+    def resize(self, capacity: int) -> None:
+        if capacity < 1:
+            raise ValueError("Inference capacity must be positive")
+        self.capacity = capacity
+        if self.in_flight < capacity:
+            self.available.set()
+
+    async def __aenter__(self) -> None:
+        while self.in_flight >= self.capacity:
+            self.available.clear()
+            await self.available.wait()
+        self.in_flight += 1
+
+    async def __aexit__(self, *_exc) -> None:
+        self.in_flight -= 1
+        if self.in_flight < self.capacity:
+            self.available.set()
+
+
 class InferencePermitManager:
     """Bounds the number of concurrent in-flight model requests.
 
@@ -38,7 +99,7 @@ class InferencePermitManager:
     docs/{zh,en}/guide/customize-training.md.
     """
 
-    def __init__(self, capacity: int) -> None:
+    def __init__(self, capacity: int, *, resizable: bool = False) -> None:
         if capacity < 1:
             raise ValueError(
                 f"InferencePermitManager capacity must be >= 1, got {capacity}. "
@@ -48,7 +109,13 @@ class InferencePermitManager:
         self.capacity = capacity
         # Public: GenerateState exposes it as ``self.semaphore`` (backward-compat
         # alias) and the session-lock dispatch path acquires it directly.
-        self.semaphore = asyncio.Semaphore(capacity)
+        self.semaphore = ResizableInferenceSemaphore(capacity) if resizable else asyncio.Semaphore(capacity)
+
+    def resize(self, capacity: int) -> None:
+        if not isinstance(self.semaphore, ResizableInferenceSemaphore):
+            raise RuntimeError("This inference permit manager has fixed capacity")
+        self.semaphore.resize(capacity)
+        self.capacity = capacity
 
     @asynccontextmanager
     async def permit(self, abort_check: Callable[[], bool] | None = None) -> AsyncIterator[None]:

@@ -1,0 +1,9 @@
+dyna_hybrid_rollout: true
+dyna_hybrid_lend_during_publication_wait: true
+dyna_hybrid_reuse_resident_training: true
+dyna_hybrid_parallel_seed_sync: true
+dyna_hybrid_publication_lend_grace_s: 2.0
+dyna_hybrid_overlap_nccl_cooldown: true
+dyna_hybrid_pause_dispatch_during_publication: true
+router_balance_abs_threshold: 2
+router_balance_rel_threshold: 1.15

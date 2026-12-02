@@ -4,6 +4,7 @@ import asyncio
 import threading
 import time
 from argparse import Namespace
+from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import suppress
 from typing import Any, Dict, Optional
@@ -132,6 +133,8 @@ class Actor(Base):
         # The backend owns sync and offload lifecycles. SFT syncs before predict.
         if (not self.config.fully_async or self.config.hybrid) and not is_offline_mode(self.config):
             self.actor_model.update_weights()
+            if getattr(self.config, "dyna_hybrid_rollout", False):
+                ray.get(self.rollout_manager.dyna_hybrid_resume.remote(self.step))
 
     def rebind_rollout_manager(self, rollout_manager: Any) -> None:
         """Replace the inference target while the original training workers are
@@ -402,6 +405,10 @@ class Actor(Base):
                 self.actor_model.update_weights()
             return False
 
+        dyna_hybrid = getattr(self.config, "dyna_hybrid_rollout", False)
+        if dyna_hybrid:
+            ray.get(self.rollout_manager.dyna_hybrid_prepare_training.remote(self.step))
+            self._logger.info("Hybrid GPU phase step=%s phase=actor_training", self.step)
         if self.config.hybrid:
             refs = self.actor_model.train_hybrid(self.step)
         elif self.config.fully_async:
@@ -410,6 +417,12 @@ class Actor(Base):
             refs = self.actor_model.async_train(self.step)
         self._recovery.wait(refs)
         if self.config.train_backend == "megatron":
+            lending = None
+            if dyna_hybrid and getattr(self.config, "dyna_hybrid_lend_during_publication_wait", False):
+                lending = self._lend_hybrid_gpus_while_waiting
+            reuse_train_state = None
+            if dyna_hybrid and getattr(self.config, "dyna_hybrid_reuse_resident_training", False):
+                reuse_train_state = self._hybrid_next_training_partition_is_ready
             synchronized = self._recovery.synchronize(
                 lambda: complete_inference_step(
                     self.config,
@@ -418,13 +431,42 @@ class Actor(Base):
                     has_rollout=self.rollout_manager is not None,
                     managed=self._managed_lora_publication,
                     settle=self._recovery.wait,
+                    lend_while_waiting=lending,
+                    reuse_train_state=reuse_train_state,
                 )
             )
             if not synchronized:
                 self._recovery.wait(self.actor_model.async_inference_call("finish_training_metrics", self.step))
+        if dyna_hybrid and self.step + 1 < self.config.num_rollout:
+            ray.get(self.rollout_manager.dyna_hybrid_resume.remote(self.step + 1))
         if self.config.fully_async and not self.config.hybrid:
             self._maybe_save_model()
         return True
+
+    def _hybrid_next_training_partition_is_ready(self) -> bool:
+        next_step = self.step + 1
+        return next_step < self.config.num_rollout and not ray.get(
+            self.rollout_manager.dyna_hybrid_needs_rollout.remote(next_step)
+        )
+
+    def _lend_hybrid_gpus_while_waiting(self) -> Callable[[], None] | None:
+        next_step = self.step + 1
+        if next_step >= self.config.num_rollout:
+            return None
+        if not ray.get(self.rollout_manager.dyna_hybrid_needs_rollout.remote(next_step)):
+            return None
+
+        if getattr(self.config, "dyna_hybrid_reuse_resident_training", False):
+            self._logger.info("Hybrid GPU phase step=%s phase=actor_park", self.step)
+            self._recovery.wait(self.actor_model.async_inference_call("sleep"))
+        if not ray.get(self.rollout_manager.dyna_hybrid_resume.remote(next_step)):
+            self._logger.info("Hybrid GPU phase step=%s phase=publication_wait", self.step)
+            return None
+
+        def reclaim() -> None:
+            ray.get(self.rollout_manager.dyna_hybrid_park.remote(self.step, f"publication_{self.step}"))
+
+        return reclaim
 
     def _maybe_save_model(self) -> None:
         """Save model checkpoint if save interval is reached."""

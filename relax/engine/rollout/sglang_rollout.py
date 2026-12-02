@@ -37,7 +37,7 @@ from relax.engine.rewards.async_eval import (
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, request_slots
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
-from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
+from relax.engine.rollout.request_permit import GenerationAborted, GenerationDispatchGate, InferencePermitManager
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
 from relax.utils.async_utils import run
 from relax.utils.data.data import Dataset
@@ -143,7 +143,15 @@ class GenerateState(metaclass=SingletonMeta):
                     logger.warning(f"Failed to create ProcessorPool, falling back to ThreadPoolExecutor: {e}")
 
         capacity = args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
-        self.permit_manager = InferencePermitManager(capacity)
+        if (replicas := getattr(args, "_dyna_hybrid_replica_count", None)) is not None:
+            capacity = args.sglang_server_concurrency * replicas
+        self.permit_manager = InferencePermitManager(capacity, resizable=getattr(args, "dyna_hybrid_rollout", False))
+        self.publication_gate = (
+            GenerationDispatchGate(getattr(args, "_hybrid_publication_paused", False))
+            if getattr(args, "dyna_hybrid_rollout", False)
+            and getattr(args, "dyna_hybrid_pause_dispatch_during_publication", False)
+            else None
+        )
         # Backward-compatible alias: same underlying semaphore, so the session-level
         # lock path behaves exactly as before. Custom multi-turn rollouts should use
         # inference_permit()/post_generate() instead (see docs customize-training).
@@ -370,6 +378,8 @@ async def _post_generation(
 ) -> Any:
     router_recovery_enabled = not evaluation and args.fully_async
     for attempt in range(2):
+        if not evaluation and (gate := getattr(state, "publication_gate", None)) is not None:
+            await gate.wait(state.abort_event)
         if attempt and state.abort_event.is_set():
             raise GenerationAborted
         try:
@@ -1024,6 +1034,24 @@ async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], l
         logger.info(f"Collected {count} partial samples into the data buffer")
 
     return aborted_samples, completed_protected_samples
+
+
+async def set_dyna_hybrid_replica_count(args: Namespace, replicas: int) -> None:
+    args._dyna_hybrid_replica_count = replicas
+    state = GenerateState._instances.get(GenerateState)
+    if state is not None:
+        state.permit_manager.resize(args.sglang_server_concurrency * replicas)
+
+
+async def set_hybrid_publication_pause(args: Namespace, paused: bool) -> None:
+    args._hybrid_publication_paused = paused
+    state = GenerateState._instances.get(GenerateState)
+    if state is not None:
+        gate = state.publication_gate
+        gate.set_paused(paused)
+        if not paused and gate.deferred:
+            logger.info("Hybrid publication deferred %s unsent rollout requests", gate.deferred)
+            gate.deferred = 0
 
 
 def reset_data_window(timeout: float = 30.0) -> None:
