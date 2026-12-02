@@ -10,7 +10,7 @@ import torch
 
 @pytest.mark.parametrize(
     ("failure", "keep_process_groups"),
-    [(None, False), (None, True), ("receiver", False), ("backup", False), ("skipped", False)],
+    [(None, False), (None, True), ("receiver", False), ("backup", False), ("skipped", False), ("training", False)],
 )
 def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure, keep_process_groups):
     pytest.importorskip("megatron.core", exc_type=ImportError)
@@ -117,8 +117,14 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
         torch.testing.assert_close(events[0][1], snapshot)
     elif failure:
         with pytest.raises(RuntimeError, match=f"injected {failure} error"):
-            module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
+            if failure == "training":
+                actor.train = Mock(side_effect=RuntimeError("injected training error"))
+                actor.train_and_update_weights(0)
+            else:
+                module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
         assert actor._actor_weights_pending_sync and not actor._training_state_parked
+        if failure == "training":
+            assert not events
         assert "release" not in events and "resume" not in events
     else:
         module.MegatronTrainRayActor.update_weights.__wrapped__(actor)

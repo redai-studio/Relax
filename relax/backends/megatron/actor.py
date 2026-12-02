@@ -3167,17 +3167,30 @@ class MegatronTrainRayActor(TrainRayActor):
         self._actor_weights_pending_sync = True
         return weights, event
 
+    def train_and_update_weights(self, rollout_id: int) -> None:
+        """Start local weight preparation without another Ray dispatch."""
+        training_error = ""
+        try:
+            self.train(rollout_id)
+        except Exception as error:
+            training_error = f"{type(error).__name__}: {error}"
+        self.update_weights(training_error=training_error)
+
     @timer
-    def update_weights(self) -> None:
+    def update_weights(self, *, training_error: str | None = None) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
         from .weight_update.utils import run_rank0_rpc_calls, run_with_distributed_error_check
 
         self._flush_resident_sft_parameters()
         retain_actor_weights = getattr(self, "_actor_weights_pending_sync", False)
-        if retain_actor_weights:
+        if retain_actor_weights or training_error is not None:
 
             def prepare_actor_weights_for_sync():
+                if training_error:
+                    raise RuntimeError(training_error)
+                if not retain_actor_weights:
+                    return None
                 if self._active_model_tag != "actor" or set(self.weights_backuper.backup_tags) != {"actor"}:
                     raise RuntimeError("Source weight sync requires the live actor version")
                 weights = self._live_weights_for_sync()
@@ -3189,7 +3202,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
                 return weights, backup_done
 
-            weights, backup_done = run_with_distributed_error_check(prepare_actor_weights_for_sync, get_gloo_group())
+            prepared = run_with_distributed_error_check(prepare_actor_weights_for_sync, get_gloo_group())
+            if retain_actor_weights:
+                weights, backup_done = prepared
 
         if getattr(self, "_use_dcs_hybrid_weight_sync", False):
             if self.args.offload_train:
