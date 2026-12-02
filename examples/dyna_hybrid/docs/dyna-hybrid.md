@@ -15,9 +15,9 @@ DYNA_HYBRID_CONFIG=examples/dyna_hybrid/configs/dyna-hybrid-balanced-resident.ya
 bash examples/dyna_hybrid/scripts/run-qwen35-9B-dyna-hybrid.sh
 ```
 
-首次启动时从 `MODEL_DIR/Qwen3.5-9B` 初始化，随后每 5 次训练更新和最后一次更新保存 checkpoint，保留最近 2 份。保持 `SAVE_DIR`、`EXP_NAME` 和训练配置一致，重新运行即可从该目录恢复。切换实验配方时，给新实验设置独立的 `EXP_NAME`。TP4 的 `fixed` 和 `dynamic` 入口默认使用不同的实验名。
+首次启动时从 `MODEL_DIR/Qwen3.5-9B` 初始化，随后每 5 次训练更新和最后一次更新保存 checkpoint，保留最近 2 份。中断后恢复时，使用仍有剩余训练步的 checkpoint，并确认 `${SAVE_DIR}/${EXP_NAME}/dataset/global_dataset_state_dict_<rollout_id>.pt` 对应同一次保存。保持 `SAVE_DIR`、`EXP_NAME`、训练配置及数据一致，再重新运行。缺少匹配游标时，训练步和采样位置可能不一致。重跑已结束的实验或切换配方时，请使用新 `EXP_NAME`。TP4 的 `fixed` 和 `dynamic` 入口默认使用不同的实验名。
 
-ClearML 项目由 `PROJECT_NAME` 控制，默认为 `Relax/dev/dapo-math`。每次运行使用带时间戳的任务名和日志文件名，日志位于 `examples/dyna_hybrid/scripts/log/`。Ray 默认阻塞等待并跟随日志，设 `RAY_NO_WAIT=1` 可只提交。使用已有集群时，通过项目的 `scripts/entrypoint/ray-job.sh` 启动，并用 `RAY_JOBS_ADDRESS` 指定 Jobs HTTP 地址。
+ClearML 项目由 `PROJECT_NAME` 控制，默认为 `Relax/dev/dapo-math`。每次运行使用带时间戳的任务名和日志文件名，日志位于 `examples/dyna_hybrid/scripts/log/`。Ray 默认阻塞等待并跟随日志，设 `RAY_NO_WAIT=1` 可只提交。使用已有集群时，通过项目的 `scripts/entrypoint/ray-job.sh` 启动，并用 `RAY_JOBS_ADDRESS` 指定 Jobs HTTP 地址。默认清理还需要从提交机连接 Ray Core。请从能自动发现该集群的节点运行，或将 `RAY_ADDRESS` 指向同一个集群的 Ray Core 地址。若上传的 `WORKING_DIR` 是数据目录而非 Relax checkout，driver 需要能访问提交时的 checkout 路径；配方的相对路径从该 checkout 解析。
 
 ## 配方选择
 

@@ -2931,10 +2931,11 @@ class MegatronTrainRayActor(TrainRayActor):
 
         # Checkpoint collectives need the training groups. A resident Hybrid
         # actor already owns them and still needs them to publish its weights.
-        keep_resident_groups = self._reuse_dyna_hybrid_training_state and not getattr(
-            self, "_training_state_parked", True
+        reload_for_save = (
+            self.args.offload_train
+            and self._per_step_rollout
+            and (not self._reuse_dyna_hybrid_training_state or getattr(self, "_training_state_parked", True))
         )
-        reload_for_save = self.args.offload_train and self._per_step_rollout and not keep_resident_groups
         if reload_for_save:
             reload_process_groups()
 

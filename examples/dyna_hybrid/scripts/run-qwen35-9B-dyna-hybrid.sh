@@ -130,10 +130,8 @@ if [[ -n "${RAY_JOBS_ADDRESS:-}" ]]; then
     export RAY_API_SERVER_ADDRESS="${RAY_JOBS_ADDRESS}"
     RAY_JOB_ARGS+=(--address "${RAY_JOBS_ADDRESS}")
 fi
-JOB_ROOT="${RELAX_ROOT}"
 if [[ -n "${WORKING_DIR:-}" ]]; then
     RAY_JOB_ARGS+=(--working-dir "${WORKING_DIR}")
-    JOB_ROOT=.
 fi
 
 mkdir -p "${SCRIPT_DIR}/log"
@@ -143,8 +141,22 @@ ray job submit \
     --submission-id "${RUN_ID}" \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- \
-    bash -c 'cd "$1" || exit; shift; exec python3 -m relax.entrypoints.train "$@"' \
-    _ \
-    "${JOB_ROOT}" \
+    python3 -c '
+import os
+import sys
+from pathlib import Path
+
+checkout, uploaded_dir = sys.argv[1:3]
+# The uploaded runtime directory may contain assets without the checkout.
+if (
+    not uploaded_dir
+    or not Path("relax/entrypoints/train.py").is_file()
+    or not Path("examples/dyna_hybrid/configs").is_dir()
+):
+    os.chdir(checkout)
+os.execv(sys.executable, [sys.executable, "-m", "relax.entrypoints.train", *sys.argv[3:]])
+' \
+    "${RELAX_ROOT}" \
+    "${WORKING_DIR:-}" \
     "${TRAIN_ARGS[@]}" \
     2>&1 | tee "${SCRIPT_DIR}/log/${RUN_ID}.log"
