@@ -241,7 +241,7 @@ AGENTIC_ARGS=(
     --agentic-program-admission
     --agent-command "${AGENT_COMMAND}"
     --agent-cwd "${RELAX_ROOT}"
-    --agent-timeout 7200
+    --agent-timeout 10800
     --agentic-concurrency "${AGENTIC_CONCURRENCY}"
     --agentic-runtime-groups "${AGENTIC_RUNTIME_GROUPS}"
     --agentic-prepare-groups "${AGENTIC_PREPARE_GROUPS}"
