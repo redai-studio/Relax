@@ -156,8 +156,9 @@ def install(args) -> None:
         [
             sys.executable,
             "-c",
-            "import torch; from emerging_optimizers.registry import get_optimizer_cls; "
-            "assert get_optimizer_cls('muon') is not None; assert not torch.cuda.is_initialized()",
+            "import torch; from emerging_optimizers.orthogonalized_optimizers import Muon; "
+            "from emerging_optimizers.registry import get_optimizer_cls; "
+            "assert get_optimizer_cls('muon') is Muon; assert not torch.cuda.is_initialized()",
         ],
         env=clean,
     )
