@@ -185,6 +185,7 @@ def test_sft_init_data_pipeline_resolves_s3_path(monkeypatch, sft_module):
         eval_size=None,
         global_batch_size=1,
         custom_rm_path=None,
+        custom_generate_function_path=None,
     )
     obj = _make_sft_instance(config, sft_module)
 

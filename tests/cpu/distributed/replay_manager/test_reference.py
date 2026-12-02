@@ -146,11 +146,9 @@ def test_debug_dump_uses_full_routes_and_rejects_explicit_references(monkeypatch
     args = SimpleNamespace(
         train_backend="megatron",
         colocate=True,
-        fully_async=False,
-        hybrid=False,
-        qkv_format="thd",
         use_rollout_routing_replay=True,
         load_debug_rollout_data="dump.pt",
+        fully_async=False,
     )
     monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "0")
     validate_reference_training(args)
@@ -164,7 +162,6 @@ def test_reference_training_rejects_unwired_consumers_before_startup(monkeypatch
     monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "1")
     args = SimpleNamespace(
         train_backend="fsdp" if mode == "fsdp" else "megatron",
-        qkv_format="thd",
         colocate=mode == "colocate",
         hybrid=mode == "hybrid",
         fully_async=mode == "fully_async",
@@ -187,9 +184,7 @@ def test_reference_training_rejects_unwired_consumers_before_startup(monkeypatch
 )
 def test_reference_r3_rejects_unsupported_router_layout(monkeypatch, field, reason):
     monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "1")
-    args = SimpleNamespace(
-        train_backend="megatron", qkv_format="thd", fully_async=True, use_rollout_routing_replay=True
-    )
+    args = SimpleNamespace(train_backend="megatron", fully_async=True, use_rollout_routing_replay=True, hybrid=False)
     setattr(args, field, True)
     with pytest.raises(ValueError, match=reason):
         validate_reference_training(args)
@@ -326,6 +321,7 @@ def native_write(published, monkeypatch):
         use_opd=False,
         debug_train_only=False,
         save_debug_rollout_data=None,
+        custom_generate_function_path=None,
     )
     return args, sample, manager.register_producer({"moe"})
 
@@ -635,7 +631,7 @@ async def test_late_route_after_custom_failure_is_reclaimed(published, native_wr
     async def fail(args, row, params):
         candidate = copy(row)
         work = (
-            receive(SimpleNamespace(), candidate, params)
+            receive(SimpleNamespace(custom_generate_function_path=None), candidate, params)
             if late == "native-response"
             else run_custom(receive, candidate)
         )
