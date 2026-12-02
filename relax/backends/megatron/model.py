@@ -41,8 +41,8 @@ from relax.backends.megatron.async_checkpoint import (
 )
 from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
-from relax.utils import device as device_utils
 from relax.models.common.lora import finalize_lora_models
+from relax.utils import device as device_utils
 from relax.utils import tracking_utils
 from relax.utils.agentic_obs import agentic_obs_enabled
 from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS

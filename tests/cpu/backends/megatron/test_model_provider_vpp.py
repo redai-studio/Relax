@@ -229,6 +229,8 @@ def test_bridge_provider_forwards_fp32_residual_and_pipeline_dtype(monkeypatch, 
     assert provider.fp32_residual_connection is enabled
     assert provider.pipeline_dtype == (torch.float32 if enabled else torch.bfloat16)
     assert provider.finalized
+
+
 @pytest.mark.parametrize(
     "provider_overrides,fusion_flag,expected",
     [

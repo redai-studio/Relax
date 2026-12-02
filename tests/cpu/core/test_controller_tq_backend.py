@@ -32,6 +32,7 @@ def _config(**overrides: Any) -> SimpleNamespace:
         "max_staleness": 0,
         "partial_rollout": False,
         "use_dynamic_global_batch_size": False,
+        "generation_task": "text",
         "over_sampling_batch_size": 0,
     }
     values.update(overrides)

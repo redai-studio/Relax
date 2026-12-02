@@ -554,6 +554,8 @@ def test_sequence_workload_rejects_invalid_moe_topk():
     config.text_config.num_experts_per_tok = config.text_config.num_experts + 1
     with pytest.raises(ValueError, match="num_experts_per_tok"):
         SequenceFlopsEstimator.from_config(config)
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_heterogeneous_fallback_does_not_read_global_dimensions(nested):
     class HeterogeneousConfig:
