@@ -119,6 +119,28 @@ def test_rollout_metrics_preserve_reward_categories_cache_and_effective_lengths(
     assert samples == before
 
 
+def test_rollout_metrics_reports_storage_hits_from_engine_response():
+    args = _args()
+    args.sglang_hicache_storage_backend = "mooncake"
+    restored = Sample(response_length=2)
+    restored.prefix_cache_info.add(
+        {
+            "prompt_tokens": 10,
+            "cached_tokens": 8,
+            "cached_tokens_details": {"device": 1, "host": 1, "storage": 6},
+        }
+    )
+    miss = Sample(response_length=2)
+    miss.prefix_cache_info.add({"prompt_tokens": 10, "cached_tokens": 0, "cached_tokens_details": None})
+    restored = Sample.from_dict(restored.to_dict())
+
+    assert compute_metrics_from_samples(args, [miss])["prefix_cache_storage_cached_tokens"] == 0
+    metrics = compute_metrics_from_samples(args, [restored, miss])
+    assert metrics["prefix_cache_storage_cached_tokens"] == 6
+    assert metrics["prefix_cache_storage_hit_rate"] == pytest.approx(0.3)
+    assert metrics["prefix_cache_hit_rate"] == pytest.approx(0.4)
+
+
 def test_rollout_metrics_unrewarded_samples_keep_non_reward_statistics():
     metrics = compute_metrics_from_samples(_args(log_reward_category="category"), [Sample(response_length=2)])
     assert metrics["response_len/mean"] == 2

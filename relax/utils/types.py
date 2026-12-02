@@ -156,6 +156,7 @@ class Sample:
     class PrefixCacheInfo:
         cached_tokens: int = 0
         total_prompt_tokens: int = 0
+        storage_cached_tokens: int = 0
 
         @property
         def prefix_cache_hit_rate(self) -> float:
@@ -163,6 +164,8 @@ class Sample:
 
         def add(self, meta_info: dict):
             self.cached_tokens += meta_info.get("cached_tokens", 0)
+            details = meta_info.get("cached_tokens_details") or {}
+            self.storage_cached_tokens += details.get("storage", 0) or 0
             # new_tokens = input_tokens - cached_tokens
             self.total_prompt_tokens += meta_info.get("prompt_tokens", 0)
 
@@ -170,6 +173,7 @@ class Sample:
             return {
                 "cached_tokens": self.cached_tokens,
                 "total_prompt_tokens": self.total_prompt_tokens,
+                "storage_cached_tokens": self.storage_cached_tokens,
             }
 
         @staticmethod
@@ -177,6 +181,7 @@ class Sample:
             info = Sample.PrefixCacheInfo()
             info.cached_tokens = data.get("cached_tokens", 0)
             info.total_prompt_tokens = data.get("total_prompt_tokens", 0)
+            info.storage_cached_tokens = data.get("storage_cached_tokens", 0)
             return info
 
     prefix_cache_info: PrefixCacheInfo = field(default_factory=PrefixCacheInfo)

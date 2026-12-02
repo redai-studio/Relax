@@ -627,6 +627,18 @@ class SGLangEngine(RayActor):
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6
         self.server_port = server_args_dict["port"]
+        if server_args_dict.get("hicache_storage_backend") == "mooncake":
+            from inspect import getsource
+            from uuid import uuid4
+
+            from sglang.srt.managers.scheduler import Scheduler
+
+            if "SGLANG_RELAX_POLICY_CACHE_NAMESPACE" not in getsource(Scheduler.handle_generate_request):
+                raise RuntimeError("Mooncake HiCache requires the Relax SGLang runtime patch")
+            os.environ.setdefault("MOONCAKE_LOCAL_HOSTNAME", self.server_host.strip("[]"))
+            run_namespace = getattr(self.args, "_mooncake_cache_namespace", None) or uuid4().hex
+            model = server_args_dict.get("served_model_name") or server_args_dict["model_path"]
+            os.environ["SGLANG_RELAX_POLICY_CACHE_NAMESPACE"] = f"{run_namespace}:{self.is_policy_engine}:{model}"
 
         # Start the engine first so the server is healthy before we create the
         # DCS client.  Creating the client before the server is ready can cause
