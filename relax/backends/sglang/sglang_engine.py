@@ -655,12 +655,6 @@ class SGLangEngine(RayActor):
 
     def _init_normal(self, server_args_dict, *, apply_policy_load_plan: bool = True):
         if apply_policy_load_plan:
-            expected = getattr(self.args, "dsv41_routed_fp8", None)
-            if expected is not None:
-                actual = os.environ.get("RELAX_DSV41_ROUTED_FP8")
-                if actual != expected:
-                    raise RuntimeError(f"Rank {self.rank}: RELAX_DSV41_ROUTED_FP8={actual!r}, expected {expected!r}")
-                logger.info(f"Rollout rank {self.rank} verified RELAX_DSV41_ROUTED_FP8={actual} before model load")
             if self._is_scaled_out:
                 server_args_dict = _materialize_scaled_out_s3_model(server_args_dict, self.args)
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
@@ -683,6 +677,10 @@ class SGLangEngine(RayActor):
         # the parent's os.environ at spawn time.
         external_pkg = getattr(self.args, "sglang_external_model_package", None)
         if external_pkg:
+            if apply_policy_load_plan and external_pkg == "relax.backends.sglang.deepseekv41":
+                os.environ["RELAX_DSV41_CAPTURE_VISION_ROUTES"] = (
+                    "1" if server_args_dict.get("enable_return_routed_experts") else "0"
+                )
             os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = external_pkg
             os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = external_pkg
             arch = _resolve_external_model_arch(external_pkg)
