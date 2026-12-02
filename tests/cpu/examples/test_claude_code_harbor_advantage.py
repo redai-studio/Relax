@@ -14,15 +14,13 @@ import pytest
 
 from examples.claude_code_harbor.advantage import advantage_func, score_centering_advantage
 from relax.agentic.pipeline import GroupExport, SampleExport, SessionExport
-from relax.agentic.pipeline.prepare import PrepareDomain
 from relax.agentic.pipeline.reward import RewardDomain
 from relax.agentic.pipeline.runtime import RuntimeDomain, _SessionShardBinding
-from relax.agentic.pipeline.transfer import TransferDomain
 from relax.agentic.profile import TRACE_KEY
 from relax.utils.types import Sample
 from tests.cpu.components.test_agentic_streaming_handoff import _args as _conversion_args
 from tests.cpu.components.test_agentic_streaming_handoff import _samples
-from tests.cpu.test_agentic_rollout import AgenticResidentPipeline, _runtime_args
+from tests.cpu.test_agentic_rollout import _runtime_args
 
 
 def _metadata(rewards):
@@ -33,9 +31,12 @@ def _metadata(rewards):
 
 
 @pytest.mark.parametrize("reward", [0.0, 1.0])
-def test_sc_rejects_uniform_reward_groups(reward):
+def test_sc_returns_zero_advantages_for_uniform_reward_groups(reward):
     metadata = _metadata([reward] * 8)
-    assert score_centering_advantage(metadata) is None
+    assert score_centering_advantage(metadata) == [
+        {"context-0": 0.0, "context-1": 0.0},
+        *[{"context-0": 0.0} for _ in range(7)],
+    ]
     assert advantage_func(metadata) is None
 
 
@@ -51,10 +52,8 @@ def test_sc_centers_logical_sessions_without_std_normalization():
 
 
 @pytest.mark.asyncio
-async def test_sc_and_dynamic_filter_group_metrics_reset_between_reports():
-    args = _runtime_args(
-        agentic_custom_advantage_path="examples.claude_code_harbor.advantage.score_centering_advantage"
-    )
+async def test_custom_advantage_and_dynamic_filter_group_metrics_reset_between_reports():
+    args = _runtime_args(agentic_custom_advantage_path="examples.claude_code_harbor.advantage.advantage_func")
     reward = RewardDomain(args, "train", group_filter=lambda samples: samples[0].metadata["keep"])
 
     def group(group_id: str, rewards: list[float], *, keep: bool) -> GroupExport:
@@ -78,8 +77,8 @@ async def test_sc_and_dynamic_filter_group_metrics_reset_between_reports():
             ),
         )
 
-    sc_rejected = group("sc-rejected", [0.0] * 8, keep=True)
-    assert not await reward.apply_custom_advantage(sc_rejected)
+    custom_rejected = group("custom-rejected", [0.0] * 8, keep=True)
+    assert not await reward.apply_custom_advantage(custom_rejected)
 
     dynamic_rejected = group("dynamic-rejected", [1.0] + [0.0] * 7, keep=False)
     assert await reward.apply_custom_advantage(dynamic_rejected)
@@ -116,11 +115,17 @@ async def test_sc_and_dynamic_filter_group_metrics_reset_between_reports():
 
 
 @pytest.mark.asyncio
-async def test_sc_rejection_replenishes_512_logical_sessions(monkeypatch):
+@pytest.mark.parametrize("filter_enabled", [False, True])
+async def test_dynamic_zero_variance_filter_controls_replenishment(monkeypatch, filter_enabled):
+    from relax.agentic import rollout as agentic_rollout
+
     values = vars(_runtime_args())
     values.update(vars(_conversion_args()))
     values.update(
         agentic_custom_advantage_path="examples.claude_code_harbor.advantage.score_centering_advantage",
+        dynamic_sampling_filter_path=(
+            "examples.claude_code_harbor.filters.check_outcome_reward_nonzero_std" if filter_enabled else None
+        ),
         rollout_batch_size=64,
         over_sampling_batch_size=64,
         rollout_global_dataset=False,
@@ -185,9 +190,11 @@ async def test_sc_rejection_replenishes_512_logical_sessions(monkeypatch):
                     continue
                 row.session_id = spec.session_id
                 row.metadata = {**spec.metadata, TRACE_KEY: {"turns": []}}
-                row.reward = row.metadata["outcome_reward"]
+                row.reward = None
                 row.custom_advantage = None
                 exports.append(SampleExport(name=f"context-{len(exports)}", sample=row))
+            # Match Harbor: only the representative export has a metric reward.
+            exports[-1].sample.reward = spec.metadata["outcome_reward"]
             result.completion.set_result(SessionExport(exports=tuple(exports)))
 
     async def release_group(group_id):
@@ -217,45 +224,45 @@ async def test_sc_rejection_replenishes_512_logical_sessions(monkeypatch):
         payload = pickle.loads(pickle.dumps(data))
         writes.append((payload, is_last))
 
-    transfer = TransferDomain(args=args)
-    pipeline = AgenticResidentPipeline(
-        args,
-        PrepareDomain("train", data_source, runtime),
-        runtime,
-        RewardDomain(args, "train", group_filter=None),
-        transfer,
-        SimpleNamespace(async_put=async_put),
+    monkeypatch.setattr(RuntimeDomain, "connect", AsyncMock(return_value=runtime))
+    await agentic_rollout._init_agentic_resident_pipeline_async(
+        args, data_source, SimpleNamespace(async_put=async_put)
     )
+    pipeline = agentic_rollout._RESIDENT_PIPELINE
+    transfer = pipeline.transfer_domain
+    decided_groups = 89 if filter_enabled else 64
+    filtered_groups = 25 if filter_enabled else 0
     try:
         output = await asyncio.wait_for(pipeline.run_step(0), timeout=20)
         assert len(output.samples) == 64
-        assert output.metrics["rollout/groups_total"] == 89
+        assert output.metrics["rollout/groups_total"] == decided_groups
         assert output.metrics["rollout/groups_accepted"] == 64
-        assert output.metrics["rollout/groups_filtered"] == 25
-        assert output.metrics["rollout/groups_filtered_custom_advantage"] == 25
-        assert output.metrics["rollout/groups_filtered_dynamic"] == 0
-        assert output.metrics["rollout/groups_filter_ratio"] == pytest.approx(25 / 89)
+        assert output.metrics["rollout/groups_filtered"] == filtered_groups
+        assert output.metrics["rollout/groups_filtered_custom_advantage"] == 0
+        assert output.metrics["rollout/groups_filtered_dynamic"] == filtered_groups
+        assert output.metrics["rollout/groups_filter_ratio"] == pytest.approx(filtered_groups / decided_groups)
         assert output.metrics["rollout/groups_delivered"] == 64
-        assert rollout_log.call_args.args[3]["rollout/groups_total"] == 89
-        assert rollout_log.call_args.args[3]["rollout/groups_filtered"] == 25
-        assert fetched == list(range(89))
+        assert rollout_log.call_args.args[3]["rollout/groups_total"] == decided_groups
+        assert rollout_log.call_args.args[3]["rollout/groups_filtered"] == filtered_groups
+        assert fetched == list(range(decided_groups))
         assert len(fetch_sizes) > 1
-        assert not pending
+        assert len(pending) == 89 - decided_groups
         # Concurrent ready groups may be coalesced in one TQ write.
         assert 1 < len(writes) <= 64
         assert [is_last for _, is_last in writes] == [False] * (len(writes) - 1) + [True]
         assert len(set(writes[0][0]["sample_indices"].tolist())) < 512
         indices = [index for data, _ in writes for index in data["sample_indices"].tolist()]
         assert len(indices) == 576
-        assert set(indices) == set(range(200, 712))
+        assert set(indices) == set(range(filtered_groups * 8, decided_groups * 8))
         for group in output.samples:
             assert len(group) == 9
             assert len({row.index for row in group}) == 8
             for row in group:
-                assert row.custom_advantage == (0.875 if row.index % 8 == 0 else -0.125)
+                expected = 0.0 if row.index < 200 else (0.875 if row.index % 8 == 0 else -0.125)
+                assert row.custom_advantage == expected
         assert transfer.total_debt == 0
     finally:
-        await asyncio.wait_for(pipeline.shutdown(), timeout=20)
+        await asyncio.wait_for(agentic_rollout._shutdown_agentic_resident_pipeline_async(), timeout=20)
     assert runtime.resident_group_count == 0
-    assert len(set(released)) == 89
+    assert len(set(released)) == decided_groups
     assert not specs_by_group

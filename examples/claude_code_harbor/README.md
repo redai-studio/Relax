@@ -100,7 +100,7 @@ sysctl -w user.max_user_namespaces=65536
 
 本脚本显式开启 GDN stable softplus、Prefill BF16 beta 与 coherent fullcore 路径（`RELAX_GDN_STABLE_SOFTPLUS=1`、`RELAX_GDN_PREFILL_BETA_BF16=1`、`RELAX_GDN_PREFILL_FULLCORE=1`；fullcore 要求 beta 同时开启），并开启 PLE FP32 gate、HC fixed down 和 MCore weighted activation（`RELAX_QWEN38_PLE_MCORE_GATE=1`、`RELAX_QWEN38_HC_FIXED_DOWN=1`、`RELAX_MOE_MCORE_WEIGHTED_ACTIVATION=1`）。这些开关经 Ray runtime env 和 worker 传播名单传入实际推理进程。HC precision scope 保持 `both`，旧 HC / routed / shared 匹配分支保持关闭；attention TP FP32 reduction 默认关闭（`RELAX_SG_ATTN_TP_FP32_REDUCE=0`）。
 
-`config.yaml` 的 `claude_code.max_context_tokens` 设为 131072，脚本读取该值并统一设置训练 sequence length、rollout 和 SGLang context length。默认每轮 64 个 prompt group、每组 8 个 session，共 512 个逻辑训练样本；SC 拒绝零方差组（全成功或全失败），由现有流水线继续补采，直到凑齐 64 个有效组、512 个逻辑 Session；被拒绝的组不占训练批次名额。混合奖励组只减组内均值，不除以标准差。
+`config.yaml` 的 `claude_code.max_context_tokens` 设为 131072，脚本读取该值并统一设置训练 sequence length、rollout 和 SGLang context length。默认每轮 64 个 prompt group、每组 8 个 session，共 512 个逻辑训练样本；通过 `--dynamic-sampling-filter-path examples.claude_code_harbor.filters.check_outcome_reward_nonzero_std` 过滤零方差组（全成功或全失败），由现有流水线继续补采，直到凑齐 64 个有效组、512 个逻辑 Session；被拒绝的组不占训练批次名额。过滤器读取各导出的 `outcome_reward` metadata，兼容同一 Session 的多个导出。SC advantage 只减组内均值，不除以标准差，也不拒绝组；移除该过滤参数后，零方差组仍会生成 advantage 并进入训练。
 
 默认 `AGENTIC_RUNTIME_GROUPS=128`、`AGENTIC_PREPARE_GROUPS=8`、`AGENTIC_CONCURRENCY=136`。Runtime 只计算已放行且尚未完成的组，Prepare、Reward 和完成缓冲不计入 128 组目标。组完成或受控失败后补位；每个训练 batch 仍收集 64 个完整组、512 个逻辑 Session，未完成组和 FIFO 完成缓冲交给后续 batch。
 

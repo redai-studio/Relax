@@ -224,6 +224,7 @@ ROLLOUT_ARGS=(
     --num-rollout "${NUM_ROLLOUT}"
     --rollout-batch-size "${ROLLOUT_BATCH_SIZE}"
     --over-sampling-batch-size "${OVER_SAMPLING_BATCH_SIZE}"
+    --dynamic-sampling-filter-path examples.claude_code_harbor.filters.check_outcome_reward_nonzero_std
     --n-samples-per-prompt "${N_SAMPLES}"
     --global-batch-size "$((ROLLOUT_BATCH_SIZE * N_SAMPLES))"
     --num-steps-per-rollout 1
