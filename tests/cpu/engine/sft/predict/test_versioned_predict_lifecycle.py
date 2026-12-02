@@ -20,6 +20,7 @@ def trainer(monkeypatch):
             offload_train=True,
             offload_rollout=True,
             rm_type=None,
+            custom_rm_path=None,
             disable_eval_async_judge=False,
             reward_key=None,
             eval_reward_key=None,

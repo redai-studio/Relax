@@ -51,12 +51,13 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         reward_max_concurrency=64,
         reward_num_workers=4,
     )
-    state = SimpleNamespace(abort_event=asyncio.Event())
+    state = SimpleNamespace(abort_event=asyncio.Event(), custom_rm_path=None)
     state.partial_genrm = PartialGenRM.from_args(args, state)
     state.partial_genrm.tokenizers["__default__"] = SimpleNamespace(
         apply_chat_template=lambda *args, **kwargs: [10],
         eos_token_id=99,
         decode=lambda ids, **kwargs: "".join({1: "pre", 2: "fix"}[i] for i in ids),
+        custom_rm_path=None,
     )
     monkeypatch.setattr(state.partial_genrm, "_get_engine_urls", AsyncMock(return_value=["http://judge"]))
     monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: state)
