@@ -339,8 +339,6 @@ class ShardP2PSynchronizer:
                         geometry=geometries[tp_rank],
                         writes=prepared_writes[tp_rank],
                         plan_hash=self._plan_hashes[tp_rank],
-                        batched=True,
-                        cache_plan=True,
                         audit_native=audit_native,
                     )
                     for tp_rank in range(self.tp_size)

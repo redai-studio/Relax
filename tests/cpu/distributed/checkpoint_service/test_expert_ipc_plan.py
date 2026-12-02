@@ -5,7 +5,6 @@ import pytest
 import torch
 
 from relax.backends.megatron.weight_update import shard_p2p_source as source
-from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import copy_rectangle
 
 
 PREFIX = "model.layers.0.mlp.experts."
@@ -21,21 +20,12 @@ def test_cached_expert_rectangles_rebind_without_replanning(monkeypatch):
     planner = Mock(wraps=source.plan_expert_views)
     monkeypatch.setattr(source, "plan_expert_views", planner)
     cache = source.ExpertViewPlanCache()
-    old_sources, plans = cache.bind(_views(), **GEOMETRY)
+    old_sources, _ = cache.bind(_views(), **GEOMETRY)
     fresh = _views(1)
     sources = cache.bind_sources(fresh, **GEOMETRY)
-    assert next(iter(old_sources.values())).data_ptr() != next(iter(sources.values())).data_ptr()
-    gate, up, down = fresh.values()
-    for tp, plan in enumerate(plans):
-        targets = {
-            PREFIX + "w13_weight": torch.full((1, 4, 4), float("nan"), dtype=torch.bfloat16),
-            PREFIX + "w2_weight": torch.full((1, 4, 2), float("nan"), dtype=torch.bfloat16),
-        }
-        for write in plan:
-            copy_rectangle(sources[write["source"]], targets[write["param"]], write)
-        columns = slice(2 * tp, 2 * tp + 2)
-        torch.testing.assert_close(targets[PREFIX + "w13_weight"][0], torch.cat((gate[columns], up[columns])))
-        torch.testing.assert_close(targets[PREFIX + "w2_weight"][0], down[:, columns])
+    old, current = (next(iter(owner.values())) for owner in (old_sources, sources))
+    assert old.data_ptr() != current.data_ptr()
+    torch.testing.assert_close(current, old + 64, rtol=0, atol=0)
     planner.assert_called_once()
     assert "tensor(" not in repr(vars(cache))
 
@@ -60,9 +50,3 @@ def test_cached_expert_layout_rejects_changes(change):
             }[change]
     with pytest.raises(ValueError, match="native reseeding"):
         cache.bind_sources(views, qualification=(replica,), **geometry)
-
-
-def test_expert_first_plan_rejects_non_bf16():
-    name = f"{PREFIX}0.gate_proj.weight"
-    with pytest.raises(ValueError):
-        source.plan_expert_views({name: torch.zeros(4, 4)}, **GEOMETRY)

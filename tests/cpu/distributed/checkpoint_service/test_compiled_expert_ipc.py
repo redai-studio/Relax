@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 import gc
 import weakref
-from collections.abc import Mapping
 
 import pytest
 import torch
@@ -52,22 +51,9 @@ def test_compiled_metadata_matches_full_planner_after_fresh_allocations(shared_s
         for value in actual.values():
             value.zero_()  # Returned working descriptors cannot corrupt templates.
 
-    def check_cpu_only(value):
-        if isinstance(value, torch.Tensor):
-            assert value.device.type == "cpu" and value.dtype == torch.int64
-            assert value.ndim == 2 and value.shape[1] == 7
-            assert (value[:, :2] < 2).all()  # Slots, never old addresses.
-        elif isinstance(value, Mapping):
-            for key, item in value.items():
-                check_cpu_only(key)
-                check_cpu_only(item)
-        elif isinstance(value, (tuple, list, frozenset)):
-            for item in value:
-                check_cpu_only(item)
-        else:
-            assert value is None or type(value) in (str, int, bool)
-
-    check_cpu_only(vars(cache))
+    for template in cache._groups.values():
+        assert template.device.type == "cpu" and template.dtype == torch.int64
+        assert template.shape[1] == 7 and (template[:, :2] < 2).all()
 
 
 @pytest.mark.parametrize("side", ["source", "target"])

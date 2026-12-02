@@ -11,13 +11,8 @@ import torch
 
 from relax.backends.sglang.weight_loader import EXPERT_IPC_LOADER as EXPERT_IPC_LOADER
 from relax.backends.sglang.weight_loader import TP_IPC_LOADER as TP_IPC_LOADER
-from relax.distributed.checkpoint_service.backends.shard_p2p.common import snapshot_digests, worker_identity
-from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import (
-    CompiledIPC,
-    apply_ipc_plan,
-    validate_target_layouts,
-    validate_targets,
-)
+from relax.distributed.checkpoint_service.backends.shard_p2p.common import worker_identity
+from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import CompiledIPC, validate_target_layouts
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import ExpertGeometry
 from relax.distributed.checkpoint_service.backends.shard_p2p.plan import bind_delivery, fingerprint
 from relax.utils.logging_utils import get_logger
@@ -89,11 +84,6 @@ def refresh_native_metadata(model: torch.nn.Module, geometry: dict) -> None:
         model.load_weights([])
 
 
-def validate_expert_targets(writes: list[dict], parameters: dict, geometry: dict) -> None:
-    """Adapt native expert names and shapes to the shared storage contract."""
-    validate_targets(writes, parameters, target_shapes(geometry), source_world_size=geometry["source_world_size"])
-
-
 def _delivery_identity(command: dict) -> dict:
     return {key: command[key] for key in ("session", "engine", "tp_rank", "version", "nonce")}
 
@@ -129,31 +119,16 @@ def _prepare_delivery(model: torch.nn.Module, command: dict) -> dict:
     )
 
 
-def _accept_delivery(model: torch.nn.Module, command: dict) -> dict | None:
+def _accept_delivery(model: torch.nn.Module, command: dict) -> dict:
     pending = getattr(model, "_relax_expert_delivery", None)
-    if "delivery_hash" not in command:
-        if pending is not None or getattr(model, "_relax_expert_ipc", {}).get("delivery_hash") is not None:
-            raise ValueError("Prepared expert delivery cannot be omitted from its seed")
-        return None
     if (
         pending is None
         or pending["identity"] != _delivery_identity(command)
-        or pending["plan_hash"] != command["delivery_hash"]
+        or pending["plan_hash"] != command.get("delivery_hash")
         or pending["logical_plan_hash"] != command["plan_hash"]
     ):
         raise ValueError("Expert delivery was not prepared by this receiver")
     return pending
-
-
-def _copy_mode(command: dict) -> tuple[bool, bool]:
-    batched, cached = command.get("batched", False), command.get("cache_plan", False)
-    if type(batched) is not bool:
-        raise ValueError("Expert IPC batching must be an explicit boolean")
-    if type(cached) is not bool or cached and not batched:
-        raise ValueError("Expert IPC plan caching requires explicit batched mode")
-    if type(command.get("audit_native", False)) is not bool:
-        raise ValueError("Expert native audit must be an explicit boolean")
-    return cached, batched
 
 
 @torch.no_grad()
@@ -161,8 +136,6 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
     """Validate session and monotonic version before any source import."""
     if "tp" in command or "remote" in command:
         raise ValueError("This receiver supports local expert delivery only")
-    if "relay" in command or "relay_plan_hash" in command:
-        raise ValueError("Receiver relay is an archived experimental protocol")
     if (
         command.get("tp_rank") != tp_rank
         or type(command.get("version")) is not int
@@ -177,8 +150,7 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
     if command["op"] == "seed":
         if state is not None and (
             state["failed"]
-            or state.get("seed_pending", False)
-            or state.get("reference") is not None
+            or state["seed_pending"]
             or command["session"] != state["session"]
             or command["engine"] != state["engine"]
             or tp_rank != state["tp_rank"]
@@ -187,17 +159,8 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
             or command["nonce"] == state["nonce"]
         ):
             raise RuntimeError("An expert IPC session is already bound or cannot be safely reseeded")
-        cached, batched = _copy_mode(command)
-        audit_native = command.get("audit_native", False)
         binding = _accept_delivery(model, command)
-        # The prepare RPC decoded and owns its plan. A direct seed call still
-        # needs an independent description.
-        description = (
-            binding
-            if binding is not None
-            else json.loads(json.dumps(dict(geometry=command["geometry"], writes=command["writes"])))
-        )
-        geometry, writes = description["geometry"], description["writes"]
+        geometry, writes = binding["geometry"], binding["writes"]
         if (
             type(geometry.get("tp_size")) is not int
             or geometry["tp_size"] <= 0
@@ -208,30 +171,17 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
         ):
             raise ValueError("Expert IPC requires valid source and receiver coordinates")
         parameters = _parameters(model, geometry)
-        compiled_plan = None
-        if cached:
-            compiled_plan = CompiledIPC(
-                parameters,
-                writes,
-                geometry,
-                target_shapes=target_shapes(geometry),
-                owner_rotation=command["engine"] * geometry["tp_size"] + tp_rank,
-                write_ids=frozenset(binding["delivery"]["routes"]["cuda_ipc"]) if binding is not None else None,
-            )
-            plan_hash = compiled_plan.plan_hash
-        else:
-            validate_expert_targets(writes, parameters, geometry)
-            plan_hash = fingerprint(dict(geometry=geometry, writes=writes))
-        if command["plan_hash"] != plan_hash:
+        compiled_plan = CompiledIPC(
+            parameters,
+            writes,
+            geometry,
+            target_shapes=target_shapes(geometry),
+            owner_rotation=command["engine"] * geometry["tp_size"] + tp_rank,
+        )
+        if command["plan_hash"] != compiled_plan.plan_hash:
             raise ValueError("Expert IPC seed plan checksum differs")
         torch.cuda.synchronize()
-        audit_parameters = dict(parameters)
-        # The compiled copy compares every source bit with the still-intact
-        # native destination before writing. Unbatched paths keep hash/poison.
-        reference = (
-            ("native" if compiled_plan is not None else snapshot_digests(audit_parameters)) if audit_native else None
-        )
-        state = dict(
+        model._relax_expert_ipc = dict(
             session=command["session"],
             engine=command["engine"],
             tp_rank=tp_rank,
@@ -239,24 +189,15 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
             nonce=command["nonce"],
             geometry=geometry,
             writes=writes,
-            plan_hash=plan_hash,
-            reference=reference,
+            plan_hash=compiled_plan.plan_hash,
+            compiled_plan=compiled_plan,
+            audit_native=command["audit_native"],
             seed_pending=True,
-            failed=True,
-            batched=batched,
+            failed=False,
+            delivery=binding["delivery"],
+            delivery_hash=binding["plan_hash"],
         )
-        model._relax_expert_ipc = state
-        if compiled_plan is not None:
-            state["compiled_plan"] = compiled_plan
-        if audit_native and compiled_plan is None:
-            for parameter in audit_parameters.values():
-                parameter.fill_(float("nan"))
-        torch.cuda.synchronize()
-        state["failed"] = False
-        if binding is not None:
-            state["delivery"] = binding["delivery"]
-            state["delivery_hash"] = binding["plan_hash"]
-            del model._relax_expert_delivery
+        del model._relax_expert_delivery
         return
     if command["op"] != "apply":
         raise ValueError("Unknown expert IPC operation")
@@ -281,36 +222,12 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
         if key in bindings:
             raise ValueError("Duplicate expert IPC source binding")
         bindings[key] = item["payload"]
-    compiled_plan = state.get("compiled_plan")
-    if compiled_plan is not None:
-        if compiled_plan.plan_hash != state["plan_hash"]:
-            raise RuntimeError("Compiled expert IPC plan identity changed")
-        compiled_plan.apply(parameters, bindings, verify_native=state.get("reference") == "native")
-    else:
-        apply_ipc_plan(
-            parameters,
-            state["writes"],
-            bindings,
-            state["geometry"],
-            target_shapes=target_shapes(state["geometry"]),
-            batched=state["batched"],
-            owner_rotation=state["engine"] * geometry["tp_size"] + tp_rank,
-            write_ids=frozenset(state["delivery"]["routes"]["cuda_ipc"]) if "delivery" in state else None,
-        )
-    cold_reference = state.get("reference")
-    if cold_reference is not None and cold_reference != "native":
-        actual = snapshot_digests(parameters)
-        mismatched = sorted(
-            name for name in actual.keys() | cold_reference.keys() if actual.get(name) != cold_reference.get(name)
-        )
-        if mismatched:
-            raise RuntimeError(
-                "Expert IPC differs from the native-loader reference: "
-                f"engine={state['engine']} tp={tp_rank} "
-                f"mismatched={len(mismatched)}/{len(cold_reference)} first={mismatched[:6]}"
-            )
-    if cold_reference is not None:
-        del state["reference"]
+    compiled_plan = state["compiled_plan"]
+    if compiled_plan.plan_hash != state["plan_hash"]:
+        raise RuntimeError("Compiled expert IPC plan identity changed")
+    verify_native = state.get("audit_native", False)
+    compiled_plan.apply(parameters, bindings, verify_native=verify_native)
+    if verify_native:
         logger.info(
             "COLOCATE_EXPERT_IPC_AUDIT engine=%d tp=%d version=%d parameters=%d exact=True",
             state["engine"],
@@ -318,16 +235,15 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
             command["version"],
             len(parameters),
         )
-        if compiled_plan is not None:
-            logger.info(
-                "COLOCATE_EXPERT_IPC_COMPILED engine=%d tp=%d version=%d rectangles=%d cpu_template_bytes=%d",
-                state["engine"],
-                tp_rank,
-                command["version"],
-                *compiled_plan.template_statistics,
-            )
+        logger.info(
+            "COLOCATE_EXPERT_IPC_COMPILED engine=%d tp=%d version=%d rectangles=%d cpu_template_bytes=%d",
+            state["engine"],
+            tp_rank,
+            command["version"],
+            *compiled_plan.template_statistics,
+        )
     refresh_native_metadata(model, state["geometry"])
-    state.pop("reference", None)
+    state.pop("audit_native", None)
     state.update(version=command["version"], nonce=command["nonce"], failed=False, seed_pending=False)
 
 
@@ -408,8 +324,10 @@ def _control_tp(
         header = tuple(command.get(key) for key in ("session", "engine", "op", "version", "previous_version"))
         header += ("delivery_hash" in command,)
         if command["op"] == "seed":
-            header += _copy_mode(command)
-            header += (command.get("audit_native", False),)
+            audit_native = command.get("audit_native")
+            if type(audit_native) is not bool:
+                raise ValueError("Expert native audit must be an explicit boolean")
+            header += (audit_native,)
         if command["op"] == "describe_tp":
             if command.get("description_hash") != fingerprint(command["description"]):
                 raise ValueError("Ordinary TP description checksum differs")

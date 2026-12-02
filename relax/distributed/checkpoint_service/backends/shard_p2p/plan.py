@@ -120,30 +120,8 @@ def validate_coverage(writes: list[dict], layouts: dict, *, source_world_size: i
     return set(intervals)
 
 
-def _source_fragment(write: dict) -> tuple:
-    return tuple(write[key] for key in ("source_rank", "source", "src_offset", "rows", "row_bytes", "src_stride")) + (
-        write.get("tp_rank"),
-    )
-
-
-def coalesce_writes(
-    writes: Sequence[dict],
-    *,
-    max_bytes: int | None = None,
-    protected_sources: frozenset = frozenset(),
-    allow_strided: bool = False,
-) -> list[dict]:
-    """Merge adjacent source AND destination ranges during cold planning.
-
-    All other fields are semantic boundaries, including owner, target, source
-    producer and any adapter fields (e.g. expert TP slice). Never merge across
-    them, packed-wire mappings or separate source allocations. Input IDs must
-    be unique; merged IDs bind every original piece before receipts are built.
-    Direct-view transports may opt into affine row merging without copying the
-    intervening gaps. Packed transports keep their existing default.
-    """
-    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
-        raise ValueError("Invalid transfer merge byte budget")
+def coalesce_writes(writes: Sequence[dict], *, allow_strided: bool = False) -> list[dict]:
+    """Merge adjacent rectangles with matching source and target layouts."""
     geometry = {"id", "src_offset", "dst_offset", "rows", "row_bytes", "src_stride", "dst_stride"}
     entries, ids = [], set()
     for index, original in enumerate(writes):
@@ -161,10 +139,6 @@ def coalesce_writes(
             raise ValueError("Invalid transfer source or destination rectangle")
         write = _contiguous_write(dict(original))
         boundary = fingerprint({key: value for key, value in write.items() if key not in geometry})
-        if _source_fragment(write) in protected_sources:
-            # A shared pack must stay identical for every consumer. Independent
-            # per-target merging can otherwise turn A+B into AB plus another A.
-            boundary = fingerprint((boundary, original["id"]))
         entries.append((boundary, index, (write["id"],), write))
 
     # Join columns first, then rows. This also joins rectangular tiles without
@@ -233,7 +207,7 @@ def coalesce_writes(
                             src_stride=strides["src"],
                             dst_stride=strides["dst"],
                         )
-                    if adjacent and (max_bytes is None or merged["rows"] * merged["row_bytes"] <= max_bytes):
+                    if adjacent:
                         joined[-1] = (min(index, old_index), old_members + members, merged)
                         continue
                 joined.append((index, members, write))
@@ -255,71 +229,8 @@ class TransferPlan:
     source_world_size: int
     writes: tuple[dict, ...]
 
-    @classmethod
-    def create(
-        cls,
-        target: str,
-        writes: Sequence[dict],
-        layouts: dict,
-        *,
-        source_world_size: int,
-        parameters: set[str],
-        max_bytes: int | None = None,
-        protected_sources: frozenset = frozenset(),
-    ) -> "TransferPlan":
-        if not target or not parameters or any(write["target"] != target for write in writes):
-            raise ValueError("Transfer plan has missing parameters or a misrouted target")
-        # Validate before rewriting: merging must never conceal malformed IDs,
-        # overlaps, missing parameters or an unauthorized owner.
-        if validate_coverage(writes, layouts, source_world_size=source_world_size) != parameters:
-            raise ValueError("Transfer plan must cover every selected native parameter")
-        merged = coalesce_writes(writes, max_bytes=max_bytes, protected_sources=protected_sources)
-        if validate_coverage(merged, layouts, source_world_size=source_world_size) != parameters:
-            raise ValueError("Merged transfer coverage differs from the native parameters")
-        return cls(target, source_world_size, tuple(merged))
-
-    @classmethod
-    def create_all(
-        cls,
-        plans: dict,
-        layouts: dict,
-        parameters: dict,
-        *,
-        max_bytes: int | None = None,
-    ) -> dict:
-        """Finalize a plane together, preserving existing multi-consumer packs.
-
-        Only unshared fragments are merged. Shared fragments need coordinated
-        merge decisions across ALL consumers, not just matching target sets.
-        """
-        uses = defaultdict(int)
-        for plan in plans.values():
-            for write in plan["writes"]:
-                uses[_source_fragment(_contiguous_write(write))] += 1
-        protected = frozenset(key for key, count in uses.items() if count > 1)
-        return {
-            key: cls.create(
-                key,
-                plan["writes"],
-                layouts[key],
-                source_world_size=plan["source_world_size"],
-                parameters=parameters[key],
-                max_bytes=max_bytes,
-                protected_sources=protected,
-            ).as_dict(
-                **{
-                    name: value
-                    for name, value in plan.items()
-                    if name not in {"target", "source_world_size", "writes"}
-                }
-            )
-            for key, plan in plans.items()
-        }
-
-    def as_dict(self, **metadata: Any) -> dict:
-        if {"target", "source_world_size", "writes"} & metadata.keys():
-            raise ValueError("Adapter metadata cannot replace common transfer geometry")
-        return dict(metadata, target=self.target, source_world_size=self.source_world_size, writes=list(self.writes))
+    def as_dict(self) -> dict:
+        return dict(target=self.target, source_world_size=self.source_world_size, writes=list(self.writes))
 
     def delivery(self, sources: Mapping[int, dict], receiver: dict) -> dict:
         """Partition an already validated union without weakening coverage.

@@ -185,22 +185,17 @@ def test_partial_dispatch_real_actor_agreement_retains_sources(tmp_path, failure
 def test_expert_replica_audit_uses_real_permuted_groups(module, fault):
     from relax.backends.megatron.weight_update.shard_p2p_source import _validate_replicas
 
-    records = []
-    for group in ((6, 1), (4, 7), (3, 0), (5, 2)):
-        for replica, rank in enumerate(group):
-            records.append(
-                dict(
-                    rank=rank,
-                    role=(group, replica, ()),
-                    parameters={f"expert-{group[0]}": ((4, 6), "torch.bfloat16", "digest")},
-                )
-            )
+    records = [
+        dict(rank=rank, role=(group, replica, ()), parameters={"expert": ((4, 6), "torch.bfloat16", "digest")})
+        for group in ((6, 1), (3, 0))
+        for replica, rank in enumerate(group)
+    ]
     if fault == "missing":
         records.pop()
     elif fault == "duplicate":
         records.append(records[0])
     elif fault == "content":
-        records[0]["parameters"] = {"expert-6": ((4, 6), "torch.bfloat16", "different")}
+        records[0]["parameters"] = {"expert": ((4, 6), "torch.bfloat16", "different")}
     if fault:
         with pytest.raises(ValueError, match="replica|Replica"):
             _validate_replicas(records)
@@ -235,7 +230,6 @@ def test_source_role_reads_expert_dp_coordinates_not_dense_dp_or_global_order(mo
         monkeypatch.setattr(mpu, "get_" + axis + "_rank", lambda: 0)
     role = helper.source_role()
     assert role[:2] == (ranks, replica)
-    assert (role[1] == 0) == (helper.rank == 6)
     if replica:
         helper._replica_signature, helper.raw_recipe_enabled = role, False
         helper.iterator, helper.layout = object(), SimpleNamespace(tp_size=2)

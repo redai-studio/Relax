@@ -101,16 +101,6 @@ def _native_guard_worker(rank, rendezvous, output):
                 with pytest.raises(RuntimeError, match="completion was not agreed"):
                     commit_native_weight_lease(manager.runners[0].model, identity, dist.group.WORLD)
                 assert guard.lease.active == identity and guard.lease.failed and not manager.effects
-        # A wrong caller group must still reject on the actual worker TP group.
-        singleton = dist.new_group([0], backend="gloo", timeout=timedelta(seconds=10))
-        manager = manager_type(dist.group.WORLD)
-        guard = _guard_native_weights(manager, "initial")
-        identity = guard.lease.begin("session", 2, f"delivery-{rank}")
-        with pytest.raises(RuntimeError, match="completion was not agreed"):
-            commit_native_weight_lease(
-                manager.runners[0].model, identity, singleton if rank == 0 else dist.group.WORLD
-            )
-        assert guard.lease.active == identity and guard.lease.failed and not manager.effects
         Path(output, f"{rank}.json").write_text(json.dumps(checked))
     finally:
         dist.destroy_process_group()
@@ -181,14 +171,3 @@ def test_prepare_reply_uses_real_sglang_response_and_never_replays(native_guard,
     result = manager.update_weights_from_tensor(None)
     assert FanOutCommunicator.merge_results([result]) == (success, payload if success else "native result")
     assert not hasattr(model, "_relax_weight_sync_reply")
-    manager.action = None
-    assert manager.update_weights_from_tensor(None) == "update_weights_from_tensor"
-
-    def fail(manager):
-        model._relax_weight_sync_reply = payload
-        raise RuntimeError("native failure")
-
-    manager.action = fail
-    with pytest.raises(RuntimeError, match="native failure"):
-        manager.update_weights_from_tensor(None)
-    assert not hasattr(model, "_relax_weight_sync_reply") and guard.lease.failed

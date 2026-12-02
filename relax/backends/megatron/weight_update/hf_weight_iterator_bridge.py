@@ -447,7 +447,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         if self._bf16_expert_buckets is not None:
             expert_chunks = self._iter_bf16_expert_chunks(megatron_local_weights)
             if self._packed_expert_sync:
-                yield from self.get_non_expert_hf_weight_chunks(megatron_local_weights, skip_names=skip_names)
+                yield from _chunk_with_mla_pairing(params, chunk_size)
                 # Packed projections are already split into native IPC chunks.
                 yield from expert_chunks
                 return

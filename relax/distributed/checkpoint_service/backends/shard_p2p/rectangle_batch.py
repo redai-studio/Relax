@@ -59,7 +59,7 @@ def rectangle_metadata(
             ]
         )
     # Interleave owners instead of draining one owner's entire model first.
-    # All destinations are disjoint, as checked by validate_expert_targets.
+    # The receiver checks that destination storage ranges are disjoint.
     output = {}
     for elements, descriptors in groups.items():
         by_source = defaultdict(list)

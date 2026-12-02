@@ -81,7 +81,7 @@ def _seed(setup, weights):
 
 @pytest.mark.parametrize(("separate", "up_first", "delegate"), [(False, False, "etp"), (True, True, "replicated")])
 def test_raw_recipe_changed_allocations_match_all_native_targets(setup, monkeypatch, separate, up_first, delegate):
-    from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import copy_rectangle
+    from tests.cpu.distributed.checkpoint_service._ipc_reference import rectangle_views
 
     setup.iterator._direct_expert_layout.up_proj_first = up_first
     if delegate == "replicated":
@@ -103,7 +103,8 @@ def test_raw_recipe_changed_allocations_match_all_native_targets(setup, monkeypa
                 "model.layers.0.mlp.experts.w2_weight": torch.full((2, 4, 3), float("nan"), dtype=torch.bfloat16),
             }
             for write in plan:
-                copy_rectangle(sources[write["source"]], targets[write["param"]], write)
+                src, dst = rectangle_views(sources[write["source"]], targets[write["param"]], write)
+                dst.copy_(src)
             gate, up, down = [
                 torch.stack([canonical[f"model.layers.0.mlp.experts.{e}.{part}_proj.weight"] for e in range(2)])
                 for part in ("gate", "up", "down")
@@ -154,7 +155,7 @@ def test_raw_recipe_rejects_seed_that_does_not_expose_full_storage(setup):
         setup.recipe.compile(setup.iterator, weights, 0, sources)
 
 
-def test_source_lifecycle_raw_cache_fallback_and_reconnect(setup, monkeypatch):
+def test_source_can_use_canonical_bindings_after_raw_seed(setup):
     from relax.backends.megatron.weight_update import shard_p2p_source as ipc
 
     source = object.__new__(ipc.MegatronShardP2PSource)
@@ -162,16 +163,8 @@ def test_source_lifecycle_raw_cache_fallback_and_reconnect(setup, monkeypatch):
     source._replica_signature = ((0,), 0, ((8, 0), (1, 0), (2, 0), (1, 0), (1, 0)))
     source.source_role = lambda: source._replica_signature
     source.reset()
-    sources, plans = source.local_plan(_weights(setup.iterator))
-    first, keys = source._raw_source_recipe, set(sources)
-    assert first is not None and all(plans)
-    with monkeypatch.context() as patch:
-        patch.setattr(ipc, "local_expert_plan", Mock(side_effect=AssertionError("hot rebuilt canonical plan")))
-        sources, plans = source.local_plan(_weights(setup.iterator, 1), sources_only=True)
-        assert set(sources) == keys and plans is None
+    source.local_plan(_weights(setup.iterator))
+    assert source.raw_recipe_available
     source.select_raw_recipe(False)
-    sources, plans = source.local_plan(_weights(setup.iterator, 2), sources_only=True)
-    assert sources and plans is None and source._raw_source_recipe is None
-    source.reset()
-    source.local_plan(_weights(setup.iterator, 3))
-    assert source._raw_source_recipe is not first and source.raw_recipe_available
+    sources, plans = source.local_plan(_weights(setup.iterator, 1), sources_only=True)
+    assert sources and plans is None and not source.raw_recipe_available

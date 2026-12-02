@@ -67,6 +67,19 @@ def transfer(monkeypatch):
         plan_hash=seed["plan_hash"],
         bindings=bindings,
     )
+    from tests.cpu.distributed.checkpoint_service._ipc_reference import rectangle_views
+
+    def apply_regions(targets, bindings, metadata_builder, *, verify_native):
+        sources = {key: ipc.import_tensor(value, 0) for key, value in bindings.items()}
+        metadata_builder(sources, targets)
+        for write in writes:
+            source = sources[write["source_rank"], write["source"]]
+            src, dst = rectangle_views(source, targets[write["param"]], write)
+            if verify_native and not torch.equal(src, dst):
+                raise RuntimeError("Expert IPC differs from native weights")
+            dst.copy_(src)
+
+    monkeypatch.setattr(ipc, "_apply_ipc_regions", apply_regions)
     return model, parameters, expected, seed, update
 
 
@@ -82,21 +95,16 @@ def _endpoint(rank, *, remote=False):
 
 
 @pytest.fixture
-def delivery(transfer, monkeypatch):
+def delivery(monkeypatch):
     from relax.backends.sglang import shard_p2p_weight_loader as loader
 
-    _, _, _, seed, _ = transfer
     identity = _endpoint(20)
     monkeypatch.setattr(loader, "worker_identity", lambda generation, device: identity.copy())
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 1)
     monkeypatch.setattr(
         torch.distributed, "all_gather_object", lambda output, value, group: output.__setitem__(0, value)
     )
-    probe = dict(
-        seed,
-        op="prepare",
-        sources=[dict(rank=rank, endpoint=_endpoint(rank)) for rank in range(8)],
-    )
+    sources = [dict(rank=rank, endpoint=_endpoint(rank)) for rank in range(8)]
     args = SimpleNamespace(
         tp_size=2,
         pp_size=1,
@@ -111,43 +119,44 @@ def delivery(transfer, monkeypatch):
     def control(model, command):
         loader._control_tp(model, [(json.dumps(command), torch.empty(0))], args, 0, "cpu-control")
 
-    return probe, control
+    return sources, control
 
 
-def test_physical_expert_prepare_seed_and_warm_audit(transfer, delivery):
-    model, parameters, expected, seed, update = transfer
-    probe, control = delivery
-    control(model, probe)
-    assert not hasattr(model, "_relax_expert_ipc")
-    assert all(torch.equal(parameters[name], value) for name, value in expected.items())
-    feedback = model._relax_expert_delivery
+def _seed(transfer, delivery, *, audit_native=True):
+    model, _, _, seed, update = transfer
+    sources, control = delivery
+    control(model, dict(seed, op="prepare", sources=sources))
     reply = json.loads(model._relax_weight_sync_reply)["shard_p2p_receivers"][0]
-    assert reply["identity"] == feedback["identity"] and reply["plan_hash"] == feedback["plan_hash"]
-    seed["delivery_hash"] = reply["plan_hash"]
-    del seed["geometry"], seed["writes"]
-    control(model, seed)
+    confirm = {key: value for key, value in seed.items() if key not in ("geometry", "writes")}
+    confirm.update(delivery_hash=reply["plan_hash"], audit_native=audit_native)
+    control(model, confirm)
+    update["delivery_hash"] = reply["plan_hash"]
+    return confirm
+
+
+def test_compact_seed_writes_uninitialized_targets(transfer, delivery):
+    model, parameters, expected, _, update = transfer
+    for parameter in parameters.values():
+        parameter.fill_(float("nan"))
+    confirm = _seed(transfer, delivery, audit_native=False)
     assert not hasattr(model, "_relax_expert_delivery")
+    assert model._relax_expert_ipc["seed_pending"]
     assert all(torch.isnan(value).all() for value in parameters.values())
-    update["delivery_hash"] = seed["delivery_hash"]
     apply_command(model, update, 0)
-    assert all(torch.equal(parameters[name], value) for name, value in expected.items())
-    legacy = {key: value for key, value in seed.items() if key != "delivery_hash"}
-    legacy.update(version=8, previous_version=7, nonce="legacy-reseed")
-    state = model._relax_expert_ipc
-    with pytest.raises(ValueError, match="cannot be omitted"):
-        apply_command(model, legacy, 0)
-    assert model._relax_expert_ipc is state and not state["failed"]
-    assert all(torch.equal(parameters[name], value) for name, value in expected.items())
-    update.update(version=8, nonce="next-version", delivery_hash="another-worker")
-    with pytest.raises(RuntimeError, match="misrouted"):
-        apply_command(model, update, 0)
-    assert all(torch.equal(parameters[name], value) for name, value in expected.items())
+    assert not model._relax_expert_ipc["seed_pending"]
+    for name, value in expected.items():
+        torch.testing.assert_close(parameters[name], value, rtol=0, atol=0)
+    confirm.update(version=8, previous_version=7, nonce="no-prepare")
+    with pytest.raises(ValueError, match="not prepared"):
+        apply_command(model, confirm, 0)
+    assert model._relax_expert_ipc["version"] == 7 and not model._relax_expert_ipc["failed"]
 
 
 @pytest.mark.parametrize("fault", ["remote", "missing_owner", "logical_hash"])
 def test_bind_delivery_failure_does_not_poison_native_seed(transfer, delivery, fault):
-    model, parameters, expected, _, _ = transfer
-    probe, control = delivery
+    model, parameters, expected, seed, _ = transfer
+    sources, control = delivery
+    probe = dict(seed, op="prepare", sources=sources)
     if fault == "remote":
         probe["sources"][0]["endpoint"] = _endpoint(0, remote=True)
     elif fault == "missing_owner":
@@ -162,10 +171,12 @@ def test_bind_delivery_failure_does_not_poison_native_seed(transfer, delivery, f
     assert not torch.cuda.is_initialized()
 
 
-@pytest.mark.parametrize("invalid", ["tp_rank", "session", "version", "plan_hash", "nonce"])
-def test_stale_or_misrouted_update_rejected_before_writes(transfer, invalid):
-    model, parameters, _, seed, update = transfer
-    apply_command(model, seed, 0)
+@pytest.mark.parametrize("invalid", ["tp_rank", "session", "version", "delivery_hash", "nonce"])
+def test_stale_or_misrouted_update_rejected_before_writes(transfer, delivery, invalid):
+    model, parameters, _, _, update = transfer
+    _seed(transfer, delivery, audit_native=False)
+    for parameter in parameters.values():
+        parameter.fill_(float("nan"))
     if invalid in ("tp_rank", "version"):
         update[invalid] += 1
     else:
@@ -176,9 +187,9 @@ def test_stale_or_misrouted_update_rejected_before_writes(transfer, invalid):
 
 
 @pytest.mark.parametrize("invalid", ["duplicate_binding", "audit_mismatch"])
-def test_failed_transfer_cannot_publish_or_accept_later_updates(transfer, invalid):
-    model, _, _, seed, update = transfer
-    apply_command(model, seed, 0)
+def test_failed_transfer_cannot_publish_or_accept_later_updates(transfer, delivery, invalid):
+    model, _, _, _, update = transfer
+    _seed(transfer, delivery)
     if invalid == "duplicate_binding":
         update["bindings"].append(update["bindings"][0])
     else:
@@ -192,9 +203,9 @@ def test_failed_transfer_cannot_publish_or_accept_later_updates(transfer, invali
         apply_command(model, update, 0)
 
 
-def test_completed_session_can_reseed_after_full_native_recovery(transfer):
+def test_completed_session_can_reseed_after_full_native_recovery(transfer, delivery):
     model, parameters, expected, seed, update = transfer
-    apply_command(model, seed, 0)
+    _seed(transfer, delivery)
     apply_command(model, update, 0)
     # Model the completed full native update before direct transfer resumes.
     for name, parameter in parameters.items():
@@ -202,14 +213,13 @@ def test_completed_session_can_reseed_after_full_native_recovery(transfer):
     for binding in update["bindings"]:
         binding["payload"].add_(1)
     seed.update(previous_version=7, version=8, nonce="reseed8")
-    apply_command(model, seed, 0)
-    assert all(torch.isnan(parameter).all() for parameter in parameters.values())
+    _seed(transfer, delivery)
     update.update(version=8, nonce="recovery8")
     apply_command(model, update, 0)
     for name, parameter in parameters.items():
         torch.testing.assert_close(parameter, expected[name] + 1, rtol=0, atol=0)
     assert model._relax_expert_ipc["version"] == 8
-    assert "reference" not in model._relax_expert_ipc
+    assert "audit_native" not in model._relax_expert_ipc
 
 
 def _tp_control_error_worker(rank, rendezvous, output):
@@ -234,25 +244,13 @@ def _tp_control_error_worker(rank, rendezvous, output):
         speculative_algorithm=None,
     )
     try:
-        for fault in ("decode", "reply", "mode", "copy", "header"):
+        for fault in ("decode", "copy"):
             model = torch.nn.Linear(2, 2, bias=False)
             original = model.weight.detach().clone()
             model._relax_expert_ipc = dict(geometry=dict(tp_size=2), tp={}, version=6, failed=False)
             model._relax_native_weight_lease = NativeWeightLease()
             command = dict(op="apply", session="s", engine=0, tp_rank=rank, version=7, nonce="n")
-            if fault in ("decode", "reply"):
-                command.update(op="prepare", geometry=dict(tp_size=2))
-            elif fault == "mode":
-                model._relax_expert_delivery = {"geometry": {"tp_size": 2}}
-                command.update(op="seed", delivery_hash="p", batched=True, cache_plan=rank == 0)
-            elif fault == "header" and rank == 1:
-                command["version"] += 1
             payload = "{" if fault == "decode" and rank == 1 else json.dumps(command)
-            receipt = (
-                {}
-                if fault == "reply" and rank == 1
-                else dict(identity={}, delivery={"receiver": {}}, logical_plan_hash="l", plan_hash="p")
-            )
             applied = []
 
             def apply(*args):
@@ -260,11 +258,7 @@ def _tp_control_error_worker(rank, rendezvous, output):
                 if rank == 1:
                     raise RuntimeError("copy or fence failed")
 
-            with (
-                patch("relax.backends.sglang.shard_p2p_weight_loader._prepare_delivery", return_value=receipt),
-                patch("relax.backends.sglang.shard_p2p_weight_loader._accept_delivery"),
-                patch("relax.backends.sglang.shard_p2p_weight_loader.apply_command", side_effect=apply),
-            ):
+            with patch("relax.backends.sglang.shard_p2p_weight_loader.apply_command", side_effect=apply):
                 with pytest.raises(RuntimeError, match="receiver failed"):
                     _control_tp(model, [(payload, torch.empty(0))], args, rank, dist.group.WORLD)
             assert model._relax_expert_ipc["failed"] and model._relax_native_weight_lease.failed
@@ -286,43 +280,13 @@ def test_tp_control_malformed_peer_fails_without_stranding_other_ranks(tmp_path)
     assert all((tmp_path / f"{rank}.json").read_text() == "passed" for rank in range(2))
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_default_sync_writes_uninitialized_targets_without_native_audit(transfer, monkeypatch, fail):
-    from relax.backends.sglang import shard_p2p_weight_loader as loader
-
-    model, parameters, expected, seed, update = transfer
-    seed.pop("audit_native")
-    monkeypatch.setattr(loader, "snapshot_digests", lambda _: pytest.fail("Disabled audit must not hash weights"))
-    for parameter in parameters.values():
-        parameter.fill_(float("nan"))
-    apply_command(model, seed, 0)
-    assert model._relax_expert_ipc["seed_pending"]
-    assert model._relax_expert_ipc["reference"] is None
-    if fail:
-        from unittest.mock import Mock
-
-        monkeypatch.setattr(torch.cuda, "synchronize", Mock(side_effect=RuntimeError("injected fence failure")))
-        with pytest.raises(RuntimeError, match="injected fence failure"):
-            apply_command(model, update, 0)
-        assert model._relax_expert_ipc["failed"]
-        assert model._relax_expert_ipc["version"] == 6
-        with pytest.raises(RuntimeError, match="already bound"):
-            apply_command(model, seed, 0)
-        return
-    apply_command(model, update, 0)
-    assert not model._relax_expert_ipc["seed_pending"]
-    assert model._relax_expert_ipc["version"] == update["version"]
-    assert all(torch.equal(parameters[name], value) for name, value in expected.items())
-
-
-def test_compiled_target_alias_failure_locks_session_before_import(transfer, monkeypatch):
+def test_compiled_target_alias_failure_locks_session_before_import(transfer, delivery, monkeypatch):
     from unittest.mock import Mock
 
     from relax.distributed.checkpoint_service.backends.shard_p2p import ipc
 
-    model, parameters, _, seed, update = transfer
-    seed.update(batched=True, cache_plan=True)
-    apply_command(model, seed, 0)
+    model, parameters, _, _, update = transfer
+    _seed(transfer, delivery)
     prefix = "model.layers.0.mlp.experts."
     parameters[prefix + "w2_weight"] = parameters[prefix + "w13_weight"].as_strided(
         (8, 4, 2), (8, 2, 1), storage_offset=1

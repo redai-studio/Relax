@@ -6,7 +6,6 @@ import copy
 import pytest
 
 from relax.distributed.checkpoint_service.backends.shard_p2p.plan import (
-    TransferPlan,
     coalesce_writes,
     validate_coverage,
 )
@@ -101,26 +100,14 @@ def _copy_bytes(writes, source, size):
     return result
 
 
-@pytest.mark.parametrize("max_bytes,expected_count", [(None, 1), (32, 1), (16, 2), (8, 4)])
-def test_common_plan_merges_tiles_without_changing_bytes_or_exceeding_budget(max_bytes, expected_count):
+def test_merge_tiles_preserves_output_and_source_plan():
     original = _tiles()
     untouched = copy.deepcopy(original)
-    plan = TransferPlan.create(
-        "engine-0",
-        original,
-        {"p": {"nbytes": 32}},
-        source_world_size=1,
-        parameters={"p"},
-        max_bytes=max_bytes,
-    ).as_dict()
+    merged = coalesce_writes(original)
     assert original == untouched
-    assert len(plan["writes"]) == expected_count
+    assert len(merged) == 1
     source = bytes(range(64))
-    assert _copy_bytes(plan["writes"], source, 32) == source[5:37]
-    assert sum(w["rows"] * w["row_bytes"] for w in plan["writes"]) == 32
-    # Existing oversize fragments are retained for the producer's normal
-    # capacity rejection; the optimizer must never create a larger one.
-    assert all(w["rows"] * w["row_bytes"] <= max(16, max_bytes or 32) for w in plan["writes"])
+    assert _copy_bytes(merged, source, 32) == source[5:37]
 
 
 @pytest.mark.parametrize("axis", ["rows", "columns"])
@@ -129,7 +116,7 @@ def test_strided_coalescing_preserves_gaps_and_nonzero_offsets(axis):
     second = dict(first, id="b")
     second.update(src_offset=19 if axis == "rows" else 5, dst_offset=13 if axis == "rows" else 3)
     original = [first, second]
-    merged = coalesce_writes(original, max_bytes=16)
+    merged = coalesce_writes(original)
     assert len(merged) == 1
     source = bytes(range(64))
     assert _copy_bytes(merged, source, 32) == _copy_bytes(original, source, 32)

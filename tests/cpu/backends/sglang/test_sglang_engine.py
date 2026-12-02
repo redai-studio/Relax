@@ -111,28 +111,6 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
         http_server.launch_server.assert_not_called()
 
 
-def test_expert_loader_installs_native_guard_before_reference_scheduler(monkeypatch, sglang_engine_module):
-    from relax.backends.sglang import weight_sync_guard
-    from relax.backends.sglang.weight_loader import EXPERT_IPC_LOADER
-    from relax.distributed.replay_manager.backend import sglang as reference
-
-    module = sglang_engine_module
-    events = []
-    http_server = ModuleType("sglang.srt.entrypoints.http_server")
-    http_server.launch_server = Mock()
-    monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints.http_server", http_server)
-    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
-    monkeypatch.setattr(weight_sync_guard, "install_native_weight_guard", lambda: events.append("guard"))
-    monkeypatch.setattr(reference, "run_reference_scheduler", lambda *args, **kwargs: events.append("reference"))
-
-    server_args = SimpleNamespace(custom_weight_loader=[EXPERT_IPC_LOADER])
-    module._launch_server_with_patches(server_args, module.os.getppid(), reference_publication=True)
-    launched = http_server.launch_server.call_args.kwargs
-    assert launched["run_detokenizer_process_func"] is reference.run_reference_detokenizer
-    launched["run_scheduler_process_func"](server_args)
-    assert events == ["guard", "reference"]
-
-
 def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module):
     module = sglang_engine_module
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)

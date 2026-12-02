@@ -85,7 +85,8 @@ def test_batched_copy_preserves_all_bits_and_strided_tail(monkeypatch):
 @pytest.mark.parametrize("storage_wrapper", ["view", "dlpack"])
 @pytest.mark.parametrize("overlap", [False, True])
 def test_native_target_physical_aliases_on_cuda(storage_wrapper, overlap):
-    from relax.backends.sglang.shard_p2p_weight_loader import validate_expert_targets
+    from relax.backends.sglang.shard_p2p_weight_loader import target_shapes
+    from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import validate_targets
 
     geometry = dict(num_experts=1, hidden_size=4, intermediate_size=4, tp_size=2, num_layers=1, source_world_size=1)
     flat = torch.full((7 + 16 + 8,), -3, dtype=torch.bfloat16, device="cuda")
@@ -122,8 +123,8 @@ def test_native_target_physical_aliases_on_cuda(storage_wrapper, overlap):
     before = flat.view(torch.uint8).cpu().clone()
     if overlap:
         with pytest.raises(ValueError, match="physically overlap"):
-            validate_expert_targets(writes, parameters, geometry)
+            validate_targets(writes, parameters, target_shapes(geometry), source_world_size=1)
     else:
-        validate_expert_targets(writes, parameters, geometry)
+        validate_targets(writes, parameters, target_shapes(geometry), source_world_size=1)
     torch.cuda.synchronize()
     torch.testing.assert_close(flat.view(torch.uint8).cpu(), before, rtol=0, atol=0)
