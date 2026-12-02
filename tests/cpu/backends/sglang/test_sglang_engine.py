@@ -3,6 +3,7 @@
 import argparse
 import ast
 import dataclasses
+import json
 import os
 import sys
 from dataclasses import make_dataclass
@@ -102,10 +103,11 @@ def server_args_module() -> SimpleNamespace:
     functions = {
         "_compute_server_args",
         "_compute_genrm_server_args",
+        "_configure_engram_placement",
         "_enable_draft_weights_cpu_backup",
         "_server_arg_field_names",
     }
-    imports = {"sglang.srt.server_args"}
+    imports = {"typing", "sglang.srt.server_args", "relax.backends.sglang.genrm_config"}
     nodes = [
         node
         for node in ast.parse(source.read_text()).body
@@ -127,6 +129,7 @@ def server_args_module() -> SimpleNamespace:
     )
     namespace = {
         "dataclasses": dataclasses,
+        "json": json,
         "os": os,
         "logger": get_logger(__name__),
         "is_s3_uri": is_s3_uri,
@@ -210,6 +213,51 @@ def test_compute_genrm_server_args_accepts_installed_server_args(server_args_mod
     assert server_args.mem_fraction_static == 0.6
     assert server_args.attention_backend == "triton"
     assert server_args.load_format == "auto"
+
+
+@pytest.mark.parametrize("isolated", [False, True], ids=["legacy", "isolated"])
+def test_genrm_launch_respects_instance_config(monkeypatch, sglang_engine_module, isolated):
+    module = sglang_engine_module
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    fields = "model_path node_rank host port dp_size load_format tokenizer_path enable_return_routed_experts"
+    server_args_type = make_dataclass("ServerArgs", [(name, object, None) for name in fields.split()])
+    monkeypatch.setattr(module, "ServerArgs", server_args_type)
+    monkeypatch.setattr(module, "_resolve_external_model_arch", lambda _: None)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setenv("SGLANG_EXTERNAL_MODEL_PACKAGE", "judge.package")
+    monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", "policy.package")
+    monkeypatch.setenv("RELAX_DSV41_CAPTURE_VISION_ROUTES", "1")
+    launch = Mock()
+    monkeypatch.setattr(module, "launch_server_process", launch)
+
+    config = {"inherit_rollout_config": False, "env_vars": {"SGLANG_EXTERNAL_MODEL_PACKAGE": "judge.package"}}
+    engine = object.__new__(module.GenRMEngine)
+    engine.args = SimpleNamespace(
+        genrm_num_gpus_per_engine=8,
+        num_gpus_per_node=8,
+        genrm_model_path="/models/judge",
+        genrm_engine_config=config if isolated else {},
+        seed=1,
+        offload_rollout=False,
+        use_rollout_routing_replay=True,
+        fp16=False,
+        rollout_external=False,
+        sglang_tokenizer_path="/models/policy",
+        sglang_external_model_package="policy.package",
+        sglang_load_format="dummy",
+    )
+    engine.rank = engine.base_gpu_id = 0
+    engine.worker_type = "regular"
+    engine.init("127.0.0.1:1234", 1235, 1236, host="127.0.0.1")
+
+    (server_args,) = launch.call_args.args
+    assert server_args.model_path == "/models/judge"
+    assert server_args.load_format == "auto"
+    assert server_args.tokenizer_path == (None if isolated else "/models/policy")
+    assert bool(server_args.enable_return_routed_experts) == (not isolated)
+    assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == ("judge.package" if isolated else "policy.package")
+    assert os.environ.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE") == (None if isolated else "policy.package")
+    assert (os.environ.get("RELAX_DSV41_CAPTURE_VISION_ROUTES") == "1") == (not isolated)
 
 
 @pytest.mark.parametrize("record_type", ["dataclass", "msgspec"])
