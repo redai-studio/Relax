@@ -13,7 +13,6 @@ import torch.distributed as dist
 from megatron.core import parallel_state as mpu
 
 from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import group_storage_views
-from relax.distributed.checkpoint_service.backends.shard_p2p.plan import fingerprint
 
 from .bridge_converter import _normalize_global_name
 
@@ -254,21 +253,19 @@ class OrdinaryTPSource:
             raise ValueError("Ordinary TP replica group disagrees with the Actor rank")
         self.native_specs = {}
         self.selected = frozenset()
-        self._schema = None
+        self._bound_selection: frozenset[str] | None = None
         self._recipes = {}
 
     def observe_native(self, values) -> None:
         observe_native_specs(self.native_specs, values)
 
-    def _views(self, weights: Mapping[str, torch.Tensor], *, selected_only: bool) -> tuple[dict, list, dict]:
+    def _views(self, weights: Mapping[str, torch.Tensor]) -> tuple[dict, list, dict]:
         converter = self.iterator._bridge_converter
         tensors, regions, groups = {}, [], {}
         for bucket in self.iterator._non_expert_buckets:
             for info in bucket:
                 # PP-global buckets include parameters absent from this stage.
                 if info.name not in self.iterator._vanilla_key_map:
-                    continue
-                if selected_only and info.name not in self.selected:
                     continue
                 if self.tp_size > 1 and (
                     not info.attrs.get("tensor_model_parallel") or info.attrs.get("parallel_mode") == "duplicated"
@@ -284,11 +281,9 @@ class OrdinaryTPSource:
                     continue
                 try:
                     items = local_tp_regions(info.name, value, task, self.tp_rank, self.tp_size)
-                except (NotImplementedError, ValueError) as error:
-                    if selected_only:
-                        raise ValueError("A qualified TP source mapping changed") from error
+                except (NotImplementedError, ValueError):
                     continue
-                if selected_only or all(
+                if all(
                     item["hf"] in self.native_specs
                     and item["global_shape"]
                     == [self.native_specs[item["hf"]]["shape"][0], prod(self.native_specs[item["hf"]]["shape"][1:])]
@@ -301,7 +296,7 @@ class OrdinaryTPSource:
         return tensors, regions, groups
 
     def catalogue(self, weights: Mapping[str, torch.Tensor]) -> dict:
-        tensors, regions, groups = self._views(weights, selected_only=False)
+        tensors, regions, groups = self._views(weights)
         self._recipes = {
             name: dict(
                 key=self.iterator._vanilla_key_map[name],
@@ -311,8 +306,6 @@ class OrdinaryTPSource:
                 stride=tuple(value.stride()),
                 offset=value.storage_offset(),
                 nbytes=value.untyped_storage().nbytes(),
-                regions=[dict(region) for region in regions if region["source"] == name],
-                group=tuple(groups[name]),
             )
             for name, value in tensors.items()
         }
@@ -333,8 +326,15 @@ class OrdinaryTPSource:
         )
 
     def bind(self, weights: Mapping[str, torch.Tensor], *, seed: bool = False) -> dict:
-        tensors, regions, groups = {}, [], {}
-        for name in sorted(self.selected):
+        # The plan owns static regions. Rebinding checks the live layout and replica membership.
+        replica_group = mpu.get_data_parallel_group(with_context_parallel=True)
+        if tuple(dist.get_process_group_ranks(replica_group)) != self.replica_ranks or (
+            not seed and self.selected != self._bound_selection
+        ):
+            raise ValueError("Ordinary TP layout/aliasing changed; native reseeding is required")
+
+        tensors = {}
+        for name in self.selected:
             recipe = self._recipes[name]
             if self.iterator._vanilla_key_map.get(name) != recipe["key"]:
                 raise ValueError("Ordinary TP source mapping changed after negotiation")
@@ -348,11 +348,8 @@ class OrdinaryTPSource:
                 or value.untyped_storage().nbytes() != recipe["nbytes"]
             ):
                 raise ValueError("Ordinary TP source no longer matches its cold layout")
-            tensors[name] = value
-            regions.extend(recipe["regions"])
-            groups[name] = recipe["group"]
-        if self.replica_rank != 0:
-            tensors, groups = {}, {}
+            if self.replica_rank == 0:
+                tensors[name] = value
         sources, views = group_storage_views(tensors)
         slots = {}
         for name, view in views.items():
@@ -360,28 +357,8 @@ class OrdinaryTPSource:
             previous = slots.setdefault(view["source"], expected)
             if previous != expected:
                 raise ValueError("Ordinary TP source alias groups changed")
-        schema = (
-            fingerprint(regions),
-            tuple(dist.get_process_group_ranks(mpu.get_data_parallel_group(with_context_parallel=True))),
-            tuple(
-                (
-                    name,
-                    self._catalogue_slots[name],
-                    tuple(value.shape),
-                    tuple(value.stride()),
-                    value.storage_offset(),
-                    str(value.dtype),
-                    str(value.device),
-                    value.untyped_storage().nbytes(),
-                    tuple(groups[name]),
-                )
-                for name, value in sorted(tensors.items())
-            ),
-        )
-        if seed:
-            self._schema = schema
-        elif schema != self._schema:
-            raise ValueError("Ordinary TP layout/aliasing changed; native reseeding is required")
         if len(set(slots.values())) != len(slots):
             raise ValueError("Ordinary TP source storage aliasing split")
+        if seed:
+            self._bound_selection = self.selected
         return {"ordinary:" + slots[key]: value for key, value in sources.items()}
