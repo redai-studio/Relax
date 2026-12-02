@@ -166,8 +166,7 @@ MFSDP_ARGS=(
     --create-all-gather-group
     --data-parallel-sharding-strategy optim_grads_params
     --megatron-fsdp-main-grads-dtype fp32
-    # Leave room for the first NCCL gradient-norm reduction after backward.
-    --empty-unused-memory-level 1
+    --empty-unused-memory-level 0
     --ckpt-format fsdp_dtensor
 )
 
