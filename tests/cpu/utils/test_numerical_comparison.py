@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from examples.flops_balancing.compare_step_captures import compare_captures
 from relax.utils.training.numerical_comparison import compare_named_tensors, compare_tensors
 
 
@@ -25,7 +26,42 @@ def test_comparison_requires_full_matching_parameter_keys():
     assert compare_tensors(torch.empty(0), torch.empty(0), atol=0, rtol=0)["passed"]
 
 
-@pytest.mark.parametrize("kwargs", [{"atol": -1}, {"rtol": float("nan")}, {"zero_floor": 0}])
+def test_rms_criterion_can_accept_a_sparse_difference():
+    reference = torch.zeros(100)
+    candidate = torch.zeros(100)
+    candidate[0] = 5e-5
+    assert not compare_tensors(reference, candidate, atol=1e-5, rtol=0)["passed"]
+    report = compare_tensors(reference, candidate, atol=1e-5, rtol=0, metric="rms")
+    assert report["passed"]
+    assert report["metric"] == "rms"
+    assert report["difference_rms"] == pytest.approx(5e-6)
+    assert report["tolerance_rms"] == pytest.approx(1e-5)
+
+
+def test_capture_comparison_applies_rms_to_complete_gradient_and_update(tmp_path):
+    reference = tmp_path / "reference"
+    candidate = tmp_path / "candidate"
+    for directory in (reference, candidate):
+        rank = directory / "rank-00000"
+        rank.mkdir(parents=True)
+        (directory / "inputs-rank-00000.json").write_text(
+            '{"topology":{"dp":0},"samples":[0],"normalization":"tokens","global_batch_size":1}'
+        )
+        (rank / "manifest.json").write_text(
+            '{"format":1,"successful":true,"gradient_stage":"unscaled_reduced_before_clipping",'
+            '"parameters":[{"file":"weight.pt","shape":[100],"elements":100}],"loss":{"train":1.0}}'
+        )
+        tensor = torch.zeros(100)
+        changed = tensor.clone()
+        if directory == candidate:
+            changed[0] = 5e-5
+        torch.save({"initial": tensor, "gradient": changed, "update": changed}, rank / "weight.pt")
+    tolerances = dict(loss_atol=0, loss_rtol=0, grad_atol=1e-5, grad_rtol=0, update_atol=1e-5, update_rtol=0)
+    assert not compare_captures(reference, candidate, **tolerances)["passed"]
+    assert compare_captures(reference, candidate, **tolerances, grad_metric="rms", update_metric="rms")["passed"]
+
+
+@pytest.mark.parametrize("kwargs", [{"atol": -1}, {"rtol": float("nan")}, {"zero_floor": 0}, {"metric": "unknown"}])
 def test_comparison_rejects_invalid_tolerance(kwargs):
     options = dict(atol=0, rtol=0)
     options.update(kwargs)

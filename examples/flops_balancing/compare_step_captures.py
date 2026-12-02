@@ -44,6 +44,8 @@ def compare_captures(
     grad_rtol: float,
     update_atol: float,
     update_rtol: float,
+    grad_metric: str = "elementwise",
+    update_metric: str = "elementwise",
 ) -> dict[str, Any]:
     ranks = sorted(path.name for path in reference.glob("rank-*"))
     if not ranks or ranks != sorted(path.name for path in candidate.glob("rank-*")):
@@ -59,6 +61,8 @@ def compare_captures(
             grad_rtol=grad_rtol,
             update_atol=update_atol,
             update_rtol=update_rtol,
+            grad_metric=grad_metric,
+            update_metric=update_metric,
         ),
     }
     losses_seen = False
@@ -92,8 +96,12 @@ def compare_captures(
                 raise ValueError("Captured tensor shape differs from manifest")
             results[filename] = {
                 "initial": compare_tensors(x["initial"], y["initial"], atol=0, rtol=0),
-                "gradient": compare_tensors(x["gradient"], y["gradient"], atol=grad_atol, rtol=grad_rtol),
-                "update": compare_tensors(x["update"], y["update"], atol=update_atol, rtol=update_rtol),
+                "gradient": compare_tensors(
+                    x["gradient"], y["gradient"], atol=grad_atol, rtol=grad_rtol, metric=grad_metric
+                ),
+                "update": compare_tensors(
+                    x["update"], y["update"], atol=update_atol, rtol=update_rtol, metric=update_metric
+                ),
             }
             total_elements += entry["elements"]
         packing_keys = {"num_microbatches_mean", "pack_tokens_mean", "pack_tokens_max"}
@@ -135,6 +143,8 @@ def main() -> None:
     for metric in ("loss", "grad", "update"):
         for tolerance in ("atol", "rtol"):
             parser.add_argument(f"--{metric}-{tolerance}", type=float, required=True)
+    parser.add_argument("--grad-metric", choices=("elementwise", "rms"), default="elementwise")
+    parser.add_argument("--update-metric", choices=("elementwise", "rms"), default="elementwise")
     args = parser.parse_args()
     report = compare_captures(
         args.reference,
@@ -143,7 +153,8 @@ def main() -> None:
             f"{metric}_{tol}": getattr(args, f"{metric}_{tol}")
             for metric in ("loss", "grad", "update")
             for tol in ("atol", "rtol")
-        },
+        }
+        | {"grad_metric": args.grad_metric, "update_metric": args.update_metric},
     )
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(

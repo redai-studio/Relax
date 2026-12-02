@@ -1,0 +1,10 @@
+{
+  "loss_atol": 0.0001,
+  "loss_rtol": 0.001,
+  "grad_atol": 0.0000001,
+  "grad_rtol": 0.02,
+  "update_atol": 0.0000001,
+  "update_rtol": 0.05,
+  "grad_metric": "rms",
+  "update_metric": "rms"
+}

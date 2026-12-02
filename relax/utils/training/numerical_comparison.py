@@ -3,7 +3,7 @@
 """Explicit tensor comparisons for offline training-correctness reports."""
 
 import math
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -15,16 +15,18 @@ def compare_tensors(
     atol: float,
     rtol: float,
     zero_floor: float = 1e-12,
+    metric: Literal["elementwise", "rms"] = "elementwise",
 ) -> dict[str, Any]:
-    """Apply finite/shape/elementwise tolerance checks and report L2 error.
+    """Apply finite/shape/tolerance checks and report L2 error.
 
-    Relative L2 is descriptive; pass/fail uses |y-x| <= atol + rtol*|x|. Call
-    only in an explicit validation/export path, never a training hot loop.
+    Call only in an explicit validation/export path, never a training hot loop.
     """
     if any(not math.isfinite(value) or value < 0 for value in (atol, rtol)):
         raise ValueError("atol and rtol must be finite and non-negative")
     if not math.isfinite(zero_floor) or zero_floor <= 0:
         raise ValueError("zero_floor must be finite and positive")
+    if metric not in ("elementwise", "rms"):
+        raise ValueError("metric must be elementwise or rms")
     if reference.shape != candidate.shape:
         return {
             "passed": False,
@@ -40,15 +42,27 @@ def compare_tensors(
     norm = float(torch.linalg.vector_norm(ref))
     error = float(torch.linalg.vector_norm(diff))
     maximum = float(diff.abs().max()) if diff.numel() else 0.0
-    passed = bool((diff.abs() <= atol + rtol * ref.abs()).all())
-    return {
+    count = ref.numel()
+    if metric == "rms":
+        denominator = math.sqrt(count) if count else 1.0
+        reference_rms = norm / denominator
+        difference_rms = error / denominator
+        tolerance_rms = atol + rtol * reference_rms
+        passed = difference_rms <= tolerance_rms
+    else:
+        passed = bool((diff.abs() <= atol + rtol * ref.abs()).all())
+    report = {
         "passed": passed,
+        "metric": metric,
         "max_abs": maximum,
         "relative_l2": error / max(norm, zero_floor),
         "reference_l2": norm,
         "difference_l2": error,
-        "elements": ref.numel(),
+        "elements": count,
     }
+    if metric == "rms":
+        report.update(reference_rms=reference_rms, difference_rms=difference_rms, tolerance_rms=tolerance_rms)
+    return report
 
 
 def compare_named_tensors(

@@ -1,5 +1,23 @@
 # Task 16 上机验证操作手册
 
+## 逐张量 RMS 数值对照协议
+
+`numerical_policy_rms.json` 记录了另一套明确的比较协议，供后续**独立采集**使用。它与 PR #535 公布的公式一致：对每个完整归约后的梯度张量检查 `RMS(candidate-reference) <= 1e-7 + 0.02 RMS(reference)`；对优化器实际产生的 FP32 更新量检查 `RMS(candidate-reference) <= 1e-7 + 0.05 RMS(reference)`；loss 检查 `abs(candidate-reference) <= 1e-4 + 1e-3 abs(reference)`。初始 FP32 权重仍须精确一致，所有数值须有限，有效样本、token、loss mask 和归一化须一致。先做同配置 A/A 重复对照，再做 A/B、A/C 或 A/D。这个协议**不追认**下文已按原逐元素协议完成或失败的历史实验。
+
+从两份新的完整 capture 独立生成报告时，使用 `compare_step_captures.py` 的 `--grad-metric rms --update-metric rms`，并传入策略文件中对应的六个 atol/rtol 数值。报告保留每个张量的 L2 误差、参考 L2 范数和元素数，故 `RMS=L2/sqrt(元素数)` 可供复核。每组都需要冻结数据及源码版本、保存原始训练日志和比较报告；切换判据后必须重新声明实验范围，不能把原失败报告直接改写成通过。
+
+```bash
+python -m examples.flops_balancing.compare_step_captures A1/capture D1/capture \
+  --output A1-vs-D1-rms.json \
+  --loss-atol 1e-4 --loss-rtol 1e-3 \
+  --grad-atol 1e-7 --grad-rtol 0.02 --grad-metric rms \
+  --update-atol 1e-7 --update-rtol 0.05 --update-metric rms
+```
+
+12 月 2 日四卡 Blackwell 新 MoE 工作负载（512 条公开样本，OLMoE-1B-7B、TP1/PP2/DP2、GBS32）在冻结此协议后重跑。双方只使用原 K128 实验后端时，A/D 仍有 604/2165 个梯度张量、2142/2165 个实际 FP32 更新张量失败；不能仅靠换判据声称通过。双方共同加入固定投影和完整融合 QKV RMSNorm 输入梯度诊断后端后，新的 A/A 逐位相同，A/D 的全部 2165 个梯度和 2165 个更新张量通过同一协议，覆盖 6,919,161,856 个含副本元素。更新的最大误差/容差比为 0.987232，接近阈值。这是共同实验后端上的单步正确性证据；诊断后端尚不属于本 PR 默认训练路径，也没有证明原生 BF16 后端通过。
+
+[新 MoE 精度证据包](https://github.com/quan-yi-ai/Relax/releases/download/task16-evidence-20261202/task16-moe-rms-fresh-evidence-20261202.tar.gz) SHA256 `40f71db618e4acdc7f9040a83625b658cad024c74918733d6c3ce8d7fb568275`，包含冻结策略、原始日志、逐参数统计、共同诊断后端源码和独立的 `verify_rms.py`；原始全参数 `.pt` 导出在形成报告后删除，无法从导出字节重新计算误差。共同后端依赖的其余源码随同一 release 的既有复现材料提供。
+
 ## RTX 6000D 四卡复测（11月12日，当前 PR 提交）
 
 在提交 `a7eb426` 上，使用单机 4×RTX 6000D 84GB、TP1/PP1/CP1/DP4、Qwen/Qwen3-4B 固定版本 `1cfa9a7208912126459214e8b04321603b3df60c`，复测下文已冻结的三档长度公开 SFT 样本场景。GPU 0/1 位于 NUMA 0、GPU 2/3 位于 NUMA 1；组内经 PCIe NODE、组间经 SYS，无 NVLink。双方共同使用已归档的稳定数学配置，因此此结果不宣称默认原生 BF16 后端的数值验收。复现时因源归档缺少 TransferQueue 默认配置文件，补入同机工作区的 `config.yaml`；其实际内容及各次运行的源码摘要均包含在本次证据中，不能将其误称为原始依赖归档的完整恢复。
