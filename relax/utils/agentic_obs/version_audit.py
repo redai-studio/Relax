@@ -565,14 +565,15 @@ def load_consumed_samples(
 
     ``update_outcomes`` (from :func:`load_committed_updates`) rides along so the
     CLI can keep only samples whose optimizer step actually committed. The
-    lookup uses the record's full identity and requires its ``stage_id`` to be
-    the committed boundary of its **own** ``dp_rank`` — stage ids are per-rank,
-    so a record stamped with another rank's stage must not inherit its verdict,
-    exactly as :func:`relax.utils.agentic_obs.merge.merge_train_updates` pairs
-    inputs with attempts. A train record whose attempt was superseded therefore
-    does not inherit the retry's verdict either. Passing ``None`` means the run
-    has no stage stream, so the outcome is unjudged and ``update_status`` stays
-    ``None`` on every row.
+    lookup uses the record's full identity and requires a present
+    ``stage_id``/``dp_rank`` pair matching the committed boundary of its
+    **own** rank — stage ids are per-rank, so a record stamped with another
+    rank's stage, or one missing its stage identity, must not inherit any
+    verdict, exactly as :func:`relax.utils.agentic_obs.merge.merge_train_updates`
+    pairs inputs with attempts. A train record whose attempt was superseded
+    therefore does not inherit the retry's verdict either. Passing ``None``
+    means the run has no stage stream, so the outcome is unjudged and
+    ``update_status`` stays ``None`` on every row.
 
     Covers both regular ``step_*_dp_*.jsonl`` shards and the
     ``overflow_step_*_dp_*.jsonl`` shards train_hooks writes under backpressure
@@ -592,9 +593,18 @@ def load_consumed_samples(
             else:
                 key = (row.get("run_id"), row.get("train_generation_id"), update_id)
                 outcome = update_outcomes.get(key)
-                if outcome is None or row.get("stage_id") != outcome["stage_ids"].get(row.get("dp_rank")):
-                    # Unknown: no record for this identity, or this attempt's
-                    # boundary is not the one its own DP rank committed.
+                # A missing stage identity cannot match anything: without the
+                # guard, the lookup's ``None`` for an absent rank would equal a
+                # record's missing stage_id and borrow the update's verdict —
+                # merge_train_updates requires a valid stage and rank first.
+                if (
+                    outcome is None
+                    or not row.get("stage_id")
+                    or row.get("stage_id") != outcome["stage_ids"].get(row.get("dp_rank"))
+                ):
+                    # Unknown: no record for this identity, an unidentifiable
+                    # attempt, or a boundary that is not the one its own DP
+                    # rank committed.
                     status = "unknown"
                 else:
                     status = outcome["status"]
@@ -784,7 +794,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     rows: list[dict[str, Any]] = []
     unconfirmed: list[dict[str, Any]] = []
-    train_status: dict[int, str] = {}
+    train_status: dict[str, str] = {}
     for export_id, trajectory in sorted(trajectories.items()):
         if args.session and trajectory.get("session_id") != args.session:
             continue
@@ -794,6 +804,10 @@ def main(argv: list[str] | None = None) -> int:
         if train_record is None:
             unconfirmed.append(_unconfirmed_row(trajectory, "no-train-record"))
             continue
+        # Both populations carry the verdict the join reached, so an
+        # unconfirmed row keeps a known "failed" instead of collapsing into
+        # "unknown" alongside the unidentifiable attempts.
+        train_status[str(export_id)] = train_record.update_status or "unknown"
         # A train record only proves the sample was fed to a step. When the
         # stage stream is available it says whether that step's optimizer
         # committed; if it did not, the policy never learned from the sample.
@@ -802,7 +816,6 @@ def main(argv: list[str] | None = None) -> int:
         if update_outcomes is not None and train_record.update_status != "committed":
             unconfirmed.append(_unconfirmed_row(trajectory, "optimizer-not-committed"))
             continue
-        train_status[str(export_id)] = train_record.update_status or "unknown"
         rows.append(_detail_row(trajectory, train_record, ordinals=ordinals))
     if args.missing_only:
         # A sample with no mask evidence is missing token information too, so it
@@ -821,11 +834,14 @@ def main(argv: list[str] | None = None) -> int:
         # one where every step committed.
         filter_applied = update_outcomes is not None
         for row in unconfirmed:
+            # The verdict the join reached travels with the row: a known
+            # "failed" stays visible instead of collapsing into "unknown".
+            status = train_status.get(str(row["sample_export_id"]), "unknown")
             print(
                 json.dumps(
                     {
                         "confirmed": False,
-                        "optimizer_status": "unknown",
+                        "optimizer_status": status,
                         "optimizer_filter_applied": filter_applied,
                         **row,
                     },
@@ -833,7 +849,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         for row in rows:
-            status = train_status.get(row["sample_export_id"], "unknown")
+            status = train_status.get(str(row["sample_export_id"]), "unknown")
             print(
                 json.dumps(
                     {

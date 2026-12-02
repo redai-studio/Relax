@@ -900,6 +900,44 @@ def test_cli_matches_the_stage_of_the_records_own_dp_rank(tmp_path, capsys):
     assert rows[0]["optimizer_filter_applied"] is True
 
 
+def test_cli_rejects_a_train_record_missing_its_stage_identity(tmp_path, capsys):
+    # A record with neither dp_rank nor stage_id cannot be paired with any
+    # boundary. Without the guard, the per-rank lookup's None for the absent
+    # rank would equal the record's missing stage_id and inherit the update's
+    # committed verdict — merge_train_updates requires a valid stage first.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    unidentified = {key: value for key, value in TRAIN_ROW.items() if key not in ("dp_rank", "stage_id")}
+    _write_jsonl(root / "train" / "step_00000003_dp_000.jsonl", [unidentified])
+    _write_committed_stage(root)
+
+    main([str(root), "--jsonl"])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["confirmed"] is False
+    assert rows[0]["reason"] == "optimizer-not-committed"
+    assert rows[0]["optimizer_status"] == "unknown"
+    assert rows[0]["optimizer_filter_applied"] is True
+
+
+def test_cli_keeps_a_known_failed_verdict_on_the_unconfirmed_row(tmp_path, capsys):
+    # The record matched its own rank's failed boundary: the join reached
+    # "failed", and the row must keep that verdict instead of collapsing every
+    # unconfirmed sample into "unknown" and hiding why the step was dropped.
+    root = tmp_path / "run-1"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+    _write_jsonl(root / "train" / "step_00000003_dp_000.jsonl", [TRAIN_ROW])
+    _write_committed_stage(root, status="failed")
+
+    main([str(root), "--jsonl"])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["confirmed"] is False
+    assert rows[0]["reason"] == "optimizer-not-committed"
+    assert rows[0]["optimizer_status"] == "failed"
+    assert rows[0]["optimizer_filter_applied"] is True
+
+
 def test_cli_reports_samples_with_no_loss_mask_as_unknown(tmp_path, capsys):
     # An older record without a mask: version metrics still work, but every
     # token metric is unknown rather than computed from the full span length.
