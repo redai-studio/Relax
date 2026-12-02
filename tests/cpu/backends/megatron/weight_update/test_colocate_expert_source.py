@@ -42,13 +42,14 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
     updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, pipeline_model_parallel_size=1)
     updater.weight_version = 0
     weights = {"expert": torch.ones(1)}
+    backup_done = object()
     updater.weights_getter = Mock(side_effect=AssertionError("Shard P2P must read the live Actor weights"))
     events = []
     updater._call_engines_and_wait = lambda engines, method, **kwargs: events.append(method)
     updater._send_hf_params = lambda chunk, **kwargs: (["nonexpert"], chunk)
     updater._wait_for_ipc = lambda refs, **kwargs: events.append("ack") if refs else None
     updater._hf_weight_iterator = SimpleNamespace(
-        get_non_expert_hf_weight_chunks=lambda current, **kwargs: iter([[("dense", torch.ones(1))]]),
+        get_non_expert_hf_weight_chunks=Mock(return_value=iter([[("dense", torch.ones(1))]])),
         get_hf_weight_chunks=Mock(side_effect=AssertionError("No full native expert update when audit is off")),
     )
     from relax.distributed.checkpoint_service.backends.shard_p2p.synchronizer import ShardP2PSynchronizer
@@ -89,11 +90,14 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
     monkeypatch.setattr(module.device_utils, "maybe_backend_barrier_on_weight_chunk", lambda **kwargs: None)
     if failure:
         with pytest.raises(RuntimeError, match="expert .* failed"):
-            updater.update_weights(live_weights=weights)
+            updater.update_weights(live_weights=weights, backup_done=backup_done)
         assert helper.failed and "end_weight_update" not in events
         assert "update_weight_version" not in events
     else:
-        updater.update_weights(live_weights=weights)
+        updater.update_weights(live_weights=weights, backup_done=backup_done)
+        assert (
+            updater._hf_weight_iterator.get_non_expert_hf_weight_chunks.call_args.kwargs["backup_done"] is backup_done
+        )
         assert events.index("prepare") < events.index("copy") < events.index("end_weight_update")
         assert events.index("end_weight_update") < events.index("update_weight_version")
         assert events.count("update_weights_from_tensor") == 1

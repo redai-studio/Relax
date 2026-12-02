@@ -776,7 +776,7 @@ class UpdateWeightFromTensor:
                     skip_names = expert_ipc.source.native_skip_names if ordinary and not cold_direct else frozenset()
                     if expert_ipc.source.has_experts and not native_seed:
                         hf_chunks = iterator.get_non_expert_hf_weight_chunks(
-                            megatron_local_weights, skip_names=skip_names
+                            megatron_local_weights, backup_done=backup_done, skip_names=skip_names
                         )
                     else:
                         hf_chunks = iterator.get_hf_weight_chunks(

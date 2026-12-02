@@ -418,10 +418,18 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 router.replicated_bytes,
             )
 
-    def get_non_expert_hf_weight_chunks(self, megatron_local_weights, *, skip_names: frozenset[str] = frozenset()):
+    def get_non_expert_hf_weight_chunks(
+        self,
+        megatron_local_weights,
+        *,
+        backup_done: torch.cuda.Event | None,
+        skip_names: frozenset[str] = frozenset(),
+    ):
         """Export the weights which still use the native loader."""
         yield from _chunk_with_mla_pairing(
-            self._iter_hf_params(megatron_local_weights, native_expert_export=False, skip_names=skip_names),
+            self._iter_hf_params(
+                megatron_local_weights, native_expert_export=False, backup_done=backup_done, skip_names=skip_names
+            ),
             self.args.update_weight_buffer_size,
         )
 
@@ -436,6 +444,12 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         backup_done: torch.cuda.Event | None = None,
         skip_names: frozenset[str] = frozenset(),
     ):
+        if self._bf16_expert_buckets is not None and self._packed_expert_sync:
+            yield from self.get_non_expert_hf_weight_chunks(
+                megatron_local_weights, backup_done=backup_done, skip_names=skip_names
+            )
+            yield from self._iter_bf16_expert_chunks(megatron_local_weights)
+            return
         native_expert_export = self._bf16_expert_buckets is None and self._expert_router is None
         params = self._iter_hf_params(
             megatron_local_weights,
@@ -443,20 +457,14 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             backup_done=backup_done,
             skip_names=skip_names,
         )
-        chunk_size = self.args.update_weight_buffer_size
         if self._bf16_expert_buckets is not None:
             expert_chunks = self._iter_bf16_expert_chunks(megatron_local_weights)
-            if self._packed_expert_sync:
-                yield from _chunk_with_mla_pairing(params, chunk_size)
-                # Packed projections are already split into native IPC chunks.
-                yield from expert_chunks
-                return
             params = chain(params, chain.from_iterable(expert_chunks))
         elif self._expert_router is not None:
             yield from self._iter_routed_expert_chunks(megatron_local_weights)
         yield from _chunk_with_mla_pairing(
             params,
-            chunk_size,
+            self.args.update_weight_buffer_size,
             yield_large_singletons=native_expert_export and backup_done is not None and bool(self.quantization_config),
         )
 
