@@ -44,13 +44,22 @@ class PackingMetrics:
         import torch
         import torch.distributed as dist
 
-        totals = torch.tensor([self.microbatches, self.packs, self.tokens], dtype=torch.float64, device=device)
-        maximum = torch.tensor(self.max_tokens, dtype=torch.float64, device=device)
+        # Batch host statistics into one asynchronous upload. Keep SUM and MAX
+        # separate while sharing storage so the result needs only one readback.
+        device = torch.device(device)
+        host = torch.tensor(
+            [self.microbatches, self.packs, self.tokens, self.max_tokens],
+            dtype=torch.float64,
+            device="cpu",
+            pin_memory=device.type == "cuda",
+        )
+        stats = host.to(device, non_blocking=True)
+        totals, maximum = stats[:3], stats[3]
         dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=process_group)
         dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=process_group)
-        microbatches, packs, tokens = totals.tolist()
+        microbatches, packs, tokens, max_tokens = stats.tolist()
         return {
             "num_microbatches_mean": microbatches / dist.get_world_size(process_group),
             "pack_tokens_mean": tokens / packs if packs else 0.0,
-            "pack_tokens_max": maximum.item(),
+            "pack_tokens_max": max_tokens,
         }

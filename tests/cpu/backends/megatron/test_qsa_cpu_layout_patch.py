@@ -66,6 +66,16 @@ def test_binding_invalidates_mutation_and_replacement_and_rebinds_copy(modules):
     assert metadata.get_cpu_layout(inference, 1, 12) is None
 
 
+def test_native_layout_hints_keep_binding_validation_with_selector_disabled(modules, monkeypatch):
+    metadata, _ = modules
+    monkeypatch.setenv("RELAX_QWEN38_QSA_CPU_LAYOUT", "0")
+    packed, _ = _packed(metadata, (4, 8))
+    assert metadata.get_cpu_layout(packed, 1, 12) is None
+    assert metadata.get_cpu_layout(packed, 1, 12, require_enabled=False) == (2, 8, (0, 4, 12))
+    packed.cu_seqlens_q[1] = 5
+    assert metadata.get_cpu_layout(packed, 1, 12, require_enabled=False) is None
+
+
 @pytest.mark.parametrize("lengths", [(3,), (4, 8), (0, 9, 0, 17, 0), (128, 144)])
 @pytest.mark.parametrize("topk", [1, 64])
 def test_cpu_layout_pool_and_routes_match_reference_without_scalar_reads(modules, monkeypatch, lengths, topk):

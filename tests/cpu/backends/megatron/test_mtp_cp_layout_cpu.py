@@ -38,6 +38,7 @@ def load_functions(path, names, namespace):
 
 
 def production_namespace(cp_size, rank, tp_size=2):
+    from relax.backends.megatron.qsa_layout_metadata import bind_physical_layout
     from relax.engine.sft.runtime import is_preference_mode, is_sft_mode
     from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
     from relax.utils.env import Envs
@@ -46,6 +47,7 @@ def production_namespace(cp_size, rank, tp_size=2):
         "Envs": Envs,
         "vl_cp_document_alignment": vl_cp_document_alignment,
         "padded_document_length": padded_document_length,
+        "bind_physical_layout": bind_physical_layout,
         "os": os,
         "torch": torch,
         "F": F,

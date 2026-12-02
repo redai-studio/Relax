@@ -757,9 +757,10 @@ def test_bridge_provider_receives_mcore_process_groups_through_wrappers(monkeypa
 
 
 @pytest.mark.parametrize("explicit_config", [True, False])
-def test_raw_provider_uses_supplied_config_and_process_groups(monkeypatch, explicit_config):
+@pytest.mark.parametrize("staged", [True, False])
+def test_raw_provider_uses_supplied_config_and_process_groups(monkeypatch, explicit_config, staged):
     module, _ = _load_model_provider(monkeypatch)
-    config = object()
+    config = SimpleNamespace(moe_shared_expert_staged_overlap=True) if staged else object()
     pg_collection = object()
     constructed = []
     config_calls = []
@@ -776,6 +777,7 @@ def test_raw_provider_uses_supplied_config_and_process_groups(monkeypatch, expli
     monkeypatch.setattr(module, "GPTModel", make_model)
     args = _bridge_args(
         megatron_to_hf_mode="raw",
+        moe_shared_expert_staged_overlap=staged,
         transformer_impl="transformer_engine",
         spec=None,
         num_experts=None,
@@ -802,6 +804,27 @@ def test_raw_provider_uses_supplied_config_and_process_groups(monkeypatch, expli
     assert constructed[0]["config"] is config
     assert constructed[0]["pg_collection"] is pg_collection
     assert constructed[0]["vp_stage"] == 2
+
+
+@pytest.mark.parametrize("explicit_config", [True, False])
+@pytest.mark.parametrize("config_fields", [{}, {"moe_shared_expert_staged_overlap": False}])
+def test_raw_provider_rejects_unaccepted_staged_overlap(monkeypatch, explicit_config, config_fields):
+    module, _ = _load_model_provider(monkeypatch)
+    config = SimpleNamespace(**config_fields)
+    monkeypatch.setattr(module, "core_transformer_config_from_args", lambda args: config)
+
+    def unexpected_model(**kwargs):
+        raise AssertionError("Unsupported staged overlap must fail before model construction")
+
+    monkeypatch.setattr(module, "GPTModel", unexpected_model)
+    args = _bridge_args(
+        megatron_to_hf_mode="raw",
+        transformer_impl="transformer_engine",
+        moe_shared_expert_staged_overlap=True,
+    )
+    provider = module.get_model_provider_func(args)
+    with pytest.raises(RuntimeError, match="requires the current Relax Megatron image patch"):
+        provider(config=config if explicit_config else None)
 
 
 @pytest.mark.parametrize(

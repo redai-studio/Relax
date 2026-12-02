@@ -1225,33 +1225,198 @@ index 4ce5ebf..d39ca64 100644
                  weight.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NN", grad=True
              )
 diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
-index 84d64ea..5199eac 100644
+index 84d64ea..485481c 100644
 --- a/megatron/core/transformer/moe/router.py
 +++ b/megatron/core/transformer/moe/router.py
 @@ -309,6 +309,9 @@ class TopKRouter(Router):
          if self.config.moe_enable_routing_replay:
              self.router_replay = RouterReplay()
- 
+
 +        from relax.distributed.replay_manager.backend.megatron import register_routing_replay
 +        register_routing_replay(self)
 +
      def _maintain_float32_expert_bias(self):
          """
          Maintain the expert bias in float32.
+@@ -683,8 +686,9 @@ class TopKRouter(Router):
+                         device=activation.device
+                     )
+                 else:
+-                    aux_loss_scale_num_tokens = torch.tensor(
+-                        num_local_tokens, device=activation.device
++                    # Fill on device instead of a blocking host-to-device scalar copy.
++                    aux_loss_scale_num_tokens = torch.full(
++                        (), num_local_tokens, device=activation.device
+                     )
+                 if aux_loss_scale_reduce_groups is None:
+                     assert reduce_group is not None, "reduce_group is required for aux-loss scaling"
 diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/transformer/moe/shared_experts.py
-index ed7cd9d..89c5229 100644
+index ed7cd9d..e0ee0c7 100644
 --- a/megatron/core/transformer/moe/shared_experts.py
 +++ b/megatron/core/transformer/moe/shared_experts.py
-@@ -125,6 +125,9 @@ class SharedExpertMLP(MLP):
+@@ -100,6 +100,26 @@ class _BackwardStreamWait(torch.autograd.Function):
+         return grad_output, None
+
+
++class _SharedExpertPhaseBoundary(torch.autograd.Function):
++    """Join both branches in forward and backward without copying activations.
++
++    CUDA event waits at the call sites order forward consumers. The multi-output
++    autograd node waits for both output gradients before releasing either input
++    gradient, giving the reverse pass the same four stage boundaries.
++    """
++
++    @staticmethod
++    def forward(ctx, phase, *inputs):
++        ctx.phase = phase
++        ctx.set_materialize_grads(False)
++        return inputs
++
++    @staticmethod
++    def backward(ctx, *grads):
++        with torch.profiler.record_function(f"shared_staged_{ctx.phase}_backward_boundary"):
++            return (None, *grads)
++
++
+ class SharedExpertMLP(MLP):
+     """
+     MLP layer for Shared Experts.
+@@ -125,6 +145,9 @@ class SharedExpertMLP(MLP):
          assert config.add_bias_linear == False, "bias is not supported in the shared experts, "
          "please set '--disable-bias-linear' instead."
- 
+
 +        if not config.activation_func_clamp_shared_expert:
 +            config.activation_func_clamp_value = None
 +
          config.ffn_hidden_size = config.moe_shared_expert_intermediate_size
          # TODO(Hepteract): pass pg_collection to MLP after refactoring MLP
          super().__init__(config=config, submodules=submodules, tp_group=pg_collection.tp, name=name)
+@@ -185,6 +208,7 @@ class SharedExpertMLP(MLP):
+             self.cached_fc2_output = None
+             self.cached_output = None
+             self.gate_score = None
++            self._staged_gate_input = None
+
+             # State machine to ensure correct calling order of overlapped forward methods
+             self._overlap_state = SharedExpertState.IDLE
+@@ -231,12 +255,18 @@ class SharedExpertMLP(MLP):
+             sharded_state_dict.update(sub_sd)
+         return sharded_state_dict
+
++    shared_gate_param_readiness_version = 1
++
+     def wait_current_stream(self):
+         """Wait for the current stream to complete."""
++        from relax.utils.env import Envs
++        if self.use_shared_expert_gate and Envs.RELAX_SFT_RESIDENT_PARAM_OVERLAP:
++            from megatron.core.utils import ensure_params_ready
++            ensure_params_ready([self.gate_weight])
+         self.stream.wait_stream(torch.cuda.current_stream())
+
+     @overlap_state_check(SharedExpertState.IDLE, SharedExpertState.PRE_FORWARD_COMM_DONE)
+-    def pre_forward_comm(self, input, wait_current_stream=True):
++    def pre_forward_comm(self, input, wait_current_stream=True, defer_gate=False):
+         """
+         All Gather for SP before forward.
+         This function is used to overlap shared experts with the dispatcher.
+@@ -246,8 +276,11 @@ class SharedExpertMLP(MLP):
+             self.wait_current_stream()
+         with torch.cuda.stream(self.stream):
+             if self.use_shared_expert_gate:
+-                logits = torch.nn.functional.linear(input, self.gate_weight)
+-                self.gate_score = torch.nn.functional.sigmoid(logits)
++                if defer_gate:
++                    self._staged_gate_input = input
++                else:
++                    logits = torch.nn.functional.linear(input, self.gate_weight)
++                    self.gate_score = torch.nn.functional.sigmoid(logits)
+             if self.config.sequence_parallel:
+                 self.cached_fc1_input = gather_from_sequence_parallel_region(
+                     input, tensor_parallel_output_grad=True, group=self.tp_group
+@@ -379,7 +412,11 @@ class SharedExpertMLP(MLP):
+         with torch.cuda.stream(self.stream):
+             if self.use_shared_expert_gate:
+                 assert self.gate_score is not None
+-                output = self.cached_output * self.gate_score
++                if getattr(self.config, "_relax_qwen35_optimized", False):
++                    from relax.models.qwen3_5.shared_expert import apply
++                    output = apply(self.cached_output, self.gate_score)
++                else:
++                    output = self.cached_output * self.gate_score
+                 self.gate_score = None
+             else:
+                 output = self.cached_output
+@@ -387,6 +424,70 @@ class SharedExpertMLP(MLP):
+         torch.cuda.current_stream().wait_stream(self.stream)
+         return output
+
++    def staged_start(self, hidden_states):
++        """Start AG before routing, waiting only for the shared input."""
++        self.stream.wait_stream(torch.cuda.current_stream())
++        # Reuse this same view in Flex dispatch preprocessing. Independent views
++        # would regroup BF16 input-gradient additions from shared/routed branches.
++        self._staged_input = hidden_states.view(-1, hidden_states.shape[-1])
++        with torch.profiler.record_function("shared_staged_ag"):
++            self.pre_forward_comm(
++                self._staged_input,
++                wait_current_stream=False,
++                defer_gate=True,
++            )
++        self._staged_ag_done = torch.cuda.Event()
++        self._staged_ag_done.record(self.stream)
++
++    def staged_router_boundary(self, hidden_states, token_probs):
++        """Close router/AG phase, including differentiable router probabilities."""
++        torch.cuda.current_stream().wait_event(self._staged_ag_done)
++        hidden_states, token_probs, self.cached_fc1_input = _SharedExpertPhaseBoundary.apply(
++            "router_ag", hidden_states, token_probs, self.cached_fc1_input
++        )
++        self._staged_compute_ready = torch.cuda.Event()
++        self._staged_compute_ready.record(torch.cuda.current_stream())
++        return hidden_states, token_probs
++
++    def staged_compute_during_dispatch(self):
++        """Queue MLP after DeepEP's host metadata wait, during its async transfer."""
++        # The caller's stream now waits for DeepEP completion. Depend only on
++        # router/AG readiness so the shared MLP can use the transfer window.
++        self.stream.wait_event(self._staged_compute_ready)
++        with torch.profiler.record_function("shared_staged_mlp"):
++            self.linear_fc1_forward_and_act()
++            self.linear_fc2_forward()
++        self._staged_mlp_done = torch.cuda.Event()
++        self._staged_mlp_done.record(self.stream)
++
++    def staged_reduce_after_dispatch(self, dispatched_output):
++        """Close dispatch/MLP phase, then launch RS alongside routed experts."""
++        torch.cuda.current_stream().wait_event(self._staged_mlp_done)
++        dispatched_output, self.cached_fc2_output = _SharedExpertPhaseBoundary.apply(
++            "dispatch_mlp", dispatched_output, self.cached_fc2_output
++        )
++        self.stream.wait_stream(torch.cuda.current_stream())
++        with torch.profiler.record_function("shared_staged_rs"):
++            self.post_forward_comm()
++        self._staged_rs_done = torch.cuda.Event()
++        self._staged_rs_done.record(self.stream)
++        return dispatched_output
++
++    def staged_gate_before_combine(self, routed_output):
++        """Close routed-expert/RS phase, then run gate alongside combine."""
++        torch.cuda.current_stream().wait_event(self._staged_rs_done)
++        routed_output, self.cached_output = _SharedExpertPhaseBoundary.apply(
++            "experts_rs", routed_output, self.cached_output
++        )
++        self.wait_current_stream()
++        with torch.profiler.record_function("shared_staged_gate"):
++            with torch.cuda.stream(self.stream):
++                if self.use_shared_expert_gate:
++                    logits = torch.nn.functional.linear(self._staged_gate_input, self.gate_weight)
++                    self.gate_score = torch.nn.functional.sigmoid(logits)
++                self._staged_gate_input = None
++        return routed_output
++
+     def backward_dw(self):
+         """Compute delayed weight gradients for shared experts."""
+         super().backward_dw()
 diff --git a/megatron/core/transformer/multi_token_prediction.py b/megatron/core/transformer/multi_token_prediction.py
 index e8291a0..ce4058b 100644
 --- a/megatron/core/transformer/multi_token_prediction.py
@@ -1320,13 +1485,22 @@ index e8291a0..ce4058b 100644
          for iteration in range(self.config.mtp_num_layers):
              layer_idx = 0 if self.mtp_use_repeated_layer else iteration
 diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
-index 35a6d87..d24c299 100644
+index 35a6d87..d318095 100644
 --- a/megatron/core/transformer/transformer_config.py
 +++ b/megatron/core/transformer/transformer_config.py
-@@ -226,6 +226,10 @@ class TransformerConfig(ModelParallelConfig):
+@@ -65,6 +65,8 @@ class TransformerConfig(ModelParallelConfig):
+     including those in ModelParallelConfig.
+     """
+
++    _relax_qwen35_optimized: bool = False
++
+     ####################
+     # model architecture
+     ####################
+@@ -226,6 +228,10 @@ class TransformerConfig(ModelParallelConfig):
      """Clamp the output of the linear_fc1 in the activation function. Only used when activation_func
      is quick_gelu or weighted SwiGLU (MoE only)."""
- 
+
 +    activation_func_clamp_shared_expert: bool = True
 +    """If False, skip activation_func_clamp_value inside SharedExpertMLP so only routed MoE
 +    experts get the clamp."""
@@ -1334,35 +1508,281 @@ index 35a6d87..d24c299 100644
      num_moe_experts: Optional[int] = None
      """Number of experts to use for MoE layer. When set, it replaces MLP with MoE layer. Set to None
      for no MoE."""
-@@ -295,6 +299,9 @@ class TransformerConfig(ModelParallelConfig):
+@@ -295,6 +301,9 @@ class TransformerConfig(ModelParallelConfig):
      num_query_groups >= tp, and under fp8/fp4 a per-partition
      linear_qkv_out_dim aligned to 16/32."""
- 
+
 +    post_self_attn_layernorm: bool = False
 +    post_mlp_layernorm: bool = False
 +
      test_mode: bool = False
      """Whether to run real-time tests."""
- 
-@@ -1851,11 +1858,13 @@
+
+@@ -457,6 +466,79 @@ class TransformerConfig(ModelParallelConfig):
+     This is only valid without chunkwise CP: padding a chunk-local causal-conv input changes
+     the sequence seen by later chunks and therefore changes the GDN recurrence numerics."""
+
++    linear_attention_beta_in_fp32: bool = True
++    """Keep GDN write-strength sigmoid in FP32; Qwen4-Exp explicitly opts into projection dtype."""
++
++    linear_attention_output_gate_activation: Optional[Literal["silu", "sigmoid"]] = None
++    """Activation applied to the gated delta net output gate (``z`` branch) before it
++    multiplies the normalized state output. ``None`` keeps the historical behaviour of
++    reusing ``activation_func`` (SiLU for Qwen3-Next / Qwen3.5). Qwen4-Exp
++    (Qwen3.8-Flash-Next) uses ``sigmoid``."""
++
++    ####################
++    # QSA (Qwen Sparse Attention)
++    ####################
++    qsa_indexer_n_heads: Optional[int] = None
++    """Number of QSA indexer query heads. Setting this turns every standard (softmax)
++    attention layer of the hybrid pattern into a Qwen Sparse Attention layer: a lightweight
++    MQA indexer scores mean-pooled key blocks and each query attends only to the tokens of its
++    top-k blocks plus the (incomplete) block it belongs to."""
++
++    qsa_indexer_kv_heads: int = 1
++    """Number of QSA indexer key heads. Qwen4-Exp requires 1."""
++
++    qsa_indexer_head_dim: Optional[int] = None
++    """Head dimension of the QSA indexer query and key heads."""
++
++    qsa_indexer_budget: Optional[int] = None
++    """Maximum number of tokens (from complete compressed blocks) each query attends to.
++    Must be a multiple of ``qsa_indexer_compress_ratio``."""
++
++    qsa_indexer_compress_ratio: Optional[int] = None
++    """Number of consecutive key tokens mean-pooled into one QSA index block."""
++
++    qsa_indexer_loss_coeff: float = 0.0
++    """Opt-in Stage-2 sparse KL coefficient for the selected-ID QSA backend."""
++
++    qsa_force_sparse: bool = False
++    """Always run the block-sparse (FlexAttention) kernel, even for sequences short enough
++    that every block is selected and dense causal attention would be exact. Testing knob."""
++
++    ####################
++    # PLE (per-layer n-gram embedding)
++    ####################
++    ple_layer_ids: Optional[List[int]] = None
++    """One-indexed decoder layer numbers that inject a Per-Layer (hashed n-gram) Embedding into
++    the residual streams before their attention sub-layer (Qwen4-Exp). ``None`` disables PLE."""
++
++    ple_embed_dim: Optional[int] = None
++    """Concatenated width of all n-gram heads of one PLE module. Defaults to ``hidden_size``."""
++
++    ple_conv_kernel_size: int = 4
++    """Kernel size of the dilated depthwise causal convolution inside each PLE module."""
++
++    ple_ngram_size: int = 3
++    """Largest token n-gram represented by PLE (bigrams and trigrams for 3)."""
++
++    ple_heads_per_ngram: int = 8
++    """Number of independently hashed embedding heads per n-gram order."""
++
++    ple_ngram_vocab_size_base: int = 20_000_000
++    """Lower bound used to derive a distinct prime vocabulary size for every hashed head."""
++
++    ple_ngram_vocab_divisible_by: int = 128
++    """Pad the combined n-gram vocabulary of a PLE module to a multiple of this value."""
++
++    ple_seed: int = 1234
++    """Seed used to derive the per-layer n-gram hash multipliers."""
++
++    ple_eos_token_id: Optional[int] = None
++    """Token id that resets the n-gram context (document separator). Required with PLE."""
++
++    ple_unigram_vocab_size: Optional[int] = None
++    """Token vocabulary size the n-gram hash multipliers are derived from (the HF
++    ``vocab_size``, 248320 for Qwen3.8-Flash-Next). Required with PLE."""
++
+     ####################
+     # initialization
+     ####################
+@@ -796,6 +878,12 @@ class TransformerConfig(ModelParallelConfig):
+     Only effective when moe-shared-expert-intermediate-size is set.
+     """
+
++    moe_shared_expert_staged_overlap: bool = False
++    """Stage shared AG with routing, its MLP with dispatch, RS with routed MLP,
++    and its gate with combine. Requires the eager Flex DeepEP shared-overlap path;
++    inference-optimized layers, CUDA graphs, latent MoE, and MoE megakernels are unsupported.
++    """
++
+     use_grouped_gemm_for_shared_expert: bool = False
+     """Use GroupedLinear(num_groups=1) for the shared expert MLP to trigger the
+     Transformer Engine grouped SwiGLU fusion path. Only effective when
+@@ -1293,6 +1381,18 @@ class TransformerConfig(ModelParallelConfig):
+     num_residual_streams: int = 4
+     """Number of residual streams (n in paper)."""
+
++    mhc_variant: Literal["mhc", "gated_residual"] = "mhc"
++    """Hyper-connection formulation used by the layer specs when ``enable_hyper_connections`` is
++    set. ``mhc`` is the Manifold-Constrained Hyper-Connection of DeepSeek-V4
++    (``HyperConnectionModule``). ``gated_residual`` is the Qwen4-Exp (Qwen3.8-Flash-Next) Gated
++    Residual (``GatedResidualHyperConnection``): each sub-layer reads a sigmoid-gated mean of the
++    per-stream RMS-normalized streams and writes its output back to every stream with a per-stream
++    scalar gate; the block output is a learned gated mix of the streams instead of their mean."""
++
++    mhc_gated_residual_rank: Optional[int] = None
++    """Bottleneck rank of the gated-residual input mixer (``hc_lowrank`` in the Qwen4-Exp HF
++    config). Required when ``mhc_variant == "gated_residual"``."""
++
+     mhc_sinkhorn_iterations: int = 20
+     """Number of Sinkhorn-Knopp iterations for doubly stochastic projection."""
+
+@@ -1851,11 +1951,13 @@ class TransformerConfig(ModelParallelConfig):
                  f"linear_num_value_heads ({self.linear_num_value_heads}) must be a multiple of "
                  f"linear_num_key_heads ({self.linear_num_key_heads})."
              )
 -            if (
 -                self.experimental_attention_variant == "kda" or self.context_parallel_size > 1
 -            ) and self.linear_cp_mode not in ("headwise", "chunkwise"):
--                raise ValueError(
--                    f"linear_cp_mode must be either 'headwise' or 'chunkwise', "
 +            linear_cp_modes = ("headwise", "chunkwise")
 +            if self.experimental_attention_variant == "gdn":
 +                # Relax's all-gather fallback also keeps all TP-local heads.
 +                linear_cp_modes += ("all_gather",)
 +            if self.linear_cp_mode not in linear_cp_modes:
-+                raise ValueError(
+                 raise ValueError(
+-                    f"linear_cp_mode must be either 'headwise' or 'chunkwise', "
 +                    f"linear_cp_mode must be one of {linear_cp_modes!r}, "
                      f"got {self.linear_cp_mode!r}."
                  )
              if self.gdn_conv_pad_alignment is not None:
+@@ -2314,6 +2416,23 @@ class TransformerConfig(ModelParallelConfig):
+                     )
+                 self.moe_flex_dispatcher_num_sms = next(iter(_deprecated_num_sms.values()))
+
++        if self.moe_shared_expert_staged_overlap:
++            if not (
++                self.moe_shared_expert_overlap
++                and self.moe_shared_expert_intermediate_size is not None
++                and self.moe_token_dispatcher_type == "flex"
++                and self.moe_flex_dispatcher_backend == "deepep"
++            ):
++                raise ValueError("Staged shared overlap requires shared experts, shared overlap, and Flex DeepEP")
++            if self.use_grouped_gemm_for_shared_expert:
++                raise ValueError("Staged shared overlap currently uses the standard shared MLP")
++            if self.transformer_impl == "inference_optimized":
++                raise ValueError("Staged shared overlap does not support inference-optimized layers")
++            if self.moe_megakernel_backend is not None:
++                raise ValueError("Staged shared overlap does not support MoE megakernel backends")
++            if self.moe_latent_size is not None:
++                raise ValueError("Staged shared overlap does not support latent MoE projections")
++
+         if self.moe_shared_expert_intermediate_size is not None:
+             if self.moe_shared_expert_intermediate_size <= 0:
+                 raise ValueError(
+@@ -2736,7 +2855,80 @@ class TransformerConfig(ModelParallelConfig):
+         # itself requires is checked further down, under
+         # mhc_recompute_attn_cuda_graph_split.
+
+-        if self.enable_hyper_connections and not use_mhc_recompute:
++        if self.mhc_variant == "gated_residual":
++            if not self.enable_hyper_connections:
++                raise ValueError(
++                    "mhc_variant='gated_residual' requires enable_hyper_connections=True."
++                )
++            if self.mhc_gated_residual_rank is None or self.mhc_gated_residual_rank < 1:
++                raise ValueError(
++                    "mhc_variant='gated_residual' requires a positive mhc_gated_residual_rank, "
++                    f"got {self.mhc_gated_residual_rank}."
++                )
++            if self.recompute_granularity == "selective" and "mhc" in self.recompute_modules:
++                raise NotImplementedError(
++                    "'mhc' in recompute_modules is only implemented for mhc_variant='mhc'."
++                )
++            if self.use_fused_mhc:
++                raise NotImplementedError(
++                    "use_fused_mhc is only implemented for mhc_variant='mhc'."
++                )
++
++        if self.qsa_indexer_n_heads is not None:
++            if not math.isfinite(self.qsa_indexer_loss_coeff) or self.qsa_indexer_loss_coeff < 0:
++                raise ValueError("qsa_indexer_loss_coeff must be finite and non-negative.")
++            for name in (
++                "qsa_indexer_head_dim",
++                "qsa_indexer_budget",
++                "qsa_indexer_compress_ratio",
++            ):
++                if getattr(self, name) is None or getattr(self, name) <= 0:
++                    raise ValueError(f"QSA requires a positive {name}, got {getattr(self, name)}.")
++            if self.qsa_indexer_kv_heads != 1:
++                raise ValueError("QSA requires qsa_indexer_kv_heads=1.")
++            if self.qsa_indexer_budget % self.qsa_indexer_compress_ratio != 0:
++                raise ValueError(
++                    "qsa_indexer_budget must be a multiple of qsa_indexer_compress_ratio."
++                )
++            # `rotary_percent` is a model-level (GPTModel / provider) setting; validate when
++            # present.
++            rotary_percent = getattr(self, "rotary_percent", None)
++            if self.kv_channels is not None and rotary_percent is not None:
++                rotary_dim = int(self.kv_channels * rotary_percent)
++                if rotary_dim > self.qsa_indexer_head_dim:
++                    raise ValueError(
++                        "The attention RoPE width must fit in the QSA indexer head: "
++                        f"rotary_dim={rotary_dim} > "
++                        f"qsa_indexer_head_dim={self.qsa_indexer_head_dim}."
++                    )
++            if self.multi_latent_attention:
++                raise NotImplementedError("QSA is only implemented for standard (GQA) attention.")
++
++        if self.ple_layer_ids:
++            self.ple_layer_ids = sorted(set(self.ple_layer_ids))
++            if self.ple_eos_token_id is None:
++                raise ValueError("ple_eos_token_id must be set when ple_layer_ids is set.")
++            if self.ple_unigram_vocab_size is None or self.ple_unigram_vocab_size < 1:
++                raise ValueError("ple_unigram_vocab_size must be set when ple_layer_ids is set.")
++            if not self.enable_hyper_connections:
++                raise NotImplementedError(
++                    "PLE is only implemented on top of hyper-connection streams."
++                )
++            ngram_heads = (self.ple_ngram_size - 1) * self.ple_heads_per_ngram
++            ple_embed_dim = self.ple_embed_dim or self.hidden_size
++            if ngram_heads <= 0 or ple_embed_dim % ngram_heads != 0:
++                raise ValueError(
++                    f"ple_embed_dim ({ple_embed_dim}) must be divisible by the number of n-gram "
++                    f"heads ({ngram_heads})."
++                )
++            bad = [i for i in self.ple_layer_ids if i < 1 or i > self.num_layers]
++            if bad:
++                raise ValueError(
++                    f"ple_layer_ids must be one-indexed layer numbers in [1, {self.num_layers}], "
++                    f"got {bad}."
++                )
++
++        if self.enable_hyper_connections and self.mhc_variant == "mhc" and not use_mhc_recompute:
+             warnings.warn(
+                 "HyperConnections are enabled but 'mhc' is not in "
+                 "recompute_modules with selective recompute. Consider adding 'mhc' to "
+@@ -2883,6 +3075,17 @@ class TransformerConfig(ModelParallelConfig):
+             elif detected_vpp_size > 1:
+                 self.virtual_pipeline_model_parallel_size = detected_vpp_size
+
++            if (
++                self.enable_hyper_connections
++                and self.mhc_variant == "gated_residual"
++                and self.pipeline_model_parallel_size > 1
++                and self.virtual_pipeline_model_parallel_size is not None
++            ):
++                raise NotImplementedError(
++                    "enable_hyper_connections with pipeline_model_parallel_size > 1 does not "
++                    "support virtual_pipeline_model_parallel_size."
++                )
++
+             # Check whether the layout is valid.
+             self.mtp_standalone = self.pipeline_model_parallel_layout.validate_layer_layout(
+                 num_layers=self.num_layers, mtp_num_layers=self.mtp_num_layers
+@@ -3426,6 +3629,10 @@ class TransformerConfig(ModelParallelConfig):
+             "full_iteration",
+         ], f"Invalid cuda graph implementation: {self.cuda_graph_impl}"
+
++        # Check after deprecated flags/scopes have been normalized as well.
++        if self.moe_shared_expert_staged_overlap and self.cuda_graph_impl != "none":
++            raise ValueError("Staged shared overlap requires eager execution without CUDA graphs")
++
+         self.inference_cuda_graph_scope = normalize_inference_cuda_graph_scope(
+             self.inference_cuda_graph_scope, self.cuda_graph_impl
+         )
 diff --git a/megatron/core/transformer/transformer_layer.py b/megatron/core/transformer/transformer_layer.py
 index 100ed76..aa0088e 100644
 --- a/megatron/core/transformer/transformer_layer.py
@@ -1719,9 +2139,87 @@ index 8503a66..82f5640 100644
      return output
  
 diff --git a/megatron/core/distributed/param_and_grad_buffer.py b/megatron/core/distributed/param_and_grad_buffer.py
+index 1ecebe9..c26f26e 100644
 --- a/megatron/core/distributed/param_and_grad_buffer.py
 +++ b/megatron/core/distributed/param_and_grad_buffer.py
-@@ -1330,19 +1330,13 @@
+@@ -18,7 +18,7 @@ from torch.distributed import _coalescing_manager
+ import megatron.core.nccl_allocator as nccl_allocator
+ from megatron.core import parallel_state
+ from megatron.core.process_groups_config import ProcessGroupCollection
+-from megatron.core.rerun_state_machine import get_rerun_state_machine
++from megatron.core.rerun_state_machine import RerunMode, get_rerun_state_machine
+ from megatron.core.utils import log_single_rank
+
+ from ..fp4_utils import (
+@@ -68,6 +68,37 @@ except:
+     dist_reduce_scatter_func = torch.distributed._reduce_scatter_base
+
+
++def finish_deferred_grad_checks(bucket_groups: List["_ParamAndGradBucketGroup"]) -> None:
++    """Check saved pre-collective norms once, after all gradient reductions are queued.
++
++    Only the disabled-rerun path is deferred. Diagnostic reruns and large-gradient
++    history retain their original validation sites and ordering.
++    """
++    pending = []
++    for group in bucket_groups:
++        pending.extend(getattr(group, "_deferred_grad_checks", []))
++        group._deferred_grad_checks = []
++    if not pending:
++        return
++    with torch.profiler.record_function("deferred_grad_validation"):
++        norms = torch.stack([norm for norm, _ in pending])
++        if torch.isfinite(norms).all().item():
++            return
++        # Exceptional path: keep the existing NaN/Inf error reporting, including
++        # the local bucket index and the original pre-collective norm value.
++        rerun_state_machine = get_rerun_state_machine()
++        for norm, index in pending:
++            for predicate, label in [(torch.isnan, "NaN"), (torch.isinf, "Inf")]:
++                rerun_state_machine.validate_result(
++                    result=norm,
++                    rejection_func=predicate,
++                    message=f"found {label} in local grad norm for bucket #{index} "
++                    "before data-parallel communication (validation deferred to finalize)",
++                    tolerance=0.001,
++                    fatal=True,
++                )
++
++
+ class BufferType(Enum):
+     """
+     Enumeration for buffer type.
+@@ -317,6 +348,7 @@ class _ParamAndGradBucketGroup:
+         # bucket group early-drain its predecessor without the end-of-step finalize loop
+         # double-waiting. Reset by `reset()`.
+         self.grad_reduce_finished = False
++        self._deferred_grad_checks = []
+
+         # Each time a local shard is created from bucket.param_data or bucket.grad_data, it
+         # introduces some CPU overheads. We use these two lists to cache the created local
+@@ -341,6 +373,7 @@ class _ParamAndGradBucketGroup:
+         self.per_param_grad_ready_counts = {}
+         self.is_last_microbatch = True
+         self.grad_reduce_finished = False
++        self._deferred_grad_checks = []
+
+     def _finalize_layerwise_param_sync(self):
+         """Copy gathered LayerWise (non-DistOpt) params back and release the reused grad buffer.
+@@ -416,7 +449,12 @@ class _ParamAndGradBucketGroup:
+         for i in range(len(self.buckets)):
+             grad_norm = self.buckets[i].grad_data.norm(p=2)
+             # check for NaN, Inf and unexpectedly large grads
+-            if check_for_nan_or_inf:
++            defer = check_for_nan_or_inf and rerun_state_machine.get_mode() == RerunMode.DISABLED
++            if defer:
++                # norm() owns its scalar storage: later in-place gradient scaling
++                # and DP reduction cannot overwrite this pre-collective snapshot.
++                self._deferred_grad_checks.append((grad_norm, i))
++            if check_for_nan_or_inf and not defer:
+                 rerun_state_machine.validate_result(
+                     result=grad_norm,
+                     rejection_func=torch.isnan,
+@@ -1330,19 +1368,13 @@ class _ParamAndGradBuffer:
                              device=torch.cuda.current_device(),
                              requires_grad=False,
                          )
@@ -1732,31 +2230,31 @@ diff --git a/megatron/core/distributed/param_and_grad_buffer.py b/megatron/core/
 -                        device=torch.cuda.current_device(),
 -                        requires_grad=False,
 -                    )
- 
+
          self.grad_data_size = 0
          self.param_data_size = 0
          self.param_data_cpu = None
- 
+
 -        # Finally, map param.data and param.main_grad fields to buffers.
 +        # Remap parameters before allocating a separate gradient buffer so the old
 +        # parameter storage can be released without overlapping both new buffers.
          def _create_bucket(bucket_id, bucket_params, bucket_params_with_extra_main_grads):
              """
              Look up precomputed bucket indices and create a new bucket.
-@@ -1374,9 +1368,6 @@
+@@ -1374,9 +1406,6 @@ class _ParamAndGradBuffer:
                  bucket_params_with_extra_main_grads=bucket_params_with_extra_main_grads,
              )
- 
+
 -        bucket_params = []
 -        bucket_params_with_extra_main_grads = []
 -        cur_bucket_id = 0
          for param, param_name in params_with_names[::-1]:
              # Get parameter indices computed in previous loop.
              param_start_index, param_end_index, bucket_id = self.param_index_map[param]
-@@ -1507,6 +1498,21 @@
+@@ -1507,6 +1536,21 @@ class _ParamAndGradBuffer:
                                      "storage into DDP param_data."
                                  )
- 
+
 +        if self.grad_data is None:
 +            with mem_alloc_context(), grad_mem_alloc_context():
 +                self.grad_data = torch.zeros(
@@ -3199,15 +3697,15 @@ index 000000000..f72bdc859
 +from megatron.bridge.models.qwen.qwen35_bridge import _moe_routed_expert_mappings
 +
 +
-+_LAYER_TYPE_TO_LINEAR = {"linear_attention": 1, "full_attention": 0, "qwen_sparse_attention": 0}
++_LAYER_TYPE_TO_LINEAR = {"linear_attention": 1, "full_attention": 0, "qwen_sparse_attention": 0, "indexed_attention": 0}
 +_PLE_SHARD_RE = re.compile(r"\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
 +
 +
 +def linear_attention_pattern_from_hf(text_config) -> list[int]:
 +    """Per-layer pattern (1 = Gated DeltaNet, 0 = (sparse) softmax attention).
 +
-+    ``Qwen4ExpTextConfig.__post_init__`` rewrites the checkpoint's ``full_attention`` entries to
-+    ``qwen_sparse_attention``, which the generic Qwen3-Next helper does not know about.
++    Transformers normalizes checkpoint ``full_attention`` to ``qwen_sparse_attention`` or
++    ``indexed_attention`` depending on its version. Both names select the same QSA path.
 +    """
 +    layer_types = getattr(text_config, "layer_types", None)
 +    if isinstance(layer_types, list) and layer_types:
@@ -4155,11 +4653,13 @@ index fb268a0ba..fbe597018 100644
 +            output, bias = self.linear_proj(core_attn_out)
          nvtx_range_pop(suffix="linear_proj")
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-index f0d360baf..cfbaefe2a 100644
+index f0d360b..e2cb8c7 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
-@@ -77,2 +77,20 @@ def _select_sequence(
- 
+@@ -75,6 +75,24 @@ def _select_sequence(
+     return val.index_select(seq_dim, index).contiguous()
+
+
 +def _select_packed_cp_if_full_sequence(
 +    val: torch.Tensor | None,
 +    index: torch.Tensor,
@@ -4179,17 +4679,48 @@ index f0d360baf..cfbaefe2a 100644
 +
 +
  def _get_packed_seq_padding_mask(
-@@ -287,2 +305,4 @@ class Qwen3VLModel(MegatronModule):
+     packed_seq_params: PackedSeqParams | None,
+     *,
+@@ -285,6 +303,8 @@ class Qwen3VLModel(MegatronModule):
+         add_decoder: bool = True,
+         pg_collection: ProcessGroupCollection = None,
          mtp_block_spec: Optional[ModuleSpec] = None,
 +        mtp_layer_pattern: Optional[str] = None,
 +        mtp_hybrid_submodules: Optional[object] = None,
          vp_stage: Optional[int] = None,
-@@ -399,2 +419,4 @@ class Qwen3VLModel(MegatronModule):
+     ) -> None:
+         super().__init__(config=language_transformer_config)
+@@ -397,6 +417,8 @@ class Qwen3VLModel(MegatronModule):
+                 share_embeddings_and_output_weights=language_transformer_config.share_embeddings_and_output_weights,
+                 scatter_embedding_sequence_parallel=False,
                  mtp_block_spec=mtp_block_spec,
 +                mtp_layer_pattern=mtp_layer_pattern,
 +                mtp_hybrid_submodules=mtp_hybrid_submodules,
                  vp_stage=vp_stage,
-@@ -982,6 +1004,9 @@ class Qwen3VLModel(MegatronModule):
+                 pg_collection=pg_collection,
+             )
+@@ -656,7 +678,17 @@ class Qwen3VLModel(MegatronModule):
+             _, physical_cu_seqlens = get_packed_seq_q_cu_seqlens(packed_seq_params)
+             if not isinstance(physical_cu_seqlens, torch.Tensor):
+                 raise ValueError("Packed Qwen3-VL input requires physical query cu_seqlens metadata.")
+-            packed_total_tokens = int(physical_cu_seqlens[-1].item())
++            # Relax binds producer-known boundaries to the current tensor/version.
++            # Do not trust an unbound host list after CP repacking or device copies.
++            host_layout = None
++            if getattr(packed_seq_params, "qsa_physical_layout_cpu", None) is not None:
++                from relax.backends.megatron.qsa_layout_metadata import valid_physical_layout
++
++                host_layout = valid_physical_layout(packed_seq_params)
++            packed_total_tokens = (
++                host_layout[2][-1] if host_layout is not None
++                else int(physical_cu_seqlens[-1].item())
++            )
+             padding_mask = _get_packed_seq_padding_mask(
+                 packed_seq_params,
+                 total_tokens=packed_total_tokens,
+@@ -980,10 +1012,13 @@ class Qwen3VLModel(MegatronModule):
+         return_sliced_loss_mask = False
+         if packed_seq_params is not None:
              if packed_cp_index is not None:
 -                labels = _select_sequence(labels, packed_cp_index, seq_dim=1)
 +                labels, _ = _select_packed_cp_if_full_sequence(
@@ -4202,8 +4733,12 @@ index f0d360baf..cfbaefe2a 100644
 +                        loss_mask, packed_cp_index, full_sequence_length=full_sequence_length
 +                    )
          elif cp_size > 1:
-@@ -1003,2 +1028,23 @@ class Qwen3VLModel(MegatronModule):
- 
+             labels, _ = _split_if_full_sequence(
+                 labels,
+@@ -1001,6 +1036,27 @@ class Qwen3VLModel(MegatronModule):
+                     full_sequence_length=full_sequence_length,
+                 )
+
 +        if kwargs.get("mtp_kwargs") is not None:
 +            mtp_kwargs = dict(kwargs["mtp_kwargs"])
 +            if packed_cp_index is not None:
@@ -4226,21 +4761,32 @@ index f0d360baf..cfbaefe2a 100644
 +            kwargs["mtp_kwargs"] = mtp_kwargs
 +
          output = self.language_model(
+             input_ids=lm_input_ids,
+             position_ids=position_ids,  # None in encoder
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/rope.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/rope.py
-index a323cb408..f57e2f029 100644
+index a323cb4..bd3a12c 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/rope.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/rope.py
-@@ -15,2 +15,3 @@
- 
+@@ -13,13 +13,14 @@
+ # limitations under the License.
+
+
 +import sys
  from typing import List, Optional
-@@ -21,3 +22,3 @@ from megatron.core.inference.contexts import BaseInferenceContext
+
+ import torch
+ import torch.nn as nn
+ from megatron.core.inference.contexts import BaseInferenceContext
  from megatron.core.models.common.embeddings.rope_utils import (
 -    _apply_rotary_pos_emb_bshd,
 +    _apply_rotary_pos_emb_bshd as _native_apply_rotary_pos_emb_bshd,
      get_pos_emb_on_this_cp_rank,
-@@ -34,2 +35,10 @@ from megatron.bridge.training.utils.packed_seq_utils import get_packed_seq_q_cu_
- 
+ )
+ from megatron.core.packed_seq_params import PackedSeqParams
+@@ -32,6 +33,14 @@ from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_config import
+ from megatron.bridge.training.utils.packed_seq_utils import get_packed_seq_q_cu_seqlens
+
+
 +def _apply_rotary_pos_emb_bshd(*args, **kwargs):
 +    recipe = sys.modules.get("relax.models.qwen3_5.recipe")
 +    if recipe is not None and recipe.active():
@@ -4250,7 +4796,34 @@ index a323cb408..f57e2f029 100644
 +
 +
  def _get_flat_packed_ranges(
-@@ -255,2 +264,10 @@ def _build_llm_rope_positions(
+     input_ids: torch.Tensor,
+     packed_seq_params: PackedSeqParams | None,
+@@ -49,15 +58,18 @@ def _get_flat_packed_ranges(
+     ):
+         return None
+
++    # Position construction is host-side; transfer each boundary vector once.
++    padded = cu_seqlens_padded.tolist()
++    unpadded = cu_seqlens_unpadded.tolist()
+     max_len = input_ids.size(1)
+-    if int(cu_seqlens_padded[-1].item()) != max_len:
++    if padded[-1] != max_len:
+         return None
+
+     ranges = []
+     for idx in range(cu_seqlens_padded.numel() - 1):
+-        padded_start = int(cu_seqlens_padded[idx].item())
+-        padded_end = int(cu_seqlens_padded[idx + 1].item())
+-        unpadded_len = int((cu_seqlens_unpadded[idx + 1] - cu_seqlens_unpadded[idx]).item())
++        padded_start = padded[idx]
++        padded_end = padded[idx + 1]
++        unpadded_len = unpadded[idx + 1] - unpadded[idx]
+         valid_end = min(padded_start + unpadded_len, padded_end)
+         ranges.append((padded_start, valid_end, padded_end))
+     return ranges
+@@ -253,6 +265,14 @@ def _build_llm_rope_positions(
+     video_index: int,
+ ) -> tuple[torch.Tensor, int, int]:
      """Build Qwen3-VL MRoPE positions for one logical sample."""
 +    recipe = sys.modules.get("relax.models.qwen3_5.recipe")
 +    if (
@@ -4261,6 +4834,22 @@ index a323cb408..f57e2f029 100644
 +        positions = torch.arange(sample_input_ids.numel()).view(1, -1).expand(3, -1)
 +        return positions, image_index, video_index
      vision_start_indices = torch.argwhere(sample_input_ids == vision_start_token_id).squeeze(1)
+     vision_tokens = sample_input_ids[vision_start_indices + 1]
+     image_nums = int((vision_tokens == image_token_id).sum().item())
+@@ -329,6 +349,13 @@ def get_rope_index(
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Different from the original implementation, Qwen3VL use timestamps rather than absolute time position ids."""
+
++    # MRoPE positions are built on CPU. Reuse bulk host geometry for every
++    # image/frame rather than repeatedly calling item() on CUDA dimensions.
++    if image_grid_thw is not None:
++        image_grid_thw = image_grid_thw.detach().cpu()
++    if video_grid_thw is not None:
++        video_grid_thw = video_grid_thw.detach().cpu()
++
+     # Since we use timestamps to separate videos, like <t1> <vision_start> <frame1> <vision_end> <t2> <vision_start> <frame2> <vision_end>, the video_grid_thw should also be split
+     if video_grid_thw is not None:
+         video_grid_thw = torch.repeat_interleave(video_grid_thw, video_grid_thw[:, 0], dim=0)
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
 index 22ffb284e..b213b74a7 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
@@ -4940,11 +5529,38 @@ index 93f5b9523..880df36dd 100644
 +                tTMEM_load_rAcc = cute.make_rmem_tensor(tTMEM_load_cAcc_shape, self.acc_dtype)
  
 diff --git a/megatron/core/models/common/embeddings/rope_utils.py b/megatron/core/models/common/embeddings/rope_utils.py
-index 498d5034b..26332d784 100644
+index 498d503..6b4b0ef 100644
 --- a/megatron/core/models/common/embeddings/rope_utils.py
 +++ b/megatron/core/models/common/embeddings/rope_utils.py
-@@ -814,2 +814,15 @@ def apply_rotary_pos_emb(
- 
+@@ -14,6 +14,7 @@ import torch
+ from torch import Tensor
+
+ from megatron.core import parallel_state
++from megatron.core.fusions import framework_position_fusion
+
+ logger = logging.getLogger(__name__)
+ _ROPE_FUSION_FALLBACK_WARNINGS: set[str] = set()
+@@ -277,6 +278,16 @@ def _apply_rotary_pos_emb_bshd(
+     if inverse:
+         sin_ = -sin_
+
++    # Trace-derived full-rotary vision shapes are launch-bound: the compile
++    # wrapper costs more than the saved launches. Fuse the partial-rotary path,
++    # where combining rotation with the large passthrough copy pays off.
++    if (framework_position_fusion.ENABLED and t.is_cuda and t_pass.shape[-1] > 0
++            and t.dtype in (torch.float16, torch.bfloat16)):
++        return framework_position_fusion.rotary_pointwise(
++            t, t_pass, cos_, sin_, rotary_interleaved,
++            mla_rotary_interleaved and mla_output_remove_interleaving,
++        )
++
+     t = (t * cos_) + (_rotate_half(t, rotary_interleaved) * sin_)
+
+     # Fallback to original permutation
+@@ -812,6 +823,19 @@ def apply_rotary_pos_emb(
+     if is_raw_mrope_freqs:
+         freqs = _raw_mrope_freqs_to_emb(freqs, config)
+
 +    if cu_seqlens is not None and config.mrope_section is not None and freqs.shape[0] == t.shape[0]:
 +        # VL mRoPE supplies one absolute frequency per local packed token. The
 +        # THD position-table path below would remap CP positions a second time
@@ -4959,6 +5575,8 @@ index 498d5034b..26332d784 100644
 +            mla_output_remove_interleaving=mla_output_remove_interleaving,
 +        ).squeeze(1)
      if cu_seqlens is None:
+         return _apply_rotary_pos_emb_bshd(
+             t,
 diff --git a/megatron/core/models/gpt/experimental_attention_variant_module_specs.py b/megatron/core/models/gpt/experimental_attention_variant_module_specs.py
 index 289c11286..743d73a69 100644
 --- a/megatron/core/models/gpt/experimental_attention_variant_module_specs.py
@@ -5803,10 +6421,10 @@ index a4bb7ae4f..1ee098342 100644
  
 diff --git a/megatron/core/transformer/experimental_attention_variant/qsa.py b/megatron/core/transformer/experimental_attention_variant/qsa.py
 new file mode 100644
-index 000000000..282b065bc
+index 00000000..b04b9955
 --- /dev/null
 +++ b/megatron/core/transformer/experimental_attention_variant/qsa.py
-@@ -0,0 +1,1494 @@
+@@ -0,0 +1,1520 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Qwen Sparse Attention (QSA) of Qwen4-Exp / Qwen3.8-Flash-Next.
@@ -5873,6 +6491,7 @@ index 000000000..282b065bc
 +    HAVE_FLEX_ATTENTION = False
 +
 +_QSA_SELECT_TILE_BYTES = 64 << 20
++_CPU_LAYOUT_UNSET = object()
 +
 +
 +@dataclass
@@ -5992,13 +6611,17 @@ index 000000000..282b065bc
 +    packed_seq_params: Optional[PackedSeqParams],
 +    device,
 +    stage2_max_doc_len: Optional[int] = None,
++    *,
++    cpu_layout=_CPU_LAYOUT_UNSET,
 +) -> Tuple[Tensor, Tensor, int]:
 +    from relax.utils.env import Envs
 +    if Envs.RELAX_QWEN38_QSA_CPU_LAYOUT:
 +        from relax.models.qwen3_8.qsa_cpu_layout import _sequence_layout
 +
 +        return _sequence_layout(batch_size, seq_len, packed_seq_params, device, stage2_max_doc_len)
-+    return _relax_native_sequence_layout(batch_size, seq_len, packed_seq_params, device, stage2_max_doc_len)
++    return _relax_native_sequence_layout(
++        batch_size, seq_len, packed_seq_params, device, stage2_max_doc_len, cpu_layout=cpu_layout
++    )
 +
 +def _relax_native_sequence_layout(
 +    batch_size: int,
@@ -6006,6 +6629,8 @@ index 000000000..282b065bc
 +    packed_seq_params: Optional[PackedSeqParams],
 +    device,
 +    stage2_max_doc_len: Optional[int] = None,
++    *,
++    cpu_layout=_CPU_LAYOUT_UNSET,
 +) -> Tuple[Tensor, Tensor, int]:
 +    """Document ids and in-document positions for every token.
 +
@@ -6025,11 +6650,16 @@ index 000000000..282b065bc
 +        doc = torch.searchsorted(starts, arange, right=True) - 1
 +        doc = doc.clamp_min(0)
 +        positions = arange - starts[doc]
-+        max_doc_len = (
-+            int((cu[1:] - cu[:-1]).max().item())
-+            if stage2_max_doc_len is None
-+            else stage2_max_doc_len
-+        )
++        if stage2_max_doc_len is not None:
++            max_doc_len = stage2_max_doc_len
++        else:
++            if cpu_layout is _CPU_LAYOUT_UNSET:
++                from relax.backends.megatron.qsa_layout_metadata import get_cpu_layout
++
++                cpu_layout = get_cpu_layout(packed_seq_params, batch_size, seq_len, require_enabled=False)
++            max_doc_len = (
++                cpu_layout[1] if cpu_layout is not None else int((cu[1:] - cu[:-1]).max().item())
++            )
 +        return doc.unsqueeze(0).to(torch.int32), positions.unsqueeze(0).to(torch.int32), max_doc_len
 +    arange = torch.arange(seq_len, device=device, dtype=torch.int32)
 +    positions = arange.unsqueeze(0).expand(batch_size, -1).contiguous()
@@ -6141,17 +6771,19 @@ index 000000000..282b065bc
 +        return torch.cat([rotated.view_as(x_rot), x_pass], dim=-1)
 +
 +    def _pool_keys(
-+        self, raw_keys: Tensor, doc_ids: Tensor, positions: Tensor, max_doc_len: int
++        self, raw_keys: Tensor, doc_ids: Tensor, positions: Tensor, max_doc_len: int,
++        num_docs: Optional[int] = None,
 +    ) -> Tuple[Tensor, Tensor, Tensor]:
 +        from relax.utils.env import Envs
 +        if Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or Envs.RELAX_QWEN38_QSA_FIXED_POOL:
 +            from relax.models.qwen3_8.qsa_dispatch import pool_keys
 +
 +            return pool_keys(self, raw_keys, doc_ids, positions, max_doc_len)
-+        return self._relax_native_pool_keys(raw_keys, doc_ids, positions, max_doc_len)
++        return self._relax_native_pool_keys(raw_keys, doc_ids, positions, max_doc_len, num_docs)
 +
 +    def _relax_native_pool_keys(
-+        self, raw_keys: Tensor, doc_ids: Tensor, positions: Tensor, max_doc_len: int
++        self, raw_keys: Tensor, doc_ids: Tensor, positions: Tensor, max_doc_len: int,
++        num_docs: Optional[int] = None,
 +    ) -> Tuple[Tensor, Tensor, Tensor]:
 +        """Mean-pool complete blocks of ``compress_ratio`` consecutive tokens per document.
 +
@@ -6164,7 +6796,7 @@ index 000000000..282b065bc
 +            block_valid [n_docs, n_blocks_max])``. Only complete blocks are valid.
 +        """
 +        R = self.compress_ratio
-+        n_docs = int(doc_ids.max().item()) + 1
++        n_docs = int(doc_ids.max().item()) + 1 if num_docs is None else num_docs
 +        n_blocks_max = max_doc_len // R
 +        D = raw_keys.shape[-1]
 +        block_of_token = positions.long() // R
@@ -6501,9 +7133,18 @@ index 000000000..282b065bc
 +            raise NotImplementedError(
 +                "QSA Stage-2 KL is gated above 4096 tokens pending memory validation"
 +            )
++        from relax.backends.megatron.qsa_layout_metadata import get_cpu_layout
++        from relax.utils.env import Envs
++
++        # Share native validation; the optional CPU-layout adapter validates its own layout.
++        # Stage-2 reconstructs its own boundaries and must not reuse the original pack.
++        cpu_layout = (
++            get_cpu_layout(packed_seq_params, b, s, require_enabled=False)
++            if stage2_physical_cu is None and not Envs.RELAX_QWEN38_QSA_CPU_LAYOUT else None
++        )
 +        with torch.no_grad():
 +            doc_ids, positions, max_doc_len = _sequence_layout(
-+                b, s, packed_seq_params, hidden_states.device, stage2_max_doc_len
++                b, s, packed_seq_params, hidden_states.device, stage2_max_doc_len, cpu_layout=cpu_layout
 +            )
 +        # The auxiliary KL must update the indexer without adding a second
 +        # gradient path into the backbone's layer input.
@@ -6557,8 +7198,10 @@ index 000000000..282b065bc
 +                )
 +                D = pooled.shape[-1]
 +            else:
++                num_docs = cpu_layout[0] if cpu_layout is not None else None
 +                pooled, block_positions, block_valid = self._pool_keys(
-+                    keys_flat if use_loss else keys_flat.detach(), doc_flat, pos_flat, max_doc_len
++                    keys_flat if use_loss else keys_flat.detach(), doc_flat, pos_flat, max_doc_len,
++                    num_docs=num_docs,
 +                )
 +                n_docs, n_blocks_max, D = pooled.shape
 +                if n_blocks_max > 0:
@@ -6568,8 +7211,9 @@ index 000000000..282b065bc
 +                        cu = packed_seq_params.cu_seqlens_q_padded
 +                        if cu is None:
 +                            cu = packed_seq_params.cu_seqlens_q
-+                        starts = cu[:-1].to(device=block_positions.device, dtype=torch.long)
-+                        ends = cu[1:].to(device=block_positions.device, dtype=torch.long)
++                        # Pooling omits trailing empty documents; keep RoPE rows aligned.
++                        starts = cu[:n_docs].to(device=block_positions.device, dtype=torch.long)
++                        ends = cu[1:n_docs + 1].to(device=block_positions.device, dtype=torch.long)
 +                        rope_block_positions = (block_positions + starts[:, None]).clamp_max(
 +                            ends[:, None] - 1
 +                        )
@@ -6601,7 +7245,7 @@ index 000000000..282b065bc
 +                selected_bits.reshape(-1).contiguous() if selected_bits is not None else None
 +            ),
 +            bits_per_row=nbytes,
-+            bits_per_row_t=torch.tensor(nbytes, device=selection.device, dtype=torch.int64),
++            bits_per_row_t=torch.full((), nbytes, device=selection.device, dtype=torch.int64),
 +            compress_ratio=self.compress_ratio,
 +            all_selected=all_selected,
 +            selected_ids=selected_ids.contiguous() if selected_ids is not None else None,
@@ -6625,7 +7269,7 @@ index 000000000..282b065bc
 +        selection.compress_ratio,
 +    )
 +    # Tensor scalar (not a python int) so a new sequence length does not trigger a recompile.
-+    seq_len = torch.tensor(positions.shape[1], device=positions.device, dtype=torch.int64)
++    seq_len = torch.full((), positions.shape[1], device=positions.device, dtype=torch.int64)
 +
 +    def mask_mod(b, h, q_idx, kv_idx):
 +        same_doc = doc_ids[b, q_idx] == doc_ids[b, kv_idx]
@@ -8386,35 +9030,13 @@ index 4ac35922d..4e7ad29d8 100644
 +                sort_topk = sort_topk or use_sorted_topk(logits, topk, use_pre_softmax, num_groups, group_topk, scaling_factor, score_function, expert_bias, fused, router_replay, dense_output, qb_histogram, qb_bin_bounds, topk_indices)
 +            return torch.topk(scores, k=topk, dim=1, sorted=sort_topk)
  
-diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/transformer/moe/shared_experts.py
-index 89c52296e..1ddf63ff8 100644
---- a/megatron/core/transformer/moe/shared_experts.py
-+++ b/megatron/core/transformer/moe/shared_experts.py
-@@ -236,4 +236,10 @@ class SharedExpertMLP(MLP):
- 
-+    shared_gate_param_readiness_version = 1
-+
-     def wait_current_stream(self):
-         """Wait for the current stream to complete."""
-+        from relax.utils.env import Envs
-+        if self.use_shared_expert_gate and Envs.RELAX_SFT_RESIDENT_PARAM_OVERLAP:
-+            from megatron.core.utils import ensure_params_ready
-+            ensure_params_ready([self.gate_weight])
-         self.stream.wait_stream(torch.cuda.current_stream())
-@@ -384,3 +390,7 @@ class SharedExpertMLP(MLP):
-                 assert self.gate_score is not None
--                output = self.cached_output * self.gate_score
-+                if getattr(self.config, "_relax_qwen35_optimized", False):
-+                    from relax.models.qwen3_5.shared_expert import apply
-+                    output = apply(self.cached_output, self.gate_score)
-+                else:
-+                    output = self.cached_output * self.gate_score
-                 self.gate_score = None
 diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
-index 3c6ab4b0f..3bc0361e9 100644
+index 3c6ab4b..562f4ca 100644
 --- a/megatron/core/transformer/moe/token_dispatcher.py
 +++ b/megatron/core/transformer/moe/token_dispatcher.py
-@@ -1140,5 +1140,11 @@ class _HybridEPManager(_DispatchManager):
+@@ -1138,9 +1138,15 @@ class _HybridEPManager(_DispatchManager):
+         if self.config.moe_hybridep_pad_variable_tokens:
+             # Use the actual tp_ep max so all ranks in the MoE communication
              # group pass the same token count to HybridEP.
 -            max_num_tokens_across_ep = torch.tensor(
 -                [num_tokens], device=routing_map.device, dtype=torch.long
@@ -8429,7 +9051,32 @@ index 3c6ab4b0f..3bc0361e9 100644
 +                    [num_tokens], device=routing_map.device, dtype=torch.long
 +                )
              torch.distributed.all_reduce(
-@@ -1964,3 +1970,8 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+                 max_num_tokens_across_ep, op=torch.distributed.ReduceOp.MAX, group=self.group
+             )
+@@ -1473,13 +1479,15 @@ class _DeepepManager(_DispatchManager):
+             (batch_size, self.num_local_experts), dtype=torch.float, device=indices.device
+         )
+
++        # DeepEP returns distinct local expert IDs per token, with -1 padding.
++        # Keep all intermediates fixed-size: boolean indexing and a dynamic
++        # repeat_interleave would otherwise synchronize the host to size them.
+         mask = indices != -1
+-        valid_indices = indices[mask]
+-        row_indices = torch.arange(batch_size, device=indices.device).repeat_interleave(
+-            mask.sum(dim=1)
++        safe_indices = indices.clamp_min(0).long()
++        multihot_routing_map.scatter_add_(1, safe_indices, mask.long())
++        multihot_probs.scatter_add_(
++            1, safe_indices, probs.masked_fill(~mask, 0).to(multihot_probs.dtype)
+         )
+-        multihot_routing_map[row_indices, valid_indices] = 1
+-        multihot_probs[row_indices, valid_indices] = probs[mask]
+         return multihot_routing_map.bool(), multihot_probs
+
+     def get_number_of_tokens_per_expert(self) -> torch.Tensor:
+@@ -1962,7 +1970,12 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+             self.cudagraph_attrs = ['_comm_manager.token_probs', '_comm_manager.token_indices']
+         elif self.config.moe_flex_dispatcher_backend == "deepepv2":
              assert self.tp_size * self.ep_size > 1, "DeepEP v2 dispatcher requires TPxEP > 1"
 -            self._comm_manager = _DeepepV2Manager(
 +            manager_class = _DeepepV2Manager
@@ -8439,6 +9086,86 @@ index 3c6ab4b0f..3bc0361e9 100644
 +                manager_class = ExpandedManager
 +            self._comm_manager = manager_class(
                  group=self.tp_ep_group,
+                 num_local_experts=self.num_local_experts,
+                 router_topk=self.tp_size * self.config.moe_router_topk,
+@@ -2064,7 +2077,11 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+             A tuple of reshaped hidden states and token probabilities.
+         """
+         self.hidden_shape = hidden_states.shape
+-        hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
++        if self.shared_experts is not None and self.config.moe_shared_expert_staged_overlap:
++            hidden_states = self.shared_experts._staged_input
++            self.shared_experts._staged_input = None
++        else:
++            hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
+
+         # Initialize metadata
+         routing_map, probs = self._initialize_metadata(routing_map, probs)
+@@ -2096,14 +2113,27 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+         Returns:
+             A tuple of dispatched tokens and probabilities.
+         """
++        staged = self.shared_experts is not None and self.config.moe_shared_expert_staged_overlap
+         if self.shared_experts is not None:
+-            self.shared_experts.wait_current_stream()
+-        dispatched_hidden_states = self._comm_manager.dispatch(
+-            hidden_states, async_finish, allocate_on_comm_stream
+-        )
++            if staged:
++                hidden_states, self._comm_manager.token_probs = self.shared_experts.staged_router_boundary(
++                    hidden_states, self._comm_manager.token_probs
++                )
++            else:
++                self.shared_experts.wait_current_stream()
++        with torch.profiler.record_function("moe_deepep_dispatch"):
++            dispatched_hidden_states = self._comm_manager.dispatch(
++                hidden_states, async_finish, allocate_on_comm_stream
++            )
+         if self.shared_experts is not None:
+-            self.shared_experts.pre_forward_comm(hidden_states, wait_current_stream=False)
+-            self.shared_experts.linear_fc1_forward_and_act(dispatched_hidden_states)
++            if staged:
++                self.shared_experts.staged_compute_during_dispatch()
++                dispatched_hidden_states = self.shared_experts.staged_reduce_after_dispatch(
++                    dispatched_hidden_states
++                )
++            else:
++                self.shared_experts.pre_forward_comm(hidden_states, wait_current_stream=False)
++                self.shared_experts.linear_fc1_forward_and_act(dispatched_hidden_states)
+
+         return dispatched_hidden_states, self._comm_manager.dispatched_probs
+
+@@ -2156,8 +2186,12 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+         # Make sure the shared experts fc2 is not overlapped with routed experts GEMM
+         # when CUDA_DEVICE_MAX_CONNECTIONS>1.
+         if self.shared_experts is not None:
+-            self.shared_experts.wait_current_stream()
+-        return self._comm_manager.combine(hidden_states, async_finish, allocate_on_comm_stream)
++            if self.config.moe_shared_expert_staged_overlap:
++                hidden_states = self.shared_experts.staged_gate_before_combine(hidden_states)
++            else:
++                self.shared_experts.wait_current_stream()
++        with torch.profiler.record_function("moe_deepep_combine"):
++            return self._comm_manager.combine(hidden_states, async_finish, allocate_on_comm_stream)
+
+     def combine_postprocess(self, hidden_states: torch.Tensor):
+         """
+@@ -2173,8 +2207,13 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+             The final MoE layer output reshaped to its original dimensions.
+         """
+         if self.shared_experts is not None:
+-            self.shared_experts.linear_fc2_forward(hidden_states)
+-            self.shared_experts.post_forward_comm()
++            if self.config.moe_shared_expert_staged_overlap:
++                # Keep DeepEP combine backward high-priority, as in the legacy path.
++                from megatron.core.transformer.moe.shared_experts import set_tensor_grad_fn_sequence_sr
++                set_tensor_grad_fn_sequence_sr(hidden_states, torch.iinfo(torch.int).max)
++            else:
++                self.shared_experts.linear_fc2_forward(hidden_states)
++                self.shared_experts.post_forward_comm()
+             hidden_states += self.shared_experts.get_output()
+         return hidden_states.view(self.hidden_shape)
+
 diff --git a/megatron/core/transformer/multi_token_prediction.py b/megatron/core/transformer/multi_token_prediction.py
 index ce4058bb8..a4cf771a2 100755
 --- a/megatron/core/transformer/multi_token_prediction.py
@@ -9039,198 +9766,6 @@ index 5cd9c3203..17a7ddd74 100755
  
 +
      def set_input_tensor(self, input_tensor: Tensor):
-diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
-index 735c4f4a8..7d99329fe 100644
---- a/megatron/core/transformer/transformer_config.py
-+++ b/megatron/core/transformer/transformer_config.py
-@@ -67,2 +67,4 @@ class TransformerConfig(ModelParallelConfig):
- 
-+    _relax_qwen35_optimized: bool = False
-+
-     ####################
-@@ -466,2 +468,75 @@ class TransformerConfig(ModelParallelConfig):
- 
-+    linear_attention_beta_in_fp32: bool = True
-+    """Keep GDN write-strength sigmoid in FP32; Qwen4-Exp explicitly opts into projection dtype."""
-+
-+    linear_attention_output_gate_activation: Optional[Literal["silu", "sigmoid"]] = None
-+    """Activation applied to the gated delta net output gate (``z`` branch) before it
-+    multiplies the normalized state output. ``None`` keeps the historical behaviour of
-+    reusing ``activation_func`` (SiLU for Qwen3-Next / Qwen3.5). Qwen4-Exp
-+    (Qwen3.8-Flash-Next) uses ``sigmoid``."""
-+
-+    ####################
-+    # QSA (Qwen Sparse Attention)
-+    ####################
-+    qsa_indexer_n_heads: Optional[int] = None
-+    """Number of QSA indexer query heads. Setting this turns every standard (softmax)
-+    attention layer of the hybrid pattern into a Qwen Sparse Attention layer: a lightweight
-+    MQA indexer scores mean-pooled key blocks and each query attends only to the tokens of its
-+    top-k blocks plus the (incomplete) block it belongs to."""
-+
-+    qsa_indexer_kv_heads: int = 1
-+    """Number of QSA indexer key heads. Qwen4-Exp requires 1."""
-+
-+    qsa_indexer_head_dim: Optional[int] = None
-+    """Head dimension of the QSA indexer query and key heads."""
-+
-+    qsa_indexer_budget: Optional[int] = None
-+    """Maximum number of tokens (from complete compressed blocks) each query attends to.
-+    Must be a multiple of ``qsa_indexer_compress_ratio``."""
-+
-+    qsa_indexer_compress_ratio: Optional[int] = None
-+    """Number of consecutive key tokens mean-pooled into one QSA index block."""
-+
-+    qsa_indexer_loss_coeff: float = 0.0
-+    """Opt-in Stage-2 sparse KL coefficient for the selected-ID QSA backend."""
-+
-+    qsa_force_sparse: bool = False
-+    """Always run the block-sparse (FlexAttention) kernel, even for sequences short enough
-+    that every block is selected and dense causal attention would be exact. Testing knob."""
-+
-+    ####################
-+    # PLE (per-layer n-gram embedding)
-+    ####################
-+    ple_layer_ids: Optional[List[int]] = None
-+    """One-indexed decoder layer numbers that inject a Per-Layer (hashed n-gram) Embedding into
-+    the residual streams before their attention sub-layer (Qwen4-Exp). ``None`` disables PLE."""
-+
-+    ple_embed_dim: Optional[int] = None
-+    """Concatenated width of all n-gram heads of one PLE module. Defaults to ``hidden_size``."""
-+
-+    ple_conv_kernel_size: int = 4
-+    """Kernel size of the dilated depthwise causal convolution inside each PLE module."""
-+
-+    ple_ngram_size: int = 3
-+    """Largest token n-gram represented by PLE (bigrams and trigrams for 3)."""
-+
-+    ple_heads_per_ngram: int = 8
-+    """Number of independently hashed embedding heads per n-gram order."""
-+
-+    ple_ngram_vocab_size_base: int = 20_000_000
-+    """Lower bound used to derive a distinct prime vocabulary size for every hashed head."""
-+
-+    ple_ngram_vocab_divisible_by: int = 128
-+    """Pad the combined n-gram vocabulary of a PLE module to a multiple of this value."""
-+
-+    ple_seed: int = 1234
-+    """Seed used to derive the per-layer n-gram hash multipliers."""
-+
-+    ple_eos_token_id: Optional[int] = None
-+    """Token id that resets the n-gram context (document separator). Required with PLE."""
-+
-+    ple_unigram_vocab_size: Optional[int] = None
-+    """Token vocabulary size the n-gram hash multipliers are derived from (the HF
-+    ``vocab_size``, 248320 for Qwen3.8-Flash-Next). Required with PLE."""
-+
-     ####################
-@@ -1302,2 +1377,14 @@ class TransformerConfig(ModelParallelConfig):
- 
-+    mhc_variant: Literal["mhc", "gated_residual"] = "mhc"
-+    """Hyper-connection formulation used by the layer specs when ``enable_hyper_connections`` is
-+    set. ``mhc`` is the Manifold-Constrained Hyper-Connection of DeepSeek-V4
-+    (``HyperConnectionModule``). ``gated_residual`` is the Qwen4-Exp (Qwen3.8-Flash-Next) Gated
-+    Residual (``GatedResidualHyperConnection``): each sub-layer reads a sigmoid-gated mean of the
-+    per-stream RMS-normalized streams and writes its output back to every stream with a per-stream
-+    scalar gate; the block output is a learned gated mix of the streams instead of their mean."""
-+
-+    mhc_gated_residual_rank: Optional[int] = None
-+    """Bottleneck rank of the gated-residual input mixer (``hc_lowrank`` in the Qwen4-Exp HF
-+    config). Required when ``mhc_variant == "gated_residual"``."""
-+
-     mhc_sinkhorn_iterations: int = 20
-@@ -2747,3 +2834,76 @@ class TransformerConfig(ModelParallelConfig):
- 
--        if self.enable_hyper_connections and not use_mhc_recompute:
-+        if self.mhc_variant == "gated_residual":
-+            if not self.enable_hyper_connections:
-+                raise ValueError(
-+                    "mhc_variant='gated_residual' requires enable_hyper_connections=True."
-+                )
-+            if self.mhc_gated_residual_rank is None or self.mhc_gated_residual_rank < 1:
-+                raise ValueError(
-+                    "mhc_variant='gated_residual' requires a positive mhc_gated_residual_rank, "
-+                    f"got {self.mhc_gated_residual_rank}."
-+                )
-+            if self.recompute_granularity == "selective" and "mhc" in self.recompute_modules:
-+                raise NotImplementedError(
-+                    "'mhc' in recompute_modules is only implemented for mhc_variant='mhc'."
-+                )
-+            if self.use_fused_mhc:
-+                raise NotImplementedError(
-+                    "use_fused_mhc is only implemented for mhc_variant='mhc'."
-+                )
-+
-+        if self.qsa_indexer_n_heads is not None:
-+            if not math.isfinite(self.qsa_indexer_loss_coeff) or self.qsa_indexer_loss_coeff < 0:
-+                raise ValueError("qsa_indexer_loss_coeff must be finite and non-negative.")
-+            for name in (
-+                "qsa_indexer_head_dim",
-+                "qsa_indexer_budget",
-+                "qsa_indexer_compress_ratio",
-+            ):
-+                if getattr(self, name) is None or getattr(self, name) <= 0:
-+                    raise ValueError(f"QSA requires a positive {name}, got {getattr(self, name)}.")
-+            if self.qsa_indexer_kv_heads != 1:
-+                raise ValueError("QSA requires qsa_indexer_kv_heads=1.")
-+            if self.qsa_indexer_budget % self.qsa_indexer_compress_ratio != 0:
-+                raise ValueError(
-+                    "qsa_indexer_budget must be a multiple of qsa_indexer_compress_ratio."
-+                )
-+            # `rotary_percent` is a model-level (GPTModel / provider) setting; validate when
-+            # present.
-+            rotary_percent = getattr(self, "rotary_percent", None)
-+            if self.kv_channels is not None and rotary_percent is not None:
-+                rotary_dim = int(self.kv_channels * rotary_percent)
-+                if rotary_dim > self.qsa_indexer_head_dim:
-+                    raise ValueError(
-+                        "The attention RoPE width must fit in the QSA indexer head: "
-+                        f"rotary_dim={rotary_dim} > "
-+                        f"qsa_indexer_head_dim={self.qsa_indexer_head_dim}."
-+                    )
-+            if self.multi_latent_attention:
-+                raise NotImplementedError("QSA is only implemented for standard (GQA) attention.")
-+
-+        if self.ple_layer_ids:
-+            self.ple_layer_ids = sorted(set(self.ple_layer_ids))
-+            if self.ple_eos_token_id is None:
-+                raise ValueError("ple_eos_token_id must be set when ple_layer_ids is set.")
-+            if self.ple_unigram_vocab_size is None or self.ple_unigram_vocab_size < 1:
-+                raise ValueError("ple_unigram_vocab_size must be set when ple_layer_ids is set.")
-+            if not self.enable_hyper_connections:
-+                raise NotImplementedError(
-+                    "PLE is only implemented on top of hyper-connection streams."
-+                )
-+            ngram_heads = (self.ple_ngram_size - 1) * self.ple_heads_per_ngram
-+            ple_embed_dim = self.ple_embed_dim or self.hidden_size
-+            if ngram_heads <= 0 or ple_embed_dim % ngram_heads != 0:
-+                raise ValueError(
-+                    f"ple_embed_dim ({ple_embed_dim}) must be divisible by the number of n-gram "
-+                    f"heads ({ngram_heads})."
-+                )
-+            bad = [i for i in self.ple_layer_ids if i < 1 or i > self.num_layers]
-+            if bad:
-+                raise ValueError(
-+                    f"ple_layer_ids must be one-indexed layer numbers in [1, {self.num_layers}], "
-+                    f"got {bad}."
-+                )
-+
-+        if self.enable_hyper_connections and self.mhc_variant == "mhc" and not use_mhc_recompute:
-             warnings.warn(
-@@ -2894,2 +3054,13 @@ class TransformerConfig(ModelParallelConfig):
- 
-+            if (
-+                self.enable_hyper_connections
-+                and self.mhc_variant == "gated_residual"
-+                and self.pipeline_model_parallel_size > 1
-+                and self.virtual_pipeline_model_parallel_size is not None
-+            ):
-+                raise NotImplementedError(
-+                    "enable_hyper_connections with pipeline_model_parallel_size > 1 does not "
-+                    "support virtual_pipeline_model_parallel_size."
-+                )
-+
-             # Check whether the layout is valid.
 diff --git a/megatron/core/transformer/transformer_layer.py b/megatron/core/transformer/transformer_layer.py
 index aa0088e32..f54f9acfa 100644
 --- a/megatron/core/transformer/transformer_layer.py
@@ -9876,6 +10411,285 @@ diff --git a/megatron/core/transformer/transformer_layer.py b/megatron/core/tran
 +            self.mlp_norm_manager = None
 
          output = make_viewless_tensor(
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/vision_model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/vision_model.py
+index ce9c027..d56067d 100644
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/vision_model.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/vision_model.py
+@@ -17,6 +17,7 @@ from typing import Optional
+
+ import torch
+ from megatron.core import InferenceParams
++from megatron.core.fusions import framework_position_fusion
+ from megatron.core.models.common.vision_module.vision_module import VisionModule
+ from megatron.core.packed_seq_params import PackedSeqParams
+ from megatron.core.process_groups_config import ProcessGroupCollection
+@@ -188,15 +189,20 @@ class Qwen3VLVisionModel(VisionModule):
+     def rot_pos_emb(self, grid_thw: torch.Tensor) -> torch.Tensor:
+         merge_size = self.spatial_merge_size
+
+-        max_hw = int(grid_thw[:, 1:].max().item())
++        grids = grid_thw.tolist()
++        max_hw = max(max(height, width) for _, height, width in grids)
+         freq_table = self.rotary_pos_emb(max_hw)  # (max_hw, dim // 2)
+         device = freq_table.device
+
+-        total_tokens = int(torch.prod(grid_thw, dim=1).sum().item())
++        if framework_position_fusion.ENABLED:
++            pos_ids = framework_position_fusion.vision_rotary_positions(self, grids, device)
++            return freq_table[pos_ids].flatten(1)
++
++        total_tokens = sum(t * h * w for t, h, w in grids)
+         pos_ids = torch.empty((total_tokens, 2), dtype=torch.long, device=device)
+
+         offset = 0
+-        for num_frames, height, width in grid_thw:
++        for num_frames, height, width in grids:
+             merged_h, merged_w = height // merge_size, width // merge_size
+
+             block_rows = torch.arange(merged_h, device=device)  # block row indices
+@@ -225,7 +231,10 @@ class Qwen3VLVisionModel(VisionModule):
+         return embeddings
+
+     def fast_pos_embed_interpolate(self, grid_thw):
+-        grid_ts, grid_hs, grid_ws = grid_thw[:, 0], grid_thw[:, 1], grid_thw[:, 2]
++        if framework_position_fusion.ENABLED:
++            return self._framework_pos_embed_interpolate(grid_thw)
++        # Python geometry avoids implicit scalar reads by linspace/view/expand.
++        grid_ts, grid_hs, grid_ws = zip(*grid_thw.tolist())
+
+         idx_list = [[] for _ in range(4)]
+         weight_list = [[] for _ in range(4)]
+@@ -287,6 +296,27 @@ class Qwen3VLVisionModel(VisionModule):
+         patch_pos_embeds = torch.cat(patch_pos_embeds_permute)
+         return patch_pos_embeds
+
++    def _framework_pos_embed_interpolate(self, grid_thw):
++        grids = grid_thw.tolist()
++        weight = self.pos_embed.weight
++        indices, weights = framework_position_fusion.vision_interpolation_metadata(
++            self, grids, weight.device, weight.dtype
++        )
++        embeddings = self.pos_embed(indices)
++        function = (
++            framework_position_fusion.interpolate
++            if weight.is_cuda and weight.dtype in (torch.float16, torch.bfloat16)
++            else framework_position_fusion._interpolate
++        )
++        positions = function(embeddings, weights)
++        chunks = positions.split([h * w for _, h, w in grids])
++        merge = self.spatial_merge_size
++        return torch.cat([
++            chunk.repeat(t, 1).view(t, h // merge, merge, w // merge, merge, -1)
++            .permute(0, 1, 3, 2, 4, 5).flatten(0, 4)
++            for chunk, (t, h, w) in zip(chunks, grids)
++        ])
++
+     def _get_max_vision_seq_length(self) -> int:
+         """Get the maximum sequence length for vision encoder CUDA graphs."""
+         if hasattr(self.config, "max_vision_cuda_graph_seq_length") and self.config.max_vision_cuda_graph_seq_length:
+@@ -324,14 +354,17 @@ class Qwen3VLVisionModel(VisionModule):
+         assert self.input_tensor is None
+         assert inference_params is None
+
++        # One bulk metadata read before enqueuing vision work, shared by both
++        # positional helpers instead of hundreds of per-dimension CUDA reads.
++        grid_thw_cpu = grid_thw.detach().cpu()
+         hidden_states = self.patch_embed(hidden_states)
+
+-        pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
++        pos_embeds = self.fast_pos_embed_interpolate(grid_thw_cpu)
+         hidden_states = hidden_states + pos_embeds
+
+         seq_len, _ = hidden_states.size()
+
+-        rotary_pos_emb = self.rot_pos_emb(grid_thw)
++        rotary_pos_emb = self.rot_pos_emb(grid_thw_cpu)
+         rotary_pos_emb = rotary_pos_emb.reshape(seq_len, 1, 1, -1).repeat(1, 1, 1, 2)
+
+         # Check if we need to pad for CUDA graphs
+@@ -383,7 +416,9 @@ class Qwen3VLVisionModel(VisionModule):
+         cu_seqlens = seqlens.cumsum(dim=0)
+         cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0).int()
+
+-        max_seqlen_q = seqlens.max()
++        # TE expects host integers and compares them for its backend cache at
++        # every layer. Read once here instead of synchronizing each comparison.
++        max_seqlen_q = int(seqlens.max().item())
+         return PackedSeqParams(
+             cu_seqlens_q=cu_seqlens,
+             cu_seqlens_kv=cu_seqlens,
+diff --git a/megatron/core/distributed/distributed_data_parallel.py b/megatron/core/distributed/distributed_data_parallel.py
+index dc8dfd8..2b3b571 100644
+--- a/megatron/core/distributed/distributed_data_parallel.py
++++ b/megatron/core/distributed/distributed_data_parallel.py
+@@ -15,7 +15,12 @@ from ..transformer.transformer_config import TransformerConfig
+ from ..utils import PARAM_READY_CALLBACK_ATTR, log_single_rank
+ from .data_parallel_base import _BaseDataParallel
+ from .distributed_data_parallel_config import DistributedDataParallelConfig
+-from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers, partition_buckets
++from .param_and_grad_buffer import (
++    _ParamAndGradBuffer,
++    finish_deferred_grad_checks,
++    group_params_for_buffers,
++    partition_buckets,
++)
+
+ logger = logging.getLogger(__name__)
+
+@@ -617,6 +622,7 @@ class DistributedDataParallel(_BaseDataParallel):
+         """
+         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
++        finish_deferred_grad_checks(self.bucket_groups + self.expert_parallel_bucket_groups)
+
+     def free_overlap_buffers(self):
+         """Free overlap param-gather GPU buffers across all bucket groups."""
+diff --git a/megatron/core/fusions/framework_position_fusion.py b/megatron/core/fusions/framework_position_fusion.py
+new file mode 100644
+index 0000000..94f393d
+--- /dev/null
++++ b/megatron/core/fusions/framework_position_fusion.py
+@@ -0,0 +1,118 @@
++# Copyright (c) 2026 Relax Authors. All Rights Reserved.
++"""Opt-in position metadata batching and low-precision pointwise fusion."""
++import os
++from collections import OrderedDict
++from functools import lru_cache
++
++import torch
++
++ENABLED = os.environ.get("MEGATRON_FRAMEWORK_POSITION_FUSION", "0") == "1"
++_CACHE_BYTES = 16 * 1024 * 1024
++
++
++def _geometry(model, height, width):
++    """Cache CPU geometry only; learned embedding values never enter this cache."""
++    cache = getattr(model, "_position_geometry_cache", None)
++    if cache is None:
++        cache = model._position_geometry_cache = OrderedDict()
++        model._position_geometry_bytes = 0
++    merge, side = model.spatial_merge_size, model.num_grid_per_side
++    dtype = torch.get_default_dtype()
++    key = (height, width, merge, side, dtype)
++    if key in cache:
++        cache.move_to_end(key)
++        return cache[key][0]
++
++    # Match the original CPU linspace, integer conversion and interpolation order.
++    h = torch.linspace(0, side - 1, height, device="cpu", dtype=dtype)
++    w = torch.linspace(0, side - 1, width, device="cpu", dtype=dtype)
++    hf, wf = h.int(), w.int()
++    hc, wc = (hf + 1).clip(max=side - 1), (wf + 1).clip(max=side - 1)
++    dh, dw = h - hf, w - wf
++    indices = torch.stack([
++        (hf[:, None] * side + wf[None, :]).flatten(),
++        (hf[:, None] * side + wc[None, :]).flatten(),
++        (hc[:, None] * side + wf[None, :]).flatten(),
++        (hc[:, None] * side + wc[None, :]).flatten(),
++    ]).long()
++    weights = torch.stack([
++        ((1 - dh)[:, None] * (1 - dw)[None, :]).flatten(),
++        ((1 - dh)[:, None] * dw[None, :]).flatten(),
++        (dh[:, None] * (1 - dw)[None, :]).flatten(),
++        (dh[:, None] * dw[None, :]).flatten(),
++    ])
++    row = torch.arange(height, device="cpu").view(height // merge, merge)
++    col = torch.arange(width, device="cpu").view(width // merge, merge)
++    rows = row[:, None, :, None].expand(height // merge, width // merge, merge, merge)
++    cols = col[None, :, None, :].expand_as(rows)
++    coords = torch.stack((rows.flatten(), cols.flatten()), dim=-1)
++    value = (indices, weights, coords)
++    size = sum(t.numel() * t.element_size() for t in value)
++    if size <= _CACHE_BYTES:
++        while cache and model._position_geometry_bytes + size > _CACHE_BYTES:
++            _, (_, evicted_bytes) = cache.popitem(last=False)
++            model._position_geometry_bytes -= evicted_bytes
++        cache[key] = (value, size)
++        model._position_geometry_bytes += size
++    return value
++
++
++def _upload(tensor, device, dtype=None):
++    if dtype is not None:
++        tensor = tensor.to(dtype=dtype)
++    if device.type == "cuda":
++        tensor = tensor.pin_memory()
++    return tensor.to(device=device, non_blocking=device.type == "cuda")
++
++
++def vision_rotary_positions(model, grids, device):
++    coords = torch.cat([_geometry(model, h, w)[2].repeat(t, 1) for t, h, w in grids])
++    return _upload(coords, device)
++
++
++def vision_interpolation_metadata(model, grids, device, dtype):
++    values = [_geometry(model, h, w) for _, h, w in grids]
++    indices = _upload(torch.cat([v[0] for v in values], dim=1), device)
++    weights = _upload(torch.cat([v[1] for v in values], dim=1), device, dtype)
++    return indices, weights
++
++
++def _interpolate(embeddings, weights):
++    dtype = embeddings.dtype
++    products = (embeddings * weights[..., None]).to(dtype)
++    first = (products[0] + products[1]).to(dtype)
++    second = (first + products[2]).to(dtype)
++    return (second + products[3]).to(dtype)
++
++
++def _rotary_pointwise(t, t_pass, cos, sin, interleaved, uninterleave_output):
++    dtype = t.dtype
++    if interleaved:
++        rotated = torch.stack((-t[..., 1::2], t[..., ::2]), dim=-1).flatten(-2)
++    else:
++        first, second = torch.chunk(t, 2, dim=-1)
++        rotated = torch.cat((-second, first), dim=-1)
++    left, right = (t * cos).to(dtype), (rotated * sin).to(dtype)
++    output = (left + right).to(dtype)
++    if uninterleave_output:
++        first, second = torch.chunk(output, 2, dim=-1)
++        output = torch.stack((first, second), dim=-1).flatten(-2)
++    return torch.cat((output, t_pass), dim=-1)
++
++
++@lru_cache(maxsize=2)
++def _compiled(function):
++    # Construct compiler wrappers only when the opt-in CUDA path is exercised.
++    # Preserve eager low-precision rounding at intermediate cast boundaries;
++    # trigonometric functions remain in the existing CUDA path.
++    return torch.compile(
++        function, dynamic=True, fullgraph=True, options={"emulate_precision_casts": True}
++    )
++
++
++def interpolate(embeddings, weights):
++    return _compiled(_interpolate)(embeddings, weights)
++
++
++def rotary_pointwise(t, t_pass, cos, sin, interleaved, uninterleave_output):
++    return _compiled(_rotary_pointwise)(t, t_pass, cos, sin, interleaved, uninterleave_output)
+diff --git a/megatron/core/transformer/moe/moe_layer.py b/megatron/core/transformer/moe/moe_layer.py
+index 22c6ccf..d4f115e 100644
+--- a/megatron/core/transformer/moe/moe_layer.py
++++ b/megatron/core/transformer/moe/moe_layer.py
+@@ -843,10 +843,13 @@ class MoELayer(BaseMoELayer):
+                         self._overload_log_num_local_tokens = (
+                             self._num_token_rows_from_moe_hidden_states(hidden_states)
+                         )
+-                    probs, routing_map = self.route(
+-                        hidden_states, padding_mask, input_ids, packed_seq_params
+-                    )
+-                    hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
++                    if self.config.moe_shared_expert_staged_overlap:
++                        self.shared_experts.staged_start(hidden_states)
++                    with torch.profiler.record_function("moe_route"):
++                        probs, routing_map = self.route(
++                            hidden_states, padding_mask, input_ids, packed_seq_params
++                        )
++                        hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
+
+                     if intermediate_tensors is not None:
+                         return hidden_states, probs, shared_expert_output
 diff --git a/megatron/core/distributed/distributed_data_parallel.py b/megatron/core/distributed/distributed_data_parallel.py
 --- a/megatron/core/distributed/distributed_data_parallel.py
 +++ b/megatron/core/distributed/distributed_data_parallel.py
@@ -10681,11 +11495,11 @@ index 22c6ccf00..be7ed9333 100644
 +                output = apply_module(self.megakernel_experts)(hidden_states, probs, routing_map)
 +                return self.postprocess(output, shared_output)
  
-@@ -846,3 +854,3 @@ class MoELayer(BaseMoELayer):
-                     probs, routing_map = self.route(
--                        hidden_states, padding_mask, input_ids, packed_seq_params
-+                        hidden_states, padding_mask, input_ids, packed_seq_params=packed_seq_params
-                     )
+@@ -849,3 +857,3 @@ class MoELayer(BaseMoELayer):
+                         probs, routing_map = self.route(
+-                            hidden_states, padding_mask, input_ids, packed_seq_params
++                            hidden_states, padding_mask, input_ids, packed_seq_params=packed_seq_params
+                         )
 diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
 index 7d99329fe..5a98ead74 100644
 --- a/megatron/core/transformer/transformer_config.py
