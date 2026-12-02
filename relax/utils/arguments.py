@@ -1160,6 +1160,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             # update weight
             parser.add_argument(
+                "--use-direct-gpu-weight-sync",
+                action="store_true",
+                help="In colocate mode, sync rollout weights directly from actor GPU weights "
+                "while backing them up to CPU.",
+            )
+            parser.add_argument(
                 "--update-weight-buffer-size",
                 type=int,
                 default=512 * 1024**2,
