@@ -214,6 +214,7 @@ class TestVersionOrdinals:
             pytest.param(None, "file missing", id="missing_file"),
             pytest.param("{bad", "corrupt JSON", id="corrupt_json"),
             pytest.param("[1, 2]", "not a dict", id="not_a_dict"),
+            pytest.param("{}", "empty mapping", id="empty_dict"),
         ],
     )
     def test_unreadable_mapping_in_required_mode_reports_unknown_ages(self, tmp_path, content, reason):
@@ -258,6 +259,41 @@ class TestVersionOrdinals:
         warnings = [r for r in records if r.levelno == logging.WARNING and "published-ordinals.json" in r.getMessage()]
         assert len(warnings) == 1
         assert "unknown" in warnings[0].getMessage()
+
+    def test_cli_reports_unknown_ages_when_the_mapping_is_empty(self, tmp_path, capsys, monkeypatch):
+        # An empty mapping file still says "managed LoRA run" (the dir was
+        # given), so no ordinal is known: the raw ids must not be differenced
+        # through their capacity-skip holes as if every attempt had published.
+        records = []
+
+        def _collect(record):
+            records.append(record)
+
+        handler = logging.Handler()
+        handler.emit = _collect
+        module_logger = logging.getLogger("relax.utils.agentic_obs.version_audit")
+        monkeypatch.setattr(module_logger, "handlers", [handler])
+        monkeypatch.setattr(module_logger, "propagate", False)
+
+        root = tmp_path / "run-1"
+        _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
+        _write_jsonl(
+            root / "train" / "step_00000003_dp_000.jsonl",
+            [{**TRAIN_ROW, "samples": [{**TRAIN_ROW["samples"][0], "loss_mask": _aligned_mask_ranges(8)}]}],
+        )
+        _write_committed_stage(root)
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        (artifacts / "published-ordinals.json").write_text("{}", encoding="utf-8")
+
+        main([str(root), "--lora-artifact-dir", str(artifacts), "--jsonl"])
+        (row,) = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+        assert row["confirmed"] is True
+        assert row["oldest_lag"] is None
+        assert row["newest_lag"] is None
+        assert row["token_weighted_lag"] is None
+        warnings = [r for r in records if r.levelno == logging.WARNING and "published-ordinals.json" in r.getMessage()]
+        assert len(warnings) == 1
 
 
 class TestRunSummary:

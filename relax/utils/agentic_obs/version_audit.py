@@ -70,9 +70,9 @@ class VersionOrdinals:
       traditional NCCL path, which only advances on a real publish.
     - ``mapped`` (dir given, mapping read): a version the mapping does not
       know leaves the age unknown rather than reporting a gap as a release.
-    - ``unavailable`` (dir given, mapping missing/corrupt/unreadable): every
-      ordinal is unknown. Falling back to raw ids here would count the holes
-      as releases and inflate every age, so the audit must not guess.
+    - ``unavailable`` (dir given, mapping missing/empty/corrupt/unreadable):
+      every ordinal is unknown. Falling back to raw ids here would count the
+      holes as releases and inflate every age, so the audit must not guess.
     """
 
     def __init__(self, mapping: dict[str, int] | None, *, mapping_required: bool = False) -> None:
@@ -94,6 +94,11 @@ class VersionOrdinals:
         for key, value in payload.items():
             if isinstance(key, str) and isinstance(value, int):
                 mapping[key] = value
+        if not mapping:
+            # A mapping with no usable entries is as good as no mapping: this
+            # run is managed LoRA (the dir was given), so no ordinal is known
+            # and the raw ids must not be differenced through their holes.
+            return cls(None, mapping_required=True)
         return cls(mapping)
 
     @property
@@ -764,7 +769,7 @@ def main(argv: list[str] | None = None) -> int:
         # The ids of a managed-LoRA run carry attempt-counter holes, so without
         # the mapping every age is unknown — never differenced as raw ids.
         logger.warning(
-            "version_audit: %s/published-ordinals.json is missing or unreadable; "
+            "version_audit: %s/published-ordinals.json is missing, empty or unreadable; "
             "every version age will be reported as unknown",
             args.lora_artifact_dir,
         )
