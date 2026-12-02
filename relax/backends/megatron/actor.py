@@ -95,7 +95,12 @@ from relax.utils.opd.opd_utils import (
     append_managed_opd_teacher_onload_handle,
     has_managed_opd_teacher_manager,
 )
-from relax.utils.reloadable_process_group import destroy_process_groups, monkey_patch_torch_dist, reload_process_groups
+from relax.utils.reloadable_process_group import (
+    destroy_process_groups,
+    monkey_patch_torch_dist,
+    reload_process_groups,
+    weight_export_groups,
+)
 from relax.utils.replay import capture_hooks
 from relax.utils.rotate_ckpt import rotate_ckpt
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
@@ -820,6 +825,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and getattr(self, "_active_model_tag", None) == "actor"
             and set(self.weights_backuper.backup_tags) == {"actor"}
             and self.args.sft_predict_interval is None
+            and not getattr(self.args, "weight_version_config", None)
             and not any(
                 getattr(self.args, flag, False)
                 for flag in (
@@ -1054,12 +1060,15 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         if is_pp_src_rank:
             master_address = ray._private.services.get_node_ip_address()
-            with socket.socket() as sock:
+            with socket.socket() as sock, socket.socket() as ref_sock:
                 sock.bind(("", 0))
+                ref_sock.bind(("", 0))
                 master_port = sock.getsockname()[1]
+                reference_master_port = ref_sock.getsockname()[1]
         else:
             master_address = None
             master_port = None
+            reference_master_port = None
         metadata = {
             "tp_size": mpu.get_tensor_model_parallel_world_size(),
             "dp_size": mpu.get_data_parallel_world_size(with_context_parallel=False),
@@ -1070,6 +1079,7 @@ class MegatronTrainRayActor(TrainRayActor):
             "is_pp_src_rank": is_pp_src_rank,
             "master_address": master_address,
             "master_port": master_port,
+            "reference_master_port": reference_master_port,
         }
         push_quant_config = self._resolve_push_quantization_config()
         return run(
@@ -1325,7 +1335,9 @@ class MegatronTrainRayActor(TrainRayActor):
 
             if should_run_predict:
                 with manual_gc_eval(self.args):
-                    run_sft_predict(self, rollout_id)
+                    run_sft_predict(
+                        self, rollout_id, published_version=getattr(self, "_offline_step_publication", None)
+                    )
         except Exception as e:
             logger.warning(f"Offline eval/predict at rollout_id {rollout_id} failed: {e}")
             raise
@@ -2307,6 +2319,8 @@ class MegatronTrainRayActor(TrainRayActor):
             self.save_model(rollout_id, force_sync=is_train_done)
         if self._per_step_rollout and self.args.offload_train:
             self.sleep()
+        elif not self._per_step_rollout and getattr(self.args, "weight_version_config", None):
+            self._offline_step_publication = self.publish_weight_version()
 
     def compute_ref_log_prob(self, rollout_id: int) -> None:
         if self.args.use_routing_replay:
@@ -3033,7 +3047,30 @@ class MegatronTrainRayActor(TrainRayActor):
             destroy_process_groups()
 
     @timer
+    def export_weight_checkpoint(self, **options) -> dict:
+        """Export a FULL package after a completed training step.
+
+        Invoke on every training rank as the final distributed operation in the
+        active training step, after the optimizer update and immediately before
+        any sleep/offload. The caller supplies the shared store, stream and
+        version; rollout processes can consume the result later. This method
+        does not wake an already-offloaded model.
+        """
+        from .weight_update.export_full_checkpoint import export_full_checkpoint
+
+        self._flush_resident_sft_parameters()
+        with (
+            weight_export_groups(
+                offload_train=self.args.offload_train, timeout_minutes=self.args.distributed_timeout_minutes
+            ),
+            self._train_state_offloader.disable_during_update(),
+        ):
+            return export_full_checkpoint(self, get_gloo_group(), **options)
+
+    @timer
     def update_weights(self) -> None:
+        if getattr(self.args, "weight_version_config", None):
+            return self.publish_weight_version()
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
         self._flush_resident_sft_parameters()
@@ -3157,7 +3194,12 @@ class MegatronTrainRayActor(TrainRayActor):
     def _onload_rollout_kv(self, *, include_kv: bool = True) -> None:
         if dist.get_rank() == 0:
             handles = [self.rollout_manager.onload_kv.remote()] if include_kv and self._per_step_rollout else []
-            if self.genrm_manager is not None and not self.args.defer_reward_to_post_process:
+            # SFT restores its inline judge after installation and generation.
+            if (
+                self.genrm_manager is not None
+                and not is_sft_mode(self.args)
+                and not self.args.defer_reward_to_post_process
+            ):
                 handles.extend(manager.onload.remote() for manager in self.genrm_manager)
             if handles:
                 ray.get(handles)
@@ -3169,13 +3211,34 @@ class MegatronTrainRayActor(TrainRayActor):
         rollout_only=False,
         actor_fwd_only=False,
         expected_rollout_actor_ids: list[str] | None = None,
-    ) -> None:
+    ) -> dict | None:
         """Fully async version of update_weights, which will be called by actor
         train engine after it train update.
 
         This sends weights to both rollout and actor_fwd nodes using pipelined
         design.
         """
+        published = None
+        if getattr(self.args, "weight_version_config", None):
+            published = self.publish_weight_version()
+            ref_interval = getattr(self.args, "ref_update_interval", None)
+            reference_enabled = (
+                "reference" in (getattr(self.args, "resource", None) or {})
+                or getattr(self.args, "use_kl_loss", False)
+                or getattr(self.args, "kl_coef", 0) != 0
+            )
+            update_reference = reference_enabled and ref_interval is not None and (rollout_id + 1) % ref_interval == 0
+            if getattr(self.args, "hybrid", False) or (
+                (rollout_only or getattr(self.args, "true_on_policy_mode", False)) and not update_reference
+            ):
+                # Initial synchronization can arrive before the health check
+                # sets rollout_only. These modes have no actor_fwd recipient.
+                return published
+            # Training-side forward/reference models keep their existing path.
+            # Rollout consumers discover the independently committed version.
+            rollout_only = False
+            actor_fwd_only = True
+
         if rollout_only and actor_fwd_only:
             logger.warning("Both rollout_only and actor_fwd_only are True, skipping async weight update.")
             return
@@ -3212,7 +3275,7 @@ class MegatronTrainRayActor(TrainRayActor):
             if not rollout_only:
                 run(self.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref(rollout_id))
             sync_options = {}
-            if expected_rollout_actor_ids is not None:
+            if expected_rollout_actor_ids is not None and published is None:
                 sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
             synced_actor_ids = run(
                 self.checkpoint_engine_client.update_weights_for_rollout(rollout_only, actor_fwd_only, **sync_options)
@@ -3240,6 +3303,58 @@ class MegatronTrainRayActor(TrainRayActor):
                 run_on_training_rank_zero(release_managed_locks, phase="LoRA weight-sync cleanup")
             elif lock_acquired and weight_sync_lock is not None and dist.get_rank() == 0:
                 ray.get(weight_sync_lock.release.remote())
+        if expected_rollout_actor_ids is not None:
+            return published
+
+    def _backup_published_actor(self) -> None:
+        if getattr(self.args, "keep_old_actor", False):
+            if self.args.update_weights_interval == 1:
+                logger.info("updating model queue: rollout_actor -> old_actor, actor -> rollout_actor")
+                self.weights_backuper.copy(src_tag="rollout_actor", dst_tag="old_actor")
+                self.weights_backuper.backup("rollout_actor")
+            else:
+                self.weights_backuper.backup("old_actor")
+
+    def publish_weight_version(self, update_id: str | None = None) -> dict:
+        """Publish at a quiescent training boundary without rollout handles."""
+        from dataclasses import asdict
+
+        from .weight_update.version_integration import create_version_publisher
+
+        self._flush_resident_sft_parameters()
+        with (
+            weight_export_groups(
+                offload_train=self.args.offload_train, timeout_minutes=self.args.distributed_timeout_minutes
+            ),
+            self._train_state_offloader.disable_during_update(),
+        ):
+            # Bridge setup also allocates temporary device tensors while
+            # the training pool may be paused by the offloader.
+            if not hasattr(self, "_version_publisher"):
+                self._version_publisher = create_version_publisher(self, get_gloo_group())
+            from relax.distributed.weight_sync.provenance import source_progress
+
+            published = self._version_publisher.publish(update_id, progress=source_progress(self.args))
+            self._backup_published_actor()
+        self._confirmed_publication = asdict(published)
+        return self._confirmed_publication
+
+    def get_confirmed_weight_version(self) -> dict:
+        """Return the last completed export while the training weights are
+        offloaded."""
+        if getattr(self, "_confirmed_publication", None) is None:
+            raise RuntimeError("Training has not confirmed a weight publication")
+        return self._confirmed_publication
+
+    def finalize_weight_publication(self) -> dict | None:
+        """Finalize the final candidate before destroying training groups."""
+        from dataclasses import asdict
+
+        publisher = getattr(self, "_version_publisher", None)
+        if publisher is None or publisher.pending is None:
+            return None
+        self._confirmed_publication = asdict(publisher.finalize_pending(publisher.pending))
+        return self._confirmed_publication
 
     @timer
     def recv_weight_fully_async(self, rollout_id) -> None:

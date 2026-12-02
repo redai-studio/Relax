@@ -22,7 +22,14 @@ class RecoveryGate:
         self.state = getattr(config, "inference_recovery_state", None)
         self.generation = 0
 
-    def admit(self, step: int, client: Any = None, fields: list | tuple = (), stop_event: Any = None) -> int | None:
+    def admit(
+        self,
+        step: int,
+        client: Any = None,
+        fields: list | tuple = (),
+        stop_event: Any = None,
+        ready_to_enter: Callable[[], bool] | None = None,
+    ) -> int | None:
         if self.state is None:
             return step
         while stop_event is None or not stop_event.is_set():
@@ -32,7 +39,11 @@ class RecoveryGate:
                 step = status["step"]
             if not status["paused"]:
                 ready = not fields or self._batch_ready(client, step, list(dict.fromkeys(fields)))
-                if ready and ray.get(self.state.enter.remote(self.role, step, self.generation)):
+                if (
+                    ready
+                    and (ready_to_enter is None or ready_to_enter())
+                    and ray.get(self.state.enter.remote(self.role, step, self.generation))
+                ):
                     return step
             time.sleep(0.05)
         return None

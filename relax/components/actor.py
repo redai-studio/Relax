@@ -122,16 +122,20 @@ class Actor(Base):
         self._rollout_barrier: Optional[RolloutOffloadBarrier] = None
         self._peer_barrier: Optional[PeerStepBarrier] = None
 
-    def set_rollout_manager(self, rollout_manager: Any) -> None:
+    async def set_rollout_manager(self, rollout_manager: Any) -> None:
         """Set the rollout manager and initialize weights."""
         self.rollout_manager = rollout_manager
         if self.config.train_backend == "megatron":
-            self._managed_lora_publication = ray.get(rollout_manager.get_lora_training_config.remote()) is not None
-        self.actor_model.set_rollout_manager(self.rollout_manager)
+            self._managed_lora_publication = (
+                await asyncio.to_thread(ray.get, rollout_manager.get_lora_training_config.remote())
+            ) is not None
+        await asyncio.to_thread(self.actor_model.set_rollout_manager, self.rollout_manager)
 
         # The backend owns sync and offload lifecycles. SFT syncs before predict.
         if (not self.config.fully_async or self.config.hybrid) and not is_offline_mode(self.config):
-            self.actor_model.update_weights()
+            # Export/publication may take minutes; keep Serve's event loop
+            # responsive to health probes while waiting for the train actors.
+            await asyncio.to_thread(self.actor_model.update_weights)
 
     def rebind_rollout_manager(self, rollout_manager: Any) -> None:
         """Replace the inference target while the original training workers are
@@ -149,6 +153,26 @@ class Actor(Base):
                 "recovery_update_weights_colocate", engines, engine_lock, engine_gpu_counts, engine_gpu_offsets
             )
         )
+
+    async def restore_confirmed_rollout_weights(self, expected_actor_ids: list[str]) -> None:
+        publications = await asyncio.to_thread(
+            self._recovery.wait_for_maintenance, self.actor_model.async_inference_call("get_confirmed_weight_version")
+        )
+        await self._install_replacement_version(publications, expected_actor_ids)
+
+    async def _install_replacement_version(self, publications: list[dict], expected_actor_ids: list[str]) -> None:
+        from relax.utils.env import Envs
+
+        target = {key: publications[0][key] for key in ("stream", "version", "root")}
+        if any(any(record[key] != value for key, value in target.items()) for record in publications[1:]):
+            raise RuntimeError("Training ranks disagree on the replacement weight version")
+        installation = self.rollout_manager.consume_weight_version.remote(
+            target["version"], expected_actor_ids=expected_actor_ids
+        )
+        # The manager owns the membership lock while its engines finish the installation.
+        (receipts,) = await asyncio.to_thread(wait_all, [installation], Envs.RELAX_INFERENCE_RECOVERY_DRAIN_TIMEOUT)
+        if len(receipts) != len(expected_actor_ids) or any(r["active_version"] != target for r in receipts):
+            raise RuntimeError("Replacement rollout engines did not activate the published weights")
 
     def reset_inference_transport(self, role: str) -> None:
         wait_all(self.actor_model.async_inference_call("reset_inference_transport", role))
@@ -180,7 +204,7 @@ class Actor(Base):
         set_managed_opd_teacher_on_train_group(self.actor_model, teacher_manager)
         self._logger.info("Teacher manager set on Actor for coordinated offload/onload")
 
-    def update_weights_fully_async(
+    async def update_weights_fully_async(
         self,
         rollout_only: bool = False,
         actor_fwd_only: bool = False,
@@ -194,9 +218,12 @@ class Actor(Base):
         if expected_rollout_actor_ids is not None:
             sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
         try:
-            self._recovery.wait_for_maintenance(
-                self.actor_model.async_inference_call("update_weights_fully_async", sync_step, **sync_options)
+            results = await asyncio.to_thread(
+                self._recovery.wait_for_maintenance,
+                self.actor_model.async_inference_call("update_weights_fully_async", sync_step, **sync_options),
             )
+            if expected_rollout_actor_ids is not None and getattr(self.config, "weight_version_config", None):
+                await self._install_replacement_version(results, expected_rollout_actor_ids)
         except Exception:
             emit_receipt(self, recovery_token, "actor_send", "failed")
             raise
@@ -233,8 +260,11 @@ class Actor(Base):
                     self._logger.info("All training steps finished")
                     break
 
+                ready_to_enter = None
                 if not self.config.fully_async and self.config.colocate and not self.config.debug_train_only:
-                    if not self._wait_for_rollout_data():
+                    if self._recovery.state is not None:
+                        ready_to_enter = self._wait_for_rollout_data
+                    elif not self._wait_for_rollout_data():
                         continue
 
                 fields = ()
@@ -244,7 +274,9 @@ class Actor(Base):
                         if self.config.fully_async and not getattr(self.config, "hybrid", False)
                         else build_data_fields(self.config, consumer="actor")
                     )
-                local_step = self._recovery.admit(local_step, self.data_system_client, fields, self._stop_event)
+                local_step = self._recovery.admit(
+                    local_step, self.data_system_client, fields, self._stop_event, ready_to_enter
+                )
                 if local_step is None:
                     break
                 self.step = local_step
