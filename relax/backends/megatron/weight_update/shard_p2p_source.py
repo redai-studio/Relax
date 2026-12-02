@@ -306,6 +306,7 @@ class MegatronShardP2PSource:
                 or parameter.ndim != 2
                 or mapping.permute_dims is not None
                 or mapping.transpose_on_export
+                or getattr(mapping.local_hf_param_specs, "__func__", None) is not type(mapping).local_hf_param_specs
                 or getattr(mapping.local_hf_params, "__func__", None)
                 is not bridge.MegatronParamMapping.local_hf_params
                 or bridge._module_uses_fsdp(task.megatron_module)
@@ -519,67 +520,55 @@ def _describe(iterator, weights: Mapping[str, torch.Tensor], rank: int, *, audit
             or getattr(mapping, "is_adapter", False)
             or mapping.permute_dims is not None
             or mapping.transpose_on_export
+            or getattr(mapping.local_hf_param_specs, "__func__", None) is not type(mapping).local_hf_param_specs
             or getattr(mapping.local_hf_params, "__func__", None) is not bridge.MegatronParamMapping.local_hf_params
             or bridge._module_uses_fsdp(task.megatron_module)
         ):
             raise ValueError(f"Unsupported raw expert mapping or storage: {name}")
         shape, stride = tuple(param.shape), tuple(param.stride())
-        offset, capacity = param.storage_offset(), param.untyped_storage().nbytes()
+        storage = param.untyped_storage()
+        offset, capacity = param.storage_offset(), storage.nbytes()
+        device = str(param.device)
+        identity = device, storage.data_ptr()
         if min(shape) <= 0 or offset < 0 or (offset + param.numel()) * param.element_size() > capacity:
             raise ValueError(f"Raw expert storage is out of bounds: {name}")
-        specs = mapping.local_hf_param_specs(global_name)
         sharding = mapping._local_hf_sharding(param, task.megatron_module)
-        if not specs or sharding not in (("replicated", None, 1), ("etp", 0, 1), ("etp", 1, 1)):
+        if sharding not in (("replicated", None, 1), ("etp", 0, 1), ("etp", 1, 1)):
             raise ValueError(f"Raw expert recipe requires complete unsharded expert views: {name}")
-        descriptors = []
-        for spec in specs:
-            if (
-                type(spec) is not bridge.LocalHFParamSpec
-                or not isinstance(spec.name, str)
-                or spec.name in canonical_names
-                or type(spec.split_count) is not int
-                or type(spec.split_index) is not int
-                or (spec.split_dim is not None and type(spec.split_dim) is not int)
-                or not 0 <= spec.split_index < spec.split_count
-                or spec.split_count not in (1, 2)
-                or (spec.split_count == 2 and (type(spec.split_dim) is not int or spec.split_dim % 2 != 0))
-            ):
-                raise ValueError(f"Unsupported or duplicate raw expert split: {name}")
-            canonical_names.add(spec.name)
-            selected_shape = tuple(spec.selected_shape(shape))
-            selected_offset = offset + spec.split_index * selected_shape[0] * shape[1]
-            descriptors.append(
-                (
-                    spec.name,
-                    spec.split_dim,
-                    spec.split_index,
-                    spec.split_count,
-                    selected_shape,
-                    stride,
-                    selected_offset,
-                )
-            )
+        # These Bridge classes derive the split from their fixed mapping names
+        # and flags. Compare those inputs on rebind and audit the views once.
+        names = (global_name, type(mapping).__name__, mapping.megatron_param, mapping.hf_param)
+        if any(not isinstance(value, str) for value in names):
+            raise ValueError(f"Unsupported raw expert mapping names: {name}")
         if audit:
+            expected = []
+            specs = mapping.local_hf_param_specs(global_name)
+            if not specs:
+                raise ValueError(f"Raw expert views are missing: {name}")
+            for spec in specs:
+                if (
+                    type(spec) is not bridge.LocalHFParamSpec
+                    or not isinstance(spec.name, str)
+                    or spec.name in canonical_names
+                    or type(spec.split_count) is not int
+                    or type(spec.split_index) is not int
+                    or (spec.split_dim is not None and type(spec.split_dim) is not int)
+                    or not 0 <= spec.split_index < spec.split_count
+                    or spec.split_count not in (1, 2)
+                    or (spec.split_count == 2 and (type(spec.split_dim) is not int or spec.split_dim % 2 != 0))
+                ):
+                    raise ValueError(f"Unsupported or duplicate raw expert split: {name}")
+                canonical_names.add(spec.name)
+                selected_shape = tuple(spec.selected_shape(shape))
+                selected_offset = offset + spec.split_index * selected_shape[0] * shape[1]
+                expected.append((spec.name, selected_shape, stride, selected_offset, identity))
             views = converter.local_expert_views(name, param)
             actual = [(n, tuple(v.shape), tuple(v.stride()), v.storage_offset(), _identity(v)) for n, v in views]
-            expected = [(d[0], d[4], d[5], d[6], _identity(param)) for d in descriptors]
             if actual != expected:
                 raise ValueError(f"Raw expert recipe differs from Bridge views: {name}")
-        qualification = (global_name, type(mapping).__name__, mapping.megatron_param, mapping.hf_param, sharding)
-        if any(not isinstance(value, str) for value in qualification[:4]):
-            raise ValueError(f"Unsupported raw expert mapping names: {name}")
-        metadata = (
-            key,
-            qualification,
-            str(param.dtype),
-            str(param.device),
-            shape,
-            stride,
-            offset,
-            capacity,
-            tuple(descriptors),
-        )
-        records[name] = (param, metadata)
+        qualification = (names, id(type(mapping).local_hf_param_specs), sharding)
+        metadata = (key, qualification, device, shape, stride, offset, capacity)
+        records[name] = (param, identity, metadata)
     return geometry, records
 
 
@@ -611,8 +600,7 @@ class RawExpertRecipe:
         if len(identities) != len(sources):
             raise ValueError("Expert seed contains duplicate storage slots")
         owners = {}
-        for name, (tensor, _) in records.items():
-            identity = _identity(tensor)
+        for name, (_, identity, _) in records.items():
             if identity not in identities:
                 raise ValueError("Expert recipe storage is absent from the native seed")
             owners.setdefault(identities[identity], name)
@@ -624,12 +612,12 @@ class RawExpertRecipe:
         return recipe
 
     def _schema(self, geometry: tuple, records: dict) -> tuple:
-        identities = {_identity(records[name][0]): slot for slot, name in self._slot_owners}
+        identities = {records[name][1]: slot for slot, name in self._slot_owners}
         if len(identities) != len(self._slot_owners):
             raise ValueError("Raw expert storage aliasing changed; native reseeding is required")
         schema = []
-        for name, (tensor, metadata) in records.items():
-            slot = identities.get(_identity(tensor))
+        for name, (_, identity, metadata) in records.items():
+            slot = identities.get(identity)
             if slot is None:
                 raise ValueError("Raw expert storage aliasing changed; native reseeding is required")
             schema.append((name, slot, metadata))

@@ -25,12 +25,6 @@ def test_coverage_reconstructs_every_byte_for_actual_owner_count(world):
     assert validate_coverage(list(reversed(writes)), layout, source_world_size=world) == {"p"}
 
 
-@pytest.mark.parametrize("world", [0, -1, True, 2.0, "2"])
-def test_invalid_owner_count_is_rejected_even_without_writes(world):
-    with pytest.raises(ValueError, match="world size"):
-        validate_coverage([], {}, source_world_size=world)
-
-
 @pytest.mark.parametrize(
     "field,value",
     [

@@ -135,7 +135,7 @@ def test_raw_recipe_rejects_changed_live_contract_before_export(setup, monkeypat
     elif change == "split":
         weights[name] = weights[name].clone()
     elif change == "mapping":
-        task.mapping.transpose_on_export = True
+        task.mapping.hf_param += "_changed"
     elif change == "sharding":
         task.mapping._local_hf_sharding = lambda *args: ("etp", 0, 2)
     elif change == "topology":
