@@ -224,8 +224,11 @@ def _session(shard, session_id: str):
 
 
 async def _drain_cleanup(shard) -> None:
-    while shard._agent_cleanup_tasks:
-        await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
+    async def drain():
+        while shard._agent_cleanup_tasks:
+            await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
+
+    await asyncio.wait_for(drain(), 10)
 
 
 class _GatedMaterialize:
@@ -254,9 +257,24 @@ class _GatedMaterialize:
                 self.active -= 1
 
 
+async def _wait_until(ready, what: str) -> None:
+    async def poll():
+        while not ready():
+            await asyncio.sleep(0.001)
+
+    try:
+        await asyncio.wait_for(poll(), 1)
+    except asyncio.TimeoutError:
+        pytest.fail(f"timed out waiting for {what}")
+
+
 async def _wait_started(gated: _GatedMaterialize) -> None:
-    while not gated.started.acquire(blocking=False):
-        await asyncio.sleep(0.001)
+    await _wait_until(lambda: gated.started.acquire(blocking=False), "an export to reach the worker")
+
+
+def _conversations(session) -> list[list[dict]]:
+    forest = session.forest
+    return [forest.full_messages(leaf) for leaf in forest.export_leaf_hashes()]
 
 
 def test_exports_run_on_one_worker_while_the_loop_keeps_serving():
@@ -267,12 +285,14 @@ def test_exports_run_on_one_worker_while_the_loop_keeps_serving():
 
     async def scenario():
         finals = [asyncio.create_task(shard._finalize_terminal_session(session)) for session in sessions]
-        await _wait_started(gated)
-        # The export is blocked in the worker, yet the Shard still answers.
-        health = await asyncio.wait_for(shard.health(), 1)
-        assert health["active_sessions"] == 3
-        assert [session.session_id for session in sessions if session.result_cell.terminal] == []
-        gated.gate.set()
+        try:
+            await _wait_started(gated)
+            # The export is blocked in the worker, yet the Shard still answers.
+            health = await asyncio.wait_for(shard.health(), 1)
+            assert health["active_sessions"] == 3
+            assert [session.session_id for session in sessions if session.result_cell.terminal] == []
+        finally:
+            gated.gate.set()
         await asyncio.wait_for(asyncio.gather(*finals), 10)
 
     asyncio.run(scenario())
@@ -301,11 +321,6 @@ def test_step_gate_skips_a_session_that_is_exporting(queued_behind_request):
         await shard.resume_generation(7)
         await shard._activate_session(exporting)
 
-    async def finalizer_queued():
-        # The finalizer marks the Session and queues for the lock in one step.
-        while not exporting.finalize_pending:
-            await asyncio.sleep(0.001)
-
     async def scenario():
         shard._generation_gate_lock, shard._state_revision = asyncio.Lock(), 0
         if queued_behind_request:
@@ -313,10 +328,11 @@ def test_step_gate_skips_a_session_that_is_exporting(queued_behind_request):
             await exporting.lock.acquire()
         final = asyncio.create_task(shard._finalize_terminal_session(exporting))
         try:
-            try:
-                await asyncio.wait_for(finalizer_queued() if queued_behind_request else _wait_started(gated), 1)
-            except asyncio.TimeoutError:
-                pytest.fail("the finalizer did not queue for the Session lock or start its export")
+            if queued_behind_request:
+                # The finalizer marks the Session and queues for the lock in one step.
+                await _wait_until(lambda: exporting.finalize_pending, "the finalizer to queue for the Session lock")
+            else:
+                await _wait_started(gated)
             # Neither the queued finalizer nor the running export may hold up the step boundary.
             await asyncio.wait_for(step_boundary(), 1)
             assert active.rollout_id == 7 and not exporting.result_cell.terminal
@@ -344,32 +360,31 @@ def test_drop_retires_a_queued_export_without_waiting_for_the_worker():
             shard._finalize_terminal_session(session), f"session-finalize:{session.session_id}"
         )
 
-    async def queued_for_worker():
-        while not queued.finalize_pending:
-            await asyncio.sleep(0.001)
-
     async def scenario():
         first = asyncio.create_task(finalize(running))
         watcher = None
         try:
-            await asyncio.wait_for(_wait_started(gated), 1)
+            await _wait_started(gated)
             queued.resources.watcher_task = watcher = asyncio.create_task(finalize(queued))
-            await asyncio.wait_for(queued_for_worker(), 1)
+            await _wait_until(
+                lambda: queued.phase is service.SessionPhase.FINALIZING, "the queued Session to be sealed"
+            )
             # The queued Session is sealed: a late request is refused and leaves its trajectory as it ended.
-            nodes = len(queued.forest.nodes_by_hash)
+            conversations = _conversations(queued)
+            late = shard._chat(
+                session=queued,
+                messages=[{"role": "user", "content": "late"}],
+                tools=[],
+                chat_template_kwargs={},
+                max_completion_tokens=None,
+                stop=None,
+                seed=None,
+                logprobs=False,
+            )
             with pytest.raises(service.AgenticChatRequestError) as refused:
-                await shard._chat(
-                    session=queued,
-                    messages=[{"role": "user", "content": "late"}],
-                    tools=[],
-                    chat_template_kwargs={},
-                    max_completion_tokens=None,
-                    stop=None,
-                    seed=None,
-                    logprobs=False,
-                )
+                await asyncio.wait_for(late, 1)
             assert refused.value.code == "session_discarded"
-            assert len(queued.forest.nodes_by_hash) == nodes
+            assert _conversations(queued) == conversations
             # The running export is still held in the worker.
             await asyncio.wait_for(shard._drop_group(queued.group), 1)
             assert queued.group.group_id not in shard._groups and queued.result_cell.dropped
@@ -396,11 +411,14 @@ def test_cancelled_finalize_finishes_export_before_propagating():
         task = asyncio.create_task(
             finish_before_cancellation(shard._finalize_terminal_session(session), "session-finalize:s0")
         )
-        await _wait_started(gated)
-        task.cancel()
-        await asyncio.sleep(0.01)
-        assert not task.done()  # Cancellation waits for the running export.
-        gated.gate.set()
+        try:
+            await _wait_started(gated)
+            task.cancel()
+            # Cancellation waits for the running export.
+            done, _ = await asyncio.wait({task}, timeout=0.05)
+            assert not done, "cancellation did not wait for the running export"
+        finally:
+            gated.gate.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10)
         await _drain_cleanup(shard)
@@ -433,10 +451,14 @@ def test_group_drop_during_export_retires_the_export():
         session.resources.watcher_task = asyncio.create_task(
             finish_before_cancellation(shard._finalize_terminal_session(session), "session-finalize:s0")
         )
-        await _wait_started(gated)
-        drop = asyncio.create_task(shard._drop_group(session.group))
-        await asyncio.sleep(0.01)  # The drop now waits for the Session lock.
-        gated.gate.set()
+        try:
+            await _wait_started(gated)
+            drop = asyncio.create_task(shard._drop_group(session.group))
+            # The drop waits for the Session lock that the running export holds.
+            done, _ = await asyncio.wait({drop}, timeout=0.05)
+            assert not done, "the drop did not wait for the running export"
+        finally:
+            gated.gate.set()
         await asyncio.wait_for(drop, 10)
 
     asyncio.run(scenario())
