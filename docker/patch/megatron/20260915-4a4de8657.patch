@@ -1850,18 +1850,43 @@ diff --git a/megatron/core/optimizer/clip_grads.py b/megatron/core/optimizer/cli
          else:
              for grad in grads_for_norm:
                  grad_norm = torch.norm(grad, norm_type)
-@@ -175,6 +180,11 @@
-                 params.append(param)
-                 grads.append(to_local_if_dtensor(param.grad).detach())
- 
-+    # Fused scaling kernels also require each tensor list to have one dtype.
-+    grads_by_dtype = {}
-+    for grad in grads:
-+        grads_by_dtype.setdefault(grad.dtype, []).append(grad)
+@@ -160,20 +165,25 @@
+             '.decoupled_grad' attribute instead of the standard '.grad'.
+             Defaults to False.
+     """
+-    # Grads.
+-    params = []
+-    grads = []
++    if isinstance(parameters, torch.Tensor):
++        parameters = [parameters]
 +
++    # Fused scaling kernels require nonempty local shards of the same dtype.
++    grads_by_dtype = {}
+     for param in parameters:
++        grad = getattr(param, "decoupled_grad", None) if use_decoupled_grad else param.grad
++        if grad is None:
++            continue
++        local_grad = to_local_if_dtensor(grad).detach()
++        if local_grad.numel() == 0:
++            continue
+         if use_decoupled_grad:
+-            if hasattr(param, "decoupled_grad") and param.decoupled_grad is not None:
+-                assert param.decoupled_grad.dtype in [torch.float32, torch.bfloat16]
+-                params.append(param)
+-                grads.append(to_local_if_dtensor(param.decoupled_grad).detach())
++            assert grad.dtype in (torch.float32, torch.bfloat16)
+         else:
+-            if param.grad is not None:
+-                assert param.grad.type() == 'torch.cuda.FloatTensor'
+-                params.append(param)
+-                grads.append(to_local_if_dtensor(param.grad).detach())
++            assert grad.type() == 'torch.cuda.FloatTensor'
++        grads_by_dtype.setdefault(local_grad.dtype, []).append(local_grad)
++    if not grads_by_dtype:
++        return
+
      # Scale.
      clip_coeff = max_norm / (total_norm + 1.0e-6)
-     dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
 @@ -183,13 +193,18 @@
          assert (
              multi_tensor_scale_tensor_impl is not None

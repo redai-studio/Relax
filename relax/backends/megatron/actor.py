@@ -368,62 +368,6 @@ class _SFTPrepackedDeviceIterator:
         self._next_ready_event = None
 
 
-def _patch_clip_grad_for_fsdp_empty_grads() -> None:
-    """Guard ``clip_grad_by_total_norm_fp32`` against empty gradient lists
-    (FSDP + MoE).
-
-    Under Megatron-FSDP with expert-parallel MoE, expert params are sharded over the
-    expert-data-parallel group, so on some ranks *no* local parameter carries a
-    gradient shard. Upstream then passes an empty ``[[], []]`` to TE's
-    ``multi_tensor_scale_tensor`` (selected because ``--use-precision-aware-optimizer``
-    makes ``clip_coeff`` a Tensor), whose CUDA kernel dereferences the empty metadata
-    → native segfault (see debug doc #13).
-
-    This wraps the upstream function: filter parameters to those with a non-empty local
-    grad shard, and no-op when none remain (nothing to clip). Delegating to the original
-    keeps the scale logic in one place (no upstream drift). Idempotent; safe for non-FSDP
-    (the filter is a no-op when every param has a full grad). Installed as a Relax-side
-    monkeypatch so it survives Megatron reinstalls (the prior in-tree edit did not).
-    """
-    from megatron.core.optimizer import clip_grads
-    from megatron.core.optimizer import optimizer as mcore_optimizer
-    from megatron.core.utils import to_local_if_dtensor
-
-    if getattr(clip_grads.clip_grad_by_total_norm_fp32, "_relax_empty_grad_guard", False):
-        return
-
-    _orig = clip_grads.clip_grad_by_total_norm_fp32
-
-    def _has_nonempty_local_grad(param, use_decoupled_grad: bool) -> bool:
-        if use_decoupled_grad:
-            grad = getattr(param, "decoupled_grad", None)
-        else:
-            grad = param.grad
-        if grad is None:
-            return False
-        return to_local_if_dtensor(grad).numel() > 0
-
-    def _patched(parameters, max_norm, total_norm, use_decoupled_grad: bool = False):
-        if isinstance(parameters, torch.Tensor):
-            parameters = [parameters]
-        else:
-            parameters = list(parameters)
-        filtered = [p for p in parameters if _has_nonempty_local_grad(p, use_decoupled_grad)]
-        if not filtered:
-            # No local grad shards on this rank — nothing to clip; skip the TE
-            # multi-tensor kernel that segfaults on empty metadata.
-            return
-        return _orig(filtered, max_norm, total_norm, use_decoupled_grad=use_decoupled_grad)
-
-    _patched._relax_empty_grad_guard = True
-    clip_grads.clip_grad_by_total_norm_fp32 = _patched
-    # optimizer.py did `from .clip_grads import clip_grad_by_total_norm_fp32`, binding the
-    # name in its own module namespace — patch that reference too, else its call site
-    # (MegatronOptimizer.clip_grad_norm) keeps the unguarded original.
-    mcore_optimizer.clip_grad_by_total_norm_fp32 = _patched
-    logger.info("Installed Relax clip_grad empty-grad guard for Megatron-FSDP (#13).")
-
-
 class MegatronTrainRayActor(TrainRayActor):
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         super().set_rollout_manager(rollout_manager)
@@ -482,8 +426,6 @@ class MegatronTrainRayActor(TrainRayActor):
         if role == "reference" or role == "actor_fwd":
             process_args(args, role)
         monkey_patch_torch_dist(args)
-        if getattr(args, "use_megatron_fsdp", False):
-            _patch_clip_grad_for_fsdp_empty_grads()
         from relax.utils.checkpoint_write_patch import patch_checkpoint_write
 
         patch_checkpoint_write()
