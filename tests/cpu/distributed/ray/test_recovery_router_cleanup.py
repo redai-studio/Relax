@@ -292,7 +292,7 @@ async def test_health_monitor_cleans_dead_elastic_registration(monkeypatch, duri
         monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove_pg)
         server = make_rollout_server(engine_groups=[group])
         manager = create_test_manager(servers={"default": server})
-        manager._cleanup_engine_groups(server)
+        manager._cleanup_engine_groups(server, {id(group)})
         remove_pg.assert_not_called()
         assert server.engine_groups == [group]
 

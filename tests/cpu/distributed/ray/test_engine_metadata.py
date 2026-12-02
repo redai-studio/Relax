@@ -635,6 +635,51 @@ def test_start_engines_preserves_submitted_record_on_later_synchronous_failure(m
     assert 1 not in group.engine_init_records
 
 
+def test_pd_recovery_retries_after_port_allocation_and_partial_init(monkeypatch):
+    manager, group = make_manager([None, None], [])
+    group.require_router_registration = True
+    group.worker_type = "decode"
+    group.args = SimpleNamespace(
+        train_backend="megatron",
+        num_gpus_per_node=8,
+        rollout_num_gpus=8,
+        rollout_num_gpus_per_engine=1,
+        debug_train_only=False,
+        rollout_external=True,
+        hf_checkpoint="/test/model",
+        fully_async=False,
+        offload_rollout=False,
+    )
+    group.pg = (object(), list(range(8)), list(range(8)))
+    for slot in (0, 1):
+        group.engine_init_records[slot] = rollout._EngineInitRecord(
+            object(),
+            router_url=f"http://old:{8000 + slot}",
+            router_cleanup=rollout.RouterWorkerCleanup(f"old-{slot}", pd_worker_type="decode"),
+        )
+    replacements = [make_engine() for _ in range(6)]
+    for idx, engine in enumerate(replacements):
+        engine._actor_id.hex.return_value = f"new-{idx}"
+    replacements[3].init.remote.side_effect = RuntimeError("init submission failed")
+    configure_actor_creation(monkeypatch, replacements)
+    monkeypatch.setattr(rollout, "PlacementGroupSchedulingStrategy", MagicMock())
+    monkeypatch.setattr(rollout.ray, "get", lambda *args, **kwargs: None)
+    monkeypatch.setattr(rollout.ray, "kill", MagicMock())
+    cleanup = MagicMock(return_value=True)
+    monkeypatch.setattr(rollout, "remove_dead_router_worker", cleanup)
+    ports = {slot: {"host": "host", "port": 9000 + slot} for slot in (0, 1)}
+    allocate = MagicMock(side_effect=[RuntimeError("port allocation failed"), ports, ports])
+    monkeypatch.setattr(rollout, "_allocate_rollout_engine_addr_and_ports_external", allocate)
+    server = manager.servers["actor"]
+    for message in ("port allocation failed", "init submission failed"):
+        with pytest.raises(RuntimeError, match=message):
+            server.recover()
+        assert server.engines == [None, None]
+    server.recover()
+    assert server.engines == replacements[4:]
+    assert [call.args[2].actor_id for call in cleanup.call_args_list] == ["old-0", "old-1", "new-2"]
+
+
 def prepare_external_manager(monkeypatch, *, policy="keep_partial", finalize_success=True, creation_error=False):
     manager, initial_group = make_manager([make_engine()], [engine_metadata(pid=100)])
     manager._engine_lifecycle_lock = threading.RLock()
