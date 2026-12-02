@@ -470,6 +470,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--keep-train-process-groups",
+                action="store_true",
+                help="Keep Megatron Actor training communication groups across Colocate steps with selective offload.",
+            )
+            parser.add_argument(
                 "--disable-weights-backuper",
                 action="store_false",
                 dest="enable_weights_backuper",
@@ -3227,6 +3232,9 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
         raise ValueError("fsdp_turbo does not support LoRA; --lora-rank must be 0")
 
     relax_validate_args(args)
+
+    if args.train_backend != "megatron" and args.keep_train_process_groups:
+        raise ValueError("--keep-train-process-groups requires --train-backend megatron")
 
     if args.train_backend == "fsdp":
         from relax.backends.fsdp.arguments import validate_generative_config

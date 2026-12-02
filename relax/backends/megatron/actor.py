@@ -160,7 +160,7 @@ from .reference_integrity import (
 )
 from .resident_shared_expert import verify_resident_shared_readiness
 from .weight_update.common import named_params_and_buffers
-from .weight_update.train_offload import MegatronTrainStateOffloader
+from .weight_update.train_offload import MegatronTrainStateOffloader, configure_train_process_group_retention
 from .weight_update.update_weight_from_distributed import UpdateWeightFromDistributed
 from .weight_update.update_weight_from_tensor import UpdateWeightFromTensor
 
@@ -554,6 +554,11 @@ class MegatronTrainRayActor(TrainRayActor):
         # (VMM pause) or manual selective CPU offload based on TMS availability;
         # both implementations live in the offloader. No-op when offload_train is off.
         self._train_state_offloader = MegatronTrainStateOffloader(self.model, self.optimizer, args)
+        self._keep_train_process_groups = False
+        if role == "actor":
+            self._keep_train_process_groups = configure_train_process_group_retention(
+                args, self._train_state_offloader, get_gloo_group()
+            )
         # Set after training; blocks sleep until weight sync and CPU backup finish.
         self._actor_weights_pending_sync = False
 
@@ -862,7 +867,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self.weights_backuper.backup("actor", on_device=getattr(self, "_weights_backup_on_device", False))
 
     @timer
-    def sleep(self) -> None:
+    def sleep(self, keep_process_groups: bool = False) -> None:
         assert self.args.offload_train
         if getattr(self, "_actor_weights_pending_sync", False):
             raise RuntimeError("Cannot sleep while weight sync owns the training parameters")
@@ -893,7 +898,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 for module in model_chunk.modules():
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
-        destroy_process_groups()
+        if not keep_process_groups:
+            destroy_process_groups()
 
         self._train_state_offloader.offload()
 
@@ -2336,7 +2342,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and self.args.offload_train
             and not getattr(self, "_actor_weights_pending_sync", False)
         ):
-            self.sleep()
+            self.sleep(keep_process_groups=self._keep_train_process_groups)
 
     def compute_ref_log_prob(self, rollout_id: int) -> None:
         if self.args.use_routing_replay:
@@ -3212,7 +3218,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self._advance_keep_old_actor_queue()
         if reconnect_rollout_engines:
             self.sleep()
-        elif self.args.offload_train:
+        elif self.args.offload_train and not self._keep_train_process_groups:
             destroy_process_groups()
         if retain_actor_weights:
             # Retention replaces sleep(): the committed CPU snapshot is now
