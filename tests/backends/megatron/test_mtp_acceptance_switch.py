@@ -9,17 +9,17 @@ import torch.nn.functional as F
 from tests.cpu.backends.megatron.test_selective_mtp_loss import Head, ce, patch
 
 
-@pytest.mark.parametrize("fused_ce", [False, True])
+@pytest.mark.parametrize("backend", ["native", "fused_linear_ce"])
 @pytest.mark.parametrize("all_excluded", [False, True])
 @pytest.mark.parametrize("is_training", [False, True])
-def test_acceptance_switch_preserves_loss_and_gradients(monkeypatch, fused_ce, all_excluded, is_training):
+def test_acceptance_switch_preserves_loss_and_gradients(monkeypatch, backend, all_excluded, is_training):
     from relax.backends.megatron import fused_linear_ce as fused
 
     torch.manual_seed(38)
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
-    monkeypatch.setattr(patch, "_chunked_mtp_enabled", lambda: True)
-    monkeypatch.setattr(patch, "_main_update_token_normalization_enabled", lambda: False)
-    monkeypatch.setattr(patch, "_resolve_chunk_size", lambda: 3)
+    args = SimpleNamespace(
+        cross_entropy_backend=backend, sft_selective_logits=True, sft_chunked_logits=True, sft_logits_chunk_size=3
+    )
+    monkeypatch.setattr(patch, "_training_args", lambda: args)
     mask = torch.zeros(1, 8) if all_excluded else torch.tensor([[0, 1, 1, 1, 0, 1, 1, 0]], dtype=torch.float)
     head = Head()
     head.tp_group = object()
@@ -50,7 +50,7 @@ def test_acceptance_switch_preserves_loss_and_gradients(monkeypatch, fused_ce, a
     def track(loss, num_tokens, depth, config, correct, total, **_kwargs):
         tracked.append((loss.detach().clone(), num_tokens.detach().clone(), correct, total))
 
-    monkeypatch.setattr(fused, "supported", lambda *_args: fused_ce)
+    monkeypatch.setattr(fused, "supported", lambda *_args: True)
     monkeypatch.setattr(fused, "linear_cross_entropy", linear)
     monkeypatch.setattr(patch, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", acceptance)
     monkeypatch.setattr(patch, "roll_tensor", lambda tensors, **kwargs: [roll(t, **kwargs)[0] for t in tensors])
@@ -95,8 +95,8 @@ def test_acceptance_switch_preserves_loss_and_gradients(monkeypatch, fused_ce, a
         outputs.append((loss.detach(), gradients, [(x[0], x[1]) for x in tracked]))
         expected_metrics = is_training and enabled != "0"
         assert bool(counts) == expected_metrics
-        if fused_ce:
-            assert logits_flags and all(flag == expected_metrics for flag in logits_flags)
+        assert bool(logits_flags) == (backend == "fused_linear_ce")
+        assert all(flag == expected_metrics for flag in logits_flags)
         if not expected_metrics:
             assert all(x[2] is None and x[3] is None for x in tracked)
     for actual in outputs[1:]:

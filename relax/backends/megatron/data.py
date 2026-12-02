@@ -460,7 +460,7 @@ def get_batch(
             if replay_mm and "rollout_replay_refs" not in keys:
                 keys = (*keys, "rollout_replay_refs")
         extra_keys = []
-        if Envs.RELAX_SFT_SELECTIVE_LOGITS:
+        if "selective_loss_masks_cpu" in data_iterator.rollout_data:
             extra_keys.append("selective_loss_masks_cpu")
         if "embedding_positions" in data_iterator.rollout_data:
             extra_keys.append("embedding_positions")
@@ -925,15 +925,19 @@ def get_batch(
                     )
                 ]
 
+    args = get_args()
     if (
-        Envs.RELAX_SFT_SELECTIVE_LOGITS
+        getattr(args, "sft_selective_logits", True)
         and cp_size == 1
         and qkv_format == "thd"
-        and (not has_mm_inputs or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
+        and (not has_mm_inputs or getattr(args, "sft_selective_multimodal_logits", False))
         and "unsplit_tokens" not in batch
         and "vlm_packed_seq_params" not in batch
-        and getattr(get_args(), "loss_type", None) == "sft"
-        and getattr(get_args(), "sft_chunked_logits", False)
+        and getattr(args, "loss_type", None) == "sft"
+        and getattr(args, "task_type", "causal_lm") == "causal_lm"
+        and not getattr(args, "overlap_moe_expert_parallel_comm", False)
+        # A standalone selective head cannot use deferred DDP bucket completion.
+        and (getattr(args, "sft_chunked_logits", False) or not getattr(args, "overlap_grad_reduce", False))
     ):
         from .selective_logits import prepare_selective_logits, prepare_selective_logits_from_cpu_masks
 

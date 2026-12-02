@@ -32,7 +32,6 @@ def test_fused_ce_rejects_heads_with_different_communication_or_hooks(monkeypatc
             if mode == "hook":
                 self.register_forward_pre_hook(lambda _module, values: values)
 
-    monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "1")
     monkeypatch.setattr(layers, "ColumnParallelLinear", Column)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
     device = torch.device("cuda:0")
