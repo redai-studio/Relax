@@ -99,24 +99,26 @@ METADATA_PATH=/shared/data/train.json \
 DATASET_SIZE=64 \
 SAVE_DIR=/shared/runs/i2i-cache \
 MODE=lora CONDITIONING_IMAGES=1 STEPS=24 \
+RAY_NO_WAIT=1 RELAX_SKIP_CLUSTER_CLEANUP=1 \
 CONDITION_CACHE_ENABLED=1 CONDITION_CACHE_MAX_BYTES=8589934592 \
 bash scripts/entrypoint/ray-job.sh scripts/training/diffusion/run-sensenova-i2i-sft-fixed-tiers-8xgpu.sh
 ```
 
-With the default 8 GPUs and a global batch of 8, the 64 samples take 8 steps per
-epoch, so 24 steps train three epochs and samples repeat from the second epoch
-on. When `FIXED_PIXELS_TIERS` is unset, this recipe resizes images by
-`MAX_PIXELS` like the recipe above. The recipe writes the settings into
-`--i2i-sft-config`; Qwen-Image-Edit and other launchers can set the same keys
-directly in `--i2i-sft-config`:
+On a shared Ray cluster, setting `RELAX_SKIP_CLUSTER_CLEANUP=1` skips the
+cluster-wide training job, Ray Serve, and placement-group cleanup performed by
+`ray-job.sh` by default. With the default 8 GPUs and a global batch of 8, the
+64 samples take 8 steps per epoch, so 24 steps train three epochs and samples
+repeat from the second epoch on. When `FIXED_PIXELS_TIERS` is unset, this recipe
+resizes images by `MAX_PIXELS` like the recipe above. The recipe writes the
+settings into `--i2i-sft-config`; Qwen-Image-Edit and other launchers can set
+the same keys directly in `--i2i-sft-config`:
 
 | Environment variable | `i2i_sft_config` key | Default | Description |
 | --- | --- | --- | --- |
 | `CONDITION_CACHE_ENABLED` | `condition_cache_enabled` | `0` (`false`) | Set to `1` to enable the cache |
 | `CONDITION_CACHE_MAX_ENTRIES` | `condition_cache_max_entries` | `256` | Maximum cached conditions on each rank |
 | `CONDITION_CACHE_MAX_BYTES` | `condition_cache_max_bytes` | `1073741824` (1 GiB) | Maximum tensor storage bytes on each rank |
-| `BASELINE_STATS_DIR` | `baseline_stats_dir` | unset | Fresh directory for per-rank encoding statistics |
-| `BASELINE_WARMUP_STEPS` | `baseline_warmup_steps` | `5` | Steps excluded from the timing summary |
+| `CONDITION_STAGE_METRICS` | `condition_stage_metrics` | `0` (`false`) | Set to `1` to collect per-step stage timings and feature sizes |
 
 Both limits apply to each rank separately, and cached tensors use the same GPU
 memory as training. An entry is charged the bytes of the distinct tensor
@@ -141,42 +143,30 @@ Cached features are not written to checkpoints, the cache starts empty after
 resume, and the cache and statistics settings can change between the original
 run and a resumed run.
 
-At the end of training, each rank logs a line starting with
-`i2i condition cache rank=<rank> stats=`. `effective_reuses` counts reused
-micro-batches, `local_hits` counts lookups this rank found, and
-`group_forced_online` counts local hits encoded online because another rank
-missed. A large `evictions` count together with a `peak_charged_bytes` near the
-limit suggests a larger `CONDITION_CACHE_MAX_BYTES`.
+When caching is enabled, training reports `condition_cache/*` metrics at every
+step, including `condition_cache/local_hit_rate`,
+`condition_cache/effective_reuse_rate`, `condition_cache/online_fallbacks`,
+`condition_cache/group_forced_online`, `condition_cache/charged_bytes`,
+`condition_cache/peak_charged_bytes`, and `condition_cache/evictions`. At the
+end of training, each rank also logs a summary line starting with
+`i2i condition cache rank=<rank> stats=`. A large `evictions` count together
+with a `peak_charged_bytes` near the limit suggests increasing
+`CONDITION_CACHE_MAX_BYTES`.
 
-To estimate the budget, run a short job with the cache disabled and
-`BASELINE_STATS_DIR` set to a fresh directory shared by all workers that does
-not contain existing `rank_*_steps.jsonl`, `rank_*_summary.json`, or
-`baseline_summary.json` files (startup is rejected if baseline artifacts are
-already present so prior results are preserved). Each rank writes
-`rank_<rank>_steps.jsonl` and `rank_<rank>_summary.json` there. Combine them
-after the job:
-
-```bash
-python -m relax.engine.sft.condition_tracker /shared/runs/i2i-baseline
-```
-
-The command reads the recorded `tracker_schema`, validates rank coverage, step
-consistency, and run identity, and writes `baseline_summary.json`. Pass
-`--allow-incomplete` to summarize partial logs from an interrupted run; in this
-explicit partial mode, all complete step records before any truncated trailing
-line in a step log are retained. In `baseline_summary.json`,
-`feature_tensor_bytes` reports the per-sample size of cached features
-(`past_key_values_bytes` and `indexes_image_bytes` for SenseNova;
-`prompt_embeds_bytes`, `edit_latents_bytes`, and `target_latents_bytes` for
-Qwen-Image-Edit), `stage_timings_ms.<stage>.share_pct` shows how much of a step
-the cache can skip (`ref_vision_encode_ms` and `prefix_encode_ms` for SenseNova;
-`prompt_encode_ms`, `ref_vae_encode_ms`, and `target_vae_encode_ms` for
-Qwen-Image-Edit), and authoritative local hit and effective reuse rates appear
-under `condition_cache` and `condition_cache_summary` when caching is enabled.
-SenseNova's baseline H2D repeat keys are path- and resolution-based (detecting
-repeats of the same path, while the cache itself keys on decoded pixel digests).
-The statistics time stages with CUDA events and wait for them at the end of each
-step, so leave `BASELINE_STATS_DIR` unset for regular training.
+To inspect condition encoding share and per-sample feature sizes when sizing the
+budget, set `CONDITION_STAGE_METRICS=1` (`condition_stage_metrics: true`). Each
+step reports `perf/stage/*` stage durations (`ref_vision_encode_ms` and
+`prefix_encode_ms` for SenseNova; `prompt_encode_ms`, `ref_vae_encode_ms`, and
+`target_vae_encode_ms` for Qwen-Image-Edit), `perf/condition_encode_calls`,
+`perf/condition_transfer_bytes`, and GPU/CPU memory watermarks
+(`perf/step_peak_allocated_bytes`, `perf/step_peak_reserved_bytes`, and
+`perf/cpu_peak_rss_bytes`). At the end of training, each rank logs
+`i2i condition stage tracker rank=<rank> stats=`, where `feature_bytes_max`
+records peak per-sample feature tensor bytes (`past_key_values_bytes` and
+`indexes_image_bytes` for SenseNova; `prompt_embeds_bytes`,
+`edit_latents_bytes`, and `target_latents_bytes` for Qwen-Image-Edit). Because
+stage timing synchronizes CUDA events at the end of each step, keep
+`CONDITION_STAGE_METRICS=0` for regular training.
 
 ### Future RL Extension
 

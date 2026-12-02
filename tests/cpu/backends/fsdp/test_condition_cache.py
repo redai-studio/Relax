@@ -212,7 +212,7 @@ def test_cleanup_failure_releases_cache(failure: str) -> None:
         raise RuntimeError("cleanup failed")
 
     trainer.prefetch = SimpleNamespace(close=fail) if failure == "prefetch" else None
-    trainer.tracker = SimpleNamespace(save_summary=fail) if failure == "tracker" else None
+    trainer.tracker = SimpleNamespace(stats=fail) if failure == "tracker" else None
     with pytest.raises(RuntimeError, match="cleanup failed"):
         trainer.close()
     assert cache.model is None
@@ -442,7 +442,7 @@ def test_trainer_init_closes_prefetch_when_tracker_setup_fails(tmp_path, monkeyp
     assert len(closed) == 1
 
 
-def test_online_only_custom_adapter_starts_without_tracker_hooks_and_preserves_existing_stats(
+def test_online_only_custom_adapter_and_condition_stage_metrics_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     metadata = tmp_path / "train.json"
@@ -502,46 +502,27 @@ def test_online_only_custom_adapter_starts_without_tracker_hooks_and_preserves_e
             _lora_contract=lambda: {},
         )
 
-    # 未实现 bind_tracker/tracker_schema 的自定义适配器在默认关闭缓存与统计时可正常启动。
     trainer = FSDPSFTTrainer(make_actor(OnlineOnlyAdapter()))
     assert trainer.tracker is None
     trainer.close()
 
-    # 显式开启 baseline_stats_dir 时，不实现 ConditionTrackerAdapter 须给出清晰错误。
-    stats_dir = tmp_path / "stats"
-    with pytest.raises(ValueError, match="baseline condition tracking"):
-        FSDPSFTTrainer(make_actor(OnlineOnlyAdapter(), {"baseline_stats_dir": str(stats_dir)}))
-
-    # 复用包含基准产物的目录时，拒绝启动并保留原有文件。
-    stats_dir.mkdir(parents=True, exist_ok=True)
-    stale_rank = stats_dir / "rank_2_steps.jsonl"
-    stale_content = '{"rank": 2, "world_size": 4, "step": 0}\n'
-    stale_rank.write_text(stale_content, encoding="utf-8")
+    with pytest.raises(ValueError, match="condition stage tracking"):
+        FSDPSFTTrainer(make_actor(OnlineOnlyAdapter(), {"condition_stage_metrics": True}))
 
     class TrackableAdapter(OnlineOnlyAdapter):
         def bind_tracker(self, model, tracker) -> None:
             model.tracker = tracker
 
-        @staticmethod
-        def tracker_schema():
-            from relax.engine.sft.condition_tracker import SENSENOVA_TRACKER_SCHEMA
-
-            return SENSENOVA_TRACKER_SCHEMA
-
-    with pytest.raises(FileExistsError, match="fresh baseline_stats_dir"):
-        FSDPSFTTrainer(make_actor(TrackableAdapter(), {"baseline_stats_dir": str(stats_dir)}))
-    assert stale_rank.exists()
-    assert stale_rank.read_text(encoding="utf-8") == stale_content
-
-    # 使用全新统计目录时正常启动，并记录 run_id 与 expected_step_range。
-    fresh_stats_dir = tmp_path / "fresh_stats"
-    tracked_trainer = FSDPSFTTrainer(make_actor(TrackableAdapter(), {"baseline_stats_dir": str(fresh_stats_dir)}))
-    assert tracked_trainer.tracker is not None and tracked_trainer.tracker.run_id
-    assert tracked_trainer.tracker.expected_step_range == (0, 1)
+    actor = make_actor(TrackableAdapter(), {"condition_stage_metrics": True})
+    tracked_trainer = FSDPSFTTrainer(actor)
+    assert tracked_trainer.tracker is not None
+    assert actor.model.tracker is tracked_trainer.tracker
     tracked_trainer.close()
+    assert tracked_trainer.tracker is None
+    assert actor.model.tracker is None
 
 
-def test_aborted_training_writes_incomplete_tracker_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_aborted_training_unbinds_tracker_and_preserves_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     metadata = tmp_path / "train.json"
     metadata.write_text(json.dumps([{"prompt": "edit", "image": "t.png", "edit_image": ["r.png"]}]))
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 1)
@@ -563,13 +544,6 @@ def test_aborted_training_writes_incomplete_tracker_summary(tmp_path: Path, monk
         def bind_tracker(self, model, tracker) -> None:
             model.tracker = tracker
 
-        @staticmethod
-        def tracker_schema():
-            from relax.engine.sft.condition_tracker import SENSENOVA_TRACKER_SCHEMA
-
-            return SENSENOVA_TRACKER_SCHEMA
-
-    stats_dir = tmp_path / "aborted_stats"
     model = torch.nn.Linear(2, 2)
     optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
     optimizer.defaults.update({"betas": (0.9, 0.999), "eps": 1e-8, "foreach": False})
@@ -596,7 +570,7 @@ def test_aborted_training_writes_incomplete_tracker_summary(tmp_path: Path, monk
             "conditioning_images": 1,
             "max_pixels": 1024 * 1024,
             "condition_cache_enabled": False,
-            "baseline_stats_dir": str(stats_dir),
+            "condition_stage_metrics": True,
         },
     )
     actor = SimpleNamespace(
@@ -610,28 +584,17 @@ def test_aborted_training_writes_incomplete_tracker_summary(tmp_path: Path, monk
         _lora_contract=lambda: {},
     )
     trainer = FSDPSFTTrainer(actor)
-    assert trainer.tracker is not None
+    assert trainer.tracker is not None and model.tracker is trainer.tracker
     trainer.tracker.begin_step(0, torch.device("cpu"))
-    trainer.tracker.begin_micro(
-        0,
-        0,
-        trainer.dataset.rows[0],
-        trainer.dataset.config,
-        "lora",
-        64,
-        64,
-        is_padding=False,
-    )
+    trainer.tracker.begin_micro(0)
     trainer.tracker.end_step(0, 0.001, 0.01)
 
     def fail_step(step: int) -> None:
-        raise RuntimeError("step 1 read failure")
+        raise RuntimeError(f"step {step} read failure")
 
     monkeypatch.setattr(trainer, "_train_step", fail_step)
     with pytest.raises(RuntimeError, match="step 1 read failure"):
         trainer.train(1)
 
-    summary = json.loads((stats_dir / "rank_0_summary.json").read_text(encoding="utf-8"))
-    assert summary["complete"] is False
-    assert summary["terminated_early"] is True
-    assert summary["expected_step_range"] == [0, 2]
+    assert trainer.tracker is None
+    assert model.tracker is None

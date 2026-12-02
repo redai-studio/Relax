@@ -429,8 +429,6 @@ class SenseNovaU1ImageUnit_PromptEmbedder(PipelineUnit):
     ) -> Any:
         pipe.load_models_to_device(self.onload_model_names)
         tracker = getattr(pipe, "tracker", None)
-        if tracker is not None:
-            tracker.set_prefix_context(prompt=prompt, is_positive=bool(is_positive), think_mode=bool(think_mode))
         num_images = 0 if edit_grid_hw is None else edit_grid_hw.shape[0]
         reasoning = bool(think_mode) and is_positive and not pipe.scheduler.training
 

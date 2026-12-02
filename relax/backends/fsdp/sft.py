@@ -11,7 +11,6 @@ import os
 import random
 import time
 import traceback
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +19,7 @@ import torch
 import torch.distributed as dist
 
 from relax.backends.fsdp import checkpoint
-from relax.engine.sft.image import ImageBatchSampler, ImageEditDataset, assign_image_batch_positions
+from relax.engine.sft.image import ImageBatchSampler, ImageEditDataset, assign_image_batch
 from relax.utils.logging_utils import get_logger
 
 
@@ -126,8 +125,7 @@ class FSDPSFTTrainer:
                 not in (
                     "image_prefetch_depth",
                     "image_prefetch_workers",
-                    "baseline_stats_dir",
-                    "baseline_warmup_steps",
+                    "condition_stage_metrics",
                     "condition_cache_enabled",
                     "condition_cache_max_entries",
                     "condition_cache_max_bytes",
@@ -158,7 +156,8 @@ class FSDPSFTTrainer:
 
         self.contract = json.loads(json.dumps(self.contract))
         cache_enabled = config.get("condition_cache_enabled", False)
-        initialization = (self.contract, cache_enabled)
+        stage_metrics_enabled = config.get("condition_stage_metrics", False)
+        initialization = (self.contract, cache_enabled, stage_metrics_enabled)
         if any(value != initialization for value in _collect_rank_objects(initialization)):
             raise ValueError("Image SFT dataset/model/config differs between training ranks")
         actor.adapter.on_device_ready(actor.model, actor.device)
@@ -170,7 +169,6 @@ class FSDPSFTTrainer:
             seed_training(self.args.seed + self.rank)
         self.prefetch = None
         self.tracker = None
-        self._tracker_summary_complete_saved = False
         self.condition_cache = None
         depth = config.get("image_prefetch_depth", 0)
         workers = config.get("image_prefetch_workers", 2)
@@ -195,72 +193,13 @@ class FSDPSFTTrainer:
                     depth,
                     workers,
                 )
-            stats_dir = config.get("baseline_stats_dir")
-            if stats_dir:
+            if stage_metrics_enabled:
                 from relax.engine.sft.condition_tracker import ConditionTracker
                 from relax.models.generative_sft import ConditionTrackerAdapter
 
                 if not isinstance(actor.adapter, ConditionTrackerAdapter):
-                    raise ValueError("The SFT adapter does not support baseline condition tracking")
-                stats_path = Path(stats_dir)
-                artifact_patterns = (
-                    "rank_*_steps.jsonl",
-                    "rank_*_summary.json",
-                    "rank_*_summary.json.tmp*",
-                    "baseline_summary.json",
-                    "baseline_summary.json.tmp*",
-                )
-
-                def _check_stats_dir_fresh() -> None:
-                    if not stats_path.exists():
-                        return
-                    if not stats_path.is_dir():
-                        raise NotADirectoryError(f"baseline_stats_dir is not a directory: {stats_path}")
-                    for pattern in artifact_patterns:
-                        if any(stats_path.glob(pattern)):
-                            raise FileExistsError(
-                                f"Baseline stats directory already contains baseline artifacts; "
-                                f"use a fresh baseline_stats_dir: {stats_path}"
-                            )
-
-                if self.world > 1:
-                    stats_error = None
-                    try:
-                        _check_stats_dir_fresh()
-                    except Exception as exc:
-                        stats_error = f"{type(exc).__name__}: {exc}"
-                    errors = _collect_weight_sync_errors(stats_error)
-                    if errors:
-                        error_messages = [item[1] if isinstance(item, tuple) else str(item) for item in errors]
-                        if any(msg.startswith("FileExistsError:") for msg in error_messages):
-                            raise FileExistsError(f"Baseline stats directory check failed: {errors}")
-                        raise ValueError(f"Baseline stats directory check failed: {errors}")
-                    actor._rank0_then_agree(
-                        lambda: stats_path.mkdir(parents=True, exist_ok=True),
-                        what="prepare baseline stats directory",
-                    )
-                    from relax.utils.distributed_utils import get_gloo_group
-
-                    run_id_holder = [uuid.uuid4().hex if self.rank == 0 else None]
-                    dist.broadcast_object_list(run_id_holder, src=0, group=get_gloo_group())
-                    run_id = str(run_id_holder[0])
-                else:
-                    _check_stats_dir_fresh()
-                    stats_path.mkdir(parents=True, exist_ok=True)
-                    run_id = uuid.uuid4().hex
-                warmup_steps = int(config.get("baseline_warmup_steps", 5))
-                self.tracker = ConditionTracker(
-                    rank=self.rank,
-                    world_size=self.world,
-                    micro_batches=self.args.global_batch_size // self.world,
-                    dataset_size=int(config["dataset_size"]),
-                    output_dir=stats_path,
-                    warmup_steps=warmup_steps,
-                    seed=int(self.args.seed),
-                    schema=actor.adapter.tracker_schema(),
-                    run_id=run_id,
-                    expected_step_range=(self.step, int(self.args.num_rollout)),
-                )
+                    raise ValueError("The SFT adapter does not support condition stage tracking")
+                self.tracker = ConditionTracker(rank=self.rank, world_size=self.world)
                 actor.adapter.bind_tracker(actor.model, self.tracker)
             else:
                 bind_tracker = getattr(actor.adapter, "bind_tracker", None)
@@ -270,7 +209,7 @@ class FSDPSFTTrainer:
                 self._init_condition_cache()
             self.profiler.on_init_end()
         except BaseException:
-            self.close(suppress_errors=True, aborted=True)
+            self.close(suppress_errors=True)
             raise
 
     def _init_condition_cache(self) -> None:
@@ -369,10 +308,11 @@ class FSDPSFTTrainer:
         except BaseException as exc:
             if getattr(self, "condition_cache", None) is not None:
                 traceback.clear_frames(exc.__traceback__)
-            self.close(suppress_errors=True, aborted=True)
+            self.close(suppress_errors=True)
             raise
 
     def close(self, *, suppress_errors: bool = False, aborted: bool = False) -> None:
+        del aborted
         try:
             if self.prefetch:
                 try:
@@ -386,14 +326,17 @@ class FSDPSFTTrainer:
                 tracker = getattr(self, "tracker", None)
                 if tracker is not None:
                     try:
-                        if aborted:
-                            tracker.save_summary(complete=False)
-                        elif not getattr(self, "_tracker_summary_complete_saved", False):
-                            tracker.save_summary()
+                        logger.info("i2i condition stage tracker rank=%s stats=%s", self.rank, tracker.stats())
+                        actor = getattr(self, "actor", None)
+                        bind_tracker = getattr(getattr(actor, "adapter", None), "bind_tracker", None)
+                        if callable(bind_tracker):
+                            bind_tracker(actor.model, None)
                     except Exception as exc:
                         if not suppress_errors:
                             raise
-                        logger.warning("Image SFT condition tracker summary write skipped: %s", exc)
+                        logger.warning("Image SFT condition tracker close skipped: %s", exc)
+                    finally:
+                        self.tracker = None
             finally:
                 cache = getattr(self, "condition_cache", None)
                 if cache is not None:
@@ -407,8 +350,7 @@ class FSDPSFTTrainer:
 
         if step != self.step:
             raise ValueError(f"Expected SFT step {self.step}, received {step}")
-        tagged_batch = self.sampler.batch_with_padding(step)
-        expected_ids = [sample_id for sample_id, _ in tagged_batch]
+        expected_ids = self.sampler.batch(step)
         holder: list[Any] = [None]
 
         def read_batch() -> None:
@@ -424,10 +366,9 @@ class FSDPSFTTrainer:
 
         dist.broadcast_object_list(holder, src=0, group=get_gloo_group())
         global_ids = holder[0]
-        positions = assign_image_batch_positions(global_ids, self.args.i2i_sft_config, step=step, world=self.world)
-        rank_positions = positions[self.rank :: self.world]
-        ids = [global_ids[pos] for pos in rank_positions]
-        padding_flags = [tagged_batch[pos][1] for pos in rank_positions]
+        ids = assign_image_batch(global_ids, self.args.i2i_sft_config, step=step, world=self.world)[
+            self.rank :: self.world
+        ]
         started = time.monotonic()
         tracker = getattr(self, "tracker", None)
         if tracker is not None:
@@ -436,7 +377,7 @@ class FSDPSFTTrainer:
         optimizer.zero_grad(set_to_none=True)
         loss_sum = torch.zeros((), device=self.actor.device, dtype=torch.float32)
         data_wait = 0.0
-        for micro, (sample_id, is_padding) in enumerate(zip(ids, padding_flags, strict=True)):
+        for micro, sample_id in enumerate(ids):
             data, error = None, None
             read_started = time.monotonic()
             try:
@@ -450,17 +391,7 @@ class FSDPSFTTrainer:
                     self.prefetch.close()
                 raise ValueError(f"Image decoding failed: {errors}")
             if tracker is not None:
-                image = data["image"]
-                tracker.begin_micro(
-                    micro,
-                    sample_id,
-                    {**self.dataset.rows[sample_id], "_prepared": data},
-                    self.dataset.config,
-                    self.actor._trainable_mode,
-                    image.height,
-                    image.width,
-                    is_padding=is_padding,
-                )
+                tracker.begin_micro(micro)
             cache = self.condition_cache
             loss = scaled_loss = None
             try:
@@ -513,13 +444,74 @@ class FSDPSFTTrainer:
         metrics = torch.stack([loss_sum / self.world, norm]).cpu().tolist()
         peak_allocated, peak_reserved, max_data_wait_ns = peak_memory.cpu().tolist()
         train_seconds = time.monotonic() - started
-        if tracker is not None:
-            if self.condition_cache is not None:
-                tracker.condition_cache_stats = self.condition_cache.stats()
-            tracker.end_step(step, data_wait, train_seconds)
-            if self.step == self.args.num_rollout:
-                tracker.save_summary(complete=True)
-                self._tracker_summary_complete_saved = True
+        step_stage = tracker.end_step(step, data_wait, train_seconds) if tracker is not None else None
+        cache_metrics: dict[str, Any] = {}
+        if self.condition_cache is not None:
+            cache_stats = self.condition_cache.stats()
+            cache_sum_vals = [
+                int(cache_stats["lookups"]),
+                int(cache_stats["local_hits"]),
+                int(cache_stats["requests"]),
+                int(cache_stats["effective_reuses"]),
+                int(cache_stats["group_forced_online"]),
+                int(cache_stats["evictions"]),
+            ]
+            cache_max_vals = [
+                int(cache_stats["entries"]),
+                int(cache_stats["charged_bytes"]),
+                int(cache_stats["peak_charged_bytes"]),
+            ]
+            if self.world > 1:
+                cache_sum_tensor = torch.tensor(cache_sum_vals, device=self.actor.device, dtype=torch.int64)
+                cache_max_tensor = torch.tensor(cache_max_vals, device=self.actor.device, dtype=torch.int64)
+                dist.all_reduce(cache_sum_tensor, op=dist.ReduceOp.SUM, group=self.group)
+                dist.all_reduce(cache_max_tensor, op=dist.ReduceOp.MAX, group=self.group)
+                cache_sum_vals = cache_sum_tensor.cpu().tolist()
+                cache_max_vals = cache_max_tensor.cpu().tolist()
+            lookups, local_hits, requests, effective_reuses, group_forced_online, evictions = cache_sum_vals
+            entries, charged_bytes, peak_charged_bytes = cache_max_vals
+            cache_metrics = {
+                "condition_cache/lookups": lookups,
+                "condition_cache/local_hits": local_hits,
+                "condition_cache/local_hit_rate": local_hits / max(lookups, 1),
+                "condition_cache/requests": requests,
+                "condition_cache/effective_reuses": effective_reuses,
+                "condition_cache/effective_reuse_rate": effective_reuses / max(requests, 1),
+                "condition_cache/online_fallbacks": requests - effective_reuses,
+                "condition_cache/group_forced_online": group_forced_online,
+                "condition_cache/entries": entries,
+                "condition_cache/charged_bytes": charged_bytes,
+                "condition_cache/peak_charged_bytes": peak_charged_bytes,
+                "condition_cache/evictions": evictions,
+            }
+        stage_metrics: dict[str, Any] = {}
+        if step_stage is not None:
+            tracker_max_vals = [
+                int(step_stage["step_peak_allocated_bytes"]),
+                int(step_stage["step_peak_reserved_bytes"]),
+                int(step_stage["cpu_peak_rss_bytes"]),
+            ]
+            tracker_sum_vals = [
+                sum(step_stage["encode_calls"].values()),
+                sum(step_stage["transfer_bytes"].values()),
+            ]
+            if self.world > 1:
+                tracker_max_tensor = torch.tensor(tracker_max_vals, device=self.actor.device, dtype=torch.int64)
+                tracker_sum_tensor = torch.tensor(tracker_sum_vals, device=self.actor.device, dtype=torch.int64)
+                dist.all_reduce(tracker_max_tensor, op=dist.ReduceOp.MAX, group=self.group)
+                dist.all_reduce(tracker_sum_tensor, op=dist.ReduceOp.SUM, group=self.group)
+                tracker_max_vals = tracker_max_tensor.cpu().tolist()
+                tracker_sum_vals = tracker_sum_tensor.cpu().tolist()
+            step_peak_alloc, step_peak_reserved, cpu_peak_rss = tracker_max_vals
+            total_encode_calls, total_transfer_bytes = tracker_sum_vals
+            stage_metrics = {
+                "perf/step_peak_allocated_bytes": step_peak_alloc,
+                "perf/step_peak_reserved_bytes": step_peak_reserved,
+                "perf/cpu_peak_rss_bytes": cpu_peak_rss,
+                "perf/condition_encode_calls": total_encode_calls,
+                "perf/condition_transfer_bytes": total_transfer_bytes,
+                **{f"perf/stage/{stage}": ms for stage, ms in step_stage["stage_timings_ms"].items()},
+            }
         if self.rank == 0:
             values = {
                 "train/loss": metrics[0],
@@ -529,6 +521,8 @@ class FSDPSFTTrainer:
                 "perf/data_wait_seconds": max_data_wait_ns / 1e9,
                 "perf/peak_allocated_bytes": peak_allocated,
                 "perf/peak_reserved_bytes": peak_reserved,
+                **cache_metrics,
+                **stage_metrics,
             }
             values["train/step"] = self.step
             _report_sft_metrics(self.args, values)
@@ -543,7 +537,7 @@ class FSDPSFTTrainer:
         interval = self.args.save_interval
         if self.args.save and (self.step == self.args.num_rollout or (interval and self.step % interval == 0)):
             self.save()
-        if self.step == self.args.num_rollout and self.condition_cache is not None:
+        if self.step == self.args.num_rollout and (self.condition_cache is not None or self.tracker is not None):
             self.close()
 
     def save(self) -> None:
@@ -552,7 +546,7 @@ class FSDPSFTTrainer:
         except BaseException as exc:
             if getattr(self, "condition_cache", None) is not None:
                 traceback.clear_frames(exc.__traceback__)
-            self.close(suppress_errors=True, aborted=True)
+            self.close(suppress_errors=True)
             raise
 
     def _save_checkpoint(self) -> None:

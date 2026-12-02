@@ -16,7 +16,6 @@ import numpy as np
 import torch
 
 from relax.engine.sft.condition_cache import ConditionFieldSpec, ConditionRequest
-from relax.engine.sft.condition_tracker import EncodeSpec, EvidenceSpec, TrackerSchema, TransferSpec
 from relax.engine.sft.image import image_tier_budget, load_sft_image
 from relax.models.qwen_image.scheduler import QwenImageTrainingSchedule
 
@@ -114,78 +113,6 @@ def unpack_latents(latents: torch.Tensor, height: int, width: int) -> torch.Tens
     )
 
 
-def _qwen_micro_keys(
-    row: dict[str, Any], config: dict[str, Any], budget: int | None, height: int, width: int, training_mode: str
-) -> dict[str, Any]:
-    data = row["_prepared"]
-    return {**data["tracker_keys"], "eligible": True}
-
-
-QWEN_IMAGE_EDIT_TRACKER_SCHEMA = TrackerSchema(
-    name="relax.models.qwen_image.sft_adapter.QWEN_IMAGE_EDIT_TRACKER_SCHEMA",
-    stage_order=(
-        "data_wait_ms",
-        "sample_preprocess_ms",
-        "prompt_encode_ms",
-        "ref_vae_encode_ms",
-        "target_vae_encode_ms",
-        "dit_forward_ms",
-        "backward_ms",
-        "optimizer_ms",
-        "train_ms",
-    ),
-    host_stages=("sample_preprocess_ms",),
-    micro_gpu_stages=(
-        "prompt_encode_ms",
-        "ref_vae_encode_ms",
-        "target_vae_encode_ms",
-        "dit_forward_ms",
-        "backward_ms",
-    ),
-    key_fields=("prompt_key", "ref_vl_pixels_key", "ref_vae_image_keys", "target_image_key"),
-    micro_keys=_qwen_micro_keys,
-    transfers=(
-        TransferSpec("prompt_text_inputs", "prompt_key"),
-        TransferSpec("ref_vl_pixel_values", "ref_vl_pixels_key"),
-        TransferSpec("ref_vae_pixels", "ref_vae_image_keys", per_image=True),
-        TransferSpec("target_pixels", "target_image_key"),
-    ),
-    encodes=(
-        EncodeSpec(
-            "prompt_encode",
-            "prompt_key",
-            "prompt_encode_ms",
-            feature_bytes=("prompt_embeds_bytes",),
-            repeat_flag="prompt_repeated",
-        ),
-        EncodeSpec(
-            "ref_vae_encode",
-            "ref_vae_image_keys",
-            "ref_vae_encode_ms",
-            feature_bytes=("edit_latents_bytes",),
-            items_field="encoded_images",
-            repeat_flag="ref_vae_repeated",
-        ),
-        EncodeSpec(
-            "target_vae_encode",
-            "target_image_key",
-            "target_vae_encode_ms",
-            feature_bytes=("target_latents_bytes",),
-            repeat_flag="target_repeated",
-        ),
-    ),
-    host_repeat_stages=(),
-    condition_stages=("prompt_encode_ms", "ref_vae_encode_ms", "target_vae_encode_ms"),
-    evidence=EvidenceSpec(
-        "prompt_key",
-        ("target_image_key",),
-        "condition_h2d",
-        ("prompt_text_inputs", "ref_vl_pixel_values", "ref_vae_pixels", "target_pixels"),
-        ("prompt_encode_ms", "ref_vae_encode_ms", "target_vae_encode_ms"),
-    ),
-)
-
-
 class QwenImageEditSFTModel(torch.nn.Module):
     """FSDP root module combining Qwen-Image DiT, frozen VL encoder and VAE."""
 
@@ -272,12 +199,7 @@ class QwenImageEditSFTModel(torch.nn.Module):
                 latent = pack_latents(self.encode_vae(pixels.to(device=self.device, dtype=self.torch_dtype)))
             edit_latents.append(latent)
             if tracker is not None:
-                tracker.record_encode(
-                    "ref_vae_encode",
-                    1,
-                    {"edit_latents_bytes": latent.nbytes},
-                    key=data["tracker_keys"]["ref_vae_image_keys"][index],
-                )
+                tracker.record_encode("ref_vae_encode", 1, {"edit_latents_bytes": latent.nbytes})
         if tracker is not None:
             tracker.record_transfer("target_pixels", data["target_pixels"])
         with tracker.gpu_stage("target_vae_encode_ms") if tracker is not None else nullcontext():
@@ -383,11 +305,6 @@ class QwenImageEditSFTAdapter:
             errors.append("transformer_gradient_checkpointing must be boolean")
         return errors
 
-    @staticmethod
-    def tracker_schema() -> TrackerSchema:
-        """Return the condition tracker schema for Qwen-Image-Edit SFT."""
-        return QWEN_IMAGE_EDIT_TRACKER_SCHEMA
-
     def bind_tracker(self, model: QwenImageEditSFTModel, tracker: Any | None) -> None:
         """Attach or clear the condition tracker on ``model``."""
         model.tracker = tracker
@@ -462,7 +379,7 @@ class QwenImageEditSFTAdapter:
             torch.use_deterministic_algorithms(True)
             torch.backends.cudnn.deterministic = True
             torch.backends.cudnn.benchmark = False
-        # full 和 LoRA 均先在 CPU 加载，再通过 fsdp2_wrap 分片到各 CUDA 设备，避免分片前在每张 GPU 驻留完整权重。
+        # Load both full and LoRA models on CPU first, then shard across CUDA devices via fsdp2_wrap.
         load_options = {"torch_dtype": torch.bfloat16, "device_map": {"": torch.device("cpu")}}
         transformer = QwenImageTransformer2DModel.from_pretrained(
             args.model_path, subfolder="transformer", **load_options
@@ -514,7 +431,7 @@ class QwenImageEditSFTAdapter:
         """Preprocess target and conditioning inputs into a CPU
         ``UserDict``."""
         need_cache = bool(config.get("condition_cache_enabled", False))
-        need_tracker = bool(config.get("baseline_stats_dir"))
+        need_tracker = bool(config.get("condition_stage_metrics", False))
         started = time.perf_counter() if need_tracker else 0.0
         if self.processor is None:
             raise RuntimeError("Load the Qwen processor before preparing samples")
@@ -530,7 +447,6 @@ class QwenImageEditSFTAdapter:
         )
         with self.processor_lock:
             text_inputs = self.processor(text=[text], images=vl_images, padding=True, return_tensors="pt")
-            text_identity = self._text_identity
         self._validate_text_inputs(text_inputs)
         payload: dict[str, Any] = {
             "prompt": row["prompt"],
@@ -542,25 +458,16 @@ class QwenImageEditSFTAdapter:
             "text_inputs": {name: text_inputs[name] for name in TEXT_INPUT_FIELDS},
             "edit_shapes": tuple((1, x.height // 16, x.width // 16) for x in vae_images),
         }
-        if need_cache or need_tracker:
+        if need_cache:
             tensor_digests = {name: _tensor_digest_info(text_inputs[name]) for name in TEXT_INPUT_FIELDS}
-            text_inputs_digest = _digest_json(tensor_digests)
-            digests = {
+            payload["text_inputs_digest"] = _digest_json(tensor_digests)
+            payload["digests"] = {
                 "target": image_digest(image),
                 "vae": [image_digest(x) for x in vae_images],
                 "vl": [image_digest(x) for x in vl_images],
             }
-            if need_cache:
-                payload["text_inputs_digest"] = text_inputs_digest
-                payload["digests"] = digests
-            if need_tracker:
-                payload["tracker_keys"] = {
-                    "prompt_key": _digest_json([row["prompt"], digests["vl"], text_identity, text_inputs_digest]),
-                    "ref_vl_pixels_key": _digest_json(tensor_digests["pixel_values"]),
-                    "ref_vae_image_keys": [_digest_json(x) for x in digests["vae"]],
-                    "target_image_key": _digest_json(digests["target"]),
-                }
-                payload["sample_preprocess_ms"] = (time.perf_counter() - started) * 1000
+        if need_tracker:
+            payload["sample_preprocess_ms"] = (time.perf_counter() - started) * 1000
         return UserDict(payload)
 
     def condition_field_specs(self, model: QwenImageEditSFTModel) -> tuple[ConditionFieldSpec, ...]:

@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import copy
 import shutil
-import subprocess
-import sys
+import time
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,9 +16,10 @@ from relax.backends.fsdp.actor import FSDPTrainRayActor
 from relax.backends.fsdp.arguments import validate_i2i_sft_config
 from relax.backends.fsdp.condition_cache import ConditionCacheBinding
 from relax.engine.sft.condition_cache import condition_key
-from relax.engine.sft.condition_tracker import ConditionTracker, summarize_baseline_dir
+from relax.engine.sft.condition_tracker import ConditionTracker
+from relax.models.qwen_image import sft_adapter as qwen_sft_module
 from relax.models.qwen_image.scheduler import QwenImageTrainingSchedule
-from relax.models.qwen_image.sft_adapter import QWEN_IMAGE_EDIT_TRACKER_SCHEMA, QwenImageEditSFTAdapter
+from relax.models.qwen_image.sft_adapter import QwenImageEditSFTAdapter
 from tests.cpu.models.qwen_image_edit_helpers import CONFIG, FIXTURES, build_adapter, build_model, small_sample
 
 
@@ -45,29 +45,58 @@ def test_training_schedule_bf16_lookup_and_weighting() -> None:
     assert torch.isfinite(noisy).all()
 
 
-def test_first_parallel_prepare_sample(tmp_path: Path) -> None:
+def test_first_parallel_prepare_sample(monkeypatch: pytest.MonkeyPatch) -> None:
     adapter = build_adapter()
     rows = [{"prompt": f"change {i}", "image": f"input_{i}.png", "edit_image": [f"input_{i}.png"]} for i in (0, 1)]
-    # 默认关闭缓存与统计时，不计算样本摘要和统计键。
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(lambda row: adapter.prepare_sample(row, FIXTURES, CONFIG), rows))
     for row, actual in zip(rows, results, strict=True):
         expected = adapter.prepare_sample(row, FIXTURES, CONFIG)
-        for omitted in ("text_inputs_digest", "digests", "tracker_keys", "sample_preprocess_ms"):
+        for omitted in ("text_inputs_digest", "digests", "sample_preprocess_ms"):
             assert omitted not in actual
         for field in actual["text_inputs"]:
             assert torch.equal(actual["text_inputs"][field], expected["text_inputs"][field])
         assert torch.equal(actual["target_pixels"], expected["target_pixels"])
 
-    # 仅开启缓存时仅生成缓存所需摘要，不生成统计键。
-    cache_only = adapter.prepare_sample(rows[0], FIXTURES, {**CONFIG, "condition_cache_enabled": True})
-    assert "text_inputs_digest" in cache_only and "digests" in cache_only
-    assert "tracker_keys" not in cache_only and "sample_preprocess_ms" not in cache_only
+    hash_calls = {"image": 0, "tensor": 0}
+    timer_calls = 0
+    orig_image_digest = qwen_sft_module.image_digest
+    orig_tensor_digest = qwen_sft_module._tensor_digest_info
+    orig_perf_counter = time.perf_counter
 
-    # 仅开启统计时生成统计键与预处理计时，不冗余保存缓存字段。
-    tracked = adapter.prepare_sample(rows[0], FIXTURES, {**CONFIG, "baseline_stats_dir": str(tmp_path)})
-    assert "tracker_keys" in tracked and "sample_preprocess_ms" in tracked
+    def count_image_digest(image: object) -> dict[str, object]:
+        hash_calls["image"] += 1
+        return orig_image_digest(image)
+
+    def count_tensor_digest(tensor: torch.Tensor) -> dict[str, object]:
+        hash_calls["tensor"] += 1
+        return orig_tensor_digest(tensor)
+
+    def count_perf_counter() -> float:
+        nonlocal timer_calls
+        timer_calls += 1
+        return orig_perf_counter()
+
+    monkeypatch.setattr(qwen_sft_module, "image_digest", count_image_digest)
+    monkeypatch.setattr(qwen_sft_module, "_tensor_digest_info", count_tensor_digest)
+    monkeypatch.setattr(qwen_sft_module.time, "perf_counter", count_perf_counter)
+
+    plain = adapter.prepare_sample(rows[0], FIXTURES, CONFIG)
+    assert hash_calls == {"image": 0, "tensor": 0}
+    assert timer_calls == 0
+    assert "text_inputs_digest" not in plain and "digests" not in plain and "sample_preprocess_ms" not in plain
+
+    tracked = adapter.prepare_sample(rows[0], FIXTURES, {**CONFIG, "condition_stage_metrics": True})
+    assert hash_calls == {"image": 0, "tensor": 0}
+    assert timer_calls == 2
+    assert "sample_preprocess_ms" in tracked and tracked["sample_preprocess_ms"] >= 0.0
     assert "text_inputs_digest" not in tracked and "digests" not in tracked
+
+    cache_only = adapter.prepare_sample(rows[0], FIXTURES, {**CONFIG, "condition_cache_enabled": True})
+    assert hash_calls["image"] == 3 and hash_calls["tensor"] == 5
+    assert timer_calls == 2
+    assert "text_inputs_digest" in cache_only and "digests" in cache_only
+    assert "sample_preprocess_ms" not in cache_only
 
 
 @pytest.mark.parametrize("count", [1, 2])
@@ -421,104 +450,90 @@ def test_legacy_custom_adapter_compatibility() -> None:
         FSDPTrainRayActor._assert_trainable_boundary(actor)
 
 
-def test_tracker_qwen_schema_across_ranks_and_cli(tmp_path: Path) -> None:
+def test_qwen_tracker_stages_encodes_and_transfers() -> None:
     adapter, model = build_adapter(), build_model()
     data = small_sample(adapter, count=2)
-    config = {**CONFIG, "conditioning_images": 2}
-    trackers = [
-        ConditionTracker(
-            rank=rank,
-            world_size=2,
-            micro_batches=1,
-            dataset_size=2,
-            output_dir=tmp_path,
-            warmup_steps=0,
-            schema=QWEN_IMAGE_EDIT_TRACKER_SCHEMA,
-        )
-        for rank in (0, 1)
-    ]
-    for tracker in trackers:
-        model.tracker = tracker
-        for step in range(2):
-            tracker.begin_step(step, torch.device("cpu"))
-            tracker.begin_micro(0, tracker.rank, {"_prepared": data}, config, "full", 32, 32)
-            condition = model.encode_conditions(data)
-            tracker.end_step(step, 0.001, 0.01)
-        result = tracker.save_summary()
-        for kind in ("prompt_encode", "target_vae_encode"):
-            assert result["encoding_stats"][kind]["repeated_calls"] == 1
-        assert result["encoding_stats"]["ref_vae_encode"]["repeated_calls"] == 2
-        assert result["encoding_stats"]["ref_vae_encode"]["encoded_images"] == 4
-        assert result["feature_tensor_bytes"]["prompt_embeds_bytes"]["max_bytes"] == condition["prompt_embeds"].nbytes
-        assert result["feature_tensor_bytes"]["edit_latents_bytes"]["max_bytes"] == sum(
-            tensor.nbytes for tensor in condition["edit_latents"]
-        )
-        assert (
-            result["feature_tensor_bytes"]["target_latents_bytes"]["max_bytes"] == condition["target_latents"].nbytes
-        )
-        with pytest.raises(ValueError, match="Unknown encode"):
-            tracker.record_encode("undefined", 1)
-        with pytest.raises(ValueError, match="Unknown feature"):
-            tracker.record_encode("prompt_encode", 1, {"undefined": 1})
-    summary = summarize_baseline_dir(tmp_path)
-    assert summary["tracker_schema"] == QWEN_IMAGE_EDIT_TRACKER_SCHEMA.name
-    assert summary["encoding_stats"]["prompt_encode"]["global_repeated_calls"] == 3
-    assert summary["encoding_stats"]["ref_vae_encode"]["global_repeated_calls"] == 6
-    assert summary["repeat_evidence"]["global_repeat_count"] == 3
-    expected = (tmp_path / "baseline_summary.json").read_bytes()
-    subprocess.run(
-        [sys.executable, "-m", "relax.engine.sft.condition_tracker", str(tmp_path)], check=True, capture_output=True
+    expected = model.encode_conditions(data)
+    tracker = ConditionTracker(rank=0, world_size=2)
+    adapter.bind_tracker(model, tracker)
+
+    for step in range(2):
+        tracker.begin_step(step, torch.device("cpu"))
+        tracker.begin_micro(0)
+        loss = model(data)
+        assert torch.isfinite(loss)
+        tracker.end_step(step, 0.001, 0.01)
+
+    result = tracker.stats()
+    assert result["steps"] == 2
+    assert result["encode_calls"] == {
+        "prompt_encode": 2,
+        "ref_vae_encode": 4,
+        "target_vae_encode": 2,
+    }
+    assert result["encode_items"]["ref_vae_encode"] == 4
+    assert result["transfer_calls"] == {
+        "prompt_text_inputs": 2,
+        "ref_vl_pixel_values": 2,
+        "ref_vae_pixels": 4,
+        "target_pixels": 2,
+    }
+    assert result["transfer_bytes"]["ref_vl_pixel_values"] == 2 * data["text_inputs"]["pixel_values"].nbytes
+    assert result["transfer_bytes"]["target_pixels"] == 2 * data["target_pixels"].nbytes
+    assert result["feature_bytes_max"]["prompt_embeds_bytes"] == expected["prompt_embeds"].nbytes
+    assert result["feature_bytes_max"]["edit_latents_bytes"] == sum(
+        tensor.nbytes for tensor in expected["edit_latents"]
     )
-    assert (tmp_path / "baseline_summary.json").read_bytes() == expected
+    assert result["feature_bytes_max"]["target_latents_bytes"] == expected["target_latents"].nbytes
+    for stage in (
+        "sample_preprocess_ms",
+        "prompt_encode_ms",
+        "ref_vae_encode_ms",
+        "target_vae_encode_ms",
+        "dit_forward_ms",
+    ):
+        assert stage in result["stage_timings_mean_ms"]
+
+    adapter.bind_tracker(model, None)
+    assert model.tracker is None
 
 
-def test_qwen_dual_ref_skip_counter_and_vl_h2d_repeat_identity(tmp_path: Path) -> None:
-    # 双参考图缓存命中时，skipped_ref_vae_encodes 须按参考图数量累加（加 2）。
+def test_qwen_dual_ref_skip_counter_and_cached_stage_tracking() -> None:
     adapter, model = build_adapter(), build_model()
     model._condition_config = {**CONFIG, "conditioning_images": 2}
     dual = small_sample(adapter, index=0, count=2)
     cache = ConditionCacheBinding(model, adapter, torch.device("cpu"), {})
-    cache.decide([cache.prepare(dual)])
-    model(dual).backward()
-    cache.end_micro()
-    cache.decide([cache.prepare(dual)])
-    model(dual).backward()
-    cache.end_micro()
+    tracker = ConditionTracker(rank=0, world_size=1)
+    adapter.bind_tracker(model, tracker)
+
+    for step in range(2):
+        tracker.begin_step(step, torch.device("cpu"))
+        tracker.begin_micro(0)
+        cache.decide([cache.prepare(dual)])
+        model(dual).backward()
+        cache.end_micro()
+        step_metrics = tracker.end_step(step, 0.001, 0.01)
+        assert "dit_forward_ms" in step_metrics["stage_timings_ms"]
+        if step == 0:
+            assert "prompt_encode_ms" in step_metrics["stage_timings_ms"]
+            assert "ref_vae_encode_ms" in step_metrics["stage_timings_ms"]
+            assert "target_vae_encode_ms" in step_metrics["stage_timings_ms"]
+        else:
+            assert "prompt_encode_ms" not in step_metrics["stage_timings_ms"]
+            assert "ref_vae_encode_ms" not in step_metrics["stage_timings_ms"]
+            assert "target_vae_encode_ms" not in step_metrics["stage_timings_ms"]
+
     stats = cache.stats()
     assert stats["skipped_prompt_encodes"] == 1
     assert stats["skipped_ref_vae_encodes"] == 2
     assert stats["skipped_target_vae_encodes"] == 1
+
+    tracker_stats = tracker.stats()
+    assert tracker_stats["encode_calls"] == {
+        "prompt_encode": 1,
+        "ref_vae_encode": 2,
+        "target_vae_encode": 1,
+    }
+    assert tracker_stats["feature_bytes_max"]["edit_latents_bytes"] > 0
+    adapter.bind_tracker(model, None)
     cache.close()
-
-    # 同一参考图搭配不同指令时，prompt_key 不同而 ref_vl_pixels_key 相同，重复视觉 H2D 须被识别。
-    track_dir = tmp_path / "vl_h2d"
-    track_cfg = {**CONFIG, "baseline_stats_dir": str(track_dir)}
-    row_a = {"prompt": "turn sky blue", "image": "input_0.png", "edit_image": ["input_1.png"]}
-    row_b = {"prompt": "add warm sunset", "image": "input_2.png", "edit_image": ["input_1.png"]}
-    sample_a = adapter.prepare_sample(row_a, FIXTURES, track_cfg)
-    sample_b = adapter.prepare_sample(row_b, FIXTURES, track_cfg)
-    assert sample_a["tracker_keys"]["prompt_key"] != sample_b["tracker_keys"]["prompt_key"]
-    assert sample_a["tracker_keys"]["ref_vl_pixels_key"] == sample_b["tracker_keys"]["ref_vl_pixels_key"]
-
-    tracker = ConditionTracker(
-        rank=0,
-        world_size=1,
-        micro_batches=2,
-        dataset_size=2,
-        output_dir=track_dir,
-        warmup_steps=0,
-        schema=QWEN_IMAGE_EDIT_TRACKER_SCHEMA,
-    )
-    model.tracker = tracker
-    tracker.begin_step(0, torch.device("cpu"))
-    for micro, sample in enumerate((sample_a, sample_b)):
-        tracker.begin_micro(micro, micro, {"_prepared": sample}, track_cfg, "full", 32, 32, is_padding=False)
-        model.encode_conditions(sample)
-    tracker.end_step(0, 0.001, 0.01)
-    summary = tracker.save_summary()
-    assert summary["transfer_stats"]["prompt_text_inputs"]["repeated_transfer_calls"] == 0
-    assert summary["transfer_stats"]["ref_vl_pixel_values"]["repeated_transfer_calls"] == 1
-    assert (
-        summary["transfer_stats"]["ref_vl_pixel_values"]["repeated_transfer_bytes"]
-        == sample_b["text_inputs"]["pixel_values"].nbytes
-    )

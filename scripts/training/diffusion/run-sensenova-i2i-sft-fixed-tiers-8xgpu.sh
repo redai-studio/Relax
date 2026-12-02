@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Invoke through scripts/entrypoint/ray-job.sh on an existing Ray cluster.
+# On a shared Ray cluster, set RELAX_SKIP_CLUSTER_CLEANUP=1 to skip cluster-wide job, Ray Serve, and PG cleanup.
 set -euo pipefail
 : "${MODEL_PATH:?Set MODEL_PATH to the worker-visible SenseNova model directory}"
 : "${DATA_ROOT:?Set DATA_ROOT to the image root on training workers}"
@@ -42,8 +43,11 @@ if [[ "$IMAGE_DP_TIER_RANK_ROTATION" == 1 && "$IMAGE_DP_TIER_MICRO_BALANCE" != 1
     echo "IMAGE_DP_TIER_RANK_ROTATION requires IMAGE_DP_TIER_MICRO_BALANCE=1" >&2
     exit 1
 fi
-BASELINE_STATS_DIR="${BASELINE_STATS_DIR:-}"
-BASELINE_WARMUP_STEPS="${BASELINE_WARMUP_STEPS:-5}"
+CONDITION_STAGE_METRICS="${CONDITION_STAGE_METRICS:-0}"
+case "$CONDITION_STAGE_METRICS" in
+    0|1) ;;
+    *) echo "CONDITION_STAGE_METRICS must be 0 or 1" >&2; exit 1 ;;
+esac
 CONDITION_CACHE_ENABLED="${CONDITION_CACHE_ENABLED:-0}"
 CONDITION_CACHE_MAX_ENTRIES="${CONDITION_CACHE_MAX_ENTRIES:-256}"
 CONDITION_CACHE_MAX_BYTES="${CONDITION_CACHE_MAX_BYTES:-1073741824}"
@@ -51,9 +55,8 @@ case "$CONDITION_CACHE_ENABLED" in
     0|1) ;;
     *) echo "CONDITION_CACHE_ENABLED must be 0 or 1" >&2; exit 1 ;;
 esac
-export CONDITION_CACHE_ENABLED CONDITION_CACHE_MAX_ENTRIES CONDITION_CACHE_MAX_BYTES
+export CONDITION_STAGE_METRICS CONDITION_CACHE_ENABLED CONDITION_CACHE_MAX_ENTRIES CONDITION_CACHE_MAX_BYTES
 export IMAGE_PREFETCH_DEPTH IMAGE_PREFETCH_WORKERS IMAGE_DP_TIER_MICRO_BALANCE IMAGE_DP_TIER_RANK_ROTATION
-export BASELINE_STATS_DIR BASELINE_WARMUP_STEPS
 if [[ "$MODE" == full ]]; then
     LORA_RANK=0
     LR="${LR:-1e-6}"
@@ -80,6 +83,7 @@ config = {
     "image_prefetch_workers": int(os.environ["IMAGE_PREFETCH_WORKERS"]),
     "fixed_pixels_tiers": tiers,
     "seed": int(sys.argv[9]),
+    "condition_stage_metrics": os.environ["CONDITION_STAGE_METRICS"] == "1",
     "condition_cache_enabled": os.environ["CONDITION_CACHE_ENABLED"] == "1",
     "condition_cache_max_entries": int(os.environ["CONDITION_CACHE_MAX_ENTRIES"]),
     "condition_cache_max_bytes": int(os.environ["CONDITION_CACHE_MAX_BYTES"]),
@@ -88,9 +92,6 @@ if os.environ["IMAGE_DP_TIER_MICRO_BALANCE"] == "1":
     config["dp_tier_micro_balance"] = True
 if os.environ["IMAGE_DP_TIER_RANK_ROTATION"] == "1":
     config["dp_tier_rank_rotation"] = True
-if os.environ.get("BASELINE_STATS_DIR", "").strip():
-    config["baseline_stats_dir"] = os.environ["BASELINE_STATS_DIR"].strip()
-    config["baseline_warmup_steps"] = int(os.environ.get("BASELINE_WARMUP_STEPS", "5"))
 print(json.dumps(config))
 PY
 )

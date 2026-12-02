@@ -17,8 +17,8 @@ class GenerativeSFTAdapter(Protocol):
     ``image_tier_policy``, ``cpu_only_prepare_sample`` and
     ``frozen_module_prefixes`` to override the legacy defaults, and may
     implement :class:`ConditionTrackerAdapter` or
-    :class:`ConditionCacheAdapter` to enable baseline tracking or condition
-    caching.
+    :class:`ConditionCacheAdapter` to enable condition stage metrics or
+    condition caching.
     """
 
     family: str
@@ -50,19 +50,17 @@ class GenerativeSFTAdapter(Protocol):
 
 @runtime_checkable
 class ConditionTrackerAdapter(Protocol):
-    """Adapter methods required to record online encoding baseline metrics.
+    """Adapter protocol required to collect in-memory stage and training
+    metrics.
 
-    With ``baseline_stats_dir`` configured, the SFT trainer rejects adapters
-    that do not implement this protocol.
+    With ``condition_stage_metrics`` enabled, the SFT trainer requires the
+    adapter to implement this protocol so the in-memory stage and training
+    metrics tracker can be attached to the model.
     """
 
     def bind_tracker(self, model: torch.nn.Module, tracker: Any | None) -> None:
-        """Attach the online encoding tracker to the model."""
-        ...
-
-    @staticmethod
-    def tracker_schema() -> Any:
-        """Return the model's encoding and transfer declarations."""
+        """Attach the in-memory condition tracker to ``model``; ``None``
+        detaches it."""
         ...
 
 

@@ -11,7 +11,7 @@ from transformers import Qwen2Tokenizer
 
 from relax.backends.fsdp.condition_cache import ConditionCacheBinding
 from relax.engine.sft.condition_cache import condition_key
-from relax.engine.sft.condition_tracker import ConditionTracker, summarize_baseline_dir
+from relax.engine.sft.condition_tracker import ConditionTracker
 from relax.models.sensenova.adapter import SenseNovaSFTAdapter, SenseNovaSFTModel, configure_attention
 from relax.models.sensenova.model import SenseNovaU1DiT
 from relax.models.sensenova.pipeline import SenseNovaU1ImagePipeline
@@ -150,7 +150,7 @@ def test_cache_preserves_loss_complete_gradients_updates_and_rng(model: SenseNov
         before_bind_rng = torch.get_rng_state().clone()
         cache = ConditionCacheBinding(current, SenseNovaSFTAdapter(), torch.device("cpu"), {}) if enabled else None
         assert torch.equal(before_bind_rng, torch.get_rng_state())
-        tracker = ConditionTracker(0, 1, 2, 2, Path(model._condition_model_path) / str(enabled), warmup_steps=0)
+        tracker = ConditionTracker(rank=0, world_size=1)
         current.pipe.tracker = current.pipe.dit.tracker = tracker
         parameters = [parameter for parameter in current.parameters() if parameter.requires_grad]
         optimizer = torch.optim.SGD(parameters, lr=0.01)
@@ -161,15 +161,7 @@ def test_cache_preserves_loss_complete_gradients_updates_and_rng(model: SenseNov
             loss_sum = torch.zeros(())
             before = [parameter.detach().clone() for parameter in parameters]
             for micro in range(2):
-                tracker.begin_micro(
-                    micro,
-                    0,
-                    {"prompt": data["prompt"], "image": "target", "edit_image": ["reference"]},
-                    model._condition_config,
-                    "lora",
-                    32,
-                    32,
-                )
+                tracker.begin_micro(micro)
                 if cache is not None:
                     state = cache.prepare(data)
                     cache.decide([state])
@@ -183,21 +175,18 @@ def test_cache_preserves_loss_complete_gradients_updates_and_rng(model: SenseNov
             optimizer.step()
             updates = [parameter.detach() - previous for parameter, previous in zip(parameters, before, strict=True)]
             history.append((loss_sum, gradients, updates, torch.get_rng_state().clone()))
-            if cache is not None:
-                tracker.condition_cache_stats = cache.stats()
             tracker.end_step(step, 0, 1)
-        summary = tracker.save_summary()
-        assert summary["encoding_stats"]["prefix_encode"]["calls"] == (1 if enabled else 6)
-        assert summary["encoding_stats"]["ref_vision_encode"]["calls"] == (1 if enabled else 6)
-        assert summary["encoding_stats"]["gen_vision_encode"]["calls"] == 6
-        assert summary["transfer_stats"]["prefix_input_ids"]["total_transfer_calls"] == (1 if enabled else 6)
+        summary = tracker.stats()
+        assert summary["encode_calls"]["prefix_encode"] == (1 if enabled else 6)
+        assert summary["encode_calls"]["ref_vision_encode"] == (1 if enabled else 6)
+        assert summary["encode_calls"]["gen_vision_encode"] == 6
+        assert summary["transfer_calls"]["prefix_input_ids"] == (1 if enabled else 6)
         if cache is not None:
-            assert cache.stats()["effective_reuses"] == 5
+            cache_stats = cache.stats()
+            assert cache_stats["effective_reuses"] == 5
+            assert cache_stats["local_hits"] == 5
             assert cache.generations["prefix_kv"] == 0
-            assert cache.stats()["charged_bytes"] <= cache.cache.max_bytes
-            aggregate = summarize_baseline_dir(tracker.output_dir)
-            assert aggregate["condition_cache"]["0"]["effective_reuses"] == 5
-            assert aggregate["condition_cache"]["0"]["local_hits"] == 5
+            assert cache_stats["charged_bytes"] <= cache.cache.max_bytes
             cache.close()
         results.append(history)
     for online, cached in zip(*results, strict=True):

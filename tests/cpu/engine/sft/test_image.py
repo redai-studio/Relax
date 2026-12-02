@@ -87,6 +87,7 @@ def test_head_validation_and_sizing_need_no_worker_mount():
     assert args.num_rollout == 6
     assert args.num_rollout_per_epoch == 3
     assert args.i2i_sft_config["max_pixels"] == 1024**2
+    assert args.i2i_sft_config["condition_stage_metrics"] is False
     assert args.i2i_sft_config["condition_cache_enabled"] is False
     assert args.i2i_sft_config["condition_cache_max_entries"] == 256
     assert args.i2i_sft_config["condition_cache_max_bytes"] == 1073741824
@@ -95,6 +96,8 @@ def test_head_validation_and_sizing_need_no_worker_mount():
 @pytest.mark.parametrize(
     "field,value",
     [
+        ("condition_stage_metrics", 1),
+        ("condition_stage_metrics", "true"),
         ("condition_cache_enabled", 1),
         ("condition_cache_enabled", "true"),
         ("condition_cache_max_entries", True),

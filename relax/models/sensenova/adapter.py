@@ -208,13 +208,6 @@ class SenseNovaSFTAdapter:
             errors.append("prefix_gradient_checkpointing must be boolean")
         return errors
 
-    @staticmethod
-    def tracker_schema() -> Any:
-        """Return the condition tracker schema for SenseNova SFT."""
-        from relax.engine.sft.condition_tracker import SENSENOVA_TRACKER_SCHEMA
-
-        return SENSENOVA_TRACKER_SCHEMA
-
     def bind_tracker(self, model: SenseNovaSFTModel, tracker: Any | None) -> None:
         """Attach or clear the condition tracker on the SenseNova pipeline."""
         model.pipe.tracker = tracker

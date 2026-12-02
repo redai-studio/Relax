@@ -72,21 +72,23 @@ METADATA_PATH=/shared/data/train.json \
 DATASET_SIZE=64 \
 SAVE_DIR=/shared/runs/i2i-cache \
 MODE=lora CONDITIONING_IMAGES=1 STEPS=24 \
+RAY_NO_WAIT=1 RELAX_SKIP_CLUSTER_CLEANUP=1 \
 CONDITION_CACHE_ENABLED=1 CONDITION_CACHE_MAX_BYTES=8589934592 \
 bash scripts/entrypoint/ray-job.sh scripts/training/diffusion/run-sensenova-i2i-sft-fixed-tiers-8xgpu.sh
 ```
 
-默认 8 卡、全局 batch 为 8 时，64 个样本每个 epoch 训练 8 步，24 步共训练 3 个 epoch，
-样本从第 2 个 epoch 开始重复出现。未设置 `FIXED_PIXELS_TIERS` 时，该脚本与上面的脚本一样按
-`MAX_PIXELS` 缩放图片。脚本把这些设置写入 `--i2i-sft-config`，Qwen-Image-Edit 及其他启动方式可以直接在 `--i2i-sft-config` 中设置相同的键：
+在共享 Ray 集群上提交任务时，设置 `RELAX_SKIP_CLUSTER_CLEANUP=1` 可跳过 `ray-job.sh`
+默认执行的集群级训练任务、Ray Serve 与 placement group 清理。默认 8 卡、全局 batch 为 8 时，
+64 个样本每个 epoch 训练 8 步，24 步共训练 3 个 epoch，样本从第 2 个 epoch 开始重复出现。
+未设置 `FIXED_PIXELS_TIERS` 时，该脚本与上面的脚本一样按 `MAX_PIXELS` 缩放图片。
+脚本把这些设置写入 `--i2i-sft-config`，Qwen-Image-Edit 及其他启动方式可以直接在 `--i2i-sft-config` 中设置相同的键：
 
 | 环境变量 | `i2i_sft_config` 键 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `CONDITION_CACHE_ENABLED` | `condition_cache_enabled` | `0`（`false`） | 设为 `1` 开启缓存 |
 | `CONDITION_CACHE_MAX_ENTRIES` | `condition_cache_max_entries` | `256` | 每个 rank 最多缓存的条件数量 |
 | `CONDITION_CACHE_MAX_BYTES` | `condition_cache_max_bytes` | `1073741824`（1 GiB） | 每个 rank 缓存 Tensor 存储的字节上限 |
-| `BASELINE_STATS_DIR` | `baseline_stats_dir` | 未设置 | 保存各 rank 编码统计的新目录 |
-| `BASELINE_WARMUP_STEPS` | `baseline_warmup_steps` | `5` | 计时汇总时排除的开头步数 |
+| `CONDITION_STAGE_METRICS` | `condition_stage_metrics` | `0`（`false`） | 设为 `1` 开启每步阶段耗时与特征大小统计 |
 
 两个上限分别作用于每个 rank，缓存的 Tensor 与训练共用 GPU 显存，每个条目按其持有的独立 Tensor
 存储字节计费。新条件会超出任一上限时，最久未使用的条目先被淘汰；单个条件就超过
@@ -101,31 +103,26 @@ processor 配置及实际输入摘要、dtype 和 attention 实现，因此只�
 加载 checkpoint 会清空缓存并推进编码器代数。缓存内容不写入 checkpoint，恢复训练后缓存从空开始；
 恢复时可以修改缓存与统计设置。
 
-训练结束时，每个 rank 输出一行以 `i2i condition cache rank=<rank> stats=` 开头的日志。
-`effective_reuses` 是复用的 micro-batch 数，`local_hits` 是本 rank 命中的查询数，
-`group_forced_online` 是本 rank 命中、但因其他 rank 未命中而在线编码的次数。
+启用缓存后，训练每步自动上报 `condition_cache/*` 指标，包括本地命中率
+`condition_cache/local_hit_rate`、全组有效复用率 `condition_cache/effective_reuse_rate`、
+未命中回源次数 `condition_cache/online_fallbacks`、因其他 rank 未命中而在线编码的次数
+`condition_cache/group_forced_online`、计费显存 `condition_cache/charged_bytes`、
+峰值计费显存 `condition_cache/peak_charged_bytes` 与淘汰次数 `condition_cache/evictions`。
+训练结束时，每个 rank 输出一行以 `i2i condition cache rank=<rank> stats=` 开头的汇总日志。
 `evictions` 较多且 `peak_charged_bytes` 接近上限时，可以增大 `CONDITION_CACHE_MAX_BYTES`。
 
-估算预算时，关闭缓存运行一个短任务，并将 `BASELINE_STATS_DIR` 设为所有 worker 共享且不包含既有
-`rank_*_steps.jsonl`、`rank_*_summary.json` 或 `baseline_summary.json` 的新目录（若目录中已存在
-基准产物，训练会拒绝启动以保留已有结果）。每个 rank 在其中写入 `rank_<rank>_steps.jsonl` 和
-`rank_<rank>_summary.json`，任务结束后合并：
-
-```bash
-python -m relax.engine.sft.condition_tracker /shared/runs/i2i-baseline
-```
-
-命令按文件记录的 `tracker_schema` 生成 `baseline_summary.json`，并校验各 rank 与步骤完整性以及
-同一运行标识。需要汇总中断任务的部分日志时可加 `--allow-incomplete`，在该显式部分模式下会保留步骤日志
-截断尾行之前的全部完整步骤记录。其中 `feature_tensor_bytes`
-给出单个样本缓存特征的大小（SenseNova 为 `past_key_values_bytes` 与 `indexes_image_bytes`；
-Qwen-Image-Edit 为 `prompt_embeds_bytes`、`edit_latents_bytes` 与 `target_latents_bytes`），
-`stage_timings_ms.<stage>.share_pct` 表示缓存可以跳过单步训练中多少比例的时间（SenseNova 为
-`ref_vision_encode_ms` 与 `prefix_encode_ms`；Qwen-Image-Edit 为 `prompt_encode_ms`、
-`ref_vae_encode_ms` 与 `target_vae_encode_ms`），开启缓存时的局部命中率与全 rank 有效复用率位于
-`condition_cache` 与 `condition_cache_summary`。SenseNova 的基线重复 H2D 键基于文件路径与分辨率配置，
-仅识别同路径重复（实际缓存仍按解码后的像素摘要校验）。统计使用 CUDA event 计时并在每步结束时等待事件完成，
-常规训练不要设置 `BASELINE_STATS_DIR`。
+需要评估条件编码耗时占比与单样本特征大小以设定预算时，可以开启 `CONDITION_STAGE_METRICS=1`
+（即 `condition_stage_metrics: true`），训练每步上报 `perf/stage/*` 阶段耗时（SenseNova
+包含 `ref_vision_encode_ms` 与 `prefix_encode_ms`；Qwen-Image-Edit 包含
+`prompt_encode_ms`、`ref_vae_encode_ms` 与 `target_vae_encode_ms`）、条件编码次数
+`perf/condition_encode_calls`、H2D 搬运字节数 `perf/condition_transfer_bytes`，以及单步
+GPU 与主机峰值内存 `perf/step_peak_allocated_bytes`、`perf/step_peak_reserved_bytes`、
+`perf/cpu_peak_rss_bytes`。训练结束时，每个 rank 输出一行以
+`i2i condition stage tracker rank=<rank> stats=` 开头的汇总日志，其中
+`feature_bytes_max` 记录单样本特征张量的峰值字节数（SenseNova 为 `past_key_values_bytes`
+与 `indexes_image_bytes`；Qwen-Image-Edit 为 `prompt_embeds_bytes`、`edit_latents_bytes`
+与 `target_latents_bytes`）。由于阶段计时会同步每步的 CUDA events，常规训练保持
+`CONDITION_STAGE_METRICS=0`。
 
 ### RL 未来接入方式
 
