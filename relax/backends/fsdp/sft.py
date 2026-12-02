@@ -170,6 +170,7 @@ class FSDPSFTTrainer:
         self.prefetch = None
         self.tracker = None
         self.condition_cache = None
+        self._prev_cache_counters = (0, 0, 0, 0, 0, 0)
         depth = config.get("image_prefetch_depth", 0)
         workers = config.get("image_prefetch_workers", 2)
         if type(depth) is not int or depth < 0 or type(workers) is not int or workers <= 0:
@@ -311,8 +312,7 @@ class FSDPSFTTrainer:
             self.close(suppress_errors=True)
             raise
 
-    def close(self, *, suppress_errors: bool = False, aborted: bool = False) -> None:
-        del aborted
+    def close(self, *, suppress_errors: bool = False) -> None:
         try:
             if self.prefetch:
                 try:
@@ -341,9 +341,16 @@ class FSDPSFTTrainer:
                 cache = getattr(self, "condition_cache", None)
                 if cache is not None:
                     try:
-                        logger.info("i2i condition cache rank=%s stats=%s", self.rank, cache.stats())
+                        try:
+                            logger.info("i2i condition cache rank=%s stats=%s", self.rank, cache.stats())
+                        finally:
+                            cache.close()
+                    except Exception as exc:
+                        if not suppress_errors:
+                            raise
+                        logger.warning("Image SFT condition cache close skipped: %s", exc)
                     finally:
-                        cache.close()
+                        self.condition_cache = None
 
     def _train_step(self, step: int) -> None:
         from relax.backends.fsdp.actor import _collect_weight_sync_errors
@@ -410,6 +417,8 @@ class FSDPSFTTrainer:
                 data = loss = scaled_loss = None
                 if cache is not None:
                     cache.end_micro()
+                if tracker is not None:
+                    tracker.end_micro()
         if tracker is not None:
             with tracker.gpu_stage("optimizer_ms"):
                 norm = clip_sharded_gradients(self.parameters, self.args.clip_grad, self.group)
@@ -448,14 +457,17 @@ class FSDPSFTTrainer:
         cache_metrics: dict[str, Any] = {}
         if self.condition_cache is not None:
             cache_stats = self.condition_cache.stats()
-            cache_sum_vals = [
+            prev_counters = getattr(self, "_prev_cache_counters", (0, 0, 0, 0, 0, 0))
+            cur_counters = (
                 int(cache_stats["lookups"]),
                 int(cache_stats["local_hits"]),
                 int(cache_stats["requests"]),
                 int(cache_stats["effective_reuses"]),
                 int(cache_stats["group_forced_online"]),
                 int(cache_stats["evictions"]),
-            ]
+            )
+            cache_sum_vals = [cur - prev for cur, prev in zip(cur_counters, prev_counters, strict=True)]
+            self._prev_cache_counters = cur_counters
             cache_max_vals = [
                 int(cache_stats["entries"]),
                 int(cache_stats["charged_bytes"]),
@@ -492,9 +504,10 @@ class FSDPSFTTrainer:
                 int(step_stage["cpu_peak_rss_bytes"]),
             ]
             tracker_sum_vals = [
-                sum(step_stage["encode_calls"].values()),
-                sum(step_stage["transfer_bytes"].values()),
+                int(step_stage["condition_encode_calls"]),
+                int(step_stage["condition_transfer_bytes"]),
             ]
+            stage_timings_ms = dict(step_stage["stage_timings_ms"])
             if self.world > 1:
                 tracker_max_tensor = torch.tensor(tracker_max_vals, device=self.actor.device, dtype=torch.int64)
                 tracker_sum_tensor = torch.tensor(tracker_sum_vals, device=self.actor.device, dtype=torch.int64)
@@ -502,6 +515,13 @@ class FSDPSFTTrainer:
                 dist.all_reduce(tracker_sum_tensor, op=dist.ReduceOp.SUM, group=self.group)
                 tracker_max_vals = tracker_max_tensor.cpu().tolist()
                 tracker_sum_vals = tracker_sum_tensor.cpu().tolist()
+                gathered_timings: list[dict[str, float]] = [{} for _ in range(self.world)]
+                dist.all_gather_object(gathered_timings, stage_timings_ms, group=get_gloo_group())
+                all_stages = sorted({stage for item in gathered_timings for stage in item})
+                stage_timings_ms = {
+                    stage: max(float(item.get(stage, 0.0)) for item in gathered_timings) for stage in all_stages
+                }
+            stage_timings_ms["data_wait_ms"] = max_data_wait_ns / 1e6
             step_peak_alloc, step_peak_reserved, cpu_peak_rss = tracker_max_vals
             total_encode_calls, total_transfer_bytes = tracker_sum_vals
             stage_metrics = {
@@ -510,7 +530,7 @@ class FSDPSFTTrainer:
                 "perf/cpu_peak_rss_bytes": cpu_peak_rss,
                 "perf/condition_encode_calls": total_encode_calls,
                 "perf/condition_transfer_bytes": total_transfer_bytes,
-                **{f"perf/stage/{stage}": ms for stage, ms in step_stage["stage_timings_ms"].items()},
+                **{f"perf/stage/{stage}": ms for stage, ms in stage_timings_ms.items()},
             }
         if self.rank == 0:
             values = {

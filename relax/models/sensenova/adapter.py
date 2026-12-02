@@ -129,6 +129,9 @@ class SenseNovaSFTModel(torch.nn.Module):
     def forward(self, data: dict[str, Any]) -> torch.Tensor:
         from .pipeline import SenseNovaU1ImageUnit_EditImageEmbedder, SenseNovaU1ImageUnit_PromptEmbedder
 
+        tracker = getattr(self.pipe, "tracker", None)
+        if tracker is not None and "sample_preprocess_ms" in data:
+            tracker.add_host_time("sample_preprocess_ms", data["sample_preprocess_ms"])
         image = data["image"]
         shared = {
             "input_image": image,
@@ -387,8 +390,10 @@ class SenseNovaSFTAdapter:
     ) -> dict[str, Any]:
         from relax.engine.sft.image import image_tier_budget
 
+        need_tracker = bool(config.get("condition_stage_metrics", False))
+        started = time.perf_counter() if need_tracker else 0.0
         budget = image_tier_budget(config, index)
-        return {
+        payload: dict[str, Any] = {
             "prompt": row["prompt"],
             "fixed_pixels_budget": budget,
             "image": self.load_image(root / row["image"], config["max_pixels"], fixed_pixels=budget),
@@ -396,6 +401,9 @@ class SenseNovaSFTAdapter:
                 self.load_image(root / path, config["max_pixels"], fixed_pixels=budget) for path in row["edit_image"]
             ],
         }
+        if need_tracker:
+            payload["sample_preprocess_ms"] = (time.perf_counter() - started) * 1000
+        return payload
 
     @staticmethod
     def export_checkpoint(checkpoint_dir: Path, output: Path, contract: dict[str, Any]) -> None:

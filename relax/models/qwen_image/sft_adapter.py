@@ -192,9 +192,9 @@ class QwenImageEditSFTModel(torch.nn.Module):
         if tracker is not None:
             tracker.record_encode("prompt_encode", 1, {"prompt_embeds_bytes": prompt_embeds.nbytes})
         edit_latents = []
-        for index, pixels in enumerate(data["edit_pixels"]):
+        for pixels in data["edit_pixels"]:
             if tracker is not None:
-                tracker.record_transfer("ref_vae_pixels", pixels, image_index=index)
+                tracker.record_transfer("ref_vae_pixels", pixels)
             with tracker.gpu_stage("ref_vae_encode_ms") if tracker is not None else nullcontext():
                 latent = pack_latents(self.encode_vae(pixels.to(device=self.device, dtype=self.torch_dtype)))
             edit_latents.append(latent)
@@ -459,8 +459,7 @@ class QwenImageEditSFTAdapter:
             "edit_shapes": tuple((1, x.height // 16, x.width // 16) for x in vae_images),
         }
         if need_cache:
-            tensor_digests = {name: _tensor_digest_info(text_inputs[name]) for name in TEXT_INPUT_FIELDS}
-            payload["text_inputs_digest"] = _digest_json(tensor_digests)
+            payload["text_inputs_digest"] = _digest_text_inputs(text_inputs)
             payload["digests"] = {
                 "target": image_digest(image),
                 "vae": [image_digest(x) for x in vae_images],

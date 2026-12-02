@@ -320,7 +320,7 @@ class SenseNovaU1ImageUnit_EditImageEmbedder(PipelineUnit):
         max_pixels = min(2048 * 2048, (4096 * 4096) // len(edit_image))
         pixel_values, grid_hw = [], []
         with tracker.host_stage("ref_image_preprocess_ms") if tracker is not None else nullcontext():
-            for image_index, image in enumerate(edit_image):
+            for image in edit_image:
                 cur_pixel_values, cur_grid_hw = load_image_native(
                     image,
                     pipe.dit.patch_size,
@@ -332,8 +332,8 @@ class SenseNovaU1ImageUnit_EditImageEmbedder(PipelineUnit):
                 cur_pixel_values = cur_pixel_values.to(device=pipe.device, dtype=pipe.torch_dtype)
                 cur_grid_hw = cur_grid_hw.to(pipe.device)
                 if tracker is not None:
-                    tracker.record_transfer("ref_pixel_values", cur_pixel_values, image_index=image_index)
-                    tracker.record_transfer("ref_grid_hw", cur_grid_hw, image_index=image_index)
+                    tracker.record_transfer("ref_pixel_values", cur_pixel_values)
+                    tracker.record_transfer("ref_grid_hw", cur_grid_hw)
                 pixel_values.append(cur_pixel_values)
                 grid_hw.append(cur_grid_hw)
         return {"edit_pixel_values": torch.cat(pixel_values), "edit_grid_hw": torch.cat(grid_hw)}
@@ -525,7 +525,7 @@ class SenseNovaU1ImageUnit_InputImageEmbedder(PipelineUnit):
         with tracker.host_stage("target_image_preprocess_ms") if tracker is not None else nullcontext():
             input_latents = pipe.preprocess_image(input_image).to(device=pipe.device, dtype=pipe.torch_dtype)
             if tracker is not None:
-                tracker.record_transfer("target_input_latents", input_latents)
+                tracker.record_transfer("target_input_latents", input_latents, eligible=False)
         return {"latents": noise, "input_latents": input_latents}
 
 

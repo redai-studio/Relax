@@ -97,8 +97,10 @@ class ConditionTracker:
         self.stage_timings_total_ms: dict[str, float] = {}
         self.encode_calls: dict[str, int] = {}
         self.encode_items: dict[str, int] = {}
+        self.condition_encode_calls = 0
         self.transfer_calls: dict[str, int] = {}
         self.transfer_bytes: dict[str, int] = {}
+        self.condition_transfer_bytes = 0
         self.feature_bytes_max: dict[str, int] = {}
         self.last_step_metrics: dict[str, Any] = {}
 
@@ -110,8 +112,10 @@ class ConditionTracker:
         self._step_stage_timings_ms: dict[str, float] = {}
         self._step_encode_calls: dict[str, int] = {}
         self._step_encode_items: dict[str, int] = {}
+        self._step_condition_encode_calls = 0
         self._step_transfer_calls: dict[str, int] = {}
         self._step_transfer_bytes: dict[str, int] = {}
+        self._step_condition_transfer_bytes = 0
         self._step_feature_bytes: dict[str, int] = {}
         self._micro_feature_bytes: dict[tuple[int, str], int] = {}
         self._step_peak_allocated: int | None = None
@@ -137,8 +141,10 @@ class ConditionTracker:
         self._step_stage_timings_ms.clear()
         self._step_encode_calls.clear()
         self._step_encode_items.clear()
+        self._step_condition_encode_calls = 0
         self._step_transfer_calls.clear()
         self._step_transfer_bytes.clear()
+        self._step_condition_transfer_bytes = 0
         self._step_feature_bytes.clear()
         self._micro_feature_bytes.clear()
         self._step_peak_allocated = None
@@ -150,6 +156,10 @@ class ConditionTracker:
         if type(micro) is bool or micro < 0:
             raise ValueError("Micro-batch index must be a nonnegative integer")
         self._current_micro = int(micro)
+
+    def end_micro(self) -> None:
+        """Clear the active micro-batch index before step-level stages."""
+        self._current_micro = None
 
     def add_host_time(self, stage: str, ms: float) -> None:
         """Add pre-measured host elapsed milliseconds to ``stage``."""
@@ -205,30 +215,40 @@ class ConditionTracker:
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 self._step_stage_timings_ms[name] = self._step_stage_timings_ms.get(name, 0.0) + elapsed_ms
 
-    def record_transfer(self, kind: str, payload: Any, image_index: int | None = None) -> None:
+    def record_transfer(self, kind: str, payload: Any, *, eligible: bool = True) -> None:
         """Record a host-to-device transfer count and logical tensor bytes."""
-        del image_index
+        if type(eligible) is not bool:
+            raise TypeError("eligible must be a boolean")
         nbytes = _payload_tensor_bytes(payload)
         self._step_transfer_calls[kind] = self._step_transfer_calls.get(kind, 0) + 1
         self._step_transfer_bytes[kind] = self._step_transfer_bytes.get(kind, 0) + nbytes
         self.transfer_calls[kind] = self.transfer_calls.get(kind, 0) + 1
         self.transfer_bytes[kind] = self.transfer_bytes.get(kind, 0) + nbytes
+        if eligible:
+            self._step_condition_transfer_bytes += nbytes
+            self.condition_transfer_bytes += nbytes
 
     def record_encode(
         self,
         kind: str,
         items: int = 1,
         feature_bytes: Mapping[str, int] | None = None,
-        **_: Any,
+        *,
+        eligible: bool = True,
     ) -> None:
         """Record one encoder invocation and its emitted feature byte sizes."""
         if type(items) is bool or int(items) < 0:
             raise ValueError("Encode item count must be a nonnegative integer")
+        if type(eligible) is not bool:
+            raise TypeError("eligible must be a boolean")
         count = int(items)
         self._step_encode_calls[kind] = self._step_encode_calls.get(kind, 0) + 1
         self._step_encode_items[kind] = self._step_encode_items.get(kind, 0) + count
         self.encode_calls[kind] = self.encode_calls.get(kind, 0) + 1
         self.encode_items[kind] = self.encode_items.get(kind, 0) + count
+        if eligible:
+            self._step_condition_encode_calls += 1
+            self.condition_encode_calls += 1
         if feature_bytes is None:
             return
         for field, raw_bytes in feature_bytes.items():
@@ -302,8 +322,10 @@ class ConditionTracker:
             "stage_timings_ms": stage_timings,
             "encode_calls": dict(self._step_encode_calls),
             "encode_items": dict(self._step_encode_items),
+            "condition_encode_calls": self._step_condition_encode_calls,
             "transfer_calls": dict(self._step_transfer_calls),
             "transfer_bytes": dict(self._step_transfer_bytes),
+            "condition_transfer_bytes": self._step_condition_transfer_bytes,
             "feature_bytes": dict(self._step_feature_bytes),
             "step_peak_allocated_bytes": int(self._step_peak_allocated or 0),
             "step_peak_reserved_bytes": int(self._step_peak_reserved or 0),
@@ -326,8 +348,10 @@ class ConditionTracker:
             "stage_timings_total_ms": dict(self.stage_timings_total_ms),
             "encode_calls": dict(self.encode_calls),
             "encode_items": dict(self.encode_items),
+            "condition_encode_calls": self.condition_encode_calls,
             "transfer_calls": dict(self.transfer_calls),
             "transfer_bytes": dict(self.transfer_bytes),
+            "condition_transfer_bytes": self.condition_transfer_bytes,
             "feature_bytes_max": dict(self.feature_bytes_max),
             "peak_allocated_bytes": self.max_allocated,
             "peak_reserved_bytes": self.max_reserved,

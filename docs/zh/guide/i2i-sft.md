@@ -103,13 +103,14 @@ processor 配置及实际输入摘要、dtype 和 attention 实现，因此只�
 加载 checkpoint 会清空缓存并推进编码器代数。缓存内容不写入 checkpoint，恢复训练后缓存从空开始；
 恢复时可以修改缓存与统计设置。
 
-启用缓存后，训练每步自动上报 `condition_cache/*` 指标，包括本地命中率
-`condition_cache/local_hit_rate`、全组有效复用率 `condition_cache/effective_reuse_rate`、
-未命中回源次数 `condition_cache/online_fallbacks`、因其他 rank 未命中而在线编码的次数
-`condition_cache/group_forced_online`、计费显存 `condition_cache/charged_bytes`、
-峰值计费显存 `condition_cache/peak_charged_bytes` 与淘汰次数 `condition_cache/evictions`。
-训练结束时，每个 rank 输出一行以 `i2i condition cache rank=<rank> stats=` 开头的汇总日志。
-`evictions` 较多且 `peak_charged_bytes` 接近上限时，可以增大 `CONDITION_CACHE_MAX_BYTES`。
+启用缓存后，训练每步自动上报单步 `condition_cache/*` 指标，包括当步本地命中率
+`condition_cache/local_hit_rate`、当步全组有效复用率 `condition_cache/effective_reuse_rate`、
+当步未命中回源次数 `condition_cache/online_fallbacks`、当步因其他 rank 未命中而在线编码的次数
+`condition_cache/group_forced_online`、当步淘汰次数 `condition_cache/evictions`，以及当前
+条目数 `condition_cache/entries`、计费显存 `condition_cache/charged_bytes` 与历史峰值计费显存
+`condition_cache/peak_charged_bytes`。训练结束时，每个 rank 输出一行以
+`i2i condition cache rank=<rank> stats=` 开头的全程汇总日志。`evictions` 较多且
+`peak_charged_bytes` 接近上限时，可以增大 `CONDITION_CACHE_MAX_BYTES`。
 
 需要评估条件编码耗时占比与单样本特征大小以设定预算时，可以开启 `CONDITION_STAGE_METRICS=1`
 （即 `condition_stage_metrics: true`），训练每步上报 `perf/stage/*` 阶段耗时（SenseNova

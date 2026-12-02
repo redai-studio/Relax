@@ -143,12 +143,14 @@ Cached features are not written to checkpoints, the cache starts empty after
 resume, and the cache and statistics settings can change between the original
 run and a resumed run.
 
-When caching is enabled, training reports `condition_cache/*` metrics at every
-step, including `condition_cache/local_hit_rate`,
-`condition_cache/effective_reuse_rate`, `condition_cache/online_fallbacks`,
-`condition_cache/group_forced_online`, `condition_cache/charged_bytes`,
-`condition_cache/peak_charged_bytes`, and `condition_cache/evictions`. At the
-end of training, each rank also logs a summary line starting with
+When caching is enabled, training reports per-step `condition_cache/*` metrics
+at every step, including single-step rates and counts
+(`condition_cache/local_hit_rate`, `condition_cache/effective_reuse_rate`,
+`condition_cache/online_fallbacks`, `condition_cache/group_forced_online`, and
+`condition_cache/evictions`) together with current capacity watermarks
+(`condition_cache/entries`, `condition_cache/charged_bytes`, and
+`condition_cache/peak_charged_bytes`). At the end of training, each rank also
+logs a lifetime summary line starting with
 `i2i condition cache rank=<rank> stats=`. A large `evictions` count together
 with a `peak_charged_bytes` near the limit suggests increasing
 `CONDITION_CACHE_MAX_BYTES`.

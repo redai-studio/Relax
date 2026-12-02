@@ -450,9 +450,16 @@ def test_legacy_custom_adapter_compatibility() -> None:
         FSDPTrainRayActor._assert_trainable_boundary(actor)
 
 
-def test_qwen_tracker_stages_encodes_and_transfers() -> None:
+def test_qwen_tracker_stages_encodes_and_transfers(monkeypatch: pytest.MonkeyPatch) -> None:
     adapter, model = build_adapter(), build_model()
-    data = small_sample(adapter, count=2)
+    monkeypatch.setattr(qwen_sft_module, "resize_condition", lambda img, _area: img.resize((32, 32)))
+    row = {"prompt": "change 0", "image": "input_0.png", "edit_image": ["input_0.png", "input_1.png"]}
+    data = adapter.prepare_sample(
+        row,
+        FIXTURES,
+        {**CONFIG, "conditioning_images": 2, "max_pixels": 1024, "condition_stage_metrics": True},
+    )
+    assert "sample_preprocess_ms" in data and data["sample_preprocess_ms"] >= 0.0
     expected = model.encode_conditions(data)
     tracker = ConditionTracker(rank=0, world_size=2)
     adapter.bind_tracker(model, tracker)
@@ -462,6 +469,7 @@ def test_qwen_tracker_stages_encodes_and_transfers() -> None:
         tracker.begin_micro(0)
         loss = model(data)
         assert torch.isfinite(loss)
+        tracker.end_micro()
         tracker.end_step(step, 0.001, 0.01)
 
     result = tracker.stats()
