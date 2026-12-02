@@ -8,12 +8,12 @@ import asyncio
 import pickle
 from collections import deque
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from examples.claude_code_harbor.advantage import advantage_func, score_centering_advantage
-from relax.agentic.pipeline import SampleExport, SessionExport
+from relax.agentic.pipeline import GroupExport, SampleExport, SessionExport
 from relax.agentic.pipeline.prepare import PrepareDomain
 from relax.agentic.pipeline.reward import RewardDomain
 from relax.agentic.pipeline.runtime import RuntimeDomain, _SessionShardBinding
@@ -51,6 +51,71 @@ def test_sc_centers_logical_sessions_without_std_normalization():
 
 
 @pytest.mark.asyncio
+async def test_sc_and_dynamic_filter_group_metrics_reset_between_reports():
+    args = _runtime_args(
+        agentic_custom_advantage_path="examples.claude_code_harbor.advantage.score_centering_advantage"
+    )
+    reward = RewardDomain(args, "train", group_filter=lambda samples: samples[0].metadata["keep"])
+
+    def group(group_id: str, rewards: list[float], *, keep: bool) -> GroupExport:
+        return GroupExport(
+            group_id=group_id,
+            sessions=tuple(
+                SessionExport(
+                    exports=tuple(
+                        SampleExport(
+                            name=name,
+                            sample=Sample(
+                                index=member,
+                                session_id=f"{group_id}/{member}",
+                                metadata={**metadata, "keep": keep},
+                            ),
+                        )
+                        for name, metadata in exports.items()
+                    )
+                )
+                for member, exports in enumerate(_metadata(rewards))
+            ),
+        )
+
+    sc_rejected = group("sc-rejected", [0.0] * 8, keep=True)
+    assert not await reward.apply_custom_advantage(sc_rejected)
+
+    dynamic_rejected = group("dynamic-rejected", [1.0] + [0.0] * 7, keep=False)
+    assert await reward.apply_custom_advantage(dynamic_rejected)
+    assert reward.finalize_group(dynamic_rejected) is None
+
+    accepted = group("accepted", [1.0] + [0.0] * 7, keep=True)
+    assert await reward.apply_custom_advantage(accepted)
+    assert reward.finalize_group(accepted) is accepted
+
+    metrics = reward.collect_metrics()
+    expected_counts = {
+        "rollout/groups_total": 3,
+        "rollout/groups_accepted": 1,
+        "rollout/groups_filtered": 2,
+        "rollout/groups_filtered_custom_advantage": 1,
+        "rollout/groups_filtered_dynamic": 1,
+    }
+    assert {key: metrics[key] for key in expected_counts} == expected_counts
+    assert metrics["rollout/groups_filter_ratio"] == pytest.approx(2 / 3)
+    # Legacy boolean filters have no reason string, but must still be counted.
+    assert not any(key.startswith("rollout/dynamic_filter/drop_") for key in metrics)
+
+    empty = reward.collect_metrics()
+    assert {key: empty[key] for key in expected_counts} == dict.fromkeys(expected_counts, 0)
+    assert empty["rollout/groups_filter_ratio"] == 0.0
+
+    next_group = group("next-window", [1.0] + [0.0] * 7, keep=True)
+    assert await reward.apply_custom_advantage(next_group)
+    assert reward.finalize_group(next_group) is next_group
+    next_metrics = reward.collect_metrics()
+    assert next_metrics["rollout/groups_total"] == next_metrics["rollout/groups_accepted"] == 1
+    assert next_metrics["rollout/groups_filtered"] == 0
+    assert next_metrics["rollout/groups_filter_ratio"] == 0.0
+
+
+@pytest.mark.asyncio
 async def test_sc_rejection_replenishes_512_logical_sessions(monkeypatch):
     values = vars(_runtime_args())
     values.update(vars(_conversion_args()))
@@ -72,6 +137,11 @@ async def test_sc_rejection_replenishes_512_logical_sessions(monkeypatch):
         reward_key=None,
     )
     args = SimpleNamespace(**values)
+    # Actor context and metrics I/O must not depend on other tests' import stubs.
+    manager = SimpleNamespace(training_weight_updating=False)
+    rollout_log = Mock()
+    monkeypatch.setattr("relax.agentic.rollout.get_local_rollout_manager", lambda: manager)
+    monkeypatch.setattr("relax.agentic.rollout._log_rollout_data", rollout_log)
     # The external data source contains the observed 6 all-one / 19 all-zero
     # groups, followed by 64 mixed groups. Only production Prepare pulls from it.
     pending = deque(
@@ -159,6 +229,15 @@ async def test_sc_rejection_replenishes_512_logical_sessions(monkeypatch):
     try:
         output = await asyncio.wait_for(pipeline.run_step(0), timeout=20)
         assert len(output.samples) == 64
+        assert output.metrics["rollout/groups_total"] == 89
+        assert output.metrics["rollout/groups_accepted"] == 64
+        assert output.metrics["rollout/groups_filtered"] == 25
+        assert output.metrics["rollout/groups_filtered_custom_advantage"] == 25
+        assert output.metrics["rollout/groups_filtered_dynamic"] == 0
+        assert output.metrics["rollout/groups_filter_ratio"] == pytest.approx(25 / 89)
+        assert output.metrics["rollout/groups_delivered"] == 64
+        assert rollout_log.call_args.args[3]["rollout/groups_total"] == 89
+        assert rollout_log.call_args.args[3]["rollout/groups_filtered"] == 25
         assert fetched == list(range(89))
         assert len(fetch_sizes) > 1
         assert not pending

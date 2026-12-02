@@ -161,7 +161,16 @@ async def test_sglang_rollout_logs_dynamic_filter_drops_and_preserves_timing(
     assert result.transferred == [accepted]
     assert result.buffered == []
     assert result.fetch.call_count == 2  # A dropped group causes replacement sampling.
-    expected = {"rollout/dynamic_filter/drop_zero_std_0.3": 1}
+    expected = {
+        "rollout/dynamic_filter/drop_zero_std_0.3": 1,
+        "rollout/groups_total": 2,
+        "rollout/groups_accepted": 1,
+        "rollout/groups_filtered": 1,
+        "rollout/groups_filtered_custom_advantage": 0,
+        "rollout/groups_filtered_dynamic": 1,
+        "rollout/groups_filter_ratio": 0.5,
+        "rollout/groups_delivered": 1,
+    }
     assert result.output.metrics == expected
     assert result.logged_metrics.items() >= expected.items()
     assert result.logged_metrics["perf_detail/rollout/generate_time/mean"] == 2.0
@@ -178,6 +187,9 @@ async def test_async_rollout_transfers_completed_group_and_buffers_aborted_group
 
     assert result.transferred == [accepted]
     assert result.buffered == [aborted]
+    assert result.output.metrics["rollout/groups_total"] == 1
+    assert result.output.metrics["rollout/groups_filtered"] == 0
+    assert result.output.metrics["rollout/groups_delivered"] == 1
 
 
 @pytest.mark.parametrize("filter_kind", ["structured", "legacy", "disabled"])
@@ -228,6 +240,17 @@ async def test_sglang_rollout_filters_completed_drain_before_dp_trim_and_keeps_s
         if filter_kind == "structured"
         else {}
     )
+    expected_metrics.update(
+        {
+            "rollout/groups_total": 7,
+            "rollout/groups_accepted": 5 if filter_fn else 7,
+            "rollout/groups_filtered": 2 if filter_fn else 0,
+            "rollout/groups_filtered_custom_advantage": 0,
+            "rollout/groups_filtered_dynamic": 2 if filter_fn else 0,
+            "rollout/groups_filter_ratio": 2 / 7 if filter_fn else 0.0,
+            "rollout/groups_delivered": 4 if filter_fn else 6,
+        }
+    )
     assert result.output.metrics == expected_metrics
     assert result.logged_metrics.items() >= expected_metrics.items()
 
@@ -246,7 +269,15 @@ async def test_sglang_rollout_defers_drain_filter_without_dynamic_batch_size(run
 
     assert result.transferred == [accepted]
     assert result.buffered == [drained]
-    assert result.output.metrics == {}
+    assert result.output.metrics == {
+        "rollout/groups_total": 1,
+        "rollout/groups_accepted": 1,
+        "rollout/groups_filtered": 0,
+        "rollout/groups_filtered_custom_advantage": 0,
+        "rollout/groups_filtered_dynamic": 0,
+        "rollout/groups_filter_ratio": 0.0,
+        "rollout/groups_delivered": 1,
+    }
     assert [call.args[1] for call in filter_fn.call_args_list] == [accepted]
 
 
@@ -258,6 +289,9 @@ async def test_sync_rollout_replaces_aborted_groups_before_committing(run_rollou
     assert result.output.samples == result.transferred == [accepted]
     assert result.buffered == []
     assert result.fetch.call_count == 2
+    assert result.output.metrics["rollout/groups_total"] == 1
+    assert result.output.metrics["rollout/groups_filtered"] == 0
+    assert result.output.metrics["rollout/groups_delivered"] == 1
 
 
 @pytest.mark.parametrize("partial_rollout", [False, True])
@@ -273,6 +307,9 @@ async def test_sync_rollout_carries_completed_surplus_only_with_partial_rollout(
     assert result.output.samples == result.transferred
     assert _group_ids(result.transferred).isdisjoint(_group_ids(result.buffered))
     assert len(result.buffered) == int(partial_rollout)
+    assert result.output.metrics["rollout/groups_total"] == 2
+    assert result.output.metrics["rollout/groups_accepted"] == 2
+    assert result.output.metrics["rollout/groups_delivered"] == 1
 
 
 @pytest.mark.parametrize("partial_rollout", [False, True])

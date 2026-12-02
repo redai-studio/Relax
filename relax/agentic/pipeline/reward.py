@@ -150,6 +150,7 @@ class RewardDomain:
         if asyncio.iscoroutine(result):
             result = await result
         if result is None:
+            self._metric_gatherer.on_custom_advantage_drop()
             self._log_filtered_group()
             return False
         for session_result, session in zip(result, group.sessions, strict=True):
@@ -183,6 +184,7 @@ class RewardDomain:
                 # between it returning None and the caller reading the reason.
                 self.last_filter_drop_reason = filter_output.reason
                 return None
+            self._metric_gatherer.on_group_accepted()
             return group
         finally:
             finalize_end_at = time.time()
@@ -190,6 +192,9 @@ class RewardDomain:
                 mark_sample_agentic_event(sample, "group_finalize_end_at", finalize_end_at)
 
     def collect_metrics(self) -> dict[str, int | float]:
+        """Drain completed logical Group selection decisions since the last
+        report."""
+
         metrics = self._metric_gatherer.collect()
         self._metric_gatherer = MetricGatherer()
         if self._pre_filter_raw_reward_count:

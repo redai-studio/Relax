@@ -87,6 +87,28 @@ RUNTIME_ENV_JSON=$(jq -c '.env_vars.TENSORBOARD_SYNC_INTERVAL_SECONDS = "0"' <<<
 
 Ray 会在 writer 所在节点启动补传 actor，在 writer 退出后同步剩余的完整 event。如果 actor 启动失败，定期同步和正常结束时的同步仍会执行。writer 重启后，如果 TensorBoard 服务已经开始读取新文件，可能漏读随后补传到旧文件的记录。重启 TensorBoard 服务即可重新读取两个文件。
 
+## Rollout 组级筛选指标
+
+内置 SGLang 和 Agentic rollout 路径每个 rollout step 上报同一组筛选指标。
+统计单位是逻辑 prompt 组，不是单个 sample、Session 或导出的物理训练行；Agentic 中一个 Session 导出多个 context 不会增加组数。
+
+| 指标 | 含义 |
+| --- | --- |
+| `rollout/groups_total` | 自上次上报后完成的保留/过滤判定数，等于 accepted + filtered |
+| `rollout/groups_accepted` | 通过已配置筛选阶段的组数 |
+| `rollout/groups_filtered` | 被 custom advantage 或动态过滤拒绝的组数 |
+| `rollout/groups_filtered_custom_advantage` | custom advantage 返回 `None` 的组数，包括 SC 零方差组 |
+| `rollout/groups_filtered_dynamic` | 动态过滤拒绝的组数，包括未提供 reason 的过滤器 |
+| `rollout/groups_filter_ratio` | filtered / total；空统计窗口为 0 |
+| `rollout/groups_delivered` | 该 rollout step 实际交付的逻辑组数，包括回填和被接纳的额外组 |
+
+每个 step 使用新的统计窗口。未完成组、中断组及未到达筛选判定的执行失败不计入 total；未配置的筛选阶段贡献 0 个过滤组。
+全异步留存、完成缓冲、超采样及 DP 裁剪可能使筛选通过数不同于实际交付数。
+普通 SGLang 路径可能在后续 step 再次筛选留存组，因此这些计数表示各窗口内的筛选判定，不是全局去重的 Group 身份数。
+
+这些指标沿既有 rollout step 上报路径进入已启用的 ClearML、TensorBoard 和 WandB。
+绕过内置路径的自定义 rollout 实现需要自行提供筛选指标。
+
 ## 迁移指南
 
 ### 从旧系统迁移

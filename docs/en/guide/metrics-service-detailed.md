@@ -87,6 +87,31 @@ RUNTIME_ENV_JSON=$(jq -c '.env_vars.TENSORBOARD_SYNC_INTERVAL_SECONDS = "0"' <<<
 
 Ray starts a recovery actor on the same node as the writer to copy any remaining complete events after the writer exits. If the actor fails to start, periodic sync and the normal final sync still run. After a writer restart, a running TensorBoard server may miss events appended to the older file after it has opened the newer one. Restart the TensorBoard server to read both files again.
 
+## Rollout Group Selection Metrics
+
+The built-in SGLang and Agentic rollout paths report the same Group selection metrics once per rollout step.
+They count logical prompt Groups, not individual samples, Sessions, or exported training rows. In Agentic tasks,
+multiple exported contexts from one Session do not create additional Groups.
+
+| Metric | Meaning |
+| --- | --- |
+| `rollout/groups_total` | Completed keep/drop decisions since the previous report; accepted + filtered |
+| `rollout/groups_accepted` | Groups that passed the configured selection stages |
+| `rollout/groups_filtered` | Groups rejected by custom advantage or dynamic filtering |
+| `rollout/groups_filtered_custom_advantage` | Groups for which custom advantage returned `None`, including SC zero-variance groups |
+| `rollout/groups_filtered_dynamic` | Groups rejected by dynamic filtering, including filters without a reason string |
+| `rollout/groups_filter_ratio` | Filtered / total; zero for an empty reporting window |
+| `rollout/groups_delivered` | Logical Groups delivered by this rollout step, including backfill and accepted extra Groups |
+
+Selection counts use a fresh reporting window for each step. Unfinished or aborted Groups and execution failures
+without a selection decision are excluded. A selection stage that is not configured contributes zero drops.
+Async carry-over, completed buffers, oversampling, and DP trimming can make the accepted count differ from the
+delivered count. The ordinary SGLang path may evaluate a carried Group again in a later step; counts describe
+selection decisions in each reporting window, not globally unique Group identities.
+
+The existing rollout-step reporting path sends these metrics to enabled ClearML, TensorBoard, and WandB backends.
+Custom rollout implementations need to provide their own selection metrics when bypassing these built-in paths.
+
 ## Migration Guide
 
 ### Migrating from Old System
