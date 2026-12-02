@@ -51,7 +51,11 @@ def test_megatron_critic_forward_observes_replicated_values(task_head_runtime, f
     if family == "gpt":
         model = GPTModel(transformer_layer_spec=layer, **model_args)
     else:
-        stack = ModuleSpec(module=HybridStack, submodules=HybridStackSubmodules(attention_layer=layer))
+        stack = ModuleSpec(
+            module=HybridStack,
+            params={"post_layer_norm": False},
+            submodules=HybridStackSubmodules(attention_layer=layer),
+        )
         model = HybridModel(hybrid_stack_spec=stack, hybrid_layer_pattern="*", **model_args)
 
     # Supply decoder activations directly so the output path runs without CUDA kernels.

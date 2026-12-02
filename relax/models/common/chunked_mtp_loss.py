@@ -274,6 +274,8 @@ def _resolve_chunk_size() -> int:
 
 def _chunked_mtp_enabled(args=None) -> bool:
     """Check the SFT opt-in, including callers on the legacy MCore patch."""
+    # ROCm Core 4a4de865 calls this directly without arguments. Retire that
+    # compatibility when all supported patches select via should_chunk_mtp_loss.
     if args is None:
         try:
             from megatron.training.global_vars import get_args
@@ -352,6 +354,8 @@ def process_mtp_loss(
     # ---- chunked native path ----
     hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
     hidden_states = hidden_states_list[0] if main_hidden_states is None else main_hidden_states
+    # ROCm Core 4a4de865 lacks cp_layout. Pass it directly once every supported
+    # roll_tensor signature accepts it.
     layout_kwargs = (
         {"cp_layout": getattr(config, "attention_cp_layout", None)} if "cp_layout" in _ROLL_TENSOR_PARAMETERS else {}
     )

@@ -7,15 +7,14 @@ import os
 from argparse import Namespace
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from inspect import signature
-from itertools import chain
+from itertools import groupby
 from pathlib import Path
 from queue import Queue
 from threading import Event
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
 
 import torch
 import torch.distributed as dist
@@ -439,27 +438,41 @@ def _write_cpu_snapshot(
     buckets: list[Any],
     results: Queue,
 ) -> None:
-    """Write CPU snapshots without changing process-wide GC."""
-    from torch.distributed.checkpoint import filesystem
+    """Stream compact CPU views through the NVRx bucket writer."""
+    from nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async import FileSystemWriterAsync
 
-    parameters = signature(filesystem._write_item).parameters
-    write_args = transforms if "transforms" in parameters else []
-    write_kwargs = {}
-    if "serialization_format" in parameters:
-        write_kwargs["serialization_format"] = filesystem.SerializationFormat.TORCH_SAVE
+    def needs_compaction(item: _WriteTensor) -> bool:
+        tensor = item[1]
+        return tensor.untyped_storage().nbytes() != tensor.nbytes
+
     outputs = {}
     for index, (path, storage_key, (byte_items, tensor_items)) in enumerate(buckets):
         output = []
         with open(path, "wb") as stream:
-            for item, data in chain(byte_items, tensor_items):
-                if isinstance(data, torch.Tensor):
-                    assert data.is_cpu
-                    # torch.save serializes the backing storage of an arena view.
-                    # Compact only the tensor currently being written.
-                    if data.untyped_storage().nbytes() != data.nbytes:
-                        data = data.clone()
-                output.append(filesystem._write_item(*write_args, stream, data, item, storage_key, **write_kwargs))
-                del data
+
+            def write_items(
+                bytes_to_write: Iterable[tuple[WriteItem, io.BytesIO]], tensors_to_write: Iterable[_WriteTensor]
+            ) -> None:
+                output.extend(
+                    FileSystemWriterAsync._write_bucket_to_storage(
+                        transforms,
+                        lambda *_: nullcontext(stream),
+                        (path, storage_key, (bytes_to_write, tensors_to_write)),
+                        use_fsync=False,
+                        use_msc=False,
+                    )
+                )
+
+            if byte_items:
+                write_items(byte_items, ())
+            for compact, items in groupby(tensor_items, key=needs_compaction):
+                if compact:
+                    for item, tensor in items:
+                        # torch.save serializes backing storage. Complete this
+                        # write before cloning the next arena view.
+                        write_items((), ((item, tensor.clone()),))
+                else:
+                    write_items((), items)
             stream.flush()
             os.fsync(stream.fileno())
         outputs[index] = output
