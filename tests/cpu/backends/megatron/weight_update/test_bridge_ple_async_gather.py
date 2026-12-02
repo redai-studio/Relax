@@ -4,7 +4,7 @@
 
 import ast
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -87,14 +87,20 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
     )
     namespace = {
         "time": time,
+        "torch": torch,
+        "Sequence": Sequence,
+        "ParamInfo": SimpleNamespace,
         "dist": SimpleNamespace(get_rank=lambda: 1),
         "device_utils": SimpleNamespace(make_current_torch_device=lambda: torch.device("cpu")),
-        "_load_and_broadcast": lambda *args, **kwargs: params,
+        "device_module": SimpleNamespace(synchronize=lambda: None),
+        "_load_to_gpu": lambda *args, **kwargs: params,
+        "_pp_broadcast": lambda *args: None,
+        "_ep_broadcast": lambda *args: None,
         "all_gather_param": gather_sync,
         "all_gather_params_async": gather_async,
     }
     exec(compile(ast.Module(body=[suffix, method], type_ignores=[]), str(source), "exec"), namespace)
-    stream = namespace["_iter_hf_params"](actor, {}, include_experts=False)
+    stream = namespace["_iter_hf_params"](actor, {}, native_expert_export=False)
     assert produced_shards == []
     expected_shards = []
     for info, param, kind in zip(infos, params, layout, strict=True):
