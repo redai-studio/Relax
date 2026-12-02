@@ -57,7 +57,9 @@ class PackingMetrics:
         import torch
         import torch.distributed as dist
 
-        totals = torch.tensor(
+        # Share storage across SUM and MAX for one upload and one readback.
+        device = torch.device(device)
+        host = torch.tensor(
             [
                 self.microbatches,
                 self.packs,
@@ -66,18 +68,21 @@ class PackingMetrics:
                 self.head_rows.get("mtp", 0),
                 int("lm" in self.head_rows),
                 int("mtp" in self.head_rows),
+                self.max_tokens,
             ],
             dtype=torch.float64,
-            device=device,
+            device="cpu",
+            pin_memory=device.type == "cuda",
         )
-        maximum = torch.tensor(self.max_tokens, dtype=torch.float64, device=device)
+        stats = host.to(device, non_blocking=True)
+        totals, maximum = stats[:-1], stats[-1]
         dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=process_group)
         dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=process_group)
-        microbatches, packs, tokens, lm_rows, mtp_rows, lm_seen, mtp_seen = totals.tolist()
+        microbatches, packs, tokens, lm_rows, mtp_rows, lm_seen, mtp_seen, max_tokens = stats.tolist()
         result = {
             "num_microbatches_mean": microbatches / dist.get_world_size(process_group),
             "pack_tokens_mean": tokens / packs if packs else 0.0,
-            "pack_tokens_max": maximum.item(),
+            "pack_tokens_max": max_tokens,
         }
         if lm_seen:
             result["lm_head_tokens"] = lm_rows
