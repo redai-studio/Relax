@@ -126,6 +126,20 @@ def test_rank_zero_control_failure_does_not_strand_other_ranks(backends, phase):
     assert all(worker._managed_lora_publisher.publish.call_count == 0 for worker in workers)
 
 
+def test_hybrid_cache_flush_failure_reaches_all_training_ranks(backends):
+    ranks, workers = backends
+    for worker in workers:
+        worker._managed_lora_publisher = None
+        worker._lora_adapter_mode = False
+        worker.args.dyna_hybrid_rollout = True
+    workers[0].rollout_engines[0].flush_cache.remote.side_effect = TimeoutError("cache drain")
+
+    results = ranks.run(lambda rank: workers[rank].update_weights_for_rollout(rollout_only=True))
+
+    assert_rank_errors(results, "Hybrid rollout publication pause failed: TimeoutError: cache drain")
+    assert all(worker._run_expert_pass.call_count == 0 for worker in workers)
+
+
 def test_failed_first_publication_does_not_cause_base_resynchronization(backends):
     ranks, workers = backends
     for worker in workers:

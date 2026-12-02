@@ -18,7 +18,9 @@ from relax.utils.utils import get_serve_url
 logger = get_logger(__name__)
 
 
-def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bool, bool]:
+def check_services_health(
+    args: Namespace, *, managed: bool = False, on_rollout_wait: Callable[[], None] | None = None
+) -> tuple[bool, bool]:
     """Pause Rollout and select existing weight receivers for this version."""
     component_recovery = getattr(args, "inference_recovery", False)
     rollout_only = actor_fwd_only = False
@@ -60,9 +62,11 @@ def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bo
                     response.raise_for_status()
                 break
             else:
+                if on_rollout_wait is not None:
+                    on_rollout_wait()
                 time.sleep(1)
     except Exception as e:
-        if component_recovery:
+        if component_recovery or getattr(args, "dyna_hybrid_rollout", False):
             raise
         logger.warning(
             f"Error checking rollout service: {e}, maybe caused by rollout server failure. "
@@ -123,7 +127,7 @@ def _end_rollout_update(config: Namespace, step: int, *, managed: bool) -> None:
         response = requests.get(f"{get_serve_url('rollout')}/end_update_weight", timeout=config.rollout_http_timeout)
         response.raise_for_status()
     except Exception as exc:
-        if getattr(config, "inference_recovery", False):
+        if getattr(config, "inference_recovery", False) or getattr(config, "dyna_hybrid_rollout", False):
             raise
         logger.warning(f"Error ending update weight for rollout_id {step}: {exc}")
 
@@ -150,6 +154,8 @@ def complete_inference_step(
     has_rollout: bool,
     managed: bool,
     settle: Callable[[list], list] = wait_all,
+    lend_while_waiting: Callable[[], Callable[[], None] | None] | None = None,
+    reuse_train_state: Callable[[], bool] | None = None,
 ) -> None:
     """Coordinate the same post-training stages with or without recovery."""
     if is_offline_mode(config):
@@ -161,23 +167,51 @@ def complete_inference_step(
         settle(train_group.async_inference_call("finish_training_metrics", step))
         return
     asynchronous = config.fully_async or config.hybrid
+    dyna_hybrid = getattr(config, "dyna_hybrid_rollout", False)
     if asynchronous:
+        if dyna_hybrid:
+            logger.info("Hybrid GPU phase step=%s phase=publication_wait", step)
         wait_for_previous_eval()
         started = time.monotonic()
-        rollout_only, actor_fwd_only = check_services_health(config, managed=managed)
+        if lend_while_waiting is None:
+            rollout_only, actor_fwd_only = check_services_health(config, managed=managed)
+        else:
+            attempted = False
+            reclaim = None
+            lend_grace = getattr(config, "dyna_hybrid_publication_lend_grace_s", 10.0)
+
+            def lend_after_grace() -> None:
+                nonlocal attempted, reclaim
+                if not attempted and time.monotonic() - started >= lend_grace:
+                    attempted = True
+                    reclaim = lend_while_waiting()
+
+            rollout_only, actor_fwd_only = check_services_health(
+                config, managed=managed, on_rollout_wait=lend_after_grace
+            )
+            if reclaim is not None:
+                reclaim()
         settle(train_group.async_inference_call("record_inference_wait", time.monotonic() - started))
         if config.hybrid and actor_fwd_only:
             _end_rollout_update(config, step, managed=managed)
             settle(train_group.async_inference_call("finish_training_metrics", step))
             return
+    if dyna_hybrid:
+        logger.info("Hybrid GPU phase step=%s phase=publication", step)
+    keep_training_resident = reuse_train_state is not None and reuse_train_state()
     if config.fully_async and not config.hybrid:
         refs = train_group.async_update_weights_fully_async(
             step, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only
         )
+    elif keep_training_resident:
+        refs = train_group.async_inference_call("update_weights", park_after=False)
     else:
         refs = train_group.async_update_weights()
     settle_weights = wait_all if getattr(config, "inference_recovery", False) else settle
     settle_weights(refs)
+    if dyna_hybrid:
+        phase = "actor_resident" if keep_training_resident else "parked"
+        logger.info("Hybrid GPU phase step=%s phase=%s", step, phase)
     if not asynchronous:
         settle(train_group.async_inference_call("finish_training_metrics", step))
     _evaluate_rollout(config, step, asynchronous=asynchronous, managed=managed)

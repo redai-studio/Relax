@@ -118,6 +118,25 @@ async def test_sglang_metrics_deduplicate_urls_and_skip_non_http_ranks(upstream)
     assert _value(body, "relax_sglang_engines_discovered") == 1
 
 
+async def test_sglang_metrics_scrape_hybrid_engines_while_parked(upstream):
+    upstream(lambda request: httpx.Response(200, text=METRICS))
+    pool = _pool("http://engine-a")
+    pool["models"]["default"]["engine_groups"].append(
+        {
+            "worker_type": "dyna_hybrid",
+            "engines": [{"rank": 1, "status": "parked", "url": "http://parked"}],
+        }
+    )
+
+    body = await SGLangMetricsExporter(AsyncMock(return_value=pool)).scrape()
+    assert {
+        (sample.labels["relax_worker_type"], sample.value) for sample in _samples(body, "sglang:requests_total")
+    } == {
+        ("regular", 12),
+        ("dyna_hybrid", 12),
+    }
+
+
 @pytest.mark.parametrize("failure", ["http", "timeout", "invalid", "empty", "duplicate", "labels", "schema", "type"])
 async def test_sglang_metrics_partial_failure_preserves_successful_engines(upstream, failure):
     def respond(request):

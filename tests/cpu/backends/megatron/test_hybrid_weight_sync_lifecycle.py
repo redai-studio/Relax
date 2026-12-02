@@ -82,6 +82,24 @@ def hybrid_actor(monkeypatch, request):
     return actor, state
 
 
+@pytest.mark.parametrize("elapsed", [0.5, 3.0])
+def test_cuda_hybrid_overlaps_nccl_cooldown_with_offload(hybrid_actor, monkeypatch, elapsed):
+    actor, state = hybrid_actor
+    actor.args.dyna_hybrid_overlap_nccl_cooldown = True
+    monkeypatch.setattr(actor_module.device_utils, "is_cuda_available", True)
+    monkeypatch.setattr(actor_module.time, "monotonic", Mock(side_effect=[10.0, 10.0 + elapsed]))
+    monkeypatch.setattr(actor_module.time, "sleep", lambda seconds: state.events.append(("wait", seconds)))
+    destroy = Mock(side_effect=lambda **_: state.events.append("destroy_groups"))
+    monkeypatch.setattr(actor_module, "destroy_process_groups", destroy)
+
+    actor.sleep()
+    actor.wake_up()
+
+    destroy.assert_called_once_with(post_destroy_delay=0.0)
+    cooldown = [("wait", 2.0 - elapsed)] if elapsed < 2 else []
+    assert state.events == ["destroy_groups", "offload", "reload", *cooldown, "reload_groups"]
+
+
 @pytest.mark.parametrize("offload_train", [False, True])
 @pytest.mark.parametrize("fail_sync", [False, True])
 def test_hybrid_dcs_restores_explicit_rollout_offload(hybrid_actor, monkeypatch, offload_train, fail_sync):
@@ -118,6 +136,30 @@ def test_hybrid_dcs_restores_explicit_rollout_offload(hybrid_actor, monkeypatch,
         expected = ["reload", "reload_groups", *expected, "destroy_groups", "offload"]
     assert state.events == expected
     actor.rollout_manager.onload_kv.remote.assert_not_called()
+
+
+@pytest.mark.parametrize("fail_sync", [False, True])
+@pytest.mark.parametrize("park_after", [False, True])
+def test_dyna_hybrid_sync_reuses_resident_training_state(hybrid_actor, fail_sync, park_after):
+    actor, state = hybrid_actor
+    actor.args.dyna_hybrid_reuse_resident_training = True
+    actor._training_state_parked = False
+
+    def publish(*_args, **_kwargs):
+        assert state.awake and state.updating
+        state.events.append("push")
+        if fail_sync:
+            raise RuntimeError("sync failed")
+
+    actor.update_weights_fully_async = publish
+    if fail_sync:
+        with pytest.raises(RuntimeError, match="sync failed"):
+            actor.update_weights(park_after=park_after)
+    else:
+        actor.update_weights(park_after=park_after)
+
+    assert state.events == ["push"] + (["destroy_groups", "offload"] if fail_sync or park_after else [])
+    assert actor._training_state_parked is (fail_sync or park_after)
 
 
 @pytest.mark.parametrize("offload_train", [False, True])

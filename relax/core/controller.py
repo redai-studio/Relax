@@ -1042,6 +1042,8 @@ class Controller:
     def _start_services(self, service_args: list[tuple]) -> list[Any]:
         """Start services, staging deployment only when S3 prefetch needs
         placement groups."""
+        if getattr(self.config, "dyna_hybrid_rollout", False):
+            return self._start_dyna_hybrid_services(service_args)
         if not _uses_s3_model_prefetch(self.config):
             services = self._run_service_phase(
                 ServiceStartupPhase.DEPLOY,
@@ -1065,6 +1067,34 @@ class Controller:
         )
         self.serve_dict.update(services)
         return model_prefetch_refs
+
+    def _start_dyna_hybrid_services(self, service_args: list[tuple]) -> list[Any]:
+        from relax.distributed.ray.dyna_hybrid import validate_dyna_hybrid
+
+        validate_dyna_hybrid(self.config, {str(row[0]): row[2] for row in service_args})
+        prepared = self._run_service_phase(
+            ServiceStartupPhase.ALLOCATE_RESOURCES,
+            partial(self._create_service_task, defer_deploy=True),
+            service_args,
+        )
+        actor, rollout = prepared[ROLES.actor], prepared[ROLES.rollout]
+        rollout.config = copy.copy(rollout.config)
+        rollout.config._dyna_hybrid_pg = actor.pgs
+        try:
+            self.serve_dict.update(
+                self._run_service_phase(
+                    ServiceStartupPhase.DEPLOY, self._deploy_service_task, [(ROLES.rollout, rollout)]
+                )
+            )
+            self.serve_dict.update(
+                self._run_service_phase(ServiceStartupPhase.DEPLOY, self._deploy_service_task, [(ROLES.actor, actor)])
+            )
+        except Exception:
+            for role, service in reversed(list(prepared.items())):
+                self._cleanup_aborted_service(role, service, deploy=service._deployed)
+                self.serve_dict.pop(role, None)
+            raise
+        return []
 
     @staticmethod
     def _policy_model_completeness(

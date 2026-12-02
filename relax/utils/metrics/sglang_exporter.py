@@ -59,7 +59,7 @@ def _discover_engines(data: dict[str, Any]) -> tuple[list[_Engine], bool]:
                 raise ValueError("Invalid engines")
             for engine in group["engines"]:
                 # Multi-node engines expose HTTP only on node_rank 0.
-                if engine.get("status") != "active" or not engine.get("url"):
+                if engine.get("status") not in {"active", "parked"} or not engine.get("url"):
                     continue
                 url = engine["url"].rstrip("/")
                 address = urlsplit(url)

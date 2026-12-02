@@ -172,6 +172,47 @@ def test_check_services_health_resets_fence_deadline_after_non_503(monkeypatch):
     assert sum(url.endswith("/can_do_update_weight_for_async") for url in calls) == 4
 
 
+@pytest.mark.parametrize("wait,grace", [(2.0, 10.0), (12.0, 10.0), (2.0, 2.0)])
+def test_publication_reclaims_burst_gpus_before_weight_update(monkeypatch, wait, grace):
+    events = []
+    replies = iter([_Resp(), _Resp(), _Resp(True)])
+
+    def get(url, **kwargs):
+        if url.endswith("/can_do_update_weight_for_async"):
+            response = next(replies)
+            if response.json():
+                events.append("ready")
+            return response
+        return _Resp(True)
+
+    def lend():
+        events.append("lend")
+        return lambda: events.append("reclaim")
+
+    _patch_health_common(monkeypatch, get)
+    monkeypatch.setattr(inference_sync, "wait_for_previous_eval", lambda: None)
+    monkeypatch.setattr(inference_sync.time, "monotonic", MagicMock(side_effect=[0.0, wait, wait, wait + 1]))
+    args = SimpleNamespace(
+        loss_type="grpo",
+        debug_train_only=False,
+        debug_rollout_only=False,
+        fully_async=True,
+        hybrid=True,
+        rollout_http_timeout=17,
+        use_fault_tolerance=False,
+        dyna_hybrid_rollout=True,
+        dyna_hybrid_publication_lend_grace_s=grace,
+        num_rollout=40,
+    )
+    group = SimpleNamespace(
+        async_inference_call=lambda *_: [],
+        async_update_weights=lambda: events.append("publish") or [],
+    )
+    inference_sync.complete_inference_step(args, group, 3, has_rollout=True, managed=False, lend_while_waiting=lend)
+    expected = ["lend", "ready", "reclaim", "publish"] if wait >= grace else ["ready", "publish"]
+    assert events == expected
+
+
 def test_run_step_evaluation_probes_carry_timeout(monkeypatch):
     from argparse import Namespace
 

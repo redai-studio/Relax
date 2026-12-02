@@ -867,7 +867,11 @@ class MegatronTrainRayActor(TrainRayActor):
                 for module in model_chunk.modules():
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
-        destroy_process_groups()
+        if getattr(self.args, "dyna_hybrid_overlap_nccl_cooldown", False) and device_utils.is_cuda_available:
+            destroy_process_groups(post_destroy_delay=0.0)
+            self._hybrid_group_reuse_after = time.monotonic() + 2.0
+        else:
+            destroy_process_groups()
 
         self._train_state_offloader.offload()
 
@@ -882,6 +886,11 @@ class MegatronTrainRayActor(TrainRayActor):
         self._train_state_offloader.reload()
 
         clear_memory()
+        if reuse_after := getattr(self, "_hybrid_group_reuse_after", 0.0):
+            remaining = reuse_after - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            self._hybrid_group_reuse_after = 0.0
         reload_process_groups(timeout_minutes=self.args.distributed_timeout_minutes)
         if Envs.RELAX_DEBUG_DSV4_PP_GROUP_WARMUP:
             if getattr(self.hf_config, "model_type", None) != "deepseek_v4":
@@ -2578,7 +2587,8 @@ class MegatronTrainRayActor(TrainRayActor):
         Advantages are computed after all sub-batches are collected to ensure correct
         global normalization across the full batch and DP group.
         """
-        if self.args.offload_train:
+        reuse_resident = getattr(self.args, "dyna_hybrid_reuse_resident_training", False)
+        if self.args.offload_train and (not reuse_resident or getattr(self, "_training_state_parked", True)):
             self.wake_up()
         logger.info(f"start to get rollout_id: {rollout_id} data from transfer queue for train_hybrid.")
         dp_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
@@ -2774,7 +2784,10 @@ class MegatronTrainRayActor(TrainRayActor):
         if should_save_checkpoint(self.args, rollout_id + 1):
             self.save_model(rollout_id, force_sync=is_train_done)
 
-        if self.args.offload_train:
+        # The engine-versioned Hybrid path publishes next on the same
+        # training ranks, which can reuse the resident state. update_weights
+        # parks it before the rollout pool borrows the cards.
+        if self.args.offload_train and not reuse_resident:
             self.sleep()
 
     @manual_gc_training
@@ -3033,14 +3046,16 @@ class MegatronTrainRayActor(TrainRayActor):
             destroy_process_groups()
 
     @timer
-    def update_weights(self) -> None:
+    def update_weights(self, *, park_after: bool = True) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
         self._flush_resident_sft_parameters()
 
         if getattr(self, "_use_dcs_hybrid_weight_sync", False):
-            if self.args.offload_train:
+            keep_resident = getattr(self.args, "dyna_hybrid_reuse_resident_training", False)
+            if self.args.offload_train and (not keep_resident or getattr(self, "_training_state_parked", True)):
                 self.wake_up()
+            published = False
             try:
                 if self.args.offload_rollout:
                     dist.barrier(group=get_gloo_group())
@@ -3048,8 +3063,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 with self._train_state_offloader.disable_during_update():
                     self.update_weights_fully_async(0, rollout_only=True)
                     self._advance_keep_old_actor_queue()
+                published = True
             finally:
-                if self.args.offload_train:
+                if self.args.offload_train and (park_after or not published):
                     self.sleep()
             if self.args.offload_rollout:
                 dist.barrier(group=get_gloo_group())
