@@ -369,6 +369,7 @@ def _group_args(*, group_rm: bool) -> SimpleNamespace:
         partial_rollout=False,
         mask_offpolicy_in_partial_rollout=False,
         sglang_enable_deterministic_inference=False,
+        custom_generate_function_path=None,
     )
 
 
@@ -439,6 +440,7 @@ def _rollout_args(**overrides):
         "rm_type_fallback": None,
         "disable_eval_async_judge": False,
         "defer_reward_to_post_process": False,
+        "custom_generate_function_path": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -542,6 +544,7 @@ async def test_eval_excludes_aborted_scored_and_unscored_samples(monkeypatch, gr
         eval_reward_key="eval_score",
         reward_key="score",
         sglang_enable_deterministic_inference=False,
+        custom_generate_function_path=None,
     )
     cfg = SimpleNamespace(
         cache_key=("audit",),
@@ -843,6 +846,7 @@ async def test_eval_discards_whole_aborted_reward_group(monkeypatch):
         eval_reward_key=None,
         reward_key=None,
         sglang_enable_deterministic_inference=False,
+        custom_generate_function_path=None,
     )
     cfg = SimpleNamespace(
         cache_key=("group-audit",),
@@ -896,6 +900,7 @@ async def test_eval_keeps_original_complete_prompt_groups(monkeypatch, group_rm,
         eval_reward_key=None,
         reward_key=None,
         sglang_enable_deterministic_inference=False,
+        custom_generate_function_path=None,
     )
     cfg = SimpleNamespace(
         cache_key=("partial-eval",),
