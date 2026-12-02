@@ -12,17 +12,17 @@ from typing import Optional
 
 import pytest
 
-from tests.tools.sglang_patch_source import patched_source
+from tests.backends.sglang.source_utils import sglang_source_path
 
 
 torch = pytest.importorskip("torch")
 
 
 def _load_reduce_scatterv(name: str = "reduce_scatterv", *, deterministic: bool = False) -> Callable[..., object]:
-    path = "python/sglang/srt/distributed/parallel_state.py"
+    path = sglang_source_path("srt/distributed/parallel_state.py")
     group = next(
         node
-        for node in ast.parse(patched_source(path)).body
+        for node in ast.parse(path.read_text()).body
         if isinstance(node, ast.ClassDef) and node.name == "GroupCoordinator"
     )
     function = next(node for node in group.body if isinstance(node, ast.FunctionDef) and node.name == name)
@@ -76,7 +76,7 @@ def _check_deterministic_reduce_scatterv(rank: int, init_method: str) -> None:
 
 
 def test_deterministic_bf16_reduce_scatterv_uses_fp32_accumulation(tmp_path) -> None:
-    source = ast.parse(patched_source("python/sglang/srt/distributed/parallel_state.py"))
+    source = ast.parse(sglang_source_path("srt/distributed/parallel_state.py").read_text())
     if not any(
         isinstance(node, ast.FunctionDef) and node.name == "_deterministic_reduce_scatterv"
         for node in ast.walk(source)
@@ -148,16 +148,22 @@ def _combine(rank: int, dp_size: int, dtype, *, variable: bool = False):
         "_note_dp_gather_in_prefill_graph": lambda: None,
         "is_dp_gatherv_active": lambda: variable,
         "get_dp_global_num_tokens": lambda: sizes,
-        "get_parallel": lambda: SimpleNamespace(
-            tp_size=tp_size, tp_rank=rank, attn_dp_size=dp_size, tp_group=tp, attn_tp_group=attn
-        ),
+        "get_tensor_model_parallel_world_size": lambda: tp_size,
+        "get_tensor_model_parallel_rank": lambda: rank,
+        "get_attention_dp_size": lambda: dp_size,
+        "get_tp_group": lambda: tp,
+        "get_attn_tp_group": lambda: attn,
         "use_symmetric_memory": symmetric_memory,
         "is_dp_max_padding": lambda: True,
     }
-    path = "python/sglang/srt/layers/dp_attention.py"
+    namespace["_note_dp_gather_in_prefill_graph"] = lambda: None
+    namespace["get_parallel"] = lambda: SimpleNamespace(
+        tp_size=tp_size, tp_rank=rank, attn_dp_size=dp_size, tp_group=tp, attn_tp_group=attn
+    )
+    path = sglang_source_path("srt/layers/dp_attention.py")
     function = next(
         node
-        for node in ast.parse(patched_source(path)).body
+        for node in ast.parse(path.read_text()).body
         if isinstance(node, ast.FunctionDef) and node.name == "dp_reduce_scatter_tensor"
     )
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)

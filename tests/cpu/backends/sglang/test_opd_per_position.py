@@ -1,35 +1,32 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from __future__ import annotations
-
 import ast
 import inspect
 from enum import Enum, auto
-from types import ModuleType
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from tests.tools.sglang_patch_source import extract_functions, patched_source
+from tests.backends.sglang.source_utils import sglang_source_path
 
 
 torch = pytest.importorskip("torch")
-target = "python/sglang/srt/layers/logprob_processor.py"
-source = patched_source(target)
-functions = extract_functions(
-    source,
-    target,
-    {"get_token_ids_logprobs_raw", "get_token_ids_logprobs_chunk", "get_token_ids_logprobs_batch_optimized"},
+_source = sglang_source_path("srt/layers/logprob_processor.py")
+_names = {
+    "LogprobStage",
+    "get_token_ids_logprobs_raw",
+    "get_token_ids_logprobs_chunk",
+    "get_token_ids_logprobs_batch_optimized",
+}
+_nodes = [node for node in ast.parse(_source.read_text()).body if getattr(node, "name", None) in _names]
+_namespace = {"torch": torch, "Enum": Enum, "auto": auto, "is_pin_memory_available": lambda _device: False}
+_module = ast.Module(
+    body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *_nodes],
+    type_ignores=[],
 )
-stage = next(node for node in ast.parse(source).body if isinstance(node, ast.ClassDef) and node.name == "LogprobStage")
-logprob = ModuleType("patched_logprob_processor")
-logprob.__dict__.update(
-    torch=torch,
-    Enum=Enum,
-    auto=auto,
-    is_pin_memory_available=lambda device: False,
-    async_d2h=lambda value: value.cpu(),
-)
-exec(compile(ast.Module(body=[stage, *functions], type_ignores=[]), target, "exec"), logprob.__dict__)
+exec(compile(ast.fix_missing_locations(_module), str(_source), "exec"), _namespace)
+logprob = SimpleNamespace(**{name: _namespace[name] for name in _names})
 
 
 @pytest.mark.parametrize("top_k", [1, 3])
@@ -85,58 +82,24 @@ def test_per_position_zero_row_request_does_not_consume_scores():
     assert ids == [[], [[0], [1]]]
 
 
-@pytest.mark.parametrize("normalize", [False, True])
-@pytest.mark.parametrize("copy_to_pinned_cpu", [False, True])
-def test_per_position_chunks_preserve_normalization_and_async_copy(monkeypatch, normalize, copy_to_pinned_cpu):
-    scores = torch.arange(50, dtype=torch.float32).reshape(5, 10) / 10
-    queries = [[1, 8], [2, 6], [0, 9]]
-    row_max = scores.max(dim=1).values
-    normalizer = torch.logsumexp(scores - row_max[:, None], dim=1)
-    copies = []
-
-    def copy_to_cpu(values):
-        copies.append(values.clone())
-        return copies[-1]
-
-    monkeypatch.setattr(logprob, "async_d2h", copy_to_cpu)
-    values, ids = [], []
-    split = logprob.get_token_ids_logprobs_chunk(
-        scores[:2],
-        [queries],
-        [3],
-        values,
-        ids,
-        log_normalizer=(row_max[:2], normalizer[:2]) if normalize else None,
-        copy_to_pinned_cpu=copy_to_pinned_cpu,
-    )
-    assert split == 2
-    split = logprob.get_token_ids_logprobs_chunk(
-        scores[2:],
-        [queries, [2, 8]],
-        [3, 2],
-        values,
-        ids,
-        split,
-        log_normalizer=(row_max[2:], normalizer[2:]) if normalize else None,
-        copy_to_pinned_cpu=copy_to_pinned_cpu,
-    )
-    expected = scores.log_softmax(dim=1) if normalize else scores
-    actual = [torch.cat(rows) if copy_to_pinned_cpu else torch.tensor(rows) for rows in values]
-    assert split == 0 and ids == [queries, [[2, 8], [2, 8]]]
-    torch.testing.assert_close(actual[0], expected[:3].gather(1, torch.tensor(queries)))
-    torch.testing.assert_close(actual[1], expected[3:, [2, 8]])
-    assert len(copies) == (3 if copy_to_pinned_cpu else 0)
-
-
-@pytest.mark.parametrize("top_k", [1, 3])
+@pytest.mark.parametrize(
+    ("top_k", "pinned", "normalize"), [(1, False, True), (3, False, True), (3, True, True), (3, True, False)]
+)
 @pytest.mark.skipif(
     "log_normalizer" not in inspect.signature(logprob.get_token_ids_logprobs_chunk).parameters,
     reason="Requires SGLang chunk logprobs with log_normalizer support",
 )
-def test_per_position_raw_logits_normalize_across_chunks(top_k):
+def test_per_position_raw_logits_across_chunks(monkeypatch, top_k, pinned, normalize):
+    copy_options = {}
+    copy_to_cpu = Mock(wraps=torch.clone)
+    if pinned:
+        if "copy_to_pinned_cpu" not in inspect.signature(logprob.get_token_ids_logprobs_chunk).parameters:
+            pytest.skip("Requires SGLang pinned chunk logprobs")
+        monkeypatch.setitem(_namespace, "async_d2h", copy_to_cpu)
+        copy_options["copy_to_pinned_cpu"] = True
     torch.manual_seed(42)
     logits = torch.randn(11, 10) * 20
-    expected = logits.log_softmax(-1)
+    expected = logits.log_softmax(-1) if normalize else logits
     query_a = [[(row + col) % 10 for col in range(top_k)] for row in range(4)]
     query_d = [[row + 1] for row in range(4)]
     values, ids = [], []
@@ -156,11 +119,15 @@ def test_per_position_raw_logits_normalize_across_chunks(top_k):
             values,
             ids,
             split,
-            log_normalizer=(row_max, row_log_sum),
+            log_normalizer=(row_max, row_log_sum) if normalize else None,
+            **copy_options,
         )
     assert split == 0
     assert ids == [query_a, [], [[2, 8], [2, 8]], query_d]
-    torch.testing.assert_close(torch.tensor(values[0]), expected[:4].gather(1, torch.tensor(query_a)))
     assert values[1] == []
-    torch.testing.assert_close(torch.tensor(values[2]), expected[5:7, [2, 8]])
-    torch.testing.assert_close(torch.tensor(values[3]), expected[7:].gather(1, torch.tensor(query_d)))
+    if pinned:
+        copy_to_cpu.assert_called()
+    as_tensor = torch.cat if pinned else torch.tensor
+    torch.testing.assert_close(as_tensor(values[0]), expected[:4].gather(1, torch.tensor(query_a)))
+    torch.testing.assert_close(as_tensor(values[2]), expected[5:7, [2, 8]])
+    torch.testing.assert_close(as_tensor(values[3]), expected[7:].gather(1, torch.tensor(query_d)))

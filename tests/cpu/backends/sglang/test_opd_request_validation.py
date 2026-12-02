@@ -2,52 +2,21 @@
 
 """CPU checks against the SGLang patch installed in the training image."""
 
-from __future__ import annotations
-
-import ast
 import re
 from array import array
 from concurrent.futures import Future
-from types import FunctionType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from relax.utils.opd.opd_main_worker import LogprobResponse
-from tests.tools.sglang_patch_source import extract_functions, patched_source
 
 
 torch = pytest.importorskip("torch")
 tokenizer_manager = pytest.importorskip("sglang.srt.managers.tokenizer_manager")
 schedule_batch = pytest.importorskip("sglang.srt.managers.schedule_batch")
-
-
-@pytest.fixture(autouse=True)
-def patched_opd_methods(monkeypatch):
-    # Exercise exactly the shipped 0.5.21 methods while using installed request
-    # data types. No installed package files are changed.
-    for module, cls, target, names in (
-        (
-            tokenizer_manager,
-            tokenizer_manager.TokenizerManager,
-            "managers/tokenizer_manager.py",
-            {"_create_tokenized_object", "_add_relax_logprob_base64"},
-        ),
-        (schedule_batch, schedule_batch.ScheduleBatch, "managers/schedule_batch.py", {"prepare_for_extend"}),
-    ):
-        target = f"python/sglang/srt/{target}"
-        nodes = extract_functions(patched_source(target), target, names)
-        for node in nodes:
-            node.decorator_list = []
-        namespace = dict(vars(module))
-        exec(compile(ast.Module(body=nodes, type_ignores=[]), target, "exec"), namespace)
-        for name in names:
-            loaded = namespace[name]
-            function = FunctionType(loaded.__code__, vars(module), name, loaded.__defaults__)
-            if name == "_add_relax_logprob_base64":
-                function = staticmethod(function)
-            monkeypatch.setattr(cls, name, function, raising=False)
 
 
 @pytest.fixture
