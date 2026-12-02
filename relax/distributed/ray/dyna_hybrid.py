@@ -20,6 +20,13 @@ logger = get_logger(__name__)
 
 def validate_dyna_hybrid(args: Any, resources: dict[str, int]) -> None:
     """Keep the experimental lifecycle on the native Megatron GRPO path."""
+    if not (args.fully_async and args.enable_weights_backuper and args.compute_advantages_and_returns):
+        raise ValueError(
+            "Dyna Hybrid requires fully_async, enable_weights_backuper and "
+            "compute_advantages_and_returns in the final config"
+        )
+    if getattr(args, "lora_rank", 0) > 0 and getattr(args, "lora_adapter_mode", False):
+        raise ValueError("Dyna Hybrid does not support --lora-adapter-mode on temporary rollout replicas")
     grace = getattr(args, "dyna_hybrid_publication_lend_grace_s", 10.0)
     if not isinstance(grace, (int, float)) or not math.isfinite(grace) or grace < 0:
         raise ValueError("Hybrid publication lend grace must be a finite nonnegative number of seconds")
@@ -148,7 +155,9 @@ class DynaHybridRolloutMixin:
         return "active"
 
     def _set_dyna_hybrid_publication_pause(self, is_updating: bool) -> None:
-        if getattr(self.args, "dyna_hybrid_pause_dispatch_during_publication", False):
+        if getattr(self.args, "dyna_hybrid_rollout", False) and getattr(
+            self.args, "dyna_hybrid_pause_dispatch_during_publication", False
+        ):
             from relax.engine.rollout.sglang_rollout import set_hybrid_publication_pause
             from relax.utils.async_utils import run
 

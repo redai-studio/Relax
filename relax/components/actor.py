@@ -418,10 +418,10 @@ class Actor(Base):
         self._recovery.wait(refs)
         if self.config.train_backend == "megatron":
             lending = None
-            if getattr(self.config, "dyna_hybrid_lend_during_publication_wait", False):
+            if dyna_hybrid and getattr(self.config, "dyna_hybrid_lend_during_publication_wait", False):
                 lending = self._lend_hybrid_gpus_while_waiting
             reuse_train_state = None
-            if getattr(self.config, "dyna_hybrid_reuse_resident_training", False):
+            if dyna_hybrid and getattr(self.config, "dyna_hybrid_reuse_resident_training", False):
                 reuse_train_state = self._hybrid_next_training_partition_is_ready
             synchronized = self._recovery.synchronize(
                 lambda: complete_inference_step(
@@ -456,8 +456,9 @@ class Actor(Base):
         if not ray.get(self.rollout_manager.dyna_hybrid_needs_rollout.remote(next_step)):
             return None
 
-        self._logger.info("Hybrid GPU phase step=%s phase=actor_park", self.step)
-        self._recovery.wait(self.actor_model.async_inference_call("sleep"))
+        if getattr(self.config, "dyna_hybrid_reuse_resident_training", False):
+            self._logger.info("Hybrid GPU phase step=%s phase=actor_park", self.step)
+            self._recovery.wait(self.actor_model.async_inference_call("sleep"))
         if not ray.get(self.rollout_manager.dyna_hybrid_resume.remote(next_step)):
             self._logger.info("Hybrid GPU phase step=%s phase=publication_wait", self.step)
             return None

@@ -29,7 +29,8 @@ class GenerationAborted(Exception):
 
 
 class GenerationDispatchGate:
-    """Keep unsent requests in the rollout process during weight publication."""
+    """Keep unsent requests in the rollout process during weight
+    publication."""
 
     def __init__(self, paused: bool = False) -> None:
         self.open = asyncio.Event()

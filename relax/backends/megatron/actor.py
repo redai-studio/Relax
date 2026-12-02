@@ -392,6 +392,12 @@ class MegatronTrainRayActor(TrainRayActor):
         """
         return not is_offline_mode(self.args)
 
+    @property
+    def _reuse_dyna_hybrid_training_state(self) -> bool:
+        return getattr(self.args, "dyna_hybrid_rollout", False) and getattr(
+            self.args, "dyna_hybrid_reuse_resident_training", False
+        )
+
     def __del__(self) -> None:
         # Best-effort detach on graceful teardown; ray.kill / fate-sharing
         # kills skip destructors, in which case the Mooncake master TTL
@@ -867,7 +873,11 @@ class MegatronTrainRayActor(TrainRayActor):
                 for module in model_chunk.modules():
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
-        if getattr(self.args, "dyna_hybrid_overlap_nccl_cooldown", False) and device_utils.is_cuda_available:
+        if (
+            getattr(self.args, "dyna_hybrid_rollout", False)
+            and getattr(self.args, "dyna_hybrid_overlap_nccl_cooldown", False)
+            and device_utils.is_cuda_available
+        ):
             destroy_process_groups(post_destroy_delay=0.0)
             self._hybrid_group_reuse_after = time.monotonic() + 2.0
         else:
@@ -2587,7 +2597,7 @@ class MegatronTrainRayActor(TrainRayActor):
         Advantages are computed after all sub-batches are collected to ensure correct
         global normalization across the full batch and DP group.
         """
-        reuse_resident = getattr(self.args, "dyna_hybrid_reuse_resident_training", False)
+        reuse_resident = self._reuse_dyna_hybrid_training_state
         if self.args.offload_train and (not reuse_resident or getattr(self, "_training_state_parked", True)):
             self.wake_up()
         logger.info(f"start to get rollout_id: {rollout_id} data from transfer queue for train_hybrid.")
@@ -2919,10 +2929,13 @@ class MegatronTrainRayActor(TrainRayActor):
             return
         self._flush_resident_sft_parameters()
 
-        # torch dist may trigger nccl communication during saving; resume the
-        # paused model (process groups + tms) so save can issue collectives and
-        # touch GPU tensors.
-        if self.args.offload_train and self._per_step_rollout:
+        # Checkpoint collectives need the training groups. A resident Hybrid
+        # actor already owns them and still needs them to publish its weights.
+        keep_resident_groups = self._reuse_dyna_hybrid_training_state and not getattr(
+            self, "_training_state_parked", True
+        )
+        reload_for_save = self.args.offload_train and self._per_step_rollout and not keep_resident_groups
+        if reload_for_save:
             reload_process_groups()
 
         if self.args.async_save:
@@ -2982,7 +2995,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
             save_hf_model(self.args, rollout_id, self.model, force_sync=force_sync)
 
-        if self.args.offload_train and self._per_step_rollout:
+        if reload_for_save:
             destroy_process_groups()
 
     def _advance_keep_old_actor_queue(self) -> None:
@@ -3052,7 +3065,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self._flush_resident_sft_parameters()
 
         if getattr(self, "_use_dcs_hybrid_weight_sync", False):
-            keep_resident = getattr(self.args, "dyna_hybrid_reuse_resident_training", False)
+            keep_resident = self._reuse_dyna_hybrid_training_state
             if self.args.offload_train and (not keep_resident or getattr(self, "_training_state_parked", True)):
                 self.wake_up()
             published = False

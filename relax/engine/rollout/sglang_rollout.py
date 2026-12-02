@@ -148,7 +148,8 @@ class GenerateState(metaclass=SingletonMeta):
         self.permit_manager = InferencePermitManager(capacity, resizable=getattr(args, "dyna_hybrid_rollout", False))
         self.publication_gate = (
             GenerationDispatchGate(getattr(args, "_hybrid_publication_paused", False))
-            if getattr(args, "dyna_hybrid_pause_dispatch_during_publication", False)
+            if getattr(args, "dyna_hybrid_rollout", False)
+            and getattr(args, "dyna_hybrid_pause_dispatch_during_publication", False)
             else None
         )
         # Backward-compatible alias: same underlying semaphore, so the session-level
