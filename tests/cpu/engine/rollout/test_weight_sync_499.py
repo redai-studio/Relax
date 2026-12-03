@@ -439,6 +439,7 @@ def _rollout_args(**overrides):
         "rm_type_fallback": None,
         "disable_eval_async_judge": False,
         "defer_reward_to_post_process": False,
+        "use_opd": False,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
