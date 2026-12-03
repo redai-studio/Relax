@@ -829,8 +829,8 @@ class Rollout(Base):
 
     @app.get("/engines")
     async def get_engines(self, model_name: Optional[str] = None, schema_version: Optional[int] = None):
-        if schema_version == 2 and getattr(self, "_inference_gateway", None) is not None:
-            return await self._inference_gateway.engines(schema_version=2)
+        if schema_version == 2 and self._inference_gateway is not None:
+            return await self._inference_gateway.engines()
         if schema_version not in (None, 1):
             raise HTTPException(status_code=400, detail="Unsupported discovery schema_version")
         result = await self.rollout_manager.get_engines_info.remote(model_name)
@@ -933,7 +933,7 @@ class Rollout(Base):
 
     @app.post("/v1/chat/completions")
     async def chat_completions(self, request: Request):
-        if getattr(self, "_inference_gateway", None) is not None:
+        if self._inference_gateway is not None:
             return await self._inference_gateway.proxy(request, "v1/chat/completions")
         body = await request.body()
         try:
@@ -950,7 +950,7 @@ class Rollout(Base):
 
     @app.post("/generate")
     async def generate_request(self, request: Request):
-        if getattr(self, "_inference_gateway", None) is None:
+        if self._inference_gateway is None:
             raise HTTPException(status_code=404, detail="Managed generation is unavailable for this task")
         return await self._inference_gateway.proxy(request, "generate")
 

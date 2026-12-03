@@ -1772,17 +1772,6 @@ class SGLangEngine(RayActor):
             },
         )
 
-    def simulate_crash(self):
-        if self.args.rollout_external or not getattr(self, "process", None):
-            logger.info(
-                "simulate_crash called but no local engine process exists (rollout_external=%s); skip kill",
-                self.args.rollout_external,
-            )
-            return
-
-        logger.info(f"Simulating crash on engine {self.server_host}:{self.server_port}...")
-        self.shutdown()
-
     def unregister_dcs(self):
         if self.node_rank == 0 and self.checkpoint_engine_client is not None:
             logger.info(f"Unregistering checkpoint engine client for engine {self.server_host}:{self.server_port}...")

@@ -24,8 +24,9 @@ class RolloutHealthMonitor:
     - stop(): Stop the monitor thread completely (called during dispose)
     """
 
-    def __init__(self, engine_group, args):
+    def __init__(self, engine_group, args, *, require_confirmed_shutdown: bool = False):
         self._engine_group = engine_group
+        self._require_confirmed_shutdown = require_confirmed_shutdown
 
         self._thread = None
         self._stop_event = None
@@ -229,12 +230,23 @@ class RolloutHealthMonitor:
             if engine:
                 logger.info(f"Shutting down and killing engine at index {i}")
                 try:
-                    ray.get(engine.shutdown.remote())
-                    ray.get(engine.unregister_dcs.remote())
-                    ray.kill(engine)
-                    logger.info(f"Successfully killed engine at index {i}")
+                    shutdown = engine.shutdown.remote()
+                    if self._require_confirmed_shutdown:
+                        ray.get(shutdown, timeout=10)
+                    else:
+                        ray.get(shutdown)
                 except Exception as e:
-                    logger.warning(f"Fail to kill engine at index {i} (e: {e})")
+                    logger.warning(f"Engine shutdown at index {i} is unconfirmed: {e}")
+                    if self._require_confirmed_shutdown:
+                        self._engine_group.pending_shutdown_indices.add(i)
+                        continue
+                else:
+                    try:
+                        ray.get(engine.unregister_dcs.remote())
+                        ray.kill(engine)
+                        logger.info(f"Successfully killed engine at index {i}")
+                    except Exception as e:
+                        logger.warning(f"Fail to kill engine at index {i} (e: {e})")
             else:
                 logger.info(f"Engine at index {i} is already None")
             self._engine_group.all_engines[i] = None

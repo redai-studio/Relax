@@ -23,7 +23,7 @@ def _rank(rank: int, rendezvous: str, directory: str, fail: bool) -> None:
     ray.get = lambda value: value
     entered = False
 
-    def begin(source):
+    def begin():
         if fail:
             raise RuntimeError("manager rejected admission")
         return "weight-token"

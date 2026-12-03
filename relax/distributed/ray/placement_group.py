@@ -66,11 +66,12 @@ class InfoActor:
         # this original list, so their local index must use the same mapping.
         from ray._private.worker import global_worker
 
-        physical = int(ray_get_device_ids()[0])
+        ip, gpu_id = self.get_ip_and_gpu_id()
+        physical = int(gpu_id)
         resource = device_utils.get_ray_accelerator_name()
         visible = global_worker.original_visible_accelerator_ids.get(resource)
         local = [int(device) for device in visible].index(physical) if visible is not None else physical
-        return ray.get_runtime_context().get_node_id(), physical, local
+        return ip, gpu_id, ray.get_runtime_context().get_node_id(), local
 
 
 def sort_key(x):
@@ -151,31 +152,30 @@ def create_placement_group(
             ).remote()
         )
     try:
-        gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors])
         bindings = ray.get([actor.get_binding.remote() for actor in info_actors])
     finally:
         for actor in info_actors:
             ray.kill(actor)
 
-    bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
+    bundle_infos = [(i, ip, gpu_id) for i, (ip, gpu_id, _, _) in enumerate(bindings)]
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
     # Map from logical index -> physical GPU ID
-    pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
+    pg_reordered_gpu_ids = [info[2] for info in sorted_bundle_infos]
 
     for i in range(num_bundles):
         actual_bundle_index = pg_reordered_bundle_indices[i]
         logger.info(
             f"  bundle {i:4}, actual_bundle_index: {actual_bundle_index:4}, "
-            f"node: {gpu_ids[actual_bundle_index][0]}, gpu: {gpu_ids[actual_bundle_index][1]}"
+            f"node: {bindings[actual_bundle_index][0]}, gpu: {bindings[actual_bundle_index][1]}"
         )
 
     return ProbedPlacementGroup(
         pg,
         pg_reordered_bundle_indices,
         pg_reordered_gpu_ids,
-        tuple(bindings[index][0] for index in pg_reordered_bundle_indices),
         tuple(bindings[index][2] for index in pg_reordered_bundle_indices),
+        tuple(bindings[index][3] for index in pg_reordered_bundle_indices),
     )
 
 

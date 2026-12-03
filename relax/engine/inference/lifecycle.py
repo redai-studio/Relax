@@ -14,20 +14,33 @@ class AdmissionLedger:
 
     def __init__(self) -> None:
         self.fences: set[str] = set()
-        self.permits: dict[str, str] = {}
+        self.permits: set[str] = set()
+        self.unfinished_requests: dict[str, tuple[str, tuple[str, ...]]] = {}
         self.changed = asyncio.Condition()
 
-    def admit(self, model_id: str) -> str:
-        if self.fences:
-            raise RuntimeError("Inference admission is closed")
+    def admit(self) -> str:
         token = uuid4().hex
-        self.permits[token] = model_id
+        self.permits.add(token)
         return token
 
     async def complete(self, token: str) -> None:
         async with self.changed:
-            self.permits.pop(token, None)
+            self.permits.discard(token)
+            self.unfinished_requests.pop(token, None)
             self.changed.notify_all()
+
+    async def retain_unfinished(self, token: str, model_id: str, rids: tuple[str, ...]) -> None:
+        async with self.changed:
+            if token in self.permits:
+                self.unfinished_requests[token] = model_id, rids
+                self.changed.notify_all()
+
+    async def wait_for_active_requests(self, timeout: float) -> None:
+        """Wait for dispatchers to settle before shutting down the backend."""
+        async with self.changed:
+            await asyncio.wait_for(
+                self.changed.wait_for(lambda: self.permits <= self.unfinished_requests.keys()), timeout=timeout
+            )
 
     async def drain(self, fence: str, timeout: float) -> None:
         # A failure or cancellation deliberately leaves the fence closed.
@@ -49,9 +62,9 @@ def managed_weight_update(fn: Callable[..., Any]) -> Callable[..., Any]:
         from relax.distributed.ray.inference_handle import ManagedRolloutHandle
 
         handle = getattr(self, "rollout_manager", None)
-        manager = handle.inference_manager if isinstance(handle, ManagedRolloutHandle) else None
-        if manager is None:
+        if not isinstance(handle, ManagedRolloutHandle):
             return fn(self, *args, **kwargs)
+        manager = handle.inference_manager
         import ray
         import torch.distributed as dist
 
@@ -72,7 +85,7 @@ def managed_weight_update(fn: Callable[..., Any]) -> Callable[..., Any]:
                 raise RuntimeError(f"Inference weight-update fence failed: {outcome[1]}")
             return outcome[0]
 
-        token = rank_zero(lambda: ray.get(manager.begin_weight_update.remote("backend")))
+        token = rank_zero(lambda: ray.get(manager.begin_weight_update.remote()))
         result = fn(self, *args, **kwargs)
         rank_zero(lambda: ray.get(manager.end_weight_update.remote(token)))
         return result

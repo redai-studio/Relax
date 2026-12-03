@@ -931,6 +931,8 @@ class RolloutManager(ReloadableMixin):
     _WEIGHT_SYNC_MAX_INIT_ATTEMPTS = Envs.RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS
 
     def __init__(self, args, pg, data_source=None, *, inference_only: bool = False):
+        self._inference_only = inference_only
+        self._engine_shutdown_confirmed = False
         self.pg = pg
         self.args = args
         self._engine_actor_states = _get_engine_actor_states()
@@ -988,10 +990,9 @@ class RolloutManager(ReloadableMixin):
         if not self.args.debug_train_only and self.args.use_fault_tolerance:
             for srv in self.servers.values():
                 for group in srv.engine_groups:
-                    monitor = RolloutHealthMonitor(group, args)
+                    monitor = RolloutHealthMonitor(group, args, require_confirmed_shutdown=inference_only)
                     monitor.start()
                     self._health_monitors.append(monitor)
-            self._ci_fault_injection_pending = self.args.ci_test  # Flag for CI fault injection
         self.status = None
 
         # In-process singleton so user code running inside this actor (notably
@@ -1052,28 +1053,6 @@ class RolloutManager(ReloadableMixin):
         with self._engine_lifecycle_lock:
             return self._training_weight_updating or self._scale_out_weight_updating
 
-    def _try_ci_fault_injection(self):
-        """Try to inject fault during generate (when health monitor is
-        running)."""
-        if not self._ci_fault_injection_pending:
-            return
-
-        # Only inject fault once
-        self._ci_fault_injection_pending = False
-
-        if self.server and self.server.engine_groups[0].all_engines and self.server.engine_groups[0].all_engines[0]:
-            logger.info("CI Fault Injection: Simulating crash on engine 0 during generate")
-            try:
-                # This will cause the ray actor to exit
-                self.server.engine_groups[0].all_engines[0].simulate_crash.remote()
-                # Wait for health monitor to detect the crash and mark engine as None
-                # health_check_interval + health_check_timeout + buffer
-                wait_time = self.args.rollout_health_check_interval + self.args.rollout_health_check_timeout + 5
-                logger.info(f"CI Fault Injection: Waiting {wait_time}s for health monitor to detect crash")
-                time.sleep(wait_time)
-            except Exception as e:
-                logger.warning(f"CI Fault Injection failed: {e}")
-
     def dispose(self):
         try:
             # Signal every monitor before bounded joins so a stalled health
@@ -1085,7 +1064,14 @@ class RolloutManager(ReloadableMixin):
             self._stop_eviction_monitor(timeout=max(0.0, deadline - time.monotonic()))
             for monitor in self._health_monitors:
                 monitor.stop(timeout=max(0.0, deadline - time.monotonic()))
-            self._shutdown_all_engines()
+            if getattr(self, "_inference_only", False) and (
+                self._eviction_monitor_thread is not None
+                or any(monitor._thread is not None for monitor in self._health_monitors)
+            ):
+                raise RuntimeError("Engine topology monitors are still stopping")
+            if not getattr(self, "_engine_shutdown_confirmed", False):
+                self._shutdown_all_engines()
+                self._engine_shutdown_confirmed = True
         finally:
             try:
                 # Deregister the worker's Mooncake segment before a fast restart.
@@ -1095,7 +1081,10 @@ class RolloutManager(ReloadableMixin):
                 self.data_system_client = None
                 # Routers are child processes of this Ray actor, so its process
                 # owns the registry; the Controller driver's registry is separate.
-                stop_launched_routers()
+                if not getattr(self, "_inference_only", False) or self._engine_shutdown_confirmed:
+                    stop_launched_routers()
+        if getattr(self, "_inference_only", False) and _LAUNCHED_ROUTER_PROCESSES:
+            raise RuntimeError("Router process exit is unconfirmed")
 
     def _shutdown_all_engines(self, timeout: float = 15.0):
         """Shut down all SGLang engine actors and their child processes.
@@ -1197,8 +1186,6 @@ class RolloutManager(ReloadableMixin):
     async def generate(self, rollout_id):
         self.rollout_id = rollout_id
         self.health_monitoring_resume()
-        if self.args.ci_test and self.args.use_fault_tolerance and rollout_id >= 2:
-            self._try_ci_fault_injection()
         output = await asyncio.to_thread(
             call_rollout_fn,
             self.generate_rollout,
@@ -2517,7 +2504,9 @@ class RolloutManager(ReloadableMixin):
 
         # Step 7: Register health monitor
         if self.args.use_fault_tolerance:
-            monitor = RolloutHealthMonitor(engine_group, self.args)
+            monitor = RolloutHealthMonitor(
+                engine_group, self.args, require_confirmed_shutdown=self._inference_only
+            )
             monitor.start()
             self._health_monitors.append(monitor)
 
@@ -4518,6 +4507,10 @@ class RolloutManager(ReloadableMixin):
                     group.eviction_requested = False
                 if completed and group.lifecycle_status is EngineGroupLifecycle.DRAINING:
                     group.lifecycle_status = EngineGroupLifecycle.ACTIVE
+
+        on_eviction_settled = getattr(self, "_on_eviction_settled", None)
+        if on_eviction_settled is not None:
+            on_eviction_settled()
 
 
 def _allocate_rollout_engine_addr_and_ports_external(args, rollout_engines):

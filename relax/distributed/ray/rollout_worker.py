@@ -16,24 +16,6 @@ from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
 from relax.utils.tracking_utils import init_tracking
 
 
-class _InferencePort:
-    def __init__(self, args: Any, manager: Any) -> None:
-        self.args = args
-        self.manager = manager
-
-    async def resume_health_monitoring(self) -> None:
-        await self.manager.pool_call.remote("health_monitoring_resume")
-
-    async def inject_ci_fault(self) -> None:
-        await self.manager.inject_ci_fault.remote()
-
-    async def onload_kv(self) -> None:
-        await self.manager.pool_call.remote("onload_kv")
-
-    def router_base_url(self, model_name: str = "default") -> str:
-        return f"http://{self.args.sglang_router_ip}:{self.args.sglang_router_port}"
-
-
 @ray.remote(num_cpus=1, num_gpus=0)
 class RolloutWorker:
     def __init__(self, args: Any, data_source: Any, manager: Any) -> None:
@@ -45,7 +27,7 @@ class RolloutWorker:
         init_http_client(args)
         client = attach_tq_client(args.tq_config, role="rollout_worker")
         try:
-            self.workload = RolloutWorkload(args, data_source, client, _InferencePort(args, manager))
+            self.workload = RolloutWorkload(args, data_source, client)
         except BaseException:
             detach_tq_client()
             raise

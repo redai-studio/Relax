@@ -1,23 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Request execution shared by every inference entry point.
-
-One request runs as: resolve its model and target from the Manager snapshot ->
-take a Manager permit -> send -> release (abort what the engine may still run,
-then return the permit exactly once). The Gateway and the GenRM backend
-``/generate`` both run their requests through :class:`InferenceRequestExecutor`;
-only their payload adaptation differs.
-
-Retry contract: a send that fails before a connection carried the request
-(connect error or timeout, pool timeout) re-resolves the target and is retried,
-since no engine saw it. Once the request was sent and its outcome is unknown
-(read error or timeout, reset, a 5xx reply) it is never replayed: engines have
-no idempotent request protocol, so it is aborted and the failure reported.
-"""
+"""Execute admitted inference requests and release their permits."""
 
 import asyncio
 import inspect
-import itertools
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -26,16 +12,14 @@ from typing import Any
 import httpx
 import ray
 
-from relax.engine.inference.routing import RoutingError, resolve_model, select_target
+from relax.engine.inference.routing import RoutingError
 from relax.engine.inference.types import Role, RoleSnapshot
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
 
 _ABORT_TIMEOUT_S = 10.0
-_RETRY_BACKOFF_S = 0.3
 
 # Failures raised before any byte of the request reached the upstream.
 _NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -112,18 +96,12 @@ def assign_backend_rids(request: AdmittedRequest, payload: dict[str, Any]) -> No
 
 
 class InferenceRequestExecutor:
-    """Runs admitted requests of one role against the Manager's targets.
-
-    The Manager behind ``manager_handle`` is the only state source; the
-    executor keeps none besides a round-robin cursor.
-    """
+    """Send requests to the targets admitted by the Manager."""
 
     def __init__(self, role: str | Role, manager_handle: Any, client: httpx.AsyncClient) -> None:
         self.role = Role(role)
         self.manager_handle = manager_handle
         self.client = client
-        # Rotates across direct-eligible replicas; a Router target ignores it.
-        self._cursor = itertools.count()
 
     async def manager_call(self, method: str, *args: Any) -> Any:
         value = getattr(self.manager_handle, method).remote(*args)
@@ -134,33 +112,26 @@ class InferenceRequestExecutor:
     async def snapshot(self) -> RoleSnapshot:
         return await self.manager_call("snapshot", self.role)
 
-    async def resolve(self, *, model: str | None = None, route_key: str | None = None) -> tuple[str, str, bool]:
-        """Return ``(target, model_id, via_router)``, or raise
-        :class:`RoutingError`."""
-        snapshot = await self.snapshot()
-        selected = resolve_model(snapshot, model=model, route_key=route_key)
-        target = select_target(selected, cursor=next(self._cursor)).base_url.rstrip("/")
-        return target, selected.model_id, target == (selected.router_url or "").rstrip("/")
-
     async def admit(self, trace_id: str, *, model: str | None = None, route_key: str | None = None) -> AdmittedRequest:
         """Resolve a target and take a permit for it.
 
         Raises :class:`RoutingError` when no target resolves or the Manager
         refuses the admission (503, e.g. the model is draining).
         """
-        target, model_id, via_router = await self.resolve(model=model, route_key=route_key)
-        call = asyncio.ensure_future(self.manager_call("admit_request", self.role, model_id, trace_id))
+        call = asyncio.ensure_future(self.manager_call("admit_request", self.role, model, route_key))
         try:
-            permit = await asyncio.shield(call)
+            target, model_id, via_router, permit = await asyncio.shield(call)
         except asyncio.CancelledError:
             # The Manager may already hold the permit while its reply is in
             # flight; no caller cleanup sees it yet, so return it here.
             await self._return_unclaimed_permit(call, trace_id)
             raise
+        except RoutingError:
+            raise
         except Exception as exc:
             logger.warning("Inference request %s admission failed: %s", trace_id, exc)
             raise RoutingError(
-                "unavailable", "Inference request is not admitted", status_code=503, model_id=model_id
+                "unavailable", "Inference request is not admitted", status_code=503, model_id=model
             ) from exc
         return AdmittedRequest(
             model_id=model_id,
@@ -179,7 +150,7 @@ class InferenceRequestExecutor:
         """
         while True:
             try:
-                permit = await asyncio.shield(call)
+                _, _, _, permit = await asyncio.shield(call)
                 break
             except asyncio.CancelledError:
                 if call.cancelled():
@@ -199,34 +170,13 @@ class InferenceRequestExecutor:
                 return
 
     async def send(self, request: AdmittedRequest, build: Callable[[str], httpx.Request]) -> httpx.Response:
-        """Send ``build(target)`` and return the unread, streamed response.
-
-        Only failures before the request was sent are retried, each against a
-        freshly resolved target of the same model; see the module docstring.
-        """
-        attempts = max(1, self._connect_attempts())
-        for attempt in range(1, attempts + 1):
-            # Set first: a cancellation mid-send may already have reached an engine.
-            request.dispatched = True
-            try:
-                return await self.client.send(build(request.target), stream=True)
-            except _NOT_SENT_ERRORS as exc:
-                request.dispatched = False
-                if attempt >= attempts:
-                    raise
-                logger.warning(
-                    "Inference request %s could not reach %s (attempt %d/%d): %s",
-                    request.rid,
-                    request.target,
-                    attempt,
-                    attempts,
-                    exc,
-                )
-                await asyncio.sleep(_RETRY_BACKOFF_S * attempt)
-                # The endpoint may be gone and recovered elsewhere; a model that
-                # stopped admitting meanwhile raises RoutingError here.
-                request.target, _, request.via_router = await self.resolve(model=request.model_id)
-        raise AssertionError("unreachable")
+        upstream = build(request.target)
+        request.dispatched = True
+        try:
+            return await self.client.send(upstream, stream=True)
+        except _NOT_SENT_ERRORS:
+            request.dispatched = False
+            raise
 
     async def read(self, request: AdmittedRequest, response: httpx.Response) -> bytes:
         """Read and close a non-streamed response.
@@ -288,20 +238,21 @@ class InferenceRequestExecutor:
                 raise asyncio.CancelledError
 
     async def release(self, request: AdmittedRequest) -> None:
-        """Abort what may still run, then return the permit, exactly once."""
+        """Return completed permits and retain requests with uncertain outcomes."""
         if request.released:
             return
         request.released = True
         try:
             if request.dispatched and not request.finished:
-                await self.abort(request)
-        finally:
-            try:
-                await self.manager_call("complete_request", request.permit)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to complete inference request %s (permit %s): %s", request.rid, request.permit, exc
+                # The abort endpoint acknowledges submission, not scheduler exit.
+                await self.manager_call(
+                    "retain_unfinished_request", request.permit, request.model_id, request.engine_rids or (request.rid,)
                 )
+                await self.abort(request)
+            else:
+                await self.manager_call("complete_request", request.permit)
+        except Exception as exc:
+            logger.warning("Failed to clean up inference request %s (permit %s): %s", request.rid, request.permit, exc)
 
     async def abort(self, request: AdmittedRequest) -> None:
         """Send an abort for the request to the engines that may run it.
@@ -312,8 +263,6 @@ class InferenceRequestExecutor:
         that the request left the running batch.
         """
         rids = (request.rid,) if request.engine_rids is None else request.engine_rids
-        if not rids:
-            return
         if request.via_router:
             try:
                 urls = await self._worker_base_urls(request.target)
@@ -332,8 +281,12 @@ class InferenceRequestExecutor:
             return_exceptions=True,
         )
         for (url, rid), result in zip(targets, results, strict=False):
-            if isinstance(result, BaseException):
-                logger.warning("Abort of %s at %s failed: %s", rid, url, result)
+            try:
+                if isinstance(result, BaseException):
+                    raise result
+                result.raise_for_status()
+            except Exception as exc:
+                logger.warning("Abort of %s at %s failed: %s", rid, url, exc)
 
     async def _worker_base_urls(self, target: str) -> list[str]:
         from relax.utils.http_utils import router_worker_base_urls
@@ -347,9 +300,6 @@ class InferenceRequestExecutor:
             response.raise_for_status()
             urls = list(response.json()["urls"])
         return router_worker_base_urls(urls)
-
-    def _connect_attempts(self) -> int:
-        return Envs.GENRM_ENGINE_RETRY_ATTEMPTS if self.role == Role.GENRM else 1
 
 
 __all__ = ["AdmittedRequest", "InferenceRequestExecutor", "assign_backend_rids", "new_backend_rid"]

@@ -12,42 +12,12 @@ import ray
 
 from relax.engine.inference.discovery import new_manager_epoch
 from relax.engine.inference.lifecycle import AdmissionLedger
-from relax.engine.inference.placement import PlacementPlanner
+from relax.engine.inference.routing import RoutingError, resolve_model_id
 from relax.engine.inference.types import LifecycleState, Role, RoleSnapshot, RoutingSpec
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-
-# Explicit surface: private/workload methods cannot bypass the engine owner.
-POOL_METHODS = frozenset(
-    {
-        "get_rollout_engines_and_lock",
-        "get_weight_sync_lock",
-        "get_router_address",
-        "get_engines_info",
-        "get_status",
-        "check_weights",
-        "health_monitoring_pause",
-        "health_monitoring_resume",
-        "recover_rollout_engines",
-        "register_recovered_engines",
-        "clear_num_new_engines",
-        "set_force_unhealthy",
-        "create_scale_out_request",
-        "execute_scale_out",
-        "get_scale_out_status",
-        "cancel_scale_out_request",
-        "list_all_scale_out_requests",
-        "cancel_all_scale_out_requests",
-        "create_scale_in_request",
-        "execute_scale_in",
-        "get_scale_in_status",
-        "list_all_scale_in_requests",
-        "sync_weights_for_scaled_out_engines",
-        "cancel_scale_out",
-    }
-)
 
 
 async def _blocking(fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -78,7 +48,6 @@ async def _blocking(fn: Any, *args: Any, **kwargs: Any) -> Any:
 class InferenceManager:
     def __init__(self) -> None:
         self.pool: Any = None
-        self.placement = PlacementPlanner()
         self.ledger = AdmissionLedger()
         self.epoch = new_manager_epoch()
         self.revision = 0
@@ -86,37 +55,43 @@ class InferenceManager:
         self.state = LifecycleState.STARTING
         self.memory_ready = False
         self._transition = asyncio.Lock()
-        self._updates: dict[str, str] = {}
+        self._readiness_changed = asyncio.Event()
+        self._updates: set[str] = set()
         self._disposed = False
         self._closing = False
         self._cleanup_task: asyncio.Task | None = None
+        self._worker_closed = False
         self._active_calls: set[asyncio.Future] = set()
         self._recipients: set[str] = set()
 
     async def start(self, args: Any, binding: Any) -> dict[str, Any]:
-        from relax.distributed.ray.inference_pool import RolloutPool, plan_rollout
+        from relax.distributed.ray.inference_pool import RolloutPool
 
         async with self._transition:
             if self._closing or self._disposed:
                 raise RuntimeError("Inference manager is closed")
             if self.pool is None:
-                await _blocking(plan_rollout, args, binding, self.placement)
+                loop = asyncio.get_running_loop()
 
                 def create_pool() -> None:
                     # Publish ownership inside the operation, even if the RPC
                     # caller is cancelled before receiving the startup reply.
                     self.pool = RolloutPool(args, binding)
+                    self.pool.backend._on_eviction_settled = lambda: loop.call_soon_threadsafe(
+                        self._readiness_changed.set
+                    )
 
                 await _blocking(create_pool)
                 self._recipients = set(self.pool.synced_actor_ids)
                 self.memory_ready = True
                 self.state = LifecycleState.READY
+                self._readiness_changed.set()
             primary = next(iter(self.pool.backend.servers))
             return self.pool.backend.get_router_address(primary)
 
     async def snapshot(self, role: Role | str = Role.ROLLOUT) -> RoleSnapshot:
-        if Role(role) is not Role.ROLLOUT or self.pool is None:
-            raise RuntimeError("Inference role is not registered")
+        if self.pool is None:
+            raise RuntimeError("Rollout pool is not running")
         ready = self.memory_ready and not self.ledger.fences
         models = self.pool.observe(ready=ready, state=self.state)
         topology = tuple(
@@ -143,62 +118,80 @@ class InferenceManager:
             RoutingSpec(default_model=names[0] if names else None, route_key_to_model=tuple((n, n) for n in names)),
         )
 
-    async def admit_request(self, role: Role | str, model_id: str, trace_id: str | None = None) -> str:
-        # No await between the final observation and recording the permit.
-        snapshot = await self.snapshot(role)
-        model = next((model for model in snapshot.models if model.model_id == model_id), None)
-        if model is None or not model.admission:
-            raise RuntimeError("Inference model is not ready")
-        return self.ledger.admit(model_id)
+    async def admit_request(
+        self, role: Role | str, model: str | None = None, route_key: str | None = None
+    ) -> tuple[str, str, bool, str]:
+        if self.pool is None:
+            raise RuntimeError("Rollout pool is not running")
+        model_id = resolve_model_id(self.pool.backend.servers, model, route_key)
+        target = None
+        if self.memory_ready and not self.ledger.fences:
+            try:
+                target = self.pool.route_target(model_id)
+            except BlockingIOError:
+                pass
+        if target is None:
+            raise RoutingError("unavailable", "Model is not accepting requests", status_code=503, model_id=model_id)
+        # Target selection and permit registration share one actor-loop turn.
+        return target, model_id, True, self.ledger.admit()
 
     async def wait_ready(self, role: Role | str, model_id: str | None = None) -> None:
-        """Internal generation pauses across normal weight/memory
-        transitions."""
-        deadline = asyncio.get_running_loop().time() + 120
-        while True:
-            if self._closing or self._disposed:
-                raise RuntimeError("Inference manager is closing")
-            if self.state is LifecycleState.DEAD:
-                raise RuntimeError("Inference manager cannot restore engine residency")
-            if asyncio.get_running_loop().time() >= deadline:
-                raise TimeoutError("Inference model did not become ready within 120 seconds")
-            if any(
-                model.admission and (model_id is None or model.model_id == model_id)
-                for model in (await self.snapshot(role)).models
-            ):
-                return
-            await asyncio.sleep(0.05)
+        """Internal generation pauses across weight, memory and topology
+        changes."""
+
+        async def wait() -> None:
+            while True:
+                self._readiness_changed.clear()
+                if self._closing or self._disposed:
+                    raise RuntimeError("Inference manager is closing")
+                if self.state is LifecycleState.DEAD:
+                    raise RuntimeError("Inference manager cannot restore engine residency")
+                if self.pool is None:
+                    raise RuntimeError("Rollout pool is not running")
+                if self.memory_ready and not self.ledger.fences:
+                    names = self.pool.backend.servers
+                    try:
+                        if any(self.pool.route_target(name) for name in names if model_id is None or name == model_id):
+                            return
+                    except BlockingIOError:
+                        await asyncio.to_thread(self.pool.wait_for_topology)
+                        continue
+                await self._readiness_changed.wait()
+
+        try:
+            await asyncio.wait_for(wait(), timeout=120)
+        except TimeoutError as exc:
+            raise TimeoutError("Inference model did not become ready within 120 seconds") from exc
 
     async def complete_request(self, permit: str) -> None:
         await self.ledger.complete(permit)
 
-    async def begin_weight_update(self, source: str) -> str:
+    async def retain_unfinished_request(self, permit: str, model_id: str, rids: tuple[str, ...]) -> None:
+        await self.ledger.retain_unfinished(permit, model_id, rids)
+
+    async def begin_weight_update(self) -> str:
         if self._closing or self._disposed or self.pool is None:
             raise RuntimeError("Inference manager is not running")
         token = uuid4().hex
-        self._updates[token] = source
+        self._updates.add(token)
         await self.ledger.drain(token, timeout=120)
         return token
 
     async def end_weight_update(self, token: str) -> None:
-        if token not in self._updates:
-            raise ValueError("Unknown weight-update token")
-        self._updates.pop(token)
+        self._updates.remove(token)
         if self.pool is not None:
             self.pool.mark_synced(self._recipients)
         self.ledger.fences.discard(token)
         self.ledger.fences.discard("recovery")
+        self._readiness_changed.set()
 
     async def begin_rollout(self, rollout_id: int) -> None:
         if self.pool is None or self._closing or self._disposed:
             raise RuntimeError("Inference manager is not running")
         self.pool.backend.rollout_id = rollout_id
-        await _blocking(self.pool.backend.health_monitoring_resume)
-
-    async def inject_ci_fault(self) -> None:
-        if self.pool is None or self._closing or self._disposed:
-            raise RuntimeError("Inference manager is not running")
-        await _blocking(self.pool.backend._try_ci_fault_injection)
+        for monitor in self.pool.backend._health_monitors:
+            if not monitor.is_checking_enabled():
+                monitor.resume()
 
     async def pool_call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         releasing_weights = method == "set_weight_updating" and not (args[0] if args else kwargs["is_updating"])
@@ -215,6 +208,7 @@ class InferenceManager:
         finally:
             self._active_calls.discard(completed)
             completed.set_result(None)
+            self._readiness_changed.set()
 
     async def _pool_call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         if self.pool is None or self._disposed:
@@ -265,8 +259,6 @@ class InferenceManager:
                     self.ledger.fences.discard("fully_async")
                     self.ledger.fences.discard("recovery")
                 return True
-        if method not in POOL_METHODS:
-            raise ValueError(f"Unsupported inference pool operation: {method}")
         if method == "recover_rollout_engines":
             await self.ledger.drain("recovery", timeout=120)
         result = await _blocking(getattr(backend, method), *args, **kwargs)
@@ -297,71 +289,56 @@ class InferenceManager:
     async def dispose(self, worker: Any = None) -> None:
         self._closing = True
         self.ledger.fences.add("shutdown")
-        if self._cleanup_task is None:
+        self._readiness_changed.set()
+        if self._cleanup_task is None or (self._cleanup_task.done() and not self._disposed):
             self._cleanup_task = asyncio.create_task(self._dispose(worker))
-        cleanup = self._cleanup_task
-        cancelled = False
-        while True:
-            try:
-                await asyncio.shield(cleanup)
-                break
-            except asyncio.CancelledError:
-                if cleanup.cancelled():
-                    raise
-                cancelled = True
-        if cancelled:
-            raise asyncio.CancelledError
+        # A cancelled caller can leave while the Manager continues cleanup.
+        await asyncio.shield(self._cleanup_task)
 
     async def _dispose(self, worker: Any = None) -> None:
         self._closing = True
         self.ledger.fences.add("shutdown")
         if self.pool is not None:
-            cancel = getattr(self.pool.backend, "cancel_all_scale_out_requests", None)
-            if cancel is not None:
-                try:
-                    await _blocking(cancel)
-                except Exception:
-                    logger.exception("Could not cancel scale-out requests; waiting for their owners before cleanup")
+            try:
+                await _blocking(self.pool.backend.cancel_all_scale_out_requests)
+            except Exception:
+                logger.exception("Could not cancel scale-out requests; waiting for their owners before cleanup")
         # A running thread may still publish newly created engines. Preserve the
         # owner until it finishes; weight-update release and permits stay live.
         while self._active_calls:
             await asyncio.gather(*(asyncio.shield(task) for task in tuple(self._active_calls)), return_exceptions=True)
         async with self._transition:
-            self._disposed = True
-            self.ledger.fences.add("shutdown")
             try:
-                try:
-                    if self.pool is not None:
-                        # Dead engines leave empty slots in the backend topology.
-                        engines = [engine for engine in self.pool.backend.rollout_engines if engine is not None]
-                        if engines:
-                            await _blocking(
-                                ray.get, [engine.abort_requests.remote() for engine in engines], timeout=10
-                            )
-                except Exception:
-                    logger.exception("Could not abort residual requests during shutdown")
-                if worker is not None:
-                    await asyncio.wait_for(worker.close.remote(), timeout=30)
-                await self.ledger.drain("shutdown", timeout=10)
-            finally:
-                try:
-                    if self.pool is not None:
-                        await _blocking(self.pool.dispose)
-                        self.pool = None
-                        self.state = LifecycleState.DEAD
-                        self.memory_ready = False
-                finally:
-                    if worker is not None:
-                        ray.kill(worker)
+                if self.pool is not None:
+                    # Dead engines leave empty slots in the backend topology.
+                    engines = [engine for engine in self.pool.backend.rollout_engines if engine is not None]
+                    if engines:
+                        await _blocking(ray.get, [engine.abort_requests.remote() for engine in engines], timeout=10)
+            except Exception:
+                logger.exception("Could not abort residual requests during shutdown")
+            if worker is not None and not self._worker_closed:
+                await asyncio.wait_for(worker.close.remote(), timeout=30)
+                self._worker_closed = True
+            await self.ledger.wait_for_active_requests(timeout=10)
+            if self.pool is not None:
+                await _blocking(self.pool.dispose)
+                self.pool = None
+                self.state = LifecycleState.DEAD
+                self.memory_ready = False
+                # Pool disposal verifies shutdown of the engines and their Router.
+                for permit in tuple(self.ledger.unfinished_requests):
+                    await self.ledger.complete(permit)
+            await self.ledger.drain("shutdown", timeout=10)
+            if worker is not None:
+                ray.kill(worker)
+            self._disposed = True
 
 
 @ray.remote(num_cpus=0)
 def dispose_managed_rollout(manager: Any, worker: Any) -> None:
     """Release the CPU owner after cleanup, including on global restarts."""
-    try:
-        ray.get(manager.dispose.remote(worker))
-    finally:
-        ray.kill(manager)
+    ray.get(manager.dispose.remote(worker))
+    ray.kill(manager)
 
 
 def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: Any) -> tuple[Any, Any]:

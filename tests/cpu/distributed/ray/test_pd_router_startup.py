@@ -549,39 +549,3 @@ def test_owner_signals_all_monitors_before_bounded_join(monkeypatch, rollout_mod
     assert events[:5] == [("eviction", 0.0)] + [(f"health-{i}", 0.0) for i in range(4)]
     assert rollout_module.time.now == 5.0
     assert events[-2:] == [("engines", None), ("routers", None)]
-
-
-def test_pd_failed_init_cleanup_attempts_every_group(monkeypatch, rollout_module):
-    from conftest import make_rollout_server
-
-    groups = [make_engine_group(engines=[None], worker_type="decode") for _ in range(2)]
-    engines = [make_mock_engine() for _ in groups]
-    failed = object()
-    shutdown_failed = object()
-    engines[0].shutdown.remote.return_value = shutdown_failed
-    for group, engine in zip(groups, engines, strict=True):
-        group.pg = (object(), [0], [0])
-
-        def start(cursors, group=group, engine=engine):
-            group.all_engines[0] = engine
-            return [failed], cursors
-
-        monkeypatch.setattr(group, "start_engines", start)
-
-    def get(ref, timeout=None):
-        if isinstance(ref, list) and failed in ref:
-            raise RuntimeError("init failed")
-        if ref is shutdown_failed:
-            assert groups[1].pending_shutdown_indices == {0}
-            raise TimeoutError("cleanup unknown")
-        return mock_ray_get(ref, timeout)
-
-    monkeypatch.setattr(rollout_module.ray, "get", get)
-    monkeypatch.setattr(rollout_module.ray, "kill", Mock())
-    server = make_rollout_server(engine_groups=groups)
-    with pytest.raises(RuntimeError, match="release is unconfirmed"):
-        server.recover()
-    assert groups[0].all_engines == [engines[0]]
-    assert groups[1].all_engines == [None]
-    for engine in engines:
-        engine.shutdown.remote.assert_called_once()

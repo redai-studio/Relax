@@ -13,57 +13,55 @@ from typing import Any
 
 import ray
 
-from relax.engine.inference.placement import PlacementGroupView, PlacementOwner, PlacementPlanner, PlacementRequest
+from relax.engine.inference.placement import ProbedPlacementGroup
 from relax.engine.inference.types import LifecycleState, ModelSnapshot, ReplicaSnapshot
 from relax.utils.http_utils import _wrap_ipv6
 
 
-def plan_rollout(args: Any, binding: Any, planner: PlacementPlanner) -> None:
+def validate_rollout_placement(args: Any, binding: ProbedPlacementGroup) -> None:
     from relax.distributed.ray.rollout import _resolve_sglang_config
-    from relax.engine.inference.config import EngineGroupSpec, InferenceModelSpec
 
-    pg, indices, gpu_ids = binding
-    view = PlacementGroupView(
-        tuple(indices),
-        tuple(int(gpu) for gpu in gpu_ids),
-        PlacementOwner.CONTROLLER,
-        identity=pg,
-        node_ids=binding.node_ids,
-        local_gpu_ids=binding.local_gpu_ids,
-        bundle_count=pg.bundle_count,
-    )
-    requests = []
+    _, bundles, physical_gpus = binding
+    nodes = binding.node_ids
+    local_gpus = binding.local_gpu_ids or physical_gpus
+    if len(set(zip(nodes, physical_gpus, strict=True))) != len(bundles):
+        raise ValueError("Placement bundles reuse a physical GPU")
+    models = _resolve_sglang_config(args).models
+    if len({model.name for model in models}) != len(models):
+        raise ValueError("Rollout models must have unique names")
     offset = 0
-    for model in _resolve_sglang_config(args).models:
-        spec = InferenceModelSpec(
-            model.name,
-            model_path=model.model_path,
-            num_gpus_per_engine=model.num_gpus_per_engine,
-            engine_groups=[
-                EngineGroupSpec(group.worker_type, group.num_gpus, group.num_gpus_per_engine, dict(group.overrides))
-                for group in model.engine_groups
-            ],
-        ).resolved(args)
-        for index, group in enumerate(spec.engine_groups):
-            requests.append(
-                PlacementRequest(
-                    f"rollout/{model.name}/group-{index}",
-                    group.worker_type,
-                    group.num_gpus,
-                    group.num_gpus_per_engine,
-                    args.num_gpus_per_node,
-                    bundle_offset=offset,
-                    active=group.worker_type != "placeholder",
-                )
-            )
-            offset += group.num_gpus
-    planner.plan(requests, view)
+    for model in models:
+        model.resolve(args)
+        for group in model.engine_groups:
+            end = offset + group.num_gpus
+            if end > len(bundles):
+                raise ValueError(f"Placement group has too few bundles for {model.name}")
+            if group.worker_type != "placeholder":
+                size = group.num_gpus_per_engine
+                slot_size = min(size, args.num_gpus_per_node)
+                if slot_size < 1 or group.num_gpus % size or size % slot_size:
+                    raise ValueError(f"Placement must contain complete replicas for {model.name}")
+                for start in range(offset, end, size):
+                    replica_nodes = set()
+                    for first in range(start, start + size, slot_size):
+                        slot = slice(first, first + slot_size)
+                        node = nodes[first]
+                        gpu = local_gpus[first]
+                        if (
+                            node in replica_nodes
+                            or any(other != node for other in nodes[slot])
+                            or list(local_gpus[slot]) != list(range(gpu, gpu + slot_size))
+                        ):
+                            raise ValueError(f"Invalid node or GPU layout for {model.name} at bundle {first}")
+                        replica_nodes.add(node)
+            offset = end
 
 
 class RolloutPool:
     def __init__(self, args: Any, binding: Any) -> None:
         from relax.distributed.ray.rollout import RolloutManager, stop_launched_routers
 
+        validate_rollout_placement(args, binding)
         implementation = RolloutManager.__ray_metadata__.modified_class
         self.backend = implementation.__new__(implementation)
         try:
@@ -89,6 +87,65 @@ class RolloutPool:
 
     def mark_synced(self, actor_ids: set[str]) -> None:
         self.synced_actor_ids.update(actor_ids)
+
+    def _confirmed(self, group: Any, engine: Any, record: Any, metadata: Any, issue: str | None) -> bool:
+        return bool(
+            engine is not None
+            and metadata is not None
+            and issue is None
+            and record is not None
+            and not record.pending_router_registration
+            and (group.is_scaled_out or engine._actor_id.hex() in self.synced_actor_ids)
+        )
+
+    def route_target(self, name: str) -> str | None:
+        from relax.distributed.ray.rollout import EngineGroupLifecycle, _read_engine_metadata
+
+        lock = self.backend._engine_lifecycle_lock
+        if not lock.acquire(blocking=False):
+            raise BlockingIOError("Rollout topology is busy")
+        try:
+            server = self.backend.servers[name]
+            if (
+                not server.router_ip
+                or not server.router_port
+                or self.backend._training_weight_updating
+                or self.backend._scale_out_weight_updating
+            ):
+                return None
+
+            required = (
+                {"prefill", "decode"}
+                if any(
+                    group.worker_type in ("prefill", "decode") and group.all_engines for group in server.engine_groups
+                )
+                else {"regular"}
+            )
+            for group in server.engine_groups:
+                if group.worker_type not in required or group.lifecycle_status is not EngineGroupLifecycle.ACTIVE:
+                    continue
+                slots = group.all_engines
+                for first in range(0, len(slots) - group.nodes_per_engine + 1, group.nodes_per_engine):
+                    for slot in range(first, first + group.nodes_per_engine):
+                        engine = slots[slot]
+                        record = group.engine_init_records.get(slot)
+                        metadata, _, issue = _read_engine_metadata(
+                            group, slot, engine, record, self.backend._engine_actor_states
+                        )
+                        if not self._confirmed(group, engine, record, metadata, issue):
+                            break
+                    else:
+                        required.remove(group.worker_type)
+                        break
+                if not required:
+                    return f"http://{_wrap_ipv6(server.router_ip)}:{server.router_port}"
+            return None
+        finally:
+            lock.release()
+
+    def wait_for_topology(self) -> None:
+        with self.backend._engine_lifecycle_lock:
+            pass
 
     def observe(self, *, ready: bool, state: LifecycleState) -> tuple[ModelSnapshot, ...]:
         from relax.distributed.ray.rollout import EngineGroupLifecycle, _read_engine_metadata
@@ -126,14 +183,8 @@ class RolloutPool:
                         engine = slots[slot]
                         record = group.engine_init_records.get(slot)
                         metadata, _, issue = observations[slot]
-                        return bool(
-                            engine is not None
-                            and metadata is not None
-                            and issue is None
-                            and record is not None
-                            and not record.pending_router_registration
-                            and (group.is_scaled_out or engine._actor_id.hex() in self.synced_actor_ids)
-                            and group.lifecycle_status is EngineGroupLifecycle.ACTIVE
+                        return self._confirmed(group, engine, record, metadata, issue) and (
+                            group.lifecycle_status is EngineGroupLifecycle.ACTIVE
                         )
 
                     for slot, engine in enumerate(slots):

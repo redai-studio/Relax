@@ -49,10 +49,8 @@ def _run_create_placement_group(num_gpus=2, node_group_affinity=True, cluster_re
         return MagicMock(name="pg")
 
     def _fake_ray_get(arg):
-        # Second call passes a list of get_ip_and_gpu_id futures -> return one
-        # (ip, gpu_id) tuple per bundle. First call is pg.ready() (unused).
         if isinstance(arg, list):
-            return [("10.0.0.1", i, i) for i in range(len(arg))]
+            return [("10.0.0.1", i, "node-a", i) for i in range(len(arg))]
         return None
 
     cr_mock = MagicMock(return_value=cluster_resources or {"GPU": 8.0, "CPU": 64.0})
@@ -280,7 +278,12 @@ def test_placement_sorts_nodes_numerically_then_gpu_and_releases_only_info_actor
     monkeypatch.delenv("RELAX_INITIAL_NODE_GROUP", raising=False)
     pg = MagicMock()
     info_actors = [MagicMock() for _ in range(4)]
-    coordinates = [("192.0.2.10", 0), ("192.0.2.2", 3), ("192.0.2.2", 1), ("192.0.2.10", 2)]
+    bindings = [
+        ("192.0.2.10", 0, "node-a", 1),
+        ("192.0.2.2", 3, "node-b", 0),
+        ("192.0.2.2", 1, "node-b", 1),
+        ("192.0.2.10", 2, "node-a", 0),
+    ]
     with (
         patch.object(placement.device_utils, "get_ray_accelerator_name", return_value="GPU"),
         patch.object(placement, "get_ray_accelerator_kwargs", return_value={"num_gpus": 1}),
@@ -290,7 +293,7 @@ def test_placement_sorts_nodes_numerically_then_gpu_and_releases_only_info_actor
         patch.object(
             placement.ray,
             "get",
-            side_effect=[None, coordinates, [("node-a", 0, 0), ("node-b", 3, 3), ("node-b", 1, 1), ("node-a", 2, 2)]],
+            side_effect=[None, bindings],
         ),
         patch.object(placement.ray, "kill") as kill,
     ):
@@ -298,6 +301,8 @@ def test_placement_sorts_nodes_numerically_then_gpu_and_releases_only_info_actor
         result = create_placement_group(4)
 
     assert result == (pg, [2, 1, 0, 3], [1, 3, 0, 2])
+    assert result.node_ids == ("node-b", "node-b", "node-a", "node-a")
+    assert result.local_gpu_ids == (1, 0, 1, 0)
     factory.assert_called_once_with([{"GPU": 1, "CPU": 1}] * 4, strategy="PACK")
     assert [entry.kwargs["placement_group_bundle_index"] for entry in strategy.call_args_list] == [0, 1, 2, 3]
     assert all(entry.kwargs["placement_group"] is pg for entry in strategy.call_args_list)

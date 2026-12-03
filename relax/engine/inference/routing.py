@@ -7,6 +7,8 @@ from a previously observed snapshot. No function here sends or retries
 requests.
 """
 
+from collections.abc import Mapping
+
 from relax.engine.inference.types import (
     LifecycleState,
     ModelSnapshot,
@@ -16,42 +18,36 @@ from relax.engine.inference.types import (
 
 
 class RoutingError(ValueError):
-    def __init__(self, code: str, message: str, *, status_code: int, model_id: str | None = None) -> None:
+    def __init__(self, code: str, message: str, status_code: int, model_id: str | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
         self.model_id = model_id
 
+    def __reduce__(self) -> tuple:
+        return type(self), (self.code, str(self), self.status_code, self.model_id)
+
 
 def resolve_model(snapshot: RoleSnapshot, *, model: str | None = None, route_key: str | None = None) -> ModelSnapshot:
-    """Resolve explicit model, then route key mapping, then the default model.
+    models = {item.model_id: item for item in snapshot.models}
+    selected = resolve_model_id(models, model, route_key)
+    return models[selected]
 
-    An unmapped route key falls through to the default model; only a request
-    that none of the three resolves is rejected.
 
-    OpenAI clients send the served model's real name (e.g. "Qwen3-8B"), which
-    the router used to accept. A single-model role keeps serving it through
-    its default model; only a multi-model role must be named exactly.
-    """
+def resolve_model_id(models: Mapping[str, object], model: str | None, route_key: str | None) -> str:
+    """Live rollout routes use model names as keys and the first server as the
+    default."""
+    default = next(iter(models), None)
+    fallback = route_key if route_key in models else default
     selected = model
-    if (
-        selected is not None
-        and len(snapshot.models) == 1
-        and snapshot.routing.default_model is not None
-        and selected != snapshot.models[0].model_id
-    ):
-        selected = None
-    if selected is None and route_key is not None:
-        selected = dict(snapshot.routing.route_key_to_model).get(route_key)
-    if selected is None:
-        selected = snapshot.routing.default_model
+    if model is None or (len(models) == 1 and default is not None and model not in models):
+        selected = fallback
     if selected is None:
         if route_key is not None:
             raise RoutingError("unknown_route", f"No model configured for route key {route_key!r}", status_code=400)
         raise RoutingError("model_required", "No model or default model selected", status_code=400)
-    for candidate in snapshot.models:
-        if candidate.model_id == selected:
-            return candidate
+    if selected in models:
+        return selected
     raise RoutingError("unknown_model", f"Unknown model {selected!r}", status_code=400, model_id=selected)
 
 
@@ -62,8 +58,6 @@ def select_target(model: ModelSnapshot, *, cursor: int = 0) -> RouteTarget:
     replica; a direct-routed model the reverse. ``cursor`` rotates among the
     eligible replicas and is ignored for a Router.
     """
-    if cursor < 0:
-        raise RoutingError("invalid_cursor", "Round-robin cursor must be non-negative", status_code=400)
     if not model.admission or model.state != LifecycleState.READY:
         raise RoutingError("unavailable", "Model is not accepting requests", status_code=503, model_id=model.model_id)
     if model.router_url:
