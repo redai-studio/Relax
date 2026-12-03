@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from relax.backends.sglang.shard_p2p_weight_loader import _control_tp
 from relax.backends.sglang.weight_sync_guard import (
     _NATIVE_WEIGHT_OPERATIONS,
     _guard_native_weights,
@@ -81,7 +82,7 @@ def test_native_guard_one_failed_rank_blocks_tp_peers(tmp_path):
     mp.spawn(_native_guard_worker, args=((tmp_path / "gloo-store").as_uri(),), nprocs=2, join=True)
 
 
-def test_real_scheduler_manager_rejects_mutations_before_native_body(monkeypatch):
+def test_real_scheduler_manager_rejects_mutations_after_ipc_failure(monkeypatch):
     updater = pytest.importorskip("sglang.srt.managers.scheduler_components.weight_updater")
     manager_type = updater.SchedulerWeightUpdaterManager
     operations = [name for name in _NATIVE_WEIGHT_OPERATIONS if callable(getattr(manager_type, name, None))]
@@ -102,14 +103,14 @@ def test_real_scheduler_manager_rejects_mutations_before_native_body(monkeypatch
     manager = manager_type(
         tp_worker=tp_worker,
         draft_worker=draft_worker,
-        tp_cpu_group=object(),
+        tp_cpu_group=None,
         memory_saver_adapter=Mock(),
         flush_cache=Mock(),
         is_fully_idle=Mock(),
     )
-    guard = _guard_native_weights(manager, "initial")
-    assert draft.model._relax_native_weight_guard is target.model._relax_native_weight_guard is guard
-    guard.failed = True
+    _guard_native_weights(manager, "initial")
+    with pytest.raises(RuntimeError, match="receiver requires"):
+        _control_tp(target.model, [], SimpleNamespace(tp_size=1, pp_size=2, dp_size=1, ep_size=1), 0, None)
     for name in operations:
         with pytest.raises(RuntimeError, match="lifetime guard rejected"):
             getattr(manager, name)(*(() if name == "finalize_pending_bf16_weights" else (SimpleNamespace(),)))
