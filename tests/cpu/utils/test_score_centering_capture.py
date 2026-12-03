@@ -35,6 +35,7 @@ def _args(**overrides):
         custom_convert_samples_to_train_data_path=None,
         rollout_external=False,
         sglang_config=None,
+        prefill_num_servers=None,
     )
     values.update(overrides)
     return SimpleNamespace(**values)
