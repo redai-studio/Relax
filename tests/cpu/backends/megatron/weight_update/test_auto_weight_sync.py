@@ -173,6 +173,7 @@ def test_expert_dp_source_role_survives_checkpoint_group_cycle(tmp_path):
 
 @pytest.mark.parametrize("quantization", [None, {"quant_method": "fp8"}, {"format": "mxfp4-pack-quantized"}])
 def test_communicator_plan_is_independent_of_quantization_and_releases_on_remote_reconnect(monkeypatch, quantization):
+    monkeypatch.setenv("RELAX_COLOCATE_KEEP_TRAIN_PROCESS_GROUPS", "1")
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater.shard_p2p_requested = False
     updater.args = SimpleNamespace(
@@ -331,6 +332,7 @@ def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, 
     create = Mock(return_value="ipc")
     monkeypatch.setattr(sync.dist, "new_group", create)
     updater.connect_rollout_engines([first], None, [2], [0])
+    updater.weight_version = 1
     updater.connect_rollout_engines([replacement], None, [2], [0])
     create.assert_called_once_with(ranks=[0, 1], backend="gloo")
     assert updater._ipc_engine is (replacement if rank == 0 else None)
@@ -415,10 +417,12 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
         pass
 
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
+    updater.args = SimpleNamespace(inference_recovery=False)
     updater.shard_p2p_requested = False
     updater._route_experts = updater.lora_enabled = updater.lora_merge_mode = False
     updater.quantization_config = None
     updater.weight_version = 0
+    updater._colocate_tp_ipc_enabled = False
     updater.rollout_engines = updater.distributed_rollout_engines = []
     updater.weights_getter = lambda: {}
     alive, completed = {}, []
