@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires 
 class _CheckpointedBranch(torch.nn.Module):
     def __init__(self):
         super().__init__()
-        self.weight = torch.nn.Parameter(torch.randn(512, 512, device="cuda") / 512**0.5)
+        self.weight = torch.nn.Parameter(torch.randn(512, 512, device="cuda", dtype=torch.bfloat16) / 512**0.5)
         self.calls = 0
 
     def forward(self, hidden):
@@ -33,7 +33,7 @@ class _CheckpointedBranch(torch.nn.Module):
 class _Layer(torch.nn.Module):
     def __init__(self):
         super().__init__()
-        self.weight = torch.nn.Parameter(torch.randn(512, 512, device="cuda") / 512**0.5)
+        self.weight = torch.nn.Parameter(torch.randn(512, 512, device="cuda", dtype=torch.bfloat16) / 512**0.5)
         self.branch = _CheckpointedBranch()
         self.calls = 0
 
@@ -54,7 +54,7 @@ def test_activation_offload_transfers_and_preserves_gradients_across_microbatche
     actual = deepcopy(reference)
     adapter = _DecoderOffload(list(actual))
     for iteration, rows in enumerate((1024, 1280), start=1):
-        x = torch.randn(rows, 512, device="cuda", requires_grad=True)
+        x = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         y = x.detach().clone().requires_grad_()
         expected, result = x, y
         for layer in reference:
@@ -78,7 +78,7 @@ def test_activation_offload_transfers_and_preserves_gradients_across_microbatche
         assert adapter.synchronizer.get_offloaded_total_size_mb() == 0
         assert all(layer.calls == iteration and layer.branch.calls == 2 * iteration for layer in actual)
     with torch.no_grad():
-        hidden = torch.randn(7, 512, device="cuda")
+        hidden = torch.randn(7, 512, device="cuda", dtype=torch.bfloat16)
         for layer in actual:
             hidden = layer(hidden)[0]
     assert adapter.next_layer == 0

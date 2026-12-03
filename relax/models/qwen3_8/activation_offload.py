@@ -108,7 +108,9 @@ class _DecoderOffload:
 
         def pack(tensor: torch.Tensor) -> Any:
             if _is_parameter_storage(tensor, layer):
-                return tensor.detach()
+                # Parameter storage remains under the distributed wrapper's
+                # ownership; the transfer engine must not copy these views.
+                return tensor
             return self.synchronizer.push_tensor(tensor)
 
         @wraps(native_forward)
@@ -143,6 +145,7 @@ def install(chunks: list[torch.nn.Module]) -> None:
         return
     from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
     from megatron.core.models.hybrid.hybrid_block import HybridStack
+    from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
     from megatron.core.transformer.moe.moe_layer import MoELayer
     from megatron.core.transformer.transformer_block import TransformerBlock
 
@@ -165,7 +168,17 @@ def install(chunks: list[torch.nn.Module]) -> None:
         moes = [module for module in layer.modules() if isinstance(module, MoELayer)]
         if not moes or any(not module.moe_layer_recompute for module in moes):
             raise ValueError("Activation offload requires native MoE recomputation in every decoder layer")
+        moe_modules = {child for moe in moes for child in moe.modules()}
         for module in layer.modules():
+            if (
+                module not in moe_modules
+                and isinstance(module, (ColumnParallelLinear, RowParallelLinear))
+                and module.gradient_accumulation_fusion
+            ):
+                # Saved-tensor hooks unwrap Parameter Python attributes even
+                # on passthrough. TE retains an original-weight reference;
+                # native fused wgrad instead reads main_grad from the save.
+                raise ValueError("Activation offload requires TE linears for fused wgrad outside MoE checkpoints")
             if type(module).__name__ == "QwenSparseSelfAttention" and any(
                 parameter.requires_grad for parameter in module.indexer.parameters()
             ):
