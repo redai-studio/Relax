@@ -148,6 +148,7 @@ from .data import (
     prepack_sft_micro_batch_cpu,
     record_tensors_on_stream,
 )
+from .fsdp_pp_patch import check_fsdp_pp_checkpoint_support
 from .initialize import init, is_megatron_main_rank
 from .loss import compute_advantages_and_returns, get_log_probs_and_entropy, get_values
 from .model import flush_resident_sft_param_sync, forward_only, initialize_model_and_optimizer, save, train
@@ -422,16 +423,34 @@ class MegatronTrainRayActor(TrainRayActor):
         with_ref: bool = False,
         with_opd_teacher: bool = False,
     ) -> int | None:
+        if (
+            role == "actor"
+            and getattr(args, "use_megatron_fsdp", False)
+            and args.num_distributed_optimizer_instances > 1
+            and args.outer_dp_sharding_strategy == "optim"
+            and args.data_parallel_sharding_strategy == "optim_grads_params"
+        ):
+            publishes_to_rollout = (
+                not args.debug_train_only
+                and not args.debug_rollout_only
+                and "rollout" in (args.resource or {})
+                and (not is_offline_mode(args) or args.sft_predict_interval is not None)
+            )
+            if publishes_to_rollout:
+                raise ValueError(
+                    "Megatron-FSDP rollout weight sync cannot gather two sharded DP dimensions. "
+                    "Set --outer-dp-sharding-strategy no_shard to replicate the outer DP dimension."
+                )
+        if role == "reference" or role == "actor_fwd":
+            process_args(args, role)
         monkey_patch_torch_dist(args)
         from relax.utils.checkpoint_write_patch import patch_checkpoint_write
 
         patch_checkpoint_write()
-        if role == "reference" or role == "actor_fwd":
-            process_args(args, role)
-            if role == "actor_fwd":
-                from relax.distributed.replay_manager.config import validate_reference_training
+        if role == "actor_fwd":
+            from relax.distributed.replay_manager.config import validate_reference_training
 
-                validate_reference_training(args)
+            validate_reference_training(args)
         super().init(args, role, with_ref, with_opd_teacher)
 
         # Materialize an S3 checkpoint on this node before Megatron init(args)
@@ -500,6 +519,8 @@ class MegatronTrainRayActor(TrainRayActor):
             self.args.lr = self.args.critic_lr
             self.args.lr_warmup_iters = self.args.critic_lr_warmup_iters
 
+        if role in ("actor", "critic") and args.save:
+            check_fsdp_pp_checkpoint_support(args)
         self._resident_sft_params_pending = False
         if getattr(args, "moe_flex_dispatcher_backend", None) == "hybridep":
             from .hybridep_preflight import validate_hybridep_worker_group
