@@ -9,6 +9,7 @@ in test_bridge_ple_shards.py.
 
 import time
 from argparse import Namespace
+from dataclasses import replace
 from datetime import timedelta
 from functools import partial
 from types import SimpleNamespace
@@ -372,6 +373,7 @@ def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
     from sglang.srt.managers.io_struct import ContinueGenerationReqInput, FlushCacheReqInput
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
+    from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
     try:
@@ -388,7 +390,16 @@ def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
             _engine_paused=False,
         )
         scheduler._prepare_resume_generation = partial(Scheduler._prepare_resume_generation, scheduler)
-        scheduler.weight_updater = SimpleNamespace(finalize_pending_bf16_weights=lambda: None)
+        scheduler.tp_worker.weight_update_runners = lambda: [("target", runner)]
+        scheduler.weight_updater = SchedulerWeightUpdaterManager(
+            tp_worker=scheduler.tp_worker,
+            draft_worker=None,
+            tp_cpu_group=scheduler.tp_cpu_group,
+            memory_saver_adapter=None,
+            flush_cache=lambda: True,
+            is_fully_idle=lambda: True,
+            scheduler=scheduler,
+        )
         local_flush = [rank == 0]
         wrapper = SchedulerFlushWrapper(
             flush_cache=lambda: local_flush[0],
@@ -402,6 +413,8 @@ def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
         assert len(wrapper.handle(FlushCacheReqInput(lookup_attempt="seed")).lookup_members) == 2
         assert scheduler._engine_paused
         state = model._relax_lookup_residency
+        assert scheduler.weight_updater._relax_lookup_residency is state
+        assert replace(scheduler.weight_updater)._relax_lookup_residency is None
         state.installed_weights("seed", ["lookup"])
         publication = dict(attempt="seed", base=None, seed="seed", lookups=["lookup"])
         Scheduler.continue_generation(
@@ -412,11 +425,11 @@ def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
         assert all(row["resumed"] == "seed" for row in report.lookup_members)
         state.installed_weights("next", ["projection"])
 
-        def finalize():
-            if rank == 1:
-                raise RuntimeError("local install did not finalize")
+        def reject_repack(module):
+            raise RuntimeError("local install did not finalize")
 
-        scheduler.weight_updater.finalize_pending_bf16_weights = finalize
+        model._relax_trtllm_bf16_needs_repack = rank == 1
+        model.quant_method = SimpleNamespace(process_weights_after_loading=reject_repack)
         publication.update(attempt="next", base="seed", lookups=[])
         with pytest.raises(RuntimeError, match="Cannot resume frozen lookup publication next"):
             Scheduler.continue_generation(
