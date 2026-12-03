@@ -41,8 +41,7 @@ def test_compiled_metadata_matches_full_planner_after_fresh_allocations(shared_s
     cache = CompiledIPC(targets, writes, geometry, owner_rotation=rotation, target_shapes=expert_shapes(geometry))
     for version in range(6):
         sources, targets, writes, _ = _case(version, shared_sources=shared_sources)
-        # Dictionary insertion order is irrelevant; source alias order and
-        # the existing owner interleave must remain exactly the same.
+        # Reverse dictionary order while preserving alias and owner order.
         actual = cache._metadata(dict(reversed(list(sources.items()))), dict(reversed(list(targets.items()))))
         expected = rectangle_metadata(sources, targets, writes, owner_rotation=rotation)
         assert {key: value.tolist() for key, value in actual.items()} == expected
@@ -84,8 +83,7 @@ def test_compiled_plan_rejects_changed_allocation_layout(side, change):
     elif side == "source":
         values[first] = values[second]
     else:
-        # Same capacity, offset and shape, but the shared target allocation
-        # splits into two. Checking only tensor metadata would miss this.
+        # Split a shared allocation while keeping tensor capacity, offset and shape.
         storage = torch.empty(53, dtype=torch.bfloat16)
         values[first] = storage[5:37].view(2, 4, 4)
     with pytest.raises(ValueError):

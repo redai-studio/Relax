@@ -124,7 +124,7 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
                 module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
         assert actor._actor_weights_pending_sync and not actor._training_state_parked
         if failure == "training":
-            assert not events
+            assert not events and not actor._flush_resident_sft_parameters.called
         assert "release" not in events and "resume" not in events
     else:
         module.MegatronTrainRayActor.update_weights.__wrapped__(actor)

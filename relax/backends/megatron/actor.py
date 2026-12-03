@@ -3170,27 +3170,21 @@ class MegatronTrainRayActor(TrainRayActor):
         return weights, event
 
     def train_and_update_weights(self, rollout_id: int) -> None:
-        """Start local weight preparation without another Ray dispatch."""
-        training_error = ""
-        try:
-            self.train(rollout_id)
-        except Exception as error:
-            training_error = f"{type(error).__name__}: {error}"
-        self.update_weights(training_error=training_error)
+        """Agree across ranks after successful local training."""
+        self.train(rollout_id)
+        self.update_weights(wait_for_train_ranks=True)
 
     @timer
-    def update_weights(self, *, training_error: str | None = None) -> None:
+    def update_weights(self, *, wait_for_train_ranks: bool = False) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
         from .weight_update.utils import run_rank0_rpc_calls, run_with_distributed_error_check
 
         self._flush_resident_sft_parameters()
         retain_actor_weights = getattr(self, "_actor_weights_pending_sync", False)
-        if retain_actor_weights or training_error is not None:
+        if retain_actor_weights or wait_for_train_ranks:
 
             def prepare_actor_weights_for_sync():
-                if training_error:
-                    raise RuntimeError(training_error)
                 if not retain_actor_weights:
                     return None
                 if self._active_model_tag != "actor" or set(self.weights_backuper.backup_tags) != {"actor"}:
