@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from relax.utils.cuda_compat import select_library_path
+from scripts.entrypoint.cuda_compat import select_library_path
 
 
 @pytest.mark.parametrize(
