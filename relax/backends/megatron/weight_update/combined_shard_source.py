@@ -74,15 +74,13 @@ class CombinedShardSource:
         self.ordinary.native_specs.clear()
 
     def replica_record(self, weights) -> dict:
-        tensors, _, _ = self.ordinary._views(weights, selected_only=False)
         # DP/CP parameter synchronization is the training contract. Cold native
         # parity still checks every actual receiver against its original source;
         # hashing all source replicas is an additional content diagnostic.
-        hashes = (
-            snapshot_digests(tensors)
-            if Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK and len(self.ordinary.replica_ranks) > 1
-            else {}
-        )
+        hashes = {}
+        if Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK and len(self.ordinary.replica_ranks) > 1:
+            tensors, _, _ = self.ordinary._views(weights)
+            hashes = snapshot_digests(tensors)
         return dict(
             expert=self.expert.replica_record(weights) if self.expert is not None else None,
             global_rank=dist.get_global_rank(self.group, self.rank),

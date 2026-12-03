@@ -76,7 +76,7 @@ def validate_coverage(writes: list[dict], layouts: dict, *, source_world_size: i
     writes."""
     if type(source_world_size) is not int or source_world_size <= 0:
         raise ValueError("Invalid DSR source world size")
-    intervals = defaultdict(list)
+    rectangles = defaultdict(list)
     ids = set()
     for write in writes:
         identity, name = write["id"], write["param"]
@@ -103,21 +103,36 @@ def validate_coverage(writes: list[dict], layouts: dict, *, source_world_size: i
             or offset + (rows - 1) * stride + width > capacity
         ):
             raise ValueError("Invalid DSR rectangle")
-        if stride == width:
-            intervals[name].append((offset, offset + rows * width))
-            continue
-        for row in range(rows):
-            begin = offset + row * stride
-            intervals[name].append((begin, begin + width))
-    for name, ranges in intervals.items():
+        rectangles[name].append((offset, rows, width, stride))
+    for name, parts in rectangles.items():
+        capacity = layouts[name]["nbytes"]
+        _, row_count, _, row_stride = parts[0]
+        if (
+            row_count > 1
+            and capacity == row_count * row_stride
+            and all(rows == row_count and stride == row_stride for _, rows, _, stride in parts)
+        ):
+            # Every rectangle starts in the first row by the bounds check above.
+            # Each row has the same column coverage, so prove it once.
+            ranges = [(offset, offset + width) for offset, _, width, _ in parts]
+            capacity = row_stride
+        else:
+            ranges = []
+            for offset, rows, width, stride in parts:
+                if stride == width:
+                    ranges.append((offset, offset + rows * width))
+                else:
+                    for row in range(rows):
+                        begin = offset + row * stride
+                        ranges.append((begin, begin + width))
         cursor = 0
         for begin, end in sorted(ranges):
-            if begin != cursor or end > layouts[name]["nbytes"]:
+            if begin != cursor or end > capacity:
                 raise ValueError(f"DSR coverage hole, overlap or overflow: {name}")
             cursor = end
-        if cursor != layouts[name]["nbytes"]:
+        if cursor != capacity:
             raise ValueError(f"DSR incomplete coverage: {name}")
-    return set(intervals)
+    return set(rectangles)
 
 
 def coalesce_writes(writes: Sequence[dict], *, allow_strided: bool = False) -> list[dict]:

@@ -45,8 +45,11 @@ def test_malformed_descriptor_cannot_pass_integer_or_bounds_checks(field, value)
 
 
 @pytest.mark.parametrize("corruption", ["hole", "overlap", "overflow", "duplicate", "owner"])
-def test_coverage_rejects_invalid_write_plan(corruption):
+@pytest.mark.parametrize("strided", [False, True])
+def test_coverage_rejects_invalid_write_plan(corruption, strided):
     writes = _writes(2)
+    if strided:
+        writes = [dict(write, dst_offset=rank * 4, dst_stride=8) for rank, write in enumerate(writes)]
     if corruption == "hole":
         writes.pop()
     elif corruption == "overlap":
@@ -94,8 +97,10 @@ def _copy_bytes(writes, source, size):
     return result
 
 
-def test_merge_tiles_preserves_output_and_source_plan():
-    original = _tiles()
+@pytest.mark.parametrize("rows", [2, 4])
+def test_merge_tiles_preserves_output_and_source_plan(rows):
+    original = _tiles() if rows == 2 else [dict(tile, rows=4) for tile in _tiles()[:2]]
+    assert validate_coverage(original, {"p": {"nbytes": 32}}) == {"p"}
     untouched = copy.deepcopy(original)
     merged = coalesce_writes(original)
     assert original == untouched
