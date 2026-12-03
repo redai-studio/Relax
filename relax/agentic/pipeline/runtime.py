@@ -798,24 +798,25 @@ class SGLangBackendAdapter:
     async def get_default_weight_version(self) -> str | None:
         """Current engine-side default weight version, probed on one worker.
 
-        Serves a separate late observation next to the completion boundary for
-        Sessions that generated without a managed LoRA runtime (colocate/hybrid
-        and traditional DCS): the completion boundary itself comes from the
-        release the Session's last backend attempt already reported, while this
-        probe reads what the engines serve at finalize time. The two can differ
-        by exactly the publications that landed after generation finished, which
-        is why the probe must never be folded into the wait metric. Its value is
-        only as good as the engine label — colocate/hybrid stamp it from the
-        weight updater on every publish (the ci_test parity check asserts engine
-        == updater), and the traditional DCS adapter mode stamps the published
-        ordinal on the engines only after each adapter publish; engines never
-        stamped per publish keep labeling generation with the first base sync,
-        and a snapshot taken there inherits that staleness.
+        Serves only the separate late ``engine_default_weight_version``
+        observation at finalize time for Sessions that generated without a
+        managed LoRA runtime (colocate/hybrid and traditional DCS). It cannot
+        serve as the completion boundary on those paths: the engines expose
+        per-worker labels behind router discovery with no publication ledger to
+        read at the completion event, and a value read after termination also
+        swallows releases that landed in between, so the boundary stays unknown
+        there instead of borrowing this probe. Its value is only as good as the
+        engine label — colocate/hybrid stamp it from the weight updater on
+        every publish (the ci_test parity check asserts engine == updater), and
+        the traditional DCS adapter mode stamps the published ordinal on the
+        engines only after each adapter publish; engines never stamped per
+        publish keep labeling generation with the first base sync, and a
+        snapshot taken there inherits that staleness.
 
         One discovered worker, one GET, no retries: this is a bypass
-        observability probe, not a consistency read, so workers are not
-        fanned out and a slow or failing probe must surface as unknown. The
-        caller bounds the whole probe — the managed client has no timeout.
+        observability probe, not a consistency read, so workers are not fanned
+        out and a slow or failing probe must surface as unknown. The caller
+        bounds the whole probe — the managed client has no timeout.
         """
 
         urls = await self._worker_urls()

@@ -157,17 +157,21 @@ def compute_sample_stats(
     those whose version parses as an int; unknown spans (null or non-numeric
     version) are excluded from lags and counted in the missing rates.
 
-    ``completion_weight_version`` is the release in force when the Session
-    finished generating (trajectory trace field of the same name). With it,
-    ``post_generation_lag`` is the wait after generation completed rather than
-    an upper bound derived from the newest segment; when it is missing that lag
-    is ``None``.
+    ``completion_weight_version`` is the confirmed publication of the same
+    policy read at the Session completion event (trajectory trace field of the
+    same name; managed LoRA reads the publication ledger's ``default_version``
+    at the very start of finalize). With it, ``post_generation_lag`` is the
+    wait after generation completed rather than an upper bound derived from
+    the newest segment; when it is missing — the ordinary paths expose no
+    ledger at that event, the read failed or timed out, or observability was
+    off — that lag is ``None``.
 
     ``engine_default_weight_version`` is the separate late observation the
-    finalizer probes after the completion boundary (managed runtime status or
-    one engine's default version). It is kept as its own
-    ``engine_default_lag`` column, never as the wait: the probe runs after the
-    boundary, so releases that landed in between would otherwise disappear
+    finalizer probes after the completion boundary (one engine's default
+    version, ordinary paths only — the managed path's boundary already comes
+    from the ledger, so it writes no second observation). It is kept as its
+    own ``engine_default_lag`` column, never as the wait: the probe runs after
+    the boundary, so releases that landed in between would otherwise disappear
     from the wait. Absent (``None``) when observability was off or the probe
     failed or timed out.
 
@@ -237,12 +241,13 @@ def compute_sample_stats(
         # finished: a release that landed after the last segment was produced
         # (e.g. while the final tool call returned) is counted here.
         stats["newest_segment_lag"] = current - max_version
-        # The wait after generation completed, measured from the release in
-        # force at that boundary rather than from the newest segment. Unknown
-        # when the boundary was not captured - never silently replaced by
-        # ``newest_segment_lag``, which counts releases that landed while the
-        # last tool call was still returning, nor by the late engine probe
-        # below, which counts releases that landed after generation finished.
+        # The wait after generation completed, measured from the confirmed
+        # publication read at the completion event rather than from the newest
+        # segment. Unknown when that stamp was not captured - never silently
+        # replaced by ``newest_segment_lag``, which counts releases that landed
+        # while the last tool call was still returning, nor by the late engine
+        # probe below, which counts releases that landed after generation
+        # finished.
         completion = ordinals.ordinal(completion_weight_version)
         stats["post_generation_lag"] = current - completion if completion is not None else None
         # Zero-effective known spans (fully masked out, or token_start ==
@@ -688,11 +693,13 @@ def _span_rows(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _completion_version(trajectory: dict[str, Any]) -> str | None:
-    """Release in force when the Session finished generating, if captured.
+    """Confirmed publication read at the completion event, if captured.
 
     Written by ``SessionShard._build_sample`` into the trajectory trace's
     ``events`` mapping, the same place the finalize timestamps live. Absent for
-    older exports, where the post-generation wait stays unknown.
+    the ordinary paths (no publication ledger at that event), failed or bounded
+    reads, observability-off runs, and older exports — in all of which the
+    post-generation wait stays unknown.
     """
 
     trace = trajectory.get("agentic_trace")
@@ -708,10 +715,11 @@ def _completion_version(trajectory: dict[str, Any]) -> str | None:
 def _engine_default_version(trajectory: dict[str, Any]) -> str | None:
     """Engine default version the finalizer probed after the boundary.
 
-    A separate late observation (managed runtime status, or one engine's
-    default version), not the completion boundary: the probe happens after
-    generation finished, so it also reflects releases that landed in between.
-    Absent when observability was off or the probe failed or timed out.
+    A separate late observation (one engine's default version, ordinary paths
+    only), not the completion boundary: the probe happens after generation
+    finished, so it also reflects releases that landed in between. Absent when
+    observability was off or the probe failed or timed out, and on the managed
+    path, whose boundary already comes from the publication ledger.
     """
 
     trace = trajectory.get("agentic_trace")

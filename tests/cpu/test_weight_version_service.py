@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from relax.agentic.session.service import (
     _SessionResultCell,
 )
 from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest, check_messages
+from relax.utils.agentic_obs.version_audit import compute_sample_stats
 from relax.utils.types import WeightVersionSpan
 
 
@@ -174,7 +176,7 @@ async def test_completion_weight_version_skips_rpc_when_observability_off():
 
 async def test_completion_weight_version_returns_none_on_hung_rpc(monkeypatch):
     # A queued or slow status reply must not delay the normal export: past the
-    # bound the version exports as unknown, same as an RPC failure.
+    # bound the boundary exports as unknown, same as an RPC failure.
     monkeypatch.setattr(service_module, "_COMPLETION_VERSION_TIMEOUT_S", 0.05)
     shard, session = _completion_version_shard()
     shard._trajectory_recorder = SimpleNamespace(enabled=True)  # Only the gate is exercised here.
@@ -187,54 +189,51 @@ async def test_completion_weight_version_returns_none_on_hung_rpc(monkeypatch):
     shard._lora_runtime.status.remote.assert_called_once()
 
 
-async def test_completion_weight_version_reports_default_version(tmp_path):
-    # The boundary is the release the Session itself last reported; the runtime
-    # status feeds the separate engine-default observation.
+async def test_completion_stamp_reads_the_release_ledger_at_the_event(tmp_path):
+    """The reviewer's v3 -> v4 -> v5 scenario, Session layer to stats layer.
+
+    The final segment generates at v3; v4 is published while the Session's last
+    tool call is still returning (no new attempt exists to echo it); training
+    consumes at v5. The completion stamp must be read from the publication
+    ledger at the completion event — v4, not the last attempt's v3 — so the
+    audit reports the wait as 1 while the newest segment is 2 releases old.
+    """
+
     shard, session = _completion_version_shard()
     shard._trajectory_recorder = ShardTrajectoryRecorder(
         SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
     )
     assert shard._trajectory_recorder.enabled
-    session.last_seen_weight_version = "3"
+    # Real capture path: one attempt that generated at v3 (the last attempt;
+    # the v4 publication happens after it, during the tool return).
+    ir = _requeue_ir()
+    shard._apply_generate_result(ir, _result([97], "stop", "3"), session=session)
+    # The ledger read at the completion event reports the confirmed default.
     shard._lora_runtime = SimpleNamespace(
         status=SimpleNamespace(remote=AsyncMock(return_value={"default_version": 4}))
     )
-    assert await shard._completion_weight_version(session) == ("3", "4")
-
-
-async def test_completion_boundary_keeps_last_attempt_version_when_probe_sees_newer(tmp_path):
-    """A release landing after termination must not become the completion
-    stamp.
-
-    The probe (here: the managed runtime status, read at finalize time) can
-    observe a publication that landed while discovery was in flight after the
-    Session already finished generating at v4. Treating that later value as the
-    boundary would report the wait as 0 when a release actually crossed the
-    termination boundary (consumed at v5, true wait 1). The boundary must stay
-    the release the Session's own last attempt confirmed.
-    """
-
-    shard, session = _completion_version_shard()
-    shard._trajectory_recorder = ShardTrajectoryRecorder(
-        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
-    )
-    assert shard._trajectory_recorder.enabled
-    session.last_seen_weight_version = "4"
-    # The late read reports the release that landed after termination.
-    shard._lora_runtime = SimpleNamespace(
-        status=SimpleNamespace(remote=AsyncMock(return_value={"default_version": 5}))
-    )
     completion, engine_default = await shard._completion_weight_version(session)
-    assert completion == "4"
-    assert engine_default == "5"
+    assert completion == "4"  # the release in force at the completion event
+    assert engine_default is None  # managed path: no separate probe event
+
+    stats = compute_sample_stats(
+        [dataclasses.asdict(span) for span in ir.pending_weight_version_spans],
+        consumed_weight_version="5",
+        effective_ranges=[(0, 1)],
+        completion_weight_version=completion,
+    )
+    assert stats["newest_segment_lag"] == 2  # 5 - 3: includes the tool-wait release
+    assert stats["post_generation_lag"] == 1  # 5 - 4: the true wait
 
 
-async def test_completion_boundary_is_unknown_when_engine_never_reported(tmp_path):
-    """No attempt ever reported a version: the wait is unknown, never 0.
+async def test_completion_stamp_includes_a_release_published_during_the_tool_return(tmp_path):
+    """A publication landing between the last attempt and completion counts.
 
-    A worker probe (still issued for the separate engine-default observation)
-    answering 5 must not rescue the boundary either — that value was read after
-    the boundary, so it cannot stand in for the exact wait.
+    The engine echo of the last attempt could only ever see v3 (its labels were
+    fixed when that attempt ran), and the ledger at the completion event
+    reports v4. The stamp must reflect the ledger: the release landed before
+    the Session completed, so it belongs to the boundary, and only what lands
+    after the read stays outside the wait.
     """
 
     shard, session = _completion_version_shard()
@@ -242,45 +241,62 @@ async def test_completion_boundary_is_unknown_when_engine_never_reported(tmp_pat
         SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
     )
     assert shard._trajectory_recorder.enabled
-    assert session.last_seen_weight_version is None
+    shard._apply_generate_result(_requeue_ir(), _result([97], "stop", "3"), session=session)
+    shard._lora_runtime = SimpleNamespace(
+        status=SimpleNamespace(remote=AsyncMock(return_value={"default_version": 4}))
+    )
+    completion, _engine_default = await shard._completion_weight_version(session)
+    assert completion == "4"
+
+
+async def test_completion_stamp_is_unknown_when_the_status_has_no_default(tmp_path):
+    # A status reply without a default_version (no publisher, bare shape)
+    # leaves the boundary unknown; nothing else may stand in for the ledger.
+    shard, session = _completion_version_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(
+        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
+    )
+    assert shard._trajectory_recorder.enabled
+    shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=AsyncMock(return_value={})))
+    assert await shard._completion_weight_version(session) == (None, None)
+
+
+async def test_completion_stamp_is_unknown_on_ordinary_paths(tmp_path):
+    """No publication ledger on the ordinary paths: the wait stays unknown.
+
+    colocate/hybrid/traditional DCS expose only per-engine labels behind router
+    discovery, readable only after termination. The probe answering 5 must not
+    become the boundary; it stays in the separate engine-default slot so the
+    audit keeps its approximation column without inventing a wait.
+    """
+
+    shard, session = _completion_version_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(
+        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
+    )
+    assert shard._trajectory_recorder.enabled
     shard._lora_runtime = None
+    shard._apply_generate_result(_requeue_ir(), _result([97], "stop", "3"), session=session)
     shard._generation_backend = SimpleNamespace(get_default_weight_version=AsyncMock(return_value="5"))
     assert await shard._completion_weight_version(session) == (None, "5")
 
 
-async def test_completion_boundary_tracks_the_last_reported_attempt(tmp_path):
-    """Later attempts overwrite earlier ones: the boundary is the newest
-    release the Session observed at generation time, not the first."""
-
-    shard, session = _completion_version_shard()
-    shard._trajectory_recorder = ShardTrajectoryRecorder(
-        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
-    )
-    assert shard._trajectory_recorder.enabled
-    shard._lora_runtime = None
-    shard._generation_backend = SimpleNamespace(get_default_weight_version=AsyncMock(return_value=None))
-    shard._apply_generate_result(_requeue_ir(), _result([97], "stop", "1"), session=session)
-    shard._apply_generate_result(_requeue_ir(), _result([98], "stop", "3"), session=session)
-    assert await shard._completion_weight_version(session) == ("3", None)
-
-
-async def test_completion_weight_version_engine_probe_failure_is_unknown(tmp_path, monkeypatch):
+async def test_engine_probe_failure_leaves_both_slots_unknown(tmp_path, monkeypatch):
     # A dead worker, an empty discovery, or a slow probe must never fail or
     # delay finalization: the engine-default observation degrades to unknown,
-    # like the runtime status failures above, and the boundary stays whatever
-    # the Session itself reported.
+    # like the runtime status failures above, and the boundary was never
+    # available on this path to begin with.
     monkeypatch.setattr(service_module, "_COMPLETION_VERSION_TIMEOUT_S", 0.05)
     shard, session = _completion_version_shard()
     shard._trajectory_recorder = ShardTrajectoryRecorder(
         SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
     )
     assert shard._trajectory_recorder.enabled
-    session.last_seen_weight_version = "4"
     shard._lora_runtime = None
     hung = asyncio.get_running_loop().create_future()
     shard._generation_backend = SimpleNamespace(get_default_weight_version=Mock(return_value=hung))
     started = time.monotonic()
-    assert await shard._completion_weight_version(session) == ("4", None)
+    assert await shard._completion_weight_version(session) == (None, None)
     assert time.monotonic() - started < 1.0
     shard._generation_backend.get_default_weight_version.assert_called_once()
 
@@ -288,7 +304,7 @@ async def test_completion_weight_version_engine_probe_failure_is_unknown(tmp_pat
     shard._generation_backend = SimpleNamespace(
         get_default_weight_version=AsyncMock(side_effect=RuntimeError("router unreachable"))
     )
-    assert await shard._completion_weight_version(session) == ("4", None)
+    assert await shard._completion_weight_version(session) == (None, None)
 
 
 async def test_apply_generate_result_records_span_per_attempt():

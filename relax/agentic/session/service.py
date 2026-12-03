@@ -1502,10 +1502,6 @@ class _SessionRecord:
     observation: SessionObservation | None = None
     first_ir_ready: asyncio.Event = field(default_factory=asyncio.Event)
     replay: ReplayHoldings = field(default_factory=ReplayHoldings)
-    # Last confirmed release the Session itself observed while generating, in
-    # the order attempts landed (see ``_apply_generate_result``). None when the
-    # engine never reported one — an unreported boundary, not version "0".
-    last_seen_weight_version: Optional[str] = None
 
     @property
     def interrupted(self) -> bool:
@@ -3094,11 +3090,6 @@ class AgenticSessionShard:
                 )
             )
         ir.weight_version_attempt_count += 1
-        if weight_version is not None and session is not None:
-            # A confirmed release this Session itself observed while generating.
-            # Later attempts can overwrite earlier ones: the value must be the
-            # newest release seen at generation time, not the first.
-            session.last_seen_weight_version = str(weight_version)
         self._accumulate_request_meta(ir, meta_info=result.meta_info)
         if replay_manager.replay_data_manager.uses_references and replay_manager.rollout_kinds(self.args):
             if session is not None and session.group.rollout_mode == "train":
@@ -3335,10 +3326,11 @@ class AgenticSessionShard:
                     "finalize_start_at": time.time(),
                 }
                 if engine_default_version is not None:
-                    # Separate late observation, deliberately not the
-                    # completion boundary: the probe runs after the boundary,
-                    # so a publication landing in between must stay visible
-                    # here instead of being folded into the wait.
+                    # Ordinary paths only: the late worker probe, read after
+                    # the boundary. On the managed path this is None — the
+                    # boundary itself was read from the publication ledger at
+                    # the completion event, and writing that same value here
+                    # too would publish one read under two names.
                     finalize_events["engine_default_weight_version"] = engine_default_version
                 outcome = self._build_session_export_transport(
                     session=session,
@@ -3366,30 +3358,46 @@ class AgenticSessionShard:
         await self._finish_session(session, outcome, failure=failure)
 
     async def _completion_weight_version(self, session: _SessionRecord) -> tuple[str | None, str | None]:
-        """Release in force when this Session finished generating.
+        """Confirmed release in force at the Session completion event.
 
-        Sampled before any export work so a publication landing during
-        finalization is not attributed to the wait. Unknown (``None``) rather
-        than guessed when no confirmed release can be attributed to the
-        boundary: the audit then reports the post-generation wait as unknown
-        instead of inflating it.
+        Returns ``(completion, engine_default)``. The completion stamp is read
+        once at the start of finalize — the point on the completion path
+        closest to the completion event itself — and only from a publication
+        ledger that carries confirmed releases in the same version-id space the
+        span labels use. On the managed LoRA path that ledger is the runtime's
+        ``default_version`` (``LoRAVersionManager.commit`` advances it, and
+        only then), so a release that landed while the Session's last tool call
+        was still returning is included, while a release landing after the read
+        cannot fold itself into the wait. Unknown (``None``) rather than
+        guessed when the ledger cannot be read: the audit then reports the
+        post-generation wait as unknown instead of replacing it with some other
+        observation.
 
-        The boundary comes from the Session's own generation records — the
-        confirmed release its last backend attempt reported (``None`` when the
-        engine never reported one). That value is comparable with the
-        publication records the audit diffs against, because generation itself
-        carried it: it is what the spans were labeled with, so a publication
-        landing after the last attempt can no longer masquerade as the
-        completion boundary.
+        Two earlier sources were rejected as the boundary and must not return.
+        A probe of the engine's default version cannot serve: it is read after
+        termination (and involves router discovery), so a release landing in
+        between is misattributed and the wait underreports. The Session's own
+        last reported attempt version cannot serve either: the final tool wait
+        publishes without any new attempt, so the echo of the last attempt
+        misses releases that landed after it and before the Session completed —
+        the very releases that separate the wait from the newest-segment age.
+        When no ledger exists to read at the completion event (the ordinary
+        colocate/hybrid/traditional-DCS paths expose only a per-engine HTTP
+        label behind discovery), the completion stamp is ``None`` and the wait
+        stays unknown.
 
-        The managed runtime and the late engine probe are kept only as a
-        separate ``engine_default_weight_version`` observation: both are read
-        at finalize time, after the boundary, so a publication landing between
-        completion and the read would otherwise be misattributed to the wait.
-        The version only feeds trajectory auditing, so with observability off
-        those queries would be pure extra RPCs: skip them. With observability
-        on, the reads stay bounded by ``_COMPLETION_VERSION_TIMEOUT_S`` — a
-        queued or slow reply must not delay the normal export.
+        The second element, ``engine_default``, is a separate late
+        approximation probed at finalize time after the boundary. On the
+        ordinary paths (no managed runtime) it comes from one worker probe and
+        feeds the ``engine_default_weight_version`` observation only; on the
+        managed path the runtime status read at the boundary already reports
+        the ledger value, so the completion stamp carries it and no separate
+        engine-default observation is written — writing both would publish one
+        read under two names and invite reading the pair as two observations.
+        This is audit metadata only, so with observability off these queries
+        would be pure extra RPCs: skip them. With observability on, the reads
+        stay bounded by ``_COMPLETION_VERSION_TIMEOUT_S`` — a queued or slow
+        reply must not delay the normal export.
         """
 
         # getattr, not attribute access: a half-constructed shard (no __init__,
@@ -3418,7 +3426,10 @@ class AgenticSessionShard:
                 )
                 return None, None
             default = status.get("default_version") if isinstance(status, dict) else None
-            return session.last_seen_weight_version, None if default is None else str(default)
+            # The ledger value read at the completion event is the boundary
+            # itself; a missing value (no publisher, bare status shape) leaves
+            # the wait unknown rather than borrowing any other observation.
+            return (None if default is None else str(default)), None
         try:
             probed = await asyncio.wait_for(
                 self._generation_backend.get_default_weight_version(),
@@ -3430,7 +3441,7 @@ class AgenticSessionShard:
                 _COMPLETION_VERSION_TIMEOUT_S,
                 session.session_id,
             )
-            return session.last_seen_weight_version, None
+            return None, None
         except Exception as error:  # noqa: BLE001 - observability must not fail finalization
             logger.warning(
                 "agentic_obs: engine default weight version unavailable for session_id=%s: %s: %s",
@@ -3438,8 +3449,11 @@ class AgenticSessionShard:
                 type(error).__name__,
                 error,
             )
-            return session.last_seen_weight_version, None
-        return session.last_seen_weight_version, probed
+            return None, None
+        # Ordinary path: no ledger at the completion event, so the boundary
+        # stays unknown; the probe feeds only the separate engine-default
+        # observation.
+        return None, probed
 
     def _build_session_export_transport(
         self,
