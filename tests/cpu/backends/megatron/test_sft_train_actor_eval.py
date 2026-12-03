@@ -107,6 +107,7 @@ def test_sft_lookahead_uses_completed_step_eval_boundaries():
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
     for loss_type in ("sft", "dpo", "rm"):
         args = Namespace(
+            eval_prompt_data=None,
             loss_type=loss_type,
             num_rollout=10,
             eval_interval=2,
