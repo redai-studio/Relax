@@ -36,10 +36,11 @@ def receiver(backend="triton", **overrides):
     )
 
 
-@pytest.mark.parametrize("failure", ["none", "layout", "query", "source", "peer"])
+@pytest.mark.parametrize("failure", ["none", "layout", "query", "source", "peer", "retained"])
 def test_bf16_routing_negotiates_before_enabling_and_restores_fallback(monkeypatch, failure):
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater.args = SimpleNamespace(num_experts=4)
+    updater.actor_weight_retention_enabled = failure == "retained"
     updater._route_experts = updater._auto_expert_routing = False
     updater.rollout_engines = [Mock()]
     configured, reductions = [], []
@@ -77,7 +78,9 @@ def test_bf16_routing_negotiates_before_enabling_and_restores_fallback(monkeypat
     monkeypatch.setattr(sync.dist, "all_reduce", reduce)
     updater._configure_auto_expert_routing([2], [0])
     assert updater._auto_expert_routing == updater._route_experts == (failure == "none")
-    if failure != "none":
+    if failure == "retained":
+        assert not configured and not reductions
+    elif failure != "none":
         assert configured[-1] is None
 
 
@@ -223,6 +226,7 @@ def test_negotiation_preserves_full_engine_placement_for_expert_parallelism(monk
 @pytest.mark.parametrize("rank", [0, 3])
 def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, rank):
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
+    updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = False
     updater.args = SimpleNamespace(
         rollout_num_gpus_per_engine=2,
         offload_train=False,
@@ -237,8 +241,8 @@ def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, 
     monkeypatch.setattr(sync.ray, "get", lambda refs: [{"node_id": "local"} for _ in refs])
     monkeypatch.setattr(sync.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "local"))
     monkeypatch.setattr(sync, "get_gloo_group", lambda: "gloo")
-    monkeypatch.setattr(sync.dist, "get_world_size", lambda: 4)
-    monkeypatch.setattr(sync.dist, "get_rank", lambda: rank)
+    monkeypatch.setattr(sync.dist, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(sync.dist, "get_rank", lambda group=None: rank)
     monkeypatch.setattr(
         sync.dist, "all_gather_object", lambda out, local, **kw: out.__setitem__(slice(None), [local] * 4)
     )
@@ -342,7 +346,7 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
             raise RuntimeError("next conversion failed")
         yield []
 
-    def send(tensors, *, dispatch_errors):
+    def send(tensors, *, dispatch_errors, pack_error_group=None):
         key = "chunk" + str(len(alive))
         storage = Storage()
         alive[key] = weakref.ref(storage)

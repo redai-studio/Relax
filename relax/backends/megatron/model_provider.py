@@ -622,6 +622,12 @@ def get_model_provider_func(
             save_path = getattr(args, "save", None) or "/tmp/relax"
             _dump_provider_config(provider, save_path)
 
+        is_qwen38 = getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "ple_layer_ids", None)
+        if is_qwen38 and provider.context_parallel_size > 1:
+            from relax.models.qwen3_8.gdn_cp import install as install_gdn_cp
+
+            install_gdn_cp()
+
         original_provide = provider.provide
 
         def provide_with_cp_probe(*p_args, **p_kwargs):
@@ -633,7 +639,7 @@ def get_model_provider_func(
             if pg_collection is not None:
                 provider._pg_collection = pg_collection
             model = _call_model_provider(original_provide, *p_args, **p_kwargs)
-            if getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "ple_layer_ids", None):
+            if is_qwen38:
                 from relax.models.qwen3_8.precision import configure_fp8
 
                 configure_fp8(model, args)

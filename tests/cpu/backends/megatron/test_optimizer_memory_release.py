@@ -46,6 +46,7 @@ def test_train_one_step_releases_cache_before_optimizer_collectives(monkeypatch,
         seq_length=8,
         micro_batch_size=1,
         decoder_seq_length=None,
+        mtp_only_training=False,
     )
     monkeypatch.setattr(module, "get_args", lambda: args)
     monkeypatch.setattr(module.capture_hooks, "begin_step_for", Mock())
@@ -69,9 +70,11 @@ def test_train_one_step_releases_cache_before_optimizer_collectives(monkeypatch,
         return True, 2.0, 0
 
     monkeypatch.setattr(module, "get_forward_backward_func", lambda: forward_backward)
-    optimizer = SimpleNamespace(zero_grad=lambda: events.append("clear_optimizer_grads"), step=optimizer_step)
-    scheduler = SimpleNamespace(step=lambda **_: events.append("scheduler"))
-    model = SimpleNamespace(zero_grad_buffer=lambda: events.append("clear_model_grads"))
+    optimizer = SimpleNamespace(
+        zero_grad=lambda: events.append("clear_optimizer_grads"), step=optimizer_step, mtp_only_training=False
+    )
+    scheduler = SimpleNamespace(step=lambda **_: events.append("scheduler"), mtp_only_training=False)
+    model = SimpleNamespace(zero_grad_buffer=lambda: events.append("clear_model_grads"), mtp_only_training=False)
     result = module.train_one_step(args, 1, 0, [], [model], optimizer, scheduler, 1, 8)
     expected = ["clear_model_grads", "clear_optimizer_grads", "backward"]
     expected += (["release"] if level else []) + ["optimizer", "scheduler"]
@@ -107,6 +110,7 @@ def test_train_one_step_offloads_between_updates_before_forward(monkeypatch, mod
         decoder_seq_length=None,
         reuse_grad_buf_for_mxfp8_param_ag=mode.startswith("mxfp8"),
         overlap_param_gather=mode == "mxfp8_overlap",
+        mtp_only_training=False,
     )
     monkeypatch.setattr(module, "get_args", lambda: args)
     monkeypatch.setattr(module.capture_hooks, "begin_step_for", Mock())
@@ -146,14 +150,16 @@ def test_train_one_step_offloads_between_updates_before_forward(monkeypatch, mod
         step=step,
         offload_optimizer_state_for_forward=offload_call,
         optimizer_state_offload_requires_pre_forward_param_sync=lambda: mode == "pre_forward_sync",
+        mtp_only_training=False,
     )
     if mode != "legacy":
         optimizer.config = SimpleNamespace(
             chunked_optimizer_state_offload=mode != "disabled",
             optimizer_state_offload_fraction=0.0 if mode == "zero_fraction" else 1.0,
+            mtp_only_training=False,
         )
-    scheduler = SimpleNamespace(step=Mock())
-    model = SimpleNamespace(zero_grad_buffer=lambda: events.append("clear_model_grads"))
+    scheduler = SimpleNamespace(step=Mock(), mtp_only_training=False)
+    model = SimpleNamespace(zero_grad_buffer=lambda: events.append("clear_model_grads"), mtp_only_training=False)
     for step_id in range(2):
         events.clear()
         assert module.train_one_step(args, 1, step_id, [], [model], optimizer, scheduler, 1, 8) == ({}, 2.0)

@@ -26,7 +26,13 @@ def test_common_validation_rejects_incompatible_packing_providers(backend, mode,
     from relax.utils.arguments import relax_validate_args
 
     args = Namespace(
-        qwen38_sft_mok_packing=True, train_backend=backend, megatron_to_hf_mode=mode, custom_model_provider_path=custom
+        qwen38_sft_mok_packing=True,
+        train_backend=backend,
+        megatron_to_hf_mode=mode,
+        custom_model_provider_path=custom,
+        eval_prompt_data=None,
+        eval_size=None,
+        sft_predict_interval=None,
     )
     with pytest.raises(ValueError, match="built-in patched Qwen3.8 Megatron Bridge"):
         relax_validate_args(args)

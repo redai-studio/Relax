@@ -47,6 +47,7 @@ def test_single_pair_is_rejected_by_builtin_infonce():
         use_dynamic_batch_size=True,
         max_tokens_per_gpu=128,
         use_gloo_process_groups=True,
+        mtp_only_training=False,
     )
     with pytest.raises(ValueError, match="at least two pairs"):
         embedding.validate_embedding_args(args)
@@ -86,6 +87,7 @@ def _distributed_worker(rank, rendezvous, output):
             calculate_per_token_loss=False,
             allgather_cp=False,
             recompute_loss_function=False,
+            mtp_only_training=False,
         )
         batch = dict(
             total_lengths=[1] * 4,
