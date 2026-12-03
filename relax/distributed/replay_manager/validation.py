@@ -32,7 +32,7 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
     ):
         unsupported.append("asynchronous MM replay requires PP1 without interleaving")
     if getattr(args, "fully_async", False) and not getattr(args, "hybrid", False):
-        if not getattr(args, "use_dynamic_batch_size", False):
+        if not args.use_dynamic_batch_size:
             unsupported.append("fully-async MM replay requires dynamic token batching")
         inline_forward = getattr(args, "true_on_policy_mode", False) or (
             args.rollout_batch_size * args.n_samples_per_prompt == getattr(args, "global_batch_size", -1)

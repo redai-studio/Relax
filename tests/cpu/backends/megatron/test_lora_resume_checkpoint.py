@@ -26,6 +26,7 @@ class _AdapterModel(torch.nn.Module):
 
 def _runtime_args():
     return SimpleNamespace(
+        ref_load=None,
         hf_checkpoint="/models/base",
         lora_rank=8,
         lora_alpha=16,
@@ -241,6 +242,7 @@ def test_lightweight_resume_loads_hf_base_before_lora_dcp(
         (resume_path / "latest_checkpointed_iteration.txt").write_text(tracker)
     (checkpoint_dir / "common.pt").touch()
     args = SimpleNamespace(
+        ref_load=None,
         load=str(checkpoint_dir if direct_path else resume_path),
         hf_checkpoint="/models/base",
         dist_ckpt_strictness="assume_ok_unexpected",

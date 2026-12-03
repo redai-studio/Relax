@@ -27,7 +27,19 @@ def restore_gc_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 @pytest.fixture
 def args() -> Namespace:
-    return Namespace(manual_gc=True, manual_gc_interval=6, manual_gc_eval=True, num_rollout=3)
+    return Namespace(
+        manual_gc=True,
+        manual_gc_interval=6,
+        manual_gc_eval=True,
+        num_rollout=3,
+        use_rollout_indexer_replay=False,
+        use_rollout_mm_embedding_replay=False,
+        use_dynamic_batch_size=False,
+        enable_mtp_training=False,
+        recompute_loss_function=False,
+        recompute_loss_function_use_reentrant=True,
+        entropy_coef=0.0,
+    )
 
 
 @pytest.fixture

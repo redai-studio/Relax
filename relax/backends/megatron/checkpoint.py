@@ -800,7 +800,7 @@ def _format_opt_param_scheduler_error(args, original: AssertionError) -> str:
         f"by changing one of the args that feed into `lr_decay_steps` / `wd_incr_steps`:\n"
         f"    lr_decay_steps = num_rollout * rollout_batch_size * n_samples_per_prompt\n"
         f"Current values:\n"
-        f"    --num-rollout            {getattr(args, 'num_rollout', None)}\n"
+        f"    --num-rollout            {args.num_rollout}\n"
         f"    --rollout-batch-size     {args.rollout_batch_size}\n"
         f"    --n-samples-per-prompt   {args.n_samples_per_prompt}\n"
         f"    --global-batch-size      {getattr(args, 'global_batch_size', None)}\n"

@@ -279,7 +279,7 @@ def _bypass_output_layer(
 
 def _attach_mtp_forward_kwargs(args: Namespace, batch: dict, forward_kwargs: dict) -> None:
     """Attach Megatron MTP kwargs for training forwards."""
-    if not getattr(args, "enable_mtp_training", False):
+    if not args.enable_mtp_training:
         return
 
     # VL+THD+CP unsplit path: bridge's preprocess_packed_seqs repacks
@@ -446,7 +446,7 @@ def _build_optimizer_config_overrides(args: Namespace, config: OptimizerConfig) 
     """Build Megatron optimizer overrides, including the optional MS-Swift-
     style ViT LR group."""
     if Envs.RELAX_MEGATRON_WEIGHT_DECAY_ALL_PARAMS:
-        if getattr(args, "vit_lr", None) is not None:
+        if args.vit_lr is not None:
             raise ValueError("RELAX_MEGATRON_WEIGHT_DECAY_ALL_PARAMS is incompatible with --vit-lr")
         # The standard Megatron groups set wd_mult=0 for biases and 1-D
         # parameters. The strict AutoModel parity baseline used a single AdamW
@@ -454,7 +454,7 @@ def _build_optimizer_config_overrides(args: Namespace, config: OptimizerConfig) 
         return {}
 
     config_overrides = get_standard_config_overrides(config)
-    vit_lr = getattr(args, "vit_lr", None)
+    vit_lr = args.vit_lr
     if vit_lr is None:
         return config_overrides
 
@@ -489,7 +489,7 @@ def _build_optimizer_config_overrides(args: Namespace, config: OptimizerConfig) 
 def _validate_vit_lr_trainable_params(args: Namespace, model: list[DDP]) -> None:
     """Fail fast when ``--vit-lr`` does not match a trainable parameter on any
     rank."""
-    if getattr(args, "vit_lr", None) is None:
+    if args.vit_lr is None:
         return
 
     global_match_count = sum(
@@ -514,7 +514,7 @@ def _configure_chunked_head_grad_sync(args: Namespace, model: Sequence[DDP]) -> 
     if not (
         args.loss_type == "sft"
         and args.sft_chunked_logits
-        and getattr(args, "recompute_loss_function", False)
+        and args.recompute_loss_function
         and getattr(args, "overlap_grad_reduce", False)
     ):
         return
@@ -1297,7 +1297,7 @@ def _prepare_mtp_training_window(
     """Collect one streaming window so native MTP scaling sees its true
     size."""
     if not (
-        getattr(args, "enable_mtp_training", False)
+        args.enable_mtp_training
         and not getattr(args, "calculate_per_token_loss", False)
         and isinstance(data_iterator[0], StreamingTQIterator)
     ):
@@ -1369,7 +1369,7 @@ def train_one_step(
         consumer = replay_data_manager.register_consumer(kinds)
         bind_routing_replay = consumer.streaming_binding(args, model, f"train_{rollout_id}")
 
-    use_indexer_replay = getattr(args, "use_rollout_indexer_replay", False)
+    use_indexer_replay = args.use_rollout_indexer_replay
     if use_indexer_replay:
         from relax.utils.training.indexer_replay import IndexerReplay
 
@@ -1568,7 +1568,7 @@ def train_one_step(
                 # Exception: under fused-linear CE the patch delegates to upstream
                 # process_mtp_loss, which calls the head through the INSTANCE and so
                 # does consume one intercepted call per depth again.
-                mtp_enabled = getattr(args, "enable_mtp_training", False)
+                mtp_enabled = args.enable_mtp_training
                 head_config = get_model_config(model)
                 fused_linear = (
                     head_config.cross_entropy_loss_fusion and head_config.cross_entropy_fusion_impl == "linear"
@@ -1585,8 +1585,8 @@ def train_one_step(
                     model,
                     mtp_output_layer_calls=mtp_output_layer_calls,
                     gather_passthrough=not mtp_only,
-                    unfused_head_wgrad=(not mtp_enabled and getattr(args, "recompute_loss_function", False)),
-                    recompute_chunks=not mtp_only and getattr(args, "recompute_loss_function", False),
+                    unfused_head_wgrad=(not mtp_enabled and args.recompute_loss_function),
+                    recompute_chunks=not mtp_only and args.recompute_loss_function,
                 ) as lm_head_forward:
                     if use_indexer_replay:
                         with IndexerReplay.forward_stage():
@@ -1633,7 +1633,7 @@ def train_one_step(
 
     # Forward pass.
     use_streaming = (
-        getattr(args, "use_dynamic_batch_size", False)
+        args.use_dynamic_batch_size
         and args.fully_async
         and mpu.get_virtual_pipeline_model_parallel_world_size() is None
         and isinstance(data_iterator[0], StreamingTQIterator)
@@ -2451,7 +2451,7 @@ def _hf_export_reference(args: Namespace) -> str:
     """Use unquantized shard keys when exporting a BF16 model from FP8
     rollout."""
     reference = args.hf_checkpoint
-    ref_load = getattr(args, "ref_load", None)
+    ref_load = args.ref_load
     if args.save_hf_dtype == "fp8" or not ref_load:
         return reference
     config_path = Path(reference) / "config.json"

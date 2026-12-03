@@ -120,6 +120,7 @@ def _args(arguments_module, **overrides) -> SimpleNamespace:
         "mtp_detach_paths": arguments_module._MTP_DETACH_PATHS,
     }
     defaults.update(overrides)
+    defaults.setdefault("enable_mtp_training", False)
     return SimpleNamespace(**defaults)
 
 

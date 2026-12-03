@@ -85,6 +85,9 @@ def _train_loop(monkeypatch, step, *, enable_mtp=True, per_token=False):
         ci_load_grad_norm=None,
         mtp_num_layers=1,
         mtp_loss_scaling_factor=0.1,
+        use_rollout_indexer_replay=False,
+        use_dynamic_batch_size=False,
+        recompute_loss_function=False,
     )
     logs, tracker = [], {}
     helper = SimpleNamespace(tracker=tracker, clean_loss_in_tracker=tracker.clear)

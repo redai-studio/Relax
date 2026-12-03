@@ -187,6 +187,7 @@ def test_mm_validation_rejects_unsupported_training_and_capture(monkeypatch, fie
         use_kl_loss=False,
         n_samples_per_prompt=1,
         rollout_batch_size=None,
+        use_dynamic_batch_size=False,
     )
     validate_mm_embedding_replay_args(args, is_offline=False)
     setattr(args, field, value)
