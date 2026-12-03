@@ -68,6 +68,7 @@ class TestBuildLoraPeft:
         monkeypatch.setenv("RELAX_LORA_SHARE_EXPERT_ADAPTERS", "false")
         args = Namespace(
             lora_rank=32,
+            megatron_to_hf_mode="raw",
             lora_alpha=64,
             lora_target_modules=["linear_qkv", "linear_fc1"],
             lora_dropout=0.05,
@@ -81,7 +82,9 @@ class TestBuildLoraPeft:
     def test_invalid_expert_adapter_override_fails_fast(self, monkeypatch):
         self._install_create_peft_stub(monkeypatch)
         monkeypatch.setenv("RELAX_LORA_SHARE_EXPERT_ADAPTERS", "sometimes")
-        args = Namespace(lora_rank=8, lora_alpha=16, lora_target_modules=["linear_qkv"], lora_dropout=0.0)
+        args = Namespace(
+            lora_rank=8, lora_alpha=16, lora_target_modules=["linear_qkv"], lora_dropout=0.0, megatron_to_hf_mode="raw"
+        )
 
         with pytest.raises(ValueError, match="RELAX_LORA_SHARE_EXPERT_ADAPTERS"):
             build_lora_peft(args)
