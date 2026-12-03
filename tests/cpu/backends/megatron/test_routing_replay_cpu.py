@@ -250,3 +250,58 @@ def test_hybrid_qwen_replay_uses_global_hf_block_columns(replay_method):
     for record, column in zip(all_records, (2, 3, 6, 7), strict=True):
         [packed] = record.entries
         torch.testing.assert_close(packed[:2, 0], routes[:, column])
+
+
+@pytest.mark.parametrize(
+    ("decoder_layers", "pattern", "physical_numbers", "route_columns"),
+    [
+        (86, "WECEHE", (2, 4, 6), (0, 1, 2)),
+        (86, "HEWECEHEWE", (78, 80, 82, 84, 86), (38, 39, 40, 41, 42)),
+        (43, "", (39, 40, 41, 42, 43), (38, 39, 40, 41, 42)),
+    ],
+)
+def test_dsv4_replay_binds_rollout_columns_on_each_pipeline_stage(
+    replay_method, decoder_layers, pattern, physical_numbers, route_columns
+):
+    from relax.distributed.replay_manager.backend.megatron import bind_full_moe_batch, local_moe_routers
+
+    _, parallel, _ = replay_method
+    parallel.get_context_parallel_world_size = lambda: 1
+    parallel.get_context_parallel_rank = lambda: 0
+    parallel.get_tensor_model_parallel_world_size = lambda: 1
+    args = SimpleNamespace(
+        num_layers=43,
+        moe_router_topk=1,
+        num_experts=128,
+        qkv_format="thd",
+        allgather_cp=False,
+        sequence_parallel=False,
+        data_pad_size_multiplier=1,
+    )
+    model = torch.nn.Module()
+    model.decoder = torch.nn.Module()
+    model.decoder.config = SimpleNamespace(num_layers=decoder_layers, experimental_attention_variant="dsv4_hybrid")
+    if pattern:
+        model.decoder.layer_type_list = list(pattern)
+    routers = []
+    for index, number in enumerate(physical_numbers):
+        router = torch.nn.Module()
+        router.layer_number = number
+        router.routing_replay = _RecordedLayer(number)
+        model.decoder.add_module(f"router{index}", router)
+        routers.append(router)
+    model.mtp = torch.nn.Module()
+    model.mtp.layer_number = 2
+    model.mtp.is_mtp_layer = True
+    model.mtp.routing_replay = _RecordedLayer(2)
+
+    # Every rollout column has distinct expert IDs, so even a silently
+    # in-range physical offset on PP rank 0 produces the wrong expert IDs.
+    routes = torch.arange(86, dtype=torch.int32).reshape(2, 43)
+    bindings = list(local_moe_routers([model], args.num_layers))
+    bind_full_moe_batch(args, {"rollout_routed_experts": [routes]}, bindings, [torch.arange(3)])
+
+    for router, column in zip(routers, route_columns, strict=True):
+        [packed] = router.routing_replay.entries
+        torch.testing.assert_close(packed[:2, 0], routes[:, column])
+    assert model.mtp.routing_replay.entries == []
