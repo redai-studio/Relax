@@ -28,6 +28,7 @@ def _runtime_args():
     return SimpleNamespace(
         ref_load=None,
         hf_checkpoint="/models/base",
+        megatron_to_hf_mode="raw",
         lora_rank=8,
         lora_alpha=16,
         lora_dropout=0.05,
@@ -244,6 +245,7 @@ def test_lightweight_resume_loads_hf_base_before_lora_dcp(
     args = SimpleNamespace(
         ref_load=None,
         load=str(checkpoint_dir if direct_path else resume_path),
+        megatron_to_hf_mode="raw",
         hf_checkpoint="/models/base",
         dist_ckpt_strictness="assume_ok_unexpected",
         ckpt_step=ckpt_step,
