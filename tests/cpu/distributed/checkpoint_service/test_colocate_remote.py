@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,7 +9,7 @@ import pytest
 import torch
 
 from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_remote import send_remote_shards
-from relax.distributed.checkpoint_service.backends.shard_p2p.remote.transport import BufferedWriter
+from relax.distributed.checkpoint_service.backends.shard_p2p.remote.transport import BufferedWriter, RegisteredMemory
 
 
 @pytest.mark.parametrize("peer_count", [1, 2])
@@ -23,11 +25,15 @@ def test_remote_range_dispatch_uses_completion_batch_for_every_peer_count(monkey
         (dict(target=str(i), param="w", rows=2, row_bytes=4, dst_stride=4, dst_offset=0), tensor)
         for i in range(peer_count)
     ]
-    manifests = {str(i): dict(gpu_id=i, params={"w": dict(address=200)}) for i in range(peer_count)}
+    manifests = {
+        str(i): dict(target_memory_type=kind, target_device_id=device, params={"w": dict(address=200)})
+        for i, (kind, device) in enumerate((("VRAM", 5), ("DRAM", 0))[:peer_count])
+    }
     ready = SimpleNamespace(synchronize=Mock())
     writer._write_ranges(writes, manifests, ready)
     requests, retained_sources, deadline = writer._transfer_many.call_args.args
     assert [request[2] for request in requests] == [f"peer-{i}" for i in range(peer_count)]
+    assert [request[1] for request in requests] == [([(200, 8, 5)], "VRAM"), ([(200, 8, 0)], "DRAM")][:peer_count]
     assert retained_sources is writes and deadline > 0
     assert ready.synchronize.call_count == 1 and not writer.failed
 
@@ -40,7 +46,7 @@ def test_remote_chunks_offsets_tail_and_connection_reuse(capacity):
     writer = object.__new__(BufferedWriter)
     writer.agent = SimpleNamespace(add_remote_agent=Mock(return_value="peer"), remove_remote_agent=Mock())
     writer.targets, writer.target_registration_keys = {}, {}
-    writer.peer = writer.generation = writer._active_range_batch = None
+    writer._active_range_batch = None
     writer.failed, writer._retained_failure = False, False
     writer.acquire = lambda: (0, buffer)
 
@@ -78,3 +84,32 @@ def test_remote_chunks_offsets_tail_and_connection_reuse(capacity):
     expected = torch.zeros(48, dtype=torch.uint8)
     expected[4:20], expected[24:40] = source.view(torch.uint8)[:16], source.view(torch.uint8)[24:40]
     assert torch.equal(target, expected)
+
+
+def test_target_validation_waits_for_registration(monkeypatch):
+    allow_registration, waiting_for_registration = Event(), Event()
+
+    def register(_):
+        assert allow_registration.wait(timeout=5)
+
+    agent = SimpleNamespace(get_reg_descs=tuple, register_memory=register, deregister_memory=Mock())
+    params = {"w": torch.zeros(4, dtype=torch.bfloat16)}
+    memory = RegisteredMemory(agent, params)
+    memory.register(batched=True, asynchronous=True)
+    original_result = memory._registration_future.result
+
+    def wait_for_registration():
+        waiting_for_registration.set()
+        return original_result()
+
+    monkeypatch.setattr(memory._registration_future, "result", wait_for_registration)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        validation = pool.submit(memory.validate, params)
+        try:
+            assert waiting_for_registration.wait(timeout=5)
+            assert not validation.done()
+        finally:
+            allow_registration.set()
+        validation.result(timeout=5)
+    memory.release()
+    agent.deregister_memory.assert_called_once()

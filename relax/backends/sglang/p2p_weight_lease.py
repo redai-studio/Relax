@@ -122,8 +122,12 @@ def _p2p_native_request(
 
 
 def native_worker_dispatch_supported() -> bool:
-    """Require the worker hook that closes errors before the scheduler
-    barrier."""
+    """Check for a hook that settles TP errors before the scheduler barrier.
+
+    SGLang v0.5.21 uses the runner WeightUpdater instead of the legacy worker
+    update method. If neither hook is compatible, the engine leaves the cross-
+    host protocol disabled.
+    """
     from sglang.srt.managers.tp_worker import BaseTpWorker
 
     if callable(getattr(BaseTpWorker, "update_weights_from_tensor", None)) and callable(

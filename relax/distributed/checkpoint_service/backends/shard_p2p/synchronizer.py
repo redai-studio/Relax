@@ -531,6 +531,8 @@ class ShardP2PSynchronizer:
                     expected = layout.keys()
                     packed_hash, wire_sizes = self._packed_manifests.get(key, (None, {}))
                     encoding = PACKED_TARGET_ENCODING if packed_hash is not None else None
+                    memory_type = manifest["target_memory_type"]
+                    device_id = manifest["target_device_id"]
                     if (
                         manifest["tp_rank"] != tp
                         or manifest["version"] != version
@@ -538,23 +540,17 @@ class ShardP2PSynchronizer:
                         or not manifest["generation"]
                         or type(manifest.get("gpu_id")) is not int
                         or manifest["gpu_id"] < 0
-                        or manifest.get("target_memory_type", "VRAM") not in ("VRAM", "DRAM")
+                        or memory_type not in ("VRAM", "DRAM")
                         or (
-                            manifest.get("target_memory_type") == "DRAM"
+                            memory_type == "DRAM"
                             and (
                                 type(manifest.get("persistent_registration_key")) is not str
                                 or len(manifest["persistent_registration_key"]) != 32
                             )
                         )
-                        or (
-                            manifest.get("target_memory_type", "VRAM") == "VRAM"
-                            and manifest.get("persistent_registration_key") is not None
-                        )
-                        or type(manifest.get("target_device_id", manifest["gpu_id"])) is not int
-                        or (
-                            manifest.get("target_device_id", manifest["gpu_id"])
-                            != (0 if manifest.get("target_memory_type") == "DRAM" else manifest["gpu_id"])
-                        )
+                        or (memory_type == "VRAM" and manifest.get("persistent_registration_key") is not None)
+                        or type(device_id) is not int
+                        or device_id != (0 if memory_type == "DRAM" else manifest["gpu_id"])
                         or manifest.get("target_encoding") != encoding
                         or manifest.get("packed_regions_hash") != packed_hash
                         or "packed_regions" in manifest
