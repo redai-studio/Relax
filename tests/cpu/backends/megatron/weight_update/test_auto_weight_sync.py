@@ -504,6 +504,38 @@ def test_singleton_ipc_reuses_only_compatible_storage_and_roundtrips(monkeypatch
     torch.testing.assert_close(named[0][1], expected)
 
 
+def test_singleton_ipc_isolates_detached_live_dtensor_view(monkeypatch, tmp_path):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'ipc-dtensor'}", rank=0, world_size=1, timeout=timedelta(seconds=10)
+    )
+    try:
+        mesh = DeviceMesh("cpu", [0], mesh_dim_names=("dp_cp",))
+        original = torch.arange(1, 9, dtype=torch.bfloat16).reshape(4, 2)
+        source = DTensor.from_local(original.clone(), mesh, [Shard(0)])
+        tensor = source.to_local().detach()[1:]
+        allocator = sync.IpcBucketAllocator(
+            tensor.device, [source], reuse_singleton_min_bytes=tensor.nbytes, check_source_allocation=True
+        )
+        # Simulate a CUDA allocation eligible for IPC reuse while keeping
+        # actual tensor packing, storage aliasing and reconstruction on CPU.
+        monkeypatch.setattr(allocator, "can_share", lambda _: True)
+        payload = sync._pack_native_bucket([("weight", tensor)], allocator)
+        [(name, reconstructed)] = sync.FlattenedTensorBucket(**payload).reconstruct_tensors()
+
+        assert name == "weight"
+        torch.testing.assert_close(reconstructed, original[1:])
+        reconstructed.zero_()
+        torch.testing.assert_close(source.to_local(), original)
+    finally:
+        dist.destroy_process_group()
+
+
 @pytest.mark.parametrize("kind", ["replicated", "duplicated", "buffer", "sharded"])
 def test_auto_async_plan_reads_gdn_config_only_for_sharded_parameters(monkeypatch, kind):
     from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge

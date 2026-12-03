@@ -155,34 +155,6 @@ def test_missing_effective_state_fails_explicitly(monkeypatch):
         module.IpcBucketAllocator(SimpleNamespace(type="cuda"))
 
 
-def test_live_sources_track_dtensor_local_storage(tmp_path):
-    from datetime import timedelta
-
-    import torch
-    import torch.distributed as dist
-    from torch.distributed.device_mesh import DeviceMesh
-    from torch.distributed.tensor import DTensor, Shard
-
-    dist.init_process_group(
-        "gloo", init_method=f"file://{tmp_path / 'ipc-dtensor'}", rank=0, world_size=1, timeout=timedelta(seconds=10)
-    )
-    try:
-        mesh = DeviceMesh("cpu", [0], mesh_dim_names=("dp_cp",))
-        source = DTensor.from_local(torch.arange(8).reshape(4, 2), mesh, [Shard(0)])
-        detached_view = source.to_local().detach()[1:]
-        ordinary = torch.zeros(4)
-        scope = module.IpcBucketAllocator(ordinary.device, [source, ordinary])
-
-        # IPC sees a detached HF tensor's storage pointer, not its offset.
-        assert detached_view.data_ptr() != detached_view.untyped_storage().data_ptr()
-        assert scope.live_storage_ptrs == {
-            detached_view.untyped_storage().data_ptr(),
-            ordinary.untyped_storage().data_ptr(),
-        }
-    finally:
-        dist.destroy_process_group()
-
-
 @pytest.mark.parametrize("expandable,pointer,expected", [(False, 128, True), (True, 128, False), (False, 300, False)])
 def test_source_storage_decides_ipc_reuse_even_after_disabling_expandable(monkeypatch, expandable, pointer, expected):
     allocator, scope = make(monkeypatch, "expandable_segments:False", False)
