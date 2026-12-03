@@ -16,6 +16,10 @@ allows it. --no-prefetch disables overlap. Missing frozen tensors stream through
 a bounded copy buffer. Load and write work can overlap; load_wait measures the
 main thread's wait. Write time is included in append/frozen/finalize, and
 preflight is excluded from seconds.
+
+Full native LoRA checkpoints merge their saved factors in FP32 before mapping
+to HF. A Qwen3.8 FP8 reference can provide the HF schema for these exports:
+quantized targets are written in BF16 from the floating-point DCP weights.
 """
 
 from __future__ import annotations
@@ -44,6 +48,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from relax.utils.logging_utils import get_logger
+from scripts.tools.convert_checkpoint_lora import LoRAConversion, build_lora_conversions, read_lora_args
 from scripts.tools.convert_checkpoint_mapping import Conversion, TensorSlice, build_conversions, model_key
 from scripts.tools.convert_checkpoint_reader import READ_BLOCK_BYTES, prepare_range_reads, read_tensor_range
 
@@ -205,7 +210,7 @@ def make_reader(checkpoint: Path, read_workers: int, range_records: dict[Any, An
 
 
 def plan_batches(
-    jobs: list[Conversion],
+    jobs: list[Conversion | LoRAConversion],
     input_bytes: list[int],
     extra_bytes: list[int],
     batch_bytes: int,
@@ -236,7 +241,7 @@ def plan_batches(
 
 
 def _reader_workspace(
-    jobs: list[Conversion],
+    jobs: list[Conversion | LoRAConversion],
     tensors: dict[str, Any],
     storage_data: dict[Any, Any],
     read_workers: int,
@@ -503,8 +508,7 @@ def export_checkpoint(
     if output.is_relative_to(checkpoint) or output.is_relative_to(model):
         raise ValueError("Output must be outside the source checkpoint/model directories")
     config = json.loads((model / "config.json").read_text())
-    if config.get("quantization_config") or config.get("text_config", {}).get("quantization_config"):
-        raise ValueError("Quantized source models are not supported")
+    quantization = config.get("quantization_config") or config.get("text_config", {}).get("quantization_config")
     fingerprint = hashlib.sha256((checkpoint / ".metadata").read_bytes()).hexdigest()
     reader = make_reader(checkpoint, read_workers)
     metadata = reader.read_metadata()
@@ -517,6 +521,14 @@ def export_checkpoint(
     }
     if not tensors:
         raise ValueError("Checkpoint contains no supported model tensors")
+    has_lora = any(".adapter." in key for key in tensors)
+    if quantization and not (
+        has_lora
+        and config.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "fp8"
+    ):
+        raise ValueError("Quantized source models are supported only as Qwen3.8 FP8 references for full LoRA DCPs")
     for key, value in tensors.items():
         check_chunks(key, value)
     range_records = prepare_range_reads(checkpoint, metadata, tensors)
@@ -524,7 +536,23 @@ def export_checkpoint(
         reader = make_reader(checkpoint, read_workers, range_records)
         reader.read_metadata = lambda: metadata
     weight_map, schema = read_hf_schema(model)
-    jobs = build_conversions(tensors, config, schema)
+    fp8_weights = set()
+    bf16_targets = set()
+    if quantization:
+        fp8_weights = {name for name, entry in schema.items() if entry["dtype"].startswith("F8_")}
+        ple_shards = {
+            name for name in schema if ".ple_embedding.ngram_embedding.shard_" in name and name.endswith(".weight")
+        }
+        bf16_targets = fp8_weights | ple_shards
+        # Qwen experts have individual block scales; PLE shards share one table scale.
+        scales = {name + suffix for name in fp8_weights for suffix in ("_scale", "_scale_inv")}
+        scales.update(name.rsplit(".shard_", 1)[0] + ".weight_scale" for name in ple_shards)
+        schema = {name: entry for name, entry in schema.items() if name not in scales}
+    jobs = (
+        build_lora_conversions(tensors, config, schema, read_lora_args(checkpoint, reader))
+        if has_lora
+        else build_conversions(tensors, config, schema)
+    )
     expected: dict[str, tuple[tuple[int, ...], Any]] = {}
     expected_schema = dict(schema)
     dtype_changes = {}
@@ -564,19 +592,30 @@ def export_checkpoint(
             + owned_copy_bytes
             + shard_bytes
             + max(shard_bytes, largest_output)
+            + (job.workspace_bytes if isinstance(job, LoRAConversion) else 0)
         )
         for name, tensor in converted.items():
             if name in expected or name not in schema or list(tensor.shape) != schema[name]["shape"]:
                 raise ValueError(f"Duplicate/unexpected HF key or shape mismatch: {name}: {tuple(tensor.shape)}")
-            expected[name] = (tuple(tensor.shape), tensor.dtype)
-            dtype = _dtype_name(tensor.dtype)
-            if dtype != schema[name]["dtype"]:
+            output_dtype = tensor.dtype
+            if name in bf16_targets:
+                if tensor.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                    raise ValueError(f"Expected unquantized DCP values for FP8 reference tensor: {name}")
+                output_dtype = torch.bfloat16
+                if tensor.dtype != output_dtype:
+                    extra_bytes[-1] += 2 * tensor.numel()
+            expected[name] = (tuple(tensor.shape), output_dtype)
+            dtype = _dtype_name(output_dtype)
+            if name not in fp8_weights and dtype != schema[name]["dtype"]:
                 floating = {"F64", "F32", "F16", "BF16"}
                 if dtype not in floating or schema[name]["dtype"] not in floating:
                     raise ValueError(f"Incompatible checkpoint dtype: {name}: {dtype} vs {schema[name]['dtype']}")
                 dtype_changes[name] = {"base": schema[name]["dtype"], "export": dtype}
             expected_schema[name] = {"shape": list(tensor.shape), "dtype": dtype}
     missing = sorted(schema.keys() - expected.keys())
+    for name in missing:
+        if name in bf16_targets and schema[name]["dtype"] != "BF16":
+            raise ValueError(f"Conversion to BF16 requires floating-point values in the full DCP: {name}")
     forbidden = [key for key in missing if _fallback_group(key) not in allow_base_fallback]
     if forbidden:
         raise ValueError(
@@ -606,6 +645,8 @@ def export_checkpoint(
         "model": str(model),
         "output": str(output),
         "model_tensors": len(tensors),
+        "lora_merged": has_lora,
+        "fp8_reference_weights": len(fp8_weights),
         "conversion_groups": len(jobs),
         "hf_tensors": len(schema),
         "base_fallback_keys": missing,
@@ -663,6 +704,8 @@ def export_checkpoint(
                     phase_started = time.monotonic()
                     for name in list(converted):
                         tensor = converted.pop(name)
+                        if name in bf16_targets:
+                            tensor = tensor.to(torch.bfloat16)
                         if (tuple(tensor.shape), tensor.dtype) != expected[name]:
                             raise ValueError(f"Conversion changed after preflight: {name}")
                         writer.add(name, tensor)
@@ -689,6 +732,10 @@ def export_checkpoint(
         timing["frozen_read"] = writer.copy_read_seconds
         phase_started = time.monotonic()
         _copy_assets(model, staging)
+        if quantization:
+            from relax.utils.hf_export import write_bf16_export_config
+
+            write_bf16_export_config(staging / "config.json")
         writer.finish()
         _, actual = read_hf_schema(staging)
         if actual != expected_schema:

@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import sys
 
 import pytest
 
@@ -92,6 +93,30 @@ class TestResolveBaseKeys:
         trained on."""
         with pytest.raises(ValueError, match="no matching tensor in the base model"):
             merge_lora._resolve_base_keys({"model.layers.0.self_attn.q_proj": {}}, {"model.embed_tokens.weight"})
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_merge_rejects_scaled_fp8_target_before_writing(tmp_path, monkeypatch, dry_run):
+    from safetensors.torch import save_file
+
+    key = "model.language_model.layers.0.mlp.experts.down_proj"
+    base, adapter, output = (tmp_path / name for name in ("base", "adapter", "merged"))
+    base.mkdir()
+    adapter.mkdir()
+    save_file(
+        {key: torch.ones(2, 2).to(torch.float8_e4m3fn), key + "_scale_inv": torch.tensor([2.0])},
+        base / "model.safetensors",
+    )
+    (adapter / "adapter_config.json").write_text(json.dumps({"r": 1, "lora_alpha": 1}))
+    save_file(
+        {key + ".lora_A.weight": torch.ones(1, 2), key + ".lora_B.weight": torch.ones(2, 1)},
+        adapter / "adapter_model.safetensors",
+    )
+    argv = ["merge", "--base-hf-dir", str(base), "--adapter-dir", str(adapter), "--output-dir", str(output)]
+    monkeypatch.setattr(sys, "argv", argv + (["--dry-run"] if dry_run else []))
+    with pytest.raises(ValueError, match="unquantized"):
+        merge_lora.main()
+    assert not output.exists()
 
 
 class TestMergeShard:
