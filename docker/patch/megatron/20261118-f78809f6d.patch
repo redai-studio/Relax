@@ -56,12 +56,12 @@ index 30c8ee5..fec117c 100644
              declared_prefixes = getattr(type(self._model_bridge), "HF_EXPORT_IGNORED_SOURCE_PREFIXES", ())
              if not isinstance(declared_prefixes, tuple) or any(
 diff --git a/megatron/bridge/models/conversion/model_bridge.py b/megatron/bridge/models/conversion/model_bridge.py
-index 7d04b10..23640f3 100644
+index 7d04b10..7cff8f6 100644
 --- a/megatron/bridge/models/conversion/model_bridge.py
 +++ b/megatron/bridge/models/conversion/model_bridge.py
 @@ -1568,16 +1568,14 @@ class MegatronModelBridge(
          return result
- 
+
      @staticmethod
 -    def _cast_export_weight_dtype(
 -        weights: Dict[str, torch.Tensor], weight_dtype: Optional[torch.dtype]
@@ -81,7 +81,7 @@ index 7d04b10..23640f3 100644
 +            if weight_dtype is not None and weight.is_floating_point():
 +                weight = weight.to(weight_dtype)
 +            yield name, weight
- 
+
      def _accumulate_grouped_export(
          self,
 @@ -1754,7 +1752,7 @@ class MegatronModelBridge(
@@ -103,7 +103,7 @@ index 7d04b10..23640f3 100644
                  # For fp8_param (blockwise), `task.param_weight` can be a TransformerEngine
                  # Float8BlockwiseQTensor) that is a leaf with requires_grad=True.
 @@ -1928,7 +1926,7 @@ class MegatronModelBridge(
- 
+
          for task in conversion_tasks:
              # None means megatron module not on current rank, skip if this task is not going to happen
 -            if task.megatron_module is None:
@@ -113,14 +113,24 @@ index 7d04b10..23640f3 100644
              converted_weights = self._convert_loaded_hf_weight(task, hf_weights)
 @@ -2095,6 +2093,8 @@ class MegatronModelBridge(
              return MegatronParamMapping.skip_pp_broadcast() if current_pp_stage_only else contextlib.nullcontext()
- 
+
          for task in self._with_progress_tracking(megatron_to_hf_tasks, "Converting to HuggingFace", show_progress):
 +            if task is None:
 +                continue
              merged_result = None
              tensor = None
              if isinstance(task.param_weight, DTensor):
-@@ -2146,8 +2146,7 @@ class MegatronModelBridge(
+@@ -2102,7 +2102,8 @@ class MegatronModelBridge(
+                     uneven_dtensor_to_full_tensor,
+                 )
+
+-                megatron_weights = uneven_dtensor_to_full_tensor(task.param_weight)
++                # Broadcast the TP-local shard across PP stages. The mapping owns TP reconstruction.
++                megatron_weights = uneven_dtensor_to_full_tensor(task.param_weight, keep_tp_sharded=True)
+             else:
+                 megatron_weights = _gather_gtp_weight(task.param_weight)
+             megatron_module = task.megatron_module
+@@ -2146,8 +2147,7 @@ class MegatronModelBridge(
                      grouped_sources=_grouped_sources,
                  )
                  if merged_result is not None:
@@ -130,31 +140,43 @@ index 7d04b10..23640f3 100644
                          # Report every per-expert task packed into this tensor, not just the one
                          # that happened to complete the group.
                          group_sources = (
-@@ -2194,14 +2193,13 @@ class MegatronModelBridge(
+@@ -2194,14 +2194,13 @@ class MegatronModelBridge(
              # Finalize the converted tensor for the current export rank
              converted_weights_dict = self._truncate_vocab_padding(task, converted_weights_dict)
              # Quantizer ranges keep their precision; ``weight_dtype`` applies to the weights only.
 -            if not isinstance(task.mapping, AmaxMapping):
 -                converted_weights_dict = self._cast_export_weight_dtype(converted_weights_dict, task.weight_dtype)
 +            weight_dtype = None if isinstance(task.mapping, AmaxMapping) else task.weight_dtype
- 
+
              tied_output_hf_name = None
              if tied_mapping_registry is not None:
                  tied_output_hf_name = self._get_tied_output_hf_name(task, tied_mapping_registry)
- 
+
 -            for hf_name, tensor in converted_weights_dict.items():
 +            for hf_name, tensor in self._iter_export_weights(converted_weights_dict, weight_dtype):
                  if not merge_adapter_weights and "to_wrap.weight" in task.global_param_name:
                      suffix_pos = hf_name.rfind(".")
                      if suffix_pos == -1:
+@@ -2482,7 +2481,10 @@ class MegatronModelBridge(
+                 else:
+                     assert hasattr(unwrapped_model, "output_layer"), "Output layer not found"
+                     embd_weights = torch.empty_like(unwrapped_model.output_layer.weight.data)
+-                torch.distributed.broadcast(embd_weights, src=embd_group_ranks[0], group=embd_group)
++                # Tied embeddings share FSDP buckets across these stages. Use local
++                # shards for c10d, and retain the DTensor for the output-layer copy.
++                local_weights = embd_weights.to_local() if isinstance(embd_weights, DTensor) else embd_weights
++                torch.distributed.broadcast(local_weights, src=embd_group_ranks[0], group=embd_group)
+                 if hasattr(unwrapped_model, "output_layer"):
+                     unwrapped_model.output_layer.weight.data.copy_(embd_weights)
+
 diff --git a/megatron/bridge/models/conversion/param_mapping.py b/megatron/bridge/models/conversion/param_mapping.py
-index 348fd86..1c1b188 100644
+index 348fd86..a3b59c0 100644
 --- a/megatron/bridge/models/conversion/param_mapping.py
 +++ b/megatron/bridge/models/conversion/param_mapping.py
 @@ -47,6 +47,22 @@ WeightType = TypeVar("WeightType", torch.Tensor, Dict[str, torch.Tensor])
  MXFP8ShardGroup = Literal["tp", "etp", "replicated"]
  LocalHFShardGroup = Literal["tp", "etp", "replicated"]
- 
+
 +_HF_IMPORT_DTYPE: ContextVar[torch.dtype | None] = ContextVar("hf_import_dtype", default=None)
 +
 +
@@ -172,8 +194,8 @@ index 348fd86..1c1b188 100644
 +        _HF_IMPORT_DTYPE.reset(token)
 +
  import logging
- 
- 
+
+
 @@ -905,6 +921,7 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
          Returns:
              torch.Tensor: The scattered tensor shard on the current rank.
@@ -181,8 +203,19 @@ index 348fd86..1c1b188 100644
 +        dtype = _HF_IMPORT_DTYPE.get() or dtype
          if self.tp_size == 1:
              return splits[0].to(device=device, dtype=dtype) if splits else None
- 
-@@ -1333,15 +1350,16 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
+
+@@ -1324,6 +1341,10 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
+         # not the actual value, so it is safe to do this.
+         normalized_param = self._normalize_expert_param_name(self.megatron_param)
+         _, target_param = get_module_and_param_from_name(megatron_module, normalized_param)
++        # FSDP exposes a global DTensor shape. Its original parameter is TP-local.
++        output_shape = (
++            target_param.orig_param.shape if isinstance(target_param, DTensor) else _get_mapping_shape(target_param)
++        )
+
+         # On rank 0, check for divisibility and split
+         if self.tp_rank == 0:
+@@ -1333,22 +1354,19 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
              # Dtype may differ (e.g. MambaMixer A_log is FP32 in MCore but BF16
              # in HF checkpoints). Cast to match the Megatron parameter so the
              # scatter doesn't fail on dtype mismatch.
@@ -200,10 +233,47 @@ index 348fd86..1c1b188 100644
                      )
 -                hf_weights = hf_weights.to(target_param.dtype)
 +                hf_weights = hf_weights.to(import_dtype)
- 
+
              actual_dim0_size = hf_weights.shape[0]
-             # DTensor.shape is already the global shape across TP ranks, while
-@@ -1687,7 +1705,11 @@ class ReplicatedMapping(MegatronParamMapping[torch.Tensor]):
+-            # DTensor.shape is already the global shape across TP ranks, while
+-            # a regular Megatron parameter stores only its local TP shard.
+-            expect_dim0_size = _get_mapping_shape(target_param)[0]
+-            if not isinstance(target_param, DTensor):
+-                expect_dim0_size *= self.tp_size
++            expect_dim0_size = output_shape[0] * self.tp_size
+             if actual_dim0_size != expect_dim0_size:
+                 # Only vocabulary tensors may be zero-padded, including under a wrapper
+                 # prefix such as a VLM's ``language_model.``.
+@@ -1372,10 +1390,6 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
+         else:
+             splits = None
+
+-        if isinstance(target_param, DTensor):
+-            output_shape = target_param.orig_param.shape
+-        else:
+-            output_shape = _get_mapping_shape(target_param)
+         # Scatter to all ranks. Each rank gets its sharded shape from its module.
+         return self.scatter_to_tp_ranks(
+             splits,
+@@ -1399,7 +1413,7 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
+         # Dequantize if needed
+         megatron_weights = self.maybe_dequantize(megatron_weights)
+
+-        if self.tp_size == 1 or _module_uses_fsdp(megatron_module):
++        if self.tp_size == 1:
+             full_weights = megatron_weights
+         else:
+             # Gather from all TP ranks
+@@ -1601,7 +1615,7 @@ class RowParallelMapping(MegatronParamMapping[torch.Tensor]):
+         # Dequantize if needed
+         megatron_weights = self.maybe_dequantize(megatron_weights)
+
+-        if self.tp_size == 1 or len(megatron_weights.shape) == 1 or _module_uses_fsdp(megatron_module):
++        if self.tp_size == 1 or len(megatron_weights.shape) == 1:
+             # bias is unsharded in row parallel, so we can just return it
+             full_weights = megatron_weights
+         else:
+@@ -1687,7 +1701,11 @@ class ReplicatedMapping(MegatronParamMapping[torch.Tensor]):
          megatron_module: nn.Module,
      ) -> torch.Tensor:
          """Replicate weight to all TP ranks."""
@@ -216,6 +286,19 @@ index 348fd86..1c1b188 100644
              target_device = megatron_module.weight.device
          else:
              # the parameter may not be called "weight"
+@@ -3277,11 +3295,7 @@ class GatedMLPMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
+             gate, up = torch.chunk(fused_mlp, 2, dim=0)
+
+         else:
+-            if _module_uses_fsdp(megatron_module):
+-                gathered_shards = torch.chunk(megatron_weights, self.tp_size, dim=0)
+-            else:
+-                # Gather shards from all TP ranks
+-                gathered_shards = self.gather_from_tp_ranks(megatron_weights)
++            gathered_shards = self.gather_from_tp_ranks(megatron_weights)
+
+             # Split each shard back into gate and up parts
+             gate_parts = []
 diff --git a/megatron/bridge/models/gemma/modeling_gemma4.py b/megatron/bridge/models/gemma/modeling_gemma4.py
 index faa198b..73e0daf 100644
 --- a/megatron/bridge/models/gemma/modeling_gemma4.py
@@ -2919,23 +3002,41 @@ index 35b98f7..8b8221e 100644
              param.main_grad = self._get(
                  param.data.shape, param_start_index, buffer_type=BufferType.GRAD
 diff --git a/megatron/core/extensions/transformer_engine.py b/megatron/core/extensions/transformer_engine.py
-index 493eb38..c7e35b9 100644
+index 493eb38..0696f40 100644
 --- a/megatron/core/extensions/transformer_engine.py
 +++ b/megatron/core/extensions/transformer_engine.py
 @@ -1493,6 +1493,9 @@ class TELinear(te.pytorch.Linear):
                  **extra_kwargs,
              )
- 
+
 +        for param in self.parameters():
 +            setattr(param, "parallel_mode", parallel_mode)
 +
          if is_expert:
              _set_expert_parameter_attributes(self, parallel_mode, use_expert_pgs)
          else:
-@@ -3281,9 +3284,11 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
+@@ -3232,6 +3235,17 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
+                 _is_first_microbatch = _resolve_is_first_microbatch(self)
+             quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
+
++            # Persistent BF16 FSDP gradients are zeroed before the step. The
++            # first forward's backward need not be the first to write the buffer.
++            weight = getattr(self, "weight0", None)
++            if (
++                self.fuse_wgrad_accumulation
++                and getattr(weight, "__fsdp_param__", False)
++                and not getattr(weight, "overwrite_main_grad", False)
++                and weight.dtype == torch.bfloat16
++                and not (self.config.fp8 or self.config.fp4)
++            ):
++                _is_first_microbatch = None
+             with quant_context:
+                 out = super().forward(x, m_splits, is_first_microbatch=_is_first_microbatch)
+             self.is_first_microbatch = False
+@@ -3281,9 +3295,11 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
              if not fp8_checkpoint:
                  return [state] * self.num_gemms
- 
+
 -            state = self._decode_extra_state(state)
 -            if state is None:
 -                return [torch.empty(0, dtype=torch.uint8)] * self.num_gemms
@@ -3766,7 +3867,7 @@ index deea03b..ce17d59 100644
                      self,
                      hidden_states=hidden_states,
 diff --git a/megatron/core/optimizer/clip_grads.py b/megatron/core/optimizer/clip_grads.py
-index 2e0ff0f..be550a3 100644
+index 2e0ff0f..d3e818c 100644
 --- a/megatron/core/optimizer/clip_grads.py
 +++ b/megatron/core/optimizer/clip_grads.py
 @@ -117,12 +117,16 @@ def get_grad_norm_fp32(
@@ -3792,18 +3893,43 @@ index 2e0ff0f..be550a3 100644
          else:
              for grad in grads_for_norm:
                  grad_norm = torch.norm(grad, norm_type)
-@@ -179,6 +183,10 @@ def clip_grad_by_total_norm_fp32(
-                 params.append(param)
-                 grads.append(to_local_if_dtensor(param.grad).detach())
- 
-+    grads_by_dtype = {}
-+    for grad in grads:
-+        grads_by_dtype.setdefault(grad.dtype, []).append(grad)
+@@ -164,20 +168,22 @@ def clip_grad_by_total_norm_fp32(
+             '.decoupled_grad' attribute instead of the standard '.grad'.
+             Defaults to False.
+     """
+-    # Grads.
+-    params = []
+-    grads = []
++    if isinstance(parameters, torch.Tensor):
++        parameters = [parameters]
 +
++    # Fused scaling kernels require nonempty local shards of the same dtype.
++    grads_by_dtype = {}
+     for param in parameters:
+-        if use_decoupled_grad:
+-            if hasattr(param, "decoupled_grad") and param.decoupled_grad is not None:
+-                assert param.decoupled_grad.dtype in [torch.float32, torch.bfloat16]
+-                params.append(param)
+-                grads.append(to_local_if_dtensor(param.decoupled_grad).detach())
+-        else:
+-            if param.grad is not None:
+-                assert param.grad.dtype in [torch.float32, torch.bfloat16]
+-                params.append(param)
+-                grads.append(to_local_if_dtensor(param.grad).detach())
++        grad = getattr(param, "decoupled_grad", None) if use_decoupled_grad else param.grad
++        if grad is None:
++            continue
++        local_grad = to_local_if_dtensor(grad).detach()
++        if local_grad.numel() == 0:
++            continue
++        assert local_grad.dtype in (torch.float32, torch.bfloat16)
++        grads_by_dtype.setdefault(local_grad.dtype, []).append(local_grad)
++    if not grads_by_dtype:
++        return
+
      # Scale.
      if isinstance(total_norm, torch.Tensor) and total_norm.dtype == torch.float64:
-         # ChainedOptimizer combines its optimizers' norms in float64 on the device. A true
-@@ -196,16 +204,18 @@ def clip_grad_by_total_norm_fp32(
+@@ -196,16 +202,18 @@ def clip_grad_by_total_norm_fp32(
          ), "clip_coeff is tensor type. But multi_tensor_scale_tensor not available."
          # The kernel reads a float32 scale. A float64 coefficient is rounded here, once, as a
          # Python float is when it is passed to the float-scalar kernel below.
@@ -3828,8 +3954,8 @@ index 2e0ff0f..be550a3 100644
 +            multi_tensor_applier(
 +                multi_tensor_scale_impl, dummy_overflow_buf, [dtype_grads, dtype_grads], clip_coeff
 +            )
- 
- 
+
+
  def _gtp_pad_zero_count(param: torch.Tensor, grad: torch.Tensor) -> int:
 diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
 index 307883f..397c918 100644
@@ -4667,7 +4793,7 @@ index 3e97263..ff7f398 100644
 +        out = out.transpose(0, dim).contiguous()
 +    return out
 diff --git a/megatron/core/tensor_parallel/layers.py b/megatron/core/tensor_parallel/layers.py
-index 9246894..333187c 100644
+index 9246894..cb6bf8d 100644
 --- a/megatron/core/tensor_parallel/layers.py
 +++ b/megatron/core/tensor_parallel/layers.py
 @@ -105,8 +105,11 @@ def param_is_not_tensor_parallel_duplicate(param, tp_group=None, expert_tp_group
@@ -4687,7 +4813,7 @@ index 9246894..333187c 100644
 @@ -367,6 +370,9 @@ class VocabParallelEmbedding(torch.nn.Module):
          config: A megatron.core.ModelParallelConfig object
      """
- 
+
 +    # Model-specific lookup kernels share the TP masking and collectives below.
 +    _embedding_lookup = staticmethod(F.embedding)
 +
@@ -4708,6 +4834,21 @@ index 9246894..333187c 100644
          # Mask the output embedding.
          if self.tp_group.size() > 1:
              output_parallel[input_mask, :] = 0.0
+@@ -883,7 +889,13 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
+                 # In case of Megatron-FSDP, need to create main grad buffers in-place
+                 if hasattr(weight, "__fsdp_param__"):
+                     weight.main_grad = weight.get_main_grad()
+-                    _wgrad_gemm(weight.main_grad, grad_output, total_input)
++                    # A chunked projection can write several times to the same
++                    # scratch gradient before FSDP reduces and frees its bucket.
++                    accumulate = not weight.overwrite_main_grad or getattr(
++                        weight, "_fsdp_fused_wgrad_written", False
++                    )
++                    _wgrad_gemm(weight.main_grad, grad_output, total_input, accumulate=accumulate)
++                    weight._fsdp_fused_wgrad_written = True
+                 else:
+                     if weight.main_grad.dtype == torch.float32:
+                         fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
 diff --git a/megatron/core/tensor_parallel/random.py b/megatron/core/tensor_parallel/random.py
 index 37ec09a..2426f87 100644
 --- a/megatron/core/tensor_parallel/random.py
@@ -7367,13 +7508,13 @@ index 0000000..580cbd9
 +    )
 +    return reduced * loss_coeff
 diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/transformer/hyper_connection.py
-index 3d88d5d..6387d59 100644
+index 3d88d5d..b9547e2 100644
 --- a/megatron/core/transformer/hyper_connection.py
 +++ b/megatron/core/transformer/hyper_connection.py
-@@ -990,6 +990,254 @@ class HyperConnectionModule(MegatronModule):
+@@ -990,6 +990,266 @@ class HyperConnectionModule(MegatronModule):
          return output
- 
- 
+
+
 +# ============================================================================
 +# Gated Residual (Qwen4-Exp / Qwen3.8-Flash-Next hyper-connections)
 +# ============================================================================
@@ -7398,8 +7539,8 @@ index 3d88d5d..6387d59 100644
 +    return normed.to(orig_dtype)
 +
 +
-+class GatedResidualMTPHiddenNorm(MegatronModule):
-+    """Normalize flattened MTP hidden streams, matching the SGLang draft model."""
++class GatedResidualStreamNorm(MegatronModule):
++    """Normalize each backbone residual stream independently, with one gain per feature."""
 +
 +    def __init__(self, config: TransformerConfig, hidden_size: int, eps: float):
 +        super().__init__(config)
@@ -7412,6 +7553,18 @@ index 3d88d5d..6387d59 100644
 +        )
 +        if config.sequence_parallel:
 +            setattr(self.weight, "sequence_parallel", True)
++
++    def forward(self, hidden_states: Tensor) -> Tensor:
++        shape = hidden_states.shape
++        assert shape[-2:] == (self.num_streams, self.hidden_size)
++        result = gated_residual_group_rmsnorm(
++            hidden_states.flatten(-2), self.weight, self.num_streams, self.eps
++        )
++        return result.reshape(shape)
++
++
++class GatedResidualMTPHiddenNorm(GatedResidualStreamNorm):
++    """Normalize flattened MTP hidden streams, matching the SGLang draft model."""
 +
 +    def forward(self, hidden_states: Tensor) -> Tensor:
 +        shape = hidden_states.shape
@@ -7460,8 +7613,7 @@ index 3d88d5d..6387d59 100644
 +        hc_hidden_size = self.n * self.hidden_size
 +        dtype = config.params_dtype
 +
-+        self.hc_norm = nn.Module()
-+        self.hc_norm.weight = nn.Parameter(torch.zeros(hc_hidden_size, dtype=dtype))
++        self.hc_norm = GatedResidualStreamNorm(config, self.hidden_size, self.norm_eps)
 +        self.input_mix_weight_down = nn.Linear(hc_hidden_size, self.rank, bias=False, dtype=dtype)
 +        self.input_mix_weight_up = nn.Linear(self.rank, hc_hidden_size, bias=False, dtype=dtype)
 +        if use_combine:
@@ -7491,7 +7643,7 @@ index 3d88d5d..6387d59 100644
 +                return fused_mix(self, hidden_states)
 +        s, b, nC = hidden_states.shape
 +        n, C = self.n, self.hidden_size
-+        xn = gated_residual_group_rmsnorm(hidden_states, self.hc_norm.weight, n, self.norm_eps)
++        xn = self.hc_norm(hidden_states.unflatten(-1, (n, C))).flatten(-2)
 +        down = F.silu(self.input_mix_weight_down(xn).float() / n)
 +        gate = torch.sigmoid(self.input_mix_weight_up(down.to(xn.dtype)).float())
 +        block_input = (gate.view(s, b, n, C) * xn.float().view(s, b, n, C)).mean(dim=2)
@@ -7615,6 +7767,7 @@ index 3d88d5d..6387d59 100644
 +            ), "GatedResidualOutputMixer mixes full hidden streams."
 +        if eps is not None:
 +            self.norm_eps = eps
++            self.hc_norm.eps = eps
 +
 +    def forward(self, hidden_states: Tensor) -> Tensor:  # type: ignore[override]
 +        """[s, b, n*C] streams -> [s, b, C] mixed output."""
@@ -7623,8 +7776,8 @@ index 3d88d5d..6387d59 100644
 +
 +
  # ==================== Checkpoint utilities for mHC ====================
- 
- 
+
+
 diff --git a/megatron/core/models/hybrid/hybrid_model.py b/megatron/core/models/hybrid/hybrid_model.py
 index a2745de..586bdaa 100644
 --- a/megatron/core/models/hybrid/hybrid_model.py
@@ -7853,12 +8006,12 @@ index 5f80c7e..8f2fba3 100644
                  permuted_local_hidden_states,
                  tokens_per_expert,
 diff --git a/megatron/core/transformer/moe/fused_a2a.py b/megatron/core/transformer/moe/fused_a2a.py
-index 20a5f4e..e69fcb4 100644
+index 20a5f4e..7e7f70c 100644
 --- a/megatron/core/transformer/moe/fused_a2a.py
 +++ b/megatron/core/transformer/moe/fused_a2a.py
 @@ -9,7 +9,7 @@ from typing import Callable, Optional
  from megatron.core.utils import internal_api
- 
+
  try:
 -    from deep_ep.utils import EventHandle, EventOverlap
 +    from _relax_hybrid_ep.utils import EventHandle, EventOverlap
@@ -7867,20 +8020,20 @@ index 20a5f4e..e69fcb4 100644
          from deep_ep import EventHandle, EventOverlap
 @@ -18,18 +18,25 @@ except ImportError:
          EventOverlap = None
- 
+
  try:
 -    from deep_ep import Buffer
 +    from _relax_hybrid_ep import Buffer
- 
+
      HAVE_DEEP_EP = True
  except ImportError:
      HAVE_DEEP_EP = False
- 
+
 -try:
 -    from deep_ep import ElasticBuffer
 +# Discover the isolated backend without initializing NCCL/JIT for legacy recipes.
 +from importlib.util import find_spec
- 
+
 +if find_spec("_relax_deep_ep_v2") is not None:
 +    ElasticBuffer = None
      HAVE_DEEP_EP_V2 = True
@@ -7893,10 +8046,10 @@ index 20a5f4e..e69fcb4 100644
 +        HAVE_DEEP_EP_V2 = True
 +    except ImportError:
 +        HAVE_DEEP_EP_V2 = False
- 
+
  import torch
- 
-@@ -92,7 +99,10 @@ def get_elastic_buffer(
+
+@@ -92,12 +99,16 @@ def get_elastic_buffer(
      group: torch.distributed.ProcessGroup, num_max_tokens_per_rank: int, hidden: int, num_topk: int
  ):
      """Get or create a DeepEP v2 elastic buffer for all-to-all communication."""
@@ -7905,16 +8058,22 @@ index 20a5f4e..e69fcb4 100644
 +
 +    if ElasticBuffer is None:
 +        from _relax_deep_ep_v2 import ElasticBuffer
- 
+
      if _elastic_buffer is None or _elastic_buffer.group != group:
          # Initialize the NCCL communicator before DeepEP reads _comm_ptr() in
-@@ -511,14 +521,14 @@ def _has_parameter(function: Callable, parameter: str) -> bool:
- 
- 
+         # get_buffer_size_hint(); a fresh group's pointer may still be null.
+         torch.distributed.all_reduce(torch.zeros(1, device="cuda"), group=group)
++        torch.cuda.current_stream().synchronize()
+
+     num_bytes = ElasticBuffer.get_buffer_size_hint(
+         group, num_max_tokens_per_rank=num_max_tokens_per_rank, hidden=hidden, num_topk=num_topk
+@@ -511,14 +522,14 @@ def _has_parameter(function: Callable, parameter: str) -> bool:
+
+
  try:
 -    from deep_ep import HybridEPBuffer
 +    from _relax_hybrid_ep import HybridEPBuffer
- 
+
      HAVE_HYBRIDEP = True
      HAVE_HYBRIDEP_EXPLICIT_DENSE_ROUTING = _has_parameter(
          HybridEPBuffer.dispatch_with_permute, "dense_routing"
@@ -7922,19 +8081,19 @@ index 20a5f4e..e69fcb4 100644
      try:
 -        import hybrid_ep_cpp
 +        from _relax_hybrid_ep import hybrid_ep_cpp
- 
+
          HAVE_HYBRIDEP_INFERRED_DENSE_ROUTING = hasattr(
              hybrid_ep_cpp.HybridEpConfigInstance(), "topk"
-@@ -536,8 +546,8 @@ except ImportError:
- 
+@@ -536,8 +547,8 @@ except ImportError:
+
  _hybrid_ep_buffer = None
- 
+
 -# HybridEP dispatch/combine kernels use 64-token chunks for their public APIs.
 -HYBRIDEP_TOKEN_ALIGNMENT = 64
 +# The pinned HybridEP dispatch/combine APIs both default to 128-token chunks.
 +HYBRIDEP_TOKEN_ALIGNMENT = 128
- 
- 
+
+
  def init_hybrid_ep_buffer(
 diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
 index eae1da2..6d61de8 100644
@@ -8063,10 +8222,18 @@ index cc4f833..773e0dd 100644
              else:
                  output = self.cached_output
 diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
-index bdf9145..785f7ca 100644
+index bdf9145..f38f8a4 100644
 --- a/megatron/core/transformer/moe/token_dispatcher.py
 +++ b/megatron/core/transformer/moe/token_dispatcher.py
-@@ -1255,9 +1255,15 @@ class _HybridEPManager(_DispatchManager):
+@@ -1,6 +1,7 @@
+ # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+ import logging
++import os
+ import warnings
+ from abc import ABC, abstractmethod
+ from typing import Callable, List, Optional, Tuple
+@@ -1255,9 +1256,15 @@ class _HybridEPManager(_DispatchManager):
          if self.config.moe_hybridep_pad_variable_tokens:
              # Use the actual tp_ep max so all ranks in the MoE communication
              # group pass the same token count to HybridEP.
@@ -8085,7 +8252,47 @@ index bdf9145..785f7ca 100644
              torch.distributed.all_reduce(
                  max_num_tokens_across_ep, op=torch.distributed.ReduceOp.MAX, group=self.group
              )
-@@ -2390,7 +2396,12 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
+@@ -1842,6 +1849,13 @@ class _DeepepV2Manager(_DeepepManager):
+         self.num_local_experts = num_local_experts
+         self.config = config
+
++        # Packed token counts can differ across the same EP group. Keep the
++        # buffer and dispatch capacity identical when configured by the recipe.
++        configured_capacity = os.getenv("DEEPEP_V2_MAX_TOKENS_PER_RANK")
++        self.max_tokens_per_rank = int(configured_capacity) if configured_capacity else None
++        if self.max_tokens_per_rank is not None and self.max_tokens_per_rank <= 0:
++            raise ValueError("DEEPEP_V2_MAX_TOKENS_PER_RANK must be positive")
++
+         self.router_topk = router_topk
+         self.num_experts = num_experts
+         self.router_dtype = config.moe_router_dtype
+@@ -1868,9 +1882,15 @@ class _DeepepV2Manager(_DeepepManager):
+             )
+
+     def _get_buffer(self, hidden_states: torch.Tensor):
++        local_tokens = hidden_states.shape[0]
++        capacity = self.max_tokens_per_rank or local_tokens
++        if local_tokens > capacity:
++            raise ValueError(
++                f"DeepEP v2 input has {local_tokens} rows, exceeding capacity {capacity}"
++            )
+         self.buffer = get_elastic_buffer(
+             self.group,
+-            num_max_tokens_per_rank=hidden_states.shape[0],
++            num_max_tokens_per_rank=capacity,
+             hidden=hidden_states.shape[1],
+             num_topk=self.token_indices.shape[1],
+         )
+@@ -1897,7 +1917,7 @@ class _DeepepV2Manager(_DeepepManager):
+                 self.token_indices,
+                 self.token_probs,
+                 self.num_experts,
+-                num_max_tokens_per_rank=hidden_states.shape[0],
++                num_max_tokens_per_rank=buffer.num_max_tokens_per_rank,
+                 expert_alignment=1,
+                 num_sms=self.num_sms,
+                 async_finish=async_finish,
+@@ -2390,7 +2410,12 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
              self.cudagraph_attrs = ['_comm_manager.token_probs', '_comm_manager.token_indices']
          elif self.config.moe_flex_dispatcher_backend == "deepepv2":
              assert self.tp_size * self.ep_size > 1, "DeepEP v2 dispatcher requires TPxEP > 1"
@@ -9748,7 +9955,7 @@ index 2941a69..0e8ea56 100644
              # In the Megatron FSDP and DDP use path, we need to initialize the bucket size.
              ddp_config.bucket_size = resolve_ddp_bucket_size(
 diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py
-index dcdf012..adccf85 100644
+index dcdf012..b912398 100644
 --- a/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py
 +++ b/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py
 @@ -711,11 +711,17 @@ class MegatronFSDP(torch.nn.Module):
@@ -9785,8 +9992,17 @@ index dcdf012..adccf85 100644
 -                        param.main_grad.add_(to_local_if_dtensor(param.grad))
 +                        param.main_grad.add_(grad)
                          del param.grad
- 
+
              if param.grad_added_to_main_grad and param.grad is not None:
+@@ -1239,7 +1246,7 @@ class MegatronFSDP(torch.nn.Module):
+                 module, _root_pre_backward
+             )
+         self._root_pre_backward_hook_handle = create_custom_backward_hook(
+-            module, _root_pre_backward
++            root_module, _root_pre_backward
+         )
+
+         # Register post load state_dict hook to ensure that the module parameters
 diff --git a/megatron/bridge/training/utils/packed_seq_utils.py b/megatron/bridge/training/utils/packed_seq_utils.py
 index cf58f88..27880db 100644
 --- a/megatron/bridge/training/utils/packed_seq_utils.py
@@ -9840,7 +10056,7 @@ index 07be971..1f1c96a 100644
 
      def broadcast_params(self):
 diff --git a/megatron/training/checkpointing.py b/megatron/training/checkpointing.py
-index ed9ed7f..7c33490 100644
+index ed9ed7f..7e2dd7a 100644
 --- a/megatron/training/checkpointing.py
 +++ b/megatron/training/checkpointing.py
 @@ -15,6 +15,7 @@ import types
@@ -9913,7 +10129,37 @@ index ed9ed7f..7c33490 100644
 
      # Additional callback for one_logger (last rank)
      if not skip_weight_ckpt and (not torch.distributed.is_initialized() or is_last_rank()):
-@@ -2641,7 +2671,7 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
+@@ -1910,6 +1940,29 @@ def preprocess_fsdp_dtensor_state_dict(
+     apply(handle_mtp_in_state_dict)
+     preprocess_state_dict_for_uneven_dtensor(state_dict)
+
++    if args.pipeline_model_parallel_size > 1:
++        from megatron.core.distributed.fsdp.src.megatron_fsdp.pp_utils import (
++            globalize_fsdp_checkpoint_keys,
++        )
++        from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
++
++        vp_size = getattr(args, "virtual_pipeline_model_parallel_size", None)
++        if (vp_size or 1) > 1:
++            raise RuntimeError("fsdp_dtensor PP checkpointing supports only one model chunk per rank")
++        base_model = model
++        while hasattr(base_model, "module"):
++            base_model = base_model.module
++        decoder = getattr(getattr(base_model, "language_model", base_model), "decoder", None)
++        layers = getattr(decoder, "layers", ())
++        # Hybrid stage boundaries may be explicit in the layer pattern.
++        layer_offset = (
++            layers[0].layer_number - 1
++            if layers
++            else get_transformer_layer_offset(model.config, vp_stage=0 if vp_size else None)
++        )
++        state_dict = globalize_fsdp_checkpoint_keys(
++            state_dict, layer_offset, has_mtp=bool(getattr(args, "mtp_num_layers", None))
++        )
+     return state_dict
+
+
+@@ -2641,7 +2694,7 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
      return args, checkpoint_args
 
 
@@ -9922,7 +10168,7 @@ index ed9ed7f..7c33490 100644
      """Detect a GPT (pure transformer) checkpoint being loaded into a HybridModel run.
 
      Returns ``(layer_maps, load_optim)`` where ``layer_maps`` is used to retarget
-@@ -2678,8 +2708,10 @@ def _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model):
+@@ -2678,8 +2731,10 @@ def _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model):
          # Checkpoints imported by Megatron Bridge may omit training args entirely.
          # Without explicit source-model metadata, keep the regular loading path.
          return None, False
@@ -9935,7 +10181,7 @@ index ed9ed7f..7c33490 100644
      )
      if runtime_is_hybrid == bool(ckpt_pattern):
          return None, False
-@@ -2752,6 +2784,9 @@ def load_checkpoint(
+@@ -2752,6 +2807,9 @@ def load_checkpoint(
      model_sharded_state_dict_modifier: Optional[Callable[[Dict], None]] = None,
      *,
      restore_training_state: bool = False,
@@ -9945,7 +10191,7 @@ index ed9ed7f..7c33490 100644
  ):
      """Load a model checkpoint and return the iteration.
      strict (bool): whether to strictly enforce that the keys in
-@@ -2763,6 +2798,12 @@ def load_checkpoint(
+@@ -2763,6 +2821,12 @@ def load_checkpoint(
      restore_training_state (bool): restore optimizer, scheduler, rerun and data
          progress. Defaults to False; training resume must explicitly opt in.
          RNG loading remains independently controlled.
@@ -9958,7 +10204,7 @@ index ed9ed7f..7c33490 100644
      skip_load_to_model_and_opt (bool): whether to call `load_state_dict`
          for :attr:`model` and :attr:`optimizer`. In case of running FSDP2 with mcore distributed
          checkpointing, the tensors are already loaded in-place by `_load_base_checkpoint`.
-@@ -2871,7 +2912,7 @@ def load_checkpoint(
+@@ -2871,7 +2935,7 @@ def load_checkpoint(
      # Both model-space torch_dist and fsdp_dtensor checkpoints carry model-keyed
      # optimizer state that can be retargeted from GPTModel to HybridModel.
      gpt_compat_layer_maps, gpt_compat_load_optim = (
@@ -9967,7 +10213,7 @@ index ed9ed7f..7c33490 100644
          if ckpt_format in ('torch_dist', 'fsdp_dtensor') and state_dict is not None
          else (None, False)
      )
-@@ -3228,6 +3269,9 @@ def load_checkpoint(
+@@ -3228,6 +3292,9 @@ def load_checkpoint(
          # Iteration and num_floating_point_operations_so_far default to 0.
          return 0, 0
 
@@ -9977,10 +10223,16 @@ index ed9ed7f..7c33490 100644
      # Legacy checkpoints are first read here. Convert the state dict itself so
      # --load-main-params-from-ckpt observes the same rows as model.load_state_dict.
      validate_glu_layout(state_dict, release)
-@@ -3462,46 +3506,22 @@ def load_checkpoint(
-                 else:
-                     opt_param_scheduler.load_state_dict(state_dict['opt_param_scheduler'])
+@@ -3456,52 +3523,39 @@ def load_checkpoint(
+                 )
 
+             # Load scheduler unless --finetune requests a fresh iteration and LR schedule.
+-            if opt_param_scheduler is not None and not args.finetune:
+-                if 'lr_scheduler' in state_dict:  # backward compatbility
+-                    opt_param_scheduler.load_state_dict(state_dict['lr_scheduler'])
+-                else:
+-                    opt_param_scheduler.load_state_dict(state_dict['opt_param_scheduler'])
+-
 -            # Optimizer state dict can overwrite per-group max_lr/min_lr values.
 -            # If scheduler override is requested, re-apply runtime lr bounds from
 -            # args so scheduler math does not stay pinned to checkpoint lr settings.
@@ -9989,7 +10241,18 @@ index ed9ed7f..7c33490 100644
 -                    optimizer is None
 -                    or getattr(optimizer, "is_stub_optimizer", False)
 -                    or opt_param_scheduler is None
--                ):
++            if opt_param_scheduler is not None:
++                if not args.finetune:
++                    if 'lr_scheduler' in state_dict:  # backward compatibility
++                        opt_param_scheduler.load_state_dict(state_dict['lr_scheduler'])
++                    else:
++                        opt_param_scheduler.load_state_dict(state_dict['opt_param_scheduler'])
++                elif (
++                    gpt_compat_load_optim
++                    and optimizer is not None
++                    and not getattr(optimizer, 'is_stub_optimizer', False)
++                    and opt_param_scheduler.override_opt_param_scheduler
+                 ):
 -                    print_rank_0(
 -                        " > WARNING: --override-opt-param-scheduler is set, but optimizer or "
 -                        "opt_param_scheduler is not available; skipping override of scheduler "
@@ -10016,11 +10279,15 @@ index ed9ed7f..7c33490 100644
 -                            f"Resetting scheduler num_steps to match consumed_train_samples."
 -                        )
 -                        opt_param_scheduler.num_steps = current_train_state.consumed_train_samples
--                    opt_param_scheduler.step(increment=0)
++                    # Migrated optimizer groups carry the GPT checkpoint's LR.
++                    # Reapply the fresh runtime schedule before the first update.
++                    opt_param_scheduler.restore_param_group_scheduler_overrides()
+                     opt_param_scheduler.step(increment=0)
 -                    print_rank_0(
 -                        " > restored optimizer param_group max_lr/min_lr from runtime config "
 -                        "because --override-opt-param-scheduler is set"
 -                    )
++
 +            # OptimizerParamScheduler already restored the runtime per-group
 +            # bounds in override mode. Recompute only when changing progress.
 +            if (
@@ -10040,6 +10307,415 @@ index ed9ed7f..7c33490 100644
          except KeyError as e:
              print_rank_0(
                  'Unable to load optimizer from checkpoint {}. '
+diff --git a/megatron/bridge/models/glm5next/glm53flash_bridge.py b/megatron/bridge/models/glm5next/glm53flash_bridge.py
+index 902588e..c5a1637 100644
+--- a/megatron/bridge/models/glm5next/glm53flash_bridge.py
++++ b/megatron/bridge/models/glm5next/glm53flash_bridge.py
+@@ -224,7 +224,11 @@ class _ColumnParallelConcatMapping(MegatronParamMapping[dict]):
+         local_layout = None
+         if owns_weights:
+             config = self._get_config(megatron_module) if megatron_module is not None else None
+-            local_layout = (self._section_sizes(config), _module_uses_fsdp(megatron_module))
++            sizes = self._section_sizes(config)
++            materialized = (
++                _module_uses_fsdp(megatron_module) and sizes is not None and megatron_weights.shape[0] == sum(sizes)
++            )
++            local_layout = (sizes, materialized)
+         sizes, materialized = self.broadcast_obj_from_pp_rank(local_layout, cache_key=f"{self.hf_param}:layout")
+         weights = self.maybe_dequantize(megatron_weights)
+
+@@ -234,9 +238,8 @@ class _ColumnParallelConcatMapping(MegatronParamMapping[dict]):
+             parts = weights.split(sizes, dim=0)
+             return dict(zip(self._hf_order, parts, strict=True))
+
+-        # Each TP rank holds [q_r | k_r | v_r]. A Megatron-FSDP tensor is already
+-        # materialized as those rank pieces concatenated in rank order; plain shards
+-        # need a TP gather. Either way, regroup the rank pieces section by section.
++        # Each TP rank holds [q_r | k_r | v_r]. A directly supplied full FSDP
++        # weight already contains those pieces in rank order.
+         if materialized:
+             shards = list(weights.chunk(self.tp_size, dim=0))
+         else:
+@@ -306,12 +309,14 @@ class _EhProjSplitMapping(MegatronParamMapping[torch.Tensor]):
+         megatron_weights = self.broadcast_from_pp_rank(megatron_weights, cache_key=str(self.hf_param))
+         if megatron_weights is None:
+             return {}
+-        materialized = self.broadcast_obj_from_pp_rank(
+-            _module_uses_fsdp(megatron_module) if owns_weights else None,
+-            cache_key=f"{self.hf_param}:materialized",
+-        )
++        local_materialized = None
++        if owns_weights:
++            # A full e_proj or h_proj is square. A TP-local shard has fewer rows.
++            local_materialized = (
++                _module_uses_fsdp(megatron_module) and megatron_weights.shape[0] == megatron_weights.shape[1]
++            )
++        materialized = self.broadcast_obj_from_pp_rank(local_materialized, cache_key=f"{self.hf_param}:materialized")
+         megatron_weights = self.maybe_dequantize(megatron_weights)
+-        # A Megatron-FSDP tensor is already materialized across TP; gather plain shards only.
+         if self.tp_size == 1 or materialized:
+             full = megatron_weights
+         else:
+diff --git a/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py b/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py
+index 36c4fc2..e1e8ae3 100644
+--- a/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py
++++ b/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py
+@@ -502,6 +502,13 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
+             single_rank_group = dist.new_group(ranks=[dist.get_rank()])
+             expt_tp_group = single_rank_group
+
++        pp_group = (
++            parallel_state.get_pipeline_model_parallel_group(check_initialized=False)
++            if pg_collection is None
++            else getattr(pg_collection, 'pp', None)
++        )
++        pipeline_stage_ranks = _get_pipeline_stage_ranks(pp_group)
++
+         # Extract AG groups from pg_collection for explicit passing
+         dp_cp_ag = getattr(pg_collection, 'dp_cp_ag', None) if pg_collection is not None else None
+         expt_dp_ag = (
+@@ -511,7 +518,11 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
+         if enable_hsdp:
+             if self.num_moe_experts is not None:
+                 expt_mesh = _get_hsdp_tp_mesh(
+-                    outer_fsdp_group, expt_dp_group, expt_tp_group, ep_size=ep_group.size()
++                    outer_fsdp_group,
++                    expt_dp_group,
++                    expt_tp_group,
++                    ep_size=ep_group.size(),
++                    pipeline_stage_ranks=pipeline_stage_ranks,
+                 )
+                 expt_device_mesh = DeviceMesh.from_group(
+                     [outer_fsdp_group, expt_dp_group, expt_tp_group],
+@@ -521,7 +532,9 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
+                 )
+             else:
+                 expt_device_mesh = None
+-            mesh = _get_hsdp_tp_mesh(outer_fsdp_group, dp_cp_group, tp_group)
++            mesh = _get_hsdp_tp_mesh(
++                outer_fsdp_group, dp_cp_group, tp_group, pipeline_stage_ranks=pipeline_stage_ranks
++            )
+             dist_index = FSDPDistributedIndex(
+                 hsdp_outer_dp_shard=self.ddp_config.outer_dp_sharding_strategy != "no_shard",
+                 device_mesh=DeviceMesh.from_group(
+@@ -541,7 +554,12 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
+             )
+         else:
+             if self.num_moe_experts is not None:
+-                expt_mesh = _get_dp_tp_mesh(expt_dp_group, expt_tp_group, ep_size=ep_group.size())
++                expt_mesh = _get_dp_tp_mesh(
++                    expt_dp_group,
++                    expt_tp_group,
++                    ep_size=ep_group.size(),
++                    pipeline_stage_ranks=pipeline_stage_ranks,
++                )
+                 expt_device_mesh = DeviceMesh.from_group(
+                     [expt_dp_group, expt_tp_group],
+                     device_type="cuda",
+@@ -551,7 +569,7 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
+             else:
+                 expt_device_mesh = None
+
+-            mesh = _get_dp_tp_mesh(dp_cp_group, tp_group)
++            mesh = _get_dp_tp_mesh(dp_cp_group, tp_group, pipeline_stage_ranks=pipeline_stage_ranks)
+             dist_index = FSDPDistributedIndex(
+                 device_mesh=DeviceMesh.from_group(
+                     [dp_cp_group, tp_group],
+@@ -1170,12 +1188,28 @@ def _build_hybrid_dp_mesh(outer_group, inner_group, device_type):
+     )
+
+
+-def _get_hsdp_tp_mesh(outer_fsdp_dp_group, dp_cp_group, tp_group, ep_size=1):
++def _get_pipeline_stage_ranks(pp_group):
++    from .src.megatron_fsdp.pp_utils import stage_local_arange
++
++    world_size = dist.get_world_size(group=dist.group.WORLD)
++    if pp_group is None:
++        return torch.arange(world_size)
++    if isinstance(pp_group, (list, tuple)):
++        pp_group = pp_group[0]
++    return stage_local_arange(
++        world_size,
++        dist.get_rank(group=dist.group.WORLD),
++        dist.get_process_group_ranks(pp_group),
++    )
++
++
++def _get_hsdp_tp_mesh(
++    outer_fsdp_dp_group, dp_cp_group, tp_group, ep_size=1, *, pipeline_stage_ranks
++):
+     assert HAVE_EINOPS, "einops is not installed. Please install it with `pip install einops`."
+-    world_size = dist.get_world_size()
+
+     mesh = einops.rearrange(
+-        torch.arange(world_size),
++        pipeline_stage_ranks,
+         "(outer_fsdp_dp fsdp ep tp) -> ep outer_fsdp_dp fsdp tp",
+         outer_fsdp_dp=outer_fsdp_dp_group.size(),
+         tp=tp_group.size(),
+@@ -1239,14 +1273,13 @@ def _get_hsdp_tp_mesh(outer_fsdp_dp_group, dp_cp_group, tp_group, ep_size=1):
+     return dp_tp_meshes[0]
+
+
+-def _get_dp_tp_mesh(dp_cp_group, tp_group, ep_size=1):
++def _get_dp_tp_mesh(dp_cp_group, tp_group, ep_size=1, *, pipeline_stage_ranks):
+     assert HAVE_EINOPS, "einops is not installed. Please install it with `pip install einops`."
+-    world_size = dist.get_world_size()
+
+     tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
+     # TODO: Supports configurable (dp, cp, ep, tp) order.
+     mesh = einops.rearrange(
+-        torch.arange(world_size),
++        pipeline_stage_ranks,
+         "(dp_cp ep tp) -> ep dp_cp tp",
+         dp_cp=dp_cp_group.size(),
+         tp=tp_size,
+diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
+index 2241bf9..a713782 100644
+--- a/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
++++ b/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
+@@ -34,6 +34,7 @@ from .mixed_precision import (
+     is_float8tensor,
+     is_te_min_version,
+ )
++from .pp_utils import make_tp_dtensor
+ from .uneven_dtensor import update_uneven_dtensor_chunk_metadata, validate_uneven_dtensor
+ from .utils import (
+     _MODEL_PARALLEL_RNG_TRACKER_NAME,
+@@ -66,6 +67,7 @@ def _same_tensor_view(a: Optional[torch.Tensor], b: torch.Tensor) -> bool:
+
+ try:
+     # Default to Megatron-LM FW.
++    from megatron.core import parallel_state
+     from megatron.core.distributed.distributed_data_parallel_config import (
+         DistributedDataParallelConfig,
+     )
+@@ -1566,6 +1568,8 @@ class DataParallelBuffer:
+         for param in self.params:
+             if hasattr(param, "main_grad"):
+                 param.main_grad = None
++            if hasattr(param, "_fsdp_fused_wgrad_written"):
++                param._fsdp_fused_wgrad_written = False
+
+     def _get_item_slice_in_shard(self, item_id: int) -> Tuple[int, int]:
+         """
+@@ -5757,12 +5761,19 @@ def make_fsdp_dtensor(
+             placements = [Shard(tp_dim)]
+             global_shape[tp_dim] *= tp_mesh.mesh.numel()
+
+-        # Construct TP-sharded DTensor using Megatron-style placement
+-        param = DTensor.from_local(
++        # Pipeline stages can own different parameter lists. Metadata
++        # collectives must stay within the participating TP mesh.
++        param = make_tp_dtensor(
+             local_tensor=local_tensor,
+             device_mesh=tp_mesh,
+             placements=placements,
+             run_check=run_check,
++            pipeline_parallel_size=(
++                parallel_state.get_pipeline_model_parallel_world_size()
++                if HAVE_MCORE and parallel_state.model_parallel_is_initialized()
++                else 1
++            ),
++            replicas_synced=force_sync_tp_duplicated_param,
+             shape=tuple(global_shape),
+             stride=torch.empty(global_shape).stride(),
+         )
+diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/pp_utils.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/pp_utils.py
+new file mode 100644
+index 0000000..a5dceb4
+--- /dev/null
++++ b/megatron/core/distributed/fsdp/src/megatron_fsdp/pp_utils.py
+@@ -0,0 +1,107 @@
++# Copyright (c) 2026 Relax Authors. All Rights Reserved.
++
++"""Pipeline-parallel helpers for Megatron-FSDP's local shards."""
++
++import re
++from collections.abc import Sequence
++
++import torch
++import torch.distributed as dist
++from torch.distributed.tensor import DTensor
++
++
++def pp_stage_window(world_size: int, rank: int, pp_ranks: Sequence[int]) -> tuple[int, int]:
++    """Return the contiguous stage block for Megatron's default PP-last rank order."""
++    pp_ranks = list(pp_ranks)
++    if not pp_ranks:
++        raise ValueError("Empty pipeline-model-parallel rank list")
++    if world_size % len(pp_ranks):
++        raise ValueError(f"World size {world_size} not divisible by PP size {len(pp_ranks)}")
++    if rank not in pp_ranks:
++        raise ValueError(f"Rank {rank} is not a member of its PP group {pp_ranks}")
++    stage_size = world_size // len(pp_ranks)
++    ordered = sorted(pp_ranks)
++    if ordered != [ordered[0] + i * stage_size for i in range(len(pp_ranks))]:
++        raise RuntimeError(
++            "Megatron-FSDP requires contiguous PP stage blocks; --use-tp-pp-dp-mapping with PP > 1 is not supported"
++        )
++    return (rank // stage_size) * stage_size, stage_size
++
++
++def stage_local_arange(world_size: int, rank: int, pp_ranks: Sequence[int]) -> torch.Tensor:
++    base, size = pp_stage_window(world_size, rank, pp_ranks)
++    return torch.arange(size) + base
++
++
++def make_tp_dtensor(
++    local_tensor: torch.Tensor,
++    device_mesh,
++    placements,
++    *,
++    shape: tuple,
++    stride: tuple,
++    run_check: bool,
++    pipeline_parallel_size: int,
++    replicas_synced: bool = False,
++) -> DTensor:
++    """Avoid world-wide metadata collectives between different PP parameter lists.
++
++    DTensor's run_check also synchronizes Replicate placements. Preserve that
++    broadcast on the one-dimensional TP mesh when skipping the metadata check.
++    PP=1 and callers not requesting validation retain their original behavior.
++    """
++    check_metadata = run_check and pipeline_parallel_size <= 1
++    if run_check and not check_metadata and placements[0].is_replicate() and not replicas_synced:
++        group = device_mesh.get_group()
++        local_tensor = local_tensor.contiguous()
++        with torch.no_grad():
++            dist.broadcast(local_tensor, src=dist.get_process_group_ranks(group)[0], group=group)
++    return DTensor.from_local(
++        local_tensor,
++        device_mesh=device_mesh,
++        placements=placements,
++        shape=shape,
++        stride=stride,
++        run_check=check_metadata,
++    )
++
++
++_LAYER_INDEX_RE = re.compile(r"layers\.(\d+)")
++
++
++def rename_layers_to_global(state_dict: dict, offset: int) -> None:
++    """Rename decoder keys in place, retaining independent MTP layer numbering."""
++    if offset == 0:
++        return
++    renames = []
++    for key, value in state_dict.items():
++        if "mtp" in key:
++            continue
++        match = _LAYER_INDEX_RE.search(key)
++        if match is not None:
++            new_key = _LAYER_INDEX_RE.sub(f"layers.{int(match.group(1)) + offset}", key, count=1)
++            renames.append((key, new_key, value))
++    for key, _, _ in renames:
++        del state_dict[key]
++    for _, key, value in renames:
++        state_dict[key] = value
++
++
++def globalize_fsdp_checkpoint_keys(state_dict: dict, offset: int, has_mtp: bool) -> dict:
++    """Run after native layout transforms; preserve load-time local-name snapshots.
++
++    Only copy dictionaries: DCP must populate the original tensors and optimizer
++    group metadata in place. Non-MTP group metadata retains its existing schema.
++    """
++    state_dict = state_dict.copy()
++    state_dict["model"] = state_dict["model"].copy()
++    rename_layers_to_global(state_dict["model"], offset)
++    if "optimizer" in state_dict:
++        state_dict["optimizer"] = state_dict["optimizer"].copy()
++        fields = ("state", "param_to_group_meta") if has_mtp else ("state",)
++        for field in fields:
++            if field in state_dict["optimizer"]:
++                values = state_dict["optimizer"][field].copy()
++                rename_layers_to_global(values, offset)
++                state_dict["optimizer"][field] = values
++    return state_dict
+diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/uneven_dtensor.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/uneven_dtensor.py
+index cffdf09..be1f794 100644
+--- a/megatron/core/distributed/fsdp/src/megatron_fsdp/uneven_dtensor.py
++++ b/megatron/core/distributed/fsdp/src/megatron_fsdp/uneven_dtensor.py
+@@ -253,7 +253,7 @@ def preprocess_state_dict_for_uneven_dtensor(state_dict: dict) -> dict:
+     return state_dict
+
+
+-def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
++def uneven_dtensor_to_full_tensor(dtensor: DTensor, *, keep_tp_sharded: bool = False) -> torch.Tensor:
+     """
+     Gather a DTensor with potentially uneven sharding across ranks into a full tensor.
+
+@@ -264,10 +264,10 @@ def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
+     Args:
+         dtensor (DTensor): The distributed tensor to gather. Must have chunk metadata
+             available (either pre-existing or will be computed).
++        keep_tp_sharded: Reconstruct only this rank's TP/ETP slice for Bridge mappings.
+
+     Returns:
+-        torch.Tensor: The fully reconstructed tensor with shape matching the original
+-            DTensor's global shape.
++        torch.Tensor: The full tensor, or the TP-local tensor if requested.
+
+     Raises:
+         TypeError: If input is not a DTensor.
+@@ -314,9 +314,13 @@ def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
+     ]
+     local_buffer = dtensor.to_local().contiguous().view(-1)
+
+-    # Iterate through device mesh dimensions and gather across sharded dimensions
++    mesh_names = dtensor.device_mesh.mesh_dim_names or ()
++    local_tp_dim = None
+     for mesh_dim, placement in enumerate(dtensor.placements):
+         if isinstance(placement, (Shard, _StridedShard)):
++            if keep_tp_sharded and mesh_names and mesh_names[mesh_dim] in ("tp", "etp"):
++                local_tp_dim = placement.dim
++                continue
+             # Get the process group for this mesh dimension
+             shard_group = dtensor.device_mesh.get_group(mesh_dim)
+
+@@ -356,8 +360,18 @@ def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
+         all_local_chunks.append(chunk_tensor)
+         buffer_offset += chunk_numel
+
+-    # Reconstruct the full tensor by placing chunks at their correct offsets
+-    full_tensor = torch.zeros(dtensor.shape, dtype=dtensor.dtype, device=dtensor.device)
++    # Chunk offsets are global, even when DP and TP shard the same dimension.
++    shape = list(dtensor.shape)
++    if local_tp_dim is not None:
++        dim = local_tp_dim
++        start = min(chunk["offset"][dim] for chunk in local_chunks_info)
++        stop = max(chunk["offset"][dim] + chunk["shape"][dim] for chunk in local_chunks_info)
++        shape[dim] = stop - start
++        for chunk in local_chunks_info:
++            offset = list(chunk["offset"])
++            offset[dim] -= start
++            chunk["offset"] = offset
++    full_tensor = torch.zeros(shape, dtype=dtensor.dtype, device=dtensor.device)
+     for chunk_info, local_chunk in zip(local_chunks_info, all_local_chunks):
+         offset = chunk_info["offset"]
+         slices = tuple(slice(o, o + s) for o, s in zip(offset, local_chunk.shape))
+diff --git a/megatron/core/optimizer_param_scheduler.py b/megatron/core/optimizer_param_scheduler.py
+index 13045e1..4b0fd51 100644
+--- a/megatron/core/optimizer_param_scheduler.py
++++ b/megatron/core/optimizer_param_scheduler.py
+@@ -348,7 +348,7 @@ class OptimizerParamScheduler:
+         log_single_rank(logger, logging.INFO, f" > using checkpoint value {sd_value} for {name}")
+         return sd_value
+
+-    def _restore_param_group_scheduler_overrides(self) -> None:
++    def restore_param_group_scheduler_overrides(self) -> None:
+         """Restore runtime scheduler fields after optimizer param groups are loaded.
+
+         Optimizer checkpoints may carry per-param-group scheduler fields such as
+@@ -437,5 +437,5 @@ class OptimizerParamScheduler:
+             num_steps = state_dict['num_iters']
+         else:
+             num_steps = state_dict['num_steps']
+-        self._restore_param_group_scheduler_overrides()
++        self.restore_param_group_scheduler_overrides()
+         self.step(increment=num_steps)
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py

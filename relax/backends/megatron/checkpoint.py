@@ -645,8 +645,9 @@ def _validate_rank_local_qwen_hybrid_state(state_dict: dict, model, runtime_patt
     """Validate the rank-local decoder layout before loading weights."""
     if runtime_pattern is None:
         return
-    main_pattern = runtime_pattern.partition("/")[0].replace("|", "")
-    if "G" not in main_pattern or not re.fullmatch(r"(?:[G*][-E])+", main_pattern):
+    main_pattern = runtime_pattern.partition("/")[0]
+    decoder_layers = main_pattern.replace("|", "")
+    if "G" not in decoder_layers or not re.fullmatch(r"(?:[G*][-E])+", decoder_layers):
         return
 
     saved_args = state_dict.get("args")
@@ -654,8 +655,21 @@ def _validate_rank_local_qwen_hybrid_state(state_dict: dict, model, runtime_patt
         saved_args, "hybrid_override_pattern"
     )
     guidance = "Export Hugging Face weights with the original runtime or use a checkpoint converted to this layout."
-    if saved_pattern and saved_pattern.partition("/")[0].replace("|", "") != main_pattern:
-        raise RuntimeError(f"Rank-local torch checkpoint uses a different Qwen decoder layout. {guidance}")
+    if saved_pattern and (saved_main_pattern := saved_pattern.partition("/")[0]) != main_pattern:
+        raise RuntimeError(
+            "Rank-local torch checkpoint uses a different Qwen decoder layout or pipeline partition "
+            f"(checkpoint={saved_main_pattern!r}, current={main_pattern!r}). {guidance}"
+        )
+
+    # The native writer records one explicit entry for every local chunk,
+    # including empty chunks. A missing entry cannot represent partial weights.
+    model_keys = ("model",) if len(model) == 1 else tuple(f"model{i}" for i in range(len(model)))
+    saved_model_keys = {key for key in state_dict if re.fullmatch(r"model\d*", key)}
+    if saved_model_keys != set(model_keys):
+        raise RuntimeError(
+            "Rank-local torch checkpoint has incompatible model chunk keys "
+            f"(checkpoint={sorted(saved_model_keys)}, current={list(model_keys)}). {guidance}"
+        )
 
     # These role prefixes describe the physical layer slots independently of
     # TE extra state and adapter parameter names. Old GPT blocks contain both
@@ -669,10 +683,13 @@ def _validate_rank_local_qwen_hybrid_state(state_dict: dict, model, runtime_patt
             if torch.is_tensor(value) and not key.endswith("._extra_state") and (match := role_pattern.match(key))
         }
 
-    for index, chunk in enumerate(model):
-        model_key = "model" if len(model) == 1 else f"model{index}"
-        expected = layer_roles(chunk.state_dict())
-        actual = layer_roles(state_dict.get(model_key, {}))
+    for model_key, chunk in zip(model_keys, model, strict=True):
+        saved_chunk = state_dict[model_key]
+        current_chunk = chunk.state_dict()
+        if not isinstance(saved_chunk, dict) or (not saved_chunk and current_chunk):
+            raise RuntimeError(f"Rank-local torch checkpoint has no usable state for {model_key}. {guidance}")
+        expected = layer_roles(current_chunk)
+        actual = layer_roles(saved_chunk)
         unexpected = actual - expected
         missing = expected - actual
         if unexpected or (missing and not saved_pattern):
