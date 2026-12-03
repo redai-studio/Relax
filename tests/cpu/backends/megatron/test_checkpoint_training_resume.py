@@ -153,13 +153,16 @@ def test_checkpoint_restores_scheduler_samples_independently_of_iteration(tmp_pa
         assert [group["lr"] for group in optimizer.param_groups] == pytest.approx((2 / 3, 1 / 6))
 
 
-def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_marker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pattern", ["G-*-", "*-*-"])
+def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_marker(tmp_path, monkeypatch, pattern):
     pytest.importorskip("megatron.training.state")
     from megatron.core import dist_checkpointing
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
+    from megatron.core.models.gpt.gpt_model import GPTModel
     from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
     from megatron.core.models.hybrid.hybrid_model import HybridModel
     from megatron.core.ssm.mlp_layer import MLPLayer
+    from megatron.core.transformer.identity_op import IdentityOp
     from megatron.core.transformer.spec_utils import ModuleSpec
     from megatron.core.transformer.transformer_config import TransformerConfig
     from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
@@ -171,6 +174,9 @@ def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_
         config = TransformerConfig(num_layers=4, hidden_size=8, num_attention_heads=1, use_cpu_initialization=True)
         attention = get_gpt_layer_local_spec()
         mlp = ModuleSpec(module=MLPLayer, submodules=TransformerLayerSubmodules(mlp=attention.submodules.mlp))
+        # Leave the genuine pre-MLP norm alias under mlp.linear_fc1 in the
+        # mixer slot. The alias does not mean this slot has a feed-forward.
+        attention.submodules.mlp = IdentityOp
         stack = ModuleSpec(
             module=HybridStack,
             params={"post_layer_norm": False},
@@ -184,20 +190,21 @@ def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_
             vocab_size=8,
             max_sequence_length=8,
             position_embedding_type="none",
-            hybrid_layer_pattern="G-*-",
+            hybrid_layer_pattern=pattern,
         )
 
     options = "--ckpt-format torch_dist --no-save-optim --no-load-optim --no-save-tokenizer-assets"
     with _native_checkpoint_runtime(tmp_path, monkeypatch, num_layers=2, hidden_size=8, options=options) as args:
         model = make_model()
         with torch.no_grad():
-            model.decoder.layers[-1].mlp.linear_fc1.weight.fill_(3)
+            for index, value in zip((1, 3), (11, 22), strict=True):
+                model.decoder.layers[index].mlp.linear_fc1.weight.fill_(value)
         checkpoint.save_checkpoint(5, [model], None, None, 0)
 
         directory = Path(native.get_checkpoint_name(str(tmp_path), 5, return_base_dir=True))
         common = dist_checkpointing.load_common_state_dict(directory)
         assert common["args"].num_layers == 2
-        assert common["args"].hybrid_layer_pattern == "G-*-"
+        assert common["args"].hybrid_layer_pattern == pattern
 
         for with_marker in (True, False):
             if not with_marker:
@@ -207,8 +214,36 @@ def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_
             restored = make_model()
             iteration, _ = checkpoint.load_checkpoint([restored], None, None, {}, False)
             assert iteration == 5
-            weight = restored.decoder.layers[-1].mlp.linear_fc1.weight
-            torch.testing.assert_close(weight, torch.full_like(weight, 3))
+            for index, value in zip((1, 3), (11, 22), strict=True):
+                weight = restored.decoder.layers[index].mlp.linear_fc1.weight
+                torch.testing.assert_close(weight, torch.full_like(weight, value))
+
+        if "G" not in pattern:
+            # Old Qwen's all-attention variant saved numbered whole GPT blocks.
+            source = GPTModel(
+                TransformerConfig(
+                    num_layers=2,
+                    hidden_size=8,
+                    num_attention_heads=1,
+                    hetereogenous_dist_checkpoint=True,
+                    use_cpu_initialization=True,
+                ),
+                get_gpt_layer_local_spec(),
+                vocab_size=8,
+                max_sequence_length=8,
+                position_embedding_type="none",
+            )
+            with torch.no_grad():
+                for index, value in enumerate((44, 55)):
+                    source.decoder.layers[index].mlp.linear_fc1.weight.fill_(value)
+            args.hybrid_layer_pattern = None
+            native.save_checkpoint(6, [source], None, None, 0)
+            restored = make_model()
+            iteration, _ = checkpoint.load_checkpoint([restored], None, None, {}, False)
+            assert iteration == 6
+            for index, value in zip((1, 3), (44, 55), strict=True):
+                weight = restored.decoder.layers[index].mlp.linear_fc1.weight
+                torch.testing.assert_close(weight, torch.full_like(weight, value))
 
 
 @pytest.mark.parametrize(
