@@ -6,7 +6,7 @@ import asyncio
 import json
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -19,6 +19,7 @@ from relax.engine.sft.dataset.chat_template import (
     render_with_loss_mask,
     supports_text_chat_batching,
 )
+from relax.engine.sft.dataset.completion_stop import SFTCompletionStop
 from relax.engine.sft.dataset.cpt import build_cpt_sample, mask_cpt_media_tokens, render_cpt, truncate_qwen3_5_cpt
 from relax.engine.sft.dataset.image_transport import ImageReferenceTransport
 from relax.engine.sft.dataset.multimodal import (
@@ -27,6 +28,7 @@ from relax.engine.sft.dataset.multimodal import (
     preprocess_multimodal_async,
     take_preprocess_stats,
 )
+from relax.engine.sft.dataset.raw_text import raw_text_concat_enabled
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 from relax.utils.data.data_utils import (
     build_messages,
@@ -654,6 +656,11 @@ class SFTStreamingDataset:
         # (e.g. DeepSeek-R1 distill templates strip <think>...</think>).
         self.apply_chat_template_kwargs = apply_chat_template_kwargs
         self.task_type = task_type
+        self._completion_stop = None
+        if self.require_response and self.task_type == "causal_lm" and not raw_text_concat_enabled():
+            self._completion_stop = SFTCompletionStop.from_tokenizer(tokenizer)
+            if not self._completion_stop.accepts and getattr(tokenizer, "name_or_path", None):
+                logger.warning("SFT cannot verify completion stop supervision without a configured EOS token")
         self.num_labels = num_labels
         self.problem_type = problem_type
         if loss_mask_reasoning and task_type != "causal_lm":
@@ -1240,6 +1247,37 @@ class SFTStreamingDataset:
         )
         return True
 
+    def _chat_template_truncated(self, rendered: "_RenderedSample", template_kwargs: dict) -> bool:
+        limit = template_kwargs.get("max_length")
+        truncation = template_kwargs.get("truncation", False)
+        if truncation is None:
+            # HF's chat template defaults to False. An explicit None activates legacy
+            # longest-first truncation when a max_length is passed without padding.
+            truncation = limit is not None and template_kwargs.get("padding", False) is False
+        if not truncation or truncation == "do_not_truncate":
+            return False
+        if limit is None:
+            limit = getattr(self.tokenizer, "model_max_length", None)
+        if limit is not None and rendered.short_ids.numel() < limit:
+            return False
+
+        # A capped prefix may end at a user EOS or in the middle of the reply.
+        # Re-render only when it can have been truncated, including exact-fit rows.
+        sample = rendered.sample
+        untruncated = replace(
+            sample,
+            metadata={**sample.metadata, "apply_chat_template_kwargs": {**template_kwargs, "truncation": False}},
+        )
+        full_ids, _ = render_with_loss_mask(
+            untruncated,
+            tokenizer=self.tokenizer,
+            apply_chat_template_kwargs=self.apply_chat_template_kwargs,
+            last_turn_only=self.loss_last_turn_only,
+            ignore_empty_think=self.loss_ignore_empty_think,
+            mask_reasoning=self.loss_mask_reasoning,
+        )
+        return full_ids.numel() > rendered.short_ids.numel()
+
     def _build_processed(
         self,
         rendered: "_RenderedSample",
@@ -1272,6 +1310,19 @@ class SFTStreamingDataset:
                 pad_token_ids=self._pad_token_ids,
                 media_token_wrappers=_gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids),
             )
+        if self._completion_stop is not None:
+            template_kwargs = {
+                **(self.apply_chat_template_kwargs or {}),
+                **(rendered.sample.metadata.get("apply_chat_template_kwargs") or {}),
+            }
+            if not (
+                template_kwargs.get("add_generation_prompt")
+                or template_kwargs.get("continue_final_message")
+                or self._chat_template_truncated(rendered, template_kwargs)
+            ):
+                tokens, loss_mask = self._completion_stop.ensure_supervised(
+                    rendered.sample, tokens, loss_mask, self.tokenizer
+                )
         untruncated_tokens = tokens
         if self.task_type == "seq_cls":
             if tokens.numel() == 0:

@@ -4,7 +4,7 @@
 needed."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import requests
@@ -277,3 +277,34 @@ def test_offline_and_no_peer_training_never_enter_rl_sync(monkeypatch, mode):
         [("evaluate_after_training", 3)] if mode in {"sft", "dpo", "rm"} else []
     )
     request.assert_not_called()
+
+
+@pytest.mark.parametrize("configured,expected_checks", [(3600, 2), (None, 1)])
+def test_complete_inference_step_honors_configured_eval_wait(monkeypatch, configured, expected_checks):
+    args = SimpleNamespace(
+        loss_type="policy_loss",
+        debug_train_only=False,
+        debug_rollout_only=False,
+        final_eval_wait_timeout=configured,
+        fully_async=True,
+        hybrid=False,
+        num_rollout=2,
+    )
+    group = SimpleNamespace(async_inference_call=Mock(return_value=[]), async_update_weights_fully_async=Mock())
+    checks = []
+    clock = iter([0, 1900, 1900, 1900])
+
+    def get_status(url, **kwargs):
+        assert url == "http://rollout/is_eval_done"
+        checks.append(url)
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"done": len(checks) == 2})
+
+    monkeypatch.setattr(inference_sync.requests, "get", get_status)
+    monkeypatch.setattr(inference_sync, "get_serve_url", lambda role: "http://rollout")
+    monkeypatch.setattr(inference_sync, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    monkeypatch.setattr(inference_sync, "check_services_health", lambda *args, **kwargs: (True, False))
+    monkeypatch.setattr(inference_sync, "_evaluate_rollout", Mock())
+
+    inference_sync.complete_inference_step(args, group, 0, has_rollout=True, managed=False, settle=Mock())
+
+    assert len(checks) == expected_checks

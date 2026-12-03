@@ -35,6 +35,7 @@ from relax.utils.megatron_peft_utils import (
     build_lora_peft,
     count_adapter_parameters,
     exclude_frozen_lora_target_modules,
+    fix_shared_expert_lora_overlap,
     inherit_lora_tp_grad_sync,
     install_gdn_gate_mask_hooks,
     is_lora_adapter_mode,
@@ -163,6 +164,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     is_kimi_k3 = hasattr(provider, "kimi_kda_layers")
     is_dsv4 = getattr(provider, "experimental_attention_variant", None) == "dsv4_hybrid"
     is_split_dsv4 = is_dsv4 and bool(getattr(provider, "hybrid_layer_pattern", None))
+    is_glm53_flash = type(provider).__name__ == "GLM53FlashModelProvider"
     if is_kimi_k3:
         from relax.models.kimi_k3.configuration import ARCHITECTURE_KEYS, configure_runtime
 
@@ -286,9 +288,9 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         if attr in args_dict and attr in bridge_keys:
             if is_kimi_k3 and attr in ARCHITECTURE_KEYS:
                 continue
-            # A DSv4 Hybrid provider counts physical layers. The CLI and rollout
-            # tensors still count one logical layer per attention/MoE pair.
-            if is_split_dsv4 and attr in {"num_layers", "moe_layer_freq"}:
+            # Both providers split each logical HF block into physical layers.
+            # The CLI and rollout still use the logical count and MoE frequency.
+            if (is_glm53_flash or is_split_dsv4) and attr in {"num_layers", "moe_layer_freq"}:
                 continue
             old_val = getattr(provider, attr)
             new_val = args_dict[attr]
@@ -422,8 +424,19 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
             )
             provider.apply_dsa_kernel_fusion = want_fusion
 
+    if is_glm53_flash:
+        from relax.models.glm53_flash import configure_runtime as configure_flash_runtime
+
+        configure_flash_runtime(provider, args)
+        if Envs.RELAX_GLM53_DSA_SELECTION_REUSE and (args.loss_type != "sft" or not is_lora_enabled(args)):
+            raise ValueError("GLM Flash DSA selection reuse requires LoRA SFT")
+
     provider.finalize()
     _validate_linear_cp_mode(args, provider)
+    if is_glm53_flash:
+        # MCore records the source architecture in checkpoint args. Bridge
+        # owns the physical layout, so the CLI never sees this pattern.
+        args.hybrid_layer_pattern = provider.hybrid_layer_pattern
 
     # Pickle provider for offline inspection / reproducibility (only on rank 0)
     if not dist.is_initialized() or dist.get_rank(group=dist.group.WORLD) == 0:
@@ -707,6 +720,7 @@ def get_model_provider_func(
 
     if args.megatron_to_hf_mode == "bridge":
         provider = _configure_bridge_provider(args, provider)
+        is_glm53_flash = type(provider).__name__ == "GLM53FlashModelProvider"
         original_provide = provider.provide
 
         def provide_with_cp_probe(*p_args, **p_kwargs):
@@ -727,6 +741,18 @@ def get_model_provider_func(
 
         if is_lora_enabled(args):
             provide_with_cp_probe = wrap_model_provider_with_lora(provide_with_cp_probe, args)
+
+        if is_glm53_flash and Envs.RELAX_GLM53_DSA_SELECTION_REUSE:
+            from relax.models.glm53_flash import configure_dsa_selection_reuse
+
+            provide_with_lora = provide_with_cp_probe
+
+            def provide_with_selection_reuse(*p_args, **p_kwargs):
+                model = provide_with_lora(*p_args, **p_kwargs)
+                configure_dsa_selection_reuse(model)
+                return model
+
+            return provide_with_selection_reuse
 
         return provide_with_cp_probe
 
@@ -917,6 +943,7 @@ def wrap_model_provider_with_lora(original_provider, args):
                     model, list(peft.target_modules), args.freeze_params_name_list
                 )
             model = peft(model, training=True)
+            fix_shared_expert_lora_overlap(model)
             inherit_lora_tp_grad_sync(model)
             ensure_sequence_classification_head_trainable(model, args, "actor", post_process)
             gdn_gate_masked = install_gdn_gate_mask_hooks(model) if is_lora_adapter_mode(args) else 0

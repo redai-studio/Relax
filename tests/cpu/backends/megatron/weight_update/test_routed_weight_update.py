@@ -133,6 +133,7 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
     updater.rollout_engines, updater.distributed_rollout_engines = [engine], []
     updater.weight_version = 0
     updater.weights_getter = lambda: {}
+    updater._ipc_engine = None
     completed_reads = []
 
     def chunks(weights):

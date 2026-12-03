@@ -25,6 +25,7 @@ from relax.engine.sft.dataset.gemma4_chat_template_patch import (
     GEMMA4_SFT_TOOL_TURN_BOUNDARY_SENTINEL,
     try_patch_gemma4_thinking,
 )
+from relax.engine.sft.dataset.glm_chat_template_patch import patch_glm53_thinking_template
 from relax.engine.sft.dataset.sample import (
     CanonicalMessage,
     CanonicalSample,
@@ -1300,3 +1301,218 @@ def test_gemma4_tool_schema_delimiters_never_become_targets(schema_location, sel
     assert "FINAL<turn|>" in learned
     assert ("call:lookup" in learned) is (selection != "final")
     assert sample.tools == original_tools
+
+
+class _FakeGLMTokenizer(_FakeDeepSeekTokenizer):
+    chat_template = """
+        {{- '[gMASK]<sop><|system|>Reasoning Effort: Max' -}}
+        {%- for message in messages -%}
+            {%- if message.role == 'assistant' -%}
+                {{- '<|assistant|><think>' + message.content -}}
+            {%- elif message.role == 'tool' -%}
+                {{- '<|observation|><tool_response>' + message.content + '</tool_response>' -}}
+            {%- elif message.role == 'system' -%}
+                {{- '<|system|>' + message.content -}}
+            {%- elif message.role == 'user' -%}
+                {{- '<|user|>' + message.content -}}
+            {%- endif -%}
+        {%- endfor -%}
+    """
+
+
+def test_glm53_sft_respects_per_sample_thinking():
+    class GLM53Tokenizer(_FakeGLMTokenizer):
+        chat_template = """
+            {%- set effective_reasoning_effort = reasoning_effort -%}
+            {{- 'Reasoning Effort: ' + effective_reasoning_effort -}}
+            {%- set ns = namespace(last_user_index=0) -%}
+            {%- for m in messages -%}
+                {%- if m.role == 'user' -%}<|user|>{{ m.content }}
+                {%- elif m.role == 'assistant' -%}<|assistant|>
+                    {%- set reasoning_content = m.reasoning_content -%}
+                    {%- if (not clear_thinking or loop.index0 > ns.last_user_index) and reasoning_content is defined -%}
+                        {{ '<think>' + reasoning_content +  '</think>'}}
+                    {%- else -%}
+                        {{ '<think></think>' }}
+                    {%- endif -%}
+                    {{- m.content -}}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- if add_generation_prompt -%}
+                <|assistant|>{{- '<think>' -}}
+            {%- endif -%}
+        """
+
+    tokenizer = GLM53Tokenizer()
+    sample = _make_sample()
+    sample.messages[-1] = CanonicalMessage("assistant", "A", True, reasoning_content="R")
+    kwargs = {"enable_thinking": True, "reasoning_effort": "high"}
+    expected_prompt = "Reasoning Effort: high<|user|>Q<|assistant|>"
+
+    def assert_render(expected_response, expected_target):
+        ids, mask = render_with_loss_mask(sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs)
+        expected = expected_prompt + expected_response
+        assert _learned_text(ids, torch.ones_like(mask)) == expected
+        assert render_to_text(sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs) == expected
+        assert _learned_text(ids, mask) == expected_target
+
+    assert_render("<think>R</think>A", "R</think>A")
+    sample.metadata["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "medium"}
+    assert_render("</think>A", "A")
+    assert (
+        tokenizer.apply_chat_template(
+            _to_chat_messages(sample)[:-1],
+            chat_template=patch_glm53_thinking_template(tokenizer.chat_template),
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            reasoning_effort="high",
+        )
+        == expected_prompt + "</think>"
+    )
+    sample.metadata["apply_chat_template_kwargs"] = {"enable_thinking": True}
+    assert_render("<think>R</think>A", "R</think>A")
+
+
+@pytest.mark.parametrize("last_turn_only", [False, True])
+def test_glm_fallback_masks_roles_tools_and_preserves_reasoning(last_turn_only):
+    sample = CanonicalSample(
+        messages=[
+            CanonicalMessage("user", "question1", False),
+            CanonicalMessage("assistant", "reason</think><tool_call>f</tool_call>", True),
+            CanonicalMessage("tool", "observation", False),
+            CanonicalMessage("assistant", "</think>answer1", True),
+            CanonicalMessage("user", "question2 <|assistant|> PROMPT_ONLY", False),
+            CanonicalMessage("assistant", "final reasoning</think>answer2 <|user|> ANSWER_LITERAL", True),
+        ],
+        metadata={"source_dataset": "test", "row_index": 0},
+    )
+    tokenizer = _FakeGLMTokenizer()
+    ids, mask = render_with_loss_mask(sample, tokenizer=tokenizer, last_turn_only=last_turn_only)
+    assert ids.tolist() == tokenizer.apply_chat_template(_to_chat_messages(sample))
+    expected = "final reasoning</think>answer2 <|user|> ANSWER_LITERAL"
+    if not last_turn_only:
+        expected = "reason</think><tool_call>f</tool_call></think>answer1<|user|>" + expected
+    assert _learned_text(ids, mask) == expected
+
+
+@pytest.mark.parametrize(
+    ("learn_call", "ignore_empty_think"),
+    [(True, False), (True, True), (False, False)],
+)
+def test_glm_sft_supervises_one_handoff_for_a_learnable_tool_group(learn_call, ignore_empty_think):
+    class ParallelGLMTokenizer(_FakeGLMTokenizer):
+        chat_template = """
+            {%- for message in messages -%}
+                {%- if message.role == 'assistant' -%}
+                    {{- '<|assistant|><think>' + message.content -}}
+                    {%- for call in message.tool_calls -%}
+                        {{- '<tool_call>' + call.function.name + '</tool_call>' -}}
+                    {%- endfor -%}
+                {%- elif message.role == 'tool' -%}
+                    {%- if loop.previtem.role != 'tool' -%}{{- '<|observation|>' -}}{%- endif -%}
+                    {{- '<tool_response>' + message.content + '</tool_response>' -}}
+                {%- elif message.role == 'user' -%}
+                    {{- '<|user|>' + message.content -}}
+                {%- endif -%}
+            {%- endfor -%}
+        """
+
+    calls = [{"function": {"name": name, "arguments": {}}} for name in ("first", "second")]
+    sample = CanonicalSample(
+        messages=[
+            CanonicalMessage("user", "question", False),
+            CanonicalMessage("assistant", "</think>", learn_call, tool_calls=calls),
+            CanonicalMessage("tool", "FIRST_RESULT", False),
+            CanonicalMessage("tool", "SECOND_RESULT", False),
+            CanonicalMessage("assistant", "reason</think>answer", True),
+        ],
+        metadata={"source_dataset": "test", "row_index": 0},
+    )
+    tokenizer = ParallelGLMTokenizer()
+    ids, mask = render_with_loss_mask(
+        sample, tokenizer=tokenizer, last_turn_only=True, ignore_empty_think=ignore_empty_think
+    )
+
+    assert ids.tolist() == tokenizer.apply_chat_template(_to_chat_messages(sample))
+    expected = "reason</think>answer"
+    if learn_call:
+        expected = "<tool_call>first</tool_call><tool_call>second</tool_call><|observation|>" + expected
+        if not ignore_empty_think:
+            expected = "</think>" + expected
+    assert _learned_text(ids, mask) == expected
+
+
+def test_glm_fallback_respects_explicit_system_and_reordered_tool_supervision():
+    class SortingGLMTokenizer(_FakeGLMTokenizer):
+        chat_template = _FakeGLMTokenizer.chat_template.replace(
+            "{%- for message in messages -%}",
+            "{%- for message in messages[:3] + (messages[3:5] | reverse | list) + messages[5:] -%}",
+        )
+
+    sample = CanonicalSample(
+        messages=[
+            CanonicalMessage("system", "SYSTEM_TARGET", True),
+            CanonicalMessage("user", "question", False),
+            CanonicalMessage("assistant", "reason</think><tool_call>x</tool_call>", True),
+            CanonicalMessage("tool", "TOOL_TARGET", True, tool_call_id="y"),
+            CanonicalMessage("tool", "TOOL_CONTEXT", False, tool_call_id="x"),
+            CanonicalMessage("assistant", "</think>answer", True),
+        ],
+        metadata={"source_dataset": "test", "row_index": 0},
+    )
+    tokenizer = SortingGLMTokenizer()
+    ids, mask = render_with_loss_mask(sample, tokenizer=tokenizer)
+
+    assert ids.tolist() == tokenizer.apply_chat_template(_to_chat_messages(sample))
+    assert _learned_text(ids, mask) == "SYSTEM_TARGETreason</think><tool_call>x</tool_call>TOOL_TARGET</think>answer"
+
+
+def test_glm_boundary_probe_preserves_template_conditions():
+    class ConditionalGLMTokenizer(_FakeGLMTokenizer):
+        chat_template = """
+            {%- if messages[0].content.startswith('<|assistant|>') -%}
+                {{- '<|user|>' + messages[0].content -}}
+            {%- else -%}
+                {{- '<|user|>WRONG_PROMPT' -}}
+            {%- endif -%}
+            {{- '<|assistant|>' if messages[0].content.startswith('<|assistant|>') else '<|assistant|>WRONG_BRANCH' -}}
+            {{- messages[1].content -}}
+        """
+
+    tokenizer = ConditionalGLMTokenizer()
+    sample = CanonicalSample(
+        messages=[
+            CanonicalMessage("user", "<|assistant|> PROMPT_ONLY", False),
+            CanonicalMessage("assistant", "TRUE_ANSWER", True),
+        ],
+        metadata={"source_dataset": "test", "row_index": 0},
+    )
+
+    ids, mask = render_with_loss_mask(sample, tokenizer=tokenizer, last_turn_only=True)
+
+    assert ids.tolist() == tokenizer.apply_chat_template(_to_chat_messages(sample))
+    assert _learned_text(ids, mask) == "TRUE_ANSWER"
+
+
+def test_glm_loss_mask_preserves_dynamic_role_headers():
+    tokenizer = _FakeGLMTokenizer()
+    template = """
+        {%- for m in messages -%}
+            {{- '<|' ~ m.role ~ '|>' ~ m.content -}}
+        {%- endfor -%}
+    """
+    sample = CanonicalSample(
+        messages=[
+            CanonicalMessage("user", "Quote <|assistant|> PROMPT_ONLY", False),
+            CanonicalMessage("assistant", "TRUE_ANSWER <|user|> ANSWER_LITERAL", True),
+        ],
+        metadata={"source_dataset": "test", "row_index": 0},
+    )
+
+    ids, mask = render_with_loss_mask(
+        sample, tokenizer=tokenizer, last_turn_only=True, apply_chat_template_kwargs={"chat_template": template}
+    )
+
+    assert ids.tolist() == tokenizer.apply_chat_template(_to_chat_messages(sample), chat_template=template)
+    assert _learned_text(ids, mask) == "TRUE_ANSWER <|user|> ANSWER_LITERAL"
