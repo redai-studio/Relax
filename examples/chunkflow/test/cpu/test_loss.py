@@ -62,9 +62,9 @@ def test_validation_rejects_unsupported_loss_and_streaming_contracts(options, er
             "loss_type": "policy_loss",
             "advantage_estimator": None,
             "fully_async": False,
+            "mtp_only_training": False,
             **options,
         },
-        mtp_only_training=False,
     )
     if error is None:
         validate_args(args)
@@ -103,17 +103,14 @@ def native_loss(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "megatron.core.packed_seq_params",
-        SimpleNamespace(PackedSeqParams=SimpleNamespace, mtp_only_training=False),
+        SimpleNamespace(PackedSeqParams=SimpleNamespace),
     )
-    monkeypatch.setitem(
-        sys.modules, "relax.backends.megatron.data", SimpleNamespace(PrepackedBatch=dict, mtp_only_training=False)
-    )
+    monkeypatch.setitem(sys.modules, "relax.backends.megatron.data", SimpleNamespace(PrepackedBatch=dict))
     namespace = {
         "torch": torch,
         "mpu": SimpleNamespace(
             get_context_parallel_world_size=lambda: 1,
             get_tensor_model_parallel_group=lambda: None,
-            mtp_only_training=False,
         ),
         "is_sft_mode": lambda args: args.loss_type == "sft",
         "is_embedding_sft_mode": is_embedding_sft_mode,
@@ -131,7 +128,7 @@ def native_loss(monkeypatch):
         ["get_responses", "get_log_probs_and_entropy", "sft_loss_function", "loss_function"],
         namespace,
     )
-    return SimpleNamespace(**namespace, mtp_only_training=False)
+    return SimpleNamespace(**namespace)
 
 
 def _parent(mode):
@@ -156,7 +153,7 @@ def _parent(mode):
         "response_lengths": response_lengths,
         "loss_masks": masks,
         "full_loss_masks": torch.cat(full_masks).unsqueeze(0),
-        "packed_seq_params": SimpleNamespace(cu_seqlens_q_cpu=cu, mtp_only_training=False),
+        "packed_seq_params": SimpleNamespace(cu_seqlens_q_cpu=cu),
     }
     if mode == "pre_shifted":
         # Deliberately differ from input[i+1], including a supervised final row.

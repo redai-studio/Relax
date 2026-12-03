@@ -92,7 +92,7 @@ def test_train_one_step_counts_each_logical_microbatch_once(
     monkeypatch.setattr(
         model_module,
         "get_model_config",
-        lambda _: SimpleNamespace(cross_entropy_loss_fusion=False, mtp_only_training=False),
+        lambda _: SimpleNamespace(cross_entropy_loss_fusion=False),
     )
     monkeypatch.setattr(IndexerReplay, "forward_stage", lambda: nullcontext())
     monkeypatch.setattr(model_module.capture_hooks, "begin_step_for", lambda *_args: None)
