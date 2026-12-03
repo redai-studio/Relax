@@ -422,6 +422,9 @@ class Envs(metaclass=_EnvsMeta):
         "RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MIN_FREE_BYTES", int, 512 * 1024**2
     )
 
+    # Reuse a registered host buffer for remote shards across Colocate onloads.
+    RELAX_COLOCATE_PINNED_NIXL_TARGET = EnvProperty("RELAX_COLOCATE_PINNED_NIXL_TARGET", bool, False)
+
     # Compare the first Colocate expert direct update with a full native update.
     RELAX_P2P_WEIGHT_CONSISTENCY_CHECK = EnvProperty("RELAX_P2P_WEIGHT_CONSISTENCY_CHECK", bool, False)
 
