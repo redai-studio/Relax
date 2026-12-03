@@ -101,6 +101,9 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "advantage_estimator": "grpo",
         "debug_train_only": False,
         "train_backend": "megatron",
+        "kl_coef": 0.0,
+        "true_on_policy_mode": False,
+        "use_rollout_logprobs": False,
     }
     args.update(overrides)
     return Namespace(**args)
@@ -306,7 +309,7 @@ def test_stage_recorder_distinguishes_queue_acknowledgement_from_reward_completi
 
 
 def test_sample_reward_fields_handles_every_reward_shape() -> None:
-    args = Namespace(reward_key=None)
+    args = Namespace(reward_key=None, kl_coef=0.0, true_on_policy_mode=False, use_rollout_logprobs=False)
     assert sample_reward_fields(args, Sample(reward=None)) == (None, None)
     assert sample_reward_fields(args, Sample(reward=1.5)) == (1.5, None)
     # Without --reward-key there is no defensible projection of a dict reward,
@@ -342,6 +345,9 @@ def test_export_id_column_is_gated_on_the_flag(tmp_path) -> None:
         "hybrid": False,
         "use_rollout_indexer_replay": False,
         "use_rollout_routing_replay": False,
+        "kl_coef": 0.0,
+        "true_on_policy_mode": False,
+        "use_rollout_logprobs": False,
     }
     export_ids = [(15 << 56) | 1, (15 << 56) | 2]
     samples = [
@@ -497,6 +503,9 @@ def _train_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "rollout_skip_special_tokens": False,
         "eval_reward_key": None,
         "sglang_enable_deterministic_inference": False,
+        "kl_coef": 0.0,
+        "true_on_policy_mode": False,
+        "use_rollout_logprobs": False,
     }
     args.update(overrides)
     return Namespace(**args)

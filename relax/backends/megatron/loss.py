@@ -1049,7 +1049,7 @@ def policy_loss_function(
     if is_token_global:
         sum_of_sample_mean = _get_reinforce_plus_plus_mask_safe_reducer(sum_of_sample_mean, batch["loss_masks"])
 
-    true_on_policy = getattr(args, "true_on_policy_mode", False)
+    true_on_policy = args.true_on_policy_mode
     # In true on-policy mode, actor_fwd is absent so batch["log_probs"] is missing;
     # old_log_probs is derived inline from this forward (assigned after the pass below).
     if not true_on_policy:
@@ -1707,7 +1707,7 @@ def embedding_loss_function(
         padded_lengths=batch.get("padded_total_lengths"),
     )
     group = mpu.get_data_parallel_group(with_context_parallel=False)
-    loss_path = getattr(args, "custom_loss_function_path", None)
+    loss_path = args.custom_loss_function_path
     compute_loss = load_function(loss_path) if loss_path else infonce_loss
     mean_loss = compute_loss(
         features[::2], features[1::2], temperature=args.contrastive_temperature, process_group=group

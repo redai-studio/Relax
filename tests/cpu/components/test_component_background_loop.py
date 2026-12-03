@@ -212,6 +212,7 @@ async def test_component_constructor_initializes_shared_runner(component, monkey
     config = Namespace(
         tq_config={},
         kl_coef=0,
+        megatron_to_hf_mode="raw",
         use_kl_loss=False,
         opd_teacher_load=None,
         start_rollout_id=0,

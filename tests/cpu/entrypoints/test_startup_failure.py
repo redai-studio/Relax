@@ -91,6 +91,7 @@ def _main_args(**overrides):
         load_debug_rollout_data=None,
         n_samples_per_prompt=1,
         rollout_batch_size=None,
+        megatron_to_hf_mode="raw",
     )
     vars(args).update(overrides)
     return args

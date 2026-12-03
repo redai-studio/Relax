@@ -163,6 +163,17 @@ def make_mock_args(**overrides):
         ci_test=False,
         train_backend="megatron",
         load_debug_rollout_data=None,
+        kl_coef=0.0,
+        true_on_policy_mode=False,
+        num_steps_per_rollout=None,
+        megatron_to_hf_mode="raw",
+        use_rollout_logprobs=False,
+        data_pad_size_multiplier=128,
+        sft_oversize_strategy="keep",
+        custom_loss_function_path=None,
+        only_load_weight=False,
+        rollout_result_dir=None,
+        contrastive_temperature=0.05,
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)

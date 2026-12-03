@@ -36,6 +36,8 @@ def _args(**overrides):
         rollout_external=False,
         debug_train_only=False,
         train_backend="megatron",
+        sglang_config=None,
+        prefill_num_servers=None,
     )
     values.update(overrides)
     return SimpleNamespace(**values)

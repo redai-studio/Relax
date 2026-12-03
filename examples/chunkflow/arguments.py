@@ -83,7 +83,7 @@ def validate_args(args: Namespace) -> None:
 
     algorithm = ALGORITHM_SPECS.get(args.advantage_estimator)
     if args.loss_type == "policy_loss" and (
-        getattr(args, "use_opsm", False)
+        args.use_opsm
         or (
             algorithm is not None
             and (
