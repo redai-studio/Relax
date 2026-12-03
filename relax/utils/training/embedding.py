@@ -28,7 +28,7 @@ def validate_embedding_args(args: Namespace) -> None:
         raise ValueError("embedding InfoNCE requires at least two pairs per global batch")
     if int(getattr(args, "n_samples_per_prompt", 1)) != 1:
         raise ValueError("embedding requires n_samples_per_prompt=1: each TQ row is already a complete pair")
-    if not getattr(args, "use_dynamic_batch_size", False) or int(getattr(args, "max_tokens_per_gpu", 0) or 0) <= 0:
+    if not args.use_dynamic_batch_size or int(getattr(args, "max_tokens_per_gpu", 0) or 0) <= 0:
         raise ValueError("embedding requires dynamic batching with a positive --max-tokens-per-gpu")
     if int(getattr(args, "data_pad_size_multiplier", 128)) <= 0:
         raise ValueError("embedding requires a positive data padding multiple")

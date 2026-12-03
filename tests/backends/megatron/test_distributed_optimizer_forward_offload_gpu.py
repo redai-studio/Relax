@@ -127,6 +127,10 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
             decoder_seq_length=None,
             reuse_grad_buf_for_mxfp8_param_ag=False,
             overlap_param_gather=overlap,
+            enable_mtp_training=False,
+            recompute_loss_function=False,
+            use_dynamic_batch_size=False,
+            use_rollout_indexer_replay=False,
             mtp_only_training=False,
         )
         monkeypatch.setattr(module, "get_args", lambda: args)

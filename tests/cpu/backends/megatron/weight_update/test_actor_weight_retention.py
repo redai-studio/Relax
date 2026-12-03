@@ -8,8 +8,11 @@ import pytest
 import torch
 
 
-@pytest.mark.parametrize("failure", [None, "receiver", "backup", "skipped"])
-def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("failure", "keep_process_groups"),
+    [(None, False), (None, True), ("receiver", False), ("backup", False), ("skipped", False)],
+)
+def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure, keep_process_groups):
     pytest.importorskip("megatron.core", exc_type=ImportError)
     from relax.backends.megatron import actor as module
     from relax.backends.megatron.weight_update.common import named_params_and_buffers
@@ -49,6 +52,7 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
     }
 
     actor._active_model_tag, actor._actor_weights_pending_sync = "actor", False
+    actor._keep_train_process_groups = keep_process_groups
     actor._resident_sft_params_pending = actor._training_state_parked = False
     actor.genrm_manager = None
     actor._flush_resident_sft_parameters = Mock()
@@ -97,7 +101,8 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
     monkeypatch.setattr(module.dist, "barrier", lambda **kw: None)
     monkeypatch.setattr(module.ray, "get", lambda value: value)
     monkeypatch.setattr(module, "reload_process_groups", lambda **kw: None)
-    monkeypatch.setattr(module, "destroy_process_groups", lambda: None)
+    destroy_groups = Mock()
+    monkeypatch.setattr(module, "destroy_process_groups", destroy_groups)
     monkeypatch.setattr(module, "print_memory", lambda *a, **kw: None)
 
     module.MegatronTrainRayActor._backup_actor_weights_after_train.__wrapped__(actor)
@@ -118,5 +123,6 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
     else:
         module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
         assert events == ["backup", "onload", "ack", "release", "kv", "resume"]
+        assert destroy_groups.call_count == (0 if keep_process_groups else 1)
         assert actor.weights_backuper.get("actor") is snapshot
         assert not actor._actor_weights_pending_sync and actor._training_state_parked

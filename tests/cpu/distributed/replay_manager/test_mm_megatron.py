@@ -190,6 +190,7 @@ def test_mm_validation_rejects_unsupported_training_and_capture(monkeypatch, fie
         hybrid=False,
         qkv_format="thd",
         rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
+        use_dynamic_batch_size=False,
     )
     validate_mm_embedding_replay_args(args, is_offline=False)
     setattr(args, field, value)
