@@ -243,7 +243,7 @@ def test_source_role_reads_expert_dp_coordinates_not_dense_dp_or_global_order(mo
         assert helper.local_plan({}, sources_only=True) == ({}, None)
 
 
-@pytest.mark.parametrize("rejected", [None, "receiver", "peer", "remote_source"])
+@pytest.mark.parametrize("rejected", [None, "receiver", "dp_attention", "peer", "remote_source"])
 def test_expert_consumer_qualifies_without_enabling_backup_overlap(module, monkeypatch, rejected):
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater.shard_p2p_requested = True
@@ -266,9 +266,17 @@ def test_expert_consumer_qualifies_without_enabling_backup_overlap(module, monke
         module.dist, "all_reduce", lambda value, **kwargs: value.zero_() if rejected == "peer" else None
     )
     loaders = [] if rejected == "receiver" else [module.EXPERT_IPC_LOADER, module.TP_IPC_LOADER]
+    dp_attention = rejected == "dp_attention"
+    receiver = dict(
+        custom_weight_loader=loaders,
+        dp_size=2 if dp_attention else 1,
+        ep_size=1,
+        enable_dp_attention=dp_attention,
+        ordinary_tp_protocol=int(not dp_attention),
+    )
     updater._configure_colocate_expert_ipc(
         ["node", "other-node" if rejected == "remote_source" else "node"],
-        [{"custom_weight_loader": loaders, "ordinary_tp_protocol": 1}],
+        [receiver],
     )
     assert updater._colocate_expert_ipc_enabled == (rejected is None)
     assert updater._colocate_tp_ipc_enabled == (rejected is None)

@@ -590,7 +590,8 @@ class UpdateWeightFromTensor:
             return
 
         self._expert_ipc_receiver_support = bool(receiver_layouts) and all(
-            {EXPERT_IPC_LOADER, TP_IPC_LOADER} <= set(receiver.get("custom_weight_loader") or [])
+            receiver.get("ordinary_tp_protocol") == 1
+            and {EXPERT_IPC_LOADER, TP_IPC_LOADER} <= set(receiver.get("custom_weight_loader") or [])
             for receiver in receiver_layouts
         )
         local_receivers = (
@@ -616,7 +617,6 @@ class UpdateWeightFromTensor:
             and not (self.lora_enabled or self.quantization_config or self._route_experts or self.use_distribute)
             and self.args.megatron_to_hf_mode == "bridge"
             and self.args.rollout_num_gpus_per_engine * len(self.rollout_engines) == dist.get_world_size(group)
-            and all(receiver.get("ordinary_tp_protocol") == 1 for receiver in receiver_layouts)
         )
         decision = torch.tensor([int(experts), int(ordinary)], dtype=torch.int32, device="cpu")
         dist.all_reduce(decision, op=dist.ReduceOp.MIN, group=group)
