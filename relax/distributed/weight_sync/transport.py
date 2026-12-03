@@ -63,18 +63,20 @@ class DeltaTransfer:
     def can_reuse(self, engines: list, counts: list[int]) -> bool:
         return self.signature == self._signature(engines, counts)
 
-    def connect(self, engines: list, counts: list[int], *, reconnect: bool = False) -> bool:
+    def connect(
+        self, engines: list, counts: list[int], *, reconnect: bool = False, restarted: set[str] | None = None
+    ) -> bool:
         """Return whether receiver identities changed and a FULL seed is
         needed."""
         import ray
 
         signature = self._signature(engines, counts)
-        if signature == self.signature and not reconnect:
+        if signature == self.signature and not reconnect and not restarted:
             return False
         self._require_drained()
         previous_ids = {engine._actor_id.hex() for engine in self.engines}
         current_ids = {actor_id for actor_id, _ in signature}
-        self.close(removed=previous_ids - current_ids)
+        self.close(removed=previous_ids - current_ids, restarted=restarted)
         self.engines = tuple(engines)
         rank = 1
         self.ranks = []
@@ -646,7 +648,7 @@ class DeltaTransfer:
             nccl_world_size=self.connection["world_size"] if self.group is not None else 0,
         )
 
-    def close(self, *, removed: set[str] | None = None) -> None:
+    def close(self, *, removed: set[str] | None = None, restarted: set[str] | None = None) -> None:
         import ray
 
         # A caller that already observed a failed consume may still retire
@@ -664,12 +666,24 @@ class DeltaTransfer:
         self.discard_prepared()
         self._host_slabs = [None, None]
         self._copy_stream = None
+        if restarted:
+            restarted = restarted.intersection(engine._actor_id.hex() for engine in self.engines)
+        abort_group = bool(removed or restarted)
         closes = [
-            engine.delta_weight_sync.remote("close", timeout=self.config.sync_timeout_s, abort_group=bool(removed))
+            engine.delta_weight_sync.remote(
+                "close",
+                timeout=self.config.sync_timeout_s,
+                abort_group=abort_group,
+                **(
+                    {"retiring_group": self.connection["group_name"]}
+                    if restarted and engine._actor_id.hex() in restarted
+                    else {}
+                ),
+            )
             for engine in self.engines
         ]
         if self.group is not None:
-            if removed:
+            if abort_group:
                 self.group.abort()
             else:
                 self.group.close()

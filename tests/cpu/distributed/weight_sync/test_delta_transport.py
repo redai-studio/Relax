@@ -543,11 +543,13 @@ def test_membership_change_requires_retirement_of_every_surviving_receiver(monke
     errors = {}
     closed = []
     source_shutdown = []
+    groups = []
 
     def engine(actor_id):
         def operation(action, **kwargs):
             if action == "close":
                 closed.append((actor_id, kwargs["abort_group"]))
+                groups.append(kwargs.get("retiring_group"))
                 return errors.get(actor_id)
             if action == "prepare":
                 prepared.append(actor_id)
@@ -575,6 +577,17 @@ def test_membership_change_requires_retirement_of_every_surviving_receiver(monke
     old, retained, replacement = [engine(i) for i in range(3)]
     assert source.connect([old, retained], [1, 1])
     prepared.clear()
+    if failure == "replaced_closed":
+        # Retain the Ray handle and GPU count while replacing one engine's schedulers.
+        assert not source.connect([old, retained], [1, 1])
+        group = source.connection["group_name"]
+        assert source.connect([old, retained], [1, 1], restarted={old._actor_id.hex()})
+        assert prepared == [0, 1] and closed == [(0, True), (1, True)] and source_shutdown == ["abort"]
+        assert groups == [group, None]
+        assert source.connection["group_name"] != group
+        prepared.clear()
+        closed.clear()
+        source_shutdown.clear()
     error = {
         "replaced_closed": None,
         "replaced_dead": ray.exceptions.ActorDiedError(),

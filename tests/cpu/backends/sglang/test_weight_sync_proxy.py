@@ -17,7 +17,7 @@ pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
 
 
 @pytest.mark.parametrize("failure", [None, "exited", "duplicate_uuid", "cumem_changed"])
-def test_prepare_binds_prewarmed_receivers_to_current_worker_tree(monkeypatch, failure):
+def test_prepare_binds_prewarmed_receivers_to_current_worker_tree(monkeypatch, failure, sglang_engine_module):
     import psutil
 
     from relax.backends.sglang import weight_sync_proxy
@@ -70,6 +70,14 @@ def test_prepare_binds_prewarmed_receivers_to_current_worker_tree(monkeypatch, f
         assert config["rank"] == 7 + index
         assert config["device"] == 4 + index
         assert config["workers"] == [(42, 43), (43, 44), (44, 45)]
+    if failure is None:
+        proxy.join({"group_name": "live", "transport": "nccl"}, [1, 2], timeout=2)
+        proxy.engine._weight_sync_proxy = proxy
+        with pytest.raises(RuntimeError, match="different delta proxy group"):
+            sglang_engine_module.SGLangEngine.delta_weight_sync(
+                proxy.engine, "close", abort_group=True, retiring_group="retired"
+            )
+        assert proxy.engine._weight_sync_proxy is proxy and len(proxy.ready(0, timeout=2)) == 2
     if failure:
         for process, channel in warm:
             process.wait.assert_called_once()
@@ -137,7 +145,19 @@ def test_engine_retires_real_unconfigured_receiver_on_invalid_prepare_or_close(
         engine.delta_weight_sync("close", timeout=3)
         engine._prewarm_weight_sync_receivers(server, ExitStack())
         process, pipe = engine._weight_sync_proxy._unbound_children[0]
-        engine.delta_weight_sync("close", timeout=3, after_worker_exit=True)
+        engine.args.rollout_external = False
+        engine.server_host, engine.server_port = "localhost", 1
+        monkeypatch.setattr(engine, "unregister_from_router", lambda **kwargs: None)
+        engine.shutdown()
+        assert engine._weight_sync_proxy is None
+        engine._prewarm_weight_sync_receivers(server, ExitStack())
+        fresh = engine._weight_sync_proxy
+        try:
+            engine.delta_weight_sync("close", timeout=3, abort_group=True, retiring_group="retired")
+            assert fresh._unbound_children[0][0].poll() is None
+            assert engine._weight_sync_proxy is fresh
+        finally:
+            engine.delta_weight_sync("close", timeout=3)
         assert process.poll() is not None and pipe.closed and engine._weight_sync_proxy is None
     finally:
         process.kill()

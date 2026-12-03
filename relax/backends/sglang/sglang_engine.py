@@ -1265,9 +1265,11 @@ class SGLangEngine(RayActor):
                 # Unresolved IPC producers may retire only after their model
                 # consumers exited; killing the server above establishes that.
                 proxy.close(timeout=10, after_worker_exit=True)
+                self._weight_sync_proxy = None
             local = getattr(self, "_local_delta_proxy", None)
             if local is not None:
                 local.close(timeout=10, after_worker_exit=True)
+                self._local_delta_proxy = None
 
     def __del__(self):
         """Safety net: kill SGLang child processes when the actor is garbage-
@@ -2001,6 +2003,12 @@ class SGLangEngine(RayActor):
             except Exception:
                 proxy.close_unbound()
                 raise
+        if action == "close" and (group := kwargs.pop("retiring_group", None)) is not None:
+            # A restarted engine may already have prewarmed the next generation.
+            if proxy.connection is None and not proxy.identities:
+                return
+            if proxy.connection is None or proxy.connection["group_name"] != group:
+                raise RuntimeError("Cannot retire a different delta proxy group")
         result = getattr(proxy, action)(**kwargs)
         if action == "close":
             self._weight_sync_proxy = None

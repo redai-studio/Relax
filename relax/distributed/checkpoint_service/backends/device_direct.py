@@ -1051,6 +1051,12 @@ class DeviceDirectBackend(CommBackend):
         )
 
     @staticmethod
+    def _restarted_lookup_engines(previous, members) -> set[str]:
+        # The epoch/seed can change on a live scheduler without losing its GPU transport.
+        old = {identity[1:3]: identity[3:] for identity, *_ in previous}
+        return {identity[1] for identity, *_ in members if identity[1:3] in old and old[identity[1:3]] != identity[3:]}
+
+    @staticmethod
     def _lookup_members(replies, targets):
         """Only complete, unique TP groups from every source PP recipient can
         authorize filtering."""
@@ -1214,6 +1220,8 @@ class DeviceDirectBackend(CommBackend):
                 if members is not None:
                     identities = [row[0] for row in members]
                     native_mesh = getattr(self, "_native_lookup_mesh", None)
+                    if delta_active and previous and previous["members"]:
+                        lookup["restarted"] = self._restarted_lookup_engines(previous["members"], members)
                     if not delta_active:
                         if native_mesh is not None and native_mesh != identities:
                             error = None

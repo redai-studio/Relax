@@ -350,7 +350,8 @@ class ShardDeltaExporter:
                         from relax.utils.device import make_current_torch_device
 
                         self.transfer = DeltaTransfer(self.config, make_current_torch_device())
-                    changed = self.transfer.connect(engines, gpu_counts, reconnect=force_full)
+                    restart = {"restarted": lookup["restarted"]} if lookup and lookup.get("restarted") else {}
+                    changed = self.transfer.connect(engines, gpu_counts, reconnect=force_full, **restart)
                     if self._version is None:
                         reason = "initial_seed"
                     elif force_full:
@@ -666,7 +667,7 @@ class ShardDeltaExporter:
                 try:
                     self.transfer.drain_frame()
                     self.transfer.discard_prepared()
-                    self.transfer.close()
+                    self.transfer.close(**({"restarted": lookup["restarted"]} if lookup.get("restarted") else {}))
                     self.transfer = None
                 except Exception as exc:
                     error = exc
