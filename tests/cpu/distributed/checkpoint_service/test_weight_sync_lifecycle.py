@@ -164,7 +164,8 @@ def test_adapter_delta_skip_does_not_publish_a_new_weight_version(rollout_backen
 
 
 def _wire_adapter_publish(backend, monkeypatch, *, adapter_loaded, fail_receipt=None):
-    """Drive the adapter-publish path with receipts that must actually be awaited.
+    """Drive the adapter-publish path with receipts that must actually be
+    awaited.
 
     Returns ``(timeline, requests)`` where ``timeline`` interleaves every HTTP
     fan-out (``("request", endpoint)``) with every ``ray.get`` receipt wait

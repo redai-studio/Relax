@@ -164,11 +164,11 @@ class TestPostGenerationLag:
         """A release landing after termination must not vanish from the wait.
 
         The Session finished generating at v4; while the finalize-time probe
-        (worker discovery plus one GET) was in flight, v5 was published, so
-        the probe answers 5. Treating the probe as the boundary would report
-        the wait as 0 when consumption at v5 actually crossed one post-
-        termination release: the true wait is 1, and the probe value lives in
-        its own column.
+        (worker discovery plus one GET) was in flight, v5 was published, so the
+        probe answers 5. Treating the probe as the boundary would report the
+        wait as 0 when consumption at v5 actually crossed one post- termination
+        release: the true wait is 1, and the probe value lives in its own
+        column.
         """
 
         stats = compute_sample_stats(

@@ -203,14 +203,15 @@ async def test_completion_weight_version_reports_default_version(tmp_path):
 
 
 async def test_completion_boundary_keeps_last_attempt_version_when_probe_sees_newer(tmp_path):
-    """A release landing after termination must not become the completion stamp.
+    """A release landing after termination must not become the completion
+    stamp.
 
     The probe (here: the managed runtime status, read at finalize time) can
     observe a publication that landed while discovery was in flight after the
-    Session already finished generating at v4. Treating that later value as
-    the boundary would report the wait as 0 when a release actually crossed
-    the termination boundary (consumed at v5, true wait 1). The boundary must
-    stay the release the Session's own last attempt confirmed.
+    Session already finished generating at v4. Treating that later value as the
+    boundary would report the wait as 0 when a release actually crossed the
+    termination boundary (consumed at v5, true wait 1). The boundary must stay
+    the release the Session's own last attempt confirmed.
     """
 
     shard, session = _completion_version_shard()
@@ -232,8 +233,8 @@ async def test_completion_boundary_is_unknown_when_engine_never_reported(tmp_pat
     """No attempt ever reported a version: the wait is unknown, never 0.
 
     A worker probe (still issued for the separate engine-default observation)
-    answering 5 must not rescue the boundary either — that value was read
-    after the boundary, so it cannot stand in for the exact wait.
+    answering 5 must not rescue the boundary either — that value was read after
+    the boundary, so it cannot stand in for the exact wait.
     """
 
     shard, session = _completion_version_shard()
