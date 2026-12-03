@@ -22,6 +22,7 @@ except ImportError:  # bridge <= 0.5.x
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
+from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     is_lora_adapter_mode,
@@ -45,6 +46,7 @@ from .expert_gather import Bf16ExpertGather, PackedExpertGather, bucket_expert_p
 from .expert_layout import DirectExpertLayout
 from .expert_routing import ExpertLayout, ExpertRouter
 from .hf_weight_iterator_base import HfWeightIteratorBase
+from .utils import raise_if_any_rank_failed
 
 
 logger = get_logger(__name__)
@@ -279,6 +281,11 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         rank = dist.get_rank(metadata_group)
         owned, error = [], None
         try:
+            if (
+                layout.fp8_block_size is not None
+                and tuple((self.quantization_config or {}).get("weight_block_size") or ()) != layout.fp8_block_size
+            ):
+                raise ValueError("Native FP8 routing requires matching source and receiver quantization blocks")
             for bucket in source_buckets:
                 for info in bucket:
                     if info.name in self._vanilla_key_map and (
@@ -334,9 +341,10 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
     @property
     def _routed_ipc_budget(self) -> int:
         budget = self.args.update_weight_buffer_size
-        # BF16 uses no quantization scratch and each IPC is acknowledged before
-        # advancing. Preserve the conservative existing MXFP4 staging budget.
-        return max(1, budget // 3) if self.quantization_config else budget
+        # Native FP8 is already bounded by the source and receive plans.
+        if self.quantization_config and self.quantization_config.get("quant_method") != "fp8":
+            return max(1, budget // 3)
+        return budget
 
     def weight_sync_process_groups(self) -> list[dist.ProcessGroup]:
         """All collectives used by this iterator, including ordinary TP/ETP."""
@@ -381,7 +389,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         del tensor
                 raw_bytes = sum(info.size for info in bucket_infos if info.src_rank == router.rank)
                 if sum(t.numel() * t.element_size() for _, t in converted) > raw_bytes:
-                    raise ValueError("Routed MXFP4 tensors exceed their source-byte budget")
+                    raise ValueError("Routed expert tensors exceed their source-byte budget")
             except Exception as exc:
                 error = str(exc)
             convert_seconds += time.monotonic() - start
@@ -540,17 +548,29 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             if native_expert_export
             else getattr(self, "_unrouted_expert_broadcast_caches", [])
         )
+        compile_mxfp4 = bool(skip_names) and (self.quantization_config or {}).get("format") == "mxfp4-pack-quantized"
+        convert_options = {"compile_mxfp4": True} if compile_mxfp4 else {}
         for bucket_infos, phase_caches in zip(expert_buckets, caches, strict=True):
             t_c0 = time.monotonic()
             params = load_bucket(bucket_infos)
             all_converted = []
+            conversion_error = None
             for info, param in zip(bucket_infos, params, strict=True):
                 gathered = all_gather_param(self.args, info.name, param)
                 if rank == info.src_rank:
-                    all_converted.append(self._bridge_converter.convert(info.name, gathered))
+                    try:
+                        all_converted.append(self._bridge_converter.convert(info.name, gathered, **convert_options))
+                    except Exception as exc:
+                        if not compile_mxfp4:
+                            raise
+                        conversion_error = f"{type(exc).__name__}: {exc}"
+                        all_converted.append(None)
                 else:
                     all_converted.append(None)
                 del gathered
+            if compile_mxfp4:
+                # Settle bucket gathers on every rank before reporting an owner-side failure.
+                raise_if_any_rank_failed(conversion_error, get_gloo_group(), "MXFP4 expert export failed")
             del params
             t_convert_total += time.monotonic() - t_c0
 
@@ -1201,13 +1221,14 @@ def _broadcast_converted_phase(bucket_infos, all_converted, device, rank, group,
 
 
 def _chunk_with_mla_pairing(named_params, chunk_size, *, yield_large_singletons=False):
-    """Chunk weights by size while keeping fused weight pairs together.
+    """Chunk weights by size while keeping SGLang load dependencies together.
 
     SGLang fuses ``q_a_proj`` + ``kv_a_proj_with_mqa`` into
     ``fused_qkv_a_proj_with_mqa``, and the DSv4 compressor's ``wkv`` + ``wgate``
     into one param, each via a per-call cache dict. Every chunk triggers a
     separate ``load_weights`` call, so both halves **must** be in the same chunk
-    -- DSv4 even asserts its cache is empty when the call ends.
+    -- DSv4 even asserts its cache is empty when the call ends. Quantized
+    DSv4 wo_a also needs its block scale in that call for BF16 dequantization.
 
     Strategy: buffer any unpaired half and flush it together with its partner
     when the partner arrives.  All other weights pass through to the normal
@@ -1219,6 +1240,8 @@ def _chunk_with_mla_pairing(named_params, chunk_size, *, yield_large_singletons=
 
     for name, tensor in named_params:
         pair_key = _fused_pair_key(name)
+        if name.endswith(".wo_a.scale") or (name.endswith(".wo_a.weight") and tensor.dtype == torch.float8_e4m3fn):
+            pair_key = name.rpartition(".")[0]
 
         if pair_key is None:
             items = ((name, tensor),)
@@ -1253,6 +1276,8 @@ def _chunk_with_mla_pairing(named_params, chunk_size, *, yield_large_singletons=
             bucket_size = 0
 
     for pair_key, (name, tensor) in pending_pairs.items():
+        if pair_key.endswith(".wo_a"):
+            raise ValueError(f"Unpaired FP8 wo_a tensor in Bridge export: {name}")
         if dist.get_rank() == 0:
             logger.warning("[Bridge Export] Unpaired fused weight: %s (pair_key=%r)", name, pair_key)
         obj_size = tensor.nbytes

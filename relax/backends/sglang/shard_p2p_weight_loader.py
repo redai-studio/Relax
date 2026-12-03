@@ -15,7 +15,7 @@ import torch
 from relax.backends.sglang.weight_loader import COLOCATE_NIXL_LOADER as COLOCATE_NIXL_LOADER
 from relax.backends.sglang.weight_loader import EXPERT_IPC_LOADER as EXPERT_IPC_LOADER
 from relax.backends.sglang.weight_loader import TP_IPC_LOADER as TP_IPC_LOADER
-from relax.backends.sglang.weight_loader import supports_plain_tp_ipc
+from relax.backends.sglang.weight_loader import supports_expert_shard_layout, supports_tp_shard_ipc
 from relax.distributed.checkpoint_service.backends.shard_p2p.common import worker_identity
 from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import CompiledIPC, validate_target_layouts
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import ExpertGeometry
@@ -495,13 +495,14 @@ def _complete_epoch(model: torch.nn.Module, command: dict, group) -> None:
     commit_native_weight_lease(model, epoch["identity"], group)
     model._relax_native_weight_guard.colocate_owner = None
     state.pop("epoch")
+    state.pop("audit_native", None)
     state.pop("native_reference", None)
     state.update(version=command["version"], nonce=command["nonce"], failed=False, seed_pending=False)
 
 
 def _decode_command(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]], args) -> dict:
-    if not supports_plain_tp_ipc(lambda name: getattr(args, name)):
-        raise ValueError("Expert IPC receiver requires plain BF16 TP/PP1/DP1/EP1")
+    if not supports_tp_shard_ipc(lambda name: getattr(args, name)):
+        raise ValueError("Shard receiver requires TP/PP1 without LoRA or speculative decoding")
     if len(weights) != 1 or weights[0][1].numel() != 0:
         raise ValueError("Expert IPC control requires exactly one empty tensor")
     command = json.loads(weights[0][0])
@@ -513,6 +514,12 @@ def _decode_command(model: torch.nn.Module, weights: Sequence[tuple[str, torch.T
         geometry = getattr(model, "_relax_expert_ipc", {}).get("geometry", {})
     if geometry.get("tp_size") != args.tp_size:
         raise ValueError("Expert IPC layout differs from the running receiver TP")
+    if (
+        command["op"] != "probe_nixl"
+        and geometry.get("expert_enabled", True)
+        and not supports_expert_shard_layout(lambda name: getattr(args, name))
+    ):
+        raise ValueError("Direct experts require plain BF16 TP/DP1/EP1")
     return command
 
 
@@ -620,6 +627,8 @@ def _control_tp(
         elif command["op"] == "probe_nixl":
             from relax.distributed.checkpoint_service.backends.shard_p2p.remote.common import create_agent
 
+            from .native_expert_layout import describe_native_fp8_experts
+
             try:
                 guard = getattr(model, "_relax_native_weight_guard", None)
                 if guard is None or len(guard.models) != 1 or guard.models[0] is not model:
@@ -632,6 +641,13 @@ def _control_tp(
                 reply = dict(supported=False, reason=str(exc))
             else:
                 reply = dict(supported=True)
+                try:
+                    native_experts = describe_native_fp8_experts(model)
+                except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                    logger.info("Native FP8 expert layout is unavailable: %s", exc)
+                    native_experts = None
+                if native_experts is not None:
+                    reply["native_fp8_experts"] = native_experts
         elif command["op"] == "bind_epoch":
             reply = _bind_epoch(model, command, tp_rank)
         else:

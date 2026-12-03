@@ -143,3 +143,24 @@ def test_non_sharded_gdn_named_tensor_needs_no_gdn_config(monkeypatch, kind):
     monkeypatch.setattr(common, "get_hf_config", lambda *a: pytest.fail("unneeded config lookup"))
     actual = common.all_gather_param(SimpleNamespace(), "decoder.layers.0.self_attention.in_proj.weight", tensor)
     assert actual.data_ptr() == tensor.data_ptr()
+
+
+@pytest.mark.parametrize("projection,dim", [(1, 0), (2, 1)])
+def test_expert_tp_reconstructs_weights_with_training_tp_disabled(monkeypatch, projection, dim):
+    from relax.backends.megatron.weight_update import common
+
+    local = torch.ones(4, 2)
+    local.tensor_model_parallel, local.partition_dim, local.partition_stride = False, dim, 1
+    monkeypatch.setattr(common.mpu, "get_expert_tensor_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(common.mpu, "get_expert_tensor_parallel_group", lambda: "etp")
+
+    def gather(outputs, source, *, group, async_op):
+        assert group == "etp" and not async_op
+        outputs[0].copy_(source)
+        outputs[1].fill_(2)
+
+    monkeypatch.setattr(common.dist, "all_gather", gather)
+    name = f"decoder.layers.0.mlp.experts.linear_fc{projection}.weight0"
+    expected = [[1], [1], [2], [2]] * 2 if dim == 0 else [[1, 1, 2, 2]] * 4
+    result = common.all_gather_param(None, name, local)
+    torch.testing.assert_close(result, torch.tensor(expected, dtype=local.dtype).expand(-1, 2 if dim == 0 else 4))

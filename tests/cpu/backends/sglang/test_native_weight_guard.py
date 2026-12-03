@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from relax.backends.sglang.shard_p2p_weight_loader import _control_tp
+from relax.backends.sglang.shard_p2p_weight_loader import _complete_epoch, _control_tp
 from relax.backends.sglang.weight_sync_guard import (
     _NATIVE_WEIGHT_OPERATIONS,
     _guard_native_weights,
@@ -95,7 +95,12 @@ def _native_guard_worker(rank, rendezvous, output):
             if rank == 0 or complete:
                 guard.lease.complete(target)
             if complete:
-                commit_native_weight_lease(manager.runners[0].model, identity, dist.group.WORLD)
+                model = manager.runners[0].model
+                epoch = dict(identity=identity, version=2, ready=True)
+                guard.colocate_owner = epoch
+                model._relax_expert_ipc = dict(epoch=epoch, audit_native=True)
+                _complete_epoch(model, {"version": 2, "nonce": "apply"}, dist.group.WORLD)
+                assert "audit_native" not in model._relax_expert_ipc
                 assert manager.release_memory_occupation(None) == "release_memory_occupation"
                 assert guard.lease.active is None and not guard.lease.failed
             else:

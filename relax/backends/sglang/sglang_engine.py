@@ -875,10 +875,13 @@ class SGLangEngine(RayActor):
         }
         if weight_version is not None:
             payload["weight_version"] = weight_version
-        return self._make_request(
+        from .weight_loader import normalize_shard_control_response
+
+        response = self._make_request(
             "update_weights_from_tensor",
             payload,
         )
+        return normalize_shard_control_response(response, load_format)
 
     def update_weight_version(self, weight_version: str) -> dict:
         """Publish a completed routed update while generation is still
@@ -890,7 +893,7 @@ class SGLangEngine(RayActor):
     def get_expert_weight_sync_layout(self, require_nixl: bool = False) -> dict:
         """Return resolved layout settings for opt-in colocated expert routing
         and direct BF16 loading."""
-        from relax.backends.sglang.weight_loader import supports_plain_tp_ipc
+        from relax.backends.sglang.weight_loader import supports_tp_shard_ipc
         from relax.utils.misc import get_hf_config
 
         if self.node_rank != 0 or self.worker_type != "regular":
@@ -998,14 +1001,13 @@ class SGLangEngine(RayActor):
         layout["quantization_config"] = (
             quantization.to_dict() if quantization is not None and not isinstance(quantization, dict) else quantization
         )
-        layout["ordinary_tp_protocol"] = int(supports_plain_tp_ipc(layout.get))
+        layout["ordinary_tp_protocol"] = int(supports_tp_shard_ipc(layout.get))
         layout["colocate_nixl_protocol"] = 0
         if (
             require_nixl
             and layout["ordinary_tp_protocol"]
             and layout["is_cuda"]
             and layout.get("dtype") == "bfloat16"
-            and layout["quantization_config"] is None
             and getattr(self.args, "colocate", False)
             and getattr(self.args, "use_shard_p2p_weight_sync", False)
         ):
@@ -1049,9 +1051,11 @@ class SGLangEngine(RayActor):
                     if (
                         result["success"] is True
                         and len(replies) == tp_size
-                        and all(reply == {"supported": True} for reply in replies)
+                        and all(reply.get("supported") is True for reply in replies)
                     ):
                         layout["colocate_nixl_protocol"] = 1
+                        if all(reply.get("native_fp8_experts") for reply in replies):
+                            layout["native_fp8_experts"] = [reply["native_fp8_experts"] for reply in replies]
                 except Exception as exc:
                     layout["colocate_nixl_probe_failed"] = str(exc)
                     logger.error("Colocate NIXL probe failed after worker dispatch: %s", exc)
