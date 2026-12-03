@@ -10502,14 +10502,30 @@ diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/uneven_dtensor.py 
 diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
 --- a/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
 +++ b/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
-@@ -3455,6 +3455,7 @@
+@@ -3451,10 +3451,13 @@
+                     )
+                 dist_param = torch.nn.Parameter(param_data)
+ 
+-                def set_param_attribute_closure(param, orig_param):
++                def set_param_attribute_closure(param, orig_param, is_expert):
                      def set_param_attribute():
++                        # FSDP mesh identity can differ from allreduce when EP=1.
++                        param._megatron_fsdp_is_expert = is_expert
                          for attr_name in [
                              "requires_grad",
 +                            "allreduce",
                              "sequence_parallel",
                              "shared",
                              "grad_norm_group",
+@@ -3474,7 +3477,7 @@
+                 setattr(
+                     dist_param,
+                     "reset_attribute",
+-                    set_param_attribute_closure(dist_param, orig_param),
++                    set_param_attribute_closure(dist_param, orig_param, pg.is_expert_param),
+                 )
+                 setattr(dist_param, "orig_param", orig_param)
+                 setattr(dist_param, "megatron_fsdp_dist_index", self.dist_index)
 diff --git a/megatron/core/optimizer/__init__.py b/megatron/core/optimizer/__init__.py
 --- a/megatron/core/optimizer/__init__.py
 +++ b/megatron/core/optimizer/__init__.py
@@ -10576,31 +10592,40 @@ diff --git a/megatron/core/optimizer/optimizer.py b/megatron/core/optimizer/opti
          for param in params:
              if param_filter is not None and not param_filter(param):
                  continue
-+            if getattr(param, "__fsdp_param__", False):
++            is_fsdp = getattr(param, "__fsdp_param__", False)
++            if is_fsdp:
++                is_expert = param._megatron_fsdp_is_expert
 +                owner_attribute = (
-+                    'fsdp_dense_grad_norm_owner'
-+                    if getattr(param, 'allreduce', True)
-+                    else 'fsdp_expert_grad_norm_owner'
++                    'fsdp_expert_grad_norm_owner' if is_expert else 'fsdp_dense_grad_norm_owner'
 +                )
 +                if not getattr(self, owner_attribute, True):
 +                    continue
              if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8 or (
                  # Megatron-FSDP always uses decoupled_grad with FusedAdam.
                  self.config.use_precision_aware_optimizer
-@@ -354,7 +362,11 @@
+@@ -353,9 +361,18 @@
+                 grad = param.grad
              grad_not_none = grad is not None
              is_not_shared = param_is_not_shared(param)
-             is_not_tp_duplicate = tensor_parallel.param_is_not_tensor_parallel_duplicate(
+-            is_not_tp_duplicate = tensor_parallel.param_is_not_tensor_parallel_duplicate(
 -                param, getattr(self, 'tp_group', None)
-+                param,
-+                getattr(self, 'tp_group', None),
-+                getattr(self, 'expert_tp_group', None)
-+                if getattr(param, '__fsdp_param__', False)
-+                else None,
-             )
+-            )
++            if is_fsdp:
++                norm_tp_group = getattr(self, 'expert_tp_group' if is_expert else 'tp_group', None)
++                # Both slots use the mesh-selected group; allreduce must not reclassify it.
++                is_not_tp_duplicate = (is_expert and norm_tp_group is None) or (
++                    tensor_parallel.param_is_not_tensor_parallel_duplicate(
++                        param, norm_tp_group, norm_tp_group
++                    )
++                )
++            else:
++                is_not_tp_duplicate = tensor_parallel.param_is_not_tensor_parallel_duplicate(
++                    param, getattr(self, 'tp_group', None)
++                )
              if grad_not_none and is_not_shared and is_not_tp_duplicate:
                  grads_for_norm.append(grad)
-@@ -513,7 +525,9 @@
+         return grads_for_norm
+@@ -513,7 +530,9 @@
          params = self.get_parameters()
          return count_zeros_fp32(
              params,
@@ -10611,7 +10636,7 @@ diff --git a/megatron/core/optimizer/optimizer.py b/megatron/core/optimizer/opti
              use_decoupled_grad=self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
              or (
                  # Megatron-FSDP always uses decoupled_grad with FusedAdam.
-@@ -1953,7 +1967,11 @@
+@@ -1953,7 +1972,11 @@
                  params += optimizer.get_parameters()
              return count_zeros_fp32(
                  params,
