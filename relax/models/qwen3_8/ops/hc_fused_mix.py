@@ -14,6 +14,8 @@ from typing import Any, Callable
 import torch
 import torch.nn.functional as F
 
+from relax.utils.env import Envs
+
 
 def gated_residual_mix(
     x: torch.Tensor,
@@ -175,7 +177,12 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
         and weights[2].shape == (10240, 320)
         and (inject is None or inject.shape == (4, 10240))
     )
-    fn = compiled_mix(fixed_width)
+    if fixed_width and inject is not None and Envs.RELAX_QWEN38_HC_TRITON_MIX:
+        from relax.models.qwen3_8.ops.hc_triton_mix import triton_mix
+
+        fn = triton_mix
+    else:
+        fn = compiled_mix(fixed_width)
     if os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1" and torch.is_grad_enabled():
         from megatron.core.tensor_parallel.random import is_checkpointing
         from torch.utils.checkpoint import checkpoint
