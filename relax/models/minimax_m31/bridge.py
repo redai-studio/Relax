@@ -50,18 +50,20 @@ class MiniMaxM31ModelProvider(MiniMaxM3VLModelProvider):
     msa_config: dict[str, Any] = field(default_factory=dict)
 
     def configure_runtime(self, args: Namespace) -> None:
-        language_lora = is_lora_enabled(args) and args.lora_scope == "language"
+        lora = is_lora_enabled(args)
+        language_lora = lora and args.lora_scope == "language"
+        frozen_vision = self.freeze_vision_model and self.freeze_vision_projection
+        full_text_policy = not lora and not args.multimodal_keys and frozen_vision
         if args.loss_type != "sft" and not (
-            args.loss_type == "policy_loss" and language_lora and is_lora_merge_mode(args)
+            args.loss_type == "policy_loss" and (full_text_policy or (language_lora and is_lora_merge_mode(args)))
         ):
-            raise ValueError("MiniMax-M3.1-Flash supports SFT or policy training with merged language LoRA.")
+            raise ValueError(
+                "MiniMax-M3.1-Flash supports SFT, policy training with merged language LoRA, "
+                "or full-parameter text policy training with the vision tower and projection frozen."
+            )
         if set(args.multimodal_keys or ()) - {"image"}:
             raise ValueError("MiniMax-M3.1-Flash supports text and image inputs.")
-        if (
-            args.overlap_grad_reduce
-            and not (self.freeze_vision_model and self.freeze_vision_projection)
-            and not language_lora
-        ):
+        if args.overlap_grad_reduce and not frozen_vision and not language_lora:
             raise ValueError("MiniMax SFT with trainable vision parameters requires overlap-grad-reduce off.")
         self.make_vocab_size_divisible_by = args.make_vocab_size_divisible_by
         args.multimodal_host_grid_keys = ("image_grid_thw",)

@@ -12,6 +12,34 @@ import pytest
 pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
 
 
+@pytest.mark.parametrize(
+    ("loss_type", "lora_rank", "merged", "expected"),
+    [("policy_loss", 0, False, "0"), ("policy_loss", 8, True, "0"), ("policy_loss", 8, False, None)],
+)
+def test_minimax_policy_reload_preserves_unfused_weights(
+    monkeypatch, sglang_engine_module, loss_type, lora_rank, merged, expected
+):
+    module = sglang_engine_module
+    engine = object.__new__(module.SGLangEngine)
+    engine.args = SimpleNamespace(loss_type=loss_type, lora_rank=lora_rank, lora_merge_mode=merged)
+    engine.server_host, engine.server_port = "localhost", 1234
+    engine._is_scaled_out = False
+    engine._skip_router_registration = True
+    engine.worker_type = "regular"
+    monkeypatch.delenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX", raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    inherited = []
+    monkeypatch.setattr(
+        module,
+        "launch_server_process",
+        lambda args: inherited.append(module.os.getenv("SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX")),
+    )
+
+    engine._init_normal({"host": "localhost", "model_path": "/policy", "load_format": "auto", "dp_size": 1})
+    assert inherited == [expected]
+
+
 @pytest.mark.parametrize("node_rank", [0, 1])
 def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeypatch, sglang_engine_module, node_rank):
     module = sglang_engine_module
