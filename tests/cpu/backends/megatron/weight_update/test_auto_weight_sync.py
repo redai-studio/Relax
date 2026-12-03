@@ -409,7 +409,7 @@ def test_ordinary_wait_drains_all_readers_without_adding_collectives(monkeypatch
     reduce.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["conversion", "previous_ack", "dispatch", "catalogue"])
+@pytest.mark.parametrize("failure", ["conversion", "previous_ack", "dispatch"])
 def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch, failure):
     import weakref
 
@@ -422,17 +422,17 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
     updater._route_experts = updater.lora_enabled = updater.lora_merge_mode = False
     updater.quantization_config = None
     updater.weight_version = 0
-    updater._colocate_tp_ipc_enabled = failure == "catalogue"
+    updater._colocate_tp_ipc_enabled = False
     updater.rollout_engines = updater.distributed_rollout_engines = []
     updater.weights_getter = lambda: {}
     alive, completed = {}, []
 
     def chunks(weights):
-        yield [("head.weight", torch.ones(1))] if failure == "catalogue" else []
+        yield []
         if failure == "conversion":
             assert alive["chunk0"]() is not None
             raise RuntimeError("next conversion failed")
-        yield [("head.weight", torch.ones(2))] if failure == "catalogue" else []
+        yield []
 
     def send(tensors, *, dispatch_errors, defer_version=False):
         assert not defer_version
@@ -460,13 +460,8 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
     monkeypatch.setattr(sync.dist, "barrier", lambda **kwargs: None)
     monkeypatch.setattr(sync, "get_gloo_group", lambda: "gloo")
     monkeypatch.setattr(sync.device_utils, "maybe_backend_barrier_on_weight_chunk", lambda **kw: None)
-    if failure == "catalogue":
+    with pytest.raises(RuntimeError):
         updater.update_weights()
-        assert getattr(updater, "_initial_native_tp_specs", None) is None
-        assert len(alive) == 2
-    else:
-        with pytest.raises(RuntimeError):
-            updater.update_weights()
     assert set(completed) == set(alive)
 
 

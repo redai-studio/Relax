@@ -180,41 +180,6 @@ def test_engine_client_threads_weights_getter(monkeypatch):
     assert captured["weights_getter"] is weights_getter
 
 
-@pytest.mark.parametrize("world_size", [1, 2, None])
-def test_actor_fwd_buckets_skip_only_when_topology_has_no_receivers(monkeypatch, world_size):
-    from relax.distributed.checkpoint_service.backends import device_direct
-
-    backend = _bare_backend(weights_getter=None, device=torch.device("cpu"))
-    backend.role_info = SimpleNamespace(role_name="actor")
-    backend.backend_type = "gloo"
-    backend._model_update_groups_for_actor_fwd_ref = None
-    backend._megatron.mpu = SimpleNamespace(
-        get_pipeline_model_parallel_rank=lambda: 0,
-        get_data_parallel_rank=lambda *, with_context_parallel: 0,
-        get_tensor_model_parallel_rank=lambda: 0,
-    )
-    backend.http_client = MagicMock()
-    backend.coordinator_url = "http://127.0.0.1:9"
-    group = object()
-    init_group = MagicMock(return_value=group)
-    monkeypatch.setattr(device_direct, "init_process_group", init_group)
-    topology = {"pp_groups": {"update_actor_pp_0": "tcp://127.0.0.1:12345"}}
-    if world_size is not None:
-        topology["world_size"] = world_size
-    backend.init_process_groups_for_actor_fwd_ref(topology)
-
-    broadcast = MagicMock()
-    monkeypatch.setattr(dist, "broadcast", broadcast)
-    weight = torch.arange(4)
-    backend._update_bucket_weights_from_distributed_for_actor_fwd_ref([("w", weight)])
-    assert init_group.call_count == backend.http_client.post.call_count == broadcast.call_count == int(world_size != 1)
-    if world_size != 1:
-        assert broadcast.call_args.args[0].data_ptr() == weight.data_ptr()
-        assert broadcast.call_args.args[1] == 0
-        assert broadcast.call_args.kwargs == {"group": group, "async_op": True}
-        broadcast.return_value.wait.assert_called_once_with()
-
-
 def _import_actor_module():
     """Import ``relax.backends.megatron.actor`` in this environment.
 

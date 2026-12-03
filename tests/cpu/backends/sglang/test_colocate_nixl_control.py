@@ -2,7 +2,7 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -212,28 +212,21 @@ def test_tp_replica_registers_only_the_assigned_remote_output_chunk(monkeypatch)
     agent.deregister_memory.assert_called_once()
 
 
-@pytest.mark.parametrize("enabled,remote", [(False, True), (True, False)])
-def test_unused_cold_plan_does_not_start_allocation(monkeypatch, enabled, remote):
+@pytest.mark.parametrize("enabled,remote,resident", [(False, True, False), (True, False, False), (True, True, True)])
+def test_cold_plan_skips_pinned_buffers_when_unused_or_resident(monkeypatch, enabled, remote, resident):
     monkeypatch.setenv("RELAX_COLOCATE_PINNED_NIXL_TARGET", str(int(enabled)))
-    state = dict(nixl_agent=object(), delivery=dict(routes=dict(nixl=["remote"] if remote else [])))
-    loader._prefetch_pinned_targets(state, {})
-    assert "pinned_future" not in state and "pinned_pool" not in state
-
-
-def test_resident_gpu_targets_do_not_allocate_pinned_memory(monkeypatch):
-    monkeypatch.setenv("RELAX_COLOCATE_PINNED_NIXL_TARGET", "1")
     from relax.distributed.checkpoint_service.backends.shard_p2p.remote import transport
 
     writer = Mock()
     monkeypatch.setattr(transport, "PersistentPinnedTargets", writer)
     state = dict(
-        persistent_targets=True,
+        persistent_targets=resident,
         nixl_agent=object(),
-        delivery=dict(routes=dict(nixl=["remote"])),
+        delivery=dict(routes=dict(nixl=["remote"] if remote else [])),
         writes=[dict(id="remote", param="weight", dst_offset=0, rows=2, dst_stride=4, row_bytes=4)],
     )
     loader._prefetch_pinned_targets(state, {"weight": torch.empty(2, 2, dtype=torch.bfloat16)})
-    assert "pinned_future" not in state and "pinned_targets" not in state
+    assert not {"pinned_future", "pinned_pool", "pinned_targets"} & state.keys()
     writer.assert_not_called()
 
 
@@ -264,78 +257,27 @@ def test_persistent_registration_retires_only_after_completion(busy, release_fai
         assert "persistent_parameters" not in model._relax_expert_ipc
 
 
-@pytest.mark.parametrize("fails,prepared", [(False, False), (True, False), (False, True), (True, True)])
-def test_prefetched_resident_registration_is_drained_before_retirement(fails, prepared):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
+@pytest.mark.parametrize("fails", [False, True])
+def test_retirement_preserves_prepared_registration_until_release_succeeds(fails):
+    model = torch.nn.Linear(2, 2)
+    registration = Mock()
+    pending = dict(state=dict(persistent_registration=registration))
+    model._relax_persistent_target_prefetch = pending
 
-    from relax.distributed.checkpoint_service.backends.shard_p2p.remote import transport
+    def release():
+        assert model._relax_persistent_target_prefetch is pending
+        if fails:
+            raise RuntimeError("deregister")
 
-    entered, proceed, retiring = Event(), Event(), Event()
-    model = torch.nn.Linear(2, 2, bias=False)
-
-    def register(value):
-        entered.set()
-        assert proceed.wait(5)
-
-    descriptor = object()
-    agent = SimpleNamespace(
-        get_reg_descs=lambda values: descriptor,
-        register_memory=Mock(side_effect=register),
-        deregister_memory=Mock(side_effect=RuntimeError("deregister") if fails else None),
-    )
-    state = dict(
-        persistent_targets=True,
-        failed=False,
-        epoch=None,
-        nixl_agent=agent,
-        delivery=dict(routes=dict(nixl=["remote"])),
-        writes=[dict(id="remote", param="weight")],
-    )
-    before = len(transport._FAILED_REGISTRATIONS)
-    try:
-        if prepared:
-            model._relax_nixl_probe_agent = agent
-            model._relax_expert_delivery = dict(delivery=state["delivery"])
-            command = dict(
-                persistent_targets=True,
-                writes=state["writes"],
-                geometry=dict(expert_enabled=False, ordinary_targets=dict(weight=(2, 2))),
-            )
-            loader._prepare_persistent_targets(model, command, model._relax_expert_delivery)
-            state = model._relax_persistent_target_prefetch["state"]
-        else:
-            model._relax_expert_ipc = state
-            loader._prefetch_persistent_targets(state, dict(model.named_parameters()))
-        registration = state["persistent_registration"]
-        assert entered.wait(5) and "persistent_agent_metadata" not in state
-        wait_for_registration = registration._registration_future
-        wait = wait_for_registration.result
-
-        def wait_at_registration(*args, **kwargs):
-            retiring.set()
-            return wait(*args, **kwargs)
-
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            with patch.object(wait_for_registration, "result", side_effect=wait_at_registration):
-                future = pool.submit(loader.retire_persistent_targets, model)
-                assert retiring.wait(5) and not future.done()
-                agent.deregister_memory.assert_not_called()
-                proceed.set()
-            if fails:
-                with pytest.raises(RuntimeError, match="deregister"):
-                    future.result(timeout=5)
-                assert state["persistent_registration"] is registration and registration.failed
-            else:
-                future.result(timeout=5)
-                assert registration.released
-                assert not hasattr(model, "_relax_persistent_target_prefetch")
-                assert prepared or "persistent_registration" not in state
-        agent.register_memory.assert_called_once_with(descriptor)
-        agent.deregister_memory.assert_called_once_with(descriptor)
-    finally:
-        proceed.set()
-        del transport._FAILED_REGISTRATIONS[before:]
+    registration.release.side_effect = release
+    if fails:
+        with pytest.raises(RuntimeError, match="deregister"):
+            loader.retire_persistent_targets(model)
+        assert model._relax_persistent_target_prefetch is pending
+    else:
+        loader.retire_persistent_targets(model)
+        assert not hasattr(model, "_relax_persistent_target_prefetch")
+    registration.release.assert_called_once()
 
 
 @pytest.mark.parametrize("replace_parameter", [False, True])

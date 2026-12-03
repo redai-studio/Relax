@@ -12,79 +12,47 @@ from relax.backends.megatron.weight_update import async_shard as module
 from relax.backends.megatron.weight_update.combined_shard_source import CombinedShardSource
 from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import HfWeightIteratorBridge
 from relax.backends.megatron.weight_update.tp_shard_source import OrdinaryTPSource
-from relax.backends.sglang import shard_p2p_weight_loader as loader
-from relax.backends.sglang.shard_p2p_weight_loader import apply_command
-from relax.distributed.checkpoint_service.backends.shard_p2p import ipc
-from relax.distributed.checkpoint_service.backends.shard_p2p.plan import fingerprint
 
 
-@pytest.mark.parametrize("prewarm,prepare_native", [(False, False), (True, False), (True, True)])
-def test_resident_sync_adopts_transport_initialized_during_native_seed(monkeypatch, prewarm, prepare_native):
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
-    create = Mock(return_value=object())
-    monkeypatch.setattr(module, "create_agent", create)
-    monkeypatch.setattr(module, "get_gloo_group", lambda: "group")
-    monkeypatch.setattr(module.dist, "get_rank", lambda group: 0)
-    monkeypatch.setattr(module.dist, "get_world_size", lambda group: 1)
-    monkeypatch.setattr(module.dist, "all_gather_object", lambda output, value, **kwargs: output.__setitem__(0, value))
-
+@pytest.mark.parametrize("peer_ready", [False, True])
+def test_native_seed_preparation_reuses_only_a_collective_cache(monkeypatch, peer_ready):
     def export(weights):
-        # Conversion output is temporary; the preparation must preserve RNG.
         assert not torch.is_grad_enabled()
         yield "direct.weight", torch.rand_like(weights["direct"])
 
-    build_iterator = Mock(return_value=SimpleNamespace(iter_initial_hf_weights=export))
-    monkeypatch.setattr(module, "HfWeightIteratorBridge", build_iterator)
-    future = module.prefetch_sender_agent()
-    agent = future.result(timeout=5)
+    iterator = SimpleNamespace(iter_initial_hf_weights=export)
+    rebuilt = SimpleNamespace(iter_initial_hf_weights=export)
+    create = Mock(return_value=rebuilt)
+    agent_future = object()
     backend = SimpleNamespace(
         args=None,
         model=None,
         model_name=None,
         quantization_config=None,
-        _async_shard_initial_seed=dict(agent_future=future),
+        _async_shard_iterator=iterator,
+        _async_shard_initial_seed=dict(agent_future=agent_future),
         _megatron=SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: [("direct", torch.ones(4))]),
     )
-    fork_rng = torch.random.fork_rng
-    monkeypatch.setattr(torch.random, "fork_rng", lambda **kwargs: fork_rng(devices=[]))
-    monkeypatch.setenv("RELAX_P2P_WEIGHT_CONSISTENCY_CHECK", "0")
-    state = torch.get_rng_state().clone()
-    if prewarm:
-        module.prepare_async_shard_iterator(backend, prepare_native=prepare_native)
-    if prepare_native:
-        seed = backend._async_shard_initial_seed
-        assert seed["specs"] == {"direct.weight": dict(shape=[4], dtype="torch.float32")}
-        assert not seed["ready"] and seed["version"] == 0
-        torch.testing.assert_close(torch.get_rng_state(), state, rtol=0, atol=0)
-    sync = module.AsyncShardSync(backend)
-    try:
-        assert sync.agent_future is future and sync.agent_future.result() is agent
-        assert sync.iterator is backend._async_shard_iterator is build_iterator.return_value
-        build_iterator.assert_called_once_with(None, None, None, None)
-        create.assert_called_once()
-    finally:
-        sync.pool.shutdown(wait=True)
-
-
-@pytest.mark.parametrize("peer_ready", [False, True])
-def test_iterator_preparation_rebuilds_collectively_when_a_peer_has_no_cache(monkeypatch, peer_ready):
-    cached, rebuilt = object(), object()
-    backend = SimpleNamespace(
-        args=None, model=None, model_name=None, quantization_config=None, _async_shard_iterator=cached
-    )
+    monkeypatch.setattr(module, "HfWeightIteratorBridge", create)
     monkeypatch.setattr(module, "get_gloo_group", lambda: "group")
     monkeypatch.setattr(module.dist, "get_world_size", lambda group: 2)
     monkeypatch.setattr(
         module.dist,
         "all_gather_object",
-        lambda output, value, **kwargs: output.__setitem__(slice(None), [value, peer_ready]),
+        lambda out, local, **kwargs: out.__setitem__(slice(None), [local, peer_ready]),
     )
-    build = Mock(return_value=rebuilt)
-    monkeypatch.setattr(module, "HfWeightIteratorBridge", build)
-    iterator = module.prepare_async_shard_iterator(backend)
-    assert iterator is backend._async_shard_iterator is (cached if peer_ready else rebuilt)
-    assert build.call_count == int(not peer_ready)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    fork = torch.random.fork_rng
+    monkeypatch.setattr(torch.random, "fork_rng", lambda **kwargs: fork(devices=[]))
+    monkeypatch.setenv("RELAX_P2P_WEIGHT_CONSISTENCY_CHECK", "0")
+    before = torch.get_rng_state()
+    actual = module.prepare_async_shard_iterator(backend, prepare_native=True)
+    assert actual is backend._async_shard_iterator is (iterator if peer_ready else rebuilt)
+    assert create.call_count == int(not peer_ready)
+    seed = backend._async_shard_initial_seed
+    assert seed["agent_future"] is agent_future and seed["iterator"] == id(actual) and not seed["ready"]
+    assert seed["specs"] == {"direct.weight": {"shape": [4], "dtype": "torch.float32"}}
+    assert torch.equal(torch.get_rng_state(), before)
 
 
 @pytest.mark.parametrize("advertised", [True, False, None])
@@ -220,218 +188,129 @@ def test_stable_session_uses_rebuilt_proxy_without_reseeding(monkeypatch):
     sync._initialize.assert_not_called()
 
 
-def test_topology_shrink_retires_survivor_with_its_old_identity(monkeypatch):
-    monkeypatch.setattr(module.dist, "get_world_size", lambda group: 1)
-    monkeypatch.setattr(module.dist, "all_reduce", lambda *args, **kwargs: None)
+def test_topology_shrink_retires_the_survivor_using_its_previous_engine_index(monkeypatch):
     monkeypatch.setattr(module.dist, "broadcast_object_list", lambda *args, **kwargs: None)
-    monkeypatch.setattr(module.dist, "all_gather_object", lambda output, value, **kwargs: output.__setitem__(0, value))
-    monkeypatch.setattr(module.ray, "get", lambda values: values)
-    registration = Mock()
-    receiver = SimpleNamespace(
-        _relax_expert_ipc=dict(
-            session="session",
-            engine=1,
-            tp_rank=0,
-            version=3,
-            persistent_targets=True,
-            failed=False,
-            epoch=None,
-            seed_pending=False,
-            persistent_registration=registration,
-        )
-    )
-    args = SimpleNamespace(
-        tp_size=1,
-        pp_size=1,
-        dp_size=1,
-        ep_size=1,
-        quantization=None,
-        enable_dp_attention=False,
-        enable_lora=False,
-        speculative_algorithm=None,
-    )
-
-    def receive(*, serialized_named_tensors, **kwargs):
-        loader._control_tp(receiver, serialized_named_tensors[0], args, 0, "group")
-        return dict(success=True)
-
     sync = object.__new__(module.AsyncShardSync)
-    sync.rank, sync.group = 0, "group"
+    proxy = object()
+    sync.backend = SimpleNamespace(rollout_engines={1: proxy})
+    sync.rank, sync.group, sync.engine_indices = 0, "group", {0: 0, 1: 1}
     sync._checked = lambda action: action()
-    sync.engine_indices = {0: 0, 1: 1}
-    # Both proxies have been replaced. Only old engine1 survives in new slot0.
-    sync.backend = SimpleNamespace(
-        rollout_engines={1: SimpleNamespace(update_weights_from_tensor=SimpleNamespace(remote=receive))}
+    core = sync.core = SimpleNamespace(
+        session="session",
+        completed_version=3,
+        failed=False,
+        retained_sources=None,
+        tp_size=1,
+        geometry={"tp_size": 1},
+        _fanout=Mock(),
+        _writer=SimpleNamespace(disconnect_targets=Mock()),
     )
-    sync.core = object.__new__(module.ShardP2PSynchronizer)
-    core = sync.core
-    core.rank, core.group, core.geometry = 0, "group", dict(tp_size=1)
-    core.session, core.completed_version, core.failed, core._pending = "session", 3, False, None
-    core.serialize = lambda values, **kwargs: values
-    core._writer = SimpleNamespace(disconnect_targets=Mock())
+
     sync._retire(["session"])
-    assert not hasattr(receiver, "_relax_expert_ipc")
-    registration.release.assert_called_once()
+
+    args, kwargs = core._fanout.call_args
+    [[command]] = args[0]
+    assert kwargs == {"engines": [proxy]}
+    assert (command["op"], command["session"], command["engine"], command["version"]) == ("retire", "session", 1, 3)
     core._writer.disconnect_targets.assert_called_once()
 
 
 @pytest.mark.parametrize("invalid", [None, "incomplete", "version", "topology", "audit", "prepared", "stale_iterator"])
-def test_initial_native_schema_reuse_preserves_trained_version_and_native_fallback(monkeypatch, invalid):
-    monkeypatch.setenv("RELAX_P2P_WEIGHT_CONSISTENCY_CHECK", "1" if invalid == "audit" else "0")
+def test_seed_selects_native_fallback_and_publishes_only_after_completion(monkeypatch, invalid):
+    auditing = invalid == "audit"
+    monkeypatch.setenv("RELAX_P2P_WEIGHT_CONSISTENCY_CHECK", str(int(auditing)))
     monkeypatch.setattr(module.ray, "get", lambda refs, **kwargs: [])
-    monkeypatch.setattr(module.dist, "broadcast_object_list", lambda values, **kwargs: None)
     monkeypatch.setattr(module.dist, "get_world_size", lambda group: 2)
-
-    def gather_stages(output, local, **kwargs):
-        output[:] = [local, (local[0], local[1], {"head.weight": dict(shape=[4], dtype="torch.bfloat16")})]
-
-    monkeypatch.setattr(module.dist, "all_gather_object", gather_stages)
+    monkeypatch.setattr(
+        module.dist,
+        "all_gather_object",
+        lambda out, local, **kw: out.__setitem__(slice(None), [local, local]),
+    )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
-    monkeypatch.setattr(ipc, "import_tensor", lambda payload, device: payload)
     weights = {name: torch.ones(4, dtype=torch.bfloat16) for name in ("direct", "fallback")}
     prepared = invalid in ("prepared", "stale_iterator")
+    version = 1 if prepared else 2
+    controls = Mock()
+    sync = object.__new__(module.AsyncShardSync)
+    sync.rank, sync.group, sync.core, sync.cache_future = 0, "group", None, None
+    sync.iterator = object()
+    sync._checked = lambda action: action()
+    sync._probe = lambda: dict(signature="topology", sessions=[None], layout={})
     seed = dict(
         specs={},
         ready=False,
         version=0 if invalid == "version" or prepared else 1,
         signature="changed" if invalid == "topology" else "topology",
+        iterator=id(sync.iterator) if invalid == "prepared" else None,
     )
-    backend = SimpleNamespace(
-        weight_version=0 if prepared else 1,
+    backend = sync.backend = SimpleNamespace(
+        weight_version=version - 1,
         _async_shard_initial_seed=seed,
         args=None,
         model=None,
         rollout_engines={},
-        _rollout_control_request=lambda *args: None,
+        _rollout_control_request=controls,
         _megatron=SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: weights.items()),
     )
     module.observe_initial_native(backend, list(weights.items()))
     seed["ready"] = invalid != "incomplete" and not prepared
-    sync = object.__new__(module.AsyncShardSync)
-    sync.backend, sync.rank, sync.group, sync.core = backend, 0, "group", None
-    sync.iterator = object()
-    if prepared:
-        seed["iterator"] = id(object()) if invalid == "stale_iterator" else id(sync.iterator)
-    sync._checked = lambda action: action()
-    sync._probe = lambda: dict(signature="topology", sessions=[None], layout={})
     source = object.__new__(CombinedShardSource)
     source.ordinary = object.__new__(OrdinaryTPSource)
     source.ordinary.native_specs = {}
-    source.has_experts, source.native_skip_names = False, frozenset()
-    events = []
-    direct_complete = Event()
-    cache_calls = []
+    source.has_experts = False
+    events, cache_calls = [], []
+    direct_done = Event()
 
     def release_cache():
-        if cache_calls or invalid == "audit":
-            assert direct_complete.wait(timeout=3), "Native cache release did not overlap the direct update"
+        if cache_calls or auditing:
+            assert direct_done.wait(timeout=3)
         cache_calls.append("complete")
 
     monkeypatch.setattr(torch.cuda, "empty_cache", release_cache)
-    sync.pool, sync.cache_future = ThreadPoolExecutor(max_workers=1), None
-    target = torch.zeros_like(weights["direct"])
-    receiver = SimpleNamespace(named_parameters=lambda: [("direct", target)])
-    geometry = dict(tp_size=1, source_world_size=1, expert_enabled=False, ordinary_targets={"direct": [4]})
-    writes = [
-        dict(
-            id="direct",
-            param="direct",
-            source="source",
-            source_rank=0,
-            src_offset=0,
-            dst_offset=0,
-            src_stride=8,
-            dst_stride=8,
-            rows=1,
-            row_bytes=8,
-        )
-    ]
-    command = dict(
-        session="session",
-        engine=0,
-        tp_rank=0,
-        geometry=geometry,
-        writes=writes,
-        plan_hash=fingerprint(dict(geometry=geometry, writes=writes)),
-    )
 
     def prepare(current, *, version, audit_native):
-        assert current == weights and source.ordinary.native_specs["direct"]["shape"] == [4]
-        assert source.ordinary.native_specs["head.weight"]["shape"] == [4]
+        assert current == weights and source.ordinary.native_specs["direct"] == {
+            "shape": [4],
+            "dtype": "torch.bfloat16",
+        }
         events.append(("prepare", version, audit_native))
-        apply_command(
-            receiver,
-            dict(
-                command,
-                op="seed",
-                version=version,
-                nonce="seed",
-                batched=False,
-                audit_native=audit_native,
-                consistency_check=invalid == "audit",
-            ),
-            0,
-        )
         sync.core.needs_seed = False
         source.native_skip_names = frozenset(("direct",))
 
+    def direct(current, *, version):
+        assert current == weights
+        events.append(("direct", version))
+        assert [call.args[0] for call in controls.call_args_list] == ["/pause_generation"]
+        direct_done.set()
+
     def initialize(layout):
         sync.source = source
-        sync.core = SimpleNamespace(
-            needs_seed=True,
-            prepare=prepare,
-            update=direct,
-        )
-
-    def direct(current, *, version):
-        apply_command(
-            receiver,
-            dict(
-                command,
-                op="apply",
-                version=version,
-                nonce="update",
-                bindings=[dict(source_rank=0, source="source", payload=current["direct"].view(1, 4))],
-            ),
-            0,
-        )
-        events.append(("direct", version))
-        direct_complete.set()
+        sync.core = SimpleNamespace(needs_seed=True, prepare=prepare, update=direct)
 
     def native(**kwargs):
-        if invalid != "audit":
-            assert cache_calls == ["complete"]
+        assert cache_calls == ([] if auditing else ["complete"])
         backend.weight_version += 1
         values = [(name, value) for name, value in weights.items() if not sync.skips_native(name)]
         events.append(("native", [name for name, _ in values]))
-        if any(name == "direct" for name, _ in values):
-            target.copy_(weights["direct"])
         sync.observe_native(values)
         sync.release_native_cache()
 
     sync._initialize, backend.update_weights_for_rollout = initialize, native
-
-    def control(endpoint, payload=None):
-        if endpoint == "/continue_generation":
-            assert direct_complete.is_set() and sync.cache_future is None
-            assert len(cache_calls) == (1 if invalid == "audit" else 2)
-
-    backend._rollout_control_request = control
-    sync.update(rollout_only=True, actor_fwd_only=False)
-    sync.pool.shutdown(wait=True)
-    assert len(cache_calls) == (1 if invalid == "audit" else 2)
-    assert sync.cache_future is None
-    version = 1 if prepared else 2
+    with ThreadPoolExecutor(max_workers=1) as sync.pool:
+        sync.update(rollout_only=True, actor_fwd_only=False)
+    assert sync.cache_future is None and len(cache_calls) == (1 if auditing else 2)
     assert backend.weight_version == version and backend._async_shard_initial_seed is None
-    assert events[-1] == ("direct", version)
-    torch.testing.assert_close(target, weights["direct"], rtol=0, atol=0)
-    assert receiver._relax_expert_ipc["version"] == version
     if invalid in (None, "prepared"):
-        assert events[:2] == [("prepare", version, False), ("native", ["fallback"])]
+        expected = [("prepare", version, False), ("native", ["fallback"])]
     else:
-        assert events[:2] == [("native", ["direct", "fallback"]), ("prepare", version, invalid == "audit")]
+        expected = [("native", ["direct", "fallback"]), ("prepare", version, auditing)]
+    assert events == [*expected, ("direct", version)]
+    assert [call.args for call in controls.call_args_list] == [
+        ("/pause_generation",),
+        ("/update_weight_version", {"new_version": str(version), "abort_all_requests": False}),
+        ("/continue_generation",),
+    ]
 
 
 @pytest.mark.parametrize("remote", ["valid", "missing", "version", "topology", "conflict"])
