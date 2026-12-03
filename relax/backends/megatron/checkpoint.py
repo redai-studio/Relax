@@ -621,8 +621,10 @@ def _checkpoint_hybrid_pattern(model) -> str | None:
     return None
 
 
-def _infer_unmarked_qwen_hybrid_pattern(common: dict, directory: Path, runtime_pattern: str) -> str | None:
-    """Recognize split Qwen3.5 decoder keys in pre-fix Hybrid checkpoints."""
+def _probe_unmarked_qwen_checkpoint_layout(
+    common: dict, directory: Path, runtime_pattern: str
+) -> tuple[str | None, bool]:
+    """Identify unmarked split and fused Qwen3.5 checkpoint layouts."""
     from megatron.core.dist_checkpointing import load_tensors_metadata
 
     saved_args = common.get("args")
@@ -631,20 +633,42 @@ def _infer_unmarked_qwen_hybrid_pattern(common: dict, directory: Path, runtime_p
         or _metadata_value(saved_args, "hybrid_layer_pattern")
         or _metadata_value(saved_args, "hybrid_override_pattern")
     ):
-        return None
+        return None, False
 
     main_pattern = runtime_pattern.partition("/")[0].replace("|", "")
-    if "G" not in main_pattern or not re.fullmatch(r"(?:[G*][-E])+", main_pattern):
-        return None
-    if _metadata_value(saved_args, "num_layers") != len(main_pattern) // 2:
-        return None
+    if not re.fullmatch(r"(?:[G*][-E])+", main_pattern):
+        return None, False
+    block_count = len(main_pattern) // 2
+    if _metadata_value(saved_args, "num_layers") != block_count:
+        return None, False
 
-    # The last split FFN owns a physical position beyond the saved HF block
-    # count. A legacy GPT checkpoint using that same count has no such layer.
-    tail = f"decoder.layers.{len(main_pattern) - 1}.mlp."
-    if any(key.startswith((tail, f"language_model.{tail}")) for key in load_tensors_metadata(directory)):
-        return runtime_pattern
-    return None
+    role_pattern = re.compile(r"^((?:language_model\.)?decoder\.layers\.)(\d+)\.(mlp|self_attention)\.")
+    roles_by_prefix = {}
+    for key in load_tensors_metadata(directory):
+        if match := role_pattern.match(key):
+            prefix, layer, role = match.groups()
+            # Some mixer specs serialize a standalone norm under the fused
+            # FC1 norm key, even though the mixer owns no FFN weights.
+            if role == "mlp" and key[match.end() :].startswith("linear_fc1.layer_norm_"):
+                continue
+            roles_by_prefix.setdefault(prefix, {}).setdefault(int(layer), set()).add(role)
+    if not roles_by_prefix:
+        return None, False
+    if len(roles_by_prefix) > 1:
+        raise RuntimeError("This torch_dist checkpoint has ambiguous numbered decoder namespaces.")
+    layers = next(iter(roles_by_prefix.values()))
+    fused_roles = {"mlp", "self_attention"}
+    if any(layer_roles == fused_roles for layer_roles in layers.values()):
+        if layers.keys() == set(range(block_count)) and all(
+            layer_roles == fused_roles for layer_roles in layers.values()
+        ):
+            return None, True
+        raise RuntimeError("This torch_dist checkpoint has a mixed or incomplete numbered decoder layout.")
+
+    # A split Hybrid FFN occupies a physical position beyond the HF block count.
+    if "mlp" in layers.get(len(main_pattern) - 1, ()):
+        return runtime_pattern, False
+    return None, False
 
 
 def _validate_rank_local_qwen_hybrid_state(state_dict: dict, model, runtime_pattern: str | None) -> None:
@@ -863,6 +887,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                         raise ValueError(f"This DCP requires {requirement}.")
             common = _load_checkpoint_metadata(args, ddp_model, Path(iter_dir))
             recovered_pattern = None
+            legacy_qwen_fused_layout = False
             if (Path(iter_dir) / ".metadata").is_file():
                 common = validate_native_checkpoint(
                     iter_dir,
@@ -876,12 +901,49 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     common_state=common or None,
                 )
                 if runtime_pattern is not None and (Path(iter_dir) / "metadata.json").is_file():
-                    recovered_pattern = _infer_unmarked_qwen_hybrid_pattern(common, Path(iter_dir), runtime_pattern)
-            return _metadata_value(common.get("args"), _LORA_CHECKPOINT_METADATA_ATTR), recovered_pattern
+                    recovered_pattern, legacy_qwen_fused_layout = _probe_unmarked_qwen_checkpoint_layout(
+                        common, Path(iter_dir), runtime_pattern
+                    )
+                    if legacy_qwen_fused_layout:
+                        from megatron.core import dist_checkpointing
+                        from megatron.core.models.hybrid.hybrid_layer_allocation import parse_hybrid_pattern
 
-        lora_metadata, recovered_pattern = _collective_checkpoint_probe(probe_metadata)
+                        metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=common) or {}
+                        optimizer_layout = metadata.get("distrib_optim_sharding_type")
+                        saved_args = common.get("args")
+                        if parse_hybrid_pattern(runtime_pattern).mtp_num_depths or _metadata_value(
+                            saved_args, "mtp_num_layers"
+                        ):
+                            raise RuntimeError(
+                                "Legacy fused Qwen3.5 torch_dist migration does not support MTP state. "
+                                "Continue with the original runtime to retain optimizer and scheduler state."
+                            )
+                        if _metadata_value(saved_args, _LORA_CHECKPOINT_METADATA_ATTR):
+                            raise RuntimeError(
+                                "Legacy fused Qwen3.5 torch_dist migration does not support adapter-only state. "
+                                "Continue with the original runtime to retain optimizer and scheduler state."
+                            )
+                        if "checkpoint_qwen35_fused_layout" not in native_parameters:
+                            raise RuntimeError(
+                                "This Megatron runtime does not support legacy Qwen3.5 torch_dist migration."
+                            )
+                        if load_optimizer and optimizer_layout != "fully_reshardable":
+                            raise RuntimeError(
+                                "This legacy fused Qwen3.5 torch_dist checkpoint does not have model-space optimizer state "
+                                f"({optimizer_layout!r}). Resume it with the original runtime and re-save to a new "
+                                "checkpoint directory with --dist-ckpt-optim-fully-reshardable before upgrading."
+                            )
+            return (
+                _metadata_value(common.get("args"), _LORA_CHECKPOINT_METADATA_ATTR),
+                recovered_pattern,
+                legacy_qwen_fused_layout,
+            )
+
+        lora_metadata, recovered_pattern, legacy_qwen_fused_layout = _collective_checkpoint_probe(probe_metadata)
         if recovered_pattern is not None:
             resume_kwargs["checkpoint_hybrid_pattern"] = recovered_pattern
+        if legacy_qwen_fused_layout:
+            resume_kwargs["checkpoint_qwen35_fused_layout"] = True
         try:
             if lora_metadata is None:
                 step_context = (
