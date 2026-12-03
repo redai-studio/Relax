@@ -495,6 +495,7 @@ def _complete_epoch(model: torch.nn.Module, command: dict, group) -> None:
     commit_native_weight_lease(model, epoch["identity"], group)
     model._relax_native_weight_guard.colocate_owner = None
     state.pop("epoch")
+    state.pop("audit_native", None)
     state.pop("native_reference", None)
     state.update(version=command["version"], nonce=command["nonce"], failed=False, seed_pending=False)
 
