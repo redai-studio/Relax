@@ -31,16 +31,6 @@ _HAS_MATH_VERIFY = False
 try:
     import ray
 
-    if not ray.is_initialized():
-        try:
-            ray.init(num_cpus=8, ignore_reinit_error=True)
-        except ValueError as e:
-            if "When connecting to an existing cluster" in str(e):
-                # Already connected to an existing cluster
-                ray.init(ignore_reinit_error=True)
-            else:
-                raise
-
     from relax.engine.rewards import (
         RewardExecutor,
         RewardWorker,
@@ -83,6 +73,10 @@ def _make_args(**overrides) -> SimpleNamespace:
         "reward_num_workers": 4,
         "rm_url": None,
         "reward_key": None,
+        "rm_type_infer": False,
+        "rm_type_fallback": None,
+        "disable_eval_async_judge": False,
+        "defer_reward_to_post_process": False,
     }
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
@@ -213,6 +207,7 @@ requires_full_pipeline = pytest.mark.skipif(
 
 
 @requires_full_pipeline
+@pytest.mark.usefixtures("reward_ray_cluster")
 class TestRewardWorkerDirect:
     """Test RewardWorker.compute() dispatched via Ray actor."""
 
@@ -274,6 +269,7 @@ def _kill_executor_workers():
 
 
 @requires_full_pipeline
+@pytest.mark.usefixtures("reward_ray_cluster")
 class TestRewardExecutorSingleSample:
     """Test RewardExecutor.execute() with single samples (the async_rm
     path)."""
@@ -320,15 +316,9 @@ class TestRewardExecutorSingleSample:
         result = await async_rm(args, sample)
         assert result == 1.0
 
-    @pytest.mark.asyncio
-    async def test_execute_unknown_rm_type_raises(self):
-        args = _make_args(rm_type="totally_unknown_type")
-        sample = _make_sample(response="foo", label="bar")
-        with pytest.raises(NotImplementedError, match="totally_unknown_type"):
-            await async_rm(args, sample)
-
 
 @requires_full_pipeline
+@pytest.mark.usefixtures("reward_ray_cluster")
 class TestBatchedAsyncRM:
     """Test batched_async_rm() — the main batched entry point."""
 
@@ -372,6 +362,7 @@ class TestBatchedAsyncRM:
 
 
 @requires_full_pipeline
+@pytest.mark.usefixtures("reward_ray_cluster")
 class TestHighConcurrency:
     """Validate reward computation correctness and stability under high
     concurrency.

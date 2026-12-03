@@ -16,6 +16,15 @@ import torch
 from relax.models.frozen_conditions import FrozenConditionCache, image_condition_key
 
 
+def __getattr__(name: str) -> Any:
+    # Preserve the RL import path without loading optional RL dependencies for SFT.
+    if name == "SenseNovaU1ImageEditAdapter":
+        from .rl_adapter import SenseNovaU1ImageEditAdapter
+
+        return SenseNovaU1ImageEditAdapter
+    raise AttributeError(name)
+
+
 LORA_TARGETS = (
     "q_proj_mot_gen",
     "k_proj_mot_gen",

@@ -35,7 +35,8 @@ def test_gather_preserves_gdn_glu_and_replicated_layouts(tp, wrapped, async_mode
         ]
         param = shards[0].clone()
         param.tensor_model_parallel = True
-        param.partition_dim = 0
+        # Ascend can report non-row metadata for a GDN weight when TP=1.
+        param.partition_dim = -1 if tp == 1 and "self_attention" in name else 0
         param.partition_stride = 2 if "linear_fc1" in name else 1
         full_name = name.replace(".weight", ".to_wrap.weight") if wrapped else name
         inputs.append((SimpleNamespace(name=full_name), param))
@@ -89,6 +90,26 @@ def test_gather_preserves_gdn_glu_and_replicated_layouts(tp, wrapped, async_mode
         for actual, target in zip(result, expected, strict=True)
     )
     assert result[-1].data_ptr() == replicated.data_ptr()
+
+
+@pytest.mark.parametrize("strided", [False, True])
+def test_tp1_gather_returns_contiguous_local_weight(monkeypatch, strided):
+    from relax.backends.megatron.weight_update import common
+
+    source = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3).requires_grad_()
+    if strided:
+        source = source.T
+    source.tensor_model_parallel = True
+    source.partition_dim = 0
+    source.partition_stride = 1
+    monkeypatch.setattr(common.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(common.mpu, "get_tensor_model_parallel_group", lambda: "tp")
+    name = "embedding.word_embeddings.weight"
+    single = common.all_gather_param(None, name, source)
+    (batched,) = common.all_gather_params_async([(SimpleNamespace(name=name), source)])
+    for output in (single, batched):
+        assert torch.equal(output, source) and output.is_contiguous() and not output.requires_grad
+        assert (output.data_ptr() == source.data_ptr()) == (not strided)
 
 
 @pytest.mark.parametrize("kind", ["replicated", "duplicated", "buffer"])

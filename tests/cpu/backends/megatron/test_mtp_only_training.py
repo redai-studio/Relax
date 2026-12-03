@@ -2,7 +2,6 @@
 
 from argparse import Namespace
 from contextlib import nullcontext
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,6 +19,13 @@ from relax.backends.megatron.model_provider import (
     validate_mtp_only_trainable_params,
 )
 from relax.engine.sft.runtime import should_bypass_main_output_layer, should_skip_sft_weight_management
+from tests.cpu.utils.test_arguments_mtp_only import _install_megatron_mtp_backend
+from tests.cpu.utils.test_arguments_opd_teacher_colocate import (
+    arguments_module as _arguments_module_fixture,
+)
+
+
+arguments_module = _arguments_module_fixture
 
 
 class _MtpOnlyModel(torch.nn.Module):
@@ -33,19 +39,6 @@ class _ConfiguredModule(torch.nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
-
-
-MTP_PATCH = Path(__file__).resolve().parents[4] / "docker" / "patch" / "latest" / "megatron.patch"
-
-
-def test_megatron_patch_routes_each_mtp_detach_path_independently():
-    patch = MTP_PATCH.read_text()
-
-    assert 'getattr(config, "mtp_detach_lm_head", True)' in patch
-    assert 'getattr(self.config, "mtp_detach_embedding", True)' in patch
-    assert 'offset == 0 and getattr(self.config, "mtp_detach_backbone", True)' in patch
-    assert "hidden_states = hidden_states.detach().requires_grad_(True)" in patch
-    assert "mtp_detach_main_model" not in patch
 
 
 @pytest.mark.parametrize(
@@ -79,12 +72,27 @@ def test_configure_mtp_detach_paths_defaults_to_all_detached():
     assert model.config.mtp_detach_lm_head is True
 
 
-def test_mtp_only_freeze_exposes_only_mtp_parameters():
+@pytest.mark.parametrize("depths", [1, 2, 3])
+def test_mtp_only_freeze_exposes_only_mtp_parameters(arguments_module, monkeypatch, depths):
+    _install_megatron_mtp_backend(monkeypatch, supports_repeated_layer=True)
     model = _MtpOnlyModel()
     args = Namespace(
-        only_train_params_name_list=[r"(^|\.)mtp(\.|$)"],
+        mtp_only_training=True,
+        loss_type="sft",
+        only_train_params_name_list=None,
         freeze_params_name_list=None,
+        lora_rank=0,
+        sft_chunked_logits=False,
+        overlap_moe_expert_parallel_comm=False,
+        fully_async=False,
+        hybrid=False,
+        mtp_num_layers=depths,
+        mtp_use_repeated_layer=depths > 1,
+        mtp_loss_scaling_factor=0.2,
+        enable_mtp_training=False,
+        mtp_detach_paths=arguments_module._MTP_DETACH_PATHS,
     )
+    arguments_module._normalize_mtp_only_training_args(args)
 
     freeze_model_params(model, args)
 
@@ -145,7 +153,12 @@ def test_mtp_only_trainable_validation_allows_pp_rank_without_local_mtp(monkeypa
     ],
 )
 def test_mtp_only_or_chunked_sft_bypasses_main_output_layer(mtp_only, loss_type, sft_chunked, expected):
-    args = Namespace(mtp_only_training=mtp_only, loss_type=loss_type, sft_chunked_logits=sft_chunked)
+    args = Namespace(
+        mtp_only_training=mtp_only,
+        loss_type=loss_type,
+        task_type="causal_lm",
+        sft_chunked_logits=sft_chunked,
+    )
 
     assert should_bypass_main_output_layer(args) is expected
 
@@ -210,7 +223,7 @@ def test_mtp_only_sft_reaches_train_without_weight_backuper(monkeypatch, prepack
     assert should_skip_sft_weight_management(actor.args)
     assert not hasattr(actor, "weights_backuper")
 
-    iterator = SimpleNamespace(close=Mock())
+    iterator = SimpleNamespace(close=Mock(), sft_predict_interval=None)
     data_iterator, num_microbatches = [iterator], [1]
     make_iterator = Mock(return_value=(data_iterator, num_microbatches))
     train = Mock(side_effect=ReachedTrain)

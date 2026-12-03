@@ -38,6 +38,9 @@ def gdn_component_sizes(config, tp_size: int, name: str) -> tuple[int, ...] | No
 
 def _restore_tp_weight(name, partitions, partition_dim, split_sizes=None):
     if split_sizes is not None:
+        # At TP=1 the gathered tensor already has every GDN component in order.
+        if len(partitions) == 1:
+            return partitions[0].contiguous()
         assert partition_dim == 0, "GDN components must be sharded along rows"
         components = [part.split(split_sizes, dim=0) for part in partitions]
         return torch.cat([parts[index] for index in range(len(split_sizes)) for parts in components], dim=0)
@@ -53,6 +56,7 @@ def _restore_tp_weight(name, partitions, partition_dim, split_sizes=None):
 
 def _gather_tp_weights(named_params, *, split_sizes, async_op):
     tasks, handles = [], []
+    gather_inputs = []
     for name, param in named_params:
         name = name.replace(".to_wrap.", ".")
         if "expert_bias" in name:
@@ -71,12 +75,26 @@ def _gather_tp_weights(named_params, *, split_sizes, async_op):
         else:
             size, group = mpu.get_tensor_model_parallel_world_size(), mpu.get_tensor_model_parallel_group()
         if "linear_fc1" not in name:
-            assert getattr(param, "partition_stride", 1) == 1, f"Unsupported partition stride for {name}"
-        partitions = [torch.empty_like(param.data) for _ in range(size)]
-        handle = dist.all_gather(partitions, param.data, group=group, async_op=async_op)
+            assert param.partition_stride == 1, f"Unsupported partition stride for {name}"
+        partition_dim = param.partition_dim
+        plain_layout = name not in split_sizes and "linear_fc1.weight" not in name and "linear_fc2.weight" not in name
+        if size == 1 and plain_layout:
+            tasks.append((name, param.detach().contiguous(), None, None))
+            continue
+        if partition_dim == 0 and param.partition_stride == 1 and plain_layout:
+            # A row-concatenated result is also the native all-gather layout.
+            # Avoid keeping a second, full-sized list of partitions for torch.cat.
+            source = param.detach().contiguous()
+            output = source.new_empty((source.size(0) * size, *source.shape[1:]))
+            handle = dist.all_gather_into_tensor(output, source, group=group, async_op=async_op)
+            gather_inputs.append(source)
+            tasks.append((name, output, None, None))
+        else:
+            partitions = [torch.empty_like(param.data) for _ in range(size)]
+            handle = dist.all_gather(partitions, param.data, group=group, async_op=async_op)
+            tasks.append((name, None, partitions, partition_dim))
         if handle is not None:
             handles.append(handle)
-        tasks.append((name, None, partitions, param.partition_dim))
     # All async collectives launch before any wait. Results remain in input order.
     for handle in handles:
         handle.wait()
