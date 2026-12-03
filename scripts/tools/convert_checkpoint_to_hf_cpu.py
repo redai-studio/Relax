@@ -29,7 +29,6 @@ import os
 import re
 import resource
 import shutil
-import stat
 import struct
 import sys
 import tempfile
@@ -49,13 +48,18 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from relax.utils.logging_utils import get_logger
-from scripts.tools import load_model_assets
-from scripts.tools.convert_checkpoint_mapping import Conversion, TensorSlice, build_conversions, model_key
+from relax.utils.model_assets import iter_model_assets
+from scripts.tools.convert_checkpoint_mapping import (
+    Conversion,
+    TensorSlice,
+    build_conversions,
+    get_checkpoint_exporter,
+    model_key,
+)
 from scripts.tools.convert_checkpoint_reader import READ_BLOCK_BYTES, prepare_range_reads, read_tensor_range
 
 
 logger = get_logger(__name__)
-v41_assets = load_model_assets("deepseekv41")
 
 
 def _needs_owned_copy(tensor: Any) -> bool:
@@ -478,7 +482,7 @@ def _fallback_group(key: str) -> str | None:
     return None
 
 
-def _copy_assets(source: Path, output: Path, native_vision: bool = False) -> None:
+def _copy_assets(source: Path, output: Path) -> None:
     names = {
         "config.json",
         "generation_config.json",
@@ -494,11 +498,6 @@ def _copy_assets(source: Path, output: Path, native_vision: bool = False) -> Non
         "video_preprocessor_config.json",
         "chat_template.json",
     }
-    if native_vision:
-        for asset in v41_assets.NATIVE_VISION_FILES:
-            (output / asset).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source / asset, output / asset)
-        names.update(path.name for path in source.glob("LICENSE*"))
     for item in source.iterdir():
         if item.is_file() and (item.name in names or item.suffix in (".model", ".tiktoken", ".jinja", ".py")):
             shutil.copyfile(item, output / item.name)
@@ -536,12 +535,9 @@ def export_checkpoint(
     config = json.loads((model / "config.json").read_text())
     if config.get("quantization_config") or config.get("text_config", {}).get("quantization_config"):
         raise ValueError("Quantized source models are not supported")
-    v41 = config.get("model_type") in ("deepseek_v41", "deepseek_v41_text")
-    native_vision = v41 and bool(config.get("vision_config"))
-    if native_vision:
-        v41_assets.check_frozen_base(checkpoint, model)
-    elif (checkpoint / v41_assets.FROZEN_BASE_RECORD).is_file():
-        raise ValueError("This DCP requires the original composite DeepSeek V4.1 BF16 base.")
+    model_exporter = get_checkpoint_exporter(config, checkpoint)
+    if model_exporter is not None:
+        model_exporter.validate_export_base(checkpoint, model, config)
     fingerprint = hashlib.sha256((checkpoint / ".metadata").read_bytes()).hexdigest()
     reader = make_reader(checkpoint, read_workers)
     metadata = reader.read_metadata()
@@ -614,24 +610,10 @@ def export_checkpoint(
                 dtype_changes[name] = {"base": schema[name]["dtype"], "export": dtype}
             expected_schema[name] = {"shape": list(tensor.shape), "dtype": dtype}
     missing = sorted(schema.keys() - expected.keys())
-    if v41:
-        # Only the non-persistent, explicitly frozen model assets may come from the base.
-        groups = {}
-        for layer in config.get("text_config", config).get("engram_layer_ids", ()):
-            for field, allowed in (("weight", ("F8_E4M3", "U8")), ("scale", ("F8_E8M0", "U8"))):
-                name = f"layers.{layer}.engram.embed.{field}"
-                if schema.get(name, {}).get("dtype") not in allowed:
-                    raise ValueError(f"Missing or invalid frozen V4.1 Engram tensor: {name}")
-                groups[name] = "engram"
-        if native_vision:
-            for name, shape in v41_assets.vision_tensor_shapes(config).items():
-                if name not in schema:
-                    raise ValueError(f"Missing native vision tensor: {name}")
-                v41_assets.validate_vision_entry(name, schema[name], shape)
-                groups[name] = "vision"
-        forbidden = [key for key in missing if groups.get(key) not in allow_base_fallback]
-    else:
-        forbidden = [key for key in missing if _fallback_group(key) not in allow_base_fallback]
+    fallback_group = _fallback_group
+    if model_exporter is not None:
+        fallback_group = model_exporter.frozen_tensor_groups(config, schema).get
+    forbidden = [key for key in missing if fallback_group(key) not in allow_base_fallback]
     if forbidden:
         raise ValueError(
             f"Missing {len(forbidden)} HF tensors; base fallback is disabled for these keys: {forbidden[:5]}"
@@ -679,12 +661,8 @@ def export_checkpoint(
         "metadata_sha256": fingerprint,
         "dtype_changes": dtype_changes,
     }
-    if v41:
-        report["base_sha256"] = {
-            name: hashlib.sha256((model / name).read_bytes()).hexdigest()
-            for name in ("config.json", "model.safetensors.index.json", "conversion.json")
-            if (model / name).is_file()
-        }
+    if model_exporter is not None:
+        report.update(model_exporter.export_metadata(model))
     if reservation > memory_budget:
         raise ValueError(
             f"Planned buffers need {reservation / 1024**3:.1f} GiB, above budget {memory_budget / 1024**3:.1f} GiB; increase --memory-budget-gb. This excludes Python and OS overhead."
@@ -761,8 +739,10 @@ def export_checkpoint(
         timing["append_frozen"] = time.monotonic() - phase_started
         timing["frozen_read"] = writer.copy_read_seconds
         phase_started = time.monotonic()
-        _copy_assets(model, staging, native_vision)
+        _copy_assets(model, staging)
         writer.finish()
+        if model_exporter is not None:
+            model_exporter.finalize_export(config, model, staging, set(writer.weight_map.values()))
         _, actual = read_hf_schema(staging)
         if actual != expected_schema:
             raise ValueError("Final HF schema verification failed")
@@ -780,13 +760,6 @@ def export_checkpoint(
             distributed_initialized=torch.distributed.is_initialized(),
         )
         (staging / "conversion-result.json").write_text(json.dumps(report, indent=2) + "\n")
-        if native_vision:
-            # Safetensors uses private temporary files. Publish all trained/frozen
-            # shards with the same umask-derived permissions as the HF metadata.
-            file_mode = stat.S_IMODE((staging / "model.safetensors.index.json").stat().st_mode)
-            for filename in set(writer.weight_map.values()):
-                (staging / filename).chmod(file_mode)
-            staging.chmod(stat.S_IMODE((staging / "inference").stat().st_mode))
         if output.exists():
             raise FileExistsError(output)
         staging.rename(output)
@@ -825,9 +798,12 @@ def main() -> None:
         default=2,
         help="Target input batch size in GiB, capped by the memory budget",
     )
+    fallback_groups = ["vision", "ple", "mtp"]
+    for assets in iter_model_assets():
+        fallback_groups.extend(getattr(assets, "CHECKPOINT_FALLBACK_GROUPS", ()))
     parser.add_argument(
         "--allow-base-fallback",
-        choices=("vision", "ple", "mtp", "engram"),
+        choices=fallback_groups,
         action="append",
         default=[],
         help="Explicitly copy missing tensors in this group from the exact training base",

@@ -20,6 +20,7 @@ import torch
 from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerBase, ProcessorMixin
 
 from relax.utils.logging_utils import get_logger
+from relax.utils.model_assets import get_model_assets
 
 
 logger = get_logger(__name__)
@@ -121,16 +122,13 @@ def shutdown_encode_executor() -> None:
 DEFAULT_PATCH_SIZE = 14
 
 
-_MODEL_DATA_ADAPTERS = dict.fromkeys(("deepseek_v41", "deepseek_v41_text"), "relax.models.deepseekv41.sft")
-
-
 def _model_data_adapter(name_or_path: str) -> tuple[ModuleType | None, dict]:
     config_path = os.path.join(name_or_path, "config.json")
     if not os.path.isfile(config_path):
         return None, {}
     with open(config_path) as config_file:
         config = json.load(config_file)
-    module = _MODEL_DATA_ADAPTERS.get(config.get("model_type"))
+    module = getattr(get_model_assets(config.get("model_type")), "DATA_ADAPTER_MODULE", None)
     return (import_module(module) if module else None), config
 
 

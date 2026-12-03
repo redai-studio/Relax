@@ -306,6 +306,10 @@ def test_frozen_vision_sft_checkpoint_roundtrip(converter: ModuleType, tmp_path:
         export_checkpoint(
             dcp_dir, wrong_base, tmp_path / "wrong", dry_run=True, allow_base_fallback=("vision", "engram")
         )
+    for model_type in ("deepseek_v41_text", "qwen3_5_moe"):
+        (wrong_base / "config.json").write_text(json.dumps({"model_type": model_type}))
+        with pytest.raises(ValueError, match="requires the original composite"):
+            export_checkpoint(dcp_dir, wrong_base, tmp_path / "wrong", dry_run=True)
 
     del state["decoder.layers.0.v41_engram.linear_wkv.weight"]
     incomplete = tmp_path / "incomplete"

@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Any
 
 
+MODEL_TYPES = ("deepseek_v41", "deepseek_v41_text")
+DATA_ADAPTER_MODULE = "relax.models.deepseekv41.sft"
+CHECKPOINT_EXPORTER = ("deepseekv41", "checkpoint_export")
+CHECKPOINT_FALLBACK_GROUPS = ("engram",)
 NATIVE_VISION_FILES = ("encoding/encoding.py", "inference/image_processor.py", "inference/vision.py")
 
 
