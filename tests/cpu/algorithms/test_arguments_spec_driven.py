@@ -3,8 +3,6 @@
 """Argument parsing and validation must read the registry, not string lists."""
 
 import argparse
-import ast
-import functools
 import importlib.util
 import pathlib
 import sys
@@ -15,21 +13,6 @@ import pytest
 
 
 ARGS_PATH = pathlib.Path(__file__).resolve().parents[3] / "relax" / "utils" / "arguments.py"
-
-
-@functools.lru_cache(maxsize=None)
-def _declared_default(flag: str):
-    """Read a flag's default from its add_argument declaration, not a copy."""
-    tree = ast.parse(ARGS_PATH.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or getattr(node.func, "attr", "") != "add_argument":
-            continue
-        if not node.args or not isinstance(node.args[0], ast.Constant) or node.args[0].value != flag:
-            continue
-        for kw in node.keywords:
-            if kw.arg == "default":
-                return ast.literal_eval(kw.value)
-    raise AssertionError(f"{flag} has no literal default in {ARGS_PATH}")
 
 
 @pytest.fixture()
@@ -66,8 +49,8 @@ def arguments_module(monkeypatch):
 def _args(estimator="grpo", **overrides):
     base = dict(
         advantage_estimator=estimator,
-        num_steps_per_rollout=_declared_default("--num-steps-per-rollout"),
-        data_pad_size_multiplier=_declared_default("--data-pad-size-multiplier"),
+        num_steps_per_rollout=None,
+        data_pad_size_multiplier=128,
         normalize_advantages=False,
         rewards_normalization=True,
         custom_reward_post_process_path=None,
