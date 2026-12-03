@@ -244,7 +244,7 @@ def get_score_centering_batch(
         vocab_size,
         args.rollout_temperature,
         with_entropy,
-        with_entropy and getattr(args, "entropy_coef", 0.0) != 0,
+        with_entropy and args.entropy_coef != 0,
         k,
     )
 

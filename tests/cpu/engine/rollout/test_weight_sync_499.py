@@ -29,6 +29,7 @@ async def test_routing_replay_abort_does_not_cache_logprob_placeholder(monkeypat
         sglang_router_port=80,
         use_rollout_routing_replay=True,
         use_rollout_indexer_replay=False,
+        prefill_num_servers=None,
         lora_rank=0,
         lora_adapter_mode=False,
         sglang_router_policy="round_robin",
@@ -95,6 +96,7 @@ async def test_reference_abort_preserves_prefix_and_releases_response(monkeypatc
         sglang_router_port=80,
         use_rollout_routing_replay=True,
         use_rollout_indexer_replay=False,
+        prefill_num_servers=None,
         lora_rank=0,
         lora_adapter_mode=False,
         sglang_router_policy="round_robin",
@@ -185,6 +187,7 @@ async def test_eval_delegate_skips_reference_capture_and_keeps_sglang_499_visibl
         sglang_router_port=80,
         use_rollout_routing_replay=True,
         use_rollout_indexer_replay=False,
+        prefill_num_servers=None,
         lora_rank=0,
         sglang_router_policy="round_robin",
         custom_generate_function_path="custom",
@@ -237,7 +240,7 @@ async def test_standard_post_keeps_unrelated_499_visible(monkeypatch):
 
 
 def _router_args(**overrides):
-    values = {"fully_async": True, "router_cb_timeout_duration_secs": -1.99}
+    values = {"fully_async": True, "router_cb_timeout_duration_secs": -1.99, "prefill_num_servers": None}
     values.update(overrides)
     return SimpleNamespace(**values)
 
