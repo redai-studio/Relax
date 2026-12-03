@@ -20,12 +20,14 @@ def _check_topology(rank, url):
         BucketingPolicy,
         ParamAndGradBuffer,
         _get_parameter_groups,
+        make_fsdp_dtensor,
     )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import FSDPDistributedIndex
     from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
     from megatron.core.optimizer.optimizer import ChainedOptimizer
     from megatron.core.process_groups_config import ProcessGroupCollection
     from torch.distributed.device_mesh import DeviceMesh
-    from torch.distributed.tensor import DTensor, Replicate, Shard
+    from torch.distributed.tensor import DTensor, Shard
 
     dist.init_process_group("gloo", init_method=url, rank=rank, world_size=4, timeout=timedelta(seconds=90))
     try:
@@ -125,28 +127,46 @@ def _check_topology(rank, url):
                 model = torch.nn.Module()
                 model.block = torch.nn.Module()
                 model.block.experts = torch.nn.Module()
+                dense_ranks = {
+                    "tp4_ep2_etp1": [[0, 1, 2, 3]],
+                    "tp1_ep4_etp1": [[0], [1], [2], [3]],
+                    "tp2_ep2_etp2": [[0, 1], [2, 3]],
+                    "tp1_ep1_etp2": [[0], [1], [2], [3]],
+                }[layout]
+                expert_ranks = {
+                    "tp4_ep2_etp1": [[rank % 2], [rank % 2 + 2]],
+                    "tp1_ep4_etp1": [[rank]],
+                    "tp2_ep2_etp2": [[rank // 2 * 2, rank // 2 * 2 + 1]],
+                    "tp1_ep1_etp2": [[0, 1], [2, 3]],
+                }[layout]
+                dense_mesh = DeviceMesh.from_group(
+                    [pg.dp_cp, pg.tp], "cpu", mesh=torch.tensor(dense_ranks), mesh_dim_names=("dp", "tp")
+                )
+                expert_mesh = DeviceMesh.from_group(
+                    [pg.expt_dp, pg.expt_tp], "cpu", mesh=torch.tensor(expert_ranks), mesh_dim_names=("dp", "tp")
+                )
+                index = FSDPDistributedIndex(dense_mesh, dp_shard_dim="dp", tp_dim="tp", expt_device_mesh=expert_mesh)
                 originals = {}
                 for name in values:
-                    p = torch.nn.Parameter(torch.zeros(2))
+                    dp_size = dist.get_world_size(pg.expt_dp if name.startswith("expert") else pg.dp_cp)
+                    p = torch.nn.Parameter(torch.zeros(2 if strategy == "no_shard" else 2 * dp_size))
                     p.allreduce = name.startswith("dense") or layout == "tp1_ep1_etp2"
                     p.tensor_model_parallel = name == "dense_shard" or (
                         name == "expert_weight" and layout in ("tp2_ep2_etp2", "tp1_ep1_etp2")
                     )
+                    p.partition_dim = 0 if p.tensor_model_parallel else -1
                     p.shared = False
                     originals[name] = p
                     owner = model.block.experts if name.startswith("expert") else model
                     owner.register_parameter(name, p)
-                meshes = {
-                    True: DeviceMesh.from_group(pg.dp_cp, "cpu"),
-                    False: DeviceMesh.from_group(pg.expt_dp, "cpu"),
-                }
 
-                def dt(value, expert):
-                    return DTensor.from_local(
+                def dt(value, param, expert):
+                    return make_fsdp_dtensor(
                         torch.tensor([value, 0.0]),
-                        meshes[not expert],
-                        [Replicate() if strategy == "no_shard" else Shard(0)],
-                        run_check=False,
+                        param,
+                        index,
+                        is_sharded_param=strategy != "no_shard",
+                        is_expert_param=expert,
                     )
 
                 buffer = object.__new__(ParamAndGradBuffer)
@@ -155,11 +175,11 @@ def _check_topology(rank, url):
                 )
                 buffer.param_to_name = {p: n for n, p in model.named_parameters()}
                 buffer.dist_main_weight = {
-                    buffer.param_to_name[p]: dt(0.0, pg.is_expert_param)
+                    buffer.param_to_name[p]: dt(0.0, p, pg.is_expert_param)
                     for pg in buffer.parameter_groups
                     for p in pg.params
                 }
-                buffer.dist_index = None
+                buffer.dist_index = index
                 converted = {n.rsplit(".", 1)[-1]: p for n, p in buffer._init_optimizer_named_parameters()}
                 model.ddp_config = ddp
                 model.config = SimpleNamespace(context_parallel_size=1)
@@ -170,7 +190,7 @@ def _check_topology(rank, url):
                     p._megatron_fsdp_is_expert = not name.startswith("expert")
                     p.reset_attribute()
                     assert p.allreduce == originals[name].allreduce
-                    p.grad = dt(values[name], name.startswith("expert"))
+                    p.grad = dt(values[name], originals[name], name.startswith("expert"))
                     owner = model.block.experts if name.startswith("expert") else model
                     owner.register_parameter(name, p)
                 optimizer = factory.get_megatron_optimizer(
@@ -213,6 +233,90 @@ def _check_topology(rank, url):
                     ),
                 }
                 results.append(result)
+        # TE split weights and pre-distributed parameters can disagree with legacy
+        # tensor_model_parallel flags. Exercise the actual FSDP layout constructor.
+        dense_mesh = DeviceMesh.from_group(
+            [pg.dp_cp, pg.tp], "cpu", mesh=torch.arange(4).reshape(4, 1), mesh_dim_names=("dp", "tp")
+        )
+        expert_mesh = DeviceMesh.from_group(
+            [pg.expt_dp, pg.expt_tp], "cpu", mesh=torch.arange(4).reshape(2, 2), mesh_dim_names=("dp", "tp")
+        )
+        index = FSDPDistributedIndex(dense_mesh, dp_shard_dim="dp", tp_dim="tp", expt_device_mesh=expert_mesh)
+        for metadata in ("column_false", "row_absent", "true_invalid_dim", "true_no_dim", "already_dtensor"):
+            for sharded in (False, True):
+                if metadata == "already_dtensor" and not sharded:
+                    continue  # This input has a global shape, unlike no_shard's local template.
+                raw = torch.nn.Parameter(torch.zeros(2, 2))
+                if metadata == "column_false":
+                    raw._tensor_parallel_mode = "column"
+                    raw.tensor_model_parallel = False
+                elif metadata == "row_absent":
+                    raw._tensor_parallel_mode = "row"
+                elif metadata == "true_invalid_dim":
+                    raw.tensor_model_parallel = True
+                    raw.partition_dim = -1
+                elif metadata == "true_no_dim":
+                    raw.tensor_model_parallel = True
+                else:
+                    raw = torch.nn.Parameter(
+                        DTensor.from_local(torch.zeros(2, 2), expert_mesh["tp"], [Shard(0)], run_check=False)
+                    )
+                raw.allreduce = True
+                raw.shared = False
+                real_shard = metadata in ("column_false", "row_absent", "already_dtensor")
+                value = (rank + 3 if sharded else rank % 2 + 3) if real_shard else (rank // 2 + 5 if sharded else 5)
+                grad = make_fsdp_dtensor(
+                    torch.full((1 if sharded else 2, 2), float(value)),
+                    raw,
+                    index,
+                    is_sharded_param=sharded,
+                    is_expert_param=True,
+                )
+                model = torch.nn.Module()
+                model.block = torch.nn.Module()
+                model.block.experts = torch.nn.Module()
+                model.block.experts.register_parameter("weight", raw)
+                buffer = object.__new__(ParamAndGradBuffer)
+                strategy = "optim" if sharded else "no_shard"
+                buffer.parameter_groups, _, _ = _get_parameter_groups(
+                    model, BucketingPolicy(data_parallel_sharding_strategy=strategy), {}
+                )
+                buffer.param_to_name = {raw: "block.experts.weight"}
+                buffer.dist_main_weight = {"block.experts.weight": grad.detach().clone()}
+                buffer.dist_index = index
+                param = dict(buffer._init_optimizer_named_parameters())["block.experts.weight"]
+                param.__fsdp_param__ = True
+                param._megatron_fsdp_is_tp_sharded = not real_shard
+                param.reset_attribute()
+                param.grad = grad
+                model.block.experts.weight = param
+                model.ddp_config = DistributedDataParallelConfig(
+                    use_megatron_fsdp=True,
+                    use_distributed_optimizer=True,
+                    data_parallel_sharding_strategy=strategy,
+                )
+                model.config = SimpleNamespace(context_parallel_size=1)
+                optimizer = factory.get_megatron_optimizer(
+                    config, [model], config_overrides={}, use_gloo_process_groups=False, pg_collection=pg
+                )
+                grads = optimizer._filter_grads_for_norm([param])
+                squared = sum((g.double().square().sum() for g in grads), torch.zeros((), dtype=torch.float64))
+                dist.all_reduce(squared, group=optimizer.get_grad_stats_parallel_group())
+                # Each unsharded TP weight has four elements, shards 3 and 4:
+                # 4*(3**2+4**2)=100. DP shards have two elements on all ranks:
+                # 2*(3**2+4**2+5**2+6**2)=172. Replicas contribute once per EDP
+                # shard: 4*5**2=100 or 2*(5**2+6**2)=122.
+                expected = (172 if sharded else 100) if real_shard else (122 if sharded else 100)
+                results.append(
+                    {
+                        "metadata": metadata,
+                        "strategy": strategy,
+                        "rank": rank,
+                        "actual": squared.item(),
+                        "expected": expected,
+                        "pass": squared.item() == expected,
+                    }
+                )
         gathered = [None] * 4 if rank == 0 else None
         dist.gather_object(results, gathered, dst=0)
         if rank == 0:
