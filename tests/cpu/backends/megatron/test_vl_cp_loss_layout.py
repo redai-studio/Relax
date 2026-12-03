@@ -163,6 +163,7 @@ def test_cp_chunked_sft_projects_only_supported_row_shapes(monkeypatch, mxfp8):
         allgather_cp=False,
         rollout_temperature=1.0,
         sft_chunked_logits=True,
+        recompute_loss_function=False,
         sft_logits_chunk_size=64,
         enable_mtp_training=False,
     )
