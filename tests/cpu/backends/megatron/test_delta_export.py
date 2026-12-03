@@ -706,5 +706,23 @@ def test_frozen_lookup_flush_after_prestage_replays_only_a_lost_base(monkeypatch
             original.activate.assert_called_once()
             original.close.assert_not_called()
             replacement.begin.assert_not_called()
+
+        # A completed non-overlap flush distinguishes a lost lookup epoch from a new scheduler.
+        source.config = DeltaSyncConfig(stream="lookup", transport="nccl_socket", receive_overlap=False)
+        lookup.update(attempt="paused", same=True, skip=False, restarted={"same-actor"} if restart else set())
+        active = source.transfer
+        active.finalize.return_value = {"final_full_names": [], "receivers": [{"force_full_seed": False}]}
+        with source.publication(dist.group.WORLD):
+            result = source.synchronize_lookups(
+                lambda: weights,
+                lookup=lookup,
+                before_first_apply=None,
+                engines=[],
+                gpu_counts=[],
+                version="2",
+                group=dist.group.WORLD,
+            )
+        assert result["full"] and active.begin.call_args.kwargs["seed"]
+        assert active.connect.call_args.kwargs.get("restarted") == ({"same-actor"} if restart else None)
     finally:
         dist.destroy_process_group()

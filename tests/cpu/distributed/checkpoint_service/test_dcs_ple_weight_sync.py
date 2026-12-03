@@ -346,6 +346,8 @@ def test_lookup_receipt_requires_actual_resume_on_all_original_tp_members():
         for i, (identity, epoch, _, _) in enumerate(second)
     ]
     assert not DeviceDirectBackend._same_resident_lookups(current, changed)
+    assert DeviceDirectBackend._restarted_lookup_engines(second, flush("v2")) == set()
+    assert DeviceDirectBackend._restarted_lookup_engines(second, changed) == {"same-actor"}
 
 
 def test_confirmed_rollout_lookup_still_reaches_actor_fwd(single_rank_control):
