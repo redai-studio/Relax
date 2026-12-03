@@ -91,6 +91,7 @@ def _main_args(**overrides):
         rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
         custom_generate_function_path=None,
         custom_convert_samples_to_train_data_path=None,
+        megatron_to_hf_mode="raw",
     )
     vars(args).update(overrides)
     return args

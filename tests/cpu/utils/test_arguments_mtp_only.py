@@ -83,7 +83,7 @@ def test_mtp_detach_paths_defaults_to_all_paths(arguments_module):
     ],
 )
 def test_normalize_mtp_detach_paths(arguments_module, values, expected):
-    args = SimpleNamespace(mtp_detach_paths=values)
+    args = SimpleNamespace(mtp_detach_paths=values, data_pad_size_multiplier=128)
 
     arguments_module._normalize_mtp_detach_paths(args)
 

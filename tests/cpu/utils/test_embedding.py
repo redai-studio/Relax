@@ -42,6 +42,12 @@ def test_freezing_output_head_preserves_input_embedding(tie_weights):
 def test_single_pair_is_rejected_by_builtin_infonce():
     args = Namespace(
         loss_type="sft",
+        contrastive_temperature=0.05,
+        custom_loss_function_path=None,
+        data_pad_size_multiplier=128,
+        megatron_to_hf_mode="bridge",
+        num_steps_per_rollout=None,
+        sft_oversize_strategy="keep",
         custom_dataset_class_path="example.Pairs",
         global_batch_size=1,
         use_dynamic_batch_size=True,
@@ -88,6 +94,11 @@ def _distributed_worker(rank, rendezvous, output):
             calculate_per_token_loss=False,
             allgather_cp=False,
             recompute_loss_function=False,
+            custom_loss_function_path=None,
+            data_pad_size_multiplier=128,
+            megatron_to_hf_mode="bridge",
+            num_steps_per_rollout=None,
+            sft_oversize_strategy="keep",
             mtp_only_training=False,
         )
         batch = dict(
