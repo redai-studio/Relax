@@ -337,6 +337,7 @@ def test_chunked_draws_and_checkpoint_resume_match_original(tokenizer, tmp_path)
         sglang_enable_deterministic_inference=False,
         save=str(tmp_path / "save"),
         load=None,
+        reward_key=None,
     )
     Path(args.save).mkdir()
     source = ReToolAgenticDataSource(args)
@@ -374,6 +375,7 @@ def test_chunked_draws_and_checkpoint_resume_match_original(tokenizer, tmp_path)
     group_prompts = {g["group_id"]: g["prompt_id"] for g in inventories["groups"]}
     assert len(group_prompts) == 4 and len(inventories["sessions"]) == 8
     assert all(s["prompt_id"] == group_prompts[s["group_id"]] for s in inventories["sessions"])
+    assert (obs / "manifest.json").exists()
     source.save(0)
     args.load = args.save
     args.start_rollout_id = 1
