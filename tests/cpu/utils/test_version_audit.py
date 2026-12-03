@@ -194,6 +194,20 @@ class TestPostGenerationLag:
         assert stats["post_generation_lag"] is None
         assert stats["engine_default_lag"] == 1
 
+    def test_engine_default_lag_survives_when_no_span_has_a_version(self):
+        # The column depends on the consumption and probe observations alone:
+        # with every span unlabelled the segment-based metrics have no anchor
+        # and stay None, but consumed 5 vs. probe 4 still reads as a lag of 1.
+        stats = compute_sample_stats(
+            [_span(None, 0, 2)],
+            consumed_weight_version="5",
+            effective_ranges=_full_mask(2),
+            engine_default_weight_version="4",
+        )
+        assert stats["newest_segment_lag"] is None
+        assert stats["post_generation_lag"] is None
+        assert stats["engine_default_lag"] == 1
+
     def test_cli_reads_the_completion_version_from_the_trajectory(self, tmp_path, capsys):
         root = tmp_path / "run-1"
         row = json.loads(json.dumps(TRAJECTORY_ROW))

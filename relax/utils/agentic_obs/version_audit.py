@@ -245,12 +245,6 @@ def compute_sample_stats(
         # below, which counts releases that landed after generation finished.
         completion = ordinals.ordinal(completion_weight_version)
         stats["post_generation_lag"] = current - completion if completion is not None else None
-        # The separately-probed engine default at finalize time: an
-        # approximation of the boundary when the exact one is unknown, kept
-        # apart because it also swallows every release that landed between
-        # completion and the probe.
-        engine_default = ordinals.ordinal(engine_default_weight_version)
-        stats["engine_default_lag"] = current - engine_default if engine_default is not None else None
         # Zero-effective known spans (fully masked out, or token_start ==
         # token_end) leave nothing to weight: undefined, reported as None
         # rather than a division crash.
@@ -265,12 +259,20 @@ def compute_sample_stats(
         stats["newest_lag"] = None
         stats["newest_segment_lag"] = None
         stats["post_generation_lag"] = None
-        stats["engine_default_lag"] = None
         # The numerator and its denominator travel with the lag so a run-level
         # mean can weight by tokens instead of by sample.
         stats["lag_token_sum"] = None
         stats["lag_token_count"] = 0
         stats["token_weighted_lag"] = None
+    # The separately-probed engine default at finalize time: an approximation
+    # of the boundary when the exact one is unknown, kept apart because it also
+    # swallows every release that landed between completion and the probe. It
+    # is decided by the consumption and probe observations alone — a sample
+    # whose spans are all unlabelled still yields this column.
+    engine_default = ordinals.ordinal(engine_default_weight_version)
+    stats["engine_default_lag"] = (
+        current - engine_default if current is not None and engine_default is not None else None
+    )
     return stats
 
 
