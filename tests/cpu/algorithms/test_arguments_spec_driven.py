@@ -50,7 +50,6 @@ def _args(estimator="grpo", **overrides):
     base = dict(
         advantage_estimator=estimator,
         num_steps_per_rollout=None,
-        data_pad_size_multiplier=128,
         normalize_advantages=False,
         rewards_normalization=True,
         custom_reward_post_process_path=None,
