@@ -1759,8 +1759,9 @@ class Controller:
         # ObjectRef streams and ray.shutdown() triggers a fatal C++ crash.
         self._cancel_pending_tasks()
 
-        # The rollout actor owns router subprocesses; dispose before deleting its handle.
-        self._dispose_rollout_manager()
+        # Keep the deployment and its resource owner reachable if cleanup fails.
+        if not self._dispose_rollout_manager():
+            raise RuntimeError("Global restart halted because rollout resource release could not be confirmed")
 
         # --- 1.3 Tear down all service deployments ---
         for svc_role, service in self.serve_dict.items():

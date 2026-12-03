@@ -770,8 +770,8 @@ class SGLangNativeGenerationEngine(RayActor):
     # -- engine-pool contract -------------------------------------------------
     #
     # The text SGLangEngine exposes a wider surface consumed by the router,
-    # elastic scale-out, the eviction monitor and CI fault injection. The
-    # synchronous-colocate generative path never calls these, but leaving them
+    # elastic scale-out and the eviction monitor. The synchronous-colocate
+    # generative path never calls these, but leaving them
     # undefined turns any accidental use into a bare AttributeError deep inside a
     # Ray call. The cheap accessors are implemented for real; the router/elastic
     # ones fail loudly with an actionable message. `--autoscaler-config` is

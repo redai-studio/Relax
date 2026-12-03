@@ -57,9 +57,8 @@ def use_managed_rollout(args: Any) -> bool:
     """Choose a complete task path once; unsupported consumers keep the old
     path.
 
-    PR 2 owns auxiliary-role migration; PR 3 owns shared scoring. Custom/local
-    hooks, Agentic sessions and native engines still depend on the original
-    actor identity and are retained as complete legacy tasks in this first PR.
+    Custom and local hooks, Agentic sessions, and native engines still depend
+    on the original actor identity and use the legacy task path.
     """
     from relax.engine.sft.runtime import is_offline_mode
 
@@ -70,6 +69,7 @@ def use_managed_rollout(args: Any) -> bool:
         or bool(getattr(args, "use_opd", False))
         or bool(getattr(args, "use_agentic_rollout", False))
         or bool(getattr(args, "rollout_engine_class_path", None))
+        or bool(getattr(args, "use_distributed_post", False))
         or bool(getattr(args, "custom_reward_post_process_path", None))
         or bool(getattr(args, "custom_convert_samples_to_train_data_path", None))
         or bool(getattr(args, "debug_train_only", False))

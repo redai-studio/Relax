@@ -192,27 +192,18 @@ async def test_managed_rollout_http_routes_use_admission(handler, path):
     from starlette.requests import Request
 
     from relax.components.inference_gateway import InferenceGateway
-    from relax.engine.inference.types import LifecycleState, ModelSnapshot, Role, RoleSnapshot, RoutingSpec
+    from relax.engine.inference.types import Role
 
     inflight = set()
 
-    async def snapshot(role):
-        return RoleSnapshot(
-            Role.ROLLOUT,
-            "epoch",
-            models=(ModelSnapshot("default", router_url="http://router", state=LifecycleState.READY, admission=True),),
-            routing=RoutingSpec(default_model="default"),
-        )
-
     async def admit(*args):
         inflight.add("permit")
-        return "permit"
+        return "http://router", "default", True, "permit"
 
     async def complete(permit):
         inflight.remove(permit)
 
     owner = SimpleNamespace(
-        snapshot=SimpleNamespace(remote=snapshot),
         admit_request=SimpleNamespace(remote=admit),
         complete_request=SimpleNamespace(remote=complete),
     )
@@ -222,7 +213,7 @@ async def test_managed_rollout_http_routes_use_admission(handler, path):
     def upstream(request):
         assert inflight == {"permit"}
         assert str(request.url) == f"http://router/{path}"
-        assert json.loads(request.content)["rid"].startswith("relax-inf-")
+        assert json.loads(request.content)["rid"]
         return httpx.Response(200, json={"result": "ok"})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))

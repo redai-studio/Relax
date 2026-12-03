@@ -1,21 +1,21 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""CPU HTTP gateway shared by rollout, GenRM, and Teacher services."""
+"""CPU HTTP gateway for managed rollout."""
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from relax.engine.inference.executor import AdmittedRequest, InferenceRequestExecutor, assign_backend_rids
 from relax.engine.inference.routing import RoutingError
-from relax.engine.inference.types import Role, RoleSnapshot
+from relax.engine.inference.types import Role
 from relax.utils.logging_utils import get_logger
 
 
@@ -75,7 +75,7 @@ def _response_headers(response: httpx.Response, *, body: bool = True) -> dict[st
 
 
 class InferenceGateway:
-    """Role-neutral HTTP ingress which routes through a Manager snapshot.
+    """HTTP ingress which admits requests through the Manager.
 
     The gateway owns no GPU resources and keeps no availability state of its
     own. The task inference owner behind ``manager_handle`` is the only state
@@ -83,92 +83,25 @@ class InferenceGateway:
     :class:`~relax.engine.inference.executor.InferenceRequestExecutor`.
     """
 
-    app = FastAPI()
-
     def __init__(
         self,
         role: str | Role,
         *,
         manager_handle: Any,
-        upstream_url: str | None = None,
-        genrm_backend_handle: Any | None = None,
         timeout: float | None = None,
     ) -> None:
-        if manager_handle is None:
-            raise ValueError("InferenceGateway requires the task inference manager handle")
-        self.role = Role(role)
-        self.manager_handle = manager_handle
-        self.upstream_url = upstream_url.rstrip("/") if upstream_url else None
-        self.genrm_backend_handle = genrm_backend_handle
         self._executor = InferenceRequestExecutor(
-            self.role, manager_handle, httpx.AsyncClient(timeout=timeout, limits=httpx.Limits(max_connections=2048))
+            role, manager_handle, httpx.AsyncClient(timeout=timeout, limits=httpx.Limits(max_connections=2048))
         )
         self._logger = get_logger(__name__)
-        self._stream_cleanups: set[asyncio.Task] = set()
+        self._request_cleanups: set[asyncio.Task] = set()
 
     @property
     def _client(self) -> httpx.AsyncClient:
         return self._executor.client
 
-    async def _snapshot(self) -> RoleSnapshot:
-        return await self._executor.snapshot()
-
-    async def _target(self, payload: Mapping[str, Any] | None = None) -> str:
-        target, _ = await self._resolve_target(payload)
-        return target
-
-    async def _resolve_target(self, payload: Mapping[str, Any] | None = None) -> tuple[str, str]:
-        payload = payload or {}
-        try:
-            target, model_id, _ = await self._executor.resolve(
-                model=payload.get("model"), route_key=payload.get("route_key")
-            )
-        except RoutingError as exc:
-            raise HTTPException(
-                status_code=exc.status_code,
-                detail={"code": exc.code, "message": str(exc)},
-                headers={"Retry-After": "1"} if exc.status_code == 503 else None,
-            ) from exc
-        return target, model_id
-
-    async def engines(self, schema_version: int | None = None, status_filter: str | None = None) -> Any:
-        """Serve the common discovery schema; ``schema_version=1`` keeps the
-        legacy engine-group projection for older clients."""
-        if schema_version not in (None, 1, 2):
-            raise HTTPException(status_code=400, detail=f"Unsupported discovery schema_version {schema_version}")
-        snapshot = await self._snapshot()
-        if schema_version == 1:
-            return snapshot.to_legacy_dict(status_filter)
-        return snapshot.to_dict(status_filter)
-
-    async def health(self) -> JSONResponse:
-        """Report gateway liveness separately from model readiness."""
-        try:
-            snapshot = await self._snapshot()
-        except Exception as exc:
-            self._logger.warning("Inference discovery unavailable: %s", exc)
-            return JSONResponse(
-                {"status": "unavailable", "service": self.role.value, "model_status": "unknown"}, status_code=503
-            )
-        ready = any(model.admission and model.state and model.state.value == "ready" for model in snapshot.models)
-        return JSONResponse(
-            {
-                "status": "healthy",
-                "service": self.role.value,
-                "model_status": "ready" if ready else "unavailable",
-                "manager_epoch": snapshot.manager_epoch,
-            }
-        )
-
-    async def models(self) -> dict[str, Any]:
-        snapshot = await self._snapshot()
-        return {
-            "object": "list",
-            "data": [
-                {"id": model.model_id, "object": "model", "created": 0, "owned_by": "relax"}
-                for model in snapshot.models
-            ],
-        }
+    async def engines(self) -> dict[str, Any]:
+        return (await self._executor.snapshot()).to_dict()
 
     async def proxy(self, request: Request, path: str) -> Response:
         body = await request.body()
@@ -178,36 +111,22 @@ class InferenceGateway:
             return _json_error(400, f"Invalid JSON request body: {exc}", code="invalid_request")
         if not isinstance(payload, dict):
             return _json_error(400, "Request body must be a JSON object", code="invalid_request")
-
-        messages_request = self.role == Role.GENRM and path == "generate" and "messages" in payload
-        if messages_request and ("input_ids" in payload or "text" in payload):
-            return _json_error(400, "messages cannot be combined with input_ids or text", code="invalid_request")
-        if messages_request and (
-            not isinstance(payload["messages"], list)
-            or (payload.get("sampling_params") is not None and not isinstance(payload["sampling_params"], dict))
+        model, route_key = payload.get("model"), payload.get("route_key")
+        if (model is not None and not isinstance(model, str)) or (
+            route_key is not None and not isinstance(route_key, str)
         ):
-            return _json_error(400, "Invalid messages or sampling_params", code="invalid_request")
+            return _json_error(400, "model and route_key must be strings", code="invalid_request")
 
         # The caller's ID only traces the request; the Manager's permit holds
         # its admission.
         trace_id = request.headers.get("x-relax-request-id") or uuid4().hex
         try:
-            admitted = await self._executor.admit(
-                trace_id, model=payload.get("model"), route_key=payload.get("route_key")
-            )
+            admitted = await self._executor.admit(trace_id, model=model, route_key=route_key)
         except RoutingError as exc:
             return _routing_error(exc)
         response: Response | None = None
         try:
             payload.pop("route_key", None)
-            wrap_response = False
-            if messages_request:
-                if self.genrm_backend_handle is None:
-                    raise HTTPException(status_code=503, detail="GenRM adapter is not configured")
-                payload = await self.genrm_backend_handle.prepare_generate_payload.remote(
-                    admitted.model_id, payload["messages"], payload.get("sampling_params")
-                )
-                wrap_response = True
             if path == "generate":
                 payload.pop("model", None)
             # Engines run this execution's own IDs, which abort names. A caller's
@@ -219,18 +138,20 @@ class InferenceGateway:
                 self._logger.info(
                     "Inference request %s (caller rid %s) runs as %s", admitted.trace_id, caller_rid, admitted.rid
                 )
-            response = await self._forward_admitted(
-                request, path, admitted, json.dumps(payload).encode(), wrap_response=wrap_response
-            )
+            response = await self._forward_admitted(request, path, admitted, json.dumps(payload).encode())
             return response
         finally:
             # A stream releases its own request when it ends.
             if not isinstance(response, StreamingResponse):
-                await self._executor.release(admitted)
+                await self._run_request_cleanup(self._executor.release(admitted))
 
-    async def _forward_admitted(
-        self, request: Request, path: str, admitted: AdmittedRequest, body: bytes, *, wrap_response: bool
-    ) -> Response:
+    async def _run_request_cleanup(self, cleanup: Awaitable[None]) -> None:
+        task = asyncio.ensure_future(cleanup)
+        self._request_cleanups.add(task)
+        task.add_done_callback(self._request_cleanups.discard)
+        await asyncio.shield(task)
+
+    async def _forward_admitted(self, request: Request, path: str, admitted: AdmittedRequest, body: bytes) -> Response:
         headers = _forward_headers(request)
         try:
             upstream = await self._executor.send(
@@ -246,11 +167,6 @@ class InferenceGateway:
             content = await self._executor.read(admitted, upstream)
         except httpx.RequestError as exc:
             return _json_error(502, f"Failed to read inference response: {exc}", code="upstream_unavailable")
-        if wrap_response and upstream.is_success:
-            data = {"response": json.loads(content).get("text", "").strip()}
-            return JSONResponse(
-                data, status_code=upstream.status_code, headers=_response_headers(upstream, body=False)
-            )
         return Response(
             content=content,
             status_code=upstream.status_code,
@@ -266,50 +182,21 @@ class InferenceGateway:
             upstream_url = f"{upstream_url}?{request.url.query}"
         return self._client.build_request(request.method, upstream_url, content=body, headers=headers)
 
-    async def proxy_backend(self, request: Request, path: str) -> Response:
-        """Forward role control-plane endpoints to the internal service."""
-        if self.upstream_url is None:
-            return _json_error(404, "Gateway backend is not configured", code="backend_unavailable")
-        upstream_request = self._build_upstream(
-            request, path, self.upstream_url, await request.body(), _forward_headers(request)
-        )
-        try:
-            upstream = await self._client.send(upstream_request, stream=True)
-        except httpx.RequestError as exc:
-            return _json_error(502, f"Failed to connect to inference router: {exc}", code="upstream_unavailable")
-        if upstream.headers.get("content-type", "").startswith("text/event-stream"):
-            return self._stream_response(upstream, None)
-        try:
-            content = await upstream.aread()
-        finally:
-            await upstream.aclose()
-        return Response(
-            content=content,
-            status_code=upstream.status_code,
-            headers=_response_headers(upstream, body=False),
-            media_type=None,
-        )
-
-    def _stream_response(self, response: httpx.Response, admitted: AdmittedRequest | None) -> StreamingResponse:
+    def _stream_response(self, response: httpx.Response, admitted: AdmittedRequest) -> StreamingResponse:
         async def finish() -> None:
             try:
                 await response.aclose()
             finally:
-                if admitted is not None:
-                    await self._executor.release(admitted)
+                await self._executor.release(admitted)
 
         async def body():
             async for chunk in response.aiter_raw():
                 yield chunk
-            if admitted is not None:
-                admitted.finished = response.status_code < 500
+            admitted.finished = response.status_code < 500
 
         async def cleanup() -> None:
             # ASGI disconnect cancels awaits in the response's scope.
-            task = asyncio.create_task(finish())
-            self._stream_cleanups.add(task)
-            task.add_done_callback(self._stream_cleanups.discard)
-            await asyncio.shield(task)
+            await self._run_request_cleanup(finish())
 
         headers = {key: value for key, value in response.headers.items() if key.lower() not in _HOP_BY_HOP_HEADERS}
         return _GatewayStreamingResponse(
@@ -318,7 +205,7 @@ class InferenceGateway:
 
     async def close(self) -> None:
         try:
-            if self._stream_cleanups:
-                await asyncio.gather(*self._stream_cleanups)
+            if self._request_cleanups:
+                await asyncio.gather(*self._request_cleanups)
         finally:
             await self._client.aclose()
