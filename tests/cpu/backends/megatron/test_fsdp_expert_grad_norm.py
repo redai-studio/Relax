@@ -49,7 +49,10 @@ def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
             # These are the inputs to the actual buffer's parameter conversion;
             # no buffer allocation or GPU optimizer constructor is needed here.
             buffer = object.__new__(ParamAndGradBuffer)
-            buffer.parameter_groups = [SimpleNamespace(params=list(originals.values()), model_weight_buffer=None)]
+            buffer.parameter_groups = [
+                SimpleNamespace(params=[p], model_weight_buffer=None, is_expert_param=not p.allreduce)
+                for p in originals.values()
+            ]
             buffer.param_to_name = {param: name for name, param in originals.items()}
             buffer.dist_main_weight = {name: distributed_tensor(0.0) for name in originals}
             buffer.dist_index = None

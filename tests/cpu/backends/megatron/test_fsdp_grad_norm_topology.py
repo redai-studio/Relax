@@ -16,7 +16,11 @@ import torch.multiprocessing as mp
 def _check_topology(rank, url):
     import megatron.core.optimizer as factory
     from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
-    from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import ParamAndGradBuffer
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import (
+        BucketingPolicy,
+        ParamAndGradBuffer,
+        _get_parameter_groups,
+    )
     from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
     from megatron.core.optimizer.optimizer import ChainedOptimizer
     from megatron.core.process_groups_config import ProcessGroupCollection
@@ -56,6 +60,7 @@ def _check_topology(rank, url):
             ("tp4_ep2_etp1", allr, single, pairs, single, cross),
             ("tp1_ep4_etp1", single, allr, allr, single, single),
             ("tp2_ep2_etp2", pairs, cross, cross, pairs, single),
+            ("tp1_ep1_etp2", single, allr, single, pairs, cross),
         ]:
             for strategy in ("no_shard", "optim", "optim_grads_params"):
                 pg = ProcessGroupCollection()
@@ -75,7 +80,19 @@ def _check_topology(rank, url):
                     use_megatron_fsdp=True, use_distributed_optimizer=True, data_parallel_sharding_strategy=strategy
                 )
                 config = factory.OptimizerConfig(lr=0.001, use_distributed_optimizer=True)
-                if strategy == "no_shard":
+                if layout == "tp1_ep1_etp2":
+                    # EP1 TE experts retain allreduce=True, but FSDP uses the expert mesh.
+                    # ETP weight shards 7,8 have EDP copies; bias 3 is ETP replicated.
+                    dense = 1.0 if strategy == "no_shard" else float(rank + 1)
+                    eb = 3.0 if strategy == "no_shard" else float(3 + 2 * (rank // 2))
+                    ew = float(7 + rank % 2) if strategy == "no_shard" else float(7 + rank)
+                    expected = {
+                        "dense_shard": 1.0 if strategy == "no_shard" else 30.0,
+                        "dense_replica": 25.0 if strategy == "no_shard" else 100.0,
+                        "expert_bias": 9.0 if strategy == "no_shard" else 34.0,
+                        "expert_weight": 113.0 if strategy == "no_shard" else 294.0,
+                    }
+                elif strategy == "no_shard":
                     dense = float(
                         rank + 1 if layout == "tp4_ep2_etp1" else (1 if layout == "tp1_ep4_etp1" else rank % 2 + 1)
                     )
@@ -105,15 +122,20 @@ def _check_topology(rank, url):
                         "expert_weight": 294.0,
                     }
                 values = {"dense_shard": dense, "dense_replica": 5.0, "expert_bias": eb, "expert_weight": ew}
+                model = torch.nn.Module()
+                model.block = torch.nn.Module()
+                model.block.experts = torch.nn.Module()
                 originals = {}
                 for name in values:
                     p = torch.nn.Parameter(torch.zeros(2))
-                    p.allreduce = name.startswith("dense")
+                    p.allreduce = name.startswith("dense") or layout == "tp1_ep1_etp2"
                     p.tensor_model_parallel = name == "dense_shard" or (
-                        name == "expert_weight" and layout == "tp2_ep2_etp2"
+                        name == "expert_weight" and layout in ("tp2_ep2_etp2", "tp1_ep1_etp2")
                     )
                     p.shared = False
                     originals[name] = p
+                    owner = model.block.experts if name.startswith("expert") else model
+                    owner.register_parameter(name, p)
                 meshes = {
                     True: DeviceMesh.from_group(pg.dp_cp, "cpu"),
                     False: DeviceMesh.from_group(pg.expt_dp, "cpu"),
@@ -128,18 +150,29 @@ def _check_topology(rank, url):
                     )
 
                 buffer = object.__new__(ParamAndGradBuffer)
-                buffer.parameter_groups = [SimpleNamespace(params=list(originals.values()), model_weight_buffer=None)]
-                buffer.param_to_name = {p: n for n, p in originals.items()}
-                buffer.dist_main_weight = {n: dt(0.0, not p.allreduce) for n, p in originals.items()}
+                buffer.parameter_groups, _, _ = _get_parameter_groups(
+                    model, BucketingPolicy(data_parallel_sharding_strategy=strategy), {}
+                )
+                buffer.param_to_name = {p: n for n, p in model.named_parameters()}
+                buffer.dist_main_weight = {
+                    buffer.param_to_name[p]: dt(0.0, pg.is_expert_param)
+                    for pg in buffer.parameter_groups
+                    for p in pg.params
+                }
                 buffer.dist_index = None
-                converted = dict(buffer._init_optimizer_named_parameters())
-                model = torch.nn.Module()
+                converted = {n.rsplit(".", 1)[-1]: p for n, p in buffer._init_optimizer_named_parameters()}
                 model.ddp_config = ddp
                 model.config = SimpleNamespace(context_parallel_size=1)
                 for name, p in converted.items():
                     p.__fsdp_param__ = True
-                    p.grad = dt(values[name], not originals[name].allreduce)
-                    model.register_parameter(name, p)
+                    # Restore after all mixed buckets have been converted: catch late-bound
+                    # reset closures and preserve TE's original communication attribute.
+                    p._megatron_fsdp_is_expert = not name.startswith("expert")
+                    p.reset_attribute()
+                    assert p.allreduce == originals[name].allreduce
+                    p.grad = dt(values[name], name.startswith("expert"))
+                    owner = model.block.experts if name.startswith("expert") else model
+                    owner.register_parameter(name, p)
                 optimizer = factory.get_megatron_optimizer(
                     config, [model], config_overrides={}, use_gloo_process_groups=False, pg_collection=pg
                 )
@@ -162,7 +195,7 @@ def _check_topology(rank, url):
                     zero_count = optimizer.count_zeros()
                     chained_zero_count = ChainedOptimizer([optimizer]).count_zeros()
                 expected_zeros = (
-                    (16 if layout == "tp4_ep2_etp1" else (4 if layout == "tp1_ep4_etp1" else 8))
+                    (16 if layout == "tp4_ep2_etp1" else (4 if layout in ("tp1_ep4_etp1", "tp1_ep1_etp2") else 8))
                     if strategy == "no_shard"
                     else 16
                 )
