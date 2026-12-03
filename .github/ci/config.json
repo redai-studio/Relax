@@ -1,0 +1,30 @@
+{
+  "ciTeam": ["SigureMo", "NINGBENZHE", "Yangruipis"],
+  "targets": {
+    "ci": {
+      "workflow": "ci.yml"
+    },
+    "ci/pre-commit": {
+      "workflow": "ci.yml",
+      "job": "Pre-commit Checks"
+    },
+    "gpu-unit": {
+      "workflow": "unittest.yml"
+    },
+    "integration": {
+      "workflow": "integration-test.yml"
+    },
+    "integration/gpu-async": {
+      "workflow": "integration-test.yml",
+      "job": "Qwen3.5-4B-4xgpu-async"
+    },
+    "integration/gpu-vl": {
+      "workflow": "integration-test.yml",
+      "job": "Qwen3.5-4B-2xgpu-vl"
+    },
+    "integration/npu-async": {
+      "workflow": "integration-test.yml",
+      "job": "Qwen3.5-4B-4xnpu-async"
+    }
+  }
+}

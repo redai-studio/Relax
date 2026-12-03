@@ -67,24 +67,53 @@ source "${DIR}/kernel-cache.sh"
 # SIGKILLed `/usr/bin/python3 ... ray start --head` on the head node → GCS reset → jobs
 # vanished + SSH/dashboard flapped (see project memory "ray-job.sh kills head"). The new
 # script is structurally incapable of hitting a ray daemon, so it is safe to run clusterwide.
+# Fresh/dedicated clusters can preserve all existing jobs and placements.
+if [[ "${RELAX_SKIP_CLUSTER_CLEANUP:-0}" != 1 ]]; then
+if [[ -n "${RAY_JOBS_ADDRESS:-}" ]]; then
+    export RAY_API_SERVER_ADDRESS="${RAY_API_SERVER_ADDRESS:-$RAY_JOBS_ADDRESS}"
+    # The cleanup helpers connect via Ray Core; Jobs and Serve use the dashboard.
+    if ! _cleanup_dashboard=$(timeout 30 python - <<'PYRAY'
+import os
+from urllib.parse import urlsplit
+
+import ray
+from ray.dashboard.utils import get_address_for_submission_client
+from ray.util.state import get_node
+
+if os.environ.get("RAY_ADDRESS") == "local":
+    raise SystemExit("RAY_ADDRESS=local creates a new cluster")
+dashboard = get_address_for_submission_client(None)
+url = urlsplit(dashboard)
+if url.scheme not in ("http", "https") or not url.hostname:
+    raise SystemExit("Ray Serve cleanup requires an HTTP(S) dashboard URL")
+os.environ["RAY_API_SERVER_ADDRESS"] = dashboard
+ray.init(address="auto", log_to_driver=False)
+node = get_node(ray.get_runtime_context().get_node_id(), timeout=10)
+if node is None or node.state != "ALIVE":
+    raise SystemExit("The Jobs endpoint does not report the connected Ray Core node as alive")
+print(dashboard)
+PYRAY
+    ); then
+        echo "Cleanup aborted: could not verify that Ray Core and RAY_JOBS_ADDRESS target the same cluster." >&2
+        exit 1
+    fi
+    export RAY_API_SERVER_ADDRESS="$_cleanup_dashboard"
+    export RAY_JOBS_ADDRESS="$_cleanup_dashboard"
+    export RAY_DASHBOARD_ADDRESS="$_cleanup_dashboard"
+fi
 echo "=== Cleaning up residual Relax/SGLang worker processes ==="
 python ${DIR}/../tools/run_on_each_ray_node.py ${DIR}/../tools/kill_for_ray.sh || echo "failed"
 
 # ── reserve sglang port range from kernel ephemeral pool ────────────────────
-# Some worker nodes ship with net.ipv4.ip_local_port_range="10000 65500", which
-# includes sglang's well-known port range (15670-15900). Megatron's 294 process
-# groups grab ephemeral ports for NCCL/Gloo bootstrap; on those nodes a PG can
-# land on a port sglang wants and crash the engine with
-# "scheduler_input_port at 15855 is not available in 120 seconds. holder=ray::MegatronTrainRayActor".
-# Reserve sglang's range so the kernel never picks it for ephemeral.
+# Keep NCCL/Gloo ephemeral bootstrap ports from overlapping SGLang's ports.
 echo "=== Reserving sglang port ranges on all GPU nodes ==="
-# Reserve two ranges:
-#   15000-16800 — sglang port range. SGLang's dp-attention schedulers use ports
-#                 starting from ~15100 (base_port + offsets for DP/TP ranks), so
-#                 the range must start well below 15400 to cover all scheduler
-#                 input/output/NCCL bootstrap ports.
-#   30000-32768 — secondary safe zone (fallback if sglang port_base needs adjustment)
-python ${DIR}/../tools/run_on_each_ray_node.py --timeout 30 "sysctl -w net.ipv4.ip_local_reserved_ports=15000-20000,30000-32768" || echo "reserve_ports failed (non-fatal)"
+# Reserved ranges:
+#   15000-20000 — SGLang scheduler and bootstrap ports.
+#   30000-32768 — fallback range for SGLang port_base adjustments.
+#   41955 — monitoring scrape target; exclude from NCCL/Gloo ephemeral allocation.
+#   65001-65500 — exclude the upper ephemeral range to avoid bootstrap conflicts
+#                 on nodes whose ip_local_port_range extends above 65000.
+python ${DIR}/../tools/run_on_each_ray_node.py --timeout 30 "sysctl -w net.ipv4.ip_local_reserved_ports=15000-20000,30000-32768,41955,65001-65500" || echo "reserve_ports failed (non-fatal)"
 
 # Two run scenarios, distinguished by whether we are inside a ray job driver:
 #   A) Entry-point mode — `bash ray-job.sh <run-script>`: this script runs in the
@@ -155,6 +184,10 @@ finally:
     ray.shutdown()
 PY
 
+else
+    echo "=== Skipping cluster cleanup (RELAX_SKIP_CLUSTER_CLEANUP=1) ==="
+fi
+
 set -x
 
 # ── environment setup ───────────────────────────────────────────────────────
@@ -211,6 +244,7 @@ relax_kernel_cache_start_agents cluster
 export RUNTIME_ENV_JSON="{
 \"worker_process_setup_hook\": \"relax.utils.logging_utils.install_asyncio_noise_filter\",
 \"env_vars\": {
+   \"PATH\": \"${PATH}\",
    \"PYTHONUNBUFFERED\": \"1\",
    \"PYTHONPATH\": \"${PYTHONPATH}\",
    \"CUDA_DEVICE_MAX_CONNECTIONS\": \"1\",
@@ -234,6 +268,22 @@ export RUNTIME_ENV_JSON="{
 }"
 
 relax_kernel_cache_inject_runtime_env
+
+if [[ -v RELAX_ELASTIC_NODE_GROUP ]]; then
+    RUNTIME_ENV_JSON="$(python3 - "$RELAX_ELASTIC_NODE_GROUP" <<'PY'
+import json
+import os
+import sys
+
+runtime_env = json.loads(os.environ["RUNTIME_ENV_JSON"])
+runtime_env["env_vars"]["RELAX_ELASTIC_NODE_GROUP"] = sys.argv[1]
+print(json.dumps(runtime_env))
+PY
+)"
+fi
+
+# Enforce terminal success for every local Ray submission from the launcher.
+source "${DIR}/ray-status.sh"
 
 echo "=== Ray-job environment ready ==="
 

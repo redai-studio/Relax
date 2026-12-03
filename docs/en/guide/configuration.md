@@ -31,7 +31,7 @@ For common configuration usage and examples, see the [Quick Start Guide](./quick
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `--num-data-storage-units` | int | 1 | Number of TransferQueue SimpleStorageUnit actors |
-| `--per-rank-fetch` | flag | False | Let every TP/PP rank pull its own copy from TransferQueue in parallel instead of paying one rank-0 pickle + one TP/PP broadcast. Cross-rank consistency relies on the TQ sampler's `(partition_id, task_name, dp_rank, batch_index)` cache, which is PP/TP-invariant. Auto-disabled when `rollout_routed_experts` is in `data_fields` (jagged NestedTensor broadcast path is incompatible). Recommended for multi-GPU training together with `--num-data-storage-units >= TP world size`. Wins when pickle dominates `tgd_bcast_tp_time`. |
+| `--per-rank-fetch` (RL compatibility; automatic for SFT) | flag | RL: False / Megatron SFT: True | Let every TP/PP rank pull its own copy from TransferQueue in parallel instead of paying one rank-0 pickle + one TP/PP broadcast. Cross-rank consistency relies on the TQ sampler's `(partition_id, task_name, dp_rank, batch_index)` cache, which is PP/TP-invariant. Auto-disabled when `rollout_routed_experts` is in `data_fields` (jagged NestedTensor broadcast path is incompatible). Recommended for multi-GPU training together with `--num-data-storage-units >= TP world size`. Wins when pickle dominates `tgd_bcast_tp_time`. |
 | `--max-staleness` | int | 0 | Maximum staleness for TransferQueue data system (0=on-policy) |
 | `--polling-mode` | bool | True | Whether to use polling mode when fetching metadata |
 | `--num-iters-per-train-update` | int | 1 | Number of iterations per global batch in fully async pipeline |
@@ -42,11 +42,46 @@ For common configuration usage and examples, see the [Quick Start Guide](./quick
 
 | Parameter | Type | Default | Options | Description |
 |-----------|------|---------|---------|-------------|
-| `--train-backend` | str | megatron | `megatron` | Training backend selection |
+| `--train-backend` | str | megatron | `megatron`, `fsdp`, `fsdp_turbo` | Training backend selection |
+| `--turbo-config` | str | None | YAML path or inline JSON | FSDPTurbo backend configuration |
 | `--qkv-format` | str | thd | `thd`, `bshd` | QKV layout for Megatron backend. Dynamic batching not supported in `bshd` mode; must specify `--micro-batch-size` |
 | `--megatron-to-hf-mode` | str | raw | `raw`, `bridge` | Megatron to HF weight conversion method. `bridge` uses megatron bridge for automatic conversion |
 | `--true-on-policy-mode` | flag | False | - | Whether to enable true on-policy mode |
 | `--fully-async` | flag | False | - | Whether to use fully asynchronous training pipeline |
+
+### FSDPTurbo Configuration and Supported Modes
+
+Select this backend with `--train-backend fsdp_turbo --turbo-config <config> --colocate`. It currently supports offline SFT and synchronous colocated text GRPO. Fully async and hybrid training, critic/reference models, and standalone log-probability services are unsupported; `--kl-coef` must be `0`.
+
+Turbo accepts only `sft` and `policy_loss`. GRPO requires SGLang DP=1, attention-DP=1 and PP=1, including engine-group overrides. Samples per rollout must not exceed `--global-batch-size`.
+
+Trainable visual towers require matching image/video branches across ranks in each SFT microbatch.
+
+The Turbo YAML/JSON `optimizer` section controls optimizer and LR settings; Megatron CLI optimizer flags do not override it. Explicit `warmup_steps`, including `0`, overrides `warmup_ratio`. Batch size and data paths remain CLI settings.
+
+Ulysses CP is currently SFT-only. Qwen4 Exp SFT supports CP with `memory.chunk_loss: true`; `memory.chunk_loss_size` sets the chunk row count. This requires TP=1, MTP disabled, and `memory.chunk_batch: false`. `chunk_batch` and `chunk_loss` are separate settings and are not interchangeable.
+
+The full-layer 128-NPU SFT recipe is `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`, using `configs/turbo_config/qwen3_8_flash_next.yaml`. Set `HF_CHECKPOINT` to the model directory and `DATA_DIR` to the directory containing training parquet files. Use `LOAD_PATH` to resume and `SAVE_INTERVAL` to override the default checkpoint interval of 5000. Per-token loss is always enabled.
+
+For the eight-node recipe, set `MASTER_ADDR` to the head node name, `POD_NAME` to the local node name, and `HOST_IP` to the local communication IP on each node.
+
+Use a distinct image tag for Turbo:
+
+```bash
+docker build -f docker/Dockerfile.npu_turbo_cann92 -t relax-turbo:cann92 .
+```
+
+If selecting this Dockerfile through Makefile, also specify a distinct `ASCEND_DEV_IMAGE` on the command line to avoid reusing the default NPU image tag.
+
+DCP and legacy resumes with `--load` require `lr_scheduler.pt`; older checkpoints without it fail explicitly. For fresh training, use a compatible HF model with `--hf-checkpoint`, not a DCP directory.
+
+Turbo checkpoints restore model weights, step, optimizer (unless skipped), and scheduler state. They currently neither save nor restore Python, NumPy, PyTorch CPU, or accelerator RNG state; `--no-save-rng` and `--no-load-rng` have no effect on this backend. Training with stochastic operations such as dropout therefore does not guarantee exact equivalence to an uninterrupted run.
+
+Failed checkpoint writes can be retried; completed step directories cannot be overwritten. PLE HF initialization requires indexed `ngram_embedding.shard_*` weights; whole-table and VP sidecar exports are unsupported.
+
+Turbo model saving requires the driver and all training ranks to mount `--save` as the same writable shared directory, with cross-client `flock`, atomic rename and visibility after publication. NFS `nocto`, `nolock`, and `local_lock=all/flock` are rejected. Startup verifies the publication generation; saving-disabled runs create no publication lock. Lock acquisition fails after 30 seconds; process exit releases the lock automatically.
+
+If the driver and training ranks use different UIDs, provision `.checkpoint-publication.lock` with shared-group write permission (for example, `0660`) before startup, or configure a suitable default ACL. Group write permission on the save directory alone does not ensure the lock file can be opened for writing.
 
 ---
 
@@ -54,10 +89,10 @@ For common configuration usage and examples, see the [Quick Start Guide](./quick
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `--hf-checkpoint` | str | None | HuggingFace model checkpoint path. Used to initialize SGLang and provide tokenizer. Need not contain latest parameters, only consistent with training model architecture |
-| `--ref-load` | str | None | Reference model checkpoint path. Used as initial checkpoint for training when `--load` is not set |
-| `--ref-ckpt-step` | int | None | Reference model checkpoint step |
-| `--load` | str | None | Actor model checkpoint load path. Specify for resuming training |
+| `--hf-checkpoint` | str | None | Hugging Face model path for tokenizer, model configuration, and SGLang initialization. DPO also uses its weights for the frozen reference when `--ref-load` is omitted. |
+| `--ref-load` | str | None | Reference model checkpoint path; also used to initialize training when `--load` is omitted. DPO accepts local Hugging Face or native Megatron checkpoints and falls back to `--hf-checkpoint` when this is omitted. |
+| `--ref-ckpt-step` | int | None | Step to load from a native Megatron reference checkpoint. Defaults to the iteration selected by its checkpoint tracker. |
+| `--load` | str | None | Actor checkpoint to initialize or resume training. For DPO, point to the saved DPO checkpoint to resume; add `--finetune` when loading a native SFT checkpoint to start a new run. |
 | `--save` | str | None | Path to save model during training |
 | `--save-interval` | int | None | Model save interval in steps |
 | `--save-hf` | str | None | Path to save HuggingFace format model for Megatron backend. Path can include `{rollout_id}` placeholder |
@@ -68,6 +103,8 @@ For common configuration usage and examples, see the [Quick Start Guide](./quick
 | `--checkpoint-engine-backend` | str | nccl | Checkpoint engine backend |
 | `--critic-load` | str | None | Critic model checkpoint path. When None, equals `--load` |
 | `--critic-save` | str | None | Critic model save path |
+
+When a native Megatron checkpoint is selected, a missing iteration directory is an error rather than a fallback to HF initialization. DCP shard files are checked for missing or truncated storage before loading. A training resume requires optimizer, scheduler, and RNG state unless the corresponding reset is explicit: use `--no-load-optim` to reset the optimizer and scheduler, `--no-load-rng` to reset RNG, or `--finetune` to start a new run from native model weights. These options do not repair damaged shards. Megatron release checkpoints remain weights-only sources. HF weight initialization remains available through an explicit HF source.
 
 ---
 
@@ -299,7 +336,7 @@ bash scripts/training/text/run-qwen3-4B-fp16-8xgpu.sh \
 
 | Parameter | Type | Default | Options | Description |
 |-----------|------|---------|---------|-------------|
-| `--advantage-estimator` | str | grpo | generated from `ALGORITHM_SPECS` in `relax/algorithms/spec.py`; currently `grpo`, `gspo`, `sapo`, `cispo`, `rloo`, `ppo`, `reinforce_plus_plus`, `reinforce_plus_plus_baseline` | Advantage estimator. `--help` is authoritative: the choices are read from the registry, so a new algorithm appears there without this table being edited. OPD is independent of this choice; enable it with `--use-opd` and its KL/loss coefficient |
+| `--advantage-estimator` | str | grpo | generated from `ALGORITHM_SPECS` in `relax/algorithms/spec.py`; currently `grpo`, `score_centering`, `gspo`, `sapo`, `cispo`, `rloo`, `ppo`, `reinforce_plus_plus`, `reinforce_plus_plus_baseline` | Advantage estimator. `--help` is authoritative: the choices are read from the registry, so a new algorithm appears there without this table being edited. OPD is independent of this choice; enable it with `--use-opd` and its KL/loss coefficient |
 | `--normalize-advantages` | flag | False | - | Whether to normalize advantages |
 | `--disable-grpo-std-normalization` | flag | - | - | Disable GRPO standard deviation normalization (from [Dr.GRPO](https://arxiv.org/pdf/2503.20783)) |
 | `--disable-rewards-normalization` | flag | - | - | Disable reward normalization |
@@ -309,7 +346,7 @@ bash scripts/training/text/run-qwen3-4B-fp16-8xgpu.sh \
 
 | Parameter | Type | Default | Options | Description |
 |-----------|------|---------|---------|-------------|
-| `--loss-type` | str | policy_loss | `policy_loss`, `sft`, `custom_loss` | Loss type. `policy_loss` runs PPO/GRPO/etc. RL training; `sft` runs supervised fine-tuning (see [SFT Configuration](#sft-configuration)); `custom_loss` requires `--custom-loss-function-path`. `sft_loss` is a deprecated alias for `sft`. |
+| `--loss-type` | str | policy_loss | `policy_loss`, `sft`, `dpo`, `rm`, `custom_loss` | Training loss. `policy_loss` runs PPO/GRPO/etc.; `sft` runs supervised fine-tuning; `dpo` runs preference optimization; `rm` trains a reward model; `custom_loss` requires `--custom-loss-function-path`. See [Offline Training Configuration](#offline-training-configuration) and [DPO Training](./dpo-training.md). `sft_loss` and `sft-loss` are deprecated aliases for `sft`. |
 | `--custom-loss-function-path` | str | None | - | Custom loss function path |
 | `--eps-clip` | float | 0.2 | - | PPO clipping range (lower bound) |
 | `--eps-clip-high` | float | None | - | PPO clipping upper bound. When None, equals `--eps-clip` |
@@ -396,26 +433,44 @@ PPO currently supports synchronous colocate mode and requires `critic` and `adva
 
 ---
 
-## SFT Configuration
+## Offline Training Configuration
 
-These flags only apply under `--loss-type sft`. The SFT pipeline runs an `SFTStreamingDataset` producer that pushes packed samples into the TransferQueue under partition `sft_<rollout_id>`, and an `MegatronTrainRayActor` consumer that trains, periodically evaluates (PPL), and optionally runs generative prediction.
+Ordinary SFT (`--loss-type sft`), DPO (`--loss-type dpo`), and reward modeling (`--loss-type rm`) share the offline producer/consumer pipeline. The producer reads `--prompt-data` and writes batches to TransferQueue partitions named `sft_<rollout_id>`; the Megatron actor trains from those batches. Shared queue and CPU prefetch settings retain their `--sft-*` names. Generation prediction, chunked logits, and asynchronous prepacking remain SFT-only.
 
 ### Training Control
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `--eval-size` | float | None | Carve a held-out eval split from `--prompt-data` instead of supplying a separate `--eval-prompt-data`. A value <1 is treated as a fraction of the train dataset (e.g. `0.05` → 5%); a value ≥1 is treated as an absolute sample count. Rows are randomly split once using `--seed`, and the held-out rows are removed from the train pool so train and eval samples never overlap. Mutually exclusive with `--eval-prompt-data`. |
-| `--sft-predict-interval` | int | None | Every N rollout steps run a generative predict pass over the eval set and write completions to `<save>/predict/predictions_step_<rollout_id>.jsonl`. Setting this flag implicitly spins up the Rollout role under SFT (SGLang must be online). Controls the generative complement to the always-on PPL eval (`--eval-interval`). **Requires** `--save` (writes under `<save>/predict/`) and at least one eval source (`--eval-prompt-data` / `--eval-config` / `--eval-size`). |
+| `--eval-size` | float | None | Offline training. Carve a held-out eval split from `--prompt-data` instead of supplying a separate `--eval-prompt-data`. A value <1 is treated as a fraction of the train dataset (e.g. `0.05` → 5%); a value ≥1 is treated as an absolute sample count. Rows are randomly split once using `--seed`, and the held-out rows are removed from the train pool so train and eval samples never overlap. Mutually exclusive with `--eval-prompt-data`. |
+| `--sft-predict-interval` | int | None | Causal-LM SFT only. Every N training steps, generate answers for the eval set and write them to `<save>/predict/predictions_step_<rollout_id>.jsonl`. Starts the Rollout role automatically. Requires `--save` and exactly one eval source: `--eval-prompt-data` or `--eval-size`. |
+| `--sft-max-in-flight-steps` | int | None | Offline TransferQueue buffer depth, including the current training step. A positive N sets `--max-staleness` to N − 1. |
+| `--sft-train-data-prefetch` | flag | False | Prefetch the next offline training step's raw TransferQueue payload on a CPU worker. Requires `--per-rank-fetch` and at least two in-flight steps. Mutually exclusive with `--sft-async-prepack`. |
+| `--sft-tq-timeout-minutes` | int | None | Timeout for the offline producer's TransferQueue waits. Defaults to `--distributed-timeout-minutes`; an explicit value must be positive. |
 
-### Streaming Dataset Prefetch
+### Preference Training
 
-The SFT producer uses its own `PrefetchBuffer` independent from the rollout data source's `--prefetch-*` knobs.
+Use `--loss-type dpo` for DPO or `--loss-type rm` to train a reward model. Keep `--task-type causal_lm`; the loss type selects the preference training path. See [DPO Training](./dpo-training.md) for data and launch examples.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `--sft-prefetch-buffer-size` | int | 256 | Max pre-loaded samples held by the SFT streaming dataset's PrefetchBuffer. Set to 0 to disable prefetching; the producer then falls back to an `asyncio.gather` path over the ProcessorPool for batch-level parallelism. |
-| `--sft-prefetch-chunk-size` | int | 32 | Chunk size dispatched to the SFT prefetch thread-pool per round. |
-| `--sft-prefetch-num-workers` | int | 4 | Worker threads inside the SFT PrefetchBuffer for I/O-bound media decoding (video/image). |
+| `--preference-chosen-key` | str | chosen | Dataset field containing the preferred response or conversation. |
+| `--preference-rejected-key` | str | rejected | Dataset field containing the rejected response or conversation. |
+| `--preference-max-length` | int | 1024 | Maximum prompt + completion tokens in each branch. Both branches retain the same prompt suffix. Must not exceed `--seq-length`. |
+| `--preference-max-completion-length` | int | 512 | Maximum completion tokens per branch. Keeps the first tokens of longer completions, then trims the shared prompt to fit `--preference-max-length`. Must not exceed that limit. |
+| `--dpo-beta` | float | 0.1 | DPO only. Finite, positive scale for the policy/reference log-probability margin. |
+| `--dpo-reference-free` | flag | False | DPO only. Explicitly enable reference-free logistic DPO. Missing or invalid reference configuration raises an error instead of enabling this mode. |
+
+`--global-batch-size` counts pairs. `--max-tokens-per-gpu` counts both complete branches, so it counts the shared prompt twice. After the explicit length limits above, the default `--sft-oversize-strategy keep` preserves any pair that exceeds this budget and places it alone in a micro-batch. See [Oversize Sample Handling](#oversize-sample-handling) for other strategies. Preference training does not support `--sft-predict-interval`, `--sft-chunked-logits`, or `--sft-async-prepack`.
+
+### Streaming Dataset Prefetch
+
+The offline producer uses its own `PrefetchBuffer` for SFT samples or preference pairs, independent from the rollout data source's `--prefetch-*` knobs.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `--sft-prefetch-buffer-size` | int | 256 | Maximum samples or preference pairs cached by the offline dataset's PrefetchBuffer. Set to 0 to disable background prefetching. |
+| `--sft-prefetch-chunk-size` | int | 32 | Samples or preference pairs dispatched to the prefetch thread pool per round. |
+| `--sft-prefetch-num-workers` | int | 4 | Worker threads for offline dataset prefetching, including media decoding for multimodal SFT. |
 
 ### Sharded TransferQueue Producers
 
@@ -426,7 +481,7 @@ The SFT producer uses its own `PrefetchBuffer` independent from the rollout data
 | `RELAX_SFT_TQ_SHARDS` | int | 1 | Number of SFT TransferQueue shards. Values less than or equal to 0 are treated as 1. |
 
 ::: warning Activation requirement
-This variable does not enable prepacking. It is effective only with `--loss-type sft --sft-async-prepack`; otherwise Relax uses one partition. Async prepacking also requires `--per-rank-fetch`, at least two in-flight steps (`--max-staleness >= 1` or `--sft-max-in-flight-steps >= 2`), PP=1, CP=1, VPP=1, and THD QKV format.
+This variable takes effect only when SFT automatically selects async prepacking; otherwise Relax uses one partition. Selection requires Megatron, NCCL, THD, at least two in-flight steps (`--max-staleness >= 1` or `--sft-max-in-flight-steps >= 2`), PP=1, CP=1, no VPP, no dynamic CP, no routing/indexer replay, and no image data. Per-rank fetch is automatic and needs no extra switch.
 :::
 
 With `N > 1`, step `K` uses partitions `sft_K_shard_0_of_N` through `sft_K_shard_<N-1>_of_N`; the existing `sft_K` name is used only when `N == 1`. The consumer waits until all shard partitions are ready, then reads an equal slice from each. Consequently, both `global_batch_size` and each DP-local batch (`global_batch_size / data_parallel_size`) must be divisible by `N`.
@@ -459,6 +514,22 @@ How the SFT producer handles samples whose tokenized + media-expanded length exc
 | `--sft-oversize-strategy` | str | keep | `skip`, `keep`, `truncate_left`, `truncate_right`, `custom` | `skip` drops the sample; `keep` returns it unchanged (may OOM downstream); `truncate_left` keeps the last `capacity` tokens; `truncate_right` keeps the first `capacity` tokens; `custom` delegates to `--sft-oversize-custom-function-path`. ⚠ Truncating multimodal samples in-place may misalign `multimodal_train_inputs` — use `custom` if you also need to trim media inputs. |
 | `--sft-oversize-custom-function-path` | str | None | - | Required when `--sft-oversize-strategy custom`. Importable path to a function with signature `def truncate(tokens, loss_mask, capacity, idx) -> (tokens, loss_mask) \| None`. Returning `None` is treated as `skip`. |
 
+To keep complete SFT samples above the packing budget but skip samples beyond `--seq-length`, add these options to the training command:
+
+```bash
+--seq-length 262144 \
+--use-dynamic-batch-size \
+--max-tokens-per-gpu 131072 \
+--sft-oversize-strategy custom \
+--sft-oversize-custom-function-path relax.engine.sft.dataset.oversize.keep_within_sequence_limit
+```
+
+This policy reads `--seq-length` directly; no additional environment variable is needed. With CP=1, samples above 131072 and up to 262144 expanded tokens stay intact in their own micro-batches; longer samples are skipped. Keep `0 < max_tokens_per_gpu × context_parallel_size <= seq_length`, because samples within the packing budget bypass the oversize hook. The policy preserves tokens and loss masks; it does not reduce the memory required by a long sample.
+
+Preference training uses these same options after applying `--preference-max-length` and `--preference-max-completion-length`. The capacity counts both branches together: `keep` preserves the pair in its own micro-batch, while `skip` drops the whole pair.
+
+For `truncate_left`, `truncate_right`, and `custom`, Relax divides the pair budget between the two branches. Left truncation keeps a common prompt suffix; right truncation keeps the start of each branch. A custom function receives each oversized branch and its allocated capacity; returning `None` for either branch drops the whole pair. Processing raises an error if a branch has no supervised answer tokens, the two answers become identical, or their prompts differ.
+
 ::: tip Related dataset flags
 SFT also uses the general dataset flags from [Data Configuration](#data-configuration), in particular `--input-key`, `--label-key`, `--conversation-key-map` (for sharegpt-style datasets), `--multimodal-keys`, `--system-prompt`, and `--tool-key`.
 :::
@@ -469,9 +540,9 @@ SFT also uses the general dataset flags from [Data Configuration](#data-configur
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `--eval-interval` | int | None | Evaluation interval in Rollout rounds |
+| `--eval-interval` | int | None | Evaluation interval in rollout rounds for online RL, or completed optimizer steps for offline training. |
 | `--eval-prompt-data` | str (list) | None | Evaluation datasets in format: `dataset_name /path/to/data.jsonl`. Can specify multiple pairs |
-| `--eval-config` | str | None | OmegaConf YAML/JSON evaluation config file path. When set, overrides `--eval-prompt-data` |
+| `--eval-config` | str | None | Online RL evaluation config in OmegaConf YAML/JSON format; overrides `--eval-prompt-data`. Offline training uses `--eval-prompt-data` or `--eval-size` instead. |
 | `--eval-function-path` | str | None | Evaluation generation function path. When None, uses `--rollout-function-path` |
 | `--skip-eval-before-train` | flag | False | Whether to skip evaluation before training |
 | `--eval-input-key` | str | None | Key for input field in evaluation data. When None, uses `--input-key` |
@@ -490,9 +561,11 @@ SFT also uses the general dataset flags from [Data Configuration](#data-configur
 
 ## Reward Configuration
 
+These flags configure reward computation for generated rollout samples. Use `--loss-type rm` to train a reward model; `--rm-type` selects the scorer used during online RL.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `--rm-type` | str | None | Built-in reward model type |
+| `--rm-type` | str | None | Built-in reward function or service type, such as rule-based `dapo` or `remote_rm` |
 | `--rm-type-fallback` | str | None | Fallback for unknown/missing reward types: `zero` scores 0.0 with a warning, a registered type name routes there. None keeps the error behavior |
 | `--rm-type-infer` | flag | False | Infer the reward type from the sample label via registered matchers when no explicit type is set; conflicts warn and the explicit type wins |
 | `--custom-rm-path` | str | None | Custom reward function path. A single-sample function receives one sample; a batched/group function receives the complete sample list and returns one result per sample. Bypasses format-aware routing |
@@ -532,6 +605,8 @@ SFT also uses the general dataset flags from [Data Configuration](#data-configur
 ---
 
 ## Fault Tolerance Configuration
+
+For local Rollout and ActorFwd recovery, including mode defaults, environment variables, and incompatible options, see [Local Inference Recovery](./inference-recovery.md). Local recovery uses the existing `--use-fault-tolerance` flag when the job meets the documented requirements.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -626,15 +701,32 @@ These environment variables are for tuning and troubleshooting; all are optional
 
 ## Router Configuration
 
+Relax uses the native SGLang router. Use `manual` to keep related requests on the same worker and reuse its prefix/KV cache.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `--use-slime-router` | flag | False | Use SlimeRouter for text-based routing instead of SGLang's token-based routing |
-| `--slime-router-middleware-paths` | str (list) | "" | List of middleware paths |
-| `--slime-router-timeout` | float | None | SlimeRouter HTTP request timeout in seconds |
-| `--slime-router-max-connections` | int | None | SlimeRouter HTTP client maximum connections |
-| `--slime-router-health-check-failure-threshold` | int | 3 | Mark worker as unhealthy after this many consecutive failures |
-| `--slime-router-sticky` | flag | False | Enable sticky-session routing: pin a routing key (read from the `X-SMG-Routing-Key` header) to a worker so repeated requests for the same key reuse that worker's prefix/KV cache. A live pin is never redistributed (only remapped when its worker leaves the healthy set). Requires `--use-slime-router` |
-| `--slime-router-sticky-idle-secs` | float | 600.0 | Evict a sticky key→worker assignment after it has been idle (not routed to) for this many seconds, bounding the map against unbounded routing-key cardinality. Requires `--slime-router-sticky` |
+| `--sglang-router-policy` | str | None | Override the native router policy, for example `manual`, `consistent_hashing`, or `round_robin`. Without an override, the native router defaults to `cache_aware` |
+| `--router-assignment-mode` | str | random | Initial worker selection for a new `manual` routing key: `random`, `min_load` (fewest requests), or `min_group` (fewest keys) |
+| `--router-max-idle-secs` | int | 14400 | Evict a `manual` key-to-worker binding after this many idle seconds |
+| `--router-eviction-interval-secs` | int | 60 | Interval between idle-binding eviction scans |
+
+These native options and defaults are available in Relax's CUDA images. With another environment, check that its installed `sglang-router` provides the `manual` policy and these options.
+
+For sticky routing with least-load initial assignment and a 10-minute idle timeout, use:
+
+```bash
+--sglang-router-policy manual \
+--router-assignment-mode min_load \
+--router-max-idle-secs 600
+```
+
+Relax sends `X-SMG-Routing-Key` for `manual` requests: Agentic Rollout uses the session ID; standard Rollout uses the prompt-group index, falling back to the session ID when no group index is available. A healthy binding stays in place when workers are added. Without a routing key, the native `manual` policy selects a worker randomly. `consistent_hashing` uses the session ID unless a P/D stage uses `manual`, as described below, and can redistribute some keys when the worker set changes.
+
+In P/D mode, `--router-prefill-policy` and `--router-decode-policy` each override the global policy for their stage. Relax sends the affinity key when either effective stage uses `manual` or `consistent_hashing`. Both stages receive the same `X-SMG-Routing-Key`, so standard Rollout gives priority to the prompt-group key whenever either stage uses `manual`, falling back to the session ID when no group index is available. For example, with global `consistent_hashing` and a prefill `manual` override, decode also hashes the group key: different sessions in one prompt group share decode affinity. This preserves manual prompt-group affinity; independent group-based prefill and session-based decode keys are not supported. Agentic Rollout always uses its session ID for affinity. These rules also apply to P/D topology defined through `--sglang-config`.
+
+The Python SlimeRouter, `--use-slime-router`, `--slime-router-*` options, and custom router middleware have been removed. Launches containing the removed flags fail with migration instructions. Remove them from launch scripts; use the native options above for sticky routing. The DeepEyes sticky example now compares `manual` against `round_robin`; its non-sticky baseline no longer uses least-load routing.
+
+With `--use-rollout-routing-replay` (R3), the router must preserve raw `/generate` fields such as `return_routed_experts`. The stock PyPI dependency alone does not meet this requirement. Use the patched router from Relax's CUDA images or follow the [source build instructions](https://github.com/redai-studio/Relax/blob/main/docker/patch/sglang-router/README.md). Relax checks the supported build before launching a managed R3 router. An external router must provide the same R3 capability; its installation cannot be verified from the client's local package.
 
 ---
 

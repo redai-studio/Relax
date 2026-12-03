@@ -3,7 +3,9 @@
 import argparse
 import os
 import sys
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -18,9 +20,14 @@ _pythonpath_entries = [
 ]
 os.environ["PYTHONPATH"] = os.pathsep.join([_RELAX_ROOT, *_pythonpath_entries])
 
+from relax.utils.logging_utils import get_logger  # noqa: E402
+
+
+logger = get_logger(__name__)
 
 _model_load_save_module = None
 _original_load_model_config = None
+_original_transformer_config_from_args = None
 _original_save_file = None
 _provider_override = {}
 _lora_checkpoint_spec = None
@@ -89,7 +96,7 @@ def _build_lora_checkpoint_spec(metadata):
         if len(in_shape) not in (2, 3) or len(out_shape) != len(in_shape):
             raise ValueError(f"Unsupported LoRA adapter shapes: linear_in={in_shape}, linear_out={out_shape}")
         ranks.add(in_shape[-2])
-        if out_shape[-1] != in_shape[-2]:
+        if out_shape[-1] != in_shape[-2] or out_shape[:-2] != in_shape[:-2]:
             raise ValueError(f"LoRA rank mismatch: linear_in={in_shape}, linear_out={out_shape}")
 
     if len(ranks) != 1:
@@ -105,22 +112,27 @@ def _build_lora_checkpoint_spec(metadata):
         "rank": ranks.pop(),
         "target_modules": sorted(model_targets),
         "adapter_keys": set(adapter_shapes),
-        "share_expert_adapters": not any(len(shape) == 3 for shape in adapter_shapes.values()),
+        # Vision layers also prepend a layer axis to otherwise dense adapters.
+        # Only grouped MoE paths carry an expert axis.
+        "share_expert_adapters": not any(
+            ".mlp.experts." in prefix and len(adapter_shapes[pair["in"]]) == 3 for prefix, pair in pairs.items()
+        ),
     }
 
 
 def _checkpoint_adapter_prefix_to_model_target(prefix):
     target = prefix.replace(".mlp.experts.experts.", ".mlp.experts.")
-    vision_layers_prefix = "vision_model.decoder.layers."
-    if target.startswith(vision_layers_prefix):
-        suffix = target[len(vision_layers_prefix) :]
+    for vision_prefix in ("vision_model.decoder.layers.", "vision_model.decoder.deepstack_merger_list."):
+        if not target.startswith(vision_prefix):
+            continue
+        suffix = target[len(vision_prefix) :]
         first_component = suffix.split(".", 1)[0]
         if not first_component.isdigit():
             # Qwen3-VL's vision sharded_state_dict collapses the physical layer
             # index into the ShardedTensor offsets. Recreate every concrete
             # vision layer with a wildcard; adapter coverage below still checks
             # the persistent DCP keys exactly before any weights are loaded.
-            target = f"{vision_layers_prefix}*.{suffix}"
+            target = f"{vision_prefix}*.{suffix}"
     return target
 
 
@@ -217,6 +229,49 @@ def _save_file_ensure_contiguous(tensors, filename, metadata=None):
     return _original_save_file(fixed, filename, metadata=metadata)
 
 
+class _ExportDtypeMapping(Mapping[str, torch.Tensor]):
+    """Keep Bridge's PLE mapping lazy while casting one shard at a time."""
+
+    def __init__(self, weights: Mapping[str, torch.Tensor], dtype: torch.dtype) -> None:
+        self.weights = weights
+        self.dtype = dtype
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.weights)
+
+    def __len__(self) -> int:
+        return len(self.weights)
+
+    def __getitem__(self, name: str) -> torch.Tensor:
+        weight = self.weights[name]
+        return weight.to(self.dtype) if weight.is_floating_point() else weight
+
+
+def _cast_export_weight_dtype(
+    weights: Mapping[str, torch.Tensor], weight_dtype: torch.dtype | None
+) -> Mapping[str, torch.Tensor]:
+    return weights if weight_dtype is None else _ExportDtypeMapping(weights, weight_dtype)
+
+
+def _apply_checkpoint_precision(provider: Any, checkpoint_args: Any) -> None:
+    """Recreate the saved precision, including flags consulted by Bridge's CPU
+    loader; the HF Qwen4Exp provider otherwise defaults to FP32."""
+    if getattr(checkpoint_args, "bf16", False):
+        dtype = torch.bfloat16
+    elif getattr(checkpoint_args, "fp16", False):
+        dtype = torch.float16
+    else:
+        dtype = getattr(checkpoint_args, "params_dtype", None)
+    if dtype is None:
+        return
+    if dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        raise ValueError(f"Unsupported checkpoint parameter dtype: {dtype}")
+    provider.params_dtype = dtype
+    provider.bf16 = dtype == torch.bfloat16
+    provider.fp16 = dtype == torch.float16
+    logger.info("Loading Megatron parameters using checkpoint precision: %s", dtype)
+
+
 # Here we need to patch Megatron Bridge's `load_model_config`, since the checkpoint is saved
 # by Megatron and lack of provider information.
 def _patched_load_model_config(checkpoint_path):
@@ -229,6 +284,7 @@ def _patched_load_model_config(checkpoint_path):
         from megatron.bridge.training.mlm_compat.arguments import _load_args_from_checkpoint
 
         mlm_args = _load_args_from_checkpoint(checkpoint_path)
+        _apply_checkpoint_precision(provider, mlm_args)
         checkpoint_moe_layer_freq = getattr(mlm_args, "moe_layer_freq", None)
         if isinstance(checkpoint_moe_layer_freq, list):
             provider.moe_layer_freq = checkpoint_moe_layer_freq
@@ -246,15 +302,66 @@ def _patched_load_model_config(checkpoint_path):
 
 def _initialize_bridge_patches():
     global _model_load_save_module, _original_load_model_config, _original_save_file
+    global _original_transformer_config_from_args
 
+    import megatron.bridge.training.mlm_compat.arguments as mlm_compat_args_module
     import megatron.bridge.training.model_load_save as model_load_save_module
     import safetensors.torch as safetensors_torch
+    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
 
     _model_load_save_module = model_load_save_module
     _original_load_model_config = model_load_save_module.load_model_config
     _original_save_file = safetensors_torch.save_file
     model_load_save_module.load_model_config = _patched_load_model_config
     safetensors_torch.save_file = _save_file_ensure_contiguous
+    # Older Bridge images cast the entire mapping before yielding its first shard.
+    if hasattr(MegatronModelBridge, "_cast_export_weight_dtype"):
+        MegatronModelBridge._cast_export_weight_dtype = staticmethod(_cast_export_weight_dtype)
+    _original_transformer_config_from_args = mlm_compat_args_module._transformer_config_from_args
+    mlm_compat_args_module._transformer_config_from_args = _patched_transformer_config_from_args
+    # Some Bridge revisions import this helper by name.
+    if (
+        getattr(model_load_save_module, "_transformer_config_from_args", None)
+        is _original_transformer_config_from_args
+    ):
+        model_load_save_module._transformer_config_from_args = _patched_transformer_config_from_args
+
+
+# export_ckpt -> load_model_config rebuilds a *generic* TransformerConfig from the
+# checkpoint's saved CLI args via _transformer_config_from_args. Those args carry
+# cp_partition_mode='contiguous' (a real CLI flag), but NOT
+# experimental_attention_variant='dsv4_hybrid' (the bridge derives that from the HF
+# config; it is not a saved CLI arg). mcore's __post_init__ then raises
+# "cp_partition_mode='contiguous' currently is only supported with dsv4_hybrid."
+# This throwaway config is discarded and replaced by the bridge provider in
+# _patched_load_model_config, and export is single-process (no CP), so neutralize the
+# CP-only args before the generic rebuild.
+def _patched_transformer_config_from_args(mlm_args, *args_, **kwargs_):
+    if getattr(mlm_args, "cp_partition_mode", None) == "contiguous":
+        mlm_args.cp_partition_mode = "zigzag"
+    cp_size = getattr(mlm_args, "context_parallel_size", 1)
+    if isinstance(cp_size, int) and cp_size > 1:
+        mlm_args.context_parallel_size = 1
+    # Same class of problem one arg over: a run using --pipeline-model-parallel-layout
+    # does NOT get that layout into the saved CLI args (mlm_args.pipeline_model_parallel_layout
+    # is None); only decoder_first_pipeline_num_layers survives as a leftover. mcore then
+    # falls back to uniform splitting and raises e.g. for 43 layers / PP=8 / first=6:
+    # "number of layers at middle stage: 37 must be divisible by the middle pipeline
+    # model parallel size 7". load_megatron_model() flattens TP/PP/CP/EP to 1 immediately
+    # after this config is built (model_load_save.py:462-476), so neutralize the pipeline
+    # args here too. Safe: downstream, mlm_args is only read for padded_vocab_size /
+    # make_vocab_size_divisible_by in build_and_load_model().
+    pp_size = getattr(mlm_args, "pipeline_model_parallel_size", 1)
+    if isinstance(pp_size, int) and pp_size > 1:
+        mlm_args.pipeline_model_parallel_size = 1
+        mlm_args.transformer_pipeline_model_parallel_size = 1
+        mlm_args.decoder_first_pipeline_num_layers = None
+        mlm_args.decoder_last_pipeline_num_layers = None
+        mlm_args.pipeline_model_parallel_layout = None
+        mlm_args.virtual_pipeline_model_parallel_size = None
+        mlm_args.num_layers_per_virtual_pipeline_stage = None
+        mlm_args.num_virtual_stages_per_pipeline_rank = None
+    return _original_transformer_config_from_args(mlm_args, *args_, **kwargs_)
 
 
 def _checkpoint_has_mtp(input_dir):
@@ -269,19 +376,18 @@ def _checkpoint_has_mtp(input_dir):
     return any("mtp" in k.lower() for k in metadata.state_dict_metadata)
 
 
-def _export_checkpoint(bridge, input_dir, output_dir, strict):
+@torch.no_grad()
+def _export_checkpoint(bridge, input_dir, output_dir, strict, *, weight_dtype=None):
     """Load torch-dist weights and explicitly merge any reconstructed LoRA on
     HF export."""
     from megatron.bridge.training.model_load_save import temporary_distributed_context
 
+    save_kwargs = {"strict": strict, "merge_adapter_weights": True}
+    if weight_dtype is not None:
+        save_kwargs["weight_dtype"] = weight_dtype
     with temporary_distributed_context(backend="gloo"):
-        megatron_model = bridge.load_megatron_model(input_dir, wrap_with_ddp=False)
-        bridge.save_hf_pretrained(
-            megatron_model,
-            output_dir,
-            strict=strict,
-            merge_adapter_weights=True,
-        )
+        megatron_model = bridge.load_megatron_model(input_dir, wrap_with_ddp=False, use_cpu_initialization=True)
+        bridge.save_hf_pretrained(megatron_model, output_dir, **save_kwargs)
 
 
 if __name__ == "__main__":
@@ -307,6 +413,22 @@ if __name__ == "__main__":
         help="Quantize each exported HF tensor to FP8 before it is buffered for safetensors output.",
     )
     parser.add_argument(
+        "--bf16",
+        action="store_true",
+        help="Export dequantized BF16 weights without scale tensors. Qwen3.8 FP8 origins require an "
+        "explicit choice of --bf16 or --fp8. Other models retain their Bridge default when both flags are omitted.",
+    )
+    parser.add_argument(
+        "--copy-config",
+        action="store_true",
+        help="Copy the origin --origin-hf-dir/config.json to the output verbatim instead of using the "
+        "bridge-regenerated config. Use this for architecture-preserving exports (plain SFT): the bridge "
+        "rewrites config in its own dialect (e.g. DSv4 `compress_rates`/`layer_types` instead of the native "
+        "`compress_ratios`) and the model's native deploy stack expects the original field names. With "
+        "--bf16 the copied config's quantization_config is dropped (weights are dequantized). Do NOT use "
+        "when the architecture changed (e.g. layer-reduced) or with --fp8 (custom quant recipe).",
+    )
+    parser.add_argument(
         "--fp8-strategy",
         choices=["block", "channel", "tensor"],
         default="block",
@@ -327,6 +449,13 @@ if __name__ == "__main__":
         help="Device used for one-tensor-at-a-time FP8 quantization (default: cuda).",
     )
     parser.add_argument(
+        "--max-shard-size-mb",
+        type=int,
+        default=1024,
+        help="Target BF16 safetensors shard size in MiB (default: 1024); a single tensor may exceed it. "
+        "Bounds the output buffer only: loading still requires the full Megatron model in host memory.",
+    )
+    parser.add_argument(
         "--fp8-max-shard-size-mb",
         type=int,
         default=4096,
@@ -334,26 +463,26 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    if args.fp8 and args.bf16:
+        raise ValueError("--fp8 and --bf16 are mutually exclusive: pick one export precision.")
+    if args.copy_config and args.fp8:
+        raise ValueError(
+            "--copy-config and --fp8 are mutually exclusive: --fp8 quantizes with its own recipe, "
+            "so the origin config would misdescribe the exported weights."
+        )
+    if args.max_shard_size_mb <= 0:
+        raise ValueError("--max-shard-size-mb must be positive")
+
     _initialize_bridge_patches()
     from megatron.bridge import AutoBridge
 
-    checkpoint_metadata = _read_checkpoint_metadata(args.input_dir)
-    _lora_checkpoint_spec = _build_lora_checkpoint_spec(checkpoint_metadata)
-    if _lora_checkpoint_spec is None:
-        print("[convert] No LoRA adapter weights detected; exporting the full checkpoint directly")
-    else:
-        print(
-            f"[convert] Detected {len(_lora_checkpoint_spec['adapter_keys']) // 2} LoRA module(s); "
-            "they will be reconstructed and merged into the exported HF weights"
-        )
-
-    if args.fp8:
+    if args.fp8 or args.bf16:
         try:
             output_is_origin = os.path.samefile(args.output_dir, args.origin_hf_dir)
         except FileNotFoundError:
             output_is_origin = os.path.realpath(args.output_dir) == os.path.realpath(args.origin_hf_dir)
         if output_is_origin:
-            raise ValueError("--output-dir must differ from --origin-hf-dir for online FP8 conversion")
+            raise ValueError("--output-dir must differ from --origin-hf-dir for streaming conversion")
     if os.path.exists(args.output_dir) and not args.force:
         raise ValueError(f"Output directory {args.output_dir} already exists. Use --force to overwrite it.")
 
@@ -372,7 +501,23 @@ if __name__ == "__main__":
             raise ValueError("--fp8-device points to CUDA, but torch.cuda.is_available() is false")
 
     print(f"Loading config from {args.origin_hf_dir}")
+    from relax.models.qwen3_8.precision import get_bf16_reference_loader, is_qwen_fp8_source
+
     bridge = AutoBridge.from_hf_pretrained(args.origin_hf_dir, trust_remote_code=True)
+    if not (args.fp8 or args.bf16) and is_qwen_fp8_source(bridge):
+        parser.error("Qwen3.8 FP8 origins require --fp8 to requantize or --bf16 to export dequantized weights")
+
+    checkpoint_metadata = _read_checkpoint_metadata(args.input_dir)
+    _lora_checkpoint_spec = _build_lora_checkpoint_spec(checkpoint_metadata)
+    if _lora_checkpoint_spec is None:
+        print("[convert] No LoRA adapter weights detected; exporting the full checkpoint directly")
+    else:
+        print(
+            f"[convert] Detected {len(_lora_checkpoint_spec['adapter_keys']) // 2} LoRA module(s); "
+            "they will be reconstructed and merged into the exported HF weights"
+        )
+
+    bf16_reference = get_bf16_reference_loader(bridge) if args.bf16 else None
 
     # Use Bridge's provider so the correct model class is created (e.g., Qwen3VLModel
     # instead of GPTModel). This is needed because MLM checkpoints lack run_config.yaml.
@@ -391,25 +536,32 @@ if __name__ == "__main__":
     fp8_writer = None
     source = None
     original_save_generator = None
-    if args.fp8:
+    if args.fp8 or args.bf16:
         state = getattr(bridge.hf_pretrained, "state", None)
         source = getattr(state, "source", None)
         if source is None or not hasattr(source, "key_to_filename_map"):
-            raise ValueError("Online FP8 conversion requires --origin-hf-dir to contain safetensors weights")
-        fp8_writer = StreamingFP8Writer(
-            source.key_to_filename_map,
-            args.fp8_strategy,
-            fp8_block_size,
-            args.fp8_device,
-            args.fp8_max_shard_size_mb * 1024**2,
-        )
+            raise ValueError("Streaming conversion requires --origin-hf-dir to contain safetensors weights")
         original_save_generator = source.save_generator
-        source.save_generator = fp8_writer.save_generator
-        print(
-            f"[convert] Enabled streaming FP8: strategy={args.fp8_strategy}, "
-            f"block_size={fp8_block_size}, device={args.fp8_device}, "
-            f"max_shard_size_mb={args.fp8_max_shard_size_mb}"
-        )
+        if args.fp8:
+            fp8_writer = StreamingFP8Writer(
+                source.key_to_filename_map,
+                args.fp8_strategy,
+                fp8_block_size,
+                args.fp8_device,
+                args.fp8_max_shard_size_mb * 1024**2,
+                source_config=bridge.hf_pretrained.config.to_dict(),
+            )
+            source.save_generator = fp8_writer.save_generator
+            logger.info("Enabled streaming FP8: max_shard_size_mb=%d", args.fp8_max_shard_size_mb)
+        else:
+            from relax.utils.quant_cast.fp8_checkpoint import StreamingHFWriter
+
+            hf_writer = StreamingHFWriter(source.key_to_filename_map, args.max_shard_size_mb * 1024**2)
+            source.save_generator = hf_writer.save_generator
+            logger.info(
+                "Enabled streaming BF16: max_shard_size_mb=%d; the full Megatron model still resides in CPU memory",
+                args.max_shard_size_mb,
+            )
 
     print(f"Exporting checkpoint from {args.input_dir} to {args.output_dir}")
     try:
@@ -418,6 +570,7 @@ if __name__ == "__main__":
             args.input_dir,
             args.output_dir,
             strict=not allow_missing_mtp_keys,
+            weight_dtype=torch.bfloat16 if args.bf16 else None,
         )
     finally:
         if source is not None and original_save_generator is not None:
@@ -437,6 +590,7 @@ if __name__ == "__main__":
             args.output_dir,
             reference_hf_dir=args.origin_hf_dir,
             supplement_mtp=allow_missing_mtp_keys,
+            bf16_reference_weight=bf16_reference,
         )
         if reconcile_summary["ghosts"]:
             print(
@@ -449,26 +603,90 @@ if __name__ == "__main__":
     import json
     import shutil
 
+    # Produce config.json.
+    #
+    # The bridge regenerates config from the (unquantized) Megatron provider in ITS OWN
+    # dialect: for DSv4 it emits `compress_rates` (dict) + `layer_types` instead of the
+    # native per-layer `compress_ratios` list, drops `num_hash_layers`, and omits
+    # `quantization_config`. The model's native deploy stack (e.g. DeepSeek's sglang
+    # script) indexes `compress_ratios[layer_id]`, so a bridge-dialect config fails with
+    # "compress_ratios not found".
+    #
+    # --copy-config: for an architecture-preserving export (plain SFT) the ORIGIN config
+    # already describes these weights exactly, so copy it verbatim — a clean, byte-for-byte
+    # native config whose quantization_config matches the re-quantized weights. With --bf16
+    # the weights are dequantized, so the copied config's quantization_config is removed.
+    #
+    # Default (no --copy-config): keep the bridge-regenerated config, make it
+    # transformers-4.x consumable, carry the quantization_config over when the weights are
+    # quantized, and restore native fields the bridge dropped (guarded by matching
+    # model_type + num_hidden_layers). Safe for arch-changed / custom exports.
+    from relax.utils.hf_export import write_bf16_export_config
+
     cfg_path = os.path.join(args.output_dir, "config.json")
+    origin_cfg_path = os.path.join(args.origin_hf_dir, "config.json")
     if os.path.isfile(cfg_path):
-        with open(cfg_path) as f:
-            cfg = json.load(f)
-        rope_params = cfg.get("rope_parameters")
-        if isinstance(rope_params, dict):
-            cfg.setdefault("rope_theta", rope_params.get("rope_theta"))
-            cfg.setdefault("rope_scaling", None)
-        if "dtype" in cfg and "torch_dtype" not in cfg:
-            cfg["torch_dtype"] = cfg["dtype"]
-        cfg["transformers_version"] = "4.51.0"
-        if fp8_writer is not None:
-            cfg["quantization_config"] = build_quantization_config(
-                args.fp8_strategy,
-                fp8_block_size,
-                fp8_writer.result.modules_to_not_convert,
+        if args.copy_config:
+            if not os.path.isfile(origin_cfg_path):
+                raise ValueError("--copy-config requires --origin-hf-dir to contain a config.json")
+            shutil.copyfile(origin_cfg_path, cfg_path)
+            print(f"[convert] copied origin config.json to {cfg_path}")
+        else:
+            with open(cfg_path) as f:
+                cfg = json.load(f)
+            origin_cfg = None
+            if os.path.isfile(origin_cfg_path):
+                with open(origin_cfg_path) as f:
+                    origin_cfg = json.load(f)
+            same_arch = origin_cfg is not None and (
+                origin_cfg.get("model_type") == cfg.get("model_type")
+                and origin_cfg.get("num_hidden_layers") == cfg.get("num_hidden_layers")
             )
-        with open(cfg_path, "w") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
-        print(f"[convert] post-processed {cfg_path} for transformers 4.x compatibility")
+            rope_params = cfg.get("rope_parameters")
+            if isinstance(rope_params, dict):
+                cfg.setdefault("rope_theta", rope_params.get("rope_theta"))
+                cfg.setdefault("rope_scaling", None)
+            if "dtype" in cfg and "torch_dtype" not in cfg:
+                cfg["torch_dtype"] = cfg["dtype"]
+            cfg["transformers_version"] = "4.51.0"
+            if fp8_writer is not None:
+                cfg["quantization_config"] = build_quantization_config(
+                    args.fp8_strategy,
+                    fp8_block_size,
+                    fp8_writer.result.modules_to_not_convert,
+                )
+                if cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text"):
+                    cfg.get("text_config", cfg)["ple_embedding_dtype"] = "bfloat16"
+            elif "quantization_config" not in cfg:
+                index_path = os.path.join(args.output_dir, "model.safetensors.index.json")
+                output_is_quantized = False
+                if os.path.isfile(index_path):
+                    with open(index_path) as f:
+                        weight_map = json.load(f).get("weight_map", {})
+                    output_is_quantized = any(
+                        k.endswith(".scale") or k.endswith("weight_scale_inv") for k in weight_map
+                    )
+                if output_is_quantized and origin_cfg is not None and origin_cfg.get("quantization_config"):
+                    cfg["quantization_config"] = origin_cfg["quantization_config"]
+                    print("[convert] carried quantization_config over from origin (quantized weights).")
+            if same_arch and origin_cfg is not None:
+                restored = [k for k in origin_cfg if k not in cfg]
+                for k in restored:
+                    cfg[k] = origin_cfg[k]
+                if restored:
+                    print(
+                        f"[convert] restored {len(restored)} native config field(s) dropped by the "
+                        f"bridge: {sorted(restored)}"
+                    )
+            with open(cfg_path, "w") as f:
+                json.dump(cfg, f, indent=2, ensure_ascii=False)
+            print(
+                f"[convert] post-processed {cfg_path} (bridge-config path; pass --copy-config for a "
+                "byte-identical native config)"
+            )
+
+        if args.bf16:
+            write_bf16_export_config(cfg_path)
 
     for fname in ("tokenizer_config.json", "vocab.json", "merges.txt"):
         src = os.path.join(args.origin_hf_dir, fname)

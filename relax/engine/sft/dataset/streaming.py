@@ -8,15 +8,24 @@ import threading
 import time
 from dataclasses import dataclass
 from numbers import Integral
+from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 import torch
 
-from relax.engine.sft.dataset.chat_template import render_to_text, render_with_loss_mask
+from relax.engine.sft.dataset.chat_template import (
+    render_text_chat_batch,
+    render_to_text,
+    render_with_loss_mask,
+    supports_text_chat_batching,
+)
+from relax.engine.sft.dataset.cpt import build_cpt_sample, mask_cpt_media_tokens, render_cpt, truncate_qwen3_5_cpt
+from relax.engine.sft.dataset.image_transport import ImageReferenceTransport
 from relax.engine.sft.dataset.multimodal import (
     has_multimodal_content,
     preprocess_multimodal,
     preprocess_multimodal_async,
+    take_preprocess_stats,
 )
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 from relax.utils.data.data_utils import (
@@ -25,13 +34,57 @@ from relax.utils.data.data_utils import (
     count_message_multimodal_items,
     resolve_path_plan,
 )
+from relax.utils.data.image_refs import SFT_IMAGE_REFS_FIELD
+from relax.utils.data.kimi_k3 import (
+    KIMI_K3_SFT_LOSS_MASK,
+    KIMI_K3_SFT_REQUEST,
+    is_kimi_k3_tokenizer,
+    make_kimi_k3_sft_request,
+)
 from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+from relax.utils.types import MultimodalTypes
 
 
 logger = get_logger(__name__)
 
 _LEARN_ROLES = {"assistant", "function_call"}
+
+# One-shot marker so the ms-swift `loss` notice is logged once per process, not per row.
+_LOSS_FIELD_SEEN = False
+
+
+def _resolve_learn_flag(raw: dict, role: str) -> bool:
+    """Decide whether a message contributes to the SFT loss.
+
+    Precedence:
+      1. ``learn`` — Relax's native flag, wins when present.
+      2. ``loss``  — ms-swift's per-message flag, another spelling of the same
+         idea (``{"role": "assistant", "loss": false}`` means "render this turn but
+         do not train on it"). ms-swift honours it in
+         ``LossScale.__call__``/``_inner_call``, where a falsy ``loss`` short-circuits
+         to weight 0.0 ahead of any base-strategy decision.
+      3. ``step_loss_mask == 0`` — exclude original Slime trajectory turns.
+      4. Role default. A nonzero step mask does not make user/tool turns learnable.
+
+    Ignoring ``loss`` silently trains on turns the dataset explicitly excluded.
+    """
+    if "learn" in raw:
+        return bool(raw["learn"])
+    if "loss" in raw:
+        global _LOSS_FIELD_SEEN
+        if not _LOSS_FIELD_SEEN:
+            _LOSS_FIELD_SEEN = True
+            logger.info(
+                "SFT data carries per-message 'loss' flags (ms-swift convention); "
+                "honouring them with the same meaning as 'learn'. Messages with loss=false are "
+                "rendered into the context but excluded from the loss."
+            )
+        return bool(raw["loss"])
+    if raw.get("step_loss_mask") == 0:
+        return False
+    return role in _LEARN_ROLES
 
 
 class SFTMultimodalContractError(ValueError):
@@ -48,6 +101,11 @@ class ProcessedSample:
     multimodal_train_inputs: dict[str, Any] | None
     source_idx: int
     classification_label: torch.Tensor | None = None
+    # --sft-image-preprocess-on-rank: ordered image-ref descriptor replacing
+    # the dropped pixel_values; None keeps the pixel-shipping default mode.
+    image_refs_descriptor: dict[str, Any] | None = None
+    pre_shifted_labels: torch.Tensor | None = None
+    dataset_id: int | None = None
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -60,6 +118,27 @@ def _as_list(value: Any) -> list[Any]:
     return [value]
 
 
+def _assistant_quotes_media_tags(row: dict[str, Any], prompt_key: str, multimodal_keys: dict[str, str] | None) -> bool:
+    """Recognize assistant-only literal tags in conversations without media."""
+    if not multimodal_keys or any(row.get(key) for key in multimodal_keys.values()):
+        return False
+    messages = row.get(prompt_key)
+    if not isinstance(messages, list):
+        return False
+    markers = tuple(media.placeholder for media in MultimodalTypes.all() if media.name in multimodal_keys)
+    if len(markers) != len(multimodal_keys):
+        return False
+    found = False
+    for message in messages:
+        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+            return False
+        if any(marker in message["content"] for marker in markers):
+            if message.get("role") != "assistant":
+                return False
+            found = True
+    return found
+
+
 def _validate_multimodal_contract(
     row: dict[str, Any],
     prompt: str | list[Any],
@@ -68,7 +147,7 @@ def _validate_multimodal_contract(
     multimodal_keys: dict[str, str] | None,
     source_name: str,
 ) -> None:
-    message_counts = count_message_multimodal_items(prompt)
+    message_counts = count_message_multimodal_items(prompt, literal_modalities=set(multimodal_keys or {}))
     inline_media = collect_message_multimodal_data(prompt)
     mismatches = {}
     for media_name, message_count in message_counts.items():
@@ -112,7 +191,9 @@ def _validate_resolved_multimodal_contract(
     row_index: int,
     source_name: str,
 ) -> dict[str, list[Any]]:
-    message_counts = count_message_multimodal_items(messages)
+    # Configured placeholders have already become structured items. Remaining
+    # literal tags (for example HTML <audio>) are ordinary training text.
+    message_counts = count_message_multimodal_items(messages, literal_modalities=set())
     media = collect_message_multimodal_data(messages)
     mismatches = {
         media_name: {"message_count": message_count, "resolved_source_count": len(media[media_name])}
@@ -133,12 +214,51 @@ def _normalize_tools(value: Any) -> list[dict] | None:
     if value is None:
         return None
     if isinstance(value, str):
+        if not value or value.isspace():
+            return None
         value = json.loads(value)
     elif hasattr(value, "tolist"):
         value = value.tolist()
     if not isinstance(value, list):
         raise TypeError(f"tools must be a list, got {type(value)}")
-    return value
+    tools = []
+    for index, tool in enumerate(value):
+        if isinstance(tool, str):
+            tool = json.loads(tool)
+        if not isinstance(tool, dict):
+            raise TypeError(f"tools[{index}] must be a JSON object, got {type(tool)}")
+        tools.append(tool)
+    return tools
+
+
+def _normalize_tool_calls(value: Any) -> list[dict] | None:
+    """Decode function arguments without mutating the reader's cached row."""
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise TypeError(f"tool_calls must be a list, got {type(value)}")
+    calls = []
+    for index, call in enumerate(value):
+        if not isinstance(call, dict):
+            raise TypeError(f"tool_calls[{index}] must be an object, got {type(call)}")
+        call = dict(call)
+        if "function" in call:
+            function = call["function"]
+            if not isinstance(function, dict):
+                raise TypeError(f"tool_calls[{index}].function must be an object, got {type(function)}")
+            function = dict(function)
+            if "arguments" in function:
+                arguments = function["arguments"]
+                if isinstance(arguments, str):
+                    arguments = json.loads(arguments) if arguments.strip() else {}
+                if not isinstance(arguments, dict):
+                    raise TypeError(
+                        f"tool_calls[{index}].function.arguments must be a JSON object, got {type(arguments)}"
+                    )
+                function["arguments"] = arguments
+            call["function"] = function
+        calls.append(call)
+    return calls
 
 
 def _apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) -> list[dict]:
@@ -176,20 +296,62 @@ def _apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) ->
 def _canonicalize_messages(raw_messages: list[dict], *, require_response: bool) -> list[CanonicalMessage]:
     messages: list[CanonicalMessage] = []
     has_learn = False
+    tool_names_by_id = {}
+    for raw in raw_messages:
+        for tool_call in raw.get("tool_calls") or []:
+            if not isinstance(tool_call, dict):
+                continue
+            function = tool_call.get("function")
+            if tool_call.get("id") and isinstance(function, dict) and function.get("name"):
+                tool_names_by_id[tool_call["id"]] = function["name"]
+
     for raw in raw_messages:
         role = raw.get("role")
         if role is None:
             raise ValueError(f"SFT message missing role: {raw}")
-        if "content" not in raw:
+        if "content" not in raw and not (role == "assistant" and raw.get("tool_calls")):
             raise ValueError(f"SFT message missing content: {raw}")
-        learn = bool(raw.get("learn", role in _LEARN_ROLES))
+        content = raw.get("content")
+        if content is None and role == "assistant" and raw.get("tool_calls"):
+            content = ""
+        if role == "tool_call":
+            # Multimodal build_messages wraps string content in text parts.
+            if isinstance(content, list):
+                if any(not isinstance(part, dict) or part.get("type") != "text" for part in content):
+                    raise ValueError("SFT tool_call content must contain only JSON text.")
+                content = "".join(part["text"] for part in content)
+            call = json.loads(content) if isinstance(content, str) else content
+            if not isinstance(call, dict) or not isinstance(call.get("name"), str) or not call["name"]:
+                raise ValueError("SFT tool_call content must be a JSON object with a nonempty name.")
+            tool_call = {
+                "type": "function",
+                "function": {"name": call["name"], "arguments": call.get("arguments", {})},
+            }
+            normalized_tool_calls = _normalize_tool_calls([tool_call])
+            assert normalized_tool_calls is not None
+            tool_call = normalized_tool_calls[0]
+            learn = _resolve_learn_flag(raw, "assistant")
+            has_learn = has_learn or learn
+            if messages and messages[-1].role == "assistant" and messages[-1].learn == learn:
+                previous = messages[-1]
+                previous.tool_calls = [*(previous.tool_calls or []), tool_call]
+            else:
+                messages.append(CanonicalMessage(role="assistant", content="", learn=learn, tool_calls=[tool_call]))
+            continue
+        if role == "tool_response":
+            role = "tool"
+        learn = _resolve_learn_flag(raw, role)
         has_learn = has_learn or learn
+        tool_call_id = raw.get("tool_call_id")
         messages.append(
             CanonicalMessage(
                 role=role,
-                content=raw["content"],
+                content=content,
                 learn=learn,
-                tool_calls=raw.get("tool_calls"),
+                tool_calls=_normalize_tool_calls(raw.get("tool_calls")),
+                tool_call_id=tool_call_id,
+                name=raw.get("name") or tool_names_by_id.get(tool_call_id),
+                reasoning_content=raw.get("reasoning_content"),
             )
         )
     if require_response and not has_learn:
@@ -211,6 +373,7 @@ def _build_canonical_sample_from_row(
     source_name: str,
     task_type: str = "causal_lm",
     conversation_key_map: dict[str, str] | None = None,
+    assistant_media_tags_as_text: bool = False,
 ) -> CanonicalSample:
     prompt = row.get(prompt_key)
     if prompt is None:
@@ -230,6 +393,25 @@ def _build_canonical_sample_from_row(
             # mutate the reader's cache.
             prompt = _apply_conversation_key_map(prompt, conversation_key_map)
             row = {**row, prompt_key: prompt}
+        if "message_loss_mask" in row:
+            message_mask = row["message_loss_mask"]
+            if not isinstance(message_mask, list) or len(message_mask) != len(prompt):
+                raise ValueError("message_loss_mask must have exactly one entry per input message")
+            if any(not isinstance(value, (bool, Integral)) or value not in (0, 1) for value in message_mask):
+                raise ValueError("message_loss_mask entries must be 0 or 1")
+            prompt = [{**message, "learn": bool(value)} for message, value in zip(prompt, message_mask, strict=True)]
+            row = {**row, prompt_key: prompt}
+        # OpenAI tool-call messages may have null content. Normalize before
+        # build_messages walks multimodal parts; canonicalization happens later.
+        prompt = [
+            {**message, "content": ""}
+            if message.get("role") == "assistant" and message.get("content") is None and message.get("tool_calls")
+            else message
+            for message in prompt
+        ]
+        row = {**row, prompt_key: prompt}
+        if assistant_media_tags_as_text and _assistant_quotes_media_tags(row, prompt_key, multimodal_keys):
+            multimodal_keys = None
         _validate_multimodal_contract(
             row,
             prompt,
@@ -306,11 +488,80 @@ def _build_canonical_sample_from_row(
     )
 
 
-def _build_reader(path: str | list[str] | tuple[str, ...]):
+def _build_reader(path: str | list[str] | tuple[str, ...], **reader_kwargs: Any):
+    if isinstance(path, str) and Path(path).suffix.lower() in {".yaml", ".yml"}:
+        from relax.engine.sft.dataset.mixture import WeightedMixtureStreamingReader
+
+        return WeightedMixtureStreamingReader.from_yaml(path, **reader_kwargs)
     paths, row_slice = resolve_path_plan(path)
     if len(paths) == 1 and row_slice is None:
-        return StreamingReader(paths[0])
-    return CompositeStreamingReader(paths, row_slice)
+        return StreamingReader(paths[0], **reader_kwargs)
+    return CompositeStreamingReader(paths, row_slice, **reader_kwargs)
+
+
+def apply_oversize_strategy(
+    *,
+    tokens: torch.Tensor,
+    loss_mask: torch.Tensor,
+    capacity: int | None,
+    strategy: str,
+    custom_fn: Callable[..., Optional[tuple[torch.Tensor, torch.Tensor]]] | None,
+    idx: int,
+    has_multimodal: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Apply the selected oversize policy to one token sequence and its
+    mask."""
+    n = int(tokens.shape[0])
+    cap = capacity
+    if cap is None or n <= cap:
+        return tokens, loss_mask
+    if strategy == "skip":
+        logger.warning(
+            f"SFTStreamingDataset[oversize=skip]: sample idx={idx} expanded length {n} "
+            f"exceeds per-GPU capacity {cap}; skipping."
+        )
+        return None
+    if strategy == "keep":
+        logger.warning(
+            f"SFTStreamingDataset[oversize=keep]: sample idx={idx} expanded length {n} "
+            f"exceeds per-GPU capacity {cap}; keeping unchanged (may OOM or be dropped "
+            f"by the dynamic batcher downstream)."
+        )
+        return tokens, loss_mask
+    if strategy in ("truncate_left", "truncate_right"):
+        if has_multimodal:
+            logger.warning(
+                f"SFTStreamingDataset[oversize={strategy}]: sample idx={idx} expanded length {n} "
+                f"exceeds per-GPU capacity {cap} and is multimodal; truncating tokens in-place "
+                f"WILL misalign multimodal_train_inputs."
+            )
+        if strategy == "truncate_left":
+            tokens_t = tokens[-cap:].contiguous()
+            mask_t = loss_mask[-cap:].contiguous()
+        else:
+            tokens_t = tokens[:cap].contiguous()
+            mask_t = loss_mask[:cap].contiguous()
+        logger.warning(
+            f"SFTStreamingDataset[oversize={strategy}]: sample idx={idx} expanded length {n} "
+            f"exceeds per-GPU capacity {cap}; truncated to {int(tokens_t.shape[0])} tokens."
+        )
+        return tokens_t, mask_t
+    if strategy == "custom":
+        assert custom_fn is not None
+        result = custom_fn(tokens=tokens, loss_mask=loss_mask, capacity=cap, idx=idx)
+        if result is None:
+            logger.warning(
+                f"SFTStreamingDataset[oversize=custom]: sample idx={idx} expanded length {n} "
+                f"exceeds per-GPU capacity {cap}; custom function returned None; skipping."
+            )
+            return None
+        tokens_t, mask_t = result
+        logger.warning(
+            f"SFTStreamingDataset[oversize=custom]: sample idx={idx} expanded length {n} "
+            f"exceeds per-GPU capacity {cap}; custom function returned {int(tokens_t.shape[0])} tokens."
+        )
+        return tokens_t, mask_t
+    raise ValueError(f"unknown oversize strategy: {strategy!r}")
 
 
 class SFTStreamingDataset:
@@ -347,7 +598,41 @@ class SFTStreamingDataset:
         classification_sentinel_token_id: int | None = None,
         loss_last_turn_only: bool = False,
         loss_ignore_empty_think: bool = False,
+        loss_mask_reasoning: bool = False,
+        training_mode: str = "sft",
+        cpt_template: str = "raw",
+        line_offsets_cache: dict | None = None,
+        image_preprocess_on_rank: bool = False,
     ) -> None:
+        if training_mode not in {"sft", "cpt"}:
+            raise ValueError(f"Unknown SFT training mode: {training_mode!r}")
+        self.training_mode = training_mode
+        if cpt_template not in {"raw", "qwen3_5", "multimodal"}:
+            raise ValueError(f"Unknown CPT template: {cpt_template!r}")
+        if cpt_template != "raw" and training_mode != "cpt":
+            raise ValueError("A CPT template requires training_mode=cpt")
+        self.cpt_template = cpt_template
+        if training_mode == "cpt":
+            if task_type != "causal_lm":
+                raise ValueError("CPT requires task_type=causal_lm")
+            if any(
+                (
+                    label_key,
+                    multimodal_keys if cpt_template != "multimodal" else None,
+                    conversation_key_map if cpt_template != "multimodal" else None,
+                    tool_key,
+                    system_prompt,
+                    apply_chat_template_kwargs if cpt_template != "multimodal" else None,
+                    loss_last_turn_only,
+                    loss_ignore_empty_think,
+                    loss_mask_reasoning,
+                )
+            ):
+                raise ValueError("CPT does not support chat, label, multimodal, or selective-loss options")
+            if oversize_strategy == "custom":
+                raise ValueError("CPT does not support custom oversize callbacks that can change loss masks")
+            if capacity is not None and capacity < 2:
+                raise ValueError("CPT capacity must be >= 2")
         self.path = path
         self.tokenizer = tokenizer
         self.processor_pool = processor_pool
@@ -360,7 +645,7 @@ class SFTStreamingDataset:
         self.tool_key = tool_key
         self.system_prompt = system_prompt
         self.source_name = source_name
-        self.require_response = require_response
+        self.require_response = require_response and training_mode != "cpt"
         self._pad_token_ids: frozenset[int] = frozenset(pad_token_ids or ())
         # Forwarded into tokenizer.apply_chat_template() via render_with_loss_mask
         # / render_to_text. Lets callers (and per-sample metadata) override the
@@ -371,6 +656,8 @@ class SFTStreamingDataset:
         self.task_type = task_type
         self.num_labels = num_labels
         self.problem_type = problem_type
+        if loss_mask_reasoning and task_type != "causal_lm":
+            raise ValueError("Reasoning masking requires task_type=causal_lm")
         self.classification_sentinel_token_id = classification_sentinel_token_id
         if self.task_type == "seq_cls":
             valid_problem_types = {"single_label_classification", "multi_label_classification"}
@@ -389,6 +676,8 @@ class SFTStreamingDataset:
                 raise ValueError("SFTStreamingDataset seq_cls capacity must be >= 2")
         self.loss_last_turn_only = loss_last_turn_only
         self.loss_ignore_empty_think = loss_ignore_empty_think
+        self.loss_mask_reasoning = loss_mask_reasoning
+        self._image_transport = ImageReferenceTransport(image_preprocess_on_rank)
 
         valid_strategies = {"skip", "keep", "truncate_left", "truncate_right", "custom"}
         if oversize_strategy not in valid_strategies:
@@ -412,16 +701,26 @@ class SFTStreamingDataset:
         self._first_error: BaseException | None = None
         self._error_lock = threading.Lock()
 
-        self.reader = _build_reader(path)
+        self.reader = _build_reader(path, line_offsets_cache=line_offsets_cache)
         self.index_manager = IndexManager(len(self.reader), seed=seed)
 
         self._prefetch: PrefetchBuffer | None = None
         if prefetch_max_cached > 0:
+            # SFT initializes a processor pool even for text-only datasets.
+            # Actual media samples are excluded by the batch renderer.
+            batch_text = (
+                training_mode == "sft"
+                and task_type == "causal_lm"
+                and not multimodal_keys
+                and not (loss_last_turn_only or loss_ignore_empty_think or loss_mask_reasoning)
+                and supports_text_chat_batching(tokenizer, apply_chat_template_kwargs)
+            )
             self._prefetch = PrefetchBuffer(
                 process_fn=self._process_one_safe,
                 chunk_size=prefetch_chunk_size,
                 max_cached=prefetch_max_cached,
                 num_workers=prefetch_num_workers,
+                process_batch_fn=self._process_text_batch if batch_text else None,
             )
             logger.info(
                 f"SFTStreamingDataset: prefetch enabled "
@@ -530,6 +829,8 @@ class SFTStreamingDataset:
     def get_canonical_sample(self, idx: int, *, row: dict[str, Any] | None = None) -> CanonicalSample:
         if row is None:
             row = self.reader[idx]
+        if self.training_mode == "cpt" and self.cpt_template != "multimodal":
+            return build_cpt_sample(row, prompt_key=self.prompt_key, source_name=self.source_name, row_index=idx)
         return _build_canonical_sample_from_row(
             row,
             row_index=idx,
@@ -543,6 +844,11 @@ class SFTStreamingDataset:
             require_response=self.require_response,
             source_name=self.source_name,
             task_type=self.task_type,
+            assistant_media_tags_as_text=(
+                self.training_mode == "sft"
+                and self.task_type == "causal_lm"
+                and Envs.RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT
+            ),
         )
 
     def get_classification_label(self, idx: int, *, row: dict[str, Any] | None = None) -> torch.Tensor | None:
@@ -691,6 +997,12 @@ class SFTStreamingDataset:
                 f"SFTStreamingDataset.get_batch_async (prefetch): returned {len(samples)}/{n} samples "
                 f"after {attempts} attempts."
             )
+        stats = take_preprocess_stats()
+        if stats["samples"]:
+            logger.info(
+                f"SFT batch preprocess: {int(stats['samples'])} samples — pool {stats['pool_s']:.1f}s "
+                f"(worker-side media load + processor, wall for {len(samples)} samples)"
+            )
         return samples, crossed_epoch
 
     def _get_batch_inline(self, n: int) -> tuple[list[ProcessedSample], bool]:
@@ -759,7 +1071,28 @@ class SFTStreamingDataset:
             return None
 
     def _process_one(self, idx: int) -> ProcessedSample | None:
-        rendered = self._render_one(idx)
+        return self._process_rendered(self._render_one(idx))
+
+    def _process_text_batch(self, indices: list[int]) -> list[ProcessedSample | None]:
+        """Leave batch errors to the prefetch scheduler and its scalar
+        retries."""
+        loaded = []
+        for position, idx in enumerate(indices):
+            row = self.reader[idx]
+            sample = self._canonical_sample_or_skip(idx, row)
+            if sample is not None:
+                loaded.append((position, idx, row, sample))
+        encoded = render_text_chat_batch(
+            [sample for _, _, _, sample in loaded],
+            tokenizer=self.tokenizer,
+            apply_chat_template_kwargs=self.apply_chat_template_kwargs,
+        )
+        results = [None] * len(indices)
+        for (position, idx, row, sample), encoding in zip(loaded, encoded, strict=True):
+            results[position] = self._process_rendered(self._render_sample(idx, row, sample, encoding=encoding))
+        return results
+
+    def _process_rendered(self, rendered: "_RenderedSample | None") -> ProcessedSample | None:
         if rendered is None:
             return None
         try:
@@ -767,6 +1100,7 @@ class SFTStreamingDataset:
                 rendered.sample,
                 processor_pool=self.processor_pool,
                 rendered_text=rendered.rendered_text or "",
+                **({"processor_kwargs": rendered.processor_kwargs} if rendered.processor_kwargs else {}),
             )
         except Exception as exc:
             if not self._skip_multimodal_processing_error(rendered, exc):
@@ -778,20 +1112,57 @@ class SFTStreamingDataset:
         if self.tokenizer is None:
             raise RuntimeError("SFTStreamingDataset: tokenizer is required for _render_one")
         row = self.reader[idx]
+        sample = self._canonical_sample_or_skip(idx, row)
+        if sample is None:
+            return None
+        return self._render_sample(idx, row, sample)
+
+    def _canonical_sample_or_skip(self, idx: int, row: dict[str, Any]) -> CanonicalSample | None:
         try:
-            sample = self.get_canonical_sample(idx, row=row)
+            return self.get_canonical_sample(idx, row=row)
         except SFTMultimodalContractError as exc:
             if self._invalid_multimodal_strategy == "error":
                 raise
             logger.warning(f"SFTStreamingDataset[invalid-multimodal=skip]: {exc} Skipping.")
             return None
-        short_ids, short_mask = render_with_loss_mask(
-            sample,
-            tokenizer=self.tokenizer,
-            apply_chat_template_kwargs=self.apply_chat_template_kwargs,
-            last_turn_only=self.loss_last_turn_only,
-            ignore_empty_think=self.loss_ignore_empty_think,
-        )
+
+    def _render_sample(
+        self,
+        idx: int,
+        row: dict[str, Any],
+        sample: CanonicalSample,
+        *,
+        encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> "_RenderedSample | None":
+        cpt_rendered_text = None
+        if encoding is not None:
+            short_ids, short_mask = encoding
+        elif self.training_mode == "cpt" and self.cpt_template == "multimodal":
+            # Generation-only prefixes must never become CPT targets.
+            effective_kwargs = {
+                **(self.apply_chat_template_kwargs or {}),
+                **(sample.metadata.get("apply_chat_template_kwargs") or {}),
+            }
+            if effective_kwargs.get("add_generation_prompt") or effective_kwargs.get("add_non_thinking_prefix"):
+                raise ValueError("Multimodal CPT cannot append generation prompts")
+            # Use exactly the processor's rendered text, including user turns.
+            text = render_to_text(
+                sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.apply_chat_template_kwargs
+            )
+            cpt_rendered_text = text
+            short_ids = torch.tensor(self.tokenizer.encode(text, add_special_tokens=False), dtype=torch.long)
+            short_mask = mask_cpt_media_tokens(short_ids, self.tokenizer, self._pad_token_ids)
+        elif self.training_mode == "cpt":
+            short_ids, short_mask = render_cpt(sample, tokenizer=self.tokenizer, template=self.cpt_template)
+        else:
+            short_ids, short_mask = render_with_loss_mask(
+                sample,
+                tokenizer=self.tokenizer,
+                apply_chat_template_kwargs=self.apply_chat_template_kwargs,
+                last_turn_only=self.loss_last_turn_only,
+                ignore_empty_think=self.loss_ignore_empty_think,
+                mask_reasoning=self.loss_mask_reasoning,
+            )
         n = int(short_ids.shape[0])
         effective_n = n + 1 if self.task_type == "seq_cls" else n
         if self.capacity is not None and effective_n > self.capacity and self._oversize_strategy == "skip":
@@ -801,13 +1172,37 @@ class SFTStreamingDataset:
             )
             return None
         rendered_text = None
+        processor_kwargs = None
+        image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
         if has_multimodal_content(sample):
-            rendered_text = render_to_text(
-                sample,
-                tokenizer=self.tokenizer,
-                apply_chat_template_kwargs=self.apply_chat_template_kwargs,
-                last_turn_only=self.loss_last_turn_only,
-            )
+            if is_kimi_k3_tokenizer(self.tokenizer):
+                # Image dimensions are only known inside the processor worker.
+                # K3 must encode its original segments after those prompts are
+                # available; a rendered string would lose literal-token safety.
+                processor_kwargs = {
+                    KIMI_K3_SFT_REQUEST: make_kimi_k3_sft_request(
+                        sample,
+                        self.apply_chat_template_kwargs,
+                        last_turn_only=self.loss_last_turn_only,
+                        ignore_empty_think=self.loss_ignore_empty_think,
+                    )
+                }
+            else:
+                rendered_text = cpt_rendered_text or render_to_text(
+                    sample,
+                    tokenizer=self.tokenizer,
+                    apply_chat_template_kwargs=self.apply_chat_template_kwargs,
+                    last_turn_only=self.loss_last_turn_only,
+                )
+                if _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids):
+                    # Packed image groups are rebuilt from input IDs on the
+                    # actor. Per-row [1, T] token types cannot be concatenated
+                    # as encoder inputs across different-length samples.
+                    processor_kwargs = {
+                        "return_mm_token_type_ids": False,
+                        "return_tensors": "pt",
+                        "add_special_tokens": False,
+                    }
         return _RenderedSample(
             idx=idx,
             sample=sample,
@@ -816,6 +1211,9 @@ class SFTStreamingDataset:
             rendered_text=rendered_text,
             total_length=effective_n,
             classification_label=self.get_classification_label(idx, row=row),
+            processor_kwargs=processor_kwargs,
+            image_refs=image_refs,
+            image_fallback=image_fallback,
         )
 
     async def _finalize_async(self, rendered: "_RenderedSample") -> ProcessedSample | None:
@@ -824,6 +1222,7 @@ class SFTStreamingDataset:
                 rendered.sample,
                 processor_pool=self.processor_pool,
                 rendered_text=rendered.rendered_text or "",
+                **({"processor_kwargs": rendered.processor_kwargs} if rendered.processor_kwargs else {}),
             )
         except Exception as exc:
             if not self._skip_multimodal_processing_error(rendered, exc):
@@ -847,20 +1246,33 @@ class SFTStreamingDataset:
         prompt_ids: Any | None,
         mm_inputs: dict[str, Any] | None,
     ) -> ProcessedSample | None:
-        if prompt_ids is None:
-            tokens = rendered.short_ids
+        precomputed_mask = None
+        if mm_inputs is not None and KIMI_K3_SFT_LOSS_MASK in mm_inputs:
+            mm_inputs = dict(mm_inputs)
+            precomputed_mask = mm_inputs.pop(KIMI_K3_SFT_LOSS_MASK)
+            mm_inputs = mm_inputs or None
+        tokens = rendered.short_ids if prompt_ids is None else _to_long_tensor(prompt_ids)
+        if self.task_type == "seq_cls":
+            loss_mask = torch.zeros_like(tokens)
+        elif self.training_mode == "cpt" and self.cpt_template == "multimodal":
+            # Video processors may insert timestamps and delimiters, so CPT must
+            # mask the expanded sequence directly without SFT span alignment.
+            loss_mask = mask_cpt_media_tokens(tokens, self.tokenizer, self._pad_token_ids)
+        elif prompt_ids is None:
             loss_mask = rendered.short_mask
+        elif precomputed_mask is not None:
+            loss_mask = _to_long_tensor(precomputed_mask)
+            if loss_mask.shape != tokens.shape:
+                raise ValueError("Kimi K3 processor loss mask must match the expanded token sequence.")
         else:
-            tokens = _to_long_tensor(prompt_ids)
-            if self.task_type == "seq_cls":
-                loss_mask = torch.zeros_like(tokens)
-            else:
-                loss_mask = _expand_loss_mask_via_alignment(
-                    short_ids=rendered.short_ids,
-                    short_mask=rendered.short_mask,
-                    expanded_ids=tokens,
-                    pad_token_ids=self._pad_token_ids,
-                )
+            loss_mask = _expand_loss_mask_via_alignment(
+                short_ids=rendered.short_ids,
+                short_mask=rendered.short_mask,
+                expanded_ids=tokens,
+                pad_token_ids=self._pad_token_ids,
+                media_token_wrappers=_gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids),
+            )
+        untruncated_tokens = tokens
         if self.task_type == "seq_cls":
             if tokens.numel() == 0:
                 raise ValueError(
@@ -899,7 +1311,20 @@ class SFTStreamingDataset:
             if result is None:
                 return None
             tokens, loss_mask = result
+        if tokens is not untruncated_tokens and mm_inputs is not None and is_kimi_k3_tokenizer(self.tokenizer):
+            image_token_id = self.tokenizer.convert_tokens_to_ids("<|media_pad|>")
+            before = int(torch.count_nonzero(untruncated_tokens == image_token_id))
+            after = int(torch.count_nonzero(tokens == image_token_id))
+            if before != after:
+                raise ValueError(
+                    f"Kimi K3 SFT sample idx={rendered.idx}: truncation changed the image token count "
+                    f"from {before} to {after}, but its image features were retained. "
+                    "Increase capacity or use oversize_strategy='skip' to keep image tokens and features aligned."
+                )
         n = int(tokens.shape[0])
+        if self.training_mode == "cpt" and n < 2:
+            raise ValueError(f"CPT row idx={rendered.idx} has fewer than two tokens after truncation")
+        mm_inputs, image_refs_descriptor = self._image_transport.split(mm_inputs, rendered, self.source_name)
         return ProcessedSample(
             tokens=tokens,
             loss_mask=loss_mask,
@@ -907,6 +1332,8 @@ class SFTStreamingDataset:
             classification_label=rendered.classification_label,
             multimodal_train_inputs=mm_inputs,
             source_idx=rendered.idx,
+            dataset_id=self.reader.dataset_id(rendered.idx) if hasattr(self.reader, "dataset_id") else None,
+            image_refs_descriptor=image_refs_descriptor,
         )
 
     def _apply_oversize_strategy(
@@ -918,58 +1345,40 @@ class SFTStreamingDataset:
         has_multimodal: bool,
         capacity_override: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        n = int(tokens.shape[0])
-        cap = self.capacity if capacity_override is None else capacity_override
-        if cap is None or n <= cap:
-            return tokens, loss_mask
-        strategy = self._oversize_strategy
-        if strategy == "skip":
-            logger.warning(
-                f"SFTStreamingDataset[oversize=skip]: sample idx={idx} expanded length {n} "
-                f"exceeds per-GPU capacity {cap}; skipping."
+        capacity = self.capacity if capacity_override is None else capacity_override
+        if (
+            has_multimodal
+            and self.training_mode == "cpt"
+            and self._oversize_strategy in ("truncate_left", "truncate_right")
+            and capacity is not None
+            and tokens.shape[0] > capacity
+        ):
+            raise ValueError("Truncating multimodal CPT would misalign media inputs; use oversize=skip")
+        if (
+            self.training_mode == "cpt"
+            and self.cpt_template == "qwen3_5"
+            and self._oversize_strategy in ("truncate_left", "truncate_right")
+            and capacity is not None
+            and tokens.shape[0] > capacity
+        ):
+            tokens_t, mask_t = truncate_qwen3_5_cpt(
+                tokens, loss_mask, tokenizer=self.tokenizer, capacity=capacity, strategy=self._oversize_strategy
             )
-            return None
-        if strategy == "keep":
             logger.warning(
-                f"SFTStreamingDataset[oversize=keep]: sample idx={idx} expanded length {n} "
-                f"exceeds per-GPU capacity {cap}; keeping unchanged (may OOM or be dropped "
-                f"by the dynamic batcher downstream)."
-            )
-            return tokens, loss_mask
-        if strategy in ("truncate_left", "truncate_right"):
-            if has_multimodal:
-                logger.warning(
-                    f"SFTStreamingDataset[oversize={strategy}]: sample idx={idx} expanded length {n} "
-                    f"exceeds per-GPU capacity {cap} and is multimodal; truncating tokens in-place "
-                    f"WILL misalign multimodal_train_inputs."
-                )
-            if strategy == "truncate_left":
-                tokens_t = tokens[-cap:].contiguous()
-                mask_t = loss_mask[-cap:].contiguous()
-            else:
-                tokens_t = tokens[:cap].contiguous()
-                mask_t = loss_mask[:cap].contiguous()
-            logger.warning(
-                f"SFTStreamingDataset[oversize={strategy}]: sample idx={idx} expanded length {n} "
-                f"exceeds per-GPU capacity {cap}; truncated to {int(tokens_t.shape[0])} tokens."
+                f"SFTStreamingDataset[oversize={self._oversize_strategy}]: sample idx={idx} "
+                f"expanded length {int(tokens.shape[0])} exceeds per-GPU capacity {capacity}; "
+                f"truncated to {int(tokens_t.shape[0])} tokens."
             )
             return tokens_t, mask_t
-        if strategy == "custom":
-            assert self._oversize_custom_fn is not None
-            result = self._oversize_custom_fn(tokens=tokens, loss_mask=loss_mask, capacity=cap, idx=idx)
-            if result is None:
-                logger.warning(
-                    f"SFTStreamingDataset[oversize=custom]: sample idx={idx} expanded length {n} "
-                    f"exceeds per-GPU capacity {cap}; custom function returned None; skipping."
-                )
-                return None
-            tokens_t, mask_t = result
-            logger.warning(
-                f"SFTStreamingDataset[oversize=custom]: sample idx={idx} expanded length {n} "
-                f"exceeds per-GPU capacity {cap}; custom function returned {int(tokens_t.shape[0])} tokens."
-            )
-            return tokens_t, mask_t
-        raise ValueError(f"unknown oversize strategy: {strategy!r}")
+        return apply_oversize_strategy(
+            tokens=tokens,
+            loss_mask=loss_mask,
+            capacity=capacity,
+            strategy=self._oversize_strategy,
+            custom_fn=self._oversize_custom_fn,
+            idx=idx,
+            has_multimodal=has_multimodal,
+        )
 
 
 @dataclass
@@ -981,6 +1390,11 @@ class _RenderedSample:
     rendered_text: str | None
     total_length: int
     classification_label: torch.Tensor | None
+    processor_kwargs: dict[str, Any] | None = None
+    image_refs: list[str] | None = None
+    # Inline payload could not be expressed as file references and the
+    # pixel_payload fallback is enabled: this sample ships its pixels.
+    image_fallback: bool = False
 
 
 def _to_long_tensor(ids: Any) -> torch.Tensor:
@@ -995,12 +1409,27 @@ def _to_long_tensor(ids: Any) -> torch.Tensor:
     return t.long()
 
 
+def _gemma4_media_token_wrappers(tokenizer: Any, pad_token_ids: frozenset[int]) -> dict[int, tuple[int, int]]:
+    template = getattr(tokenizer, "chat_template", "") or ""
+    if "<|turn>" not in template or not hasattr(tokenizer, "convert_tokens_to_ids"):
+        return {}
+    image_id = tokenizer.convert_tokens_to_ids("<|image|>")
+    start_id = tokenizer.convert_tokens_to_ids("<|image>")
+    end_id = tokenizer.convert_tokens_to_ids("<image|>")
+    if image_id not in pad_token_ids or any(
+        token_id is None or token_id == getattr(tokenizer, "unk_token_id", None) for token_id in (start_id, end_id)
+    ):
+        return {}
+    return {image_id: (start_id, end_id)}
+
+
 def _expand_loss_mask_via_alignment(
     *,
     short_ids: torch.Tensor,
     short_mask: torch.Tensor,
     expanded_ids: torch.Tensor,
     pad_token_ids: frozenset[int],
+    media_token_wrappers: dict[int, tuple[int, int]] | None = None,
 ) -> torch.Tensor:
     if short_ids.dim() != 1 or short_mask.dim() != 1 or expanded_ids.dim() != 1:
         raise ValueError("Inputs must be 1D tensors")
@@ -1017,6 +1446,17 @@ def _expand_loss_mask_via_alignment(
     while i < n_short and j < n_long:
         s_tok = s[i]
         e_tok = e[j]
+        wrapper = (media_token_wrappers or {}).get(s_tok)
+        if wrapper is not None and e_tok == wrapper[0]:
+            j += 1
+            media_start = j
+            while j < n_long and e[j] == s_tok:
+                j += 1
+            if j == media_start or j >= n_long or e[j] != wrapper[1]:
+                raise ValueError("SFT media alignment requires a nonempty image run and matching end token")
+            j += 1
+            i += 1
+            continue
         if s_tok == e_tok and s_tok not in pad_token_ids:
             out[j] = m[i]
             i += 1
@@ -1047,6 +1487,8 @@ def pack_samples_for_tq(
     samples: list[ProcessedSample],
     force_multimodal_field: bool = False,
     sample_weights: list[float] | None = None,
+    *,
+    force_image_refs_field: bool = False,
 ) -> Optional[dict]:
     if not samples:
         return None
@@ -1055,8 +1497,20 @@ def pack_samples_for_tq(
     total_lengths = [s.total_length for s in samples]
     has_mm = force_multimodal_field or any(s.multimodal_train_inputs is not None for s in samples)
     is_classification = any(s.classification_label is not None for s in samples)
+    has_pre_shifted_labels = any(s.pre_shifted_labels is not None for s in samples)
     if is_classification and not all(s.classification_label is not None for s in samples):
         raise ValueError("classification labels must be present for every sample in a batch")
+    if has_pre_shifted_labels and not all(s.pre_shifted_labels is not None for s in samples):
+        raise ValueError("pre-shifted labels must be present for every sample in a batch")
+    if is_classification and has_pre_shifted_labels:
+        raise ValueError("pre-shifted labels cannot be combined with classification labels")
+    if has_pre_shifted_labels:
+        for sample in samples:
+            assert sample.pre_shifted_labels is not None
+            if sample.pre_shifted_labels.shape != sample.tokens.shape or sample.loss_mask.shape != sample.tokens.shape:
+                raise ValueError("pre-shifted labels, tokens, and loss mask must have identical shapes")
+            if not torch.equal(sample.loss_mask.bool(), sample.pre_shifted_labels.ne(-100)):
+                raise ValueError("pre-shifted loss mask must equal labels != -100")
     batch = {
         "tokens": tokens,
         "loss_masks": loss_masks,
@@ -1066,14 +1520,22 @@ def pack_samples_for_tq(
         # assistant/function_call token positions.
         "response_lengths": [1] * len(samples) if is_classification else total_lengths,
     }
+    if any(s.dataset_id is not None for s in samples):
+        if not all(s.dataset_id is not None for s in samples):
+            raise ValueError("dataset ids must be present for every sample in a mixture batch")
+        batch["dataset_ids"] = [s.dataset_id for s in samples]
     if is_classification:
         batch["classification_labels"] = [s.classification_label.tolist() for s in samples]
+    if has_pre_shifted_labels:
+        batch["pre_shifted_labels"] = [s.pre_shifted_labels for s in samples]
     if sample_weights is not None:
         if len(sample_weights) != len(samples):
             raise ValueError(f"sample_weights length must match samples: {len(sample_weights)} != {len(samples)}")
         batch["sample_weights"] = sample_weights
     if has_mm:
         batch["multimodal_train_inputs"] = [s.multimodal_train_inputs for s in samples]
+    if force_image_refs_field or any(s.image_refs_descriptor is not None for s in samples):
+        batch[SFT_IMAGE_REFS_FIELD] = [s.image_refs_descriptor for s in samples]
     batch_size = len(samples)
     for key, value in batch.items():
         if len(value) != batch_size:

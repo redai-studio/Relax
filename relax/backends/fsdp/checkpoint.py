@@ -50,6 +50,7 @@ __all__ = [
     "export_hf",
     "export_peft_adapter",
     "read_adapter_contract",
+    "load_art_dataset_state",
     "COMMITTED_MARKER",
 ]
 
@@ -59,6 +60,32 @@ _LATEST = "latest_checkpointed_iteration.txt"
 
 def iter_dir_name(iteration: int) -> str:
     return f"iter_{int(iteration):07d}"
+
+
+def load_art_dataset_state(load_dir: str, iteration: int, n_samples_per_prompt: int) -> Dict[str, Any]:
+    """Read the eager data cursor paired with a completed ART acquisition."""
+    path = os.path.join(load_dir, "dataset", f"global_dataset_state_dict_{iteration}.pt")
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception as exc:
+        raise ValueError(f"ART resume cannot read its dataset cursor: {path}") from exc
+    counters = ("sample_offset", "epoch_id", "sample_group_index", "sample_index")
+    required = {*counters, "metadata", "use_streaming"}
+    if not isinstance(state, dict) or not required <= state.keys() or state["use_streaming"] is not False:
+        raise ValueError("ART resume requires a complete eager-dataset cursor.")
+    if any(type(state[key]) is not int or state[key] < 0 for key in counters) or not isinstance(
+        state["metadata"], dict
+    ):
+        raise ValueError("ART dataset cursor has invalid counters or metadata.")
+    if type(n_samples_per_prompt) is not int or n_samples_per_prompt < 1:
+        raise ValueError("ART dataset cursor requires a positive candidate count.")
+    if state["sample_index"] != state["sample_group_index"] * n_samples_per_prompt:
+        raise ValueError("ART dataset candidate/group identity does not match the K contract.")
+    # Earlier complete-acquisition snapshots encoded this identity in the file
+    # name only. Newly saved cursors also record it in the payload.
+    if "rollout_id" in state and (type(state["rollout_id"]) is not int or state["rollout_id"] != iteration):
+        raise ValueError("ART dataset cursor belongs to a different acquisition.")
+    return state
 
 
 def _all_ranks_ok(ok: int) -> int:
@@ -90,11 +117,12 @@ def _rank() -> int:
     return dist.get_rank(get_gloo_group())
 
 
-def _save_rng(ckpt_dir: str) -> None:
-    """Persist this rank's RNG state (best-effort) for deterministic resume.
+def _save_rng(ckpt_dir: str, *, strict: bool = False) -> None:
+    """Persist this rank's RNG state for deterministic resume.
 
     Each rank owns its own generator under pure DP, so RNG is written per rank.
-    Best-effort: an RNG-write failure must not fail the checkpoint.
+    Legacy callers remain best-effort; strict callers collectively reject a
+    checkpoint when any rank fails to persist its state.
     """
     try:
         state: Dict[str, Any] = {
@@ -109,24 +137,46 @@ def _save_rng(ckpt_dir: str) -> None:
 
             state["numpy"] = _np.random.get_state()
         except Exception:
-            pass
+            if strict:
+                raise
         torch.save(state, os.path.join(ckpt_dir, f"rng_rank{_rank()}.pt"))
     except Exception as e:
+        if strict:
+            raise
         logger.warning(f"RNG state save skipped: {e}")
 
 
-def _load_rng(ckpt_dir: str) -> None:
-    """Restore this rank's RNG state if present (best-effort).
+def _rng_paths(ckpt_dir: str) -> List[str]:
+    import torch.distributed as dist
+
+    world = dist.get_world_size(dist.group.WORLD) if dist.is_initialized() else 1
+    return [os.path.join(ckpt_dir, f"rng_rank{rank}.pt") for rank in range(world)]
+
+
+def _load_rng(ckpt_dir: str, *, strict: bool = False) -> None:
+    """Restore this rank's RNG state; strict callers reject incomplete state.
 
     Skips silently when the file is absent (older checkpoint, or a resume with
-    a different world size than the save) so resume never hard-fails on RNG.
+    a different world size than the save) for legacy best-effort callers only.
     """
     path = os.path.join(ckpt_dir, f"rng_rank{_rank()}.pt")
     if not os.path.exists(path):
+        if strict:
+            raise FileNotFoundError(f"Required RNG state is missing: {path}")
         logger.warning(f"No RNG state for rank {_rank()} at {path}; resume RNG not restored.")
         return
     try:
-        state = torch.load(path, map_location="cpu")
+        # Locally produced RNG checkpoints include Python/NumPy state, not just
+        # tensors. Torch >=2.6's weights-only default cannot restore that state.
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        if strict and not {"torch", "python", "numpy", "cuda"} <= set(state):
+            raise ValueError("Required RNG state is incomplete.")
+        if (
+            strict
+            and torch.cuda.is_available()
+            and (state["cuda"] is None or len(state["cuda"]) != torch.cuda.device_count())
+        ):
+            raise ValueError("Required CUDA RNG states disagree with the current visible device count.")
         torch.set_rng_state(state["torch"])
         if state.get("cuda") is not None and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(state["cuda"])
@@ -139,6 +189,8 @@ def _load_rng(ckpt_dir: str) -> None:
 
             _np.random.set_state(state["numpy"])
     except Exception as e:
+        if strict:
+            raise
         logger.warning(f"RNG state restore skipped: {e}")
 
 
@@ -171,6 +223,7 @@ def save_checkpoint(
     adapter_contract: Dict[str, Any],
     adapter_only: bool = False,
     is_rank0: bool = True,
+    require_rng_state: bool = False,
 ) -> str:
     """Save a committed checkpoint and return its directory.
 
@@ -183,7 +236,14 @@ def save_checkpoint(
     the base is reloaded from ``--model-path`` on resume, so persisting it every
     interval would multiply a sub-GB adapter into a >100 GB full-model snapshot.
     :func:`load_checkpoint` must be called with the matching flag.
+
+    ``require_rng_state`` rejects RNG failures collectively and requires every
+    rank's RNG file before publication or an idempotent return.
+    An ART adapter contract also requires strict RNG and the matching durable
+    dataset cursor before either publication or an idempotent return.
     """
+    art_contract = adapter_contract.get("art")
+    require_rng_state = require_rng_state or art_contract is not None
     task_root = _task_root(save_dir, task)
     ckpt_dir = os.path.join(task_root, iter_dir_name(iteration))
     staging_dir = os.path.join(task_root, f".{iter_dir_name(iteration)}.inprogress")
@@ -200,6 +260,10 @@ def save_checkpoint(
             for name in expected:
                 with open(os.path.join(ckpt_dir, name), encoding="utf-8") as f:
                     existing[name] = json.load(f)
+            if require_rng_state and any(not os.path.isfile(path) for path in _rng_paths(ckpt_dir)):
+                raise RuntimeError("Committed checkpoint is missing required per-rank RNG state")
+            if art_contract is not None:
+                load_art_dataset_state(save_dir, iteration, art_contract["training"]["n_samples_per_prompt"])
             if existing == expected:
                 decision = {"action": "return"}
             else:
@@ -283,10 +347,20 @@ def save_checkpoint(
 
     # Each rank persists its own RNG state in the staging directory for
     # deterministic resume.
-    _save_rng(staging_dir)
+    rng_error: Exception | None = None
+    try:
+        if require_rng_state:
+            _save_rng(staging_dir, strict=True)
+        else:
+            _save_rng(staging_dir)
+    except Exception as exc:
+        rng_error = exc
     # Do not let rank 0 rename staging while another rank still has its RNG file
     # open. The agreement collective also serves as the required barrier.
-    _all_ranks_ok(1)
+    if not _all_ranks_ok(0 if rng_error is not None else 1):
+        if rng_error is not None:
+            raise rng_error
+        raise RuntimeError(f"Checkpoint RNG write failed on another rank; not committing {ckpt_dir}.")
 
     publish_error: Exception | None = None
     if is_rank0:
@@ -304,9 +378,13 @@ def save_checkpoint(
                 weight_manifest_path,
                 adapter_contract_path,
             ]
+            if require_rng_state:
+                required_paths.extend(_rng_paths(staging_dir))
             missing = [path for path in required_paths if not os.path.isfile(path)]
             if missing:
                 raise RuntimeError(f"Checkpoint publication is missing required files: {missing}.")
+            if art_contract is not None:
+                load_art_dataset_state(save_dir, iteration, art_contract["training"]["n_samples_per_prompt"])
             # COMMITTED is the last write inside staging. The directory is still
             # hidden from discovery; promotion below makes the complete snapshot
             # visible in one rename instead of authenticating a partial overwrite.
@@ -391,6 +469,7 @@ def load_checkpoint(
     optimizer: Optional[torch.optim.Optimizer],
     *,
     adapter_only: bool = False,
+    require_rng_state: bool = False,
 ) -> Dict[str, Any]:
     """Restore model/optimizer from a committed checkpoint; return
     trainer_state.
@@ -404,6 +483,22 @@ def load_checkpoint(
     after a run has accumulated apparently-successful checkpoints.
     """
     ckpt_dir = os.path.join(_task_root(save_dir, task), iter_dir_name(iteration))
+    trainer_state = None
+    if require_rng_state:
+        preflight_error = None
+        try:
+            if not _is_committed(ckpt_dir):
+                raise FileNotFoundError(f"Required checkpoint is not committed: {ckpt_dir}")
+            if not os.path.isfile(os.path.join(ckpt_dir, f"rng_rank{_rank()}.pt")):
+                raise FileNotFoundError("Required per-rank checkpoint RNG file is missing.")
+            with open(os.path.join(ckpt_dir, "trainer_state.json"), encoding="utf-8") as f:
+                trainer_state = json.load(f)
+        except Exception as exc:
+            preflight_error = exc
+        if not _all_ranks_ok(0 if preflight_error is not None else 1):
+            raise RuntimeError(
+                "Required checkpoint metadata/RNG preflight failed on at least one rank."
+            ) from preflight_error
     if not _is_committed(ckpt_dir):
         raise FileNotFoundError(f"Refusing to resume from uncommitted checkpoint: {ckpt_dir}")
     fsdp_dir = os.path.join(ckpt_dir, "fsdp")
@@ -415,9 +510,24 @@ def load_checkpoint(
         options=options,
     )
     state_dict: Dict[str, Any] = {"model": model_sd}
+    uninitialized_optimizer_params: list[str] = []
     if optimizer is not None:
+        # get_state_dict initializes a fresh Adam optimizer for every parameter.
+        # A saved optimizer is lazy: parameters that never received a gradient
+        # legitimately have no state. Request only saved entries from DCP,
+        # while retaining strict checks for every field of initialized entries.
+        metadata_keys = dcp.FileSystemReader(fsdp_dir).read_metadata().state_dict_metadata
+        for name in list(optim_sd.get("state", {})):
+            prefix = f"optim.state.{name}"
+            if not any(key == prefix or key.startswith(prefix + ".") for key in metadata_keys):
+                uninitialized_optimizer_params.append(name)
+                del optim_sd["state"][name]
         state_dict["optim"] = optim_sd
     dcp.load(state_dict, checkpoint_id=fsdp_dir)
+    for name in uninitialized_optimizer_params:
+        # Empty state preserves lazy initialization if the parameter is used
+        # later, and satisfies strict FQN matching without inventing moments.
+        state_dict["optim"]["state"][name] = {}
     set_state_dict(
         model,
         optimizers=optimizer if optimizer is not None else [],
@@ -427,8 +537,19 @@ def load_checkpoint(
     )
 
     # Restore this rank's RNG state (best-effort) for deterministic resume.
-    _load_rng(ckpt_dir)
+    if require_rng_state:
+        rng_error = None
+        try:
+            _load_rng(ckpt_dir, strict=True)
+        except Exception as exc:
+            rng_error = exc
+        if not _all_ranks_ok(0 if rng_error is not None else 1):
+            raise RuntimeError("Required checkpoint RNG restore failed on at least one rank.") from rng_error
+    else:
+        _load_rng(ckpt_dir)
 
+    if trainer_state is not None:
+        return trainer_state
     with open(os.path.join(ckpt_dir, "trainer_state.json"), encoding="utf-8") as f:
         return json.load(f)
 

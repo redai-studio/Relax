@@ -26,6 +26,7 @@ def log_perf_data_raw(
     is_primary_rank: bool,
     flops_counter: FlopsCounter | None = None,
     world_size: int = 1,
+    extra_metrics: dict[str, float] | None = None,
 ) -> None:
     timer_instance = Timer()
     log_dict_raw = deepcopy(timer_instance.log_dict())
@@ -36,42 +37,77 @@ def log_perf_data_raw(
 
     log_dict = {f"perf/{key}_time": val for key, val in log_dict_raw.items()}
 
+    # Pure compute = total train − stream-wait. stream_wait ≈ 0 → rollout sufficient;
+    # large → generation-bound. Absent on non-streaming paths → treated as 0.
+    if "perf/actor_train_time" in log_dict:
+        _stream_wait = log_dict.get("perf/actor_train_stream_wait_time", 0.0)
+        log_dict["perf/actor_train_compute_time"] = max(log_dict["perf/actor_train_time"] - _stream_wait, 0.0)
+
     if timer_instance.seq_lens:
         log_dict["perf/actor_train_tokens"] = sum(timer_instance.seq_lens)
 
+    if log_dict.get("perf/actor_train_time", 0) > 0 and timer_instance.seq_lens:
+        log_dict["perf/actor_train_tok_per_s"] = sum(timer_instance.seq_lens) / log_dict["perf/actor_train_time"]
+
     per_gpu_tflops: float | None = None
     if ("perf/actor_train_time" in log_dict) and (flops_counter is not None):
-        seq_lens = timer_instance.seq_lens
-        images_seqlens = getattr(timer_instance, "images_seqlens", None) or None
-        audio_seqlens = getattr(timer_instance, "audio_seqlens", None) or None
-        estimated_tflops, peak_tflops = flops_counter.estimate(
-            batch_seqlens=seq_lens, delta_time=1.0, images_seqlens=images_seqlens, audio_seqlens=audio_seqlens
-        )
-        # estimated_tflops is total fwd+bwd TFLOPS at delta_time=1 => raw TFLOPS count
-        # Normalize to per-GPU
-        per_gpu_tflops = estimated_tflops / world_size
+        # MFU is best-effort: unsupported model configs must skip tflops/mfu, not abort training.
+        try:
+            seq_lens = timer_instance.seq_lens
+            images_seqlens = getattr(timer_instance, "images_seqlens", None) or None
+            audio_seqlens = getattr(timer_instance, "audio_seqlens", None) or None
+            estimate_kwargs = dict(
+                batch_seqlens=seq_lens,
+                delta_time=1.0,
+                images_seqlens=images_seqlens,
+                has_image_inputs=getattr(timer_instance, "has_image_inputs", False),
+                audio_seqlens=audio_seqlens,
+                image_grid_thw=getattr(timer_instance, "image_grid_thw", None),
+                freeze_vision_model=args.freeze_vision_model,
+                freeze_vision_projection=args.freeze_vision_projection,
+                freeze_language_model=args.freeze_language_model,
+                lora_rank=args.lora_rank,
+                freeze_params_name_list=args.freeze_params_name_list,
+                only_train_params_name_list=args.only_train_params_name_list,
+            )
+            for name in ("enable_mtp_training", "mtp_num_layers", "mtp_detach_paths", "mtp_only_training"):
+                if hasattr(args, name):
+                    estimate_kwargs[name] = getattr(args, name)
+            estimated_tflops, peak_tflops = flops_counter.estimate(**estimate_kwargs)
+        except Exception as e:  # noqa: BLE001 - perf metrics are advisory
+            logger.warning(
+                f"perf {rollout_id}: FLOPS/MFU estimation failed ({type(e).__name__}: {e}); skipping tflops/mfu"
+            )
+            estimated_tflops, peak_tflops = None, float("inf")
 
-        if "perf/log_probs_time" in log_dict:
-            # Forward only = fwd+bwd / 3
-            log_dict["perf/log_probs_tflops"] = per_gpu_tflops / 3 / log_dict["perf/log_probs_time"]
+        if estimated_tflops is not None:
+            # estimated_tflops is total fwd+bwd TFLOPS at delta_time=1 => raw TFLOPS count
+            # Normalize to per-GPU
+            per_gpu_tflops = estimated_tflops / world_size
 
-        if "perf/ref_log_probs_time" in log_dict:
-            log_dict["perf/ref_log_probs_tflops"] = per_gpu_tflops / 3 / log_dict["perf/ref_log_probs_time"]
+            infer_timers = ("log_probs", "ref_log_probs")
+            if any(log_dict.get(f"perf/{name}_time", 0) > 0 for name in infer_timers):
+                # Frozen encoders still run during inference: train / 3 is wrong.
+                forward_tflops, _ = flops_counter.estimate(**estimate_kwargs, forward_only=True)
+                if math.isfinite(forward_tflops):
+                    for name in infer_timers:
+                        elapsed = log_dict.get(f"perf/{name}_time", 0)
+                        if elapsed > 0:
+                            log_dict[f"perf/{name}_tflops"] = forward_tflops / world_size / elapsed
 
-        if log_dict["perf/actor_train_time"] > 0:
-            # Training includes fwd+bwd, use full 6N flops
-            log_dict["perf/actor_train_tflops"] = per_gpu_tflops / log_dict["perf/actor_train_time"]
-            log_dict["perf/actor_train_tok_per_s"] = sum(seq_lens) / log_dict["perf/actor_train_time"]
+            if log_dict["perf/actor_train_time"] > 0 and math.isfinite(per_gpu_tflops):
+                # Training includes fwd+bwd, use full 6N flops
+                log_dict["perf/actor_train_tflops"] = per_gpu_tflops / log_dict["perf/actor_train_time"]
 
-        # MFU = achieved_per_gpu_tflops / device_peak_tflops
-        if math.isfinite(peak_tflops) and peak_tflops > 0:
-            log_dict["perf/device_peak_tflops"] = peak_tflops
-            if "perf/actor_train_tflops" in log_dict:
-                log_dict["perf/mfu/actor_train"] = log_dict["perf/actor_train_tflops"] / peak_tflops
-            if "perf/log_probs_tflops" in log_dict:
-                log_dict["perf/mfu/actor_infer"] = log_dict["perf/log_probs_tflops"] / peak_tflops
-            if "perf/ref_log_probs_tflops" in log_dict:
-                log_dict["perf/mfu/ref_infer"] = log_dict["perf/ref_log_probs_tflops"] / peak_tflops
+            # MFU = achieved_per_gpu_tflops / device_peak_tflops
+            if math.isfinite(peak_tflops) and peak_tflops > 0:
+                log_dict["perf/device_peak_tflops"] = peak_tflops
+                if "perf/actor_train_tflops" in log_dict:
+                    log_dict["perf/mfu/actor_train"] = log_dict["perf/actor_train_tflops"] / peak_tflops
+                if "perf/log_probs_tflops" in log_dict:
+                    log_dict["perf/mfu/actor_infer"] = log_dict["perf/log_probs_tflops"] / peak_tflops
+                if "perf/ref_log_probs_tflops" in log_dict:
+                    log_dict["perf/mfu/ref_infer"] = log_dict["perf/ref_log_probs_tflops"] / peak_tflops
 
     if "perf/train_wait_time" in log_dict and "perf/train_time" in log_dict:
         total_time = log_dict["perf/train_wait_time"] + log_dict["perf/train_time"]
@@ -84,7 +120,16 @@ def log_perf_data_raw(
             if response_lens:
                 log_dict["perf/step_resp_token_per_s"] = sum(response_lens) / total_time
 
+    for name in ("actor_train_tok_per_s", "step_token_per_s", "step_resp_token_per_s"):
+        if f"perf/{name}" in log_dict:
+            log_dict[f"perf/{name}_per_card"] = log_dict[f"perf/{name}"] / world_size
+
     logger.info(f"perf {rollout_id}: {log_dict}")
+
+    if extra_metrics:
+        # Same call on purpose: with --use-metrics-service every tracking_utils.log is a synchronous
+        # HTTP request on the training thread, so extra scalars must not add a request of their own.
+        log_dict.update(extra_metrics)
 
     step = compute_rollout_step(args, rollout_id)
     log_dict["rollout/step"] = step

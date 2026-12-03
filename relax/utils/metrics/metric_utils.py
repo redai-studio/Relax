@@ -2,6 +2,7 @@
 
 import logging
 import math
+from collections import Counter
 from typing import Any, Literal
 
 import numpy as np
@@ -92,6 +93,51 @@ def compute_statistics(values: list[float]) -> dict[str, float]:
     }
 
 
+def compute_rollout_stop_reason_and_turn_metrics(
+    samples: list[Sample],
+) -> dict[str, int | float]:
+    """Aggregate rollout stop reasons and turn-count statistics."""
+    if not samples:
+        return {}
+
+    stop_reasons = []
+    turns = []
+
+    for sample in samples:
+        reason = sample.metadata.get("rollout_stop_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            reason = sample.metadata.get("stop_reason")
+            if isinstance(reason, str) and reason.strip():
+                reason = reason.strip().split(":", 1)[0]
+        if not isinstance(reason, str) or not reason.strip():
+            reason = "unknown"
+        else:
+            reason = reason.strip()
+
+        stop_reasons.append(reason)
+        turns.append(sample.metadata.get("rollout_turns", 1))
+
+    metrics: dict[str, int | float] = {}
+    num_samples = len(samples)
+
+    for reason, count in sorted(Counter(stop_reasons).items()):
+        prefix = f"stop_reason/{reason}/"
+        metrics[f"{prefix}count"] = count
+        metrics[f"{prefix}ratio"] = count / num_samples
+
+    metrics["num_turn/min"] = np.min(turns).item()
+    metrics["num_turn/mean"] = np.mean(turns).item()
+    metrics["num_turn/max"] = np.max(turns).item()
+
+    p50, p90, p95, p99 = np.percentile(turns, [50, 90, 95, 99])
+    metrics["num_turn/p50"] = p50.item()
+    metrics["num_turn/p90"] = p90.item()
+    metrics["num_turn/p95"] = p95.item()
+    metrics["num_turn/p99"] = p99.item()
+
+    return metrics
+
+
 def is_rollout_numeric_metric_value(value) -> bool:
     return isinstance(value, (int, float, np.integer, np.floating))
 
@@ -134,13 +180,10 @@ def _compute_rloo_group_diagnostics(args, samples: list[Sample]) -> dict[str, fl
     length and therefore remains distinct from a sample whose response exists
     but is fully masked.
     """
-    spec = get_algorithm(getattr(args, "advantage_estimator", None) or "grpo")
+    spec = get_algorithm(args.advantage_estimator)
     if spec.reward_normalizer != "group_leave_one_out":
         return {}
-    if (
-        getattr(args, "custom_reward_post_process_path", None) is not None
-        or getattr(args, "agentic_custom_advantage_path", None) is not None
-    ):
+    if args.custom_reward_post_process_path is not None or args.agentic_custom_advantage_path is not None:
         # These hooks can replace the advantages consumed by training. Raw
         # rewards are insufficient to reconstruct that custom signal here, so
         # suppress the standard RLOO diagnostics instead of publishing values
@@ -205,7 +248,7 @@ def compute_rollout_reward_metrics(
     reward_values = [sample.get_reward_value(args) for sample in samples if sample.reward is not None]
     log_dict = {"raw_reward": np.mean(reward_values).item()} if reward_values else {}
     reward_metric_values: dict[str, list[float]] = {}
-    primary_reward_key = getattr(args, "reward_key", None)
+    primary_reward_key = args.reward_key
     for sample in samples:
         reward = sample.reward
         if not isinstance(reward, dict):

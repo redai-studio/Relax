@@ -1,9 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
 import atexit
 import os
 import signal
 import sys
+import threading
 from pathlib import Path
 
 import ray
@@ -19,6 +21,8 @@ try_import_telemetry_hook()
 
 from relax.core.controller import Controller  # noqa: E402
 from relax.core.node_group_affinity import maybe_pin_baseline_to_stable  # noqa: E402
+from relax.distributed.replay_manager import configure_training_replay  # noqa: E402
+from relax.utils.agentic_obs.run_hooks import RunRecorder  # noqa: E402
 from relax.utils.arguments import parse_args  # noqa: E402
 from relax.utils.logging_utils import get_logger  # noqa: E402
 from relax.utils.tracking_utils import init_tracking  # noqa: E402
@@ -31,7 +35,13 @@ logger = get_logger(__name__)
 # Global reference so signal handlers / atexit can reach the controller.
 _ctrl: Controller | None = None
 _shutdown_done = False
+_training_completed = False
 _kernel_cache_heartbeat = None
+_fault_runtime = None
+_run_recorder: RunRecorder | None = None
+_unhandled_exit_code = 0
+_SHUTDOWN_TIMEOUT_SEC = 60
+_NORMAL_SHUTDOWN_TIMEOUT_SEC = 1800
 
 
 def _hard_exit(code: int):
@@ -58,91 +68,180 @@ def _graceful_shutdown(sig=None, frame=None, exit_code: int | None = None):
 
     _shutdown_done = True
 
-    sig_name = signal.Signals(sig).name if sig else "atexit"
-    logger.info(f"Graceful shutdown triggered ({sig_name}) — cleaning up SGLang engines...")
+    # Shutdown itself can block in a remote call. Always arm a watchdog so a
+    # hang cannot keep the Ray Job alive forever; the normal path uses a much
+    # larger budget so checkpoint/cache flushes still finish under load.
+    effective_exit_code = exit_code if exit_code is not None else _unhandled_exit_code
+    timeout_sec = _SHUTDOWN_TIMEOUT_SEC if effective_exit_code else _NORMAL_SHUTDOWN_TIMEOUT_SEC
+    if _kernel_cache_heartbeat is not None:
+        timeout_sec += int(os.environ.get("RELAX_KERNEL_CACHE_EXIT_TIMEOUT_SEC", "600"))
+    failure_code = (effective_exit_code or 1) if getattr(_ctrl, "requires_clean_shutdown", False) else exit_code
+    watchdog = threading.Timer(timeout_sec, os._exit, args=(failure_code or effective_exit_code,))
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        sig_name = signal.Signals(sig).name if sig else "atexit"
+        if _run_recorder is not None:
+            if sig is not None:
+                _run_recorder.record_outcome("cancelled", reason=f"Received {sig_name}")
+            _run_recorder.flush()
+        logger.info(f"Graceful shutdown triggered ({sig_name}) — cleaning up SGLang engines...")
 
-    # Detached cache agents are outside the Ray Job's process tree. Notify them
-    # first so a short Ray Job SIGTERM grace period cannot prevent publishing;
-    # the normal path waits for a final snapshot after Serve stops train actors.
-    if sig is not None and _kernel_cache_heartbeat is not None:
-        try:
-            _kernel_cache_heartbeat.request_finalize(sig_name)
-        except Exception as e:
-            logger.warning(f"Kernel cache finalize request failed during {sig_name}: {e}")
+        fault_runtime = globals().get("_fault_runtime")
+        if fault_runtime is not None:
+            try:
+                fault_runtime.close()
+            except Exception:
+                try:
+                    logger.warning("Fault event runtime shutdown unavailable")
+                except Exception:
+                    pass
 
-    if _ctrl is not None:
-        try:
-            _ctrl.shutdown()
-        except Exception as e:
-            logger.warning(f"Controller shutdown error during {sig_name}: {e}")
+        # Detached cache agents are outside the Ray Job's process tree. Notify them
+        # first so a short Ray Job SIGTERM grace period cannot prevent publishing;
+        # the normal path waits for a final snapshot after Serve stops train actors.
+        if sig is not None and _kernel_cache_heartbeat is not None:
+            try:
+                _kernel_cache_heartbeat.request_finalize(sig_name)
+            except Exception as e:
+                logger.warning(f"Kernel cache finalize request failed during {sig_name}: {e}")
 
-    if ray.is_initialized():
-        try:
-            serve.shutdown()
-            if _kernel_cache_heartbeat is not None:
-                results = _kernel_cache_heartbeat.finalize(
-                    sig_name,
-                    timeout_sec=int(os.environ.get("RELAX_KERNEL_CACHE_EXIT_TIMEOUT_SEC", "600")),
-                )
-                logger.info(f"Kernel cache agents finalized: {results}")
-            ray.shutdown()
-            logger.info("Ray shutdown successfully")
-        except Exception as e:
-            logger.warning(f"Ray shutdown error during {sig_name}: {e}")
+        if _ctrl is not None:
+            try:
+                _ctrl.shutdown()
+            except Exception as e:
+                logger.warning(f"Controller shutdown error during {sig_name}: {e}")
+                exit_code = failure_code
 
-    if exit_code is not None:
-        _hard_exit(exit_code)
+        if ray.is_initialized():
+            # Only the successful return of the training loop closes trackers.
+            if (
+                sig is None
+                and exit_code == 0
+                and getattr(_ctrl, "_metrics_service_enabled", False)
+                and _training_completed
+            ):
+                try:
+                    result = serve.get_app_handle("metrics").finish_tracking.remote().result(timeout_s=600)
+                    if result.get("status") != "success":
+                        logger.warning(f"Tracking finalization reported an error: {result}")
+                except Exception as error:
+                    # Tracking must not prevent GPU/Serve cleanup. Only normal
+                    # completion closes tracking tasks as successful.
+                    logger.warning(f"Tracking finalization failed: {error}")
+            try:
+                serve.shutdown()
+                if _kernel_cache_heartbeat is not None:
+                    results = _kernel_cache_heartbeat.finalize(
+                        sig_name,
+                        timeout_sec=int(os.environ.get("RELAX_KERNEL_CACHE_EXIT_TIMEOUT_SEC", "600")),
+                    )
+                    logger.info(f"Kernel cache agents finalized: {results}")
+            except Exception as e:
+                logger.warning(f"Serve shutdown error during {sig_name}: {e}")
+                exit_code = failure_code
+            try:
+                from relax.utils.async_utils import shutdown_async_loop
+
+                shutdown_async_loop(timeout=None)
+                ray.shutdown()
+                logger.info("Ray shutdown successfully")
+            except Exception as e:
+                logger.warning(f"Ray shutdown error during {sig_name}: {e}")
+                exit_code = failure_code
+
+        if exit_code is not None:
+            _hard_exit(exit_code)
+    finally:
+        watchdog.cancel()
 
 
 def main(args):
-    global _ctrl, _kernel_cache_heartbeat
+    global _ctrl, _fault_runtime, _kernel_cache_heartbeat, _run_recorder, _training_completed, _unhandled_exit_code
 
-    # Load runtime_env from config so we can both pass it to ray.init and
-    # explicitly to the Serve deployment. Ensure it's available even if Ray
-    # is already initialized.
-    with open(os.path.join(cur_file_dir, "configs/env.yaml")) as file:
-        runtime_env = yaml.safe_load(file)
-
-    runtime_env = post_process_env(args, runtime_env)
-    if not ray.is_initialized():
-        # this is for local ray cluster
-        ray.init(runtime_env=runtime_env)
-        logger.info("Ray initialized successfully")
-        try:
-            serve.start(
-                http_options={"host": "0.0.0.0", "port": "8000"},
-                detached=True,
-            )
-        except RuntimeError:
-            pass
-
-    if os.environ.get("RELAX_KERNEL_CACHE_DIR"):
-        from relax.distributed.ray.kernel_cache import start_kernel_cache_heartbeat_from_env
-
-        _kernel_cache_heartbeat = start_kernel_cache_heartbeat_from_env()
-
-    # init_tracking must run after serve.start() (metrics adapter probes Ray
-    # Serve for the /metrics endpoint) and before Controller() (wandb primary
-    # writes wandb_run_id into args, which then propagates to remote actors).
-    init_tracking(args)
-
-    maybe_pin_baseline_to_stable(args)
-
-    ctrl = Controller(args, runtime_env)
-    _ctrl = ctrl
-
-    # Register signal handlers so that `ray job stop` (SIGTERM) triggers cleanup.
+    # Startup failures need the same cleanup as failures in the training loop.
     signal.signal(signal.SIGTERM, _graceful_shutdown)
     signal.signal(signal.SIGINT, _graceful_shutdown)
     atexit.register(_graceful_shutdown)
 
+    _run_recorder = RunRecorder(args)
+    _run_recorder.start()
     try:
-        ctrl.training_loop()
+        if args.fault_events_enabled:
+            try:
+                from relax.utils.fault_events.runtime import start_fault_events
+
+                _fault_runtime = start_fault_events(
+                    enabled=True,
+                    health_enabled=args.use_health_check,
+                    port=args.fault_events_port,
+                )
+            except Exception:
+                try:
+                    logger.warning("Fault event runtime unavailable")
+                except Exception:
+                    pass
+
+        # Load runtime_env from config so we can both pass it to ray.init and
+        # explicitly to the Serve deployment. Ensure it's available even if Ray
+        # is already initialized.
+        with open(os.path.join(cur_file_dir, "configs/env.yaml")) as file:
+            runtime_env = yaml.safe_load(file)
+
+        configure_training_replay(args, runtime_env)
+        runtime_env = post_process_env(args, runtime_env)
+        if not ray.is_initialized():
+            # this is for local ray cluster
+            ray.init(runtime_env=runtime_env)
+            logger.info("Ray initialized successfully")
+            try:
+                serve.start(
+                    http_options={"host": "0.0.0.0", "port": "8000"},
+                    detached=True,
+                )
+            except RuntimeError:
+                pass
+
+        if os.environ.get("RELAX_KERNEL_CACHE_DIR"):
+            from relax.distributed.ray.kernel_cache import start_kernel_cache_heartbeat_from_env
+
+            _kernel_cache_heartbeat = start_kernel_cache_heartbeat_from_env()
+
+        # init_tracking must run after serve.start() (metrics adapter probes Ray
+        # Serve for the /metrics endpoint) and before Controller() (wandb primary
+        # writes wandb_run_id into args, which then propagates to remote actors).
+        init_tracking(args)
+
+        maybe_pin_baseline_to_stable(args)
+
+        # Keep the owner reachable even if initialization fails after creating
+        # a teacher, router, or some of the training services.
+        _ctrl = Controller.__new__(Controller)
+        _ctrl._driver_owns_shutdown = True
+        fault_options = {"fault_events": _fault_runtime} if _fault_runtime is not None else {}
+        _ctrl.__init__(args, runtime_env, **fault_options)
+        _run_recorder.set_phase("training")
+        _ctrl.training_loop()
+        _training_completed = True
     except Exception as e:
-        logger.exception(f"Training loop failed with error: {e}")
+        _run_recorder.record_outcome("failed", error=e)
+        logger.exception(f"Training startup or loop failed with error: {e}")
         _graceful_shutdown(exit_code=1)
+    except BaseException as error:
+        cancelled = isinstance(error, (KeyboardInterrupt, asyncio.CancelledError)) or (
+            isinstance(error, SystemExit) and error.code in (None, 0)
+        )
+        _run_recorder.record_outcome("cancelled" if cancelled else "failed", error=error)
+        if isinstance(error, SystemExit):
+            _unhandled_exit_code = error.code if isinstance(error.code, int) else (0 if error.code is None else 1)
+        else:
+            _unhandled_exit_code = 128 + signal.SIGINT if isinstance(error, KeyboardInterrupt) else 1
+        # Preserve the exception; atexit flushes under the shutdown watchdog,
+        # which must retain the original nonzero exit code if cleanup hangs.
+        raise
 
     logger.info("Main func successfully")
+    _run_recorder.record_outcome("completed")
     # Gracefully shut down SGLang engine processes before tearing down Ray Serve.
     _graceful_shutdown(exit_code=0)
 

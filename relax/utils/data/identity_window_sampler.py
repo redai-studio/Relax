@@ -9,10 +9,9 @@ try:
     from transfer_queue import StreamingTokenBudgetSampler
 except ImportError as e:
     raise ImportError(
-        "transfer_queue is out of date (missing StreamingTokenBudgetSampler). Upgrade with:\n"
-        '    pip install "transferqueue @ git+https://github.com/redai-studio/'
-        'TransferQueue.git@58054a33834aadbcf76aacd6b1e32e25c030f2c9" --no-deps\n'
-        "or use the latest image."
+        "transfer_queue is out of date (missing StreamingTokenBudgetSampler). "
+        "Use a Relax training image built with the TransferQueue patches in "
+        "docker/patch/transferqueue; see its README.md for the image build details."
     ) from e
 
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions

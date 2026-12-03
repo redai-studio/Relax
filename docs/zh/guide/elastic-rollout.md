@@ -15,12 +15,12 @@
 
 ### 前置条件
 
-- 训练必须使用 **全异步模式（Fully Async）**，即启动参数中包含 `--fully-async`
+- 训练使用 **全异步模式（Fully Async，`--fully-async`）** 或 **Hybrid 模式（`--hybrid`）**；Hybrid 模式默认使用 DCS，让每步权重经 DCS 广播覆盖扩出的引擎
 - Rollout 引擎使用 **SGLang** 作为推理后端
 - 训练后端使用 **Megatron**
 
 ::: tip
-弹性扩缩容仅在全异步模式下可用。在全异步模式中，Rollout 独占 GPU 资源并作为独立服务运行，天然适合弹性扩缩。关于全异步模式的更多信息，请参阅 [全异步训练流水线](./fully-async-training.md)。
+弹性扩缩容在全异步模式与 Hybrid 模式（DCS 权重同步后端）下可用。这两种模式中，Rollout 独占 GPU 资源并作为独立服务运行，天然适合弹性扩缩；扩出的引擎注册到 DCS 后，随每步广播自动获得最新权重。关于全异步模式的更多信息，请参阅 [全异步训练流水线](./fully-async-training.md)；Hybrid 模式请参阅 [Hybrid 训练](./hybrid-training.md)。
 :::
 
 如需可直接运行的 Qwen3-4B 配置，以及基于 Autoscaler 的扩缩容和外部优雅抢占
@@ -450,7 +450,7 @@ ______________________________________________________________________
 | 参数                          | 类型  | 默认值 | 说明                                                   |
 | ----------------------------- | ----- | ------ | ------------------------------------------------------ |
 | `--scale-in-drain-timeout`    | float | `30`   | 流量排空超时（秒），超时后强制中止在途请求             |
-| `--scale-in-shutdown-timeout` | float | `20`   | 引擎优雅关闭超时（秒），超时后使用 `ray.kill` 强制终止 |
+| `--scale-in-shutdown-timeout` | float | `30`   | 引擎优雅关闭超时（秒），超时后使用 `ray.kill` 强制终止 |
 
 ### 配置示例
 
@@ -704,15 +704,37 @@ ray job submit -- python3 relax/entrypoints/train.py \
 #### 基线节点组亲和性
 
 启用 autoscaler 配置后，Relax 会将 actor、critic、reference、rollout-seed 和 colocate 的基线 placement group
-固定到初始节点组，弹性 rollout 引擎不受此约束。节点组前缀由 `RELAX_INITIAL_NODE_GROUP` 设置，默认为
+固定到初始节点组。节点组前缀由 `RELAX_INITIAL_NODE_GROUP` 设置，默认为
 `stable`；集群必须发布对应的 `<prefix>_gpu` 和 `<prefix>_cpu` Ray 自定义资源。例如设置
 `RELAX_INITIAL_NODE_GROUP=baseline` 时，需要提供 `baseline_gpu` 和 `baseline_cpu`。任一标记资源不可用时
 Relax 会快速失败；没有标记资源的集群可通过 `--no-enable-affinity` 关闭该约束。
 
-该 affinity 的作用是把固定训练基线放到平台定义的稳定、不可抢占 worker group。为弹性 Rollout Engine
-创建的 Placement Group 不申请节点组标记资源，因此可以使用任意满足条件的容量，也可能被调度到可抢占
-worker。这个环境变量只负责选择固定基线所在的节点组，并不会让该节点组自动具备不可抢占性；节点组的
-可用性、稳定性和抢占策略需要由 Ray 集群、Kubernetes 配置或外部资源平台保障。
+#### 扩容节点组亲和性
+
+此约束仅适用于启动时启用了 autoscaler 配置的任务中，由 Ray-native rollout 扩容新建的 PG。
+启用基线亲和性且未设置 `RELAX_ELASTIC_NODE_GROUP` 时，这些新 PG 的每个 bundle 会额外请求 `elastic_gpu: 1`。
+为 `RELAX_ELASTIC_NODE_GROUP` 指定非空前缀后，即使关闭基线亲和性也能定向扩容。
+目标组需在 Ray 的 Worker Group 配置中声明对应的 `<prefix>_gpu`，从 0 个副本起扩时也需要声明。
+初始化和已存在的 PG 保持原有资源请求。
+节点组的可用性、稳定性和抢占策略由 Ray 集群、Kubernetes 配置或外部资源平台保障。
+
+如果集群只声明了基线标记，可以显式将 `RELAX_ELASTIC_NODE_GROUP` 设为空字符串。扩容会请求通用 GPU 和 CPU，
+基线继续按既有亲和性配置调度。
+
+直接用 Ray Jobs 提交时，通过 `env_vars` 将前缀传给远程 driver。以下示例选择 `overflow_gpu`。使用通用扩容时，
+将 `"overflow"` 改为 `""`。
+
+```bash
+ray job submit \
+    --runtime-env-json '{"env_vars":{"RELAX_ELASTIC_NODE_GROUP":"overflow","RAY_OVERRIDE_JOB_RUNTIME_ENV":"1"}}' \
+    -- python3 relax/entrypoints/train.py \
+    --fully-async \
+    --autoscaler-config relax/utils/autoscaler/autoscaler.yaml \
+    ... # 其他训练参数
+```
+
+Relax 会把同一个变量传给 Worker，`RAY_OVERRIDE_JOB_RUNTIME_ENV=1` 允许 Ray 合并 Job 和 driver 的 runtime env。
+仓库的 `scripts/entrypoint/ray-job.sh` 会设置该选项并转发这个 shell 变量，包括显式设置的空值。
 
 #### 配置文件格式
 

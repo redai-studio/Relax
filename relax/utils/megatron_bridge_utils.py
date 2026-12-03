@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
 import contextvars
 import dataclasses
 from contextlib import contextmanager
@@ -66,6 +68,13 @@ def patch_megatron_model(model):
         model_config.share_embeddings_and_output_weights = unwrapped_model.share_embeddings_and_output_weights
         attribute_was_added = True
 
+    # Float16Module casts buffers to bf16, but expert_bias must stay fp32.
+    # Restore it before Bridge import/export reads or writes the buffer.
+    for model_chunk in model:
+        for module in model_chunk.modules():
+            if hasattr(module, "_maintain_float32_expert_bias"):
+                module._maintain_float32_expert_bias()
+
     try:
         yield
     finally:
@@ -100,8 +109,8 @@ def _splice_task_weight(task, backup):
 
 
 def _make_adapter_splice_wrapper(orig_fn):
-    def wrapped(self, megatron_model):
-        tasks_by_base = orig_fn(self, megatron_model)
+    def wrapped(self, megatron_model, *args, **kwargs):
+        tasks_by_base = orig_fn(self, megatron_model, *args, **kwargs)
 
         backup = _adapter_splice_weights.get()
         if backup is None:

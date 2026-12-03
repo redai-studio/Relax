@@ -10,6 +10,7 @@ from typing import Iterable, Tuple
 import torch
 
 from relax.utils.env import Envs, is_env_set
+from relax.utils.training.lora_grad_sync import inherit_lora_tp_grad_sync
 
 
 # Fixed name under which the trained policy LoRA adapter is registered on the rollout
@@ -508,6 +509,12 @@ def write_hf_peft_adapter(
     adapter_dir = Path(adapter_dir)
     adapter_dir.mkdir(parents=True, exist_ok=True)
 
+    # Qwen3.5 exports Megatron's MTP eh_proj as mtp.fc; DeepSeek/GLM keep
+    # eh_proj. Resolve this model-specific name from the exported tensors,
+    # rather than changing the shared mapping for every model family.
+    if "eh_proj" in target_modules and any(".mtp.fc.lora_" in f".{name}" for name in merged):
+        target_modules = list(dict.fromkeys("fc" if name == "eh_proj" else name for name in target_modules))
+
     # HF PEFT adapter config (JSON-safe: no enums).
     config_dict = build_hf_peft_config_dict(
         lora_rank=lora_rank,
@@ -659,6 +666,7 @@ __all__ = [
     "MEGATRON_TO_SGLANG_MODULES",
     "write_hf_peft_adapter",
     "extract_lora_delta",
+    "inherit_lora_tp_grad_sync",
     "install_gdn_gate_mask_hooks",
     "is_lora_enabled",
     "is_lora_merge_mode",
