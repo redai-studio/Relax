@@ -10592,3 +10592,293 @@ index 9cf16997..f6627c99 100644
      def init_startup_observability(self) -> None:
          self.weight_load_time = 0.0
          self.graph_memory_usage: dict[str, float] = {}
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -1027,9 +1027,13 @@
+
+ @app.api_route("/flush_cache", methods=["GET", "POST"])
+ @auth_level(AuthLevel.ADMIN_OPTIONAL)
+-async def flush_cache(timeout: float = Query(0.0, ge=0.0)):
++async def flush_cache(timeout: float = Query(0.0, ge=0.0), lookup_attempt: Optional[str] = None):
+     """Flush the radix cache."""
+-    ret = await _global_state.tokenizer_manager.flush_cache(timeout_s=timeout)
++    if lookup_attempt and timeout:
++        return Response(content="Lookup receipt requires an immediate flush", status_code=HTTPStatus.BAD_REQUEST)
++    ret = await _global_state.tokenizer_manager.flush_cache(timeout_s=timeout, lookup_attempt=lookup_attempt)
++    if lookup_attempt and ret.success and ret.lookup_members is not None:
++        return ORJSONResponse(content={"lookup_members": ret.lookup_members})
+     if ret.success:
+         content = (
+             "Cache flushed.\nPlease check backend logs for more details. "
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -1753,10 +1753,12 @@
+
+
+ class FlushCacheReqInput(BaseReq, kw_only=True):
++    lookup_attempt: Optional[str] = None
+     timeout_s: Optional[float] = None
+
+
+ class FlushCacheReqOutput(BaseReq, kw_only=True):
++    lookup_members: Optional[list] = None
+     success: bool
+     message: str = ""
+
+@@ -1847,6 +1849,7 @@
+
+
+ class ContinueGenerationReqInput(BaseReq, kw_only=True):
++    lookup_publication: Optional[dict] = None
+     # Call torch.cuda.empty_cache() before un-pausing. Returns blocks
+     # cached by the PyTorch allocator (left over from transient allocs
+     # during post-weight-update processing) back to the driver before
+@@ -1900,6 +1903,7 @@
+
+
+ class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
++    lookup_attempt: Optional[str] = None
+     names: List[str]
+     dtypes: List[str]
+     shapes: List[List[int]]
+@@ -2046,6 +2050,7 @@
+
+
+ class DestroyWeightsUpdateGroupReqInput(BaseReq, kw_only=True):
++    lookup_rebuild: bool = False
+     group_name: str = "weight_update_group"
+
+
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1297,6 +1297,7 @@
+         self.forward_ct = 0
+         self.return_health_check_ipcs: Deque[Optional[str]] = deque()
+         self.flush_wrapper = SchedulerFlushWrapper(
++            lookup_flush=self._lookup_flush,
+             flush_cache=self.flush_cache,
+             is_fully_idle=self.is_fully_idle,
+             ipc_channels=self.ipc_channels,
+@@ -5701,7 +5702,29 @@
+             self.metrics_reporter._maybe_log_idle_metrics()
+         self.kv_events_publisher.publish_kv_events()
+
++    def _lookup_flush(self, attempt, success):
++        from relax.backends.sglang.native_delta_layout import scheduler_lookup_flush
++
++        return scheduler_lookup_flush(self, attempt, success)
++
+     def continue_generation(self, recv_req: ContinueGenerationReqInput):
++        publication = recv_req.lookup_publication
++        if publication is not None:
++            from relax.backends.sglang.native_delta_layout import scheduler_lookup_resume
++
++            if not scheduler_lookup_resume(self, publication, lambda: self._prepare_resume_generation(recv_req)):
++                logger.error("Cannot resume frozen lookup publication %s", publication.get("attempt"))
++                return
++        else:
++            self._prepare_resume_generation(recv_req)
++            state = getattr(self.weight_updater, "_relax_lookup_residency", None)
++            if state is not None:
++                state.invalidate()
++        self._engine_paused = False
++        if publication is not None:
++            self.tp_worker.model_runner.model._relax_lookup_residency.resumed_publication(publication)
++
++    def _prepare_resume_generation(self, recv_req):
+         self.weight_updater.finalize_pending_bf16_weights()
+         if recv_req.torch_empty_cache:
+             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
+@@ -5722,7 +5745,6 @@
+             and self.disagg_decode_prealloc_queue is not None
+         ):
+             self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
+-        self._engine_paused = False
+
+     def handle_scale_elastic_ep(
+         self, recv_req: ScaleElasticEPReqInput
+diff --git a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
+--- a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
++++ b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
+@@ -15,11 +15,24 @@
+         flush_cache: Callable[[], bool],
+         is_fully_idle: Callable[[], bool],
+         ipc_channels: SchedulerIpcChannels,
++        lookup_flush=None,
+     ) -> None:
+         self._flush_cache = flush_cache
++        self._lookup_flush = lookup_flush
+         self._is_fully_idle = is_fully_idle
+         self._ipc_channels = ipc_channels
+         self._pending: Optional[Tuple[FlushCacheReqInput, float]] = None
++
++    def _reply(self, req: FlushCacheReqInput) -> FlushCacheReqOutput:
++        if not req.lookup_attempt or self._lookup_flush is None:
++            return FlushCacheReqOutput(success=self._flush_cache())
++        try:
++            success = self._flush_cache()
++        except Exception:
++            logging.exception("Local cache flush failed for lookup publication")
++            success = False
++        success, members = self._lookup_flush(req.lookup_attempt, success)
++        return FlushCacheReqOutput(success=success, lookup_members=members)
+
+     def handle(self, recv_req: FlushCacheReqInput) -> Optional[FlushCacheReqOutput]:
+         if self._pending is not None:
+@@ -30,10 +43,10 @@
+
+         timeout_s = float(recv_req.timeout_s or 0.0)
+         if timeout_s <= 0.0:
+-            return FlushCacheReqOutput(success=self._flush_cache())
++            return self._reply(recv_req)
+
+         if self._is_fully_idle():
+-            return FlushCacheReqOutput(success=self._flush_cache())
++            return self._reply(recv_req)
+
+         self._pending = (recv_req, time.monotonic() + timeout_s)
+         return None
+@@ -45,10 +58,10 @@
+         pending_req, deadline = self._pending
+
+         if self._is_fully_idle():
+-            success = self._flush_cache()
++            reply = self._reply(pending_req)
+             self._pending = None
+             self._ipc_channels.send_to_tokenizer.send_output(
+-                FlushCacheReqOutput(success=success), pending_req
++                reply, pending_req
+             )
+             return
+
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -111,6 +111,10 @@
+         t0 = time.perf_counter()
+         try:
+             yield
++        except Exception:
++            if state := getattr(self, "_relax_lookup_residency", None):
++                state.invalidate()
++            raise
+         finally:
+             if self.metrics_collector is not None:
+                 self.metrics_collector.observe_weight_load(
+@@ -130,6 +134,8 @@
+     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
+         """In-place update of the weights from disk."""
+         with self._observe_weight_load("disk"):
++            if state := getattr(self, "_relax_lookup_residency", None):
++                state.invalidate()
+             success, message = True, "Succeeded to update model weights."
+             target_updated = False
+             for role, runner in self._select_runners():
+@@ -162,6 +168,20 @@
+         recv_req: DestroyWeightsUpdateGroupReqInput,
+     ):
+         """Destroy the online model parameter update group."""
++        if recv_req.lookup_rebuild:
++            # A replacement scheduler never joined this group. Surviving TP peers must still retire it.
++            updater = self.tp_worker.model_runner.weight_updater
++            success, message = True, "Previous group absent"
++            try:
++                if recv_req.group_name in updater._model_update_group:
++                    success, message = self.tp_worker.destroy_weights_update_group(recv_req)
++            except Exception as exc:
++                success, message = False, str(exc)
++            if self.scheduler.tp_size > 1:
++                ok = torch.tensor(int(success), dtype=torch.int32)
++                torch.distributed.all_reduce(ok, op=torch.distributed.ReduceOp.MIN, group=self.scheduler.tp_cpu_group)
++                success = bool(ok.item())
++            return DestroyWeightsUpdateGroupReqOutput(success=success, message=message)
+         success, message = self.tp_worker.destroy_weights_update_group(recv_req)
+         return DestroyWeightsUpdateGroupReqOutput(success=success, message=message)
+
+@@ -182,6 +202,9 @@
+         # Legacy clients stream buckets while paused and run post_process_weights
+         # themselves. New clients can still use an explicit begin/end session.
+         with self._observe_weight_load("distributed"):
++            state = getattr(self, "_relax_lookup_residency", None)
++            if state is not None and not state.accepts(recv_req.lookup_attempt):
++                state.invalidate()
+             # only the target runner joined the update group; drafts load its receive
+             target = self.tp_worker.model_runner.weight_updater
+             try:
+@@ -213,6 +236,11 @@
+                     )
+                 self.flush_cache_after_weight_update(recv_req)
+                 self.record_weight_version_after_update(recv_req.weight_version)
++            if state is not None:
++                if success:
++                    state.installed_weights(recv_req.lookup_attempt, recv_req.names)
++                else:
++                    state.invalidate()
+             return UpdateWeightsFromDistributedReqOutput(
+                 success=success, message=message
+             )
+@@ -222,6 +250,8 @@
+         # Legacy clients stream buckets while paused and run post_process_weights
+         # themselves. New clients can still use an explicit begin/end session.
+         with self._observe_weight_load("tensor"):
++            if (state := getattr(self, "_relax_lookup_residency", None)) and recv_req.load_format != "relax.backends.sglang.delta_loader.load_delta_weights":
++                state.invalidate()
+             named_tensors = self.tp_worker.deserialize_own_rank(
+                 recv_req.serialized_named_tensors
+             )
+@@ -258,6 +288,8 @@
+     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
+         """Update the online model parameter from IPC for checkpoint-engine integration."""
+         with self._observe_weight_load("ipc"):
++            if state := getattr(self, "_relax_lookup_residency", None):
++                state.invalidate()
+             success, message = True, "Succeeded to update model weights."
+             target_updated = False
+             for role, runner in self._select_runners():
+@@ -329,6 +361,8 @@
+     def post_process_weights(self, recv_req: PostProcessWeightsReqInput):
+         from sglang.srt.model_loader.loader import post_load_weights
+
++        if recv_req.restore_weights_before_load and (state := getattr(self, "_relax_lookup_residency", None)):
++            state.invalidate()
+         session = self._session
+         selected_runner_ids = (
+             {id(runner) for _, runner in self._select_runners(session.selector)}
+@@ -419,6 +453,8 @@
+             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+
+         if GPU_MEMORY_TYPE_WEIGHTS in tags:
++            if state := getattr(self, "_relax_lookup_residency", None):
++                state.invalidate()
+             self._assert_weight_cache_inactive("release_memory_occupation")
+             self.stashed_model_static_state = _export_static_state(
+                 self.tp_worker.model_runner.model
+@@ -446,6 +482,8 @@
+             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+
+         if GPU_MEMORY_TYPE_WEIGHTS in tags:
++            if state := getattr(self, "_relax_lookup_residency", None):
++                state.invalidate()
+             self._assert_weight_cache_inactive("resume_memory_occupation")
+             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
+             torch.distributed.barrier(self.tp_cpu_group)
+diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
+--- a/python/sglang/srt/managers/tokenizer_control_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -324,11 +324,11 @@
+         )
+
+     async def flush_cache(
+-        self: TokenizerManager, timeout_s: Optional[float] = None
++        self: TokenizerManager, timeout_s: Optional[float] = None, lookup_attempt: Optional[str] = None
+     ) -> FlushCacheReqOutput:
+         self.auto_create_handle_loop()
+         result = (
+-            await self.flush_cache_communicator(FlushCacheReqInput(timeout_s=timeout_s))
++            await self.flush_cache_communicator(FlushCacheReqInput(timeout_s=timeout_s, lookup_attempt=lookup_attempt))
+         )[0]
+         if result.success and self.mm_processor is not None:
+             self.mm_processor.clear_preprocess_cache()

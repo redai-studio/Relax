@@ -130,6 +130,11 @@ class DeltaWeight:
         return self.positions is None
 
 
+class FrozenLookupReseed(RuntimeError):
+    """The original pause found a different resident model before any staged
+    frame was installed."""
+
+
 class ShardDeltaExporter:
     """Keep one pending local snapshot until every recipient acknowledges
     publication."""
@@ -210,6 +215,21 @@ class ShardDeltaExporter:
             )
         )
 
+    def synchronize_lookups(self, weights_getter, *, lookup: dict, before_first_apply, **options) -> dict:
+        """Replay once inside the caller's existing pause if a pre-received
+        prefix lost its base."""
+        try:
+            return self.synchronize(weights_getter, lookup=lookup, before_first_apply=before_first_apply, **options)
+        except FrozenLookupReseed:
+            # The old transfer and its uncommitted bank have been retired on every rank.
+            lookup["attempt"] += ".seed"
+            if lookup["publication"] is not None:
+                lookup["publication"].update(
+                    attempt=lookup["attempt"], seed=lookup["attempt"], base=None, lookups=lookup["names"]
+                )
+            options["force_full"] = True
+            return self.synchronize(weights_getter, lookup=lookup, **options)
+
     def synchronize(
         self,
         weights_getter: Callable[[], Mapping[str, torch.Tensor]],
@@ -220,6 +240,7 @@ class ShardDeltaExporter:
         group: dist.ProcessGroup,
         force_full: bool = False,
         before_first_apply: Callable[[], None] | None = None,
+        lookup: dict | None = None,
     ) -> dict:
         """Export/deliver under the original caller's update lock.
 
@@ -306,6 +327,7 @@ class ShardDeltaExporter:
                             not self.config.receive_overlap
                             or force_full
                             or frozen_changed
+                            or (lookup is not None and not lookup["same"])
                             or self._force_full
                             or self.config.full_only
                             or self.sharded.native_only_reason
@@ -333,6 +355,8 @@ class ShardDeltaExporter:
                         reason = "initial_seed"
                     elif force_full:
                         reason = "requested_reseed"
+                    elif lookup is not None and before_first_apply is None and not lookup["skip"]:
+                        reason = "unconfirmed_frozen_lookup"
                     elif changed:
                         reason = "recipient_reconnected"
                     elif frozen_changed:
@@ -369,6 +393,8 @@ class ShardDeltaExporter:
                 # flush and session barrier exactly once. No converter is
                 # suspended across the separate DCS raw-weight iteration.
                 before_first_apply()
+                if lookup is not None and not seed and not lookup["skip"]:
+                    raise FrozenLookupReseed("Receiver lookup residency changed before activation")
                 error = None
                 if rank == 0:
                     try:
@@ -410,6 +436,8 @@ class ShardDeltaExporter:
             if rank == 0:
                 try:
                     options = {"verify": True} if verify else {}
+                    if lookup is not None:
+                        options["lookup_attempt"] = lookup["attempt"]
                     self.transfer.begin(
                         version=version, base=self._version, seed=seed, defer_apply=not applying, **options
                     )
@@ -445,11 +473,18 @@ class ShardDeltaExporter:
                 full=seed, full_names=frozenset(self.full_names), emit=rank == 0, _owner_group=group, verify=verify
             )
             pack = self.config.transport == "nccl_socket"
+            bucket_options = dict(
+                arena_bytes=self.config.staging_budget_bytes,
+                coalesce=seed or verify or self.config.coalesce_delta_frames,
+            )
+            if rank == 0 and self.config.compact_positions and self.transfer.compact_positions_supported:
+                bucket_options["workspace_budget_bytes"] = (
+                    self.config.receiver_gpu_budget_bytes - self.config.staging_budget_bytes
+                )
             bucket = (
                 WireBucket(
                     min(self.config.staging_budget_bytes, self.config.gpu_budget_bytes // 8),
-                    arena_bytes=self.config.staging_budget_bytes,
-                    coalesce=seed or verify or self.config.coalesce_delta_frames,
+                    **bucket_options,
                 )
                 if pack
                 else None
@@ -474,9 +509,46 @@ class ShardDeltaExporter:
                         if chunk is None:
                             frame = bucket.finish()
                         else:
+                            compact_positions = (
+                                pack
+                                and self.config.compact_positions
+                                and self.transfer.compact_positions_supported
+                                and not chunk[0].verify
+                            )
+                            if compact_positions:
+                                from relax.backends.sglang.delta_loader import workspace_bytes
+                                from relax.distributed.weight_sync.bitmap_codec import candidate
+
+                                # Admit every potentially compact slot before sorting. A duplicate
+                                # may later fall back, so this only overestimates receiver scratch.
+                                projected = [
+                                    dict(
+                                        shape=list(item.shape),
+                                        dtype=str(item.dtype).removeprefix("torch."),
+                                        count=item.values.numel(),
+                                        full=item.positions is None,
+                                        pos_width=4,
+                                    )
+                                    for item in chunk
+                                ]
+                                for entry in projected:
+                                    if candidate(entry):
+                                        entry["pos_width"] = 0
+                                compact_positions = (
+                                    any(e["pos_width"] == 0 for e in projected)
+                                    and workspace_bytes(dict(tensors=projected))
+                                    <= self.config.receiver_gpu_budget_bytes - self.config.staging_budget_bytes
+                                )
+                            encoding_options = {}
+                            if compact_positions:
+                                encoding_options = dict(
+                                    compact_positions=True,
+                                    scratch_budget_bytes=max(0, self.config.gpu_budget_bytes - workspace_peak()),
+                                )
                             frame = encode(
                                 ((item.name, item.shape, item.dtype, item.positions, item.values) for item in chunk),
                                 max_bytes=self.config.staging_budget_bytes,
+                                **encoding_options,
                             )
                             if chunk[0].verify:
                                 frame[0]["verify"] = True
@@ -587,6 +659,29 @@ class ShardDeltaExporter:
             if rank == 0:
                 logger.info("Delta weight data delivery complete (pending lifecycle commit): %s", status[0])
             return status[0]
+        except FrozenLookupReseed:
+            # No scheduler begin or install has happened. Retire only fenced, unexported proxy slabs.
+            error = None
+            if rank == 0:
+                try:
+                    self.transfer.drain_frame()
+                    self.transfer.discard_prepared()
+                    self.transfer.close()
+                    self.transfer = None
+                except Exception as exc:
+                    error = exc
+            try:
+                agree(error)
+                error = None
+                try:
+                    self.abort()
+                except Exception as exc:
+                    error = exc
+                agree(error)
+            except BaseException:
+                self.failed = True
+                raise
+            raise
         except BaseException:
             self.failed = True
             if rank == 0 and self.sender_pipeline_active and self.transfer is not None:

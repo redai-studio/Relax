@@ -40,6 +40,13 @@ class NativeCopyModel(torch.nn.Module):
             self.weights[name].copy_(self.local_slice(value))
 
 
+@pytest.fixture
+def small_bitmap_slots(monkeypatch):
+    from relax.distributed.weight_sync import bitmap_codec
+
+    monkeypatch.setattr(bitmap_codec, "MIN_POSITION_SAVINGS", 8)
+
+
 def row(name, shape, values, positions=None):
     indices = None if positions is None else torch.tensor(positions, dtype=torch.int32)
     return name, shape, values.dtype, indices, values.reshape(-1)
@@ -677,3 +684,199 @@ def test_host_sparse_interleaved_storage_and_float8(monkeypatch):
     assert torch.equal(base.view(torch.uint8), expected)
     with pytest.raises(RuntimeError, match="non-overlapping"):
         host.copy_present_to_host(base.as_strided((2, 3), (2, 1)), updates)
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+@pytest.mark.parametrize(
+    ("dtype", "word", "bits"),
+    [
+        (torch.bfloat16, torch.int16, [0, -32768, 0x3F80, 0x4000, 0x7F81, 1]),
+        (torch.float32, torch.int32, [0, -(1 << 31), 0x3F800000, 0x40000000, 0x7F800001, 1]),
+    ],
+)
+def test_compact_positions_keep_native_groups_words_and_duplicate_order(
+    dtype, word, bits, tp_rank, small_bitmap_slots
+):
+    storage = torch.zeros(2 * len(bits), dtype=word)
+    storage[::2] = torch.tensor(bits, dtype=word)
+    values = storage[::2].view(dtype)
+    assert values.stride() == (2,)
+    templates = {
+        "bitmap": torch.zeros(64, dtype=dtype),
+        "thin": torch.zeros(4096, dtype=dtype),
+        "duplicate": torch.zeros(64, dtype=dtype),
+        "empty": torch.zeros(4, dtype=dtype),
+    }
+    rows = [
+        row("bitmap", (64,), values, [63, 0, 31, 7, 32, 15]),
+        row("thin", (4096,), values[:1], [3]),
+        row("duplicate", (64,), values[:4], [1, 4, 1, 5]),
+        row("empty", (4,), values[:0], []),
+    ]
+    ordinary = codec.encode(rows, max_bytes=65536)
+    compact = codec.encode(rows, max_bytes=65536, compact_positions=True, scratch_budget_bytes=1 << 20)
+    assert ordinary[0]["format"] == 2 and compact[0]["format"] == 3
+    assert [e["pos_width"] for e in compact[0]["tensors"]] == [0, 4, 4, 4]
+    assert len(ordinary[0]["flushes"]) == len(compact[0]["flushes"]) == 1
+    old, new = (NativeCopyModel(templates, tp_rank=tp_rank, tp_size=2) for _ in range(2))
+    install(old, [ordinary], budget=65536)
+    install(new, [compact], budget=65536)
+    assert old.calls == new.calls == [list(templates)]
+    assert all(
+        torch.equal(value.view(torch.uint8), new.state_dict()[name].view(torch.uint8))
+        for name, value in old.state_dict().items()
+    )
+
+
+def test_compact_positions_budget_and_default_keep_original_wire(monkeypatch, small_bitmap_slots):
+    from relax.distributed.weight_sync import bitmap_codec
+
+    rows = [row("weight", (64,), torch.arange(16, dtype=torch.bfloat16), list(range(16)))]
+    expected = codec.encode(rows, max_bytes=1024)
+    monkeypatch.setattr(bitmap_codec, "prepare", lambda *_: pytest.fail("unadmitted sort"))
+    for options in (
+        {"compact_positions": True, "scratch_budget_bytes": 0},
+        {"compact_positions": False, "scratch_budget_bytes": 1 << 20},
+    ):
+        actual = codec.encode(rows, max_bytes=1024, **options)
+        assert actual[0] == expected[0] and torch.equal(actual[1], expected[1])
+
+
+@pytest.mark.parametrize("tail", [False, True])
+def test_bitmap_payload_rejected_before_native_store(tail, small_bitmap_slots):
+    from relax.distributed.weight_sync.sharded_codec import checksum
+
+    metadata, raw = codec.encode(
+        [row("weight", (33,), torch.ones(4), [0, 1, 31, 32])],
+        max_bytes=1024,
+        compact_positions=True,
+        scratch_budget_bytes=1 << 20,
+    )
+    [(spec, positions, values)] = codec.frame_flushes(metadata, raw)
+    if tail:
+        positions[0] ^= 1
+        positions[-1] |= 128  # Preserve popcount while introducing an out-of-shape bit.
+    else:
+        positions[0] ^= 4
+    metadata["flushes"][0]["checksum"] = checksum(positions, values)
+    model = NativeCopyModel({"weight": torch.zeros(33)})
+    with pytest.raises(ValueError, match="bitmap position count or tail"):
+        install(model, [(metadata, raw)])
+    assert model.calls == [] and not bool(model.weights["weight"].any())
+
+
+def test_compact_checksum_reads_each_complete_blob_once(monkeypatch, small_bitmap_slots):
+    from relax.distributed.weight_sync.sharded_codec import checksum, hash_with_flags
+
+    high = torch.tensor([-1], dtype=torch.int64)
+    digest, flags = hash_with_flags(high, torch.tensor([True, False]))
+    assert digest == (1 << 64) - 1 and flags == [1, 0]
+    empty = torch.empty(0, dtype=torch.uint8)
+    assert checksum(empty, high, value_hash=digest) == digest << 1
+    native = torch.hash_tensor
+    calls = []
+
+    def hashed(tensor):
+        calls.append((tensor.dtype, tensor.numel()))
+        return native(tensor)
+
+    monkeypatch.setattr(torch, "hash_tensor", hashed)
+    frame = codec.encode(
+        [row("weight", (64,), torch.arange(8, dtype=torch.bfloat16), list(range(7, -1, -1)))],
+        max_bytes=1024,
+        compact_positions=True,
+        scratch_budget_bytes=1 << 20,
+    )
+    assert calls == [(torch.bfloat16, 8), (torch.uint8, 8)]
+    calls.clear()
+    install(NativeCopyModel({"weight": torch.zeros(64, dtype=torch.bfloat16)}), [frame])
+    assert calls == [(torch.uint8, 8), (torch.bfloat16, 8)]
+
+
+def test_compact_and_legacy_frames_coalesce_without_splitting_native_groups(small_bitmap_slots):
+    legacy = codec.encode([row("seed", (8,), torch.ones(8))], max_bytes=1024)
+    compact = codec.encode(
+        [row("weight", (64,), torch.ones(8), list(range(8)))],
+        max_bytes=1024,
+        compact_positions=True,
+        scratch_budget_bytes=1 << 20,
+    )
+    bucket = codec.WireBucket(1024)
+    assert bucket.offer(*legacy) is None and bucket.offer(*compact) is None
+    frame = bucket.finish()
+    assert frame[0]["format"] == 3 and [g["encoding"] for g in frame[0]["flushes"]] == ["dense", "sparse"]
+    model = NativeCopyModel({"seed": torch.zeros(8), "weight": torch.zeros(64)})
+    install(model, [frame])
+    assert model.calls == [["seed"], ["weight"]]
+
+
+@pytest.mark.parametrize(
+    ("begin_request", "final_request", "expected"), [(False, False, 0), (True, False, 0), (True, True, 2)]
+)
+def test_bitmap_capability_requires_new_proxy_finalize_request(begin_request, final_request, expected):
+    model = NativeCopyModel({"weight": torch.zeros(4, dtype=torch.bfloat16)})
+    receiver = delta_loader.DeltaReceiver(model)
+    receiver.begin(dict(seed=True, version="1", compact_positions=begin_request))
+    receiver.active["schema"] = {"weight": ((4,), "bfloat16")}
+    status = torch.full((1,), 255, dtype=torch.uint8)
+    receiver.finalize(dict(version="1", frames=0, compact_positions_ack=final_request), status)
+    assert status.tolist() == [expected]
+    assert receiver.version == "1" and receiver.active is None
+
+
+def test_bitmap_coalescing_respects_complete_receiver_workspace():
+    volume, count = 1 << 21, 5 << 18
+    staging, workspace = 24 << 20, 47 << 20
+    seed = torch.ones(volume, dtype=torch.bfloat16)
+    indices = torch.arange(count, dtype=torch.int32)
+    values = torch.full((count,), -2, dtype=seed.dtype)
+    models, frame_counts = [], []
+    for compact in (False, True):
+        model = NativeCopyModel({name: seed for name in ("a", "b")})
+        receiver = delta_loader.DeltaReceiver(model)
+        receiver.begin(
+            dict(seed=True, version="1", staging_budget_bytes=staging, receiver_gpu_budget_bytes=staging + workspace)
+        )
+        metadata, raw = codec.encode([row(name, seed.shape, seed) for name in ("a", "b")], max_bytes=staging)
+        receiver.consume(dict(version="1", frame=0, metadata=metadata), raw, torch.full((2,), 255, dtype=torch.uint8))
+        receiver.finalize(dict(version="1", frames=1), torch.full((1,), 255, dtype=torch.uint8))
+        receiver.begin(
+            dict(
+                seed=False,
+                base="1",
+                version="2",
+                staging_budget_bytes=staging,
+                receiver_gpu_budget_bytes=staging + workspace,
+            )
+        )
+        bucket = codec.WireBucket(staging, arena_bytes=staging, workspace_budget_bytes=workspace)
+        frames = []
+        for name in ("a", "b"):
+            frame = codec.encode(
+                [(name, (volume,), values.dtype, indices, values)],
+                max_bytes=staging,
+                compact_positions=compact,
+                scratch_budget_bytes=240 << 20,
+            )
+            assert delta_loader.workspace_bytes(frame[0]) <= workspace
+            ready = bucket.offer(*frame)
+            if ready is not None:
+                frames.append(ready)
+        if tail := bucket.finish():
+            frames.append(tail)
+        for i, (metadata, raw) in enumerate(frames):
+            receiver.consume(
+                dict(version="2", frame=i, metadata=metadata),
+                raw,
+                torch.full((len(metadata["tensors"]),), 255, dtype=torch.uint8),
+            )
+        receiver.finalize(dict(version="2", frames=len(frames)), torch.full((1,), 255, dtype=torch.uint8))
+        assert receiver.version == "2"
+        frame_counts.append(len(frames))
+        models.append(model)
+    assert frame_counts == [1, 2]
+    assert models[0].calls == models[1].calls == [["a", "b"], ["a"], ["b"]]
+    assert all(
+        torch.equal(value.view(torch.uint8), models[1].state_dict()[name].view(torch.uint8))
+        for name, value in models[0].state_dict().items()
+    )

@@ -18,6 +18,31 @@ def test_config_rejects_staging_larger_than_receiver_budget(tmp_path):
         DeltaSyncConfig.load(path)
 
 
+@pytest.mark.parametrize("peer_capabilities", [[True, True], [True, False], [True, None]])
+def test_compact_transport_requires_all_final_acks_and_forgets_after_close(monkeypatch, peer_capabilities):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import ray
+
+    from relax.distributed.weight_sync.config import DeltaSyncConfig
+    from relax.distributed.weight_sync.transport import DeltaTransfer
+
+    transfer = DeltaTransfer(DeltaSyncConfig(stream="test", compact_positions=True), torch.device("cpu"))
+    transfer.engines = tuple(SimpleNamespace(delta_weight_sync=SimpleNamespace(remote=Mock())) for _ in range(2))
+    transfer._applying, transfer._control, transfer.version = True, {}, "1"
+    replies = [
+        dict(success=True, force_full_seed=False, compact_positions_supported=value) for value in peer_capabilities
+    ]
+    if peer_capabilities[-1] is None:
+        replies[-1].pop("compact_positions_supported")
+    monkeypatch.setattr(ray, "get", lambda *args, **kwargs: replies)
+    transfer.finalize()
+    assert transfer.compact_positions_supported is all(value is True for value in peer_capabilities)
+    transfer.close()
+    assert transfer.compact_positions_supported is False
+
+
 @pytest.mark.parametrize("empty", [False, True])
 def test_tcp_delivers_same_immutable_wire_to_all_fixed_recipients(empty):
     positions = torch.empty(0, dtype=torch.int32) if empty else torch.tensor([0, 3], dtype=torch.int32)

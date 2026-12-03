@@ -52,6 +52,7 @@ class DeltaTransfer:
         self._final_schema: dict[str, tuple] | None = None
         self._applying = False
         self._consume_inflight = False
+        self.compact_positions_supported = False
 
     @staticmethod
     def _signature(engines: list, counts: list[int]) -> tuple:
@@ -178,6 +179,7 @@ class DeltaTransfer:
         seed: bool,
         defer_apply: bool = False,
         verify: bool = False,
+        lookup_attempt: str | None = None,
     ) -> None:
         self._require_drained()
         if self._staged or self._active_raw is not None or self._prepared is not None:
@@ -210,7 +212,11 @@ class DeltaTransfer:
             receiver_gpu_budget_bytes=self.config.receiver_gpu_budget_bytes,
             staging_budget_bytes=self.config.staging_budget_bytes,
         )
+        if lookup_attempt is not None:
+            self._control["lookup_attempt"] = lookup_attempt
         self._final_schema = {} if seed else None
+        if self.config.compact_positions:
+            self._control["compact_positions"] = True
         if verify:
             self._control["verify"] = True
         if not defer_apply:
@@ -628,6 +634,8 @@ class DeltaTransfer:
                     raise RuntimeError("Incomplete receiver final capability mask")
                 full_names.update(name for name, bit in zip(self._final_schema, bits, strict=True) if bit)
             self._final_schema = None
+        if self.config.compact_positions:
+            self.compact_positions_supported = all(r.get("compact_positions_supported") is True for r in replies)
         return dict(
             self.metrics,
             finalize_s=monotonic() - final_started,
@@ -649,6 +657,7 @@ class DeltaTransfer:
             raise RuntimeError("Cannot retire unresolved source transport storage")
         # Even a partial retirement invalidates reuse of the old communicator.
         self.signature = ()
+        self.compact_positions_supported = False
         if self._sender is not None:
             self._sender.shutdown(wait=True)
             self._sender = None

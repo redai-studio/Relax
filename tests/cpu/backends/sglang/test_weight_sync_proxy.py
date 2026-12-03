@@ -724,6 +724,45 @@ def test_pipeline_final_mask_requires_every_stage_and_flush_before_release(monke
     assert len(confirmations) == (2 if fault.startswith("flush") else 1)
 
 
+@pytest.mark.parametrize(
+    ("headers", "supported", "force"),
+    [([2, 2], True, False), ([2, 0], False, False), ([3, 2], True, True), ([2, 255], None, None)],
+)
+def test_compact_capability_uses_every_actual_finalize_ack(monkeypatch, headers, supported, force):
+    proxy = WeightSyncProxy(None)
+    proxy.tp_size, proxy.pp_size = 2, 1
+    proxy.children = [None, None]
+    proxy.version, proxy.batch, proxy.staging_budget, proxy._workspace_budget = "1", 0, 128, 128
+    proxy._compact_positions_requested = True
+    operations = []
+
+    def commands(cmds, *, deadline):
+        op = cmds[0]["op"]
+        operations.append(op)
+        if op == "export":
+            assert cmds[0]["control"]["compact_positions_ack"] is True
+            return [dict(serialized="ipc")] * 2
+        if op == "status":
+            return [dict(full_required=[header, 0, 1]) for header in headers]
+        assert op == "release"
+        return [dict(success=True)] * 2
+
+    monkeypatch.setattr(proxy, "receive", lambda *a, **kw: None)
+    monkeypatch.setattr(proxy, "ready", lambda *a, **kw: None)
+    monkeypatch.setattr(proxy, "_payload", lambda *a, **kw: {})
+    monkeypatch.setattr(proxy, "_request", lambda action, *a, **kw: operations.append(action))
+    monkeypatch.setattr(proxy, "_commands", commands)
+    if supported is None:
+        with pytest.raises(RuntimeError, match="Incomplete delta final acknowledgement"):
+            proxy.finalize("1", timeout=20, final_schema=dict(count=2, digest="0" * 64))
+        assert "release" not in operations and "update_weight_version" not in operations
+        return
+    result = proxy.finalize("1", timeout=20, final_schema=dict(count=2, digest="0" * 64))
+    assert result["compact_positions_supported"] is supported
+    assert result["force_full_seed"] is force and result["full_required_mask"] == [0, 1]
+    assert operations == ["export", "update_weights_from_tensor", "status", "release", "update_weight_version"]
+
+
 @pytest.mark.parametrize("local_shutdown", [False, True])
 def test_proxy_retirement_fences_workers_and_reaps_each_child(local_shutdown):
     import select

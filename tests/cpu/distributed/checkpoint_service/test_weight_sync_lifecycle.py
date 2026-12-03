@@ -116,7 +116,11 @@ def test_quantized_adapter_delta_does_not_restore_or_repack_frozen_base(rollout_
     assert events == [("/pause_generation", None), "flush", "adapter", ("/continue_generation", None)]
 
 
-def test_hybrid_full_streams_offloaded_ple_snapshot_from_cpu(rollout_backend, monkeypatch):
+@pytest.mark.parametrize("fully_async", [False, True])
+def test_full_streams_offloaded_ple_and_only_omits_after_confirmed_resume(rollout_backend, monkeypatch, fully_async):
+    from relax.backends.sglang.native_delta_layout import FrozenLookupResidency
+    from relax.utils import distributed_utils
+
     backend, _, _ = rollout_backend
     monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
     monkeypatch.setattr(device_direct.dist, "get_global_rank", lambda group, rank: rank)
@@ -140,13 +144,77 @@ def test_hybrid_full_streams_offloaded_ple_snapshot_from_cpu(rollout_backend, mo
 
     backend._bridge_converter.iter_ple_shards = iter_ple_shards
     backend._update_bucket_weights_from_distributed = lambda tensors, **kw: sent.extend(tensors)
+    backend.args.fully_async, backend.args.hybrid, backend.args.bf16 = fully_async, not fully_async, True
+    backend._lora_enabled = False
+    if fully_async:
+        monkeypatch.setattr(distributed_utils, "get_gloo_group", device_direct.get_gloo_group)
+        monkeypatch.setattr(device_direct.dist, "get_world_size", lambda group: 1)
+        monkeypatch.setattr(
+            device_direct.dist, "all_gather_object", lambda rows, data, **kw: rows.__setitem__(0, data)
+        )
+        monkeypatch.setattr(device_direct.ray, "get", lambda refs: refs)
+        projection = torch.nn.Parameter(torch.ones(2))
+        backend.device = torch.device("cpu")
+        backend.args.update_weight_buffer_size = 1024
+        backend._weights_getter = lambda: {name: table, "proj": projection}
+        backend._bridge_converter.convert = lambda key, value: [(key, value)]
+        backend._megatron.all_gather_param = lambda args, key, value: value
+        backend._megatron.mpu.get_pipeline_model_parallel_rank.return_value = 0
+        backend._rollout_topology_signature = {(0, "host", 80, 1, "engine")}
+        backend._bridge_converter.frozen_ple_input.return_value = (
+            0,
+            0,
+            0,
+            (),
+            table.dtype,
+            ((0, "shard0"), (1, "shard1")),
+        )
+        state = FrozenLookupResidency()
+        identity = dict(uuid="gpu", pid=42, created=100.0, tp_rank=0, pp_rank=0)
+        backend.rollout_engines[0].flush_cache.remote.side_effect = lambda lookup_attempt: [
+            state.flush(lookup_attempt, identity)
+        ]
+
+        def install(tensors, **kwargs):
+            sent.extend(tensors)
+            state.installed_weights(backend._lookup_publication["attempt"], (key for key, _ in tensors))
+
+        backend._update_bucket_weights_from_distributed = install
+
+        def control(endpoint, payload=None):
+            if endpoint == "/continue_generation":
+                publication = payload["lookup_publication"]
+                assert state.can_resume(publication)
+                state.resumed_publication(publication)
+            return [endpoint]
+
+        backend._batch_request = control
+        backend.init_process_group_for_rollout = Mock()
     backend.update_weights_for_rollout(rollout_only=True)
-    assert [key for key, _ in sent] == ["shard0", "shard1"]
-    torch.testing.assert_close(torch.cat([shard for _, shard in sent]), table)
+    all_names = ["shard0", "shard1"] + (["proj"] if fully_async else [])
+    assert [key for key, _ in sent] == all_names
+    torch.testing.assert_close(torch.cat([shard for _, shard in sent[:2]]), table)
+    if fully_async:
+        sent.clear()
+        backend.update_weights_for_rollout(rollout_only=True)
+        assert [key for key, _ in sent] == ["proj"]
+        sent.clear()
+        state.invalidate()
+        backend.update_weights_for_rollout(rollout_only=True)
+        assert [key for key, _ in sent] == all_names
+        backend.init_process_group_for_rollout.assert_not_called()
+        identity["pid"] += 1
+        sent.clear()
+        backend.update_weights_for_rollout(rollout_only=True)
+        assert [key for key, _ in sent] == all_names
+        backend.init_process_group_for_rollout.assert_called_once_with(
+            {"nodes": {"rollout": {}}}, require_retirement=True
+        )
 
 
 @pytest.mark.parametrize("has_raw_recipient", [False, True])
 def test_delta_publication_gathers_raw_weights_only_for_consumers(rollout_backend, monkeypatch, has_raw_recipient):
+    from relax.backends.sglang.sglang_engine import _sglang_has_weight_update_session
     from relax.utils import distributed_utils
 
     backend, events, _ = rollout_backend
@@ -173,7 +241,11 @@ def test_delta_publication_gathers_raw_weights_only_for_consumers(rollout_backen
     assert backend._named_params_and_buffers.call_count == int(has_raw_recipient)
     assert raw_weights == ([("weight", weight)] if has_raw_recipient else [])
     expected = [("/pause_generation", None), "flush"]
+    if _sglang_has_weight_update_session():
+        expected.append(("/begin_weight_update", None))
     expected += ["push", "delta", "finish_raw"] if has_raw_recipient else ["delta"]
+    if _sglang_has_weight_update_session():
+        expected.append(("/end_weight_update", None))
     assert events == [*expected, ("/continue_generation", None), "finish_delta"]
 
 

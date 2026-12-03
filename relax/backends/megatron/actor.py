@@ -3340,7 +3340,10 @@ class MegatronTrainRayActor(TrainRayActor):
                 except Exception:
                     # Publication is unconfirmed; retry after the next successful
                     # sync without stranding other ranks at their barrier.
-                    delta = getattr(getattr(self.checkpoint_engine_client, "backend", None), "delta_exporter", None)
+                    backend = getattr(self.checkpoint_engine_client, "backend", None)
+                    if getattr(backend, "_previous_lookup", None) is not None:
+                        backend._previous_lookup = None
+                    delta = getattr(backend, "delta_exporter", None)
                     if delta is not None:
                         delta.recipients_confirmed = False
                     logger.exception("Recovered engine Router publication failed; will retry after weight sync")

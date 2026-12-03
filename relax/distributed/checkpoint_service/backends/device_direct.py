@@ -18,6 +18,7 @@ import logging
 import re
 import socket
 import time
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -369,7 +370,7 @@ class DeviceDirectBackend(CommBackend):
         return result
 
     def _named_params_and_buffers(
-        self, name_filter: Callable[[str], bool] | None = None, *, rollout_only: bool = False
+        self, name_filter: Callable[[str], bool] | None = None, *, rollout_only: bool = False, selected=None
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Yield live weights or snapshots, translating names and preserving TP
         metadata.
@@ -382,7 +383,8 @@ class DeviceDirectBackend(CommBackend):
 
             from relax.backends.megatron.weight_update.streamed_row_projection import is_host_ple_table
 
-            for name, tensor in self._weights_getter().items():
+            weights = self._weights_getter() if selected is None else selected
+            for name, tensor in weights.items():
                 vanilla_to_global = getattr(self, "_vanilla_to_global_name", None)
                 if vanilla_to_global is not None:
                     name = vanilla_to_global.get(name, name)
@@ -684,7 +686,9 @@ class DeviceDirectBackend(CommBackend):
             raise RuntimeError(f"Failed to bind distributed delta TP engine owners: {error}")
         return set(accepted)
 
-    def init_process_group_for_rollout(self, topology_data: Optional[Dict] = None) -> None:
+    def init_process_group_for_rollout(
+        self, topology_data: Optional[Dict] = None, *, require_retirement: bool = False
+    ) -> None:
         """Initialize PyTorch distributed process group for rollout
         communication."""
 
@@ -727,7 +731,8 @@ class DeviceDirectBackend(CommBackend):
             # the rollout side either, so both ends keep the same persistent group.
             new_sig = self._rollout_topology_signature_of(self.rollout_topology)
             if (
-                (self._model_update_groups is not None or getattr(self, "delta_exporter", None) is not None)
+                not require_retirement
+                and (self._model_update_groups is not None or getattr(self, "delta_exporter", None) is not None)
                 and new_sig == self._rollout_topology_signature
                 and self.rollout_engines
                 and not self._healthcheck_rollout_engines()
@@ -738,12 +743,19 @@ class DeviceDirectBackend(CommBackend):
             # Rebuild path (first update, topology change, or an unhealthy engine):
             # drop any stale engines/group before recreating, and invalidate the
             # signature until the new group is successfully established.
-            if self.rollout_engines:
-                self._cleanup_rollout_engines()
+            if require_retirement:
+                # The just-flushed endpoints are paused. A generation health probe would block.
+                if self._model_update_groups is None:
+                    raise RuntimeError("Cannot retire the previous native weight-update group")
+                if self._rollout_topology_signature != new_sig or set(self.rollout_engines) != {r[0] for r in new_sig}:
+                    raise RuntimeError("Rollout endpoints changed during scheduler group replacement")
+            else:
+                if self.rollout_engines:
+                    self._cleanup_rollout_engines()
             self._rollout_topology_signature = None
-
-            self._create_rollout_engines(self.rollout_topology)
-            self._update_rollout_engines()
+            if not require_retirement:
+                self._create_rollout_engines(self.rollout_topology)
+                self._update_rollout_engines()
 
             if self.delta_exporter is not None:
                 # Keep the existing DCS topology/health owners. The engine's
@@ -755,6 +767,8 @@ class DeviceDirectBackend(CommBackend):
                 try:
                     logger.info("Destroying old process group...")
                     destroy_payload = {"group_name": self._group_name}
+                    if require_retirement:
+                        destroy_payload["lookup_rebuild"] = True
                     futures = self._batch_request("/destroy_weights_update_group", destroy_payload)
                     dist.destroy_process_group(self._model_update_groups)
                     ray.get(futures)
@@ -762,6 +776,8 @@ class DeviceDirectBackend(CommBackend):
                     # Wait for NCCL socket ports to be released by the OS
                     time.sleep(2.0)
                 except Exception as e:
+                    if require_retirement:
+                        raise
                     logger.warning(f"Error destroying old process group: {e}")
                     self._model_update_groups = None
 
@@ -964,6 +980,115 @@ class DeviceDirectBackend(CommBackend):
             raise RuntimeError(f"DCS delta recipient lookup failed: {status[0]['error']}")
         return status[0]["active"], engines, counts
 
+    def _frozen_lookups(self, previous):
+        from relax.backends.megatron.weight_update.streamed_row_projection import is_host_ple_table
+
+        local = {}
+        hf_names = set()
+        eligible = True
+        selected = error = None
+        try:
+            if self._weights_getter is not None:
+                selected = self._weights_getter()
+            for name, tensor in self._named_params_and_buffers(
+                is_host_ple_table, rollout_only=True, selected=selected
+            ):
+                stamp = self._bridge_converter.frozen_ple_input(name, tensor, self.args)
+                if stamp is None:
+                    eligible = False
+                    continue
+                local[name] = stamp
+                hf_names.update(hf for _, hf in stamp[5])
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        group = get_gloo_group()
+        rows = [None] * dist.get_world_size(group)
+        targets = (self._rollout_topology_signature or frozenset()) if self._is_pp_src_rank else None
+        same = previous is not None and local == previous["stamps"]
+        dist.all_gather_object(
+            rows,
+            (
+                eligible,
+                same,
+                hf_names,
+                targets,
+                uuid.uuid4().hex if dist.get_rank(group) == 0 else None,
+                self._megatron.mpu.get_pipeline_model_parallel_rank(),
+                error,
+            ),
+            group=group,
+        )
+        if any(row[6] is not None for row in rows):
+            raise RuntimeError(f"Frozen lookup source selection failed: {[row[6] for row in rows]}")
+        topologies = [row[3] for row in rows if row[3] is not None]
+        names = sorted(set().union(*(row[2] for row in rows)))
+        if not names and all(row[0] for row in rows):
+            return None, selected  # No CPU lookup on any source PP rank.
+        complete = topologies and all(t == topologies[0] for t in topologies)
+        lookup = dict(
+            stamps=local,
+            names=names,
+            eligible=bool(names)
+            and all(row[0] for row in rows)
+            and len({(row[5], frozenset(row[2])) for row in rows}) == len({row[5] for row in rows}),
+            targets=topologies[0] if complete else (),
+            attempt=rows[0][4],
+            same=all(row[1] for row in rows),
+            members=None,
+            skip=False,
+            publication=None,
+        )
+        return lookup, selected
+
+    @staticmethod
+    def _same_resident_lookups(previous, members) -> bool:
+        if not previous or not members or len(previous["members"]) != len(members):
+            return False
+        publication = previous["publication"]
+        return all(
+            row[:2] == old[:2] and row[2:] == (publication["seed"], publication["attempt"])
+            for row, old in zip(members, previous["members"], strict=True)
+        )
+
+    @staticmethod
+    def _lookup_members(replies, targets):
+        """Only complete, unique TP groups from every source PP recipient can
+        authorize filtering."""
+        if set(replies) != {target[0] for target in targets}:
+            return None
+        members = []
+        seen = set()
+        for rank, _, _, count, actor in sorted(targets):
+            rows = replies.get(rank)
+            if not isinstance(rows, list) or not actor or type(count) is not int or len(rows) != count:
+                return None
+            if not all(
+                isinstance(r, dict)
+                and isinstance(r.get("uuid"), str)
+                and r["uuid"]
+                and type(r.get("pid")) is int
+                and r["pid"] > 0
+                and isinstance(r.get("created"), (int, float))
+                and r["created"] > 0
+                and type(r.get("epoch")) is int
+                and r["epoch"] >= 0
+                and r.get("pp_rank") == 0
+                and type(r.get("tp_rank")) is int
+                and "seed" in r
+                and "resumed" in r
+                for r in rows
+            ):
+                return None
+            if sorted(r["tp_rank"] for r in rows) != list(range(count)):
+                return None
+            for r in sorted(rows, key=lambda r: r["tp_rank"]):
+                if r["uuid"] in seen:
+                    return None
+                seen.add(r["uuid"])
+                identity = (rank, actor, r["tp_rank"], r["uuid"], r["pid"], r["created"])
+                members.append((identity, r["epoch"], r["seed"], r["resumed"]))
+        return members or None
+
     @torch.no_grad()
     def update_weights_for_rollout(self, rollout_only=False, actor_fwd_only=False) -> None:
         """Update weights used by rollout nodes.
@@ -981,9 +1106,6 @@ class DeviceDirectBackend(CommBackend):
         delta = getattr(self, "delta_exporter", None) is not None and not actor_fwd_only
         delta_active, delta_engines, delta_counts = self._delta_rollout_recipients() if delta else (False, None, None)
         managed = self.managed_lora_publication_enabled
-        if managed or delta_active:
-            from relax.engine.lora_versions.training import run_on_training_rank_zero
-
         if managed and self._lora_sync.base_sync_done and rollout_only and not actor_fwd_only:
             self._publish_managed_lora()
             return
@@ -1040,21 +1162,85 @@ class DeviceDirectBackend(CommBackend):
         pause_rollout = not actor_fwd_only and (not managed or not self._lora_sync.base_sync_done)
         delta_overlap = delta_active and self.delta_exporter.config.receive_overlap
 
-        def pause_and_flush() -> None:
+        from relax.backends.megatron.weight_update.streamed_row_projection import host_ple_offload_enabled
+
+        tracking = (
+            pause_rollout
+            and self._use_bridge
+            and host_ple_offload_enabled()
+            and getattr(self.args, "bf16", False)
+            and self.args.fully_async
+            and not self.args.hybrid
+            and not self.quantization_config
+            and not self._lora_enabled
+        )
+        previous = getattr(self, "_previous_lookup", None)
+        if not actor_fwd_only:
+            self._previous_lookup = None
+        lookup, selected = self._frozen_lookups(previous) if tracking else (None, None)
+        if managed or delta_active or lookup is not None:
+            from relax.engine.lora_versions.training import run_on_training_rank_zero
+
+        self._lookup_publication = None
+        self._skip_rollout_lookups = set()
+
+        def pause_and_flush():
             # This remains the original DCS control owner. The exporter may
             # defer this barrier, but cannot choose recipients or resume them.
             logger.info("Pausing generation on all rollout nodes...")
             ray.get(self._batch_request("/pause_generation"))
             logger.info("Flushing cache on all rollout nodes...")
-            ray.get([_rollout_rpc(engine, "flush_cache") for engine in self.rollout_engines.values()])
+            opts = {"lookup_attempt": lookup["attempt"]} if lookup and lookup["targets"] else {}
+            results = ray.get(
+                [_rollout_rpc(engine, "flush_cache", **opts) for engine in self.rollout_engines.values()]
+            )
+            if opts:
+                return self._lookup_members(dict(zip(self.rollout_engines, results, strict=True)), lookup["targets"])
+            return None
 
         def pause_for_apply() -> None:
-            if managed or delta_active:
-                phase = "initial LoRA base pause" if managed else "DCS delta pause/flush"
-                run_on_training_rank_zero(pause_and_flush, phase=phase)
+            members = None
+            if managed or delta_active or lookup is not None:
+                phase = "DCS delta pause/flush" if delta_active else "DCS frozen lookup pause/flush"
+                if managed:
+                    phase = "initial LoRA base pause"
+                members = run_on_training_rank_zero(pause_and_flush, phase=phase)
             elif dist.get_rank() == 0:
                 pause_and_flush()
             dist.barrier(group=get_gloo_group())
+            if lookup is not None:
+                group = get_gloo_group()
+                lookup["members"] = members
+                if members is not None:
+                    identities = [row[0] for row in members]
+                    native_mesh = getattr(self, "_native_lookup_mesh", None)
+                    if not delta_active:
+                        if native_mesh is not None and native_mesh != identities:
+                            error = None
+                            try:
+                                self.init_process_group_for_rollout(
+                                    {"nodes": {"rollout": getattr(self, "rollout_topology", {})}},
+                                    require_retirement=True,
+                                )
+                            except Exception as exc:
+                                error = str(exc)
+                            errors = [None] * dist.get_world_size(group)
+                            dist.all_gather_object(errors, error, group=group)
+                            if any(error is not None for error in errors):
+                                raise RuntimeError(f"Native weight group recreation failed: {errors}")
+                        self._native_lookup_mesh = identities
+                    if lookup["eligible"]:
+                        lookup["skip"] = lookup["same"] and self._same_resident_lookups(previous, members)
+                        base = previous["publication"] if lookup["skip"] else None
+                        lookup["publication"] = dict(
+                            attempt=lookup["attempt"],
+                            seed=base["seed"] if base else lookup["attempt"],
+                            base=base["attempt"] if base else None,
+                            lookups=[] if base else lookup["names"],
+                        )
+                        self._lookup_publication = lookup["publication"]
+                        if lookup["skip"]:
+                            self._skip_rollout_lookups = set(lookup["stamps"])
             if delta_active:
                 from relax.backends.sglang.sglang_engine import _sglang_has_weight_update_session
 
@@ -1067,7 +1253,7 @@ class DeviceDirectBackend(CommBackend):
                 )
 
         def synchronize_delta() -> None:
-            getter = self._weights_getter
+            getter = (lambda: selected) if selected is not None else self._weights_getter
             if getter is None:
                 getter = lambda: dict(
                     self._megatron.named_params_and_buffers(
@@ -1077,7 +1263,10 @@ class DeviceDirectBackend(CommBackend):
                         include_persistent_buffers=self._use_bridge,
                     )
                 )
-            self.delta_exporter.synchronize(
+            synchronize = (
+                self.delta_exporter.synchronize if lookup is None else self.delta_exporter.synchronize_lookups
+            )
+            synchronize(
                 getter,
                 engines=delta_engines,
                 gpu_counts=delta_counts,
@@ -1085,6 +1274,7 @@ class DeviceDirectBackend(CommBackend):
                 group=get_gloo_group(),
                 force_full=self.args.offload_rollout,
                 before_first_apply=pause_for_apply if delta_overlap else None,
+                **({"lookup": lookup} if lookup is not None else {}),
             )
 
         if delta_overlap:
@@ -1102,7 +1292,9 @@ class DeviceDirectBackend(CommBackend):
             pbar = tqdm(desc=f"[{self._group_name}] Update weights") if self._is_pp_src_rank else None
 
             for name, param in self._named_params_and_buffers(
-                name_filter=lambda n: ".experts." not in n, rollout_only=rollout_only
+                name_filter=lambda n: ".experts." not in n,
+                rollout_only=rollout_only,
+                **({"selected": selected} if selected is not None else {}),
             ):
                 if not self._should_sync_tensor(name, param):
                     continue
@@ -1205,7 +1397,10 @@ class DeviceDirectBackend(CommBackend):
 
                 if _sglang_has_weight_update_session():
                     self._rollout_control_request("/end_weight_update")
-            self._rollout_control_request("/continue_generation")
+            if self._lookup_publication is None:
+                self._rollout_control_request("/continue_generation")
+            else:
+                self._rollout_control_request("/continue_generation", {"lookup_publication": self._lookup_publication})
             dist.barrier(group=get_gloo_group())
             # NOTE: rollout proxy actors are intentionally kept alive across weight
             # updates so init_process_group_for_rollout can reuse them (and the NCCL
@@ -1224,6 +1419,8 @@ class DeviceDirectBackend(CommBackend):
         device_module.empty_cache()
         if delta_active:
             self.delta_exporter.finish_delivery()
+        if lookup is not None and lookup["publication"] is not None:
+            self._previous_lookup = lookup
 
     def _finish_actor_fwd_ref_sync(self) -> None:
         """Keep stop metadata until every participating role has consumed
@@ -1435,7 +1632,11 @@ class DeviceDirectBackend(CommBackend):
             converted_named_tensors.append(converted)
             flush_rollout_bucket()
 
-        if not actor_fwd_only and not self._lora_skip_rollout_base:
+        if (
+            not actor_fwd_only
+            and not self._lora_skip_rollout_base
+            and name not in getattr(self, "_skip_rollout_lookups", ())
+        ):
             # PLE mappings expect TP-local rows and perform an all-reduce per
             # HF shard. Neither gather the full table nor filter non-src ranks.
             with closing(self._bridge_converter.iter_ple_shards(name, local_rows)) as shards:
@@ -1594,6 +1795,8 @@ class DeviceDirectBackend(CommBackend):
                 "weight_version": str(self.weight_version),
                 "flush_cache": False,
             }
+            if lookup := getattr(self, "_lookup_publication", None):
+                weight_payload["lookup_attempt"] = lookup["attempt"]
             weight_payloads = {
                 int(rank): {**weight_payload, "selector": "all"}
                 if (info.get("metadata") or {}).get("sync_nextn_draft")
@@ -1977,22 +2180,30 @@ class RolloutEngine:
             raise
         return response.json()
 
-    def flush_cache(self) -> None:
+    def flush_cache(self, *, lookup_attempt: str | None = None):
         """Poll the remote server until its cache is flushed or timeout.
 
         Retries for a short period and raises on timeout.
         """
-        _flush_dcs_cache(self.base_url)
+        return _flush_dcs_cache(self.base_url, lookup_attempt=lookup_attempt)
 
 
-def _flush_dcs_cache(base_url: str) -> None:
+def _flush_dcs_cache(base_url: str, *, lookup_attempt: str | None = None):
     # flush_cache may return non-200 while there are pending requests
     url = f"{base_url}/flush_cache"
+    if lookup_attempt:
+        url += f"?lookup_attempt={lookup_attempt}"
     for _ in range(60):
         try:
             response = requests.get(url)
             if response.status_code == 200:
-                break
+                if lookup_attempt and "application/json" in response.headers.get("Content-Type", ""):
+                    try:
+                        data = response.json()
+                    except ValueError:
+                        return None
+                    return data.get("lookup_members") if isinstance(data, dict) else None
+                return None
         except NewConnectionError:
             raise
         except Exception as e:

@@ -51,7 +51,12 @@ def apply_flush(
     views."""
     from relax.distributed.weight_sync.sharded_codec import checksum as _checksum
 
-    got = _checksum(positions, values)
+    validation = None
+    if spec["encoding"] == "sparse":
+        from relax.distributed.weight_sync.bitmap_codec import checks
+
+        validation = checks(spec["params"], positions)
+    got = _checksum(positions, values) if validation is None else _checksum(positions, values, checks=validation)
     if got != int(spec["checksum"]):
         raise RuntimeError(
             f"delta checksum mismatch in sglang loader: got {got}, expected {spec['checksum']}; "
@@ -136,10 +141,14 @@ def _decode_one(
         return flat.view(p["shape"])
 
     pos_b = positions[p["pos_start"] : p["pos_end"]]
-    if encoding != "indices":
-        raise ValueError(f"unsupported delta encoding: {encoding!r}")
+    if encoding == "sparse" and p["pos_width"] == 0:
+        from relax.distributed.weight_sync.bitmap_codec import unpack
 
-    indices = pos_b.view(torch.int32)
+        indices = unpack(pos_b, numel, p["val_end"] - p["val_start"])
+    elif encoding in ("indices", "sparse"):
+        indices = pos_b.view(torch.int32)
+    else:
+        raise ValueError(f"unsupported delta encoding: {encoding!r}")
     if flat.is_cuda and torch.version.cuda is not None:
         flat.scatter_(0, indices, vals.to(dtype))
     else:

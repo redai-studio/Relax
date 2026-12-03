@@ -303,3 +303,131 @@ def _failure_worker(rank: int, rendezvous: str) -> None:
 
 def test_dcs_ple_send_failures_reach_all_stage_ranks_before_next_collective(tmp_path):
     _run_workers(_failure_worker, tmp_path, 4)
+
+
+def test_lookup_receipt_requires_actual_resume_on_all_original_tp_members():
+    from relax.backends.sglang.native_delta_layout import FrozenLookupResidency
+
+    targets = {(0, "same-endpoint", 80, 2, "same-actor")}
+    states = [FrozenLookupResidency(), FrozenLookupResidency()]
+    identities = [dict(uuid=f"gpu-{rank}", pid=10 + rank, created=100.0, tp_rank=rank, pp_rank=0) for rank in range(2)]
+    seed = dict(attempt="v0", seed="v0", base=None, lookups=["lookup.0", "lookup.1"])
+
+    def flush(attempt):
+        replies = [state.flush(attempt, ident) for state, ident in zip(states, identities, strict=True)]
+        return DeviceDirectBackend._lookup_members({0: replies}, targets)
+
+    first = flush("v0")
+    assert DeviceDirectBackend._lookup_members({0: None}, targets) is None
+    previous = {"members": first, "publication": seed}
+    for state in states:
+        state.installed_weights("v0", ["lookup.0"])
+        assert not state.can_resume(seed)
+        state.installed_weights("v0", ["lookup.1"])
+        assert state.can_resume(seed)
+        state.resumed_publication(seed)
+    second = flush("v1")
+    assert DeviceDirectBackend._same_resident_lookups(previous, second)
+    step = dict(attempt="v1", seed="v0", base="v0", lookups=[])
+    for state in states:
+        assert not state.can_resume(step)
+        state.installed_weights("v1", ["projection"])
+        assert state.can_resume(step)
+        state.resumed_publication(step)
+    current = {"members": second, "publication": step}
+    states[1].invalidate()  # unload/reload on one rank of the same scheduler group
+    assert not DeviceDirectBackend._same_resident_lookups(current, flush("v2"))
+    # Retain the previously acknowledged markers while substituting a new PID at the same endpoint.
+    changed = [
+        (identity if i == 0 else (*identity[:-2], 42, 101.0), epoch, "v0", "v1")
+        for i, (identity, epoch, _, _) in enumerate(second)
+    ]
+    assert not DeviceDirectBackend._same_resident_lookups(current, changed)
+
+
+def test_confirmed_rollout_lookup_still_reaches_actor_fwd(single_rank_control):
+    table = torch.arange(8).view(4, 2)
+    hf, raw = [], []
+
+    def shards(name, rows):
+        yield "hf.table", rows
+
+    converter = SimpleNamespace(iter_ple_shards=shards)
+    backend = _backend(
+        converter, lambda args, name, value: value, lambda rows, **kw: hf.extend(rows), lambda rows: raw.extend(rows)
+    )
+    for frozen in (set(), {PLE_NAME}):
+        backend._skip_rollout_lookups = frozen
+        pending = []
+        backend._update_weight_from_distributed(PLE_NAME, table, [], pending, 0, False)
+        raw.extend(pending)
+    assert [name for name, _ in hf] == ["hf.table"]
+    assert [name for name, _ in raw] == [PLE_NAME, PLE_NAME]
+    assert all(torch.equal(value, table) for _, value in raw)
+
+
+def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
+    from sglang.srt.managers.io_struct import ContinueGenerationReqInput, FlushCacheReqInput
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
+    try:
+        model = torch.nn.Linear(1, 1)
+        runner = SimpleNamespace(model=model, tp_rank=rank, pp_rank=0)
+        scheduler = SimpleNamespace(
+            tp_worker=SimpleNamespace(model_runner=runner),
+            server_args=Namespace(dp_size=1),
+            pp_size=1,
+            tp_size=2,
+            tp_cpu_group=dist.group.WORLD,
+            draft_worker=None,
+            disaggregation_mode=None,
+            _engine_paused=False,
+        )
+        scheduler._prepare_resume_generation = partial(Scheduler._prepare_resume_generation, scheduler)
+        scheduler.weight_updater = SimpleNamespace(finalize_pending_bf16_weights=lambda: None)
+        local_flush = [rank == 0]
+        wrapper = SchedulerFlushWrapper(
+            flush_cache=lambda: local_flush[0],
+            is_fully_idle=lambda: True,
+            ipc_channels=None,
+            lookup_flush=partial(Scheduler._lookup_flush, scheduler),
+        )
+        # Both ranks must enter the control collective even when one cannot flush.
+        assert not wrapper.handle(FlushCacheReqInput(lookup_attempt="not-idle")).success
+        local_flush[0] = True
+        assert len(wrapper.handle(FlushCacheReqInput(lookup_attempt="seed")).lookup_members) == 2
+        assert scheduler._engine_paused
+        state = model._relax_lookup_residency
+        state.installed_weights("seed", ["lookup"])
+        publication = dict(attempt="seed", base=None, seed="seed", lookups=["lookup"])
+        Scheduler.continue_generation(
+            scheduler, ContinueGenerationReqInput(torch_empty_cache=False, lookup_publication=publication)
+        )
+        assert not scheduler._engine_paused
+        report = wrapper.handle(FlushCacheReqInput(lookup_attempt="next"))
+        assert all(row["resumed"] == "seed" for row in report.lookup_members)
+        state.installed_weights("next", ["projection"])
+
+        def finalize():
+            if rank == 1:
+                raise RuntimeError("local install did not finalize")
+
+        scheduler.weight_updater.finalize_pending_bf16_weights = finalize
+        publication.update(attempt="next", base="seed", lookups=[])
+        Scheduler.continue_generation(
+            scheduler, ContinueGenerationReqInput(torch_empty_cache=False, lookup_publication=publication)
+        )
+        assert scheduler._engine_paused
+        report = wrapper.handle(FlushCacheReqInput(lookup_attempt="retry"))
+        assert all(row["resumed"] is None and row["seed"] is None for row in report.lookup_members)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_partial_scheduler_flush_and_failed_resume_keep_the_tp_group_together(tmp_path):
+    scheduler = pytest.importorskip("sglang.srt.managers.scheduler").Scheduler
+    if not hasattr(scheduler, "_lookup_flush"):
+        pytest.skip("Requires the tracked SGLang frozen lookup extension")
+    _run_workers(_scheduler_lookup_worker, tmp_path, nprocs=2)

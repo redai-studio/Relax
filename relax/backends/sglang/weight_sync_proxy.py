@@ -752,6 +752,7 @@ class WeightSyncProxy:
         self.staging_budget = control["staging_budget_bytes"]
         self._workspace_budget = control.get("receiver_gpu_budget_bytes", 0) - self.staging_budget
         self._verify = bool(control.get("verify"))
+        self._compact_positions_requested = control.get("compact_positions") is True
         extra = VERIFY_ACK_BYTES if self._verify else 0
         if extra and extra + 1 + int(self.pp_size > 1) > self._workspace_budget:
             raise ValueError("Verification acknowledgement exceeds receiver workspace")
@@ -802,7 +803,7 @@ class WeightSyncProxy:
             raise RuntimeError("Receiver publication has an ambiguous outcome")
         if round_id != self.batch:
             raise ValueError("Unexpected logical round")
-        if not isinstance(metadata, dict) or metadata.get("format") != 2:
+        if not isinstance(metadata, dict) or metadata.get("format") not in (2, 3):
             raise ValueError("Proxy consume requires the shared verl wire directory")
         lanes = [metadata] * self._worker_count
         deadline = time.monotonic() + timeout
@@ -870,6 +871,11 @@ class WeightSyncProxy:
         started = time.monotonic()
         deadline = started + timeout
         control = dict(op="finalize", version=update, frames=self.batch)
+        compact_requested = getattr(self, "_compact_positions_requested", False)
+        if compact_requested:
+            # Old proxies forward unknown begin fields. Only this new finalize
+            # request authorizes a scheduler to extend the existing header.
+            control["compact_positions_ack"] = True
         count = 1
         if final_schema is not None:
             if (
@@ -921,7 +927,9 @@ class WeightSyncProxy:
             or len(statuses) != self._worker_count
             or any(
                 len(r["full_required"]) != count
-                or any(type(v) is not int or v not in (0, 1) for v in r["full_required"])
+                or any(type(v) is not int or v not in (0, 1) for v in r["full_required"][1:])
+                or type(r["full_required"][0]) is not int
+                or r["full_required"][0] not in ((0, 1, 2, 3) if compact_requested else (0, 1))
                 for r in statuses
             )
         ):
@@ -957,10 +965,12 @@ class WeightSyncProxy:
         self.metrics["finalize_s"] = time.monotonic() - started
         result = dict(
             success=True,
-            force_full_seed=any(reply["full_required"][0] for reply in statuses),
+            force_full_seed=any(reply["full_required"][0] & 1 for reply in statuses),
             metrics=dict(self.metrics),
             proxies=self.identities,
         )
+        if compact_requested:
+            result["compact_positions_supported"] = all(reply["full_required"][0] & 2 for reply in statuses)
         if verified:
             result["verified_bytes"] = verified
         if final_schema is not None:
