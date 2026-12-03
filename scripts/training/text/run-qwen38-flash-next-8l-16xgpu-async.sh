@@ -215,7 +215,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --max-staleness 2 \
     --num-data-storage-units 1 \
     --num-iters-per-train-update 2 \
-    --ref-actor-config '{"tensor_model_parallel_size":2,"pipeline_model_parallel_size":1,"context_parallel_size":1,"expert_model_parallel_size":2,"expert_tensor_parallel_size":1,"sequence_parallel":false,"only_load_weight":true}' \
+    --ref-actor-config '{"tensor_model_parallel_size":2,"pipeline_model_parallel_size":1,"context_parallel_size":1,"expert_model_parallel_size":2,"expert_tensor_parallel_size":1,"moe_token_dispatcher_type":"alltoall","sequence_parallel":false,"only_load_weight":true}' \
     "${MODEL_ARGS[@]}" \
     "${CKPT_ARGS[@]}" \
     "${ROLLOUT_ARGS[@]}" \
