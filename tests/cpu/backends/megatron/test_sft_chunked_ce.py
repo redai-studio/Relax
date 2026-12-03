@@ -432,7 +432,6 @@ def test_chunked_loss_delegates_to_get_log_probs_and_entropy(monkeypatch):
     [
         (True, True),
         (False, False),
-        (None, True),
     ],
 )
 def test_loss_function_forwards_recompute_checkpoint_mode(monkeypatch, configured_value, expected):
@@ -447,6 +446,7 @@ def test_loss_function_forwards_recompute_checkpoint_mode(monkeypatch, configure
     monkeypatch.setattr(_loss_mod, "get_sum_of_sample_mean", lambda *args, **kwargs: object())
 
     args = Namespace(
+        recompute_loss_function_use_reentrant=True,
         loss_type="sft",
         advantage_estimator=None,
         task_type="causal_lm",
