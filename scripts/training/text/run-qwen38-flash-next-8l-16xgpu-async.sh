@@ -125,7 +125,8 @@ GRPO_ARGS=(
     --kl-loss-type low_var_kl
     --eps-clip 0.2
     --eps-clip-high 0.28
-    --entropy-coef 0.0
+    # Keep observable gradients when the cut model produces equal-reward groups.
+    --entropy-coef 0.001
     --get-mismatch-metrics
     --custom-tis-function-path relax.backends.megatron.loss.vanilla_tis_function
 )
