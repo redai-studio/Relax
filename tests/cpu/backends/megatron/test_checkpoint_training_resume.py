@@ -68,12 +68,20 @@ def test_checkpoint_restores_scheduler_samples_independently_of_iteration(tmp_pa
     from relax.backends.megatron import checkpoint
 
     def optimizer_and_scheduler(model, *, override):
-        optimizer = torch.optim.AdamW(model.parameters(), lr=1.0)
+        max_lr = 1.0 if override else 0.5
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": [model.weight], "max_lr": max_lr, "min_lr": 0.0},
+                # Represent the ViT group with a separate CPU parameter.
+                {"params": [model.bias], "max_lr": max_lr * 0.25, "min_lr": 0.0, "lr_mult": 0.25},
+            ],
+            lr=max_lr,
+        )
         optimizer.is_stub_optimizer = False
         scheduler = OptimizerParamScheduler(
             optimizer,
             init_lr=0.0,
-            max_lr=1.0,
+            max_lr=max_lr,
             min_lr=0.0,
             lr_warmup_steps=100,
             lr_decay_steps=1000,
@@ -89,27 +97,53 @@ def test_checkpoint_restores_scheduler_samples_independently_of_iteration(tmp_pa
 
     options = "--global-batch-size 16 --override-opt-param-scheduler --ckpt-format torch"
     with _native_checkpoint_runtime(tmp_path, monkeypatch, num_layers=1, hidden_size=4, options=options) as args:
+
+        def load(iteration, *, rewind=None):
+            args.override_ckpt_iteration = rewind
+            restored = _Model(4, 4)
+            optimizer, scheduler = optimizer_and_scheduler(restored, override=True)
+            loaded_iteration, _ = checkpoint.load_checkpoint([restored], optimizer, scheduler, {}, False)
+            assert loaded_iteration == iteration
+            torch.testing.assert_close(restored.weight, model.weight)
+            return restored, optimizer, scheduler
+
         model = _Model(4, 4)
         optimizer, scheduler = optimizer_and_scheduler(model, override=False)
-        scheduler.step(128)
-        scheduler.step(272)
+        # One batch was consumed without a successful optimizer update.
+        global_vars.get_train_state().consumed_train_samples = 416
+        scheduler.step(400)
         checkpoint.save_checkpoint(5, [model], optimizer, scheduler, 0)
 
         checkpoint_dir = native.get_checkpoint_name(str(tmp_path), 5, return_base_dir=True)
         sidecar = Path(native.get_checkpoint_train_state_filename(checkpoint_dir))
-        assert native.read_train_state(sidecar).consumed_train_samples == 400
-        # Simulate an existing checkpoint written before synchronization.
-        torch.save(state_module.TrainState(iteration=5).state_dict(), sidecar)
+        assert native.read_train_state(sidecar).consumed_train_samples == 416
 
-        for rewind, expected_steps, expected_lr in ((None, 400, 2 / 3), (2, 32, 0.32)):
-            args.override_ckpt_iteration = rewind
-            restored = _Model(4, 4)
-            optimizer, scheduler = optimizer_and_scheduler(restored, override=True)
-            iteration, _ = checkpoint.load_checkpoint([restored], optimizer, scheduler, {}, False)
-            assert iteration == (5 if rewind is None else rewind)
-            assert scheduler.num_steps == global_vars.get_train_state().consumed_train_samples == expected_steps
-            assert optimizer.param_groups[0]["lr"] == pytest.approx(expected_lr)
-            torch.testing.assert_close(restored.weight, model.weight)
+        restored, optimizer, scheduler = load(5)
+        assert global_vars.get_train_state().consumed_train_samples == 416
+        assert scheduler.num_steps == 400
+        assert [group["lr"] for group in optimizer.param_groups] == pytest.approx((2 / 3, 1 / 6))
+
+        checkpoint.save_checkpoint(6, [restored], optimizer, scheduler, 0)
+        resaved_dir = native.get_checkpoint_name(str(tmp_path), 6, return_base_dir=True)
+        resaved_sidecar = native.get_checkpoint_train_state_filename(resaved_dir)
+        assert native.read_train_state(resaved_sidecar).consumed_train_samples == 416
+        resaved_path = native.get_checkpoint_name(str(tmp_path), 6)
+        assert torch.load(resaved_path, weights_only=False)["opt_param_scheduler"]["num_steps"] == 400
+
+        scheduler.step(16)
+        assert [group["lr"] for group in optimizer.param_groups] == pytest.approx((146 / 225, 73 / 450))
+
+        args.ckpt_step = 5
+        _, optimizer, scheduler = load(2, rewind=2)
+        assert global_vars.get_train_state().consumed_train_samples == scheduler.num_steps == 32
+        assert [group["lr"] for group in optimizer.param_groups] == pytest.approx((0.32, 0.08))
+
+        # A zero-valued sidecar from an older Relax run carries no data progress.
+        torch.save(state_module.TrainState(iteration=5).state_dict(), sidecar)
+        _, optimizer, scheduler = load(5)
+        assert global_vars.get_train_state().consumed_train_samples == 0
+        assert scheduler.num_steps == 400
+        assert [group["lr"] for group in optimizer.param_groups] == pytest.approx((2 / 3, 1 / 6))
 
 
 def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_marker(tmp_path, monkeypatch):
@@ -168,3 +202,89 @@ def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_
             assert iteration == 5
             weight = restored.decoder.layers[-1].mlp.linear_fc1.weight
             torch.testing.assert_close(weight, torch.full_like(weight, 3))
+
+
+@pytest.mark.parametrize("source_layout", ["fused", "marked_split", "unmarked_split", "marked_split_partial"])
+def test_checkpoint_validates_rank_local_qwen_decoder_before_loading(tmp_path, monkeypatch, source_layout):
+    pytest.importorskip("megatron.training.state")
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+    from megatron.core.ssm.mlp_layer import MLPLayer
+    from megatron.core.transformer.identity_op import IdentityOp
+    from megatron.core.transformer.spec_utils import ModuleSpec
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
+    from megatron.training import checkpointing as native
+
+    from relax.backends.megatron import checkpoint
+
+    def make_config(num_layers):
+        return TransformerConfig(
+            num_layers=num_layers, hidden_size=8, num_attention_heads=1, use_cpu_initialization=True
+        )
+
+    def make_split_model():
+        attention = get_gpt_layer_local_spec()
+        ff = ModuleSpec(module=MLPLayer, submodules=TransformerLayerSubmodules(mlp=attention.submodules.mlp))
+        attention.submodules.mlp = IdentityOp
+        stack = ModuleSpec(
+            module=HybridStack,
+            params={"post_layer_norm": False},
+            submodules=HybridStackSubmodules(gdn_layer=attention, attention_layer=attention, mlp_layer=ff),
+        )
+        # The test exercises the actual split checkpoint layout with CPU attention in the GDN slot.
+        return HybridModel(
+            make_config(4),
+            stack,
+            vocab_size=8,
+            max_sequence_length=8,
+            position_embedding_type="none",
+            hybrid_layer_pattern="G-*-",
+        )
+
+    options = "--ckpt-format torch --no-save-optim --no-load-optim --no-save-tokenizer-assets"
+    monkeypatch.setenv("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+    with _native_checkpoint_runtime(tmp_path, monkeypatch, num_layers=2, hidden_size=8, options=options):
+        if source_layout == "fused":
+            saved = GPTModel(
+                make_config(2),
+                get_gpt_layer_local_spec(),
+                vocab_size=8,
+                max_sequence_length=8,
+                position_embedding_type="none",
+            )
+            source_indices = (0, 1)
+        else:
+            saved = make_split_model()
+            source_indices = (1, 3)
+        with torch.no_grad():
+            for value, index in zip((11, 22), source_indices, strict=True):
+                saved.decoder.layers[index].mlp.linear_fc1.weight.fill_(value)
+        save = checkpoint.save_checkpoint if source_layout.startswith("marked_split") else native.save_checkpoint
+        save(5, [saved], None, None, 0)
+        if source_layout == "marked_split_partial":
+            path = native.get_checkpoint_name(str(tmp_path), 5)
+            state_dict = torch.load(path, map_location="cpu", weights_only=False)
+            state_dict["model"] = {
+                key: value for key, value in state_dict["model"].items() if not key.startswith("decoder.layers.3.")
+            }
+            torch.save(state_dict, path)
+
+        restored = make_split_model()
+        with torch.no_grad():
+            for parameter in restored.parameters():
+                parameter.fill_(-7)
+        if source_layout == "fused":
+            with pytest.raises(RuntimeError, match="incompatible Qwen decoder layer roles.*Hugging Face"):
+                checkpoint.load_checkpoint([restored], None, None, {}, False)
+            for parameter in restored.parameters():
+                torch.testing.assert_close(parameter, torch.full_like(parameter, -7))
+        else:
+            iteration, _ = checkpoint.load_checkpoint([restored], None, None, {}, False)
+            assert iteration == 5
+            expected_last = -7 if source_layout == "marked_split_partial" else 22
+            for value, index in zip((11, expected_last), (1, 3), strict=True):
+                weight = restored.decoder.layers[index].mlp.linear_fc1.weight
+                torch.testing.assert_close(weight, torch.full_like(weight, value))

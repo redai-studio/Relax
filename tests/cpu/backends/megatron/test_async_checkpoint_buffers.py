@@ -285,13 +285,23 @@ def test_async_checkpoint_cpu_writer_preserves_gc_and_compacts_views(tmp_path, m
     write_item = filesystem_async._write_item
     write_signature = signature(write_item)
     compact_views = []
+    peak_compact_bytes = 0
+    budget = max(value.nbytes for value in expected.values())
 
     @wraps(write_item)
     def observe_write(*args, **kwargs):
+        nonlocal peak_compact_bytes
         data = write_signature.bind(*args, **kwargs).arguments["data"]
-        if isinstance(data, torch.Tensor) and data.numel() == 100:
-            assert all(view() is None for view in compact_views)
+        if isinstance(data, torch.Tensor) and data.numel() == expected["model"].numel():
             compact_views.append(weakref.ref(data))
+            # Measure distinct storages referenced by live staging tensors.
+            # Successive writes can reuse a tensor or alias the same storage.
+            storages = {}
+            for view in compact_views:
+                if (tensor := view()) is not None:
+                    storage = tensor.untyped_storage()
+                    storages[storage.data_ptr()] = storage.nbytes()
+            peak_compact_bytes = max(peak_compact_bytes, sum(storages.values()))
         return write_item(*args, **kwargs)
 
     monkeypatch.setattr(filesystem_async, "_write_item", observe_write)
@@ -309,8 +319,7 @@ def test_async_checkpoint_cpu_writer_preserves_gc_and_compacts_views(tmp_path, m
             )
         )
         assert entered.wait(10), results.get_nowait() if not results.empty() else "writer did not reach fsync"
-        assert len(compact_views) == 2
-        assert all(view() is None for view in compact_views)
+        assert 0 < peak_compact_bytes <= budget
         assert gc.isenabled() is gc_enabled
         assert not caller.is_current_async_call_done(no_dist=True)
         release.set()
