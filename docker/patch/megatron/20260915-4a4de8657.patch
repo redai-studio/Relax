@@ -10499,6 +10499,64 @@ diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/uneven_dtensor.py 
 +    full_tensor = torch.zeros(shape, dtype=dtensor.dtype, device=dtensor.device)
      for chunk_info, local_chunk in zip(local_chunks_info, all_local_chunks):
          offset = chunk_info["offset"]
+diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
+--- a/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
++++ b/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
+@@ -3455,6 +3455,7 @@
+                     def set_param_attribute():
+                         for attr_name in [
+                             "requires_grad",
++                            "allreduce",
+                             "sequence_parallel",
+                             "shared",
+                             "grad_norm_group",
+diff --git a/megatron/core/optimizer/__init__.py b/megatron/core/optimizer/__init__.py
+--- a/megatron/core/optimizer/__init__.py
++++ b/megatron/core/optimizer/__init__.py
+@@ -691,6 +691,13 @@
+         tp_group = pg_collection.tp
+     # TODO(M4): plumb tp_group through optimizer constructors so this setattr disappears.
+     setattr(optimizer, 'tp_group', tp_group)
++    # Legacy bootstrap callers have no explicit process-group collection.
++    expert_tp_group = (
++        parallel_state.get_expert_tensor_parallel_group(check_initialized=False)
++        if pg_collection is None
++        else getattr(pg_collection, 'expt_tp', None)
++    )
++    setattr(optimizer, 'expert_tp_group', expert_tp_group)
+ 
+     return optimizer
+ 
+@@ -903,6 +910,13 @@
+             else:
+                 tp_group = pg_collection.tp
+             setattr(optimizer, 'tp_group', tp_group)
++            # Legacy bootstrap callers have no explicit process-group collection.
++            expert_tp_group = (
++                parallel_state.get_expert_tensor_parallel_group(check_initialized=False)
++                if pg_collection is None
++                else getattr(pg_collection, 'expt_tp', None)
++            )
++            setattr(optimizer, 'expert_tp_group', expert_tp_group)
+             results.append(optimizer)
+             continue
+         else:
+diff --git a/megatron/core/optimizer/optimizer.py b/megatron/core/optimizer/optimizer.py
+--- a/megatron/core/optimizer/optimizer.py
++++ b/megatron/core/optimizer/optimizer.py
+@@ -354,7 +354,11 @@
+             grad_not_none = grad is not None
+             is_not_shared = param_is_not_shared(param)
+             is_not_tp_duplicate = tensor_parallel.param_is_not_tensor_parallel_duplicate(
+-                param, getattr(self, 'tp_group', None)
++                param,
++                getattr(self, 'tp_group', None),
++                getattr(self, 'expert_tp_group', None)
++                if getattr(param, '__fsdp_param__', False)
++                else None,
+             )
+             if grad_not_none and is_not_shared and is_not_tp_duplicate:
+                 grads_for_norm.append(grad)
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py
