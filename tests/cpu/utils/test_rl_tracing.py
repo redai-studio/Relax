@@ -726,9 +726,20 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
             "request_id": "request",
             "started_at": "2026-11-09T00:00:00Z",
             "finished_at": "2026-11-09T00:00:01Z",
+            "input_messages": [{"role": "user", "content": "task"}],
+            "tools": [{"type": "function", "function": {"name": "search"}}],
             "response_messages": [{"role": "assistant", "content": "done"}],
-            "usage": {"completion_tokens": 3},
-            "attempts": [{"attempt_index": 0, "status": "aborted"}, {"attempt_index": 1, "status": "completed"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+            "attempts": [
+                {"attempt_index": 0, "status": "aborted"},
+                {
+                    "attempt_index": 1,
+                    "status": "completed",
+                    "backend_request_id": "backend-1",
+                    "backend_timing": {"inference_time": 0.5},
+                    "metadata": {"weight_version": "7", "output_token_logprobs": [[0.1, 42]]},
+                },
+            ],
         }
     }
     node = lambda identity, parent, messages: SimpleNamespace(
@@ -830,6 +841,18 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
     assert len(data["requests"][0]["attempts"]) == 2
     assert data["tools"][0]["return_message"]["content"] == "final tool result"
     assert data["requests"][0]["start_time"] == 1794182400.0
+    request = data["requests"][0]
+    assert request == {
+        "request_id": "request",
+        "start_time": 1794182400.0,
+        "end_time": 1794182401.0,
+        "input_messages": [{"role": "user", "content": "task"}],
+        "response_messages": [{"role": "assistant", "content": "done"}],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 3},
+        "attempts": [{}, {"backend_request_id": "backend-1"}],
+    }
+    assert calls["request"]["started_at"] == "2026-11-09T00:00:00Z"
+    assert calls["request"]["attempts"][1]["metadata"]["output_token_logprobs"] == [[0.1, 42]]
     assert {item["export_id"] for item in data["exports"]} == {"11", "12"}
 
 

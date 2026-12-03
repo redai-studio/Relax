@@ -38,6 +38,30 @@ def _timestamps(value: Any) -> Any:
     return result
 
 
+def _request_data(call: dict[str, Any]) -> dict[str, Any]:
+    fields = (
+        "request_id",
+        "model",
+        "started_at",
+        "finished_at",
+        "status",
+        "parent_state_hash",
+        "response_state_hash",
+        "resp_state_hash",
+        "input_messages",
+        "response_messages",
+        "finish_reason",
+    )
+    request = {key: call[key] for key in fields if key in call}
+    if (usage := call.get("usage")) is not None:
+        request["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens") if key in usage}
+    request["attempts"] = [
+        {"backend_request_id": attempt["backend_request_id"]} if "backend_request_id" in attempt else {}
+        for attempt in call.get("attempts", [])
+    ]
+    return _timestamps(request)
+
+
 class SessionTrace:
     """Session-owned spans, with explicit start, data collection and finish.
 
@@ -204,8 +228,8 @@ class SessionTrace:
     def _finish_data(self, observation: SessionObservation | None) -> None:
         if self.agent_span is None:
             return
-        requests = _timestamps(copy.deepcopy(list(observation.calls.values()))) if observation is not None else []
-        committed = [request for request in requests if request.get("response_messages") is not None]
+        calls = list(observation.calls.values()) if observation is not None else []
+        committed = [call for call in calls if call.get("response_messages") is not None]
         self.agent_span.set("rl.rollout.assignment", "assigned" if self.steps else "unassigned")
         if observation is not None:
             self.agent_span.set("rl.session.turn_count", len(committed))
@@ -216,7 +240,7 @@ class SessionTrace:
         if (
             observation is not None
             and all("usage" in request for request in committed)
-            and len(committed) == len(requests)
+            and len(committed) == len(calls)
         ):
             self.agent_span.set(
                 "rl.session.output_tokens", sum(request["usage"]["completion_tokens"] for request in committed)
@@ -236,7 +260,7 @@ class SessionTrace:
         data = {
             "execution": self.execution,
             "input": self.input,
-            "requests": requests,
+            "requests": [_request_data(call) for call in calls],
             "states": self.states,
             "tools": list(tools.values()),
             "exports": self.exports,
