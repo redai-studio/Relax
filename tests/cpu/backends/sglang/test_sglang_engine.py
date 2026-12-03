@@ -139,7 +139,15 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
         return process
 
     monkeypatch.setattr(module, "launch_server_process", launch)
-    engine = module.GenRMEngine(SimpleNamespace(rollout_external=False), rank=0)
+    engine = module.GenRMEngine(
+        SimpleNamespace(
+            rollout_external=False,
+            optimize_routing_replay=False,
+            sglang_external_model_package=None,
+            warm_hf_checkpoint_page_cache=False,
+        ),
+        rank=0,
+    )
     engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
     assert engine.process is process
     http_server.launch_server.assert_called_once_with(

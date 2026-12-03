@@ -76,8 +76,8 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
         # requested when kl_coef != 0 (i.e. an actor_fwd role is present).
         fields = base_rollout_fields(args)
         fields.append("values")
-        if getattr(args, "kl_coef", 0.0) != 0:
-            if not getattr(args, "use_rollout_logprobs", False) and not args.true_on_policy_mode:
+        if args.kl_coef != 0:
+            if not args.use_rollout_logprobs and not args.true_on_policy_mode:
                 fields.append("log_probs")
             fields.append("ref_log_probs")
         if getattr(args, "use_opd", False):
@@ -99,13 +99,13 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
             fields.extend(["advantages", "returns"])
         else:
             fields.append("values")
-            if getattr(args, "kl_coef", 0.0) != 0:
+            if args.kl_coef != 0:
                 fields.append("ref_log_probs")
         # log_probs is produced inline by actor's forward pass in train_actor
         # (see relax/backends/megatron/actor.py). PPO does not deploy an
         # actor_fwd role in any mode, so nothing writes log_probs to the
         # TransferQueue; requesting it here would hang async_get_meta.
-        if getattr(args, "kl_coef", 0.0) != 0 or args.use_kl_loss:
+        if args.kl_coef != 0 or args.use_kl_loss:
             if "ref_log_probs" not in fields:
                 fields.append("ref_log_probs")
     if getattr(args, "use_opd", False):
@@ -122,7 +122,7 @@ def build_async_train_data_fields(args: Namespace) -> list[str]:
     # recomputed inline from the train forward (see policy_loss_function).
     if args.advantage_estimator == "score_centering":
         data_fields.extend(SCORE_CENTERING_TRAIN_FIELDS)
-    if not getattr(args, "true_on_policy_mode", False):
+    if not args.true_on_policy_mode:
         data_fields.append("log_probs")
     if args.kl_coef != 0 or args.use_kl_loss:
         data_fields.append("ref_log_probs")

@@ -378,6 +378,7 @@ def native_generate(monkeypatch):
         sglang_router_port=1,
         use_rollout_routing_replay=False,
         use_rollout_indexer_replay=False,
+        prefill_num_servers=None,
         lora_rank=0,
         lora_adapter_mode=False,
         sglang_router_policy="round_robin",
