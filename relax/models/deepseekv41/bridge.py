@@ -2,6 +2,7 @@
 
 """Megatron Bridge conversion contract for the DeepSeek V4.1 text model."""
 
+import re
 from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -27,6 +28,10 @@ from .configuration import V41_CONFIG_FIELDS, hf_config_dict, normalize_text_con
 from .provider import DeepSeekV41ModelProvider
 
 
+_ROUTED_EXPERT = re.compile(r"layers\.\d+\.ffn\.experts\.(\d+)\.(w[123])\.weight")
+_EXPERT_PROJECTIONS = {"w1": "gate", "w2": "down", "w3": "up"}
+
+
 @MegatronModelBridge.register_bridge(
     source="DeepseekV41ForCausalLM",
     target=GPTModel,
@@ -41,6 +46,12 @@ class DeepSeekV41Bridge(MegatronModelBridge):
     MODEL_CONFIG_CLASS: ClassVar[type[Any] | None] = None
     # A standalone checkpoint needs the frozen tables and an explicit auxiliary-head policy.
     SUPPORTS_HF_PRETRAINED_EXPORT: ClassVar[bool] = False
+
+    @staticmethod
+    def routed_expert_projection(name: str) -> tuple[int, str] | None:
+        """Resolve the global expert and projection in a native 1017 HF weight name."""
+        match = _ROUTED_EXPERT.fullmatch(name)
+        return (int(match[1]), _EXPERT_PROJECTIONS[match[2]]) if match else None
 
     def provider_bridge(self, hf_pretrained: PreTrainedCausalLM) -> DeepSeekV41ModelProvider:
         text = normalize_text_config(hf_pretrained.config)

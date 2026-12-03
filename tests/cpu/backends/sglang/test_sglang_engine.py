@@ -326,17 +326,20 @@ def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engi
     }
     get = Mock(return_value=response)
     text = SimpleNamespace(num_experts=896, n_shared_experts=1)
-    config = Mock(
-        return_value=SimpleNamespace(thinker_config=SimpleNamespace(text_config=text))
-        if omni
-        else SimpleNamespace(text_config=text)
-    )
+    quantization = {"quant_method": "fp8"}
+    if omni:
+        text.quantization_config = quantization
+        hf_config = SimpleNamespace(thinker_config=SimpleNamespace(text_config=text))
+    else:
+        hf_config = SimpleNamespace(text_config=text, quantization_config=quantization)
+    config = Mock(return_value=hf_config)
     monkeypatch.setattr(module.requests, "get", get)
     monkeypatch.setattr(misc, "get_hf_config", config)
     result = engine.get_expert_weight_sync_layout()
     assert result["enable_eplb"] is True
     assert result["num_experts"] == 896
     assert result["num_shared_experts"] == 1
+    assert result["quantization_config"] == quantization
     assert result["speculative_draft_model_path"] == "/test/runtime-model"
     assert result["custom_weight_loader"] == ["relax.backends.sglang.weight_loader.load_expert_slices"]
     assert "ignored_server_field" not in result

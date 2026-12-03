@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 pytest.importorskip("megatron.core", reason="Bridge capability tests require Megatron Core", exc_type=ImportError)
 
 from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter  # noqa: E402
+from relax.backends.megatron.weight_update.expert_routing import ExpertLayout, bf16_expert_projection  # noqa: E402
 
 
 @pytest.mark.parametrize("prefix", ["model.layers.2", "model.language_model.layers.2"])
@@ -22,6 +24,7 @@ def test_bridge_projection_capability_uses_existing_mapping(prefix, packed, tran
         else {"gate": target + ".3.gate_proj.weight", "up": target + ".3.up_proj.weight"}
     )
     converter = BridgeConverter.__new__(BridgeConverter)
+    converter.routed_expert_projection = bf16_expert_projection
     converter._bridge_task_map = {
         source: SimpleNamespace(mapping=SimpleNamespace(hf_param=hf_param, transpose_on_export=transpose_on_export))
     }
@@ -34,26 +37,37 @@ def test_bridge_projection_capability_uses_existing_mapping(prefix, packed, tran
     assert not converter.supports_packed_experts([source])
 
 
-def test_v41_native_bf16_expert_mapping_routes_all_projections_to_the_same_ep_owner() -> None:
+@pytest.mark.parametrize("native", [False, True])
+def test_v41_native_bf16_expert_mapping_routes_all_projections_to_the_same_ep_owner(monkeypatch, native) -> None:
     pytest.importorskip("megatron.bridge.models.deepseek.deepseek_v4_bridge", exc_type=ImportError)
 
-    from relax.backends.megatron.weight_update.expert_routing import ExpertLayout
-    from relax.models.deepseekv41.bridge import DeepSeekV41Bridge
+    from megatron.bridge import AutoBridge
 
-    registry = DeepSeekV41Bridge().mapping_registry()
-    converter = BridgeConverter.__new__(BridgeConverter)
-    layout = ExpertLayout(num_experts=384, ep_size=32, engine_offsets=(0, 32, 64, 96), world_size=128)
+    from relax.backends.megatron.weight_update import bridge_converter
+    from relax.models.deepseekv41.bridge import DeepSeekV41Bridge
+    from relax.utils import megatron_bridge_utils
+
+    model_bridge = DeepSeekV41Bridge()
+    registry = model_bridge.mapping_registry()
+    # Exercise capability selection with identical HF names on both bridges.
+    selected = model_bridge if native else SimpleNamespace(mapping_registry=lambda: registry)
+    auto_bridge = SimpleNamespace(_model_bridge=selected, get_conversion_tasks=lambda _: [])
+    monkeypatch.setattr(AutoBridge, "from_hf_pretrained", lambda *args, **kwargs: auto_bridge)
+    monkeypatch.setattr(megatron_bridge_utils, "patch_megatron_model", lambda _: nullcontext())
+    monkeypatch.setattr(bridge_converter, "named_params_and_buffers", lambda *args, **kwargs: ())
+    converter = BridgeConverter(SimpleNamespace(hf_checkpoint="unused"), [], None)
+    converter.init_tasks()
+    layout = ExpertLayout(384, 32, (0, 32, 64, 96), 128, routed_expert_projection=converter.routed_expert_projection)
     down = "decoder.layers.2.mlp.experts.linear_fc2.weight12"
     gate_up = "decoder.layers.2.mlp.experts.linear_fc1.weight12"
     shared = "decoder.layers.2.mlp.shared_experts.linear_fc1.weight"
-    converter._bridge_task_map = {
-        source: SimpleNamespace(mapping=registry.megatron_to_hf_lookup(source)) for source in (gate_up, down, shared)
-    }
-    assert not converter.supports_routed_expert(gate_up)
-    converter._native_v41_experts = True
     assert not converter.supports_routed_expert(shared)
     for source in (gate_up, down):
-        assert converter.supports_routed_expert(source)
-        hf_param = converter._bridge_task_map[source].mapping.hf_param
+        assert converter.supports_routed_expert(source) is native
+        hf_param = registry.megatron_to_hf_lookup(source).hf_param
         for target in hf_param.values() if isinstance(hf_param, dict) else [hf_param]:
-            assert layout.destinations(target) == (1, 33, 65, 97)
+            if native:
+                assert layout.destinations(target) == (1, 33, 65, 97)
+            else:
+                with pytest.raises(ValueError, match="Unsupported routed-expert tensor"):
+                    layout.destinations(target)

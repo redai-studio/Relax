@@ -844,7 +844,6 @@ class SGLangEngine(RayActor):
             if any(candidate != layouts[0] for candidate in layouts[1:]):
                 raise ValueError("Rollout schedulers disagree on the expert weight layout")
             layout = layouts[0]
-        layout["routed_experts_fp8"] = os.environ.get("RELAX_DSV41_ROUTED_FP8") == "1"
         # ROCm also reports device="cuda". The local platform probe only describes
         # receivers spawned here, not an externally managed HTTP engine.
         layout["is_cuda"] = (
@@ -880,8 +879,11 @@ class SGLangEngine(RayActor):
             or getattr(text_config, "num_shared_experts", None)
             or int(bool(getattr(text_config, "shared_expert_intermediate_size", 0)))
         )
-        for key in ("hidden_size", "moe_intermediate_size", "quantization_config"):
+        for key in ("hidden_size", "moe_intermediate_size"):
             layout[key] = getattr(text_config, key, None)
+        layout["quantization_config"] = getattr(text_config, "quantization_config", None) or getattr(
+            config, "quantization_config", None
+        )
         return layout
 
     def load_lora_adapter_from_tensors(

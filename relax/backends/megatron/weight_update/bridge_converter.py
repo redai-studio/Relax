@@ -156,8 +156,6 @@ class BridgeConverter:
     *before* calling :meth:`convert`.
     """
 
-    _native_v41_experts: bool = False
-
     def __init__(
         self,
         args: Namespace,
@@ -209,9 +207,6 @@ class BridgeConverter:
         from relax.utils.megatron_bridge_utils import patch_megatron_model
 
         bridge = AutoBridge.from_hf_pretrained(self._args.hf_checkpoint, trust_remote_code=True)
-        hf_pretrained = getattr(bridge, "hf_pretrained", None)
-        hf_config = getattr(hf_pretrained, "config", hf_pretrained)
-        self._native_v41_experts = getattr(hf_config, "model_type", None) in ("deepseek_v41", "deepseek_v41_text")
         checkpoint_keys = _get_hf_checkpoint_keys(bridge)
         if checkpoint_keys is not None:
             self._hf_alias_checkpoint_keys = frozenset(
@@ -229,7 +224,9 @@ class BridgeConverter:
             if task is not None and task.param_weight is not None:
                 self._bridge_task_map[task.global_param_name] = task
 
-        self._bridge_mapping_registry = bridge._model_bridge.mapping_registry()
+        model_bridge = bridge._model_bridge
+        self.routed_expert_projection = getattr(model_bridge, "routed_expert_projection", bf16_expert_projection)
+        self._bridge_mapping_registry = model_bridge.mapping_registry()
         mapping_registry = self._bridge_mapping_registry
         for name, _param in named_params_and_buffers(self._args, self._model, include_persistent_buffers=True):
             global_name = _normalize_global_name(name)
@@ -458,7 +455,7 @@ class BridgeConverter:
                 projections.add("up")
             elif output.endswith(".experts.down_proj"):
                 output = output.removesuffix(".down_proj") + f".{expert}.down_proj.weight"
-            coordinate = bf16_expert_projection(output, native_v41=self._native_v41_experts)
+            coordinate = self.routed_expert_projection(output)
             if coordinate is None or coordinate[0] != expert:
                 return False
             projections.add(coordinate[1])

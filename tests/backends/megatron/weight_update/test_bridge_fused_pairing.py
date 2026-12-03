@@ -90,7 +90,9 @@ def test_bridge_chunks_count_engram_weight_and_scale_in_normal_bucket(monkeypatc
     [
         ("model.layers.0.self_attn.q_a_proj", "model.layers.0.self_attn.kv_a_proj_with_mqa"),
         ("layers.0.attn.wq_a", "layers.0.attn.wkv"),
+        ("model.layers.0.self_attn.wq_a", "model.layers.0.self_attn.wkv"),
         ("layers.0.attn.compressor.wkv", "layers.0.attn.compressor.wgate"),
+        ("layers.0.attn.indexer.compressor.wkv", "layers.0.attn.indexer.compressor.wgate"),
     ],
 )
 @pytest.mark.parametrize("suffix", ["weight", "weight_scale_inv"])

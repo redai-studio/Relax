@@ -11,7 +11,7 @@ import dataclasses
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 import torch.distributed as dist
@@ -26,15 +26,11 @@ _BF16_EXPERT = re.compile(
     r"|^(?:language_model\.)?model\.(?:language_model\.)?layers\.\d+\."
     r"(?:mlp|block_sparse_moe)\.experts\.(\d+)\.(w[123])\.weight$"
 )
-_V41_EXPERT = re.compile(r"^layers\.\d+\.ffn\.experts\.(\d+)\.(w[123])\.weight$")
 _PROJECTION = {"w1": "gate", "w2": "down", "w3": "up"}
 
 
-def bf16_expert_projection(name: str, *, native_v41: bool = False) -> tuple[int, str] | None:
+def bf16_expert_projection(name: str) -> tuple[int, str] | None:
     """Read routing coordinates without rewriting the receiver's HF names."""
-    if native_v41:
-        match = _V41_EXPERT.fullmatch(name)
-        return (int(match[1]), _PROJECTION[match[2]]) if match else None
     match = _BF16_EXPERT.fullmatch(name)
     if match is None:
         return None
@@ -48,6 +44,9 @@ class ExpertLayout:
     ep_size: int
     engine_offsets: tuple[int, ...]
     world_size: int
+    routed_expert_projection: Callable[[str], tuple[int, str] | None] = dataclasses.field(
+        default=bf16_expert_projection, repr=False
+    )
 
     def __post_init__(self) -> None:
         if self.ep_size <= 0 or self.num_experts <= 0 or self.num_experts % self.ep_size:
@@ -60,7 +59,7 @@ class ExpertLayout:
         match = _EXPERT.fullmatch(name)
         if match is not None:
             return self.expert_destinations(int(match[1]))
-        coordinate = bf16_expert_projection(name, native_v41=name.startswith("layers."))
+        coordinate = self.routed_expert_projection(name)
         if coordinate is None:
             raise ValueError(f"Unsupported routed-expert tensor: {name}")
         return self.expert_destinations(coordinate[0])
