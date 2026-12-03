@@ -8,10 +8,7 @@ training FlashMLA extension before SGLang's, changing native dispatch.
 
 import os
 
-from .patch import apply_dp_prefill_padding_patch, apply_engram_idle_patch, apply_vision_route_capture_patch
 
-
-apply_dp_prefill_padding_patch()
-apply_engram_idle_patch()
-if os.environ.get("RELAX_DSV41_CAPTURE_VISION_ROUTES") == "1":
-    apply_vision_route_capture_patch()
+def configure_policy_environment(server_args: dict) -> None:
+    """Select vision route capture before SGLang discovers the external model."""
+    os.environ["RELAX_DSV41_CAPTURE_VISION_ROUTES"] = "1" if server_args.get("enable_return_routed_experts") else "0"

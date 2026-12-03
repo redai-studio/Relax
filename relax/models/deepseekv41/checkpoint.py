@@ -8,9 +8,10 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from .assets import validate_vision_entry, validate_vision_files, vision_tensor_shapes
+from relax.utils.model_assets import load_model_assets
 
 
+assets = load_model_assets("deepseekv41")
 _V41_MODEL_TYPES = {"deepseek_v41", "deepseek_v41_text"}
 _BF16_REQUIRED = (
     "DeepSeek V4.1 requires a BF16 train/rollout checkpoint: dequantize trainable FP8/FP4 weights, "
@@ -66,9 +67,9 @@ def validate_bf16_checkpoint(checkpoint: str | None, *, require_v41: bool = Fals
     if not weight_map:
         raise ValueError("DeepSeek V4.1 checkpoint index contains no weights.")
 
-    visual = vision_tensor_shapes(config) if config.get("vision_config") else {}
+    visual = assets.vision_tensor_shapes(config) if config.get("vision_config") else {}
     if visual:
-        validate_vision_files(root)
+        assets.validate_vision_files(root)
         if missing := visual.keys() - weight_map.keys():
             raise ValueError(f"DeepSeek V4.1 checkpoint is missing native vision tensors: {sorted(missing)[:5]}")
         marker = root / "conversion.json"
@@ -111,7 +112,7 @@ def validate_bf16_checkpoint(checkpoint: str | None, *, require_v41: bool = Fals
             if name not in header:
                 raise ValueError(f"DeepSeek V4.1 tensor {name!r} is missing from indexed shard {shard!r}.")
             if name in visual:
-                validate_vision_entry(name, header[name], visual[name])
+                assets.validate_vision_entry(name, header[name], visual[name])
             dtype = header[name]["dtype"]
             allowed = frozen_names.get(name, ("BF16", "F32"))
             if dtype not in allowed:

@@ -16,16 +16,21 @@ from relax.backends.sglang.deepseekv41.patch import apply_dp_prefill_padding_pat
 def test_sglang_v41_hook_does_not_import_training_extensions():
     # Import order matters: the training and bundled inference FlashMLA
     # extensions export conflicting native symbols in the current image.
+    source = """
+import sys
+from argparse import Namespace
+from relax.backends.sglang import MODEL_LAUNCH_ADAPTERS
+
+for adapter in MODEL_LAUNCH_ADAPTERS:
+    adapter.configure_policy(Namespace(hf_checkpoint=None), {"model_path": None}, (), [], {})
+
+assert "sglang.srt.models.deepseek_v4" not in sys.modules
+from relax.backends.sglang.deepseekv41 import model
+assert model.EntryClass[0].__name__ == "DeepseekV4ForCausalLM"
+assert not {"relax.models", "megatron.core", "flash_mla"} & sys.modules.keys()
+"""
     result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import importlib, sys; "
-            "importlib.import_module('relax.backends.sglang.deepseekv41.model'); "
-            "assert 'relax.models' not in sys.modules; "
-            "assert 'megatron.core' not in sys.modules; "
-            "assert 'flash_mla' not in sys.modules",
-        ],
+        [sys.executable, "-c", source],
         capture_output=True,
         text=True,
         timeout=90,

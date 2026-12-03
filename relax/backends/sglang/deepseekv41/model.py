@@ -1,9 +1,18 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Reuse SGLang's model implementation after installing the V4.1 runtime
-hooks."""
+"""Install the V4.1 hooks when SGLang discovers the external model."""
 
-from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+import os
+
+from .patch import apply_dp_prefill_padding_patch, apply_engram_idle_patch, apply_vision_route_capture_patch
+
+
+apply_dp_prefill_padding_patch()
+apply_engram_idle_patch()
+if os.environ.get("RELAX_DSV41_CAPTURE_VISION_ROUTES") == "1":
+    apply_vision_route_capture_patch()
+
+from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM  # noqa: E402
 
 
 EntryClass = [DeepseekV4ForCausalLM]

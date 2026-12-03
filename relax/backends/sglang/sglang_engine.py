@@ -32,6 +32,7 @@ except ImportError:
     # imports working, but fail closed if S3 streaming is requested.
     _SGLANG_LOAD_FORMAT_CHOICES = None
 
+from relax.backends.sglang import MODEL_LAUNCH_ADAPTERS
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
@@ -358,10 +359,11 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int):
         launch_server(server_args)
 
 
-def _resolve_external_model_arch(package_name):
+def _resolve_external_model_arch(package_name: str, *, policy_server_args: dict | None = None) -> str | None:
     """Scan an external model package for EntryClass and return architecture
     name.
 
+    Give the package its policy settings before importing its model modules.
     Mirrors SGLang's own import_model_classes() discovery logic: iterates over
     all non-package modules in the given package and looks for an
     ``EntryClass`` attribute.  Returns the ``__name__`` of the first discovered
@@ -371,6 +373,9 @@ def _resolve_external_model_arch(package_name):
     import pkgutil
 
     package = importlib.import_module(package_name)
+    configure_policy_environment = getattr(package, "configure_policy_environment", None)
+    if policy_server_args is not None and configure_policy_environment is not None:
+        configure_policy_environment(policy_server_args)
     for _, name, ispkg in pkgutil.iter_modules(package.__path__, package_name + "."):
         if not ispkg:
             try:
@@ -589,8 +594,8 @@ class SGLangEngine(RayActor):
         if self.args.rollout_external or init_external_kwargs:
             if engine_env:
                 raise ValueError(
-                    "This SGLang version cannot report Engram placement for an external engine. "
-                    "Configure the host table on the external server and omit --sglang-engram-config."
+                    f"Set {', '.join(engine_env)} on the external SGLang server "
+                    "and omit the corresponding launch options from the client."
                 )
             if not init_external_kwargs:
                 init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
@@ -679,13 +684,11 @@ class SGLangEngine(RayActor):
         # the parent's os.environ at spawn time.
         external_pkg = getattr(self.args, "sglang_external_model_package", None)
         if external_pkg:
-            if apply_policy_load_plan and external_pkg == "relax.backends.sglang.deepseekv41":
-                os.environ["RELAX_DSV41_CAPTURE_VISION_ROUTES"] = (
-                    "1" if server_args_dict.get("enable_return_routed_experts") else "0"
-                )
             os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = external_pkg
             os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = external_pkg
-            arch = _resolve_external_model_arch(external_pkg)
+            arch = _resolve_external_model_arch(
+                external_pkg, policy_server_args=server_args_dict if apply_policy_load_plan else None
+            )
             if arch:
                 os.environ["SGLANG_EXTERNAL_MM_MODEL_ARCH"] = arch
             logger.info(f"Set SGLANG_EXTERNAL_MODEL_PACKAGE={external_pkg}, SGLANG_EXTERNAL_MM_MODEL_ARCH={arch}")
@@ -1853,7 +1856,10 @@ class GenRMEngine(SGLangEngine):
 
         if self.args.rollout_external:
             if engine_env:
-                raise ValueError("Configure legacy Engram placement on the external GenRM engine.")
+                raise ValueError(
+                    f"Set {', '.join(engine_env)} on the external GenRM server "
+                    "and omit the corresponding options from the judge configuration."
+                )
             self._init_external(server_args_dict, external_engine_need_check_fields=external_engine_need_check_fields)
         else:
             os.environ.update(engine_env)
@@ -1875,15 +1881,10 @@ class GenRMEngine(SGLangEngine):
             "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE",
             "SGLANG_EXTERNAL_MM_MODEL_ARCH",
             "RELAX_OPTIMIZE_ROUTING_REPLAY",
-            "RELAX_DSV41_CAPTURE_VISION_ROUTES",
             "RELAX_OPD_PER_POS_TOKEN_IDS",
             "RELAX_FORCE_LOGPROBS_BASE64",
-            "RELAX_DSV41_ROUTED_FP8",
-            "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE",
-            "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT",
-            "SGLANG_DSV4_FP4_EXPERTS",
-            "SGLANG_DSV4_FP4_DEQUANT",
             "SGLANG_MAMBA_CONV_DTYPE",
+            *(name for adapter in MODEL_LAUNCH_ADAPTERS for name in adapter.POLICY_ENV_VARS),
         ):
             if name not in explicit_env:
                 os.environ.pop(name, None)
@@ -2010,41 +2011,6 @@ def _server_arg_field_names() -> tuple[str, ...]:
     return tuple(field.name for field in msgspec.structs.fields(ServerArgs))
 
 
-def _configure_engram_placement(
-    config: object,
-    kwargs: dict,
-    server_arg_fields: tuple[str, ...] | set[str],
-    external_check_fields: list[str],
-    engine_env: dict[str, str] | None,
-) -> str | None:
-    """Pass Engram placement to the engine in the format its SGLang version supports."""
-    if config is None:
-        return None
-    if "engram_config" in server_arg_fields:
-        kwargs["engram_config"] = config
-        external_check_fields.append("engram_config")
-        value = json.loads(config) if isinstance(config, str) else config
-        return value.get("placement") if isinstance(value, dict) else getattr(value, "placement", None)
-
-    from sglang.srt.environ import envs
-
-    from relax.backends.sglang.arguments import parse_legacy_engram_config
-
-    placement = parse_legacy_engram_config(config)["placement"]
-    kwargs.pop("engram_config", None)
-    if not hasattr(envs, "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE") or not hasattr(
-        envs, "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT"
-    ):
-        raise ValueError("The installed SGLang lacks DeepSeek V4.1 Engram table placement support.")
-    if engine_env is not None:
-        engine_env["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"] = "1" if placement == "cpu" else "0"
-        if placement == "cpu":
-            layout = "shared" if kwargs["nnodes"] == 1 else "per_rank"
-            engine_env["SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT"] = layout
-            logger.info("DeepSeek V4.1 Engram placement=cpu layout=%s (nnodes=%s)", layout, kwargs["nnodes"])
-    return placement
-
-
 def _compute_genrm_server_args(
     args,
     rank,
@@ -2154,8 +2120,8 @@ def _compute_genrm_server_args(
         if key in ("env_vars", "inherit_rollout_config"):
             continue
         if key not in server_arg_fields:
-            if key == "engram_config":
-                continue  # Translate the setting using the judge's final node count below.
+            if any(key in adapter.GENRM_OPTIONS for adapter in MODEL_LAUNCH_ADAPTERS):
+                continue
             logger.info(
                 f"Warning: --genrm-engine-config key {key!r} is not a ServerArgs field in the "
                 f"installed SGLang; dropping."
@@ -2166,9 +2132,10 @@ def _compute_genrm_server_args(
         kwargs[key] = value
         unused_keys.discard(key)
 
-    _configure_engram_placement(
-        engine_config.get("engram_config"), kwargs, server_arg_fields, external_engine_need_check_fields, engine_env
-    )
+    for adapter in MODEL_LAUNCH_ADAPTERS:
+        adapter.configure_genrm(
+            engine_config, kwargs, server_arg_fields, external_engine_need_check_fields, engine_env
+        )
 
     # CUDA IPC cannot cross nodes, and SGLang rejects it on ROCm. Resolve the default
     # after GenRM's own topology and overrides; an explicit None retains SGLang's
@@ -2350,35 +2317,8 @@ def _compute_server_args(
         for key in unused_keys:
             kwargs.pop(key)
 
-    from relax.models.deepseekv41.checkpoint import validate_bf16_checkpoint
-
-    known_v41 = validate_bf16_checkpoint(args.hf_checkpoint)
-    is_v41 = (
-        known_v41
-        if kwargs["model_path"] == args.hf_checkpoint
-        else validate_bf16_checkpoint(kwargs["model_path"], require_v41=known_v41)
-    )
-    if is_v41:
-        engram_config = kwargs.get("engram_config", getattr(args, "sglang_engram_config", None))
-        placement = _configure_engram_placement(
-            engram_config, kwargs, server_arg_field_names, external_engine_need_check_fields, engine_env
-        )
-        if kwargs.get("dtype") not in (None, "auto", "bfloat16"):
-            raise ValueError("DeepSeek V4.1 BF16 rollout requires dtype auto or bfloat16.")
-        if kwargs.get("quantization") is not None:
-            raise ValueError("DeepSeek V4.1 BF16 rollout does not support a SGLang quantization override.")
-        if kwargs.get("load_format") == "dummy":
-            raise ValueError("DeepSeek V4.1 cannot use dummy loading: frozen Engram tables are not weight-synced.")
-        if kwargs.get("enable_memory_saver") and kwargs.get("enable_weights_cpu_backup") is not True:
-            from sglang.srt.environ import envs
-
-            host_table = getattr(envs, "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", None)
-            cpu_table = placement == "cpu" if placement is not None else host_table is not None and host_table.get()
-            if not cpu_table:
-                raise ValueError(
-                    "DeepSeek V4.1 memory saving requires CPU Engram placement "
-                    "or --sglang-enable-weights-cpu-backup to preserve frozen Engram tables."
-                )
+    for adapter in MODEL_LAUNCH_ADAPTERS:
+        adapter.configure_policy(args, kwargs, server_arg_field_names, external_engine_need_check_fields, engine_env)
 
     return kwargs, external_engine_need_check_fields
 
