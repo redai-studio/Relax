@@ -418,9 +418,10 @@ def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
 
         scheduler.weight_updater.finalize_pending_bf16_weights = finalize
         publication.update(attempt="next", base="seed", lookups=[])
-        Scheduler.continue_generation(
-            scheduler, ContinueGenerationReqInput(torch_empty_cache=False, lookup_publication=publication)
-        )
+        with pytest.raises(RuntimeError, match="Cannot resume frozen lookup publication next"):
+            Scheduler.continue_generation(
+                scheduler, ContinueGenerationReqInput(torch_empty_cache=False, lookup_publication=publication)
+            )
         assert scheduler._engine_paused
         report = wrapper.handle(FlushCacheReqInput(lookup_attempt="retry"))
         assert all(row["resumed"] is None and row["seed"] is None for row in report.lookup_members)
