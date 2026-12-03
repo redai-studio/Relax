@@ -572,7 +572,7 @@ class FlopsCounter:
         if hasattr(config, "model_type") and config.model_type not in _ESTIMATE_FUNC:
             logger.warning(
                 "Unsupported model_type '%s' for FLOPS estimation — falling back to dense transformer formula. "
-                "Supported: %s.",
+                "Heterogeneous per-layer configs omit FLOPS/MFU. Supported: %s.",
                 config.model_type,
                 list(_ESTIMATE_FUNC.keys()),
             )

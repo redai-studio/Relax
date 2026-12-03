@@ -10,6 +10,7 @@ from itertools import chain
 import torch
 import torch.distributed as dist
 from megatron.core import mpu
+from megatron.core.utils import unwrap_model
 
 
 try:
@@ -103,6 +104,13 @@ def _fused_pair_key(name: str) -> str | None:
 class HfWeightIteratorBridge(HfWeightIteratorBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._hf_weight_fusion_groups = tuple(
+            dict.fromkeys(
+                group
+                for chunk in unwrap_model(list(self.model))
+                for group in getattr(chunk, "hf_weight_fusion_groups", ())
+            )
+        )
         self._bridge_converter = BridgeConverter(
             args=self.args, model=self.model, quantization_config=self.quantization_config
         )
@@ -424,11 +432,17 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             megatron_local_weights, native_expert_export=native_expert_export, backup_done=backup_done
         )
         chunk_size = self.args.update_weight_buffer_size
+        fusion_groups = getattr(self, "_hf_weight_fusion_groups", ())
         if self._bf16_expert_buckets is not None:
             expert_chunks = self._iter_bf16_expert_chunks(megatron_local_weights)
             if self._packed_expert_sync:
-                yield from _chunk_with_mla_pairing(params, chunk_size)
-                # Packed projections are already split into native IPC chunks.
+                yield from _chunk_with_mla_pairing(
+                    params,
+                    chunk_size,
+                    extra_fused_groups=fusion_groups,
+                )
+                # Yield each native projection/range immediately
+                # instead of materializing the next layer through chunk lookahead.
                 yield from expert_chunks
                 return
             params = chain(params, chain.from_iterable(expert_chunks))
@@ -437,6 +451,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         yield from _chunk_with_mla_pairing(
             params,
             chunk_size,
+            extra_fused_groups=fusion_groups,
             yield_large_singletons=native_expert_export and backup_done is not None and bool(self.quantization_config),
         )
 
@@ -1162,14 +1177,17 @@ def _broadcast_converted_phase(bucket_infos, all_converted, device, rank, group,
     return result
 
 
-def _chunk_with_mla_pairing(named_params, chunk_size, *, yield_large_singletons=False):
+def _chunk_with_mla_pairing(
+    named_params, chunk_size, *, extra_fused_groups: tuple[tuple[str, ...], ...] = (), yield_large_singletons=False
+):
     """Chunk weights by size while keeping fused weight pairs together.
 
     SGLang fuses ``q_a_proj`` + ``kv_a_proj_with_mqa`` into
     ``fused_qkv_a_proj_with_mqa``, and the DSv4 compressor's ``wkv`` + ``wgate``
     into one param, each via a per-call cache dict. Every chunk triggers a
     separate ``load_weights`` call, so both halves **must** be in the same chunk
-    -- DSv4 even asserts its cache is empty when the call ends.
+    -- DSv4 even asserts its cache is empty when the call ends. Models can
+    declare additional fused groups that must be complete in each update.
 
     Strategy: buffer any unpaired half and flush it together with its partner
     when the partner arrives.  All other weights pass through to the normal
@@ -1177,19 +1195,38 @@ def _chunk_with_mla_pairing(named_params, chunk_size, *, yield_large_singletons=
     """
     bucket: list[tuple[str, torch.Tensor]] = []
     bucket_size = 0
-    pending_pairs: OrderedDict[str, tuple[str, torch.Tensor]] = OrderedDict()
+    pending_pairs: OrderedDict[str, list[tuple[str, torch.Tensor]]] = OrderedDict()
+    pending_members: dict[str, set[str]] = {}
 
     for name, tensor in named_params:
         pair_key = _fused_pair_key(name)
+        required_parts = 2
+        matches = [
+            (len(fragment), index, fragment)
+            for index, group in enumerate(extra_fused_groups)
+            for fragment in group
+            if fragment in name
+        ]
+        if matches:
+            _, index, fragment = max(matches)
+            pair_key = name.replace(fragment, f"{_PAIR_SENTINEL}declared:{index}{_PAIR_SENTINEL}", 1)
+            required_parts = len(extra_fused_groups[index])
+            members = pending_members.setdefault(pair_key, set())
+            if fragment in members:
+                raise ValueError(f"Duplicate member of a declared fused weight group: {name}")
+            members.add(fragment)
 
-        if pair_key is None:
-            items = ((name, tensor),)
-        elif pair_key in pending_pairs:
-            items = (pending_pairs.pop(pair_key), (name, tensor))
+        if pair_key is not None:
+            parts = pending_pairs.setdefault(pair_key, [])
+            parts.append((name, tensor))
+            if len(parts) < required_parts:
+                del parts, tensor
+                continue
+            items = pending_pairs.pop(pair_key)
+            pending_members.pop(pair_key, None)
+            del parts
         else:
-            pending_pairs[pair_key] = (name, tensor)
-            del tensor
-            continue
+            items = [(name, tensor)]
 
         item_bytes = sum(weight.nbytes for _, weight in items)
         if bucket and bucket_size + item_bytes >= chunk_size:
@@ -1214,16 +1251,19 @@ def _chunk_with_mla_pairing(named_params, chunk_size, *, yield_large_singletons=
             bucket = []
             bucket_size = 0
 
-    for pair_key, (name, tensor) in pending_pairs.items():
-        if dist.get_rank() == 0:
-            logger.warning("[Bridge Export] Unpaired fused weight: %s (pair_key=%r)", name, pair_key)
-        obj_size = tensor.nbytes
-        if bucket and (bucket_size + obj_size) >= chunk_size:
-            yield bucket
-            bucket = []
-            bucket_size = 0
-        bucket.append((name, tensor))
-        bucket_size += obj_size
+    for pair_key, parts in pending_pairs.items():
+        if pair_key in pending_members:
+            raise ValueError(f"Incomplete declared fused weight group: {[name for name, _ in parts]}")
+        for name, tensor in parts:
+            if dist.get_rank() == 0:
+                logger.warning("[Bridge Export] Unpaired fused weight: %s (pair_key=%r)", name, pair_key)
+            obj_size = tensor.nbytes
+            if bucket and (bucket_size + obj_size) >= chunk_size:
+                yield bucket
+                bucket = []
+                bucket_size = 0
+            bucket.append((name, tensor))
+            bucket_size += obj_size
 
     if bucket:
         yield bucket

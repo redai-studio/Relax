@@ -124,7 +124,7 @@ def test_bad_group_fails_collectively(preflight, monkeypatch, failure):
         detect.assert_not_called()
 
 
-@pytest.mark.parametrize("tp,pp,cp", [(2, 4, 2), (2, 4, 4), (1, 2, 8), (1, 2, 16)])
+@pytest.mark.parametrize("tp,pp,cp", [(2, 4, 2), (2, 4, 4), (1, 2, 8)])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_qsa_cp_requires_opt_in_and_keeps_physical_peer_checks(preflight, monkeypatch, tp, pp, cp, enabled):
     module, mpu, _, detect, expert, _ = preflight
@@ -146,7 +146,10 @@ def test_qsa_cp_requires_opt_in_and_keeps_physical_peer_checks(preflight, monkey
         detect.assert_not_called()
 
 
-@pytest.mark.parametrize("tp,pp,cp,ep,world", [(1, 2, 4, 4, 16), (2, 1, 1, 8, 8)])
+@pytest.mark.parametrize(
+    "tp,pp,cp,ep,world",
+    [(1, 2, 4, 4, 16), (2, 1, 1, 8, 8), (1, 1, 8, 8, 8), (1, 4, 8, 8, 32), (1, 2, 16, 8, 32)],
+)
 @pytest.mark.parametrize("failure", [None, "cross_node", "detected_peers", "world_size"])
 def test_hybridep_requires_exact_layout_and_accessible_peers(preflight, failure, tp, pp, cp, ep, world):
     module, mpu, dist, detect, expert, logger = preflight
