@@ -89,14 +89,14 @@ def _shutdown_process_case(module, zombie):
     finally:
         # This disposable subreaper owns all descendants even if an assertion
         # failed before publishing their PIDs. Kill, then reap every child.
-        descendants = psutil.Process().children(recursive=True)
-        for process in descendants:
-            try:
-                process.kill()
-            except psutil.NoSuchProcess:
-                pass
         deadline = time.monotonic() + 3
         while True:
+            descendants = psutil.Process().children(recursive=True)
+            for process in descendants:
+                try:
+                    process.kill()
+                except psutil.NoSuchProcess:
+                    pass
             try:
                 pid, _ = os.waitpid(-1, os.WNOHANG)
             except ChildProcessError:
