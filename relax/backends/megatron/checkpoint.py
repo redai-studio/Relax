@@ -647,7 +647,9 @@ def _validate_rank_local_qwen_hybrid_state(state_dict: dict, model, runtime_patt
         return
     main_pattern = runtime_pattern.partition("/")[0]
     decoder_layers = main_pattern.replace("|", "")
-    if "G" not in decoder_layers or not re.fullmatch(r"(?:[G*][-E])+", decoder_layers):
+    # Qwen's split decoder can contain only full-attention mixers when
+    # full_attention_interval=1. The alternating physical slots identify it.
+    if not re.fullmatch(r"(?:[G*][-E])+", decoder_layers):
         return
 
     saved_args = state_dict.get("args")
