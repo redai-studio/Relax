@@ -2,10 +2,7 @@
 
 """Keep streamed PLE tables outside ordinary batched TP weight gathers."""
 
-import ast
-import time
-from collections.abc import Iterator, Sequence
-from pathlib import Path
+from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +11,6 @@ import torch
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 
 
-@pytest.mark.parametrize("skip_ple", [False, True])
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.parametrize(
     "layout",
@@ -28,20 +24,11 @@ from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
     ],
 )
 def test_bridge_iterator_preserves_ple_shards_with_async_gather(
-    async_mode: bool, layout: tuple[str, ...], skip_ple: bool
+    monkeypatch, async_mode: bool, layout: tuple[str, ...]
 ) -> None:
-    source = Path(__file__).resolve().parents[5] / "relax/backends/megatron/weight_update/hf_weight_iterator_bridge.py"
-    tree = ast.parse(source.read_text())
-    owner = next(
-        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "HfWeightIteratorBridge"
-    )
-    method = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "_iter_hf_params")
-    suffix = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "_QWEN4EXP_PLE_TABLE_SUFFIX" for target in node.targets)
-    )
+    pytest.importorskip("megatron.bridge", exc_type=ImportError)
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as module
+
     infos = [
         SimpleNamespace(
             name=f"decoder.layers.{index}."
@@ -81,53 +68,59 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(
         convert=convert,
         iter_ple_shards=ple_shards,
     )
-    actor = SimpleNamespace(
-        args=SimpleNamespace(),
-        param_filter=WeightSyncFilter(SimpleNamespace(), []),
+    actor = object.__new__(module.HfWeightIteratorBridge)
+    actor.__dict__.update(
+        args=SimpleNamespace(update_weight_buffer_size=4),
+        param_filter=WeightSyncFilter(SimpleNamespace(weight_sync_skip_params=["ngram_embedding"]), []),
         _bridge_converter=converter,
         lora_merge_mode=False,
         _non_expert_buckets=[infos],
         _vanilla_key_map={},
         _async_weight_gather=async_mode,
         _gdn_split_sizes=gdn_split_sizes,
+        _bf16_expert_buckets=None,
+        _expert_router=None,
+        _expert_buckets=[],
+        _expert_broadcast_caches=[],
+        quantization_config=None,
     )
-    actor.param_filter = WeightSyncFilter(SimpleNamespace(weight_sync_skip_params=["ngram_embedding"]), [])
-    actor.param_filter.active = skip_ple
-    selected = [
-        (info, param, kind)
-        for info, param, kind in zip(infos, params, layout, strict=True)
-        if not (skip_ple and kind == "ple")
-    ]
-    namespace = {
-        "time": time,
-        "torch": torch,
-        "Sequence": Sequence,
-        "ParamInfo": SimpleNamespace,
-        "dist": SimpleNamespace(get_rank=lambda: 1),
-        "device_utils": SimpleNamespace(make_current_torch_device=lambda: torch.device("cpu")),
-        "device_module": SimpleNamespace(synchronize=lambda: None),
-        "_load_to_gpu": lambda bucket, *args, **kwargs: [params[infos.index(info)] for info in bucket],
-        "_pp_broadcast": lambda *args: None,
-        "_ep_broadcast": lambda *args: None,
-        "all_gather_param": gather_sync,
-        "all_gather_params_async": gather_async,
-    }
-    exec(compile(ast.Module(body=[suffix, method], type_ignores=[]), str(source), "exec"), namespace)
-    stream = namespace["_iter_hf_params"](actor, {}, native_expert_export=False)
-    assert produced_shards == []
-    expected_shards = []
-    for info, param, kind in selected:
-        for shard in range(2) if kind == "ple" else (None,):
-            name, value = next(stream)
-            if kind == "ple":
-                expected_shards.append((info.name, shard))
-                assert name == f"{info.name}.shard{shard}"
-                torch.testing.assert_close(value, param + shard)
-            else:
-                assert name == info.name
-                torch.testing.assert_close(value, param + 100)
-            assert produced_shards == expected_shards, "PLE shards must be produced only when consumed"
-    with pytest.raises(StopIteration):
-        next(stream)
-    assert async_calls == ([dense_names] if async_mode and selected else [])
-    assert sync_calls == ([] if async_mode else dense_names)
+    monkeypatch.setattr(module.dist, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module.dist, "get_rank", lambda *args, **kwargs: 1)
+    monkeypatch.setattr(module.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(module.device_module, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        module, "_load_to_gpu", lambda bucket, *args, **kwargs: [params[infos.index(i)] for i in bucket]
+    )
+    monkeypatch.setattr(module, "_pp_broadcast", lambda *args: None)
+    monkeypatch.setattr(module, "_ep_broadcast", lambda *args: None)
+    monkeypatch.setattr(module, "all_gather_param", gather_sync)
+    monkeypatch.setattr(module, "all_gather_params_async", gather_async)
+    for skip_ple in (False, True):
+        actor.param_filter.begin(("rollout",), object())
+        selected = [
+            (info, param, kind)
+            for info, param, kind in zip(infos, params, layout, strict=True)
+            if not (skip_ple and kind == "ple")
+        ]
+        async_calls.clear()
+        sync_calls.clear()
+        produced_shards.clear()
+        stream = actor.get_hf_weight_chunks({})
+        assert produced_shards == []
+        expected_shards = []
+        for info, param, kind in selected:
+            for shard in range(2) if kind == "ple" else (None,):
+                [(name, value)] = next(stream)
+                if kind == "ple":
+                    expected_shards.append((info.name, shard))
+                    assert name == f"{info.name}.shard{shard}"
+                    torch.testing.assert_close(value, param + shard)
+                else:
+                    assert name == info.name
+                    torch.testing.assert_close(value, param + 100)
+                assert produced_shards == expected_shards, "PLE shards must be produced only when consumed"
+        with pytest.raises(StopIteration):
+            next(stream)
+        assert async_calls == ([dense_names] if async_mode and selected else [])
+        assert sync_calls == ([] if async_mode else dense_names)
+        actor.param_filter.complete(("rollout",))
