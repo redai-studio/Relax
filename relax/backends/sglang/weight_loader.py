@@ -18,16 +18,42 @@ _SLICE_PREFIX = "relax.expert_slice.v1:"
 _PARAMETER = re.compile(r"model\.layers\.\d+\.mlp\.experts\.(w13_weight|w2_weight)")
 
 
-def supports_plain_tp_ipc(get: Callable[[str], object]) -> bool:
+def supports_tp_shard_ipc(get: Callable[[str], object]) -> bool:
     tp_size = get("tp_size")
     return (
         type(tp_size) is int
         and tp_size > 0
-        and (get("pp_size"), get("dp_size"), get("ep_size")) == (1, 1, 1)
-        and get("quantization") is None
-        and not (get("enable_dp_attention") or get("enable_lora"))
+        and get("pp_size") == 1
+        and not get("enable_lora")
         and get("speculative_algorithm") is None
     )
+
+
+def normalize_shard_control_response(response: dict | None, load_format: str | None) -> dict | None:
+    """DP schedulers can return the same TP-group reply separated by pipes."""
+    if load_format not in (COLOCATE_NIXL_LOADER, EXPERT_IPC_LOADER, TP_IPC_LOADER):
+        return response
+    if not response or response.get("success") is not True:
+        return response
+    message = response.get("message", "").lstrip()
+    if not message.startswith("{"):
+        return response
+
+    decoder = json.JSONDecoder()
+    reply, end = decoder.raw_decode(message)
+    first_reply = message[:end]
+    remaining = message[end:].strip()
+    if not remaining:
+        return response
+    while remaining:
+        if not remaining.startswith("|"):
+            raise ValueError("Invalid SGLang shard control reply separator")
+        remaining = remaining[1:].lstrip()
+        duplicate, end = decoder.raw_decode(remaining)
+        if duplicate != reply:
+            raise ValueError("SGLang DP schedulers disagree on the shard control reply")
+        remaining = remaining[end:].strip()
+    return {**response, "message": first_reply}
 
 
 def fence_native_weights(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]]) -> None:
