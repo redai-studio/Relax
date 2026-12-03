@@ -280,7 +280,7 @@ class AsyncShardSync:
             validate_devices=validate_async_devices,
             agent_future=self.agent_future,
             persistent_targets=True,
-            staging_bytes=min(self.backend.args.update_weight_buffer_size, 128 << 20),
+            staging_bytes=min(self.backend.args.update_weight_buffer_size, 64 << 20),
         )
 
     def _retire(self, sessions: list[str | None]) -> None:
