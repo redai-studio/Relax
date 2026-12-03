@@ -6,6 +6,8 @@
 #
 # Usage:
 #   bash scripts/training/text/run-qwen3-4B-8xgpu.sh
+#   Set RELAX_DETERMINISTIC=1 for deterministic training and rollout sampling.
+#   SEED and ROLLOUT_SEED default to 1234 and 42 in this mode.
 
 set -ex
 set -o pipefail
@@ -136,6 +138,17 @@ MISC_ARGS=(
    # need to comment this when using model with MLA
    --attention-backend flash
 )
+
+if [[ "${RELAX_DETERMINISTIC:-0}" == "1" ]]; then
+   MISC_ARGS+=(
+      --deterministic-mode
+      --seed "${SEED:-1234}"
+      --sglang-enable-deterministic-inference
+      --rollout-seed "${ROLLOUT_SEED:-42}"
+      # Ray starts the training workers separately from the argument parser.
+      --train-env-vars '{"NCCL_ALGO":"Ring","NVTE_ALLOW_NONDETERMINISTIC_ALGO":"0","CUBLAS_WORKSPACE_CONFIG":":4096:8"}'
+   )
+fi
 
 mkdir -p log
 ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
