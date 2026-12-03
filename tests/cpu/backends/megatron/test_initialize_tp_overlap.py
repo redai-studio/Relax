@@ -57,6 +57,7 @@ def test_init_tp_overlap_sizes_user_buffers_from_training_input(monkeypatch, tmp
         args = parse_args()
         validate_args(args)
         args.decoder_tp_comm_overlap = decoder_overlap
+        args.custom_megatron_init_path = None  # Relax owns this option.
         initialize.init(args)
         [allocation] = allocations
         assert allocation["shape"] == [token_rows, 128]
