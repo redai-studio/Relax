@@ -10585,3 +10585,93 @@ index 333076e..6e52bb0 100644
 -                param = params_dict[param_name]
 -                weight_loader = getattr(param, "weight_loader", default_weight_loader)
 -                weight_loader(param, merged)
+diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
+index de378b6..8dff58c 100644
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -772,14 +772,31 @@ class Function(BaseModel):
+     description: Optional[str] = Field(default=None, examples=[None])
+     name: str
+     parameters: Optional[object] = None
+-    strict: bool = False
++    strict: Optional[bool] = None
+     defer_loading: Optional[bool] = None
++    key_order: List[str] = Field(default_factory=list, exclude=True)
++
++    @model_validator(mode="before")
++    @classmethod
++    def _capture_key_order(cls, data):
++        if isinstance(data, dict):
++            data = dict(data)
++            data["key_order"] = list(data.keys())
++        return data
+
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler):
++        # Chat templates render the tool schema as given; do not inject fields
++        # the client left out or reorder the ones it sent.
+         data = handler(self)
+         if self.defer_loading is None:
+             data.pop("defer_loading", None)
++        if self.strict is None:
++            data.pop("strict", None)
++        order = self.key_order
++        if order:
++            rest = [k for k in data if k not in order]
++            data = {k: data[k] for k in order + rest if k in data}
+         return data
+
+
+diff --git a/test/registered/unit/entrypoints/openai/test_protocol.py b/test/registered/unit/entrypoints/openai/test_protocol.py
+index 07cd463..a5ddc99 100644
+--- a/test/registered/unit/entrypoints/openai/test_protocol.py
++++ b/test/registered/unit/entrypoints/openai/test_protocol.py
+@@ -650,20 +650,18 @@ class TestModelSerialization(unittest.TestCase):
+ class TestFunctionDeferLoading(unittest.TestCase):
+     """Test defer_loading field behavior on Function/Tool."""
+
+-    def test_function_defaults_preserve_strict(self):
+-        """strict must default to False and be present in dumps so downstream
+-        code (function_call_parser, chat templates) sees the expected shape."""
++    def test_function_defaults_omit_optional_contract_fields(self):
+         f = Function(name="foo")
+         data = f.model_dump()
+         self.assertEqual(data["name"], "foo")
+-        self.assertEqual(data["strict"], False)
++        self.assertNotIn("strict", data)
+         self.assertNotIn("defer_loading", data)
+
+     def test_function_defer_loading_true_serialized(self):
+         f = Function(name="foo", defer_loading=True)
+         data = f.model_dump()
+         self.assertTrue(data["defer_loading"])
+-        self.assertEqual(data["strict"], False)
++        self.assertNotIn("strict", data)
+
+     def test_function_defer_loading_false_serialized(self):
+         """defer_loading=False is an explicit value and must be preserved."""
+@@ -672,6 +670,24 @@ class TestFunctionDeferLoading(unittest.TestCase):
+         self.assertIn("defer_loading", data)
+         self.assertFalse(data["defer_loading"])
+
++    def test_function_explicit_strict_false_is_preserved(self):
++        data = Function(name="foo", strict=False).model_dump()
++        self.assertIs(data["strict"], False)
++
++    def test_function_serialization_preserves_input_key_order(self):
++        function = Function.model_validate(
++            {
++                "parameters": {"type": "object"},
++                "name": "lookup",
++                "strict": False,
++                "description": "Look up a value.",
++            }
++        )
++        self.assertEqual(
++            list(function.model_dump(exclude_none=True)),
++            ["parameters", "name", "strict", "description"],
++        )
++
+     def test_tool_level_defer_loading_propagates_to_function(self):
+         """defer_loading at the Tool level should propagate to Function."""
+         tool = Tool(
