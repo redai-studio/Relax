@@ -82,6 +82,40 @@ def test_initialize_run_prefers_run_name(monkeypatch):
     assert get_runtime_envs()["RL_LENS_RUN_ID"] == "training-qwen-001"
 
 
+@pytest.mark.parametrize("active", [False, True])
+def test_record_job_setup_uses_current_args(monkeypatch, tmp_path, active):
+    monkeypatch.setenv("RL_LENS_ENABLED", str(active).lower())
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    parameters = {
+        "dynamic_sampling_filter_path": "custom.filter",
+        "partial_rollout": True,
+        "hybrid": True,
+        "fully_async": False,
+        "colocate": False,
+        "agentic_prelaunch": False,
+        "rollout_batch_size": 64,
+        "over_sampling_batch_size": 64,
+        "n_samples_per_prompt": 8,
+        "num_rollout": 10,
+    }
+    args = Namespace(**parameters, hf_checkpoint="not-selected")
+    tracing.initialize_run(args)
+    assert sdk_tracing._TRACER_PROVIDER is None
+    args.num_rollout = parameters["num_rollout"] = 20
+    tracing.record_job_setup(args)
+    records = read_spans(tmp_path / "rl-lens-traces" / tracing.run_id())
+    if not active:
+        assert records == []
+        assert sdk_tracing._TRACER_PROVIDER is None
+        return
+    (record,) = records
+    assert record["name"] == "relax.job.setup"
+    assert not record.get("parentSpanId")
+    assert {key: value for key, value in record["attributes"].items() if key.startswith("args.")} == {
+        f"args.{key}": value for key, value in parameters.items()
+    }
+
+
 def test_initialize_run_preserves_exporter_and_normalizes_enabled(monkeypatch, tmp_path):
     monkeypatch.setenv("RL_LENS_ENABLED", "1")
     monkeypatch.setenv("RL_LENS_EXPORTER", "both")

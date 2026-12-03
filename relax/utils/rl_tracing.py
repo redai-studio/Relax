@@ -43,11 +43,25 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 stages = RLTracer()
 
+_JOB_CONFIG_FIELDS = (
+    "dynamic_sampling_filter_path",
+    "partial_rollout",
+    "hybrid",
+    "fully_async",
+    "colocate",
+    "agentic_prelaunch",
+    "rollout_batch_size",
+    "over_sampling_batch_size",
+    "n_samples_per_prompt",
+    "num_rollout",
+)
+
 # These names remain public aliases to the SDK's single process-local state.
 __all__ = [
     "Stage",
     "enabled",
     "initialize_run",
+    "record_job_setup",
     "get_runtime_envs",
     "run_id",
     "model_name",
@@ -87,6 +101,13 @@ def initialize_run(args: Namespace) -> None:
         args.agentic_obs_run_id = run_id
     if enabled(args):
         logger.info("RL tracing run: %s, exporter: %s", run_id, os.environ["RL_LENS_EXPORTER"])
+
+
+def record_job_setup(args: Namespace) -> None:
+    """Record selected configuration values after service preparation."""
+    with stage(args, "relax.job.setup", level=1) as span:
+        for key in _JOB_CONFIG_FIELDS:
+            span.set(f"args.{key}", getattr(args, key, None))
 
 
 def run_id(args: Namespace | None = None) -> str:

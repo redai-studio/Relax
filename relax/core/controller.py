@@ -47,6 +47,7 @@ from relax.utils.opd.opd_utils import (
     set_managed_opd_teacher_on_actor_service,
     shutdown_managed_opd_teacher,
 )
+from relax.utils.rl_tracing import record_job_setup
 from relax.utils.s3_model_loader import (
     cleanup_s3_model_weights_from_shm,
     is_s3_uri,
@@ -1402,6 +1403,7 @@ class Controller:
             # weights have been synchronized. Remove source weight shards
             # before any service starts its training/rollout loop.
             if not resume_existing:
+                record_job_setup(self.config)
                 self._cleanup_s3_model_weights_after_init()
 
             task_refs = []
