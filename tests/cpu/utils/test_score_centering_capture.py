@@ -34,6 +34,7 @@ def _args(**overrides):
         lora_adapter_mode=False,
         custom_convert_samples_to_train_data_path=None,
         rollout_external=False,
+        sglang_config=None,
     )
     values.update(overrides)
     return SimpleNamespace(**values)

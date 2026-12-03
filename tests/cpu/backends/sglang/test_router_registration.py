@@ -150,7 +150,11 @@ class _Clock:
 
 def _make_engine(sglang_engine_module):
     engine = sglang_engine_module.SGLangEngine.__new__(sglang_engine_module.SGLangEngine)
-    engine.args = SimpleNamespace()
+    engine.args = SimpleNamespace(
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
+    )
     engine.node_rank = 0
     engine.worker_type = "regular"
     engine.router_ip = "router"

@@ -70,6 +70,7 @@ async def test_generate_routes_prompt_groups_and_sessions(monkeypatch, router_ar
         lora_adapter_mode=False,
         prefill_num_servers=None,
         rollout_external=False,
+        sglang_config=None,
     )
     vars(args).update(router_args)
     await _assert_generation_routing(monkeypatch, args, expected_keys)
