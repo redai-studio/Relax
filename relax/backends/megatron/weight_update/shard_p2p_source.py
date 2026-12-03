@@ -5,6 +5,8 @@ fallback."""
 import re
 from collections.abc import Mapping
 from math import prod
+from types import ModuleType
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -232,6 +234,20 @@ def local_expert_plan(
     return sources, plans, summary
 
 
+def _supports_raw_expert_mapping(bridge: ModuleType, task: Any, param: torch.Tensor) -> bool:
+    mapping = task.mapping if task is not None else None
+    return (
+        type(mapping) in (bridge.FusedExpertMapping, bridge.FusedGatedExpertMapping)
+        and type(param) in (torch.Tensor, torch.nn.Parameter)
+        and param.ndim == 2
+        and mapping.permute_dims is None
+        and not mapping.transpose_on_export
+        and getattr(mapping.local_hf_param_specs, "__func__", None) is type(mapping).local_hf_param_specs
+        and getattr(mapping.local_hf_params, "__func__", None) is bridge.MegatronParamMapping.local_hf_params
+        and not bridge._module_uses_fsdp(task.megatron_module)
+    )
+
+
 class MegatronShardP2PSource:
     """Describe qualified training views and rebind each fresh snapshot."""
 
@@ -299,20 +315,9 @@ class MegatronShardP2PSource:
 
         for name, parameter in local_expert_parameters(self.iterator, weights):
             global_name, task = self.iterator._bridge_converter._lookup_task(_normalize_global_name(name))
-            mapping = task.mapping
-            if (
-                type(mapping) not in (bridge.FusedExpertMapping, bridge.FusedGatedExpertMapping)
-                or type(parameter) not in (torch.Tensor, torch.nn.Parameter)
-                or parameter.ndim != 2
-                or mapping.permute_dims is not None
-                or mapping.transpose_on_export
-                or getattr(mapping.local_hf_param_specs, "__func__", None) is not type(mapping).local_hf_param_specs
-                or getattr(mapping.local_hf_params, "__func__", None)
-                is not bridge.MegatronParamMapping.local_hf_params
-                or bridge._module_uses_fsdp(task.megatron_module)
-            ):
+            if not _supports_raw_expert_mapping(bridge, task, parameter):
                 return "canonical Bridge views are supported; raw mapping is not implemented"
-            for spec in mapping.local_hf_param_specs(global_name):
+            for spec in task.mapping.local_hf_param_specs(global_name):
                 if (
                     not isinstance(spec, bridge.LocalHFParamSpec)
                     or type(spec.split_count) is not int
@@ -509,22 +514,15 @@ def _describe(iterator, weights: Mapping[str, torch.Tensor], rank: int, *, audit
         if not isinstance(key, str):
             raise ValueError("Raw expert keys must be parameter names")
         global_name, task = converter._lookup_task(_normalize_global_name(name))
-        mapping = task.mapping if task is not None else None
         if (
-            type(param) not in (torch.Tensor, torch.nn.Parameter)
+            not _supports_raw_expert_mapping(bridge, task, param)
             or param.dtype != torch.bfloat16
-            or param.ndim != 2
             or not param.is_contiguous()
-            or type(mapping) not in (bridge.FusedExpertMapping, bridge.FusedGatedExpertMapping)
-            or not mapping.is_expert
-            or getattr(mapping, "is_adapter", False)
-            or mapping.permute_dims is not None
-            or mapping.transpose_on_export
-            or getattr(mapping.local_hf_param_specs, "__func__", None) is not type(mapping).local_hf_param_specs
-            or getattr(mapping.local_hf_params, "__func__", None) is not bridge.MegatronParamMapping.local_hf_params
-            or bridge._module_uses_fsdp(task.megatron_module)
+            or not task.mapping.is_expert
+            or getattr(task.mapping, "is_adapter", False)
         ):
             raise ValueError(f"Unsupported raw expert mapping or storage: {name}")
+        mapping = task.mapping
         shape, stride = tuple(param.shape), tuple(param.stride())
         storage = param.untyped_storage()
         offset, capacity = param.storage_offset(), storage.nbytes()

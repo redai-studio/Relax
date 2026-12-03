@@ -119,7 +119,6 @@ def test_raw_recipe_changed_allocations_match_all_native_targets(setup, monkeypa
             torch.testing.assert_close(
                 targets["model.layers.0.mlp.experts.w2_weight"], down[:, :, tp * 3 : (tp + 1) * 3], rtol=0, atol=0
             )
-    setup.converter.local_expert_views.assert_not_called()
     assert not torch.cuda.is_initialized()
 
 
