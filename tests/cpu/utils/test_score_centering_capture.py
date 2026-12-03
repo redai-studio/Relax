@@ -565,7 +565,8 @@ def test_sc_tensordict_preserves_candidate_bytes_and_dtype(layout):
     from relax.utils.utils import convert_samples_to_train_data
 
     sample = _sample()
-    sample.rollout_topk_support_complete = np.zeros(2, dtype=bool)
+    sample.rollout_topk_log_probs[1, 1] = math.log(0.4)
+    sample.rollout_topk_support_complete = np.array([False, True])
     sample.reward = 0.5
     fields = {
         "rollout_topk_token_ids": torch.int32,
