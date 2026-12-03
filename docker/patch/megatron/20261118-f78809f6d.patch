@@ -2878,10 +2878,38 @@ index 53b41e8..2878529 100644
                  flatten_sharded_tensors=False,
              ),
 diff --git a/megatron/core/distributed/finalize_model_grads.py b/megatron/core/distributed/finalize_model_grads.py
-index 12391cf..7c45e98 100644
+index 12391cf..61b84aa 100644
 --- a/megatron/core/distributed/finalize_model_grads.py
 +++ b/megatron/core/distributed/finalize_model_grads.py
-@@ -518,65 +518,8 @@ def _allreduce_non_tensor_model_parallel_grads(
+@@ -36,6 +36,7 @@ from ..utils import (
+     get_model_config,
+     get_pg_size,
+     get_tensor_model_parallel_group_if_none,
++    to_local_if_dtensor,
+ )
+
+
+@@ -285,7 +286,18 @@ def _allreduce_embedding_grad(
+             return
+
+         grad_attr = _get_main_grad_attr(weight)
+-        orig_grad = getattr(weight, grad_attr)
++        fsdp_v1 = ddp_config.use_megatron_fsdp and ddp_config.megatron_fsdp_version == 1
++        if fsdp_v1 and ddp_config.megatron_fsdp_use_decoupled_grad:
++            grad_attr = "decoupled_grad"
++        orig_grad = getattr(weight, grad_attr, None)
++        if fsdp_v1 and getattr(getattr(weight, "orig_param", weight), "shared_embedding", False):
++            # V1 isolates marked shared embeddings in their own buckets, so
++            # corresponding PP ranks own the same local slice or both are empty.
++            if orig_grad is None and skip_if_none:
++                return
++            torch.distributed.all_reduce(to_local_if_dtensor(orig_grad), group=embd_group)
++            return
++
+         if ddp_config.use_megatron_fsdp:
+             # Expand the uneven (flat-buffer) sharded embedding grad to the full logical gradient
+             # so the cross-stage all-reduce below combines matching rows (see _full_embedding_grad).
+@@ -518,65 +530,8 @@ def _allreduce_non_tensor_model_parallel_grads(
      gradients from modules with average_gradients_across_tp_domain=True
      across tensor-model-parallel ranks.
      """
@@ -2946,8 +2974,8 @@ index 12391cf..7c45e98 100644
 -                    setattr(param, grad_attr, _reshard_if_dtensor(buf, orig_grad))
 +    from relax.models.common.chunked_grad_coalesce import _allreduce_non_tensor_model_parallel_grads as chunked_reduce
 +    return chunked_reduce(model, config, tp_group)
- 
- 
+
+
  """
 diff --git a/megatron/core/distributed/param_and_grad_buffer.py b/megatron/core/distributed/param_and_grad_buffer.py
 index 35b98f7..8b8221e 100644
@@ -9938,11 +9966,11 @@ index 6083044..03f845a 100644
          """
          Orchestrates the MLP forward pass, handling partial CUDA graph execution logic.
 diff --git a/megatron/training/training.py b/megatron/training/training.py
-index 2941a69..0e8ea56 100644
+index 2941a69..896e2df 100644
 --- a/megatron/training/training.py
 +++ b/megatron/training/training.py
 @@ -3938,6 +3938,12 @@ def get_model(
- 
+
          if ddp_config is None:
              ddp_config = get_megatron_ddp_config(args, use_torch_fsdp2=cfg.dist.use_torch_fsdp2)
 +        if getattr(args, "_relax_qwen35_optimized", False) and getattr(args, "overlap_dispatch_backward_with_experts_wgrad", False):
@@ -9954,6 +9982,15 @@ index 2941a69..0e8ea56 100644
          if not cfg.dist.use_torch_fsdp2:
              # In the Megatron FSDP and DDP use path, we need to initialize the bucket size.
              ddp_config.bucket_size = resolve_ddp_bucket_size(
+@@ -4057,7 +4063,7 @@ def get_megatron_optimizer_config(args: Any) -> OptimizerConfig:
+
+
+ def get_megatron_ddp_config(
+-    args: argparse.Namespace, *, use_torch_fsdp2: bool
++    args: argparse.Namespace, *, use_torch_fsdp2: bool = False
+ ) -> DistributedDataParallelConfig:
+     """Return an MCore DDPConfig from the argparse arguments."""
+
 diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py
 index dcdf012..b912398 100644
 --- a/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py

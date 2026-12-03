@@ -943,6 +943,8 @@ def get_bridge_distributed_model(
         raise ValueError("Megatron-FSDP does not support --custom-model-provider-path; use the Bridge provider")
     if is_lora_enabled(args):
         raise ValueError("Megatron-FSDP does not support Relax LoRA yet; use ordinary Megatron DDP for LoRA training")
+    if getattr(args, "megatron_fsdp_version", 1) != 1:
+        raise ValueError("Relax supports Megatron-FSDP v1. Use --megatron-fsdp-version 1.")
 
     provider = _configure_bridge_provider(args)
     if not hasattr(provider, "provide_distributed_model"):
