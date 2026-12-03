@@ -16,7 +16,7 @@ class _Model(torch.nn.Linear):
 
 
 @contextmanager
-def _native_checkpoint_runtime(tmp_path, monkeypatch, *, num_layers, hidden_size, options):
+def _native_checkpoint_runtime(tmp_path, monkeypatch, *, num_layers, hidden_size, options, pp_size=1, rank=0):
     pytest.importorskip("megatron.training.state")
     from megatron.core import parallel_state, rerun_state_machine
     from megatron.training import checkpointing as native
@@ -28,12 +28,15 @@ def _native_checkpoint_runtime(tmp_path, monkeypatch, *, num_layers, hidden_size
 
     cli = (
         f"--num-layers {num_layers} --hidden-size {hidden_size} --num-attention-heads 1 "
+        f"--pipeline-model-parallel-size {pp_size} "
         "--seq-length 8 --max-position-embeddings 8 --micro-batch-size 1 --train-iters 100 --lr 1.0 --min-lr 0.0 "
         "--save-interval 5 --no-save-rng --no-load-rng --tokenizer-type NullTokenizer --vocab-size 8"
     )
     monkeypatch.setattr(
         sys, "argv", ["test_resume", *cli.split(), *options.split(), "--load", str(tmp_path), "--save", str(tmp_path)]
     )
+    monkeypatch.setenv("RANK", str(rank))
+    monkeypatch.setenv("WORLD_SIZE", str(pp_size))
     for name in ("_GLOBAL_ARGS", "_GLOBAL_RUN_CONFIG", "_GLOBAL_TRAIN_STATE"):
         monkeypatch.setattr(global_vars, name, None)
     monkeypatch.setattr(rerun_state_machine, "_GLOBAL_RERUN_STATE_MACHINE", None)
@@ -41,10 +44,14 @@ def _native_checkpoint_runtime(tmp_path, monkeypatch, *, num_layers, hidden_size
     # CUDA RNG collection is outside this CPU checkpoint resume contract.
     monkeypatch.setattr(native, "get_rng_state", lambda *args, **kwargs: None)
     dist.init_process_group(
-        "gloo", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1, timeout=timedelta(seconds=20)
+        "gloo",
+        init_method=(tmp_path / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=pp_size,
+        timeout=timedelta(seconds=20),
     )
     try:
-        parallel_state.initialize_model_parallel()
+        parallel_state.initialize_model_parallel(pipeline_model_parallel_size=pp_size)
         monkeypatch.setattr(distributed_utils, "GLOO_GROUP", dist.group.WORLD)
         args = parse_args()
         validate_args(args)
@@ -288,3 +295,122 @@ def test_checkpoint_validates_rank_local_qwen_decoder_before_loading(tmp_path, m
             for value, index in zip((11, expected_last), (1, 3), strict=True):
                 weight = restored.decoder.layers[index].mlp.linear_fc1.weight
                 torch.testing.assert_close(weight, torch.full_like(weight, value))
+
+
+def test_checkpoint_gpt_to_hybrid_finetune_reapplies_runtime_lr_before_optimizer_step(tmp_path, monkeypatch):
+    pytest.importorskip("megatron.training.state")
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+    from megatron.core.optimizer.optimizer import FP32Optimizer, MegatronOptimizer
+    from megatron.core.optimizer.optimizer_config import OptimizerConfig
+    from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+    from megatron.core.ssm.mlp_layer import MLPLayer
+    from megatron.core.transformer.identity_op import IdentityOp
+    from megatron.core.transformer.spec_utils import ModuleSpec
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
+    from megatron.training import checkpointing as native
+
+    def make_config(num_layers):
+        return TransformerConfig(
+            num_layers=num_layers, hidden_size=8, num_attention_heads=1, use_cpu_initialization=True
+        )
+
+    def make_optimizer_and_scheduler(model, *, override):
+        def initialize_adam_state(optimizer, _config):
+            for group in optimizer.param_groups:
+                for param in group["params"]:
+                    if not optimizer.state[param]:
+                        optimizer.state[param] = {
+                            "step": torch.tensor(0.0),
+                            "exp_avg": torch.zeros_like(param),
+                            "exp_avg_sq": torch.zeros_like(param),
+                        }
+
+        group_scale = 0.25
+        max_lr = 1.0
+        main_params, mlp_params = [], []
+        for name, param in model.named_parameters():
+            (mlp_params if ".mlp." in name else main_params).append(param)
+        adamw = torch.optim.AdamW(
+            [
+                {"params": main_params, "lr_mult": 1.0, "max_lr": max_lr, "min_lr": 0.0},
+                {"params": mlp_params, "lr_mult": group_scale, "max_lr": max_lr * group_scale, "min_lr": 0.0},
+            ],
+            lr=max_lr,
+            betas=(0.0, 0.0),
+            eps=0.0,
+            weight_decay=0.0,
+        )
+        config = OptimizerConfig(lr=max_lr, min_lr=0.0, clip_grad=0.0)
+        # FP32Optimizer's only CUDA allocation is its constant loss scale.
+        optimizer = FP32Optimizer.__new__(FP32Optimizer)
+        MegatronOptimizer.__init__(optimizer, adamw, config, initialize_adam_state)
+        optimizer._scale = torch.ones(1)
+        optimizer.is_stub_optimizer = False
+        scheduler = OptimizerParamScheduler(
+            optimizer,
+            init_lr=0.0,
+            max_lr=max_lr,
+            min_lr=0.0,
+            lr_warmup_steps=0 if override else 100,
+            lr_decay_steps=1000,
+            lr_decay_style="linear",
+            start_wd=0.0,
+            end_wd=0.0,
+            wd_incr_steps=1000,
+            wd_incr_style="constant",
+            use_checkpoint_opt_param_scheduler=not override,
+            override_opt_param_scheduler=override,
+        )
+        initialize_adam_state(adamw, config)
+        return optimizer, scheduler
+
+    model_options = dict(vocab_size=8, max_sequence_length=8, position_embedding_type="none", post_process=False)
+    options = "--ckpt-format torch_dist --override-opt-param-scheduler --no-save-tokenizer-assets"
+    with _native_checkpoint_runtime(tmp_path, monkeypatch, num_layers=1, hidden_size=8, options=options) as args:
+        gpt = GPTModel(make_config(1), get_gpt_layer_local_spec(), **model_options)
+        optimizer, scheduler = make_optimizer_and_scheduler(gpt, override=False)
+        gpt_weight = gpt.decoder.layers[0].mlp.linear_fc1.weight
+        for state in optimizer.optimizer.state.values():
+            state["step"].fill_(3)
+        optimizer.optimizer.state[gpt_weight]["exp_avg"].fill_(7)
+        scheduler.step(400)
+        native.save_checkpoint(5, [gpt], optimizer, scheduler, 0)
+
+        attention = get_gpt_layer_local_spec()
+        mlp = ModuleSpec(
+            module=MLPLayer,
+            submodules=TransformerLayerSubmodules(
+                pre_mlp_layernorm=attention.submodules.pre_mlp_layernorm,
+                mlp=attention.submodules.mlp,
+            ),
+        )
+        attention.submodules.pre_mlp_layernorm = IdentityOp
+        attention.submodules.mlp = IdentityOp
+        stack = ModuleSpec(
+            module=HybridStack, submodules=HybridStackSubmodules(attention_layer=attention, mlp_layer=mlp)
+        )
+        hybrid = HybridModel(make_config(2), stack, hybrid_layer_pattern="*-", **model_options)
+        args.finetune = True
+        args.hybrid_layer_pattern = "*-"
+        optimizer, scheduler = make_optimizer_and_scheduler(hybrid, override=True)
+        iteration, _ = native.load_checkpoint([hybrid], optimizer, scheduler, restore_training_state=True)
+        assert iteration == scheduler.num_steps == 0
+
+        main_weight = hybrid.embedding.word_embeddings.weight
+        mlp_weight = hybrid.decoder.layers[1].mlp.linear_fc1.weight
+        moment = optimizer.optimizer.state[mlp_weight]["exp_avg"]
+        torch.testing.assert_close(moment, torch.full_like(moment, 7))
+        torch.testing.assert_close(mlp_weight, gpt_weight)
+        assert [group["lr"] for group in optimizer.param_groups] == pytest.approx((1.0, 0.25))
+
+        # With beta1=beta2=0 and a unit gradient, this AdamW update is exactly -lr.
+        for weight in (main_weight, mlp_weight):
+            weight.grad = torch.ones_like(weight)
+        before_main, before_mlp = main_weight.detach().clone(), mlp_weight.detach().clone()
+        optimizer.step()
+        torch.testing.assert_close(main_weight, before_main - 1.0)
+        torch.testing.assert_close(mlp_weight, before_mlp - 0.25)
