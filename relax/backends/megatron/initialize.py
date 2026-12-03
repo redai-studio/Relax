@@ -114,6 +114,7 @@ def init(args):
         args.te_rng_tracker,
         args.inference_rng_tracker,
     )
+    run_config = None
     if hasattr(global_vars, "set_run_config"):
         from megatron.training.argument_utils import pretrain_cfg_container_from_args
 
@@ -150,7 +151,21 @@ def init(args):
     if args.tp_comm_overlap:
         from megatron.training.initialize import _initialize_tp_communicators
 
-        _initialize_tp_communicators()
+        if run_config is None:
+            _initialize_tp_communicators()
+        else:
+            from megatron.training.argument_utils import core_transformer_config_from_args
+
+            # The VLM decoder includes the image tokens in its padded sequence length.
+            sequence_length = (
+                args.decoder_seq_length if getattr(args, "decoder_tp_comm_overlap", False) else args.seq_length
+            )
+            _initialize_tp_communicators(
+                core_transformer_config_from_args(args),
+                sequence_length=sequence_length,
+                micro_batch_size=run_config.train.micro_batch_size,
+                tp_comm_overlap_cfg=args.tp_comm_overlap_cfg,
+            )
 
     if args.custom_megatron_init_path:
         from relax.utils.misc import load_function
