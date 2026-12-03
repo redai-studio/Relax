@@ -1315,7 +1315,7 @@ def test_resolve_shm_root_requires_existing_directory(tmp_path):
         m._resolve_shm_root(FileRoot())
 
     class C:
-        pass  # 无该属性 → 走 getattr 缺省，回退到 /dev/shm
+        pass  # no such attribute -> getattr fallback to /dev/shm
 
     assert m._resolve_shm_root(C()) == "/dev/shm"
 
