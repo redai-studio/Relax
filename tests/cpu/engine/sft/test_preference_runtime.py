@@ -47,7 +47,6 @@ def _args(**overrides) -> Namespace:
         "seq_length": 2048,
     }
     values.update(overrides)
-    values.setdefault("n_samples_per_prompt", 1)
     values.setdefault("enable_mtp_training", False)
     return Namespace(**values)
 

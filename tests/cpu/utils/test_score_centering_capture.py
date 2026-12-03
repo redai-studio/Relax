@@ -34,10 +34,10 @@ def _args(**overrides):
         lora_adapter_mode=False,
         custom_convert_samples_to_train_data_path=None,
         rollout_external=False,
+        debug_train_only=False,
+        train_backend="megatron",
     )
     values.update(overrides)
-    values.setdefault("debug_train_only", False)
-    values.setdefault("train_backend", "megatron")
     return SimpleNamespace(**values)
 
 

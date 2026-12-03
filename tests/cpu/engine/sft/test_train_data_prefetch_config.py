@@ -35,7 +35,6 @@ def make_args(**overrides):
         multimodal_keys=None,
     )
     values.update(overrides)
-    values.setdefault("n_samples_per_prompt", 1)
     values.setdefault("use_rollout_indexer_replay", False)
     return SimpleNamespace(**values)
 

@@ -98,11 +98,11 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "rollout_skip_special_tokens": False,
         "eval_reward_key": None,
         "sglang_enable_deterministic_inference": False,
+        "advantage_estimator": "grpo",
+        "debug_train_only": False,
+        "train_backend": "megatron",
     }
     args.update(overrides)
-    args.setdefault("advantage_estimator", "grpo")
-    args.setdefault("debug_train_only", False)
-    args.setdefault("train_backend", "megatron")
     return Namespace(**args)
 
 
