@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+import importlib
 import json
 import os
 import random
@@ -16,6 +17,7 @@ import pytest
 from rl_lens import RLTracer, current_stage, iteration_context
 from rl_lens import tracing as sdk_tracing
 
+from relax.utils import rl_advantage_trace as advantage_trace
 from relax.utils import rl_decorators as decorators
 from relax.utils import rl_trace_hooks as hooks
 from relax.utils import rl_tracing as tracing
@@ -1415,43 +1417,226 @@ def test_rank_weight_sync_preserves_publication_and_independent_startup(run, mon
     validate(root)
 
 
-def test_advantage_excludes_pipeline_noop_without_changing_call(run, monkeypatch):
-    from relax.utils import rl_train_trace as train
+def test_advantage_getters_work_without_an_observation_context(monkeypatch):
+    import torch
 
-    args, root = run
-    args.advantage_estimator = "grpo"
-    rank = {"pp": 0}
+    from relax.backends.megatron import cp_utils
+
+    monkeypatch.setenv("RL_LENS_ENABLED", "false")
     mpu = SimpleNamespace(
-        is_pipeline_last_stage=lambda **kw: rank["pp"] == 3,
         get_tensor_model_parallel_rank=lambda: 0,
-        get_context_parallel_rank=lambda: 0,
-        get_data_parallel_rank=lambda **kw: 0,
-        get_pipeline_model_parallel_rank=lambda: rank["pp"],
+        is_pipeline_last_stage=lambda **kwargs: True,
+        get_context_parallel_world_size=lambda: 1,
     )
     monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
-    calls = []
+    monkeypatch.setattr(cp_utils, "mpu", mpu)
+    args = Namespace(qkv_format="thd")
+    data = {
+        "sample_export_ids": [23, 24],
+        "total_lengths": [5, 5],
+        "response_lengths": [3, 3],
+        "loss_masks": [torch.tensor([1.0, 0.0, 2.0]), torch.zeros(3)],
+        "advantages": [torch.tensor([2.0, float("nan"), 6.0]), torch.ones(3)],
+    }
+    expected = [
+        {"export_id": "23", "token_count": 2, "mean": pytest.approx(14 / 3)},
+        {"export_id": "24", "token_count": 0},
+    ]
+    assert advantage_trace._get_cpu_advantage_results(data, data) == expected
+    assert advantage_trace._get_megatron_advantage_results(args, data).result(timeout=3) == expected
 
-    @hooks.trace_advantage
-    def compute(args, data):
-        calls.append(rank["pp"])
-        return "done" if rank["pp"] == 3 else None
+    monkeypatch.setattr(
+        advantage_trace, "_get_advantage_reader", lambda: SimpleNamespace(submit=lambda *args, **kwargs: False)
+    )
+    with pytest.raises(RuntimeError, match="queue is full"):
+        advantage_trace._get_megatron_advantage_results(args, data).result(timeout=3)
+
+
+@pytest.mark.parametrize("full_advantage", [False, True])
+def test_advantage_getter_returns_each_cp_shard_with_padding(monkeypatch, full_advantage):
+    import torch
+
+    from relax.backends.megatron import cp_utils
+
+    cp = {"rank": 0}
+    mpu = SimpleNamespace(
+        get_tensor_model_parallel_rank=lambda: 0,
+        is_pipeline_last_stage=lambda **kwargs: True,
+        get_context_parallel_world_size=lambda: 2,
+        get_context_parallel_rank=lambda: cp["rank"],
+    )
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    monkeypatch.setattr(cp_utils, "mpu", mpu)
+    args = Namespace(qkv_format="thd")
+    full = torch.arange(1.0, 8.0)
+    rows = []
+    for rank in (0, 1):
+        cp["rank"] = rank
+        local = full[:3] if rank == 0 else full[3:]
+        pending = advantage_trace._get_megatron_advantage_results(
+            args,
+            {
+                "sample_indices": [23],
+                "total_lengths": [9],
+                "response_lengths": [7],
+                "padded_total_lengths": [16],
+                "loss_masks": [torch.ones(7)],
+                "advantages": [full if full_advantage else local],
+            },
+        )
+        # The asynchronous reader must not consult live CP state after capture.
+        cp["rank"] = -1
+        rows.extend(pending.result(timeout=3))
+    assert rows == [
+        {"sample_index": "23", "token_count": 3, "mean": 2.0},
+        {"sample_index": "23", "token_count": 4, "mean": 5.5},
+    ]
+
+
+@pytest.fixture
+def megatron_advantage(run, monkeypatch):
+    import torch
+
+    from relax.backends.megatron import cp_utils
+
+    mpu = SimpleNamespace(
+        is_pipeline_last_stage=lambda **kwargs: True,
+        get_tensor_model_parallel_rank=lambda: 0,
+        get_context_parallel_world_size=lambda: 1,
+    )
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    loss = importlib.import_module("relax.backends.megatron.loss")
+    monkeypatch.setattr(loss, "mpu", mpu)
+    monkeypatch.setattr(cp_utils, "mpu", mpu)
+    args, root = run
+    vars(args).update(
+        advantage_estimator="grpo",
+        use_rollout_logprobs=False,
+        qkv_format="thd",
+        kl_coef=0.0,
+        use_opd=False,
+        normalize_advantages=False,
+    )
+    data = {
+        "sample_indices": [23],
+        "total_lengths": [5],
+        "response_lengths": [3],
+        "log_probs": [torch.zeros(3)],
+        "rewards": [2.0],
+        "loss_masks": [torch.ones(3)],
+    }
+    return args, root, loss, data
+
+
+@pytest.mark.parametrize("outcome", ["success", "read_error", "cancelled"])
+def test_megatron_advantage_ends_after_results_without_waiting_for_rpc(megatron_advantage, monkeypatch, outcome):
+    import threading
+    from concurrent.futures import Future
+
+    import torch
+
+    from relax.utils import rl_train_trace as train
+
+    args, root, loss, data = megatron_advantage
+    pending = Future()
+    monkeypatch.setattr(advantage_trace, "_get_megatron_advantage_results", lambda *_args: pending)
 
     @train.training_rpc
     def execute(owner, rollout_id):
-        compute(args, {"rollout_log_probs": [1.0]})
+        assert loss.compute_advantages_and_returns(args, data) is None
 
-    with tracing.stage(args, "rl.actor.train_step", step=0) as dispatch:
-        for i in (0, 3):
-            rank["pp"] = i
-            execute(
-                SimpleNamespace(args=args, role="actor", _rank=i, _world_size=4), 0, trace_headers=dispatch.headers()
-            )
-    workers = spans(root, "rl.actor.train_rank")
-    assert len(workers) == 2
-    (advantage,) = spans(root, "rl.advantage.compute")
-    assert attrs(advantage)["rl.rank.global"] == "3"
-    assert advantage["parentSpanId"] == workers[1]["spanId"]
-    assert calls == [0, 3]
+    with tracing.stages.train_step("actor", step=7) as parent:
+        owner = SimpleNamespace(args=args, role="actor", _rank=0, _world_size=1)
+        execute(owner, 7, trace_headers=parent.headers())
+    assert not pending.done()
+    assert not spans(root, "rl.advantage.compute")
+    torch.testing.assert_close(data["advantages"][0], torch.full((3,), 2.0))
+    rows = [{"sample_index": "23", "token_count": 3, "mean": 2.0}]
+    if outcome == "success":
+        complete = lambda: pending.set_result(rows)
+    elif outcome == "read_error":
+        complete = lambda: pending.set_exception(OSError("snapshot unreadable"))
+    else:
+        complete = pending.cancel
+    reader = threading.Thread(target=complete)
+    reader.start()
+    reader.join(timeout=3)
+    assert not reader.is_alive()
+    (record,) = spans(root, "rl.advantage.compute")
+    (rank,) = spans(root, "rl.actor.train_rank")
+    assert record["parentSpanId"] == rank["spanId"]
+    assert attrs(record)["rl.step.id"] == "7"
+    if outcome == "success":
+        assert artifact(record, "rl.advantage.results") == rows
+    else:
+        assert "rl.advantage.results" not in attrs(record)
+        assert record.get("status", {}).get("code", 0) == 0
+    assert int(record["endTimeUnixNano"]) <= int(rank["endTimeUnixNano"])
+
+
+@pytest.mark.parametrize("mode", ["disabled", "failure", "pipeline_noop", "no_results"])
+def test_megatron_advantage_handles_paths_without_a_result_future(megatron_advantage, monkeypatch, mode):
+
+    args, root, loss, data = megatron_advantage
+    calls = []
+    monkeypatch.setattr(advantage_trace, "_get_megatron_advantage_results", lambda *_args: calls.append(True))
+    if mode == "disabled":
+        monkeypatch.setenv("RL_LENS_ENABLED", "false")
+    elif mode == "pipeline_noop":
+        monkeypatch.setattr(loss.mpu, "is_pipeline_last_stage", lambda **kwargs: False)
+    elif mode == "failure":
+        failure = ValueError("advantage computation failed")
+
+        def fail(*args, **kwargs):
+            raise failure
+
+        monkeypatch.setattr(loss, "_compute_advantages_and_returns", fail)
+        with pytest.raises(ValueError) as caught:
+            loss.compute_advantages_and_returns(args, data)
+        assert caught.value is failure
+        (record,) = spans(root, "rl.advantage.compute")
+        assert record["status"]["code"] == 2
+    if mode != "failure":
+        loss.compute_advantages_and_returns(args, data)
+        records = spans(root, "rl.advantage.compute")
+        if mode == "no_results":
+            assert len(records) == 1
+            assert "rl.advantage.results" not in attrs(records[0])
+        else:
+            assert not records
+    assert calls == ([True] if mode == "no_results" else [])
+
+
+def test_deferred_advantage_results_drain_before_process_exporter_shutdown(run):
+    _, root = run
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import time
+from concurrent.futures import Future
+from relax.utils import rl_advantage_trace as advantage_trace
+from relax.utils.rl_tracing import stages
+
+# The reader may exist before the OTel provider is initialized.
+reader = advantage_trace._get_advantage_reader()
+pending = Future()
+with stages.advantage_compute(end_on_exit=False) as span:
+    span.freeze_end()
+def read():
+    time.sleep(0.05)
+    pending.set_result([{"sample_index": "23", "token_count": 3, "mean": 2.0}])
+reader.submit(read)
+advantage_trace._get_megatron_advantage_results = lambda *args: pending
+advantage_trace.record_megatron_advantage_results(span, None, {})
+""",
+        ],
+        check=True,
+        timeout=15,
+    )
+    (record,) = spans(root, "rl.advantage.compute")
+    assert artifact(record, "rl.advantage.results") == [{"sample_index": "23", "token_count": 3, "mean": 2.0}]
 
 
 def test_async_training_starts_at_train_call_not_rpc_entry(run, monkeypatch):
@@ -1625,8 +1810,60 @@ def test_framework_rollout_owns_multiple_submissions(run, evaluation):
     validate(root)
 
 
+@pytest.mark.parametrize("outcome", ["accepted", "rejected", "invalid_result"])
+def test_custom_advantage_records_final_sample_results(run, outcome):
+    from relax.agentic.pipeline import GroupExport, SampleExport, SessionExport
+    from relax.agentic.pipeline.reward import RewardDomain
+    from relax.utils.types import Sample
+
+    args, root = run
+    args.group_rm = False
+    args.agentic_custom_advantage_path = None
+    value = Sample(
+        index=7,
+        response_length=4,
+        loss_mask=[1, 0, 1, 1],
+        custom_advantage=[(0, 2), (2, 4)],
+        sample_export_id=23,
+    )
+    group = GroupExport("g", (SessionExport((SampleExport("answer", value),)),))
+
+    async def custom_advantage(payload):
+        if outcome == "rejected":
+            return None
+        if outcome == "invalid_result":
+            return [{"other": 1.0}]
+        return [{"answer": [1.0, 3.0]}]
+
+    reward = RewardDomain(args, "train", None)
+    reward.custom_advantage_func = custom_advantage
+    args.agentic_custom_advantage_path = "custom.module.advantage"
+    with rollout_scope(args, 4):
+        if outcome == "invalid_result":
+            with pytest.raises(KeyError, match="answer"):
+                asyncio.run(reward.apply_custom_advantage(group))
+        else:
+            assert asyncio.run(reward.apply_custom_advantage(group)) is (outcome == "accepted")
+    (record,) = spans(root, "rl.advantage.compute")
+    assert attrs(record)["rl.step.id"] == "4"
+    assert attrs(record)["rl.advantage.estimator"] == args.agentic_custom_advantage_path
+    assert attrs(record)["rl.purpose"] == "training"
+    if outcome == "invalid_result":
+        assert record["status"]["code"] == 2
+        assert "rl.advantage.results" not in attrs(record)
+    elif outcome == "rejected":
+        assert artifact(record, "rl.advantage.results") == [{"export_id": "23", "sample_index": 7, "keep": False}]
+    else:
+        assert value.custom_advantage == [1.0, 1.0, 3.0, 3.0]
+        assert artifact(record, "rl.advantage.results") == [
+            {"export_id": "23", "sample_index": 7, "keep": True, "token_count": 3, "mean": pytest.approx(7 / 3)}
+        ]
+
+
 @pytest.mark.parametrize("agentic", [False, True], ids=["ordinary", "agentic-resume"])
 def test_rollout_operations_keep_their_task_call_context(run, agentic):
+    from relax.agentic.pipeline import GroupExport, SampleExport, SessionExport
+    from relax.agentic.pipeline.reward import RewardDomain
     from relax.engine.filters.base_types import call_dynamic_filter
     from relax.engine.rollout.base_types import call_rollout_fn
     from scripts.tools.validate_rl_traces import validate
@@ -1636,14 +1873,14 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
     value = sample()
     value.response_length, value.custom_advantage, value.loss_mask = 1, 1.0, [1]
     owner = SimpleNamespace(args=args, custom_advantage_func=sum, topk_worker=None)
-    group = SimpleNamespace(samples=[value])
+    group = GroupExport("g", (SessionExport((SampleExport("answer", value),)),))
+    args.group_rm = False
+    args.agentic_custom_advantage_path = None
+    reward = RewardDomain(args, "train", None)
+    reward.custom_advantage_func = lambda payload: [{"answer": 1.0}]
 
     @decorators.trace_filter_function
     def accept(args, values):
-        return True
-
-    @hooks.trace_custom_advantage
-    async def advantage(owner, group):
         return True
 
     async def prefill(owner, sample):
@@ -1670,7 +1907,7 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
             await teacher(owner, value)
             assert call_dynamic_filter(accept, args, [value]).keep
             if agentic:
-                assert await advantage(owner, group)
+                assert await reward.apply_custom_advantage(group)
             assert await hooks.trace_opd_forward("actor")(prefill)(owner, value)
             if agentic:
                 assert await agentic_put(args=args, batch_samples=[[value]], partition_id=0) == "ack"
@@ -1706,7 +1943,10 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
         assert attrs(record)["rl.step.id"] == step
         if name not in ("rl.data.filter", "rl.data.transfer"):
             assert attrs(record)["rl.execution.side"] == "rollout"
+        if name in ("rl.actor.forward", "rl.teacher.forward"):
             assert attrs(record)["rl.batch.id"] != attrs(roots[step])["rl.batch.id"]
+        elif name == "rl.advantage.compute":
+            assert "rl.batch.id" not in attrs(record)
         if name == "rl.data.transfer":
             assert attrs(record)["rl.transfer.target.step_id"] == "0"
             assert "rl.execution.side" not in attrs(record)

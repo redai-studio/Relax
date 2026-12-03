@@ -316,28 +316,6 @@ def trace_forward(function: Callable) -> Callable:
     return call
 
 
-def trace_advantage(function: Callable) -> Callable:
-    @wraps(function)
-    def call(args: Any, rollout_data: Any, **kwargs: Any) -> Any:
-        from megatron.core import mpu
-
-        from relax.utils.rl_tracing import iteration_attributes
-        from relax.utils.rl_train_trace import window
-
-        iteration = iteration_attributes().get("rl.step.id")
-        # Match compute_advantages_and_returns: other PP stages return without
-        # computing, even when their input contains rollout_log_probs.
-        if not mpu.is_pipeline_last_stage() or all(
-            rollout_data.get(key) is None for key in ("log_probs", "rollout_log_probs", "values")
-        ):
-            return function(args, rollout_data, **kwargs)
-        with window(args, "advantage", iteration, estimator=args.advantage_estimator):
-            result = function(args, rollout_data, **kwargs)
-            return result
-
-    return call
-
-
 def trace_train(function: Callable) -> Callable:
     @wraps(function)
     def call(
@@ -364,42 +342,6 @@ def optimizer_result(rollout_id: int, step_id: int, successful: bool, reason: st
     from relax.utils.rl_train_trace import optimizer_result as record
 
     record(successful, reason)
-
-
-@best_effort
-def _record_custom_advantage(observation: Any, group: Any, accepted: bool) -> None:
-    rows = []
-    if accepted:
-        for sample in group.samples:
-            value = sample.custom_advantage
-            values = value if isinstance(value, list) else [value] * sample.response_length
-            mask = sample.loss_mask if sample.loss_mask is not None else [1] * sample.response_length
-            count = sum(bool(m) for m in mask)
-            row = {"export_id": export_id(sample), "token_count": count}
-            if count:
-                row["mean"] = sum(float(v) * m for v, m in zip(values, mask, strict=True) if m) / sum(mask)
-            rows.append(row)
-    observation.set("rl.batch.id", uuid.uuid4().hex)
-    observation.set("rl.batch.size", len(rows))
-    observation.data("rl.advantage.results", rows)
-
-
-def trace_custom_advantage(function: Callable) -> Callable:
-    @wraps(function)
-    async def call(owner: Any, group: Any) -> Any:
-        if not enabled(owner.args):
-            return await function(owner, group)
-        with stages.advantage_compute(
-            **_rollout_stage_options(
-                {"rl.advantage.estimator": callable_name(owner.custom_advantage_func), "rl.execution.side": "rollout"}
-            ),
-        ) as observation:
-            result = await function(owner, group)
-            observation.freeze_end()
-            _record_custom_advantage(observation, group, result)
-            return result
-
-    return call
 
 
 def trace_opd_forward(role: str) -> Callable:
@@ -437,30 +379,3 @@ def trace_opd_forward(role: str) -> Callable:
         return call
 
     return decorate
-
-
-@best_effort
-def record_cpu_advantage(observation: Any, data: Any, result: Any) -> None:
-    """Observe the standalone CPU advantage service without device
-    transfers."""
-    import math
-
-    import torch
-
-    rows = []
-    identity_key = "export_id" if "sample_export_ids" in data else "sample_index"
-    identities = data["sample_export_ids"] if identity_key == "export_id" else data["sample_indices"]
-    for identity, advantage, mask in zip(identities, result["advantages"], data["loss_masks"], strict=True):
-        tensors = [value for value in (identity, advantage, mask) if isinstance(value, torch.Tensor)]
-        if any(value.device.type != "cpu" for value in tensors):
-            raise ValueError("Standalone advantage observation requires CPU tensors")
-        count = int((mask != 0).sum())
-        row = {identity_key: str(int(identity)), "token_count": count}
-        if count:
-            mean = float((torch.where(mask != 0, advantage, 0.0) * mask).sum() / mask.sum())
-            if math.isfinite(mean):
-                row["mean"] = mean
-        rows.append(row)
-    observation.set("rl.batch.id", uuid.uuid4().hex)
-    observation.set("rl.batch.size", len(rows))
-    observation.data("rl.advantage.results", rows)

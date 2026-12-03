@@ -16,8 +16,8 @@ from relax.utils.opd.opd_utils import (
     apply_opd_to_advantages,
     consume_opd_advantage_data,
 )
+from relax.utils.rl_advantage_trace import record_cpu_advantage_results
 from relax.utils.rl_service_trace import trace_replica_init
-from relax.utils.rl_trace_hooks import record_cpu_advantage
 from relax.utils.rl_tracing import enabled, stages
 from relax.utils.tq.lifecycle import attach_tq_client
 from relax.utils.training.ppo_utils import compute_approx_kl
@@ -113,19 +113,11 @@ class Advantages(Base):
                     self._logger.info(
                         f"Successfully got rollout_id: {step} data from transfer queue for compute advantages and returns."
                     )
-                    with stages.advantage_compute(
-                        role="advantages_service",
-                        group="advantages",
-                        step=step,
-                        attributes={
-                            "rl.advantage.estimator": self.config.advantage_estimator,
-                            "rl.execution.side": "training",
-                        },
-                    ) as observation:
+                    with stages.advantage_compute(step=step, estimator=self.config.advantage_estimator) as span:
                         advantages_and_returns = self.compute_advantages_and_returns(rollout_data)
-                        observation.freeze_end()
-                        if enabled(self.config) and advantages_and_returns is not None:
-                            record_cpu_advantage(observation, rollout_data, advantages_and_returns)
+                        span.freeze_end()
+                        if enabled() and advantages_and_returns is not None:
+                            record_cpu_advantage_results(span, rollout_data, advantages_and_returns)
                     advantages_and_returns = TensorDict(advantages_and_returns, batch_size=[len(batch_meta.samples)])
                     # Actor can delete the partition as soon as the final advantages become readable.
                     partition_drained = getattr(self.config, "fully_async", False) and run_(
