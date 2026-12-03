@@ -117,6 +117,7 @@ def test_checkpoint_pending_copy_fences_training_optimizer_update(monkeypatch, c
         decoder_seq_length=None,
         ci_test=False,
         check_for_nan_in_loss_and_grad=True,
+        use_rollout_indexer_replay=False,
     )
     scheduler_steps = []
     optimizer = Optimizer()
