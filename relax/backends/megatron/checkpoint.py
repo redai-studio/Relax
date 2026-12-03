@@ -12,7 +12,6 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
-from megatron.training import global_vars
 
 # TODO: may need to copy those 2 functions and do refactoring.
 from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
@@ -648,6 +647,47 @@ def _infer_unmarked_qwen_hybrid_pattern(common: dict, directory: Path, runtime_p
     return None
 
 
+def _validate_rank_local_qwen_hybrid_state(state_dict: dict, model, runtime_pattern: str | None) -> None:
+    """Validate the rank-local decoder layout before loading weights."""
+    if runtime_pattern is None:
+        return
+    main_pattern = runtime_pattern.partition("/")[0].replace("|", "")
+    if "G" not in main_pattern or not re.fullmatch(r"(?:[G*][-E])+", main_pattern):
+        return
+
+    saved_args = state_dict.get("args")
+    saved_pattern = _metadata_value(saved_args, "hybrid_layer_pattern") or _metadata_value(
+        saved_args, "hybrid_override_pattern"
+    )
+    guidance = "Export Hugging Face weights with the original runtime or use a checkpoint converted to this layout."
+    if saved_pattern and saved_pattern.partition("/")[0].replace("|", "") != main_pattern:
+        raise RuntimeError(f"Rank-local torch checkpoint uses a different Qwen decoder layout. {guidance}")
+
+    # These role prefixes describe the physical layer slots independently of
+    # TE extra state and adapter parameter names. Old GPT blocks contain both
+    # roles at one position, whereas each Hybrid position has only one.
+    role_pattern = re.compile(r"^((?:module\.)*(?:language_model\.)?decoder\.layers\.\d+\.(?:mlp|self_attention))\.")
+
+    def layer_roles(model_state: dict) -> set[str]:
+        return {
+            match[1]
+            for key, value in model_state.items()
+            if torch.is_tensor(value) and not key.endswith("._extra_state") and (match := role_pattern.match(key))
+        }
+
+    for index, chunk in enumerate(model):
+        model_key = "model" if len(model) == 1 else f"model{index}"
+        expected = layer_roles(chunk.state_dict())
+        actual = layer_roles(state_dict.get(model_key, {}))
+        unexpected = actual - expected
+        missing = expected - actual
+        if unexpected or (missing and not saved_pattern):
+            raise RuntimeError(
+                f"Rank-local torch checkpoint has incompatible Qwen decoder layer roles in {model_key} "
+                f"(unexpected={sorted(unexpected)[:4]}, missing={sorted(missing)[:4]}). {guidance}"
+            )
+
+
 def save_checkpoint(*args, lora_only: bool = False, **kwargs):
     """Save either the regular full DCP or a resumable LoRA-only DCP."""
     model = args[1] if len(args) > 1 else kwargs["model"]
@@ -663,15 +703,11 @@ def save_checkpoint(*args, lora_only: bool = False, **kwargs):
                 check_base(directory, record=True)
 
         _collective_checkpoint_probe(record_base)
-    # Older Core images may not have HybridModel or the layout-aware loader.
+    # ROCm Core 4a4de8657 lacks the layout-aware loader. Retire the save/load
+    # probes when all supported builds expose HybridModel and checkpoint_hybrid_pattern.
     if "checkpoint_hybrid_pattern" in inspect.signature(_load_checkpoint_megatron).parameters:
         if (pattern := _checkpoint_hybrid_pattern(model)) is not None:
             get_args().hybrid_layer_pattern = pattern
-    scheduler = args[3] if len(args) > 3 else kwargs.get("opt_param_scheduler")
-    get_train_state = getattr(global_vars, "get_train_state", None)
-    if scheduler is not None and get_train_state is not None and (train_state := get_train_state()) is not None:
-        # Scheduler units are successful logical samples, independent of checkpoint iteration.
-        train_state.consumed_train_samples = scheduler.num_steps
     if not lora_only:
         return _save_checkpoint_megatron(*args, **kwargs)
 
@@ -774,6 +810,15 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
         )
         if runtime_pattern is not None:
             args.hybrid_layer_pattern = runtime_pattern
+        if "validate_rank_local_model_state" in native_parameters:
+
+            def validate_rank_local_model_state(state_dict):
+                # Every checkpoint rank agrees before any rank writes model tensors.
+                _collective_checkpoint_probe(
+                    lambda: _validate_rank_local_qwen_hybrid_state(state_dict, ddp_model, runtime_pattern)
+                )
+
+            resume_kwargs["validate_rank_local_model_state"] = validate_rank_local_model_state
 
         _alias_renamed_transfer_queue_enum()
         if (
