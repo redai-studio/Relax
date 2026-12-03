@@ -614,6 +614,20 @@ def test_pd_recovery_waits_for_health_and_reuses_effective_bootstrap(monkeypatch
     assert not engine._router_registration_pending
 
 
+def test_pd_readiness_rejects_invalid_spec_before_polling(monkeypatch, sglang_engine_module):
+    from unittest.mock import Mock
+
+    engine = _pd_engine(sglang_engine_module)
+    engine._router_dp_size = 2
+    get = Mock(return_value=_Response(200, {"workers": []}))
+    monkeypatch.setattr(sglang_engine_module.requests, "get", get)
+    monkeypatch.setattr(sglang_engine_module, "time", _Clock())
+
+    with pytest.raises(ValueError, match="dp_size=1"):
+        engine._wait_for_registered_worker(timeout=1)
+    get.assert_not_called()
+
+
 def test_pd_recovery_retries_readiness_without_duplicate_post(monkeypatch, sglang_engine_module):
     from unittest.mock import Mock
 
@@ -801,7 +815,7 @@ def test_pd_id_cleanup_rejects_url_shared_with_another_generation(monkeypatch, s
     assert requests.deletes == []
 
 
-@pytest.mark.parametrize("registration", ["accepted", "rejected", "lost", "foreign"])
+@pytest.mark.parametrize("registration", ["accepted", "rejected", "lost", "foreign", "unconfirmed"])
 def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch, sglang_engine_module, registration):
     from unittest.mock import Mock
 
@@ -826,14 +840,19 @@ def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch,
         "rejected": Mock(return_value=_Response(400)),
         "lost": Mock(side_effect=ReadTimeout("accepted but response lost")),
         "foreign": Mock(return_value=_Response(409)),
+        "unconfirmed": Mock(return_value=_Response(504)),
     }[registration]
     workers = {
         "accepted": [[], [worker], []],
         "rejected": [[]],
         "lost": [[], [worker], []],
         "foreign": [[{**worker, "metadata": {"relax_actor_id": "other-actor"}}]],
+        "unconfirmed": [],
     }[registration]
-    get = Mock(side_effect=[_Response(200, {"workers": rows}) for rows in workers])
+    get = Mock(
+        side_effect=[_Response(200, {"workers": rows}) for rows in workers] if workers else None,
+        return_value=_Response(200, {"workers": []}),
+    )
     delete = Mock(return_value=_Response(202))
     monkeypatch.setattr(sglang_engine_module.requests, "post", post)
     monkeypatch.setattr(sglang_engine_module.requests, "get", get)
@@ -846,10 +865,16 @@ def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch,
         assert engine.unregister_from_router(wait_for_removal=True)
         delete.assert_called_once()
         assert delete.call_args.args[0].endswith("/workers/elastic-worker")
+    elif registration == "unconfirmed":
+        assert not engine.unregister_from_router(wait_for_removal=True, timeout=1, allow_already_absent=True)
+        assert engine._router_registration_pending
+        get.assert_called()
+        delete.assert_not_called()
     else:
         assert engine.unregister_from_router(wait_for_removal=True, allow_already_absent=True)
         engine.shutdown()
         if registration in ("rejected", "foreign"):
+            get.assert_not_called()
             delete.assert_not_called()
         else:
             assert delete.call_args.args[0].endswith("/workers/elastic-worker")

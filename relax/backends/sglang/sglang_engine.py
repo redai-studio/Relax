@@ -1272,6 +1272,8 @@ class SGLangEngine(RayActor):
         if url is None:
             return
         pd = self.worker_type in ("prefill", "decode")
+        if pd:
+            self.get_pd_router_worker_spec()
         last_error = None
         while time.monotonic() < deadline:
             try:
@@ -1286,11 +1288,11 @@ class SGLangEngine(RayActor):
                     if worker.get("url", "").rstrip("/") == url.rstrip("/")
                 ]
                 if len(matches) > 1:
-                    raise ValueError("Duplicate worker URL in router registry")
+                    raise ValueError(f"Duplicate {'PD ' if pd else ''}worker URL in router registry")
                 if len(matches) == 1 and (not healthy or matches[0].get("is_healthy") is True):
                     registered_id = self._router_worker_id
                     if registered_id is not None and matches[0].get("id") != registered_id:
-                        raise ValueError("Router worker registration ID changed before readiness")
+                        raise ValueError(f"{'PD' if pd else 'Router'} worker registration ID changed before readiness")
                     if pd:
                         self.bind_registered_pd_worker(self.router_ip, self.router_port, matches[0])
                     else:
@@ -1305,6 +1307,8 @@ class SGLangEngine(RayActor):
             except requests.RequestException as error:
                 last_error = type(error).__name__
             time.sleep(0.25)
+        if pd:
+            raise TimeoutError(f"PD worker did not become ready in the router: {last_error}")
         raise TimeoutError(f"Worker registration was not confirmed by the router: {last_error}")
 
     def get_pid_and_node_id(self) -> dict:
@@ -1481,6 +1485,9 @@ class SGLangEngine(RayActor):
                     f"http://{self.router_ip}:{self.router_port}/workers/{quote(self._router_worker_id, safe='')}",
                     timeout=timeout,
                 )
+            elif allow_already_absent:
+                # No confirmed worker ID or unresolved registration remains.
+                return True
             else:
                 workers_response = requests.get(
                     f"http://{self.router_ip}:{self.router_port}/workers",
@@ -1488,13 +1495,6 @@ class SGLangEngine(RayActor):
                 )
                 workers_response.raise_for_status()
                 all_workers = workers_response.json().get("workers", [])
-                if allow_already_absent:
-                    actor_id = ray.get_runtime_context().get_actor_id()
-                    all_workers = [
-                        worker
-                        for worker in all_workers
-                        if isinstance(worker, dict) and worker.get("metadata", {}).get("relax_actor_id") == actor_id
-                    ]
                 exact_worker = None
                 dp_worker_found = False
                 for worker in all_workers:
@@ -1502,8 +1502,6 @@ class SGLangEngine(RayActor):
                         continue
                     listed_worker_url = worker.get("url")
                     if listed_worker_url == worker_url:
-                        if allow_already_absent and exact_worker is not None:
-                            return False
                         exact_worker = worker
                     elif (
                         isinstance(listed_worker_url, str) and router_worker_base_url(listed_worker_url) == worker_url
@@ -1516,8 +1514,6 @@ class SGLangEngine(RayActor):
                     )
                     return False
                 if exact_worker is None:
-                    if allow_already_absent:
-                        return True
                     logger.warning(f"Worker {worker_url} not found in router during unregister.")
                     return False
 

@@ -14,6 +14,14 @@ pytest.importorskip("sglang.srt.utils", reason="Weight sync tests require SGLang
 from relax.backends.megatron.weight_update import update_weight_from_tensor as sync  # noqa: E402
 from relax.backends.megatron.weight_update.expert_layout import DirectExpertLayout  # noqa: E402
 from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import HfWeightIteratorBridge  # noqa: E402
+from relax.utils.env import validate_env  # noqa: E402
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "0", "-1"])
+def test_colocate_nccl_timeout_rejects_invalid_values_at_startup(value):
+    variable = "RELAX_COLOCATE_NCCL_TIMEOUT_SECS"
+    with pytest.raises(ValueError, match=variable):
+        validate_env({variable: value})
 
 
 def receiver(backend="triton", **overrides):
