@@ -3134,8 +3134,9 @@ class MegatronTrainRayActor(TrainRayActor):
         # Partial rollout placement can already have teachers onloaded when
         # the first sync starts. Keep the initial Actor source on CPU there.
         full_rollout = fallback_reason is None and self.args.resource["actor"][1] == self.args.resource["rollout"][1]
+        supports_initial_export = not quantization_config or quantization_config.get("quant_method") == "fp8"
         ready = torch.tensor(
-            [int(full_rollout and self._per_step_rollout and not quantization_config)],
+            [int(full_rollout and self._per_step_rollout and supports_initial_export)],
             dtype=torch.int32,
             device="cpu",
         )
@@ -3144,7 +3145,8 @@ class MegatronTrainRayActor(TrainRayActor):
 
             def prepare_weights():
                 weights = self._live_weights_for_sync()
-                self._train_state_offloader.release_initial_gradients(weights)
+                if not quantization_config:
+                    self._train_state_offloader.release_initial_gradients(weights)
                 return weights
 
             weights = run_with_distributed_error_check(prepare_weights, group)
