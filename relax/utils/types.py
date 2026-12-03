@@ -22,6 +22,10 @@ _SPEC_TOKEN_COUNT_KEYS = (
 _SPEC_FIELDS = ("spec_accept_token_num", "spec_draft_token_num", "spec_verify_ct", "completion_token_num")
 
 
+class _SpecCoverage(Enum):
+    EMPTY = "empty"
+
+
 def get_spec_counts(meta_info: dict[str, Any]) -> dict[str, int | None]:
     """Read counters without confusing missing observations with zero."""
     accept_key, draft_key = _SPEC_TOKEN_COUNT_KEYS[0]
@@ -133,16 +137,20 @@ class Sample:
         spec_draft_token_num: int = 0
         spec_verify_ct: int = 0
         completion_token_num: int = 0
-        missing_fields: list[str] | None = None
-        # TODO: Simplify legacy coverage tracking.
-        _legacy: bool = field(default=False, init=False, repr=False)
+        # None means a legacy dump with unknown coverage. EMPTY has no attempts yet.
+        missing_fields: list[str] | _SpecCoverage | None = _SpecCoverage.EMPTY
+
+        def _missing_counter_names(self) -> list[str] | tuple[str, ...]:
+            if self.missing_fields is None:
+                return _SPEC_FIELDS
+            if self.missing_fields is _SpecCoverage.EMPTY:
+                return ()
+            return self.missing_fields
 
         def add(self, meta_info: dict) -> None:
             """Accumulate one backend attempt, retaining incomplete fields."""
             counts = get_spec_counts(meta_info)
-            missing = set(self.missing_fields or ())
-            if self._legacy:
-                missing.update(_SPEC_FIELDS)
+            missing = set(self._missing_counter_names())
             for key, value in counts.items():
                 if value is None:
                     missing.add(key)
@@ -153,10 +161,9 @@ class Sample:
         def merge(self, other: Sample.SpecInfo) -> None:
             """Merge accumulated counts without promoting partial sums to
             observations."""
-            missing = set(self.missing_fields or ())
-            if self._legacy:
-                missing.update(_SPEC_FIELDS)
-            missing.update(_SPEC_FIELDS if other.missing_fields is None else other.missing_fields)
+            if other.missing_fields is _SpecCoverage.EMPTY:
+                return
+            missing = set(self._missing_counter_names()).union(other._missing_counter_names())
             for key in _SPEC_FIELDS:
                 setattr(self, key, getattr(self, key) + getattr(other, key))
             self.missing_fields = sorted(missing)
@@ -164,15 +171,15 @@ class Sample:
         def observed_counts(self) -> dict[str, int | None]:
             """Return complete counters; None denotes unknown or partial
             values."""
-            missing = _SPEC_FIELDS if self.missing_fields is None else self.missing_fields
+            missing = self.missing_fields if isinstance(self.missing_fields, list) else _SPEC_FIELDS
             return {key: None if key in missing else getattr(self, key) for key in _SPEC_FIELDS}
 
         def to_dict(self) -> dict[str, Any]:
             data = {key: getattr(self, key) for key in _SPEC_FIELDS}
-            if self.missing_fields is not None:
-                data["missing_fields"] = list(self.missing_fields)
-            elif not self._legacy:
+            if self.missing_fields is _SpecCoverage.EMPTY:
                 data["missing_fields"] = None
+            elif self.missing_fields is not None:
+                data["missing_fields"] = list(self.missing_fields)
             return data
 
         @staticmethod
@@ -185,8 +192,10 @@ class Sample:
                     setattr(info, key, value)
                 elif missing is not None:
                     missing = [*missing, key]
-            info.missing_fields = sorted(set(missing)) if missing is not None else None
-            info._legacy = "missing_fields" not in data
+            if "missing_fields" not in data:
+                info.missing_fields = None
+            elif missing is not None:
+                info.missing_fields = sorted(set(missing))
             return info
 
     spec_info: SpecInfo = field(default_factory=SpecInfo)

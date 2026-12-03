@@ -60,6 +60,9 @@ def test_weighted_ratios_and_round_trip():
 
 def test_empty_sample_round_trip_can_accumulate_spec_counts():
     sample = Sample.from_dict(json.loads(json.dumps(Sample().to_dict())))
+    before = compute_spec_metrics(ARGS, [sample])
+    assert before["spec/legacy_sample_count"] == 0
+    assert before["spec/acceptance_observed_count"] == before["spec/length_observed_count"] == 0
     sample.spec_info.add(
         {"spec_num_correct_drafts": 1, "spec_num_proposed_drafts": 2, "spec_verify_ct": 1, "completion_tokens": 2}
     )
