@@ -272,8 +272,6 @@ def _chunked_mtp_enabled() -> bool:
         return False
     if args is None:
         return False
-    # MCore's patched process_mtp_loss calls this from the native Megatron entry too,
-    # where args comes from Megatron's own parser and has no Relax fields.
     return bool(getattr(args, "enable_mtp_training", False)) and bool(getattr(args, "sft_chunked_logits", False))
 
 
