@@ -311,6 +311,7 @@ export default withMermaid({
               text: 'Best Practices',
               items: [
                 { text: 'Performance Tuning', link: '/en/guide/performance-tuning' },
+                { text: 'FLOPs-aware Scheduling', link: '/en/guide/flops-aware-scheduling' },
                 { text: 'Qwen3.8 QSA Backends', link: '/en/guide/qwen38-qsa' },
                 { text: 'Compiler Cache Reuse', link: '/en/guide/compiler-cache' },
                 { text: 'Asynchronous Checkpoint Saving', link: '/en/guide/async-checkpoint' },
@@ -449,6 +450,7 @@ export default withMermaid({
               text: '最佳实践',
               items: [
                 { text: '性能调优', link: '/zh/guide/performance-tuning' },
+                { text: 'FLOPs 感知调度', link: '/zh/guide/flops-aware-scheduling' },
                 { text: 'Qwen3.8 QSA 后端', link: '/zh/guide/qwen38-qsa' },
                 { text: '编译缓存复用', link: '/zh/guide/compiler-cache' },
                 { text: '异步 Checkpoint 保存', link: '/zh/guide/async-checkpoint' },
