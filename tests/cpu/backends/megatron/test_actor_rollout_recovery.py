@@ -86,7 +86,7 @@ def test_baseline_snapshot_connects_with_legacy_ipc_arguments(monkeypatch, after
         use_fault_tolerance=False,
     )
     actor._colocate_elastic = True
-    actor._colocate_receivers = ("old-receivers", "retired-group") if after_scale_in else None
+    actor._colocate_group_name = "retired-group" if after_scale_in else None
     baseline, lock = Mock(), object()
     actor._acquire_colocate_full = Mock(
         return_value={
@@ -114,7 +114,7 @@ def test_baseline_snapshot_connects_with_legacy_ipc_arguments(monkeypatch, after
     actor.weight_updater.connect_rollout_engines.assert_called_once_with(
         [baseline], lock, engine_gpu_counts=[2], engine_gpu_offsets=[0]
     )
-    assert actor._colocate_receivers is None
+    assert actor._colocate_group_name is None
 
 
 @pytest.mark.parametrize("failing_operation", ["connect_rollout_engines", "update_weights", "backup"])
@@ -129,8 +129,8 @@ def test_mixed_full_failure_is_reported_only_before_release(monkeypatch, failing
         ci_test=False,
     )
     actor._colocate_elastic = True
-    actor._colocate_receivers = None
-    actor._train_state_offloader = SimpleNamespace(disable_during_update=nullcontext)
+    actor._colocate_group_name = None
+    actor._train_state_offloader = SimpleNamespace(disable_during_update=nullcontext, uses_tms=False)
     actor._acquire_colocate_full = Mock(
         return_value={
             "receivers": [(Mock(), 2, 0), (Mock(), 2, 0)],

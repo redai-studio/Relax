@@ -381,7 +381,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and isinstance(getattr(self, "weight_updater", None), UpdateWeightFromTensor)
             and ray.get(rollout_manager.supports_colocate_scale_out.remote())
         )
-        self._colocate_receivers = None
+        self._colocate_group_name: str | None = None
         config = ray.get(rollout_manager.get_lora_training_config.remote())
         self._managed_lora_publication = config is not None
         if config is not None:
@@ -3143,8 +3143,8 @@ class MegatronTrainRayActor(TrainRayActor):
             from .weight_update.utils import run_rank0_rpc_calls, run_with_distributed_error_check
 
             weights, backup_done = retained_source
-        elastic_full = snapshot is not None and snapshot["group_name"] is not None
-        receivers = None
+        group_name = snapshot["group_name"] if snapshot is not None else None
+        elastic_full = group_name is not None
         connect_kwargs = {}
         if snapshot is not None:
             rollout_engines = [engine for engine, _, _ in snapshot["receivers"]]
@@ -3154,13 +3154,9 @@ class MegatronTrainRayActor(TrainRayActor):
             if elastic_full:
                 connect_kwargs = {
                     "shared_engine_count": snapshot["shared_count"],
-                    "remote_group_name": snapshot["group_name"],
+                    "remote_group_name": group_name,
                 }
-                receivers = (
-                    tuple((engine._actor_id.hex(), count, offset) for engine, count, offset in snapshot["receivers"]),
-                    snapshot["group_name"],
-                )
-            num_new_engines = int(receivers != self._colocate_receivers or snapshot["num_new_engines"] > 0)
+            num_new_engines = snapshot["num_new_engines"]
         else:
             rollout_engines, rollout_engine_lock, num_new_engines, engine_gpu_counts, engine_gpu_offsets = ray.get(
                 self.rollout_manager.get_rollout_engines_and_lock.remote()
@@ -3179,7 +3175,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 process_groups=getattr(self.weight_updater, "process_groups_for_update", None),
             )
 
-        if num_new_engines > 0 or reconnect_rollout_engines:
+        group_changed = snapshot is not None and group_name != self._colocate_group_name
+        if num_new_engines > 0 or reconnect_rollout_engines or group_changed:
             self.weight_updater.connect_rollout_engines(
                 rollout_engines,
                 rollout_engine_lock,
@@ -3189,7 +3186,7 @@ class MegatronTrainRayActor(TrainRayActor):
             )
             dist.barrier(group=get_gloo_group())
             if snapshot is not None:
-                self._colocate_receivers = receivers
+                self._colocate_group_name = group_name
             if elastic_full:
                 if snapshot["num_new_engines"] > 0:
                     run_on_training_rank_zero(
