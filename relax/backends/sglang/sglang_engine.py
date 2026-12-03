@@ -1171,7 +1171,17 @@ class SGLangEngine(RayActor):
         root = psutil.Process(process.pid)
         processes = [root, *root.children(recursive=True)]
         self.shutdown()
-        _, alive = psutil.wait_procs(processes, timeout=timeout)
+
+        def still_running(child: psutil.Process) -> bool:
+            try:
+                return child.is_running() and child.status() != psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                return False
+
+        # Orphaned zombies cannot execute or retain GPU resources, but only
+        # their new parent can reap them. Do not wait for that unrelated parent.
+        _, alive = psutil.wait_procs([child for child in processes if still_running(child)], timeout=timeout)
+        alive = [child for child in alive if still_running(child)]
         if alive:
             raise RuntimeError(f"SGLang server processes did not exit: {[child.pid for child in alive]}")
 
