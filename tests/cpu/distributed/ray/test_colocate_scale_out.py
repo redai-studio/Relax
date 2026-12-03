@@ -638,11 +638,12 @@ def test_incompatible_engine_override_is_rejected_before_scale_request(pool, ove
     assert manager.list_all_scale_out_requests() == []
 
 
-def test_colocate_fault_tolerance_rejects_scale_out_before_creating_request(pool):
+@pytest.mark.parametrize("option", ["use_fault_tolerance", "use_direct_gpu_weight_sync"])
+def test_incompatible_training_option_rejects_scale_out_before_creating_request(pool, option):
     manager, _, _ = pool
-    manager.args.use_fault_tolerance = True
+    setattr(manager.args, option, True)
 
-    with pytest.raises(ValueError, match="--use-fault-tolerance"):
+    with pytest.raises(ValueError, match="--" + option.replace("_", "-")):
         manager.create_scale_out_request(num_replicas=2)
 
     assert manager.list_all_scale_out_requests() == []

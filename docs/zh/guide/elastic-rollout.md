@@ -23,7 +23,7 @@
 全异步和 Hybrid 模式的 Rollout 使用独立 GPU。训练和权重同步配置见 [全异步训练流水线](./fully-async-training.md) 和 [Hybrid 训练](./hybrid-training.md)。
 :::
 
-同步 colocate 扩容需要训练 Actor、`ray_native` 模式和由 Relax 管理的 Router。Rollout 池须由同构 regular SGLang engine 组成，PP 和 DP 均为 1，GPU 放置由 Ray placement group 决定，端点自动分配。扩容使用全量权重，需关闭容错、LoRA adapter 模式和显式 expert routing。
+同步 colocate 扩容需要训练 Actor、`ray_native` 模式和由 Relax 管理的 Router。Rollout 池须由同构 regular SGLang engine 组成，PP 和 DP 均为 1，GPU 放置由 Ray placement group 决定，端点自动分配。扩容使用全量权重，需关闭容错、LoRA adapter 模式、显式 expert routing 和 `--use-direct-gpu-weight-sync`。
 
 如需可直接运行的 Qwen3-4B 配置，以及基于 Autoscaler 的扩缩容和外部优雅抢占
 要求，请参阅[弹性 Rollout recipe](../examples/elastic-rollout.md)。
