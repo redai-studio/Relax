@@ -202,13 +202,7 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
 
 @pytest.mark.parametrize(
     ("quant_method", "failure"),
-    [
-        ("compressed-tensors", None),
-        ("compressed-tensors", "fence"),
-        ("compressed-tensors", "repack"),
-        ("fp8", None),
-        ("fp8", "fence"),
-    ],
+    [("compressed-tensors", failure) for failure in (None, "fence", "repack")] + [("fp8", None), ("fp8", "fence")],
 )
 def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch, quant_method, failure):
     from types import SimpleNamespace
@@ -224,13 +218,8 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
         events.append(method)
         return {"success": success}
 
-    for method in (
-        "pause_generation",
-        "flush_cache",
-        "begin_weight_update",
-        "end_weight_update",
-        "update_weight_version",
-    ):
+    methods = ("pause_generation", "flush_cache", "begin_weight_update", "end_weight_update", "update_weight_version")
+    for method in methods:
         getattr(engine, method).remote.side_effect = lambda name=method, **kw: record(name)
     engine.post_process_weights.remote.side_effect = lambda **kw: record(
         "restore" if kw["restore_weights_before_load"] else "repack",

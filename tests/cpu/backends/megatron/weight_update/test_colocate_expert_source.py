@@ -255,7 +255,7 @@ def test_source_role_reads_expert_dp_coordinates_not_dense_dp_or_global_order(mo
         assert helper.local_plan({}, sources_only=True) == ({}, None)
 
 
-@pytest.mark.parametrize("rejected", [None, "receiver", "dp_attention", "peer", "remote_source"])
+@pytest.mark.parametrize("rejected", [None, "receiver", "dp_attention", "peer", "remote_source", "partial"])
 def test_expert_consumer_qualifies_without_enabling_backup_overlap(module, monkeypatch, rejected):
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater.shard_p2p_requested = True
@@ -286,10 +286,9 @@ def test_expert_consumer_qualifies_without_enabling_backup_overlap(module, monke
         enable_dp_attention=dp_attention,
         ordinary_tp_protocol=1,
     )
-    updater._configure_colocate_expert_ipc(
-        ["node", "other-node" if rejected == "remote_source" else "node"],
-        [receiver],
-    )
+    actor_nodes = {"remote_source": ["node", "other-node"], "partial": ["node", "node"]}.get(rejected, ["node"])
+    monkeypatch.setattr(module.dist, "get_world_size", lambda group: len(actor_nodes))
+    updater._configure_colocate_expert_ipc(actor_nodes, [receiver])
     assert updater._colocate_expert_ipc_enabled == (rejected is None)
-    assert updater._colocate_tp_ipc_enabled == (rejected in (None, "dp_attention"))
+    assert updater._colocate_tp_ipc_enabled == (rejected in (None, "dp_attention", "partial"))
     assert updater.actor_weight_retention_enabled
