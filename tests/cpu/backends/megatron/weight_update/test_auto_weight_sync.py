@@ -232,6 +232,7 @@ def test_negotiation_preserves_full_engine_placement_for_expert_parallelism(monk
 def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, rank):
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = False
+    updater.shard_p2p_requested = False
     updater.args = SimpleNamespace(
         rollout_num_gpus_per_engine=2,
         offload_train=False,
