@@ -55,7 +55,6 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
     actor._keep_train_process_groups = keep_process_groups
     actor._resident_sft_params_pending = actor._training_state_parked = False
     actor.genrm_manager = None
-    actor._flush_resident_sft_parameters = Mock()
     events, backup_event = [], object()
 
     def begin(live_weights, *, overlap):
@@ -115,16 +114,17 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
         assert not actor._actor_weights_pending_sync
         assert len(events) == 1 and events[0][0] == "sleep"
         torch.testing.assert_close(events[0][1], snapshot)
+    elif failure == "training":
+        error = RuntimeError("injected training error")
+        actor.train = Mock(side_effect=error)
+        monkeypatch.setattr(module.dist, "all_reduce", lambda *args, **kwargs: events.append("all_reduce"))
+        with pytest.raises(RuntimeError) as raised:
+            actor.train_and_update_weights(0)
+        assert raised.value is error and not events
     elif failure:
         with pytest.raises(RuntimeError, match=f"injected {failure} error"):
-            if failure == "training":
-                actor.train = Mock(side_effect=RuntimeError("injected training error"))
-                actor.train_and_update_weights(0)
-            else:
-                module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
+            module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
         assert actor._actor_weights_pending_sync and not actor._training_state_parked
-        if failure == "training":
-            assert not events and not actor._flush_resident_sft_parameters.called
         assert "release" not in events and "resume" not in events
     else:
         module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
