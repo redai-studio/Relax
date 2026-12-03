@@ -10662,7 +10662,7 @@ diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/manager
              flush_cache=self.flush_cache,
              is_fully_idle=self.is_fully_idle,
              ipc_channels=self.ipc_channels,
-@@ -5701,7 +5702,29 @@
+@@ -5701,7 +5702,28 @@
              self.metrics_reporter._maybe_log_idle_metrics()
          self.kv_events_publisher.publish_kv_events()
 
@@ -10677,8 +10677,7 @@ diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/manager
 +            from relax.backends.sglang.native_delta_layout import scheduler_lookup_resume
 +
 +            if not scheduler_lookup_resume(self, publication, lambda: self._prepare_resume_generation(recv_req)):
-+                logger.error("Cannot resume frozen lookup publication %s", publication.get("attempt"))
-+                return
++                raise RuntimeError(f"Cannot resume frozen lookup publication {publication.get('attempt')}")
 +        else:
 +            self._prepare_resume_generation(recv_req)
 +            state = getattr(self.weight_updater, "_relax_lookup_residency", None)
@@ -10692,7 +10691,7 @@ diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/manager
          self.weight_updater.finalize_pending_bf16_weights()
          if recv_req.torch_empty_cache:
              before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
-@@ -5722,7 +5745,6 @@
+@@ -5722,7 +5744,6 @@
              and self.disagg_decode_prealloc_queue is not None
          ):
              self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
