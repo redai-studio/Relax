@@ -1,23 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Validate installed HybridEP and the actual intranode expert group."""
 
-from contextlib import AbstractContextManager, nullcontext
-
-
-def hybrid_ep_allocation_context() -> AbstractContextManager:
-    """Keep fabric/IPC communication allocations outside TMS ownership."""
-    import os
-
-    if "torch_memory_saver" not in os.environ.get("LD_PRELOAD", ""):
-        return nullcontext()
-    from torch_memory_saver import torch_memory_saver
-
-    # TMS exposes no public active-region query. Avoid nesting disable(),
-    # whose contract requires an active region, and preserve caller state.
-    torch_memory_saver._ensure_initialized()
-    if torch_memory_saver._impl._binary_wrapper.cdll.tms_get_interesting_region():
-        return torch_memory_saver.disable()
-    return nullcontext()
+from relax.utils.memory_saver import unmanaged_tms_allocations
 
 
 def validate_hybridep_worker_group() -> None:
@@ -117,10 +101,12 @@ def validate_hybridep_worker_group() -> None:
     ):
         raise RuntimeError(f"HybridEP intranode preflight rejected group: {members}")
     # This detects actual accessible peers; never replace detection with a forced domain size.
-    with hybrid_ep_allocation_context():
+    with unmanaged_tms_allocations():
         allocator = hybrid_cpp.ExtendedMemoryAllocator()
-        detected = allocator.detect_accessible_ranks(group)
-        del allocator
+        try:
+            detected = allocator.detect_accessible_ranks(group)
+        finally:
+            del allocator
     detections = [None] * size
     dist.all_gather_object(detections, int(detected), group=group)
     if any(value != expected_size for value in detections):

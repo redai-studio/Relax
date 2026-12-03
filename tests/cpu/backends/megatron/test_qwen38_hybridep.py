@@ -4,6 +4,7 @@
 
 import importlib.util
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -90,6 +91,46 @@ def test_valid_group_uses_real_peer_detection(preflight, tp, pp, world):
     detect.assert_called_once_with(expert)
     assert dist.all_gather_object.call_count == 2
     logger.info.assert_called_once()
+
+
+@pytest.mark.parametrize("fail_detection", [False, True])
+def test_preflight_releases_allocator_before_restoring_tms(preflight, monkeypatch, fail_detection):
+    from relax.utils import memory_saver
+
+    events = []
+
+    @contextmanager
+    def disable():
+        events.append("disable")
+        try:
+            yield
+        finally:
+            events.append("restore")
+
+    class Allocator:
+        def __init__(self):
+            events.append("allocate")
+            self.detect_accessible_ranks = Mock(
+                return_value=8, side_effect=RuntimeError("detection failed") if fail_detection else None
+            )
+
+        def __del__(self):
+            events.append("release")
+
+    module, _, _, _, _, _ = preflight
+    active = Mock(return_value=True)
+    monkeypatch.setenv("LD_PRELOAD", "libtorch_memory_saver.so")
+    monkeypatch.setattr(memory_saver.ctypes, "CDLL", lambda name: SimpleNamespace(tms_get_interesting_region=active))
+    monkeypatch.setitem(
+        sys.modules, "torch_memory_saver", SimpleNamespace(torch_memory_saver=SimpleNamespace(disable=disable))
+    )
+    monkeypatch.setattr(sys.modules["_relax_hybrid_ep.hybrid_ep_cpp"], "ExtendedMemoryAllocator", Allocator)
+    if fail_detection:
+        with pytest.raises(RuntimeError, match="detection failed"):
+            module.validate_hybridep_worker_group()
+    else:
+        module.validate_hybridep_worker_group()
+    assert events == ["disable", "allocate", "release", "restore"]
 
 
 @pytest.mark.parametrize("tp", [2, 4, 8])

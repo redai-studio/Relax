@@ -10202,40 +10202,10 @@ index 0000000..789b8cd
 +                state_dict["optimizer"][field] = values
 +    return state_dict
 diff --git a/megatron/training/checkpointing.py b/megatron/training/checkpointing.py
-index ecfe188..5b79c01 100644
+index ecfe188..d599d9e 100644
 --- a/megatron/training/checkpointing.py
 +++ b/megatron/training/checkpointing.py
-@@ -406,3 +406,13 @@ def read_metadata(tracker_filename):
-+def _select_dp_cp_rng_state(states, rank, world_size):
-+    """Select a versioned per-DP/CP RNG payload without changing seed semantics."""
-+    if len(states) != world_size or any(
-+        state.get('_rng_layout') != 'dp_cp_v1' or state.get('_rng_world_size') != world_size
-+        for state in states
-+    ):
-+        raise RuntimeError('DP/CP RNG checkpoint layout or world size differs from the current topology')
-+    return states[rank]
-+
-+
- def get_rng_state(
-     ckpt_format: str,
-     tp_group: torch.distributed.ProcessGroup,
-@@ -430,7 +440,14 @@ def get_rng_state(
-         get_pg_size(dp_group) if dp_group is not None else mpu.get_data_parallel_world_size()
-     )
-     rng_state_list = None
--    if args.data_parallel_random_init and torch.distributed.is_initialized() and dp_world_size > 1:
-+    if os.environ.get('MEGATRON_SAVE_ALL_RANK_RNG', '0') == '1' and torch.distributed.is_initialized():
-+        rng_group = dp_cp_group if dp_cp_group is not None else mpu.get_data_parallel_group(with_context_parallel=True)
-+        rng_world_size = get_pg_size(rng_group)
-+        rng_state['_rng_layout'] = 'dp_cp_v1'
-+        rng_state['_rng_world_size'] = rng_world_size
-+        rng_state_list = [None for _ in range(rng_world_size)]
-+        torch.distributed.all_gather_object(rng_state_list, rng_state, group=rng_group)
-+    elif args.data_parallel_random_init and torch.distributed.is_initialized() and dp_world_size > 1:
-         rng_state_list = [None for i in range(dp_world_size)]
-         torch.distributed.all_gather_object(
-             rng_state_list,
-@@ -882,6 +899,9 @@ def save_checkpoint(
+@@ -882,6 +882,9 @@ def save_checkpoint(
                  _, async_modules = get_async_strategy(args.async_strategy)
                  FileSystemWriterAsync = async_modules["FileSystemWriterAsync"]
                  save_state_dict_async_plan = async_modules["save_state_dict_async_plan"]
@@ -10245,7 +10215,7 @@ index ecfe188..5b79c01 100644
                  _cpu_shm = getattr(args, 'async_ckpt_use_cpu_shm', False)
                  _writer_kwargs = {}
                  if _cpu_shm:
-@@ -908,12 +928,11 @@ def save_checkpoint(
+@@ -908,12 +911,11 @@ def save_checkpoint(
                      fs_storage_writer,
                      None,
                      coordinator_rank,
@@ -10262,7 +10232,7 @@ index ecfe188..5b79c01 100644
                  async_save_request = get_save_and_finalize_callbacks(
                      fs_storage_writer, save_state_dict_ret, args.async_strategy
                  )
-@@ -1392,6 +1411,19 @@ def preprocess_fsdp_dtensor_state_dict(args, raw_state_dict, model):
+@@ -1392,6 +1394,19 @@ def preprocess_fsdp_dtensor_state_dict(args, raw_state_dict, model):
          state_dict["model"] = handle_experts_in_state_dict(state_dict["model"], args.num_experts)
      preprocess_state_dict_for_uneven_dtensor(state_dict)
  
@@ -10282,16 +10252,6 @@ index ecfe188..5b79c01 100644
      return state_dict
  
  
-@@ -2469,5 +2501,8 @@ def load_checkpoint(
-                 # access rng_state for data parallel rank
--                if args.data_parallel_random_init:
-+                if rng_state[0].get('_rng_layout') == 'dp_cp_v1':
-+                    rng_group = dp_cp_group if dp_cp_group is not None else mpu.get_data_parallel_group(with_context_parallel=True)
-+                    rng_state = _select_dp_cp_rng_state(rng_state, get_pg_rank(rng_group), get_pg_size(rng_group))
-+                elif args.data_parallel_random_init:
-                     dp_rank = (
-                         get_pg_rank(dp_group)
-                         if dp_group is not None
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py
 index cfbaefe..6ff4b9c 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py

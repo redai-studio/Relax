@@ -541,6 +541,21 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
         args.uses_unsplit_forward = True
 
 
+def synchronize_unsplit_forward(args: argparse.Namespace) -> None:
+    """Agree on the packing contract after all local model chunks are built."""
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return
+    from relax.utils.distributed_utils import get_gloo_group
+
+    group = get_gloo_group()
+    local = (getattr(args, "uses_unsplit_forward", False), getattr(args, "unsplit_token_alignment", 1))
+    contracts = [None] * dist.get_world_size(group)
+    dist.all_gather_object(contracts, local, group=group)
+    if any(uses_unsplit for uses_unsplit, _ in contracts):
+        args.uses_unsplit_forward = True
+        args.unsplit_token_alignment = lcm(*(alignment for _, alignment in contracts))
+
+
 def _install_cp_probe(model: torch.nn.Module) -> None:
     global _CP_PROBE_INSTALLED
     if _CP_PROBE_INSTALLED:

@@ -23,6 +23,7 @@ except ImportError:  # bridge <= 0.5.x
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
+from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     is_lora_adapter_mode,
@@ -104,13 +105,12 @@ def _fused_pair_key(name: str) -> str | None:
 class HfWeightIteratorBridge(HfWeightIteratorBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._hf_weight_fusion_groups = tuple(
-            dict.fromkeys(
-                group
-                for chunk in unwrap_model(list(self.model))
-                for group in getattr(chunk, "hf_weight_fusion_groups", ())
-            )
-        )
+        local_fusion_groups = [
+            group
+            for chunk in unwrap_model(list(self.model))
+            for group in getattr(chunk, "hf_weight_fusion_groups", ())
+        ]
+        self._hf_weight_fusion_groups = _synchronize_fusion_groups(local_fusion_groups)
         self._bridge_converter = BridgeConverter(
             args=self.args, model=self.model, quantization_config=self.quantization_config
         )
@@ -1177,8 +1177,24 @@ def _broadcast_converted_phase(bucket_infos, all_converted, device, rank, group,
     return result
 
 
+def _synchronize_fusion_groups(local_groups: list[tuple[str, ...]]) -> tuple[tuple[str, ...], ...]:
+    # A group may be declared on just the stage that owns its weights. Every
+    # sender needs the same bucket boundaries to execute collectives in order.
+    rank_groups = [local_groups]
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        group = get_gloo_group()
+        rank_groups = [None] * dist.get_world_size(group)
+        dist.all_gather_object(rank_groups, local_groups, group=group)
+
+    groups = sorted({tuple(sorted(group)) for rank in rank_groups for group in rank})
+    fragments = [fragment for group in groups for fragment in group]
+    if len(fragments) != len(set(fragments)):
+        raise ValueError("A weight name fragment can only appear once across declared fused weight groups")
+    return tuple(groups)
+
+
 def _chunk_with_mla_pairing(
-    named_params, chunk_size, *, extra_fused_groups: tuple[tuple[str, ...], ...] = (), yield_large_singletons=False
+    named_params, chunk_size, *, extra_fused_groups: tuple[tuple[str, ...], ...], yield_large_singletons=False
 ):
     """Chunk weights by size while keeping fused weight pairs together.
 
