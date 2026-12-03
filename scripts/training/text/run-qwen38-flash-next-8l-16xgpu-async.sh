@@ -92,9 +92,9 @@ ROLLOUT_ARGS=(
 )
 
 PERF_ARGS=(
-    # Raw-consumer bootstrap gathers the complete 102.4GB PLE table. TP4
-    # limits its simultaneous local staging to 25.6GB on each 140GB H20.
-    --tensor-model-parallel-size 4
+    # Raw-consumer bootstrap gathers the complete 102.4GB PLE table. TP8
+    # limits local staging to 12.8GB; TP4 exceeded H20 capacity in bootstrap.
+    --tensor-model-parallel-size 8
     --sequence-parallel
     --pipeline-model-parallel-size 1
     --context-parallel-size 1
