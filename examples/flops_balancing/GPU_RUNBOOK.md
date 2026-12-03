@@ -2,7 +2,7 @@
 
 ## 逐张量 RMS 数值对照协议
 
-`numerical_policy_rms.json` 记录了另一套明确的比较协议，供后续**独立采集**使用。它与 PR #535 公布的公式一致：对每个完整归约后的梯度张量检查 `RMS(candidate-reference) <= 1e-7 + 0.02 RMS(reference)`；对优化器实际产生的 FP32 更新量检查 `RMS(candidate-reference) <= 1e-7 + 0.05 RMS(reference)`；loss 检查 `abs(candidate-reference) <= 1e-4 + 1e-3 abs(reference)`。初始 FP32 权重仍须精确一致，所有数值须有限，有效样本、token、loss mask 和归一化须一致。先做同配置 A/A 重复对照，再做 A/B、A/C 或 A/D。这个协议**不追认**下文已按原逐元素协议完成或失败的历史实验。
+`numerical_policy_rms.json` 记录了一套供后续**独立采集**使用的逐张量 RMS 比较协议：对每个完整归约后的梯度张量检查 `RMS(candidate-reference) <= 1e-7 + 0.02 RMS(reference)`；对优化器实际产生的 FP32 更新量检查 `RMS(candidate-reference) <= 1e-7 + 0.05 RMS(reference)`；loss 检查 `abs(candidate-reference) <= 1e-4 + 1e-3 abs(reference)`。初始 FP32 权重仍须精确一致，所有数值须有限，有效样本、token、loss mask 和归一化须一致。先做同配置 A/A 重复对照，再做 A/B、A/C 或 A/D。这个协议**不追认**下文已按原逐元素协议完成或失败的历史实验。
 
 从两份新的完整 capture 独立生成报告时，使用 `compare_step_captures.py` 的 `--grad-metric rms --update-metric rms`，并传入策略文件中对应的六个 atol/rtol 数值。报告保留每个张量的 L2 误差、参考 L2 范数和元素数，故 `RMS=L2/sqrt(元素数)` 可供复核。每组都需要冻结数据及源码版本、保存原始训练日志和比较报告；切换判据后必须重新声明实验范围，不能把原失败报告直接改写成通过。
 

@@ -56,26 +56,26 @@ TransferQueue patch. If KK exceeds the existing token budget, capacity-aware pla
 tried; infeasible windows retain KK and native multi-microbatch/dummy agreement.
 Real lengths and payloads are unchanged.
 
-## Reference and adaptations
+## Scheduling design
 
-[Slime PR #2017](https://github.com/THUDM/slime/pull/2017) substitutes per-sequence
-work for lengths in KK and balances microbatch work across DP. Its illustrative
-`coeff*L + L**2` has the same relative weights as our formula when `b > 0` and
-`coeff = a/b`. Relax deliberately differs in these ways:
+Each sequence receives an estimated compute cost `a*L + b*L**2`. The planner
+uses these costs to balance microbatches and DP work, while token lengths remain
+the separate capacity constraint. The implementation follows these rules:
 
-1. Cache raw integer coefficients; handle `b == 0` without division.
-2. Retain TransferQueue's existing group/global-batch/replay protocol, placing
+1. Cache raw integer coefficients and handle `b == 0` without division.
+2. Retain TransferQueue's group, global-batch and replay protocol, placing
    samples across DP before local packing.
-3. Constrain final capacity: the reference's `ceil(sum(lengths)/budget)` is a
-   lower bound. `[6,6,6]` at budget `10` needs three bins, though that bound is two.
+3. Check the final capacity: `ceil(sum(lengths)/budget)` is only a lower bound
+   on the bin count. `[6,6,6]` at budget `10` needs three bins, although the
+   lower bound is two.
 4. Preserve optimizer-step boundaries and actual VPP grouping. Expand validated
-   plans by splitting; clearly mark repeated dummy execution slots.
+   plans by splitting and mark repeated dummy execution slots.
 5. Reject auxiliary-loss modes because masking main loss does not necessarily
    mask independently injected auxiliary gradients.
 
-These adaptations have CPU regression coverage and the scoped four-GPU evidence
-above. Untested parallel layouts and the failed native BF16 profile are not
-claimed as numerically accepted.
+These rules have CPU regression coverage and the scoped four-GPU evidence above.
+Untested parallel layouts and the failed native BF16 profile are not claimed as
+numerically accepted.
 
 ## CPU regression checks
 
