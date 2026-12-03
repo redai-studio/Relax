@@ -41,7 +41,20 @@ def test_qsa_cute_packed_forward_and_all_gradients_match_dense_oracle(local_quer
     relative = rows - cu[docs]
     block_ids = torch.arange(4, device="cuda").expand(rows.numel(), -1)
     ids = torch.where(block_ids < (relative[:, None] + 1) // 4, block_ids, -1).int()[None]
-    out = sparse_attention(q, k, v, ids, bounds, 256**-0.5, rows)
+    saved_dtypes = []
+
+    def pack(tensor):
+        saved_dtypes.append(tensor.dtype)
+        return tensor.device, tensor.detach().cpu()
+
+    def unpack(saved):
+        device, tensor = saved
+        return tensor.to(device)
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+        out = sparse_attention(q, k, v, ids, bounds, 256**-0.5, rows)
+    # Superset membership used to live directly on ctx, bypassing offload.
+    assert torch.uint8 in saved_dtypes
     grad = torch.randn_like(out)
     actual_grads = torch.autograd.grad(out, (q, k, v), grad)
     qr, kr, vr = [value.detach().float().requires_grad_() for value in (q, k, v)]

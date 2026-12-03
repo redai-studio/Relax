@@ -1,0 +1,84 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Single-CUDA-GPU tests of the actual TE transfer/gradient path.
+
+This isolates the adapter; it does not replace Qwen3.8 + CustomFSDP + CP/EP
+integration validation in the training image.
+"""
+
+from copy import deepcopy
+from importlib.metadata import version
+
+import pytest
+import torch
+from torch.utils.checkpoint import checkpoint
+
+from relax.models.qwen3_8.activation_offload import _DecoderOffload
+
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires one CUDA GPU and TE 2.18")
+
+
+class _CheckpointedBranch(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(512, 512, device="cuda") / 512**0.5)
+        self.calls = 0
+
+    def forward(self, hidden):
+        self.calls += 1
+        return torch.sin(hidden @ self.weight)
+
+
+class _Layer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(512, 512, device="cuda") / 512**0.5)
+        self.branch = _CheckpointedBranch()
+        self.calls = 0
+
+    def forward(self, hidden):
+        self.calls += 1
+        # Ordinary contiguous weight views must remain under FSDP ownership.
+        hidden = torch.sin(hidden @ self.weight.view_as(self.weight))
+        hidden = hidden + checkpoint(self.branch, hidden, use_reentrant=True)
+        return hidden, None
+
+
+def test_activation_offload_transfers_and_preserves_gradients_across_microbatches():
+    te = pytest.importorskip("transformer_engine.pytorch.cpu_offload")
+    if version("transformer-engine").split(".")[:2] != ["2", "18"] or te.NVTE_CPU_OFFLOAD_V1:
+        pytest.skip("Adapter requires the TE 2.18 v2 offload engine")
+    torch.manual_seed(812)
+    reference = torch.nn.ModuleList([_Layer() for _ in range(4)])
+    actual = deepcopy(reference)
+    adapter = _DecoderOffload(list(actual))
+    for iteration, rows in enumerate((1024, 1280), start=1):
+        x = torch.randn(rows, 512, device="cuda", requires_grad=True)
+        y = x.detach().clone().requires_grad_()
+        expected, result = x, y
+        for layer in reference:
+            expected = layer(expected)[0]
+        for layer in actual:
+            result = layer(result)[0]
+        assert adapter.synchronizer.get_offloaded_total_size_mb() > 0
+        # Two layers are offloaded; weight views must not become CPU saves.
+        for state in adapter.synchronizer.layer_states.values():
+            assert all(tensor.shape != (512, 512) for tensor in state.cpu_tensor_group.tensor_list)
+        with pytest.raises(RuntimeError, match="completed backward"):
+            actual[0](y)
+        torch.testing.assert_close(result, expected)
+        expected.square().mean().backward()
+        result.square().mean().backward()
+        torch.testing.assert_close(y.grad, x.grad)
+        for parameter, expected_parameter in zip(actual.parameters(), reference.parameters()):
+            torch.testing.assert_close(parameter.grad, expected_parameter.grad)
+            parameter.grad = expected_parameter.grad = None
+        assert not adapter.pending_backward
+        assert adapter.synchronizer.get_offloaded_total_size_mb() == 0
+        assert all(layer.calls == iteration and layer.branch.calls == 2 * iteration for layer in actual)
+    with torch.no_grad():
+        hidden = torch.randn(7, 512, device="cuda")
+        for layer in actual:
+            hidden = layer(hidden)[0]
+    assert adapter.next_layer == 0

@@ -169,6 +169,12 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
     else:
         weights = [weight.detach() for weight in weights]
     weights = [weight.clone() if weight.data_ptr() % 16 else weight for weight in weights]
+    if Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD:
+        from transformer_engine.pytorch.cpu_offload import mark_not_offload
+
+        # Aligned clones no longer share FSDP parameter storage; exclude them
+        # explicitly from the activation-only transfer policy too.
+        mark_not_offload(*weights)
     inject = weights[3] if len(weights) == 4 else None
     fixed_width = (
         hidden_states.shape[1:] == (1, 10240)
@@ -183,7 +189,11 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
         fn = triton_mix
     else:
         fn = compiled_mix(fixed_width)
-    if os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1" and torch.is_grad_enabled():
+    if (
+        os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1"
+        and torch.is_grad_enabled()
+        and not Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD
+    ):
         from megatron.core.tensor_parallel.random import is_checkpointing
         from torch.utils.checkpoint import checkpoint
 

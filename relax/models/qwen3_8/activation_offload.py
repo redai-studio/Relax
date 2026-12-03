@@ -1,0 +1,179 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Experimental decoder activation offload using Transformer Engine 2.18.
+
+The last two decoder layers stay resident to give TE a copy/compute overlap
+window. MTP and heads remain resident. MoE uses MCore's native checkpoint;
+there is no second transfer scheduler here. Only sequential PP=1 training is
+supported, with each microbatch's backward completed before the next forward.
+"""
+
+from functools import wraps
+from importlib.metadata import version
+from typing import Any, Callable
+
+import torch
+
+from relax.utils.env import Envs
+from relax.utils.logging_utils import get_logger
+
+
+logger = get_logger(__name__)
+
+
+def configure_provider(args: Any, provider: Any) -> None:
+    """Select native MoE-only replay before modules derive recompute flags."""
+    if not Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD:
+        return
+    if getattr(args, "loss_type", None) != "sft":
+        raise ValueError("Qwen3.8 activation offload currently supports SFT actors only")
+    if not (getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "ple_layer_ids", None)):
+        raise ValueError("Qwen3.8 activation offload requires a Qwen3.8 Bridge provider")
+    for field in ("tensor_model_parallel_size", "pipeline_model_parallel_size", "expert_tensor_parallel_size"):
+        if getattr(provider, field, 1) != 1:
+            raise ValueError(f"Qwen3.8 activation offload requires {field}=1")
+    if not getattr(provider, "bf16", False) or getattr(provider, "fp8", None) or getattr(provider, "fp4", None):
+        raise ValueError("Qwen3.8 activation offload currently requires BF16 without FP8/FP4")
+    for field in (
+        "cpu_offloading",
+        "fine_grained_activation_offloading",
+        "distribute_saved_activations",
+        "virtual_pipeline_model_parallel_size",
+        "use_rollout_indexer_replay",
+        "enable_cuda_graph",
+        "external_cuda_graph",
+    ):
+        if getattr(args, field, None) or getattr(provider, field, None):
+            raise ValueError(f"Qwen3.8 activation offload cannot be combined with {field}")
+    if any(getattr(config, "cuda_graph_impl", "none") not in (None, "none") for config in (args, provider)):
+        raise ValueError("Qwen3.8 activation offload does not support CUDA graphs")
+    if Envs.RELAX_QWEN38_RETAIN_QSA_ATTENTION:
+        raise ValueError("Qwen3.8 activation offload replaces QSA attention retention")
+    if Envs.RELAX_QWEN38_PLE_STREAMED:
+        raise ValueError("Qwen3.8 activation offload cannot be combined with PLE stream checkpointing")
+    if getattr(provider, "qsa_indexer_loss_coeff", 0) != 0:
+        raise ValueError("Qwen3.8 activation offload requires a frozen Stage-1 QSA indexer")
+    if getattr(provider, "linear_cp_mode", None) == "all_gather":
+        raise ValueError("Qwen3.8 activation offload requires native GDN context parallelism")
+    provider.recompute_granularity = "selective"
+    provider.recompute_modules = ["moe"]
+    provider.recompute_method = None
+    provider.recompute_num_layers = None
+    logger.info("Qwen3.8 activation offload: replacing outer recompute with selective MoE recompute")
+
+
+def _is_parameter_storage(tensor: torch.Tensor, layer: torch.nn.Module) -> bool:
+    """Recognize parameter views after FSDP has published their current
+    storage.
+
+    Do not cache pointers at installation or layer entry: a child module's FSDP
+    pre-hook can republish parameters immediately before the save.
+    """
+    storage = tensor.untyped_storage().data_ptr()
+    return any(
+        parameter.device == tensor.device and parameter.untyped_storage().data_ptr() == storage
+        for parameter in layer.parameters()
+    )
+
+
+class _DecoderOffload:
+    """Adapt TE's saved tensor hooks without transferring FSDP weight views."""
+
+    def __init__(self, layers: list[torch.nn.Module]) -> None:
+        from transformer_engine.pytorch import cpu_offload
+
+        if version("transformer-engine").split(".")[:2] != ["2", "18"] or cpu_offload.NVTE_CPU_OFFLOAD_V1:
+            raise RuntimeError(
+                "Qwen3.8 activation offload requires Transformer Engine 2.18 with NVTE_CPU_OFFLOAD_V1=0"
+            )
+        if len(layers) < 3:
+            raise ValueError("Qwen3.8 activation offload needs at least three decoder layers")
+        self.context, self.commit = cpu_offload.get_cpu_offload_context(
+            enabled=True, num_layers=len(layers) - 2, model_layers=len(layers), offload_weights=False
+        )
+        # TE 2.18 exposes this on its context. Keep the version guard above:
+        # this adapter relies on the synchronizer's push/pop implementation.
+        self.synchronizer = self.context.offload_synchronizer
+        self.next_layer = 0
+        self.pending_backward = False
+        for index, layer in enumerate(layers):
+            layer.forward = self._wrap(layer, index, len(layers))
+
+    def _finish_backward(self) -> None:
+        self.pending_backward = False
+        self.next_layer = 0
+
+    def _wrap(self, layer: torch.nn.Module, index: int, count: int) -> Callable[..., Any]:
+        native_forward = layer.forward
+
+        def pack(tensor: torch.Tensor) -> Any:
+            if _is_parameter_storage(tensor, layer):
+                return tensor.detach()
+            return self.synchronizer.push_tensor(tensor)
+
+        @wraps(native_forward)
+        def forward(*args: Any, **kwargs: Any) -> Any:
+            if not torch.is_grad_enabled() or not layer.training:
+                return native_forward(*args, **kwargs)
+            if self.pending_backward or index != self.next_layer:
+                raise RuntimeError(
+                    "Activation offload requires ordered layers and a completed backward per microbatch"
+                )
+            with self.context, torch.autograd.graph.saved_tensors_hooks(pack, self.synchronizer.pop_tensor):
+                result = native_forward(*args, **kwargs)
+            hidden = result[0] if isinstance(result, tuple) else result
+            self.commit(hidden)
+            self.next_layer += 1
+            if index == count - 1:
+                self.pending_backward = True
+
+                def begin_backward(*_: Any) -> None:
+                    torch.autograd.Variable._execution_engine.queue_callback(self._finish_backward)
+
+                hidden.grad_fn.register_prehook(begin_backward)
+            return result
+
+        return forward
+
+
+def install(chunks: list[torch.nn.Module]) -> None:
+    """Install after FSDP wrapping; preserve all module forward/backward
+    hooks."""
+    if not Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD:
+        return
+    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
+    from megatron.core.models.hybrid.hybrid_block import HybridStack
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.transformer_block import TransformerBlock
+
+    if len(chunks) != 1:
+        raise ValueError("Qwen3.8 activation offload requires a single model chunk")
+    stacks = [
+        module
+        for module in chunks[0].modules()
+        if isinstance(module, (HybridStack, Qwen3VLTransformerBlock, TransformerBlock))
+        and not getattr(module, "is_mtp_layer", False)
+        and any(isinstance(child, MoELayer) for child in module.modules())
+    ]
+    if len(stacks) != 1 or hasattr(stacks[0], "_relax_activation_offload"):
+        raise ValueError("Qwen3.8 activation offload requires one unwrapped decoder stack")
+    stack = stacks[0]
+    if stack.config.recompute_granularity != "selective" or stack.config.recompute_modules != ["moe"]:
+        raise ValueError("Activation offload must configure the Bridge provider before model construction")
+    layers = list(stack.layers)
+    for layer in layers:
+        moes = [module for module in layer.modules() if isinstance(module, MoELayer)]
+        if not moes or any(not module.moe_layer_recompute for module in moes):
+            raise ValueError("Activation offload requires native MoE recomputation in every decoder layer")
+        for module in layer.modules():
+            if type(module).__name__ == "QwenSparseSelfAttention" and any(
+                parameter.requires_grad for parameter in module.indexer.parameters()
+            ):
+                raise ValueError("Activation offload requires frozen QSA indexer parameters")
+    stack._relax_activation_offload = _DecoderOffload(layers)
+    logger.info(
+        "Qwen3.8 activation offload enabled for %d/%d decoder layers; last two layers, MTP and heads stay resident. "
+        "TE retains small/noncontiguous saves; parameter storage stays under FSDP ownership.",
+        len(layers) - 2,
+        len(layers),
+    )

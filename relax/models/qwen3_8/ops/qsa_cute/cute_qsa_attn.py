@@ -293,9 +293,22 @@ class QSASparseAttnFunction(torch.autograd.Function):
         LSE."""
         with profile_range("cute/fwd"):
             o, lse = qsa_cute_fwd(q, k, v, q_pos, ss, scale, bq)
-        ctx.save_for_backward(q, k, v, o, lse, q_pos, block_bases, block_ends)
-        ctx.ss = ss
-        ctx.kv_csr = kv_csr
+        # Tensor-valued metadata must participate in saved-tensor hooks too.
+        # Keeping ss/kv_csr directly on ctx pins their GPU storage until bwd.
+        ctx.save_for_backward(
+            q,
+            k,
+            v,
+            o,
+            lse,
+            q_pos,
+            block_bases,
+            block_ends,
+            *ss[:4],
+            *(kv_csr[:3] if kv_csr is not None else (None, None, None)),
+        )
+        ctx.ss_shape = (ss.n_tiles, ss.num_entries)
+        ctx.kv_shape = (kv_csr.tile_blocks, kv_csr.n_tiles) if kv_csr is not None else None
         ctx.scale = scale
         ctx.bq = bq
         return o
@@ -304,12 +317,15 @@ class QSASparseAttnFunction(torch.autograd.Function):
     def backward(ctx, do):
         """dq (and delta) from the dq kernel, then dk / dv from the dk/dv
         kernel."""
-        q, k, v, o, lse, q_pos, block_bases, block_ends = ctx.saved_tensors
+        saved = ctx.saved_tensors
+        q, k, v, o, lse, q_pos, block_bases, block_ends = saved[:8]
+        ss = tq.QSASupersets(*saved[8:12], *ctx.ss_shape)
+        kv_csr = tq.QSAKVTileCSR(*saved[12:15], *ctx.kv_shape)
         do = do.contiguous()
         with profile_range("cute/dq"):
-            dq, delta = qsa_cute_dq(q, k, v, o, do, lse, q_pos, ctx.ss, ctx.scale, ctx.bq)
+            dq, delta = qsa_cute_dq(q, k, v, o, do, lse, q_pos, ss, ctx.scale, ctx.bq)
         with profile_range("cute/dkv"):
-            dk, dv = qsa_cute_dkv(q, k, v, lse, delta, do, q_pos, ctx.kv_csr, block_bases, block_ends, ctx.scale)
+            dk, dv = qsa_cute_dkv(q, k, v, lse, delta, do, q_pos, kv_csr, block_bases, block_ends, ctx.scale)
         return dq, dk, dv, None, None, None, None, None, None, None
 
 

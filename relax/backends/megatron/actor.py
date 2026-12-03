@@ -542,6 +542,10 @@ class MegatronTrainRayActor(TrainRayActor):
             from relax.utils.record_function_tags import install_record_function_tags
 
             install_record_function_tags(args, self.model)
+            if Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD:
+                from relax.models.qwen3_8.activation_offload import install as install_activation_offload
+
+                install_activation_offload(self.model)
             if Envs.RELAX_QWEN38_RETAIN_QSA_ATTENTION:
                 from relax.models.qwen3_8.qsa_attention_recompute import configure as configure_qsa_attention_retention
 

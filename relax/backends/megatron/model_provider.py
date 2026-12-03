@@ -386,6 +386,10 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
             provider.apply_dsa_kernel_fusion = want_fusion
 
     _validate_linear_cp_mode(args, provider)
+    if Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD:
+        from relax.models.qwen3_8.activation_offload import configure_provider
+
+        configure_provider(args, provider)
     provider.finalize()
 
     # Pickle provider for offline inspection / reproducibility (only on rank 0)
