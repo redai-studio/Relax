@@ -78,7 +78,7 @@ def is_embedding_sft_mode(args: Namespace) -> bool:
 
 def is_i2i_sft(args: Namespace) -> bool:
     """Image-edit supervision uses its own data contract within SFT."""
-    return is_sft_mode(args) and getattr(args, "generation_task", None) == "i2i"
+    return is_sft_mode(args) and args.generation_task == "i2i"
 
 
 def is_dpo_mode(args: Namespace) -> bool:
@@ -108,14 +108,14 @@ def validate_preference_args(args: Namespace) -> None:
     """Reject unsupported preference configurations before Serve starts."""
     if not is_preference_mode(args):
         return
-    if is_rm_mode(args) and getattr(args, "save_hf", None) is not None:
+    if is_rm_mode(args) and args.save_hf is not None:
         raise ValueError("RM training does not support --save-hf; use native Megatron checkpoints for RM persistence")
 
     if getattr(args, "sft_async_prepack", False):
         raise ValueError("preference objectives v1 do not support --sft-async-prepack")
     if args.task_type != "causal_lm":
         raise ValueError("preference objectives require --task-type causal_lm")
-    if getattr(args, "mtp_only_training", False):
+    if args.mtp_only_training:
         raise ValueError("preference objectives v1 do not support MTP-only training")
     if getattr(args, "custom_dataset_class_path", None):
         raise ValueError("preference objectives do not support --custom-dataset-class")
@@ -150,10 +150,10 @@ def validate_preference_args(args: Namespace) -> None:
         or float(getattr(args, "attention_dropout", 0.0) or 0.0) != 0.0
     ):
         raise ValueError("preference objectives require hidden and attention dropout to be 0.0")
-    if getattr(args, "sft_predict_interval", None) is not None:
+    if args.sft_predict_interval is not None:
         raise ValueError("preference objectives do not use SFT generation prediction")
-    max_length = int(getattr(args, "preference_max_length", 0) or 0)
-    max_completion_length = int(getattr(args, "preference_max_completion_length", 0) or 0)
+    max_length = int(args.preference_max_length or 0)
+    max_completion_length = int(args.preference_max_completion_length or 0)
     if max_length <= 0 or max_completion_length <= 0:
         raise ValueError("preference length limits must be positive")
     if max_completion_length > max_length:
@@ -173,7 +173,7 @@ def validate_preference_args(args: Namespace) -> None:
                 "DPO requires --rollout-temperature 1.0 so sampling temperature does not scale "
                 "policy/reference likelihood logits"
             )
-        if not args.dpo_reference_free and getattr(args, "ref_update_interval", None) is not None:
+        if not args.dpo_reference_free and args.ref_update_interval is not None:
             raise ValueError("standard DPO requires a frozen reference and rejects --ref-update-interval")
         if not args.dpo_reference_free and not getattr(args, "enable_weights_backuper", False):
             raise ValueError("standard DPO requires --enable-weights-backuper for actor/ref snapshots")
@@ -193,7 +193,7 @@ def should_skip_sft_weight_management(
     """
     return bool(
         is_sft_mode(args)
-        and getattr(args, "sft_predict_interval", None) is None
+        and args.sft_predict_interval is None
         and not args.offload_train
         and not with_ref
         and not with_opd_teacher
@@ -204,7 +204,7 @@ def should_skip_sft_weight_management(
 def should_bypass_main_output_layer(args: Namespace) -> bool:
     """Return whether training needs hidden states instead of main language-
     model logits."""
-    return getattr(args, "mtp_only_training", False) or should_use_sft_chunked(args) or is_embedding_sft_mode(args)
+    return args.mtp_only_training or should_use_sft_chunked(args) or is_embedding_sft_mode(args)
 
 
 def should_use_sft_chunked(args: Namespace) -> bool:
@@ -280,9 +280,9 @@ def overlaps_sft_step_tail(args: Namespace) -> bool:
         and not args.hybrid
         and not getattr(args, "inference_recovery", False)
         and not getattr(args, "debug_train_only", False)
-        and not getattr(args, "eval_prompt_data", None)
-        and getattr(args, "eval_size", None) is None
-        and not getattr(args, "sft_predict_interval", None)
+        and not args.eval_prompt_data
+        and args.eval_size is None
+        and not args.sft_predict_interval
     )
 
 
@@ -297,7 +297,7 @@ def should_run_sft_eval(args: Namespace, completed_steps: int) -> bool:
     """
     if not is_offline_mode(args):
         return False
-    has_eval_source = bool(getattr(args, "eval_prompt_data", None)) or (getattr(args, "eval_size", None) is not None)
+    has_eval_source = bool(args.eval_prompt_data) or (args.eval_size is not None)
     if not has_eval_source:
         return False
     interval = getattr(args, "eval_interval", None)
@@ -314,7 +314,7 @@ def should_run_sft_predict(args: Namespace, completed_steps: int) -> bool:
     """
     if not is_sft_mode(args):
         return False
-    interval = getattr(args, "sft_predict_interval", None)
+    interval = args.sft_predict_interval
     if interval is None or interval <= 0:
         return False
     return completed_steps > 0 and completed_steps % interval == 0

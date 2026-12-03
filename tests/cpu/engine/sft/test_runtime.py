@@ -51,6 +51,7 @@ def test_pure_sft_does_not_need_snapshots_for_saving_or_local_eval(task_type, mt
         loss_type="sft",
         task_type=task_type,
         mtp_only_training=mtp_only_training,
+        sft_predict_interval=None,
         save="checkpoints",
         save_interval=10,
         save_hf="export",
@@ -84,6 +85,7 @@ def test_sft_keeps_weight_management_for_consumers_and_other_losses(overrides, c
             "mtp_only_training": mtp_only_training,
             "keep_old_actor": False,
             "offload_train": False,
+            "sft_predict_interval": None,
             **overrides,
         }
     )
@@ -120,4 +122,4 @@ def test_image_sft_partition_requires_shared_attempt():
 
 @pytest.mark.parametrize("loss_type,prefix", [("sft", "sft_"), ("dpo", "sft_"), ("rm", "sft_"), ("policy", "train_")])
 def test_partition_naming_preserves_non_image_modes(loss_type, prefix):
-    assert sft_partition_id(Namespace(loss_type=loss_type), 10) == f"{prefix}10"
+    assert sft_partition_id(Namespace(loss_type=loss_type, generation_task=None), 10) == f"{prefix}10"

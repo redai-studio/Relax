@@ -515,6 +515,7 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
         fp16=False,
+        colocate=True,
     )
     result, _ = module._compute_server_args(
         args,
@@ -526,7 +527,9 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         base_gpu_id=0,
         sglang_overrides={"custom_weight_loader": existing},
     )
-    expected = list(dict.fromkeys([*(existing or []), "relax.backends.sglang.weight_loader.load_expert_slices"]))
+    from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
+
+    expected = list(dict.fromkeys([*(existing or []), EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER]))
     assert result["custom_weight_loader"] == expected
     assert result["custom_weight_loader"] is not existing
 

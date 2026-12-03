@@ -41,7 +41,7 @@ class PartialGenRM:
     @classmethod
     def from_args(cls, args: Namespace, state: Any) -> "PartialGenRM | None":
         """An explicit callback parameter opts an async custom reward in."""
-        if not args.partial_rollout or not getattr(args, "custom_rm_path", None):
+        if not args.partial_rollout or not args.custom_rm_path:
             return None
         reward = load_function(args.custom_rm_path)
         parameter = inspect.signature(reward).parameters.get("genrm_generate")

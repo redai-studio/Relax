@@ -45,7 +45,9 @@ def test_default_sft_and_rl_are_unchanged(arguments_module, monkeypatch):
 def test_qwen_template_requires_cpt_mode(arguments_module):
     with pytest.raises(ValueError, match="requires --sft-training-mode cpt"):
         arguments_module._validate_cpt_args(
-            SimpleNamespace(loss_type="sft", sft_training_mode="sft", sft_cpt_template="qwen3_5")
+            SimpleNamespace(
+                loss_type="sft", sft_training_mode="sft", sft_cpt_template="qwen3_5", sft_predict_interval=None
+            )
         )
 
 
