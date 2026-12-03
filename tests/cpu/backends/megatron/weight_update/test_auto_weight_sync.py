@@ -13,6 +13,14 @@ from relax.backends.megatron.weight_update import update_weight_from_tensor as s
 from relax.backends.megatron.weight_update.expert_layout import DirectExpertLayout
 from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import HfWeightIteratorBridge
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
+from relax.utils.env import validate_env
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "0", "-1"])
+def test_colocate_nccl_timeout_rejects_invalid_values_at_startup(value):
+    variable = "RELAX_COLOCATE_NCCL_TIMEOUT_SECS"
+    with pytest.raises(ValueError, match=variable):
+        validate_env({variable: value})
 
 
 def _routed_fp8_config():
@@ -368,6 +376,7 @@ def test_independent_engines_reuse_group_and_destroy_only_matching_generation(mo
     updater._ipc_placement = updater._ipc_gather_group = updater._ipc_gather_src = updater._ipc_engine = None
     updater._model_update_groups = None
     updater._configure_direct_experts = Mock()
+    updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(updater.args, []))
     baseline, dynamic = Mock(), Mock()
     connect = Mock(side_effect=["old-handle", "next-handle"])
     disconnect = Mock()
@@ -629,7 +638,10 @@ def test_failed_nccl_dispatch_drains_ipc_reader_and_propagates_error(monkeypatch
     updater._group_name = "independent" if independent_pg else "slime"
     updater._model_update_groups = object()
     updater.weights_getter = lambda: {}
-    updater._hf_weight_iterator = SimpleNamespace(get_hf_weight_chunks=lambda weights: [[("p", torch.zeros(1))]])
+    updater._hf_weight_iterator = SimpleNamespace(
+        get_hf_weight_chunks=lambda weights: [[("p", torch.zeros(1))]],
+        param_filter=WeightSyncFilter(SimpleNamespace(), []),
+    )
     ipc, receiver = Mock(), Mock()
     updater._ipc_engine = ipc
     updater.rollout_engines, updater.distributed_rollout_engines = [ipc], [receiver]
