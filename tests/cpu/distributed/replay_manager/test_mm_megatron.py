@@ -190,6 +190,7 @@ def test_mm_validation_rejects_unsupported_training_and_capture(monkeypatch, fie
         freeze_vision_projection=True,
         multimodal_keys={"image": "images"},
         use_kl_loss=False,
+        use_dynamic_batch_size=False,
     )
     validate_mm_embedding_replay_args(args, is_offline=False)
     setattr(args, field, value)

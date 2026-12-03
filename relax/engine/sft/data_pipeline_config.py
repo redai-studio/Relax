@@ -36,7 +36,7 @@ def configure_sft_data_pipeline(args: Namespace) -> None:
             and not getattr(args, "dynamic_context_parallel", False)
             and not args.use_routing_replay
             and not args.use_rollout_routing_replay
-            and not getattr(args, "use_rollout_indexer_replay", False)
+            and not args.use_rollout_indexer_replay
         )
         args.sft_train_data_prefetch = lookahead and not args.sft_async_prepack
     else:
