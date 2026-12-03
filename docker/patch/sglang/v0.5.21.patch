@@ -10789,7 +10789,7 @@ diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b
 +                    success, message = self.tp_worker.destroy_weights_update_group(recv_req)
 +            except Exception as exc:
 +                success, message = False, str(exc)
-+            if self.scheduler.tp_size > 1:
++            if self.scheduler.tp_group.world_size > 1:
 +                ok = torch.tensor(int(success), dtype=torch.int32)
 +                torch.distributed.all_reduce(ok, op=torch.distributed.ReduceOp.MIN, group=self.scheduler.tp_cpu_group)
 +                success = bool(ok.item())
