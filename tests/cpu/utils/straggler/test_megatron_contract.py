@@ -347,12 +347,6 @@ def test_an_unchanged_copy_of_the_source_passes(tmp_path):
             "get_schedule_table(",
         ),
         (
-            "parallel_state.py",
-            "def get_data_parallel_rank(with_context_parallel=False",
-            "def get_data_parallel_rank(with_cp=False",
-            "get_data_parallel_rank(",
-        ),
-        (
             "model_parallel_config.py",
             "overlap_moe_expert_parallel_comm: bool",
             "overlap_moe_ep_comm: bool",

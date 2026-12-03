@@ -7,7 +7,7 @@ import torch.distributed as dist
 from megatron.core import mpu, tensor_parallel
 from megatron.core.config import set_experimental_flag
 from megatron.core.num_microbatches_calculator import init_num_microbatches_calculator
-from megatron.training.global_vars import _build_tokenizer, set_args
+from megatron.training import global_vars
 
 from relax.utils.logging_utils import get_logger
 
@@ -75,7 +75,7 @@ def _initialize_distributed(args, get_embedding_ranks=None, get_position_embeddi
 
 
 def init(args):
-    set_args(args)
+    global_vars.set_args(args)
 
     if getattr(args, "disable_jit_fuser", False):
         from megatron.core.jit import disable_jit_fuser
@@ -114,7 +114,23 @@ def init(args):
         args.te_rng_tracker,
         args.inference_rng_tracker,
     )
-    _build_tokenizer(args)
+    run_config = None
+    if hasattr(global_vars, "set_run_config"):
+        from megatron.training.argument_utils import pretrain_cfg_container_from_args
+
+        # Relax owns model construction and the training loop. Newer MCore
+        # still needs its run config for tokenization, model wrapping and DCP.
+        run_config = pretrain_cfg_container_from_args(args)
+        run_config.finalize()
+        # Relax's optimizer scheduler still reads these derived values from args.
+        args.start_weight_decay = run_config.scheduler.start_weight_decay
+        args.end_weight_decay = run_config.scheduler.end_weight_decay
+        global_vars.set_run_config(run_config)
+        global_vars._set_train_state()
+        global_vars._build_tokenizer(run_config, args)
+    else:
+        # ROCm Core 4a4de865 has no run config. Remove this when all supported images expose it.
+        global_vars._build_tokenizer(args)
     # We won't use this. initialize to pass some validation in megatron.
     init_num_microbatches_calculator(
         args.rank,
@@ -135,7 +151,21 @@ def init(args):
     if args.tp_comm_overlap:
         from megatron.training.initialize import _initialize_tp_communicators
 
-        _initialize_tp_communicators()
+        if run_config is None:
+            _initialize_tp_communicators()
+        else:
+            from megatron.training.argument_utils import core_transformer_config_from_args
+
+            # The VLM decoder includes the image tokens in its padded sequence length.
+            sequence_length = (
+                args.decoder_seq_length if getattr(args, "decoder_tp_comm_overlap", False) else args.seq_length
+            )
+            _initialize_tp_communicators(
+                core_transformer_config_from_args(args),
+                sequence_length=sequence_length,
+                micro_batch_size=run_config.train.micro_batch_size,
+                tp_comm_overlap_cfg=args.tp_comm_overlap_cfg,
+            )
 
     if args.custom_megatron_init_path:
         from relax.utils.misc import load_function

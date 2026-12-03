@@ -57,7 +57,9 @@ def _train_step(parameter, optimizer, wrapper, update):
 
 def _worker(rank, root):
     from megatron.core import dist_checkpointing
+    from megatron.core.dist_checkpointing.strategies import torch as strategy_module
     from megatron.core.dist_checkpointing.strategies.torch import TorchDistSaveShardedStrategy
+    from megatron.training import async_utils
 
     from relax.backends.megatron.async_checkpoint import checkpoint_source, install
     from relax.utils.distributed_utils import init_gloo_group
@@ -83,11 +85,13 @@ def _worker(rank, root):
                 async_ckpt_use_cpu_shm=False,
             )
         )
-        # Resolve after install: MCore itself calls the patched strategy getter.
-        from megatron.core.dist_checkpointing.strategies import torch as strategy_module
-
-        _, modules = strategy_module.get_async_strategy("nvrx")
-        queue = modules["AsyncCallsQueue"](persistent=True)
+        if hasattr(strategy_module, "get_async_strategy"):
+            _, modules = strategy_module.get_async_strategy("nvrx")
+            queue = modules["AsyncCallsQueue"](persistent=True)
+            save_kwargs = {"async_strategy": "nvrx"}
+        else:
+            queue = async_utils._async_calls_queue
+            save_kwargs = {}
         strategy = TorchDistSaveShardedStrategy(cached_metadata=True)
         parameter = torch.nn.Parameter(torch.arange(1, 65, device="cuda", dtype=torch.float32) + rank)
         optimizer = torch.optim.Adam([parameter], lr=0.01)
@@ -104,7 +108,7 @@ def _worker(rank, root):
                     str(destination),
                     sharded_strategy=strategy,
                     async_sharded_save=True,
-                    async_strategy="nvrx",
+                    **save_kwargs,
                 )
                 # Establish that both CUDA moments really use the deferred
                 # path before starting the writer, rather than falling back.

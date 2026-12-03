@@ -71,7 +71,7 @@ def test_copied_jit_source_dependencies_are_checked(tmp_path, monkeypatch, insta
 def test_fused_expert_dispatch_preserves_counts_and_gradients(monkeypatch):
     """Execute the patched method without CUDA/TE to check dispatch and
     padding."""
-    from types import SimpleNamespace
+    from types import MethodType, SimpleNamespace
 
     import torch
     from megatron.core.transformer.moe import experts
@@ -112,7 +112,13 @@ def test_fused_expert_dispatch_preserves_counts_and_gradients(monkeypatch):
         calls.append(True)
         return value * 2
 
-    module = SimpleNamespace(config=config, _use_grouped_tensor=False, _fused_ops=(fused,))
+    module = SimpleNamespace(
+        config=config,
+        _use_grouped_tensor=False,
+        _fused_ops=(fused,),
+        linear_fc2=SimpleNamespace(use_bias=False),
+    )
+    module._get_paged_stash_scope = MethodType(experts.TEGroupedMLP._get_paged_stash_scope, module)
     result = experts.TEGroupedMLP._fused_forward(module, hidden, counts, probs)
     result.sum().backward()
     torch.testing.assert_close(hidden.grad, torch.full_like(hidden, 2))

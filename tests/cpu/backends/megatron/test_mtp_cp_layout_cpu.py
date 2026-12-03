@@ -261,22 +261,16 @@ def test_tp2_sequence_parallel_gather_and_flag_restore(monkeypatch, mismatch):
     assert head.sequence_parallel is True
 
 
-def test_mtp_process_rejects_mismatch_before_distributed_roll():
-    namespace = production_namespace(4, 0)
-    load_functions(
-        ROOT / "relax/models/common/chunked_mtp_loss.py",
-        ["_main_update_token_normalization_enabled", "process_mtp_loss"],
-        namespace,
-    )
-    namespace["_chunked_mtp_enabled"] = lambda: True
+def test_mtp_process_rejects_mismatch_before_distributed_roll(monkeypatch):
+    from relax.models.common import chunked_mtp_loss
 
     def forbidden_roll(*args, **kwargs):
         pytest.fail("Invalid mask reached a distributed roll")
 
-    namespace["_roll_mtp_labels_and_mask"] = forbidden_roll
+    monkeypatch.setattr(chunked_mtp_loss, "roll_tensor", forbidden_roll)
     config = Namespace(cross_entropy_loss_fusion=False, mtp_num_layers=1)
     with pytest.raises(ValueError, match="same CP-local layout before rolling"):
-        namespace["process_mtp_loss"](
+        chunked_mtp_loss.process_mtp_loss(
             torch.zeros(2216, 1, 3),
             torch.zeros(1, 1108, dtype=torch.long),
             torch.ones(1, 4432),
