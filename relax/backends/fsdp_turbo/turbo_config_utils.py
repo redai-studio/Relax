@@ -236,7 +236,7 @@ def validate_fsdp_turbo_args(args) -> None:
         problems.append("--fully-async is not supported")
     if getattr(args, "hybrid", False):
         problems.append("--hybrid is not supported")
-    if getattr(args, "sft_predict_interval", None) is not None:
+    if args.sft_predict_interval is not None:
         problems.append("--sft-predict-interval is not supported (SFT on fsdp_turbo runs no rollout service)")
     if args.kl_coef != 0:
         problems.append("--kl-coef must be 0 (reference model is not supported)")

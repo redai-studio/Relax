@@ -1855,7 +1855,7 @@ def _compute_loss_and_metrics(
     is_embedding: bool,
     lm_head_forward: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    if getattr(args, "mtp_only_training", False):
+    if args.mtp_only_training:
         func = mtp_only_loss_function
     else:
         match args.loss_type:

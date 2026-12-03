@@ -80,6 +80,7 @@ def test_streamed_grpo_inline_old_logprobs_match_frozen_pretrain_forward_with_ti
             use_kl_loss=False,
             eps_clip=0.2,
             eps_clip_high=0.28,
+            mtp_only_training=False,
         )
         batch = {
             "advantages": advantages,
@@ -137,6 +138,7 @@ def test_policy_loss_function_dispatches_rloo_objective(monkeypatch):
         custom_pg_loss_reducer_function_path=None,
         entropy_coef=0.0,
         use_kl_loss=False,
+        mtp_only_training=False,
     )
     batch = {
         "advantages": advantages,
@@ -241,6 +243,7 @@ def test_rloo_unequal_lengths_use_global_token_scalar_and_gradient_oracle(monkey
         custom_pg_loss_reducer_function_path=None,
         entropy_coef=0.0,
         use_kl_loss=False,
+        mtp_only_training=False,
     )
     batch = {
         "advantages": advantages,
@@ -306,6 +309,7 @@ def test_get_responses_cp1_returns_matching_empty_chunks_for_empty_response():
         loss_type="policy_loss",
         task_type="causal_lm",
         advantage_estimator=None,
+        mtp_only_training=False,
     )
     logits = torch.randn(1, 3, 11, dtype=torch.float32)
     tokens = torch.tensor([3, 5, 7])
@@ -390,6 +394,7 @@ def test_kl_coefficient_preserves_policy_gradient(monkeypatch, kl_loss_type, coe
         kl_loss_coef=coefficient,
         kl_loss_type=kl_loss_type,
         use_unbiased_kl=False,
+        mtp_only_training=False,
     )
     batch = {
         "advantages": torch.ones_like(log_probs),

@@ -270,6 +270,7 @@ def test_hybrid_training_uses_the_same_stages_with_or_without_recovery(enabled):
     "mode,outcome",
     [
         ("colocate", "success"),
+        ("colocate", "paused"),
         ("hybrid", "success"),
         ("fully_async", "success"),
         ("fully_async", "paused"),
@@ -321,6 +322,7 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
         rank.update_weights.remote.return_value = "tail"
     rank.record_inference_wait.remote.return_value = "wait_recorded"
     rank.finish_training_metrics.remote.return_value = "flushed"
+    rank.finish_training_after_skipped_sync.remote.return_value = "skipped_sync"
     group = object.__new__(RayTrainGroup)
     group._actor_handlers = [rank]
     actor = SimpleNamespace(
@@ -363,7 +365,7 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
                 if enabled:
                     expected += ["release"]
         else:
-            expected += ["flushed"]
+            expected += ["skipped_sync"]
         if mode == "fully_async" and outcome in {"success", "paused"}:
             expected += ["save"]
     assert events == expected

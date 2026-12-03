@@ -25,6 +25,7 @@ def _mk_actor_config(loss_type: str):
         num_critic_only_steps=0,
         start_rollout_id=0,
         tq_config={},
+        generation_task=None,
     )
 
 

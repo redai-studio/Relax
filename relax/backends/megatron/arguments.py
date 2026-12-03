@@ -2,6 +2,7 @@
 
 import ast
 import math
+import os
 from argparse import Namespace
 from typing import Optional
 
@@ -168,9 +169,58 @@ def _validate_linear_cp_mode(args: Namespace, config: Optional[object] = None) -
         )
 
 
+def _validate_qwen38_sft_mok_packing(args: Namespace) -> None:
+    if not getattr(args, "qwen38_sft_mok_packing", False):
+        return
+    from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
+
+    recipe = args.fp8_recipe
+    cp = args.context_parallel_size
+    if not (
+        args.loss_type == "sft"
+        and args.task_type == "causal_lm"
+        and args.colocate
+        and not args.fully_async
+        and not args.hybrid
+        and args.use_dynamic_batch_size
+        and not args.dynamic_context_parallel
+        and not args.allgather_cp
+        and args.qkv_format == "thd"
+        and args.tensor_model_parallel_size == args.pipeline_model_parallel_size == 1
+        and cp > 1
+        and args.moe_megakernel_backend == "mok"
+        and args.fp8
+        and getattr(recipe, "value", recipe) == "mxfp8"
+    ):
+        raise ValueError(
+            "--qwen38-sft-mok-packing requires colocated MoK MXFP8 SFT with dynamic batching, "
+            "THD zigzag packing, TP1/PP1 and a fixed CP size greater than one"
+        )
+    config = args.moe_megakernel_backend_config
+    capacity = config.get("fixed_num_local_tokens") if isinstance(config, dict) else None
+    alignment = vl_cp_document_alignment(args, 1, cp)
+    # Single documents may exceed the microbatch budget (notably at 1M).
+    max_singleton_local_tokens = padded_document_length(args.seq_length, alignment) // cp
+    required = max(512, args.max_tokens_per_gpu, max_singleton_local_tokens)
+    if not isinstance(capacity, int) or capacity % 256 or capacity < required:
+        raise ValueError(
+            f"fixed_num_local_tokens must be a multiple of 256 and at least {required} "
+            "to hold a packed microbatch or a full-length singleton on every MoK rank"
+        )
+
+
 def validate_args(args):
     """Run megatron's own validate_args plus slime-specific megatron
     validations."""
+
+    if getattr(args, "use_megatron_fsdp", False):
+        # Generic launchers use 1 for DDP. MCore checks the driver before Ray starts training actors.
+        key = "CUDA_DEVICE_MAX_CONNECTIONS"
+        inherited = os.environ.get(key)
+        default = "32" if inherited in (None, "1") else inherited
+        connections = str(args.train_env_vars.get(key, default))
+        os.environ[key] = connections
+        args.train_env_vars[key] = connections
 
     if getattr(args, "dynamic_context_parallel", False):
         _validate_dynamic_context_parallel(args)
@@ -226,6 +276,7 @@ def validate_args(args):
         )
 
     _validate_linear_cp_mode(args)
+    _validate_qwen38_sft_mok_packing(args)
     return args
 
 

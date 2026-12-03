@@ -79,6 +79,7 @@ def test_mtp_only_freeze_exposes_only_mtp_parameters(arguments_module, monkeypat
     args = Namespace(
         mtp_only_training=True,
         megatron_to_hf_mode="raw",
+        task_type="causal_lm",
         loss_type="sft",
         only_train_params_name_list=None,
         freeze_params_name_list=None,
@@ -105,7 +106,9 @@ def test_mtp_only_trainable_validation_accepts_frozen_backbone():
     model = _MtpOnlyModel()
     freeze_model_params(
         model,
-        Namespace(only_train_params_name_list=[r"(^|\.)mtp(\.|$)"], freeze_params_name_list=None),
+        Namespace(
+            task_type="causal_lm", only_train_params_name_list=[r"(^|\.)mtp(\.|$)"], freeze_params_name_list=None
+        ),
     )
 
     validate_mtp_only_trainable_params(Namespace(mtp_only_training=True), [model])
@@ -226,7 +229,7 @@ def test_mtp_only_sft_reaches_train_without_weight_backuper(monkeypatch, prepack
     assert should_skip_sft_weight_management(actor.args)
     assert not hasattr(actor, "weights_backuper")
 
-    iterator = SimpleNamespace(close=Mock())
+    iterator = SimpleNamespace(close=Mock(), sft_predict_interval=None)
     data_iterator, num_microbatches = [iterator], [1]
     make_iterator = Mock(return_value=(data_iterator, num_microbatches))
     train = Mock(side_effect=ReachedTrain)

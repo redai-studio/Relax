@@ -27,7 +27,9 @@ def component(request, monkeypatch):
     obj._logger_instance = Mock()
     obj.role = module_name
     obj.step = 0
-    obj.config = Namespace(num_rollout=1, fully_async=True, loss_type="policy_loss", use_health_check=False)
+    obj.config = Namespace(
+        num_rollout=1, fully_async=True, loss_type="policy_loss", use_health_check=False, generation_task=None
+    )
     obj._recovery = RecoveryGate(obj.config, obj.role)
     obj.healthy = Mock()
     obj.data_system_client = Mock()
@@ -116,6 +118,10 @@ async def test_sft_partition_cleanup_overlaps_the_next_step_and_drains_on_exit(c
         colocate=False,
         num_rollout=2,
         use_health_check=False,
+        generation_task=None,
+        eval_prompt_data=None,
+        eval_size=None,
+        sft_predict_interval=None,
     )
     clear_started = threading.Event()
     release_clear = threading.Event()
@@ -211,6 +217,7 @@ async def test_component_constructor_initializes_shared_runner(component, monkey
         start_rollout_id=0,
         loss_type="policy_loss",
         num_rollout=0,
+        generation_task=None,
     )
     initialized = type(component)(healthy=Mock(), pgs=None, num_gpus=1, config=config, role=component.role)
     try:

@@ -31,6 +31,7 @@ def _mk_actor_args(loss_type: str):
         use_opd=False,
         opd_type=None,
         opd_log_prob_top_k=0,
+        generation_task=None,
     )
 
 
@@ -95,6 +96,7 @@ def test_preference_rows_expand_before_generic_rollout_post_processing(monkeypat
         kl_coef=0.0,
         true_on_policy_mode=False,
         use_rollout_logprobs=False,
+        generation_task=None,
     )
     monkeypatch.setattr(stream_dataloader.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
 

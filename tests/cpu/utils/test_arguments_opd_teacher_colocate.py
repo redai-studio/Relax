@@ -75,6 +75,12 @@ def test_sft_invalid_multimodal_strategy_option(arguments_module, argv, expected
 
 def _opd_args() -> SimpleNamespace:
     return SimpleNamespace(
+        generation_task=None,
+        mtp_only_training=False,
+        custom_rm_path=None,
+        preference_max_length=1024,
+        preference_max_completion_length=512,
+        ref_update_interval=None,
         loss_type="grpo",
         lora_rank=0,
         lora_target_modules=None,
