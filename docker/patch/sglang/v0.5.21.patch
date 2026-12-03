@@ -10881,3 +10881,14 @@ diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sgla
          )[0]
          if result.success and self.mm_processor is not None:
              self.mm_processor.clear_preprocess_cache()
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -101,6 +101,7 @@
+     stashed_model_static_state: Any = None
+     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
+     _session: Optional[_WeightUpdateSession] = None
++    _relax_lookup_residency: Any = field(default=None, init=False, repr=False, compare=False)
+
+     @contextmanager
+     def _observe_weight_load(self, source: str) -> Iterator[None]:
