@@ -1531,7 +1531,7 @@ class UpdateWeightFromTensor:
             return
         # All ranks finish the same IPC rounds. Propagate a receiver failure
         # before anyone proceeds to another all-to-all or publishes a version.
-        label = "Routed weight load" if self._route_experts else "Weight load"
+        label = "Weight load" if getattr(self, "_colocate_remote_full", False) else "Routed weight load"
         raise_if_any_rank_failed(error, get_gloo_group(), f"{label} failed")
 
     def _update_weights_adapter_mode(self) -> None:
