@@ -1156,14 +1156,14 @@ def get_data_from_transfer_queue(
     # per micro-batch by get_batch).
     if has_multimodal and mm_inputs is not None:
         rollout_data["multimodal_train_inputs"] = mm_inputs
+    first_stage_only = getattr(args, "first_stage_only_mm_fields", ())
     if (
-        getattr(args, "uses_packed_multimodal_inputs", False)
+        first_stage_only
         and rollout_data.get("multimodal_train_inputs") is not None
-        and not mpu.is_pipeline_first_stage()
+        and mpu.get_pipeline_model_parallel_rank() != 0
     ):
-        # SFT fetches on each rank. Later decoder stages only retain image geometry for routing.
         rollout_data["multimodal_train_inputs"] = [
-            {key: value for key, value in sample.items() if key != "pixel_values"} if sample else None
+            {key: value for key, value in sample.items() if key not in first_stage_only} if sample else None
             for sample in rollout_data["multimodal_train_inputs"]
         ]
 

@@ -50,6 +50,10 @@ class DeepSeekV41ModelProvider(MLAModelProvider):
     def relax_multimodal_input_packer_path(self) -> str | None:
         return "relax.models.deepseekv41.thd.images.pack_image_inputs" if self.relax_is_multimodal else None
 
+    @property
+    def relax_first_stage_only_mm_fields(self) -> tuple[str, ...]:
+        return ("pixel_values",) if self.relax_is_multimodal else ()
+
     def configure_runtime(self, args: Namespace) -> None:
         configure_runtime(self, args)
 

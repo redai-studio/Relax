@@ -281,11 +281,13 @@ def test_provider_uses_text_architecture_without_mutating_hf_config(
     )
     if flattened:
         assert provider.relax_multimodal_input_packer_path is None
+        assert provider.relax_first_stage_only_mm_fields == ()
     else:
         from relax.models.deepseekv41.thd.images import pack_image_inputs
         from relax.utils.misc import load_function
 
         assert load_function(provider.relax_multimodal_input_packer_path) is pack_image_inputs
+        assert provider.relax_first_stage_only_mm_fields == ("pixel_values",)
 
 
 @pytest.mark.parametrize("flattened", [False, True])

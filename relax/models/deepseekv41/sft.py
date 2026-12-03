@@ -2,14 +2,48 @@
 
 """Native DeepSeek-V4.1 multimodal SFT inputs from a trusted local checkpoint."""
 
+from __future__ import annotations
+
 import io
+import os
 import runpy
 from bisect import bisect_right
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    import torch
+
+    from relax.engine.sft.dataset.sample import CanonicalSample
+
+
+def load_tokenizer(name_or_path: str, config: dict, **kwargs: Any) -> Any:
+    from transformers import AutoTokenizer
+
+    from .configuration import register_hf_config
+
+    register_hf_config()
+    tokenizer = AutoTokenizer.from_pretrained(name_or_path, **kwargs)
+    if config.get("model_type") == "deepseek_v41" and config.get("vision_config") and kwargs.get("trust_remote_code"):
+        tokenizer.relax_sft_adapter = DeepSeekV41SFTAdapter(
+            os.path.abspath(name_or_path), int(config["image_token_id"])
+        )
+    return tokenizer
+
+
+def load_processor(name_or_path: str, config: dict, **kwargs: Any) -> DeepSeekV41Processor | None:
+    if config.get("model_type") != "deepseek_v41" or not config.get("vision_config"):
+        return None
+    if not kwargs.get("trust_remote_code"):
+        raise ValueError("The DeepSeek-V4.1 processor uses checkpoint code; set trust_remote_code=True")
+    from relax.utils.data.processing_utils import load_tokenizer
+
+    return DeepSeekV41Processor(load_tokenizer(name_or_path, **kwargs), config)
 
 
 _reference_lock = Lock()
@@ -118,7 +152,80 @@ def compact_ids_and_mask(tokenizer: Any, text: str, spans: list[tuple[int, int]]
     return torch.tensor(encoded["input_ids"], dtype=torch.long), torch.tensor(mask, dtype=torch.long)
 
 
+@dataclass(frozen=True)
+class DeepSeekV41SFTAdapter:
+    model_dir: str
+    image_token_id: int
+
+    def render(
+        self,
+        sample: CanonicalSample,
+        *,
+        tokenizer: Any,
+        idx: int,
+        apply_chat_template_kwargs: dict | None,
+        last_turn_only: bool,
+        ignore_empty_think: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, str | None]:
+        from relax.engine.sft.dataset.raw_text import raw_text_concat_enabled
+
+        text = None
+        if raw_text_concat_enabled():
+            from relax.engine.sft.dataset.chat_template import render_with_loss_mask
+
+            short_ids, short_mask = render_with_loss_mask(
+                sample,
+                tokenizer=tokenizer,
+                apply_chat_template_kwargs=apply_chat_template_kwargs,
+                last_turn_only=last_turn_only,
+                ignore_empty_think=ignore_empty_think,
+            )
+        else:
+            options = {
+                **(apply_chat_template_kwargs or {}),
+                **(sample.metadata.get("apply_chat_template_kwargs") or {}),
+            }
+            last_user = max((i for i, msg in enumerate(sample.messages) if msg.role == "user"), default=-1)
+            messages = [
+                {**vars(msg), "learn": msg.learn and (not last_turn_only or i > last_user)}
+                for i, msg in enumerate(sample.messages)
+            ]
+            text, spans, order = render_conversation(
+                self.model_dir, messages, sample.tools, options, ignore_empty_think=ignore_empty_think
+            )
+            short_ids, short_mask = compact_ids_and_mask(tokenizer, text, spans)
+            images = sample.images or []
+            if len(order) != len(images):
+                raise ValueError(
+                    f"DeepSeek-V4.1 sample {idx} has {len(order)} image references for {len(images)} images"
+                )
+            sample.images = [images[i] for i in order] or None
+        image_slots = int(short_ids.eq(self.image_token_id).sum())
+        if image_slots != len(sample.images or []):
+            raise ValueError(
+                f"DeepSeek-V4.1 sample {idx} has {image_slots} image slots for {len(sample.images or [])} images"
+            )
+        return short_ids, short_mask, text
+
+    @staticmethod
+    def has_image_offsets(mm_inputs: dict | None) -> bool:
+        return mm_inputs is not None and "image_spans" in mm_inputs
+
+    @staticmethod
+    def expand_loss_mask(
+        short_ids: torch.Tensor, short_mask: torch.Tensor, tokens: torch.Tensor, mm_inputs: dict
+    ) -> torch.Tensor:
+        return expand_sft_mask(short_ids, short_mask, tokens, mm_inputs["image_spans"])
+
+    def validate_truncation(self, before: torch.Tensor, after: torch.Tensor, mm_inputs: dict | None) -> None:
+        if self.has_image_offsets(mm_inputs) and before is not after and not before.equal(after):
+            raise ValueError("DeepSeek-V4.1 SFT truncation would invalidate image offsets; use oversize skip")
+
+
 class DeepSeekV41Processor:
+    relax_image_mode_before_ipc = "RGB"
+    relax_uses_native_image_size = True
+
     def __init__(self, tokenizer: Any, config: dict) -> None:
         self.tokenizer = tokenizer
         self.image_token_id = int(config["image_token_id"])
@@ -133,7 +240,7 @@ class DeepSeekV41Processor:
         )
 
     def prompt_token_count(self, text: str, images: list) -> int:
-        ref = _reference(self.tokenizer.deepseek_v41_model_dir, "inference/image_processor.py")
+        ref = _reference(self.tokenizer.relax_sft_adapter.model_dir, "inference/image_processor.py")
         tokens = self.tokenizer.encode(text, add_special_tokens=False)
         if tokens.count(self.image_token_id) != len(images):
             raise ValueError("DeepSeek-V4.1 rendered image slots and media count disagree")
@@ -148,7 +255,7 @@ class DeepSeekV41Processor:
 
         if kwargs.get("videos") or kwargs.get("audio") or kwargs.get("audios"):
             raise ValueError("DeepSeek-V4.1 preprocessing accepts images and text only")
-        ref = _reference(self.tokenizer.deepseek_v41_model_dir, "inference/image_processor.py")
+        ref = _reference(self.tokenizer.relax_sft_adapter.model_dir, "inference/image_processor.py")
         image_list = [] if images is None else images
         compact = self.tokenizer.encode(text, add_special_tokens=False)
         slots = [i for i, token in enumerate(compact) if token == self.image_token_id]

@@ -1,51 +1,33 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Tokenizer registration order without importing ML dependencies or the model
-package."""
+"""Check registration at the data worker's tokenizer entry point."""
 
 from __future__ import annotations
 
-import ast
 import json
-import os
-import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from transformers import AutoTokenizer
 
-
-_SOURCE = Path(__file__).resolve().parents[3] / "relax/utils/data/processing_utils.py"
+from relax.models.deepseekv41 import configuration
+from relax.utils.data.processing_utils import load_tokenizer
 
 
 @pytest.fixture
 def tokenizer_loader(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, list[Any]]:
     events: list[Any] = []
     tokenizer = SimpleNamespace(chat_template=None)
-    configuration = ModuleType("relax.models.deepseekv41.configuration")
-    configuration.register_hf_config = lambda: events.append(("register",))
-    monkeypatch.setitem(sys.modules, configuration.__name__, configuration)
+    monkeypatch.setattr(configuration, "register_hf_config", lambda: events.append(("register",)))
 
     def from_pretrained(name_or_path: str, **kwargs: Any) -> Any:
         events.append(("tokenizer", name_or_path, kwargs))
         return tokenizer
 
-    nodes = [
-        node
-        for node in ast.parse(_SOURCE.read_text()).body
-        if isinstance(node, ast.FunctionDef) and node.name == "load_tokenizer"
-    ]
-    assert len(nodes) == 1
-    namespace = {
-        "os": os,
-        "json": json,
-        "AutoTokenizer": SimpleNamespace(from_pretrained=from_pretrained),
-        "logger": SimpleNamespace(info=lambda *args: None),
-    }
-    module = ast.Module(body=[ast.parse("from __future__ import annotations").body[0], *nodes], type_ignores=[])
-    exec(compile(module, str(_SOURCE), "exec"), namespace)
-    return namespace["load_tokenizer"], tokenizer, events
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", from_pretrained)
+    return load_tokenizer, tokenizer, events
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text", "qwen2", None])

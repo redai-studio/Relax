@@ -21,7 +21,7 @@ from relax.engine.sft.dataset.sample import (
     CanonicalMessage,
     CanonicalSample,
 )
-from relax.utils.data.deepseek_v41 import expand_sft_mask
+from relax.models.deepseekv41.sft import expand_sft_mask
 from relax.utils.data.processor_pool import MediaLoadError, _load_media_for_worker
 
 

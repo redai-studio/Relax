@@ -313,6 +313,7 @@ def get_model_provider_func(
     args.is_vl_model = resolve_is_vl_model(provider, getattr(args, "hf_checkpoint", None))
     args.multimodal_input_packer_path = getattr(provider, "relax_multimodal_input_packer_path", None)
     args.uses_packed_multimodal_inputs = args.multimodal_input_packer_path is not None
+    args.first_stage_only_mm_fields = getattr(provider, "relax_first_stage_only_mm_fields", ())
 
     # Support custom model provider path (similar to --custom-rm-path for reward models)
     if getattr(args, "custom_model_provider_path", None):
