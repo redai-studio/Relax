@@ -216,12 +216,13 @@ def test_selective_mtp_gathers_sp_before_selection(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "fallback", [None, "disabled", "eval", "teacher", "derived", "cp2", "bad_length", "bad_depth"]
+    "fallback", [None, "disabled", "eval", "teacher", "derived", "cp2", "cp2_local_plan", "bad_length", "bad_depth"]
 )
 def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
-    if fallback == "cp2" and not hasattr(patch._mtp_mod, "get_mtp_normalization_counts"):
+    cp_size = 2 if fallback in ("cp2", "cp2_local_plan") else 1
+    if cp_size == 2 and not hasattr(patch._mtp_mod, "get_mtp_normalization_counts"):
         pytest.skip("CP requires the MCore MTP normalization patch")
-    cp_group = SimpleNamespace(size=lambda: 2 if fallback == "cp2" else 1)
+    cp_group = SimpleNamespace(size=lambda: cp_size)
     reductions = []
 
     def all_reduce(counts, *, group):
@@ -247,6 +248,7 @@ def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
         qkv_format="thd",
         relax_sft_selective_mtp_rows=rows[:1] if fallback == "bad_depth" else rows,
         relax_sft_selective_full_rows=7 if fallback == "bad_length" else 8,
+        relax_sft_selective_mtp_cp_size=2 if fallback == "cp2_local_plan" else 1,
     )
 
     def roll(tensor, **_kwargs):
@@ -289,10 +291,10 @@ def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
         input_ids=labels,
         mtp_input_mask=torch.tensor([[1, 1, 0, 1, 1, 0, 1, 1]]) if fallback == "teacher" else None,
     )
-    assert len(reductions) == (2 if fallback == "cp2" else 0)
+    assert len(reductions) == (2 if cp_size == 2 else 0)
     assert len(seen) == 2
     for depth, (selected, rolled_mask) in enumerate(seen):
-        if fallback in (None, "teacher"):
+        if fallback in (None, "teacher", "cp2_local_plan"):
             torch.testing.assert_close(selected, rows[depth])
             if fallback == "teacher":
                 expected = torch.tensor([[1, 0, 0, 0, 0, 1, 0, 0]]) if depth == 0 else torch.zeros(1, 8)

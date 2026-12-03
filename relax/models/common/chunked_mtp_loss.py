@@ -386,6 +386,7 @@ def process_mtp_loss(
     # valid rows, so these plans remain a safe superset at every MTP depth.
     # Keep the runtime layer mask for loss weighting and acceptance counts.
     selected_rows_by_depth = None
+    cp_size = cp_group.size() if cp_group is not None else parallel_state.get_context_parallel_world_size()
     if (
         Envs.RELAX_SFT_SELECTIVE_LOGITS
         and not derived_labels_from_input_ids
@@ -394,7 +395,7 @@ def process_mtp_loss(
         and labels.shape[0] == 1
         and packed_seq_params is not None
         and getattr(packed_seq_params, "qkv_format", None) == "thd"
-        and (cp_group.size() if cp_group is not None else parallel_state.get_context_parallel_world_size()) in (0, 1)
+        and getattr(packed_seq_params, "relax_sft_selective_mtp_cp_size", 1) == max(cp_size, 1)
     ):
         rows = getattr(packed_seq_params, "relax_sft_selective_mtp_rows", None)
         full_rows = getattr(packed_seq_params, "relax_sft_selective_full_rows", None)

@@ -565,16 +565,14 @@ def get_log_probs_and_entropy(
             full_rows = hidden.size(0)
             selected_rows = None
             if Envs.RELAX_SFT_SELECTIVE_LOGITS and selective_logit_rows is not None:
-                cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
-                if cp_size == 1:
-                    expected_rows, indices = selective_logit_rows[sample_idx]
-                    if expected_rows != full_rows:
-                        raise ValueError("Selective logits metadata does not match response length")
-                    # Keep the original head/collective path for all-zero masks.
-                    if 0 < indices.numel() < full_rows:
-                        selected_rows = indices
-                        hidden = hidden.index_select(0, indices)
-                        tokens = tokens.index_select(0, indices)
+                expected_rows, indices = selective_logit_rows[sample_idx]
+                if expected_rows != full_rows:
+                    raise ValueError("Selective logits metadata does not match response length")
+                # Keep the original head/collective path for all-zero masks.
+                if 0 < indices.numel() < full_rows:
+                    selected_rows = indices
+                    hidden = hidden.index_select(0, indices)
+                    tokens = tokens.index_select(0, indices)
 
             log_prob = _chunked_sft_log_probs(
                 hidden,
@@ -1784,7 +1782,10 @@ def sft_loss_function_chunked(
     passing [B, S, H] hidden states and the original output_layer.forward.
     """
     plans = batch.get("selective_logit_rows")
-    if plans and Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
+    cp_size = batch.get("dynamic_cp_size") or mpu.get_context_parallel_world_size()
+    if batch.get("selective_logit_rows_cp_size", 1) != cp_size:
+        plans = None
+    if plans and cp_size == 1 and Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
         # Compare the CPU-built plan against the actual supervision mask
         # after multimodal expansion and alignment.
         coverage = []
