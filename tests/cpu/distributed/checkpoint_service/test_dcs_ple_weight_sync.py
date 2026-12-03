@@ -23,6 +23,7 @@ from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
 from relax.models.deepseek_v4.weight_sync import split_fused_weight_pairs
+from relax.models.qwen3_8.weight_sync import frozen_ple_skip_pattern
 
 
 PLE_NAME = "module.module.decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
@@ -320,6 +321,16 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
     try:
+        # One trainable rank must veto omission even when every rank owns a table.
+        model = torch.nn.Module()
+        table = model
+        for name in ("per_layer_embedding", "ple_embedding", "ngram_embedding"):
+            table.add_module(name, torch.nn.Module())
+            table = getattr(table, name)
+        table.register_parameter("weight", torch.nn.Parameter(torch.ones(2, 2), requires_grad=rank == 1))
+        with patch.dict("os.environ", {"QWEN38_PLE_CPU_OFFLOAD": "1"}):
+            assert frozen_ple_skip_pattern([model], dist.group.WORLD) is None
+
         # topology sequence, explicit rollout-only, raw-only, raw expected, HF expected
         cases = [
             ((1,), False, False, False, True),
@@ -339,6 +350,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                 [] for _ in range(8)
             )
             group_creations = []
+            fail_send = False
 
             def gather(args, name, param):
                 assert name == PLE_NAME
@@ -364,12 +376,14 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
             def send_hf(weights, pbar=None):
                 assert rank == 0 and expect_hf
                 emitted.extend((name, tensor.clone()) for name, tensor in weights)
+                if fail_send:
+                    raise RuntimeError("injected PLE receiver failure")
 
             def send_raw(weights):
                 assert rank == 0 and expect_raw, "raw sender called when raw transfer is disabled"
                 raw.extend((name, tensor.clone()) for name, tensor in weights)
 
-            def request(endpoint, payload=None):
+            def request(endpoint, payload=None, **kwargs):
                 assert rank == 0
                 requests.append(endpoint)
                 return []
@@ -409,11 +423,28 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
             backend._batch_request = request
             backend.http_client = SimpleNamespace(post=post)
             backend.coordinator_url = "http://receiver.invalid"
+            backend.args.rollout_num_gpus_per_engine = 1
+            backend._model_update_groups = None
+            backend._rollout_topology_signature = None
+            backend._find_free_port_in_range = lambda *args: 11000
+            backend._healthcheck_rollout_engines = lambda: set()
+
+            def create_engines(topology):
+                for engine_rank in topology:
+                    backend.rollout_engines[int(engine_rank)] = SimpleNamespace(
+                        flush_cache=SimpleNamespace(remote=lambda: None)
+                    )
+
+            backend._create_rollout_engines = create_engines
 
             with (
                 patch.object(device_direct, "init_process_group", create_raw_group),
                 patch.object(device_direct, "get_gloo_group", lambda: dist.group.WORLD),
                 patch.object(device_direct.ray, "get", lambda value: value),
+                patch.object(device_direct.ray, "kill", lambda actor: None),
+                patch.object(device_direct.ray._private.services, "get_node_ip_address", lambda: "127.0.0.1"),
+                patch.object(device_direct.dist, "destroy_process_group", lambda group: None),
+                patch.object(device_direct.time, "sleep", lambda seconds: None),
                 patch.object(device_direct.device_module, "empty_cache", lambda: cache_releases.append(True)),
             ):
                 for world_size in topologies:
@@ -428,6 +459,10 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                 expected_group = rank == 0 and topologies[0] > 1
                 assert group_creations == ([topologies[0]] if expected_group else [])
                 assert (backend._model_update_groups_for_actor_fwd_ref is not None) == expected_group
+                if skip_ple and not expect_raw:
+                    backend.init_process_group_for_rollout(
+                        {"nodes": {"rollout": {0: {"metadata": {"actor_id": "first"}}}}}
+                    )
                 for step in range(4 if skip_ple else 2):
                     if skip_ple and step == 2:
                         if expect_raw:
@@ -439,9 +474,12 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                                     "pp_groups": {"update_actor_pp_0": "tcp://receiver.invalid:1"},
                                 }
                             )
-                        elif rank == 0:
-                            # One PP source discovers a new engine independently.
-                            backend.param_filter.reset()
+                        else:
+                            # Only the PP source observes the replacement; the
+                            # real initializer invalidates bootstrap for all TP peers.
+                            backend.init_process_group_for_rollout(
+                                {"nodes": {"rollout": {0: {"metadata": {"actor_id": "replacement"}}}}}
+                            )
                     skipped = skip_ple and step in (1, 3)
                     table = torch.arange(24, dtype=torch.float32).reshape(12, 2) + 100 * (4 * case_index + step)
                     local_rows.data.copy_(table[rank * 6 : (rank + 1) * 6])
@@ -457,6 +495,17 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     )
                     for events in event_lists:
                         events.clear()
+                    if skip_ple and not expect_raw and step in (0, 2):
+                        fail_send = True
+                        with pytest.raises(RuntimeError, match="injected PLE receiver failure"):
+                            backend.update_weights_for_rollout(rollout_only, actor_fwd_only)
+                        assert exported == [0], "the failure must occur during an actual PLE send"
+                        assert len(emitted) == int(rank == 0)
+                        assert "/continue_generation" not in requests
+                        fail_send = False
+                        for events in event_lists:
+                            events.clear()
+                    previous_version = backend.weight_version
                     backend.update_weights_for_rollout(rollout_only, actor_fwd_only)
 
                     assert gathered == ([PLE_NAME] if expect_raw and not skipped else [])
@@ -485,7 +534,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     if expect_raw or expect_hf:
                         assert converter_calls == ["init", "configs"]
                         assert cache_releases == [True]
-                        assert backend.weight_version == step + 1
+                        assert backend.weight_version == previous_version + 1
                     else:
                         assert converter_calls == cache_releases == []
                         assert backend.weight_version == 0

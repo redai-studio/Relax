@@ -35,7 +35,8 @@ def test_retained_weight_backup_borrows_only_frozen_host_ple(monkeypatch, kind):
     snapshot = strategy.finish_weight_sync()
     assert snapshot[name].data_ptr() == table.data_ptr()
     torch.testing.assert_close(snapshot[name], table)
-    assert strategy._standalone_cpu_weights == {}
+    cached = strategy._standalone_cpu_weights.get(name)
+    assert cached is None or cached.data_ptr() == table.data_ptr()
     done.synchronize.assert_called_once()
 
 

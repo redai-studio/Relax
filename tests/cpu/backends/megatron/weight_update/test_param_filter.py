@@ -1,12 +1,17 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from argparse import Namespace
+from argparse import ArgumentParser, Namespace
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.models.qwen3_8.weight_sync import frozen_ple_skip_pattern
+from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as _arguments_module_fixture
+
+
+arguments_module = _arguments_module_fixture
 
 
 def _table_model(*, buffer: bool, frozen: bool = True) -> torch.nn.Module:
@@ -40,13 +45,19 @@ def test_qwen38_skip_requires_offloaded_frozen_table(monkeypatch, offload, buffe
     assert (pattern is not None) is expected
 
 
-def test_param_filter_bootstraps_each_consumer_and_retries_full_after_failure(monkeypatch):
+@pytest.mark.parametrize("flag", ["--weight-sync-skip-params", "--qwen38-skip-frozen-ple-sync"])
+def test_param_filter_bootstraps_each_consumer(arguments_module, monkeypatch, flag):
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
-    policy = WeightSyncFilter(Namespace(weight_sync_skip_params=[r"ngram_embedding\.weight$"]), [])
+    arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **kwargs: parser)
+    parser = ArgumentParser()
+    arguments_module.get_slime_extra_args_provider()(parser)
+    argv = [flag, r"ngram_embedding\.weight$"] if flag == "--weight-sync-skip-params" else [flag]
+    args = parser.parse_args(argv)
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    policy = WeightSyncFilter(args, [_table_model(buffer=True)])
     name = "decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
-    for _ in range(2):  # A failed first attempt must not activate omission.
-        policy.begin(("rollout",), object())
-        assert not policy.should_skip(name)
+    policy.begin(("rollout",), object())
+    assert not policy.should_skip(name)
     policy.complete(("rollout",))
     policy.begin(("rollout",), object())
     assert policy.should_skip(name)

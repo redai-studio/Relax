@@ -241,7 +241,10 @@ def test_skipped_weights_survive_rollout_offload_configuration(monkeypatch, sgla
         result, checked = module._compute_server_args(
             args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0
         )
-        assert result.get("enable_weights_cpu_backup", False) is (kind != "disabled")
+        if kind == "disabled":
+            assert "enable_weights_cpu_backup" not in result
+        else:
+            assert result["enable_weights_cpu_backup"] is True
         assert ("enable_weights_cpu_backup" in checked) is (kind != "disabled")
 
 

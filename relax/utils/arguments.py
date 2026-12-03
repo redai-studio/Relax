@@ -1165,6 +1165,19 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             # update weight
             parser.add_argument(
+                "--weight-sync-skip-params",
+                nargs="+",
+                default=None,
+                help="Parameter-name regexes to omit after a successful full weight sync. "
+                "Only select frozen weights; replacement receivers are initialized with a full sync.",
+            )
+            parser.add_argument(
+                "--qwen38-skip-frozen-ple-sync",
+                action="store_true",
+                help="Skip frozen, CPU-offloaded Qwen3.8 PLE tables after the first successful full sync. "
+                "Rollout weight offload requires a full-model CPU backup on inference workers.",
+            )
+            parser.add_argument(
                 "--use-direct-gpu-weight-sync",
                 action="store_true",
                 help="In colocate mode, sync rollout weights directly from actor GPU weights "
