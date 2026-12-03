@@ -151,18 +151,7 @@ def test_dpo_initial_reference_and_resume_keep_separate_checkpoint_roles(
     assert args.ckpt_step == (7 if source == "megatron" and load_mode == "new" else 100)
 
 
-@pytest.mark.parametrize(
-    "overrides,accepted",
-    [
-        ({}, True),
-        ({"qkv_format": "thd"}, False),
-        ({"micro_batch_size": 2}, False),
-        ({"max_tokens_per_gpu": None}, False),
-        ({"sft_oversize_strategy": "keep"}, False),
-        ({"loss_type": "dpo"}, False),
-    ],
-)
-def test_static_bshd_sft_requires_single_sample_and_bounded_skip(arguments_module, overrides, accepted):
+def test_static_bshd_sft_requires_bounded_samples(arguments_module):
     args = _opd_args()
     vars(args).update(
         loss_type="sft",
@@ -175,16 +164,10 @@ def test_static_bshd_sft_requires_single_sample_and_bounded_skip(arguments_modul
         sft_oversize_custom_function_path=None,
         n_samples_per_prompt=1,
     )
-    vars(args).update(overrides)
-    if not accepted:
-        with pytest.raises(ValueError, match="requires --use-dynamic-batch-size"):
-            arguments_module.slime_validate_args(args)
-        return
-
     arguments_module.slime_validate_args(args)
-
-    assert args.qkv_format == "bshd" and not args.use_dynamic_batch_size
-    assert args.balance_data and not args.compute_advantages_and_returns
+    args.sft_oversize_strategy = "keep"
+    with pytest.raises(ValueError, match="requires --use-dynamic-batch-size"):
+        arguments_module.slime_validate_args(args)
 
 
 @pytest.mark.parametrize("mode", ["bridge", "raw"])

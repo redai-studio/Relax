@@ -74,6 +74,9 @@ def replay_method(monkeypatch):
 
     parallel = SimpleNamespace()
     namespace = {"torch": torch, "mpu": parallel, "Callable": Callable, "F": torch.nn.functional}
+    from relax.backends.megatron.cp_utils import needs_unsplit_forward
+
+    namespace["needs_unsplit_forward"] = needs_unsplit_forward
     for name in ("slice_with_cp", "maybe_padded_total_lengths"):
         _load_function("relax/backends/megatron/cp_utils.py", name, namespace)
     fill = _load_function("relax/backends/megatron/actor.py", "fill_routing_replay", namespace)
@@ -195,3 +198,18 @@ def test_fill_routing_replay_cpu_int32_matches_legacy_int64_layout(
                         assert actual.dtype == torch.int32
                         assert actual.device.type == "cpu"
                         assert torch.equal(actual.to(torch.int64), expected)
+
+
+def test_bshd_routing_replay_interleaves_samples_in_local_sequence_order():
+    from relax.backends.megatron.actor import _pack_bshd_routing_replay
+
+    routes = [torch.tensor(ids).view(-1, 1, 1) for ids in ([10, 11, 12, 13, 14], [20, 21])]
+    packed = _pack_bshd_routing_replay(
+        routes,
+        [8, 8],
+        allgather_cp=True,
+        cp_size=2,
+        cp_rank=0,
+        pad_func=lambda values, count: torch.nn.functional.pad(values, (0, 0, 0, 0, 0, count)),
+    )
+    assert packed[:, 0, 0].tolist() == [10, 20, 11, 21, 12, 0, 13, 0]

@@ -303,8 +303,7 @@ def test_score_centering_capture_resolves_real_model_vocab_once(monkeypatch):
     assert calls == ["model"]
 
 
-@pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("with_image", [False, True])
+@pytest.mark.parametrize(("packed", "with_image"), [(False, False), (True, False), (True, True)])
 def test_score_centering_native_generation_appends_resume_without_rescoring(monkeypatch, packed, with_image):
     """Run the real generate function with only its HTTP/processor boundary
     mocked."""

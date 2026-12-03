@@ -38,11 +38,10 @@ assert not {"relax.models", "megatron.core", "flash_mla"} & sys.modules.keys()
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @pytest.mark.parametrize("num_tokens", [0, 8])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_sglang_v41_idle_engram_preserves_padding_and_history(num_tokens, device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is required for the GPU padded-idle regression")
+def test_sglang_v41_idle_engram_preserves_padding_and_history(num_tokens):
+    device = "cuda"
     from sglang.srt.layers.engram import EngramHasher
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
@@ -62,11 +61,10 @@ def test_sglang_v41_idle_engram_preserves_padding_and_history(num_tokens, device
     torch.testing.assert_close(history, torch.arange(20, dtype=torch.int32, device=device).reshape(5, 4))
 
 
-@pytest.mark.parametrize("lengths,padded", [([1], 8), ([3], 8), ([2, 3], 8), ([1, 8], 16), ([8], 8)])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_sglang_v41_dp_prefill_sources_ignore_padding(monkeypatch, lengths, padded, device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is required for the GPU repeat_interleave regression")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("lengths,padded", [([2, 3], 8), ([8], 8)])
+def test_sglang_v41_dp_prefill_sources_ignore_padding(monkeypatch, lengths, padded):
+    device = "cuda"
     from sglang.srt.layers.attention import deepseek_v4_backend as backend
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 

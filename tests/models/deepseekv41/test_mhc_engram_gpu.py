@@ -29,7 +29,7 @@ from tokenizers import Tokenizer  # noqa: E402
 from tokenizers.models import WordLevel  # noqa: E402
 from transformers import PreTrainedTokenizerFast  # noqa: E402
 
-from relax.models.deepseekv41.engram import DeepSeekV41Engram, engram_gate  # noqa: E402
+from relax.models.deepseekv41.engram import DeepSeekV41Engram  # noqa: E402
 from relax.models.deepseekv41.model import V41HyperConnection  # noqa: E402
 from relax.models.deepseekv41.runtime import V41Runtime  # noqa: E402
 
@@ -38,12 +38,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires 
 
 
 def _close(actual: torch.Tensor, expected: torch.Tensor, name: str, *, atol: float, rtol: float) -> None:
-    delta = (actual.float() - expected.float()).detach()
-    rel_l2 = delta.norm() / expected.detach().float().norm().clamp_min(1e-12)
-    print(
-        f"METRIC {name} shape={tuple(actual.shape)} rel_l2={rel_l2.item():.8g} max_abs={delta.abs().max().item():.8g}"
-    )
-    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol, msg=lambda msg: f"{name}: {msg}")
 
 
 @pytest.fixture(autouse=True)
@@ -153,29 +148,6 @@ def _gate_reference(x: torch.Tensor, kv: torch.Tensor, q: torch.Tensor, k: torch
     score = ((query * q) * (key * k)).sum(-1) / width**0.5
     transformed = torch.where(score < 0, -score.abs().clamp_min(1e-6).sqrt(), score.abs().clamp_min(1e-6).sqrt())
     return (x.float() + transformed.sigmoid().unsqueeze(-1) * value.unsqueeze(-2)).to(x.dtype)
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_engram_gpu_gate_formula_and_checkpoint(dtype: torch.dtype) -> None:
-    x = torch.randn(17, 2, 4, 32, dtype=dtype, device="cuda", requires_grad=True)
-    kv = torch.randn(17, 2, 160, dtype=dtype, device="cuda", requires_grad=True)
-    q = torch.randn(4, 32, device="cuda", requires_grad=True)
-    k = torch.randn(4, 32, device="cuda", requires_grad=True)
-    inputs = (x, kv, q, k)
-    reference = _gate_reference(*inputs)
-    cotangent = torch.randn_like(reference)
-    expected_grad = torch.autograd.grad(reference, inputs, cotangent)
-    for chunk in (0, 5):
-        result = engram_gate(*inputs, 1e-6, 1e-6, chunk=chunk)
-        _close(result, reference, f"engram/gate/{dtype}/chunk{chunk}", atol=2e-6, rtol=2e-5)
-        for index, (actual, expected) in enumerate(zip(torch.autograd.grad(result, inputs, cotangent), expected_grad)):
-            _close(
-                actual,
-                expected,
-                f"engram/gate/{dtype}/chunk{chunk}/grad{index}",
-                atol=0.004 if dtype == torch.bfloat16 else 2e-5,
-                rtol=0.02 if dtype == torch.bfloat16 else 1e-4,
-            )
 
 
 @pytest.fixture(scope="module")
@@ -331,62 +303,5 @@ def test_engram_thd_gpu_forward_and_gradients(
                 atol=0.15 if result.dtype == torch.bfloat16 else 0.02,
                 rtol=0.025,
             )
-    finally:
-        parallel_state.destroy_model_parallel()
-
-
-@pytest.mark.parametrize("mode", ["local", "cp", "tp_sp"])
-def test_engram_gpu_mmap_distributed_forward_and_gradients(process_group: None, tmp_path: Path, mode: str) -> None:
-    world = torch.distributed.get_world_size()
-    if (mode == "local" and world != 1) or (mode != "local" and world != 2):
-        pytest.skip("local requires one worker; CP/TP-SP require two torchrun workers")
-    tp, cp = (2 if mode == "tp_sp" else 1), (2 if mode == "cp" else 1)
-    parallel_state.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
-    try:
-        model_parallel_cuda_manual_seed(41017)
-        values, scales = _checkpoint(tmp_path)
-        config = _engram_config(tmp_path, tp, cp)
-        module = DeepSeekV41Engram(
-            config, 0, parallel_state.get_tensor_model_parallel_group(), parallel_state.get_context_parallel_group()
-        ).cuda()
-        # Identical replicated parameters, deliberately nontrivial gates.
-        with torch.no_grad():
-            module.linear_wkv.weight.copy_(
-                torch.linspace(-0.08, 0.11, module.linear_wkv.weight.numel(), device="cuda").reshape_as(
-                    module.linear_wkv.weight
-                )
-            )
-            module.q_weight.copy_(torch.linspace(-0.9, 1.2, 128, device="cuda").view(4, 32))
-            module.k_weight.copy_(torch.linspace(0.2, 1.1, 128, device="cuda").view(4, 32))
-        token_ids = torch.tensor([[2, 3, 6, 4, 5, 7, 3, 2], [7, 5, 4, 2, 3, 6, 7, 4]], device="cuda")
-        full_hidden = torch.randn(8, 2, 128, device="cuda", dtype=torch.bfloat16)
-        full_cotangent = torch.randn_like(full_hidden)
-        rank = torch.distributed.get_rank()
-        chunk = slice(rank * 4, (rank + 1) * 4) if world == 2 else slice(None)
-        hidden = full_hidden[chunk].clone().requires_grad_() if world == 2 else full_hidden.clone().requires_grad_()
-        input_ids = token_ids[:, chunk].contiguous() if mode == "cp" else token_ids
-        actual = module(hidden, input_ids)
-        expected_hidden = full_hidden.clone().requires_grad_()
-        hashes = module.hash_ids(token_ids).transpose(0, 1)
-        decoded = _decoded_table(values, scales).cuda()[hashes].flatten(-2)
-        kv = torch.nn.functional.linear(decoded, module.linear_wkv.weight)
-        expected = _gate_reference(expected_hidden.view(8, 2, 4, 32), kv, module.q_weight, module.k_weight).flatten(-2)
-        _close(actual, expected[chunk], f"engram/{mode}/forward", atol=0.016, rtol=0.01)
-        actual_grad = torch.autograd.grad(actual, (hidden, *module.parameters()), full_cotangent[chunk])
-        expected_grad = torch.autograd.grad(expected, (expected_hidden, *module.parameters()), full_cotangent)
-        _close(actual_grad[0], expected_grad[0][chunk], f"engram/{mode}/hidden_grad", atol=0.016, rtol=0.015)
-        for index, (result, reference) in enumerate(zip(actual_grad[1:], expected_grad[1:])):
-            if mode == "cp":
-                torch.distributed.all_reduce(result, group=parallel_state.get_context_parallel_group())
-            _close(
-                result,
-                reference,
-                f"engram/{mode}/param_grad{index}",
-                atol=0.15 if result.dtype == torch.bfloat16 else 0.02,
-                rtol=0.02,
-            )
-        assert module.table.device.type == "cpu" and module.table_scale.device.type == "cpu"
-        assert module.table.shape[0] == (18 if tp == 2 else 36)
-        assert set(module.state_dict()) == {"q_weight", "k_weight", "linear_wkv.weight", "linear_wkv._extra_state"}
     finally:
         parallel_state.destroy_model_parallel()

@@ -329,6 +329,8 @@ def _distributed_scoring_matrix_worker(rank: int, init_dir: str) -> None:
             _distributed_scoring_worker(rank, f"{init_dir}/{kind}", kind)
         except Exception as exc:
             raise RuntimeError(f"SC scenario {kind} failed on rank {rank}") from exc
+    for recompute in (False, True):
+        _distributed_bshd_scoring_worker(rank, f"{init_dir}/bshd-{recompute}", recompute)
 
 
 def test_scoring_distributed_selected_probabilities_and_gradients(tmp_path):
@@ -421,10 +423,3 @@ def _distributed_bshd_scoring_worker(rank, init_file, recompute):
             assert grad_modes == ([False, True] if recompute else [True])
     finally:
         dist.destroy_process_group()
-
-
-@pytest.mark.parametrize("recompute", [False, True])
-def test_bshd_scoring_cp_multi_sample_candidates_and_empty_rank_gradients(tmp_path, recompute):
-    if not dist.is_available() or not dist.is_gloo_available():
-        pytest.skip("CPU distributed Gloo is unavailable")
-    mp.spawn(_distributed_bshd_scoring_worker, args=(str(tmp_path / "rendezvous"), recompute), nprocs=2, join=True)

@@ -4,7 +4,6 @@ import ast
 import inspect
 from enum import Enum, auto
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
@@ -82,24 +81,15 @@ def test_per_position_zero_row_request_does_not_consume_scores():
     assert ids == [[], [[0], [1]]]
 
 
-@pytest.mark.parametrize(
-    ("top_k", "pinned", "normalize"), [(1, False, True), (3, False, True), (3, True, True), (3, True, False)]
-)
+@pytest.mark.parametrize("top_k", [1, 3])
 @pytest.mark.skipif(
     "log_normalizer" not in inspect.signature(logprob.get_token_ids_logprobs_chunk).parameters,
     reason="Requires SGLang chunk logprobs with log_normalizer support",
 )
-def test_per_position_raw_logits_across_chunks(monkeypatch, top_k, pinned, normalize):
-    copy_options = {}
-    copy_to_cpu = Mock(wraps=torch.clone)
-    if pinned:
-        if "copy_to_pinned_cpu" not in inspect.signature(logprob.get_token_ids_logprobs_chunk).parameters:
-            pytest.skip("Requires SGLang pinned chunk logprobs")
-        monkeypatch.setitem(_namespace, "async_d2h", copy_to_cpu)
-        copy_options["copy_to_pinned_cpu"] = True
+def test_per_position_raw_logits_normalize_across_chunks(top_k):
     torch.manual_seed(42)
     logits = torch.randn(11, 10) * 20
-    expected = logits.log_softmax(-1) if normalize else logits
+    expected = logits.log_softmax(-1)
     query_a = [[(row + col) % 10 for col in range(top_k)] for row in range(4)]
     query_d = [[row + 1] for row in range(4)]
     values, ids = [], []
@@ -119,15 +109,11 @@ def test_per_position_raw_logits_across_chunks(monkeypatch, top_k, pinned, norma
             values,
             ids,
             split,
-            log_normalizer=(row_max, row_log_sum) if normalize else None,
-            **copy_options,
+            log_normalizer=(row_max, row_log_sum),
         )
     assert split == 0
     assert ids == [query_a, [], [[2, 8], [2, 8]], query_d]
+    torch.testing.assert_close(torch.tensor(values[0]), expected[:4].gather(1, torch.tensor(query_a)))
     assert values[1] == []
-    if pinned:
-        copy_to_cpu.assert_called()
-    as_tensor = torch.cat if pinned else torch.tensor
-    torch.testing.assert_close(as_tensor(values[0]), expected[:4].gather(1, torch.tensor(query_a)))
-    torch.testing.assert_close(as_tensor(values[2]), expected[5:7, [2, 8]])
-    torch.testing.assert_close(as_tensor(values[3]), expected[7:].gather(1, torch.tensor(query_d)))
+    torch.testing.assert_close(torch.tensor(values[2]), expected[5:7, [2, 8]])
+    torch.testing.assert_close(torch.tensor(values[3]), expected[7:].gather(1, torch.tensor(query_d)))

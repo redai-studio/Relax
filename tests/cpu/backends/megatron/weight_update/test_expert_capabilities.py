@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 
 pytest.importorskip("megatron.core", reason="Bridge capability tests require Megatron Core", exc_type=ImportError)
@@ -71,3 +72,46 @@ def test_v41_native_bf16_expert_mapping_routes_all_projections_to_the_same_ep_ow
             else:
                 with pytest.raises(ValueError, match="Unsupported routed-expert tensor"):
                     layout.destinations(target)
+
+
+def test_v41_bf16_bridge_chunks_preserve_gate_up_and_standalone_engram():
+    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+
+    from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import _chunk_with_mla_pairing
+    from relax.models.deepseekv41.bridge import DeepSeekV41Bridge
+
+    gate = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)
+    up = gate + 16
+    engram = gate + 32
+    registry = DeepSeekV41Bridge().mapping_registry()
+    converter = BridgeConverter(SimpleNamespace(vocab_size=128), [], quantization_config=None)
+    converter._bridge_task_map = {}
+    converter._hf_alias_checkpoint_keys = frozenset()
+    payload = []
+    for name, tensor in (
+        ("decoder.layers.1.v41_engram.linear_wkv.weight", engram),
+        ("decoder.layers.2.mlp.experts.linear_fc1.weight7", torch.cat((gate, up))),
+    ):
+        module = torch.nn.Module()
+        module.register_parameter("weight", torch.nn.Parameter(tensor))
+        module.config = SimpleNamespace()
+        converter._bridge_task_map[name] = WeightConversionTask(
+            param_name=name,
+            global_param_name=name,
+            mapping=registry.megatron_to_hf_lookup(name),
+            megatron_module=module,
+            param_weight=module.weight,
+        )
+        payload.extend(converter.convert("module.module." + name, tensor))
+
+    chunks = list(_chunk_with_mla_pairing(payload, chunk_size=engram.nbytes + 1))
+    assert [name for name, _ in chunks[0]] == ["layers.1.engram.wkv.weight"]
+    values = dict(item for chunk in chunks for item in chunk)
+    expected = {
+        "layers.1.engram.wkv.weight": engram,
+        "layers.2.ffn.experts.7.w1.weight": gate,
+        "layers.2.ffn.experts.7.w3.weight": up,
+    }
+    assert values.keys() == expected.keys()
+    for name, reference in expected.items():
+        torch.testing.assert_close(values[name], reference, rtol=0, atol=0)

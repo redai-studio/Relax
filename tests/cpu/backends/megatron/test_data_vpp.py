@@ -527,3 +527,29 @@ def test_native_vision_thd_keeps_image_spans_across_cp_and_text_samples(monkeypa
         torch.testing.assert_close(mm["pixel_values"], pixels)
     else:
         assert "pixel_values" not in mm
+
+
+def test_bshd_allgather_ingestion_and_batch_share_physical_cp_length(monkeypatch):
+    from relax.utils.data import stream_dataloader
+
+    data = _load_data_module(monkeypatch)
+    args = Namespace(qkv_format="bshd", data_pad_size_multiplier=1, allgather_cp=True, use_opd=False)
+    monkeypatch.setattr(data, "get_args", lambda: args)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 1, raising=False)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(stream_dataloader, "mpu", data.mpu)
+    monkeypatch.setattr(stream_dataloader.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    batch = {
+        "tokens": [torch.arange(3), torch.arange(10, 16)],
+        "total_lengths": [3, 6],
+        "response_lengths": [2, 3],
+        "loss_masks": [[1, 1], [1, 1, 1]],
+        "rollout_log_probs": [[-1, -2], [-3, -4, -5]],
+    }
+    stream_dataloader.post_process_rollout_data(args, batch)
+    result = data.get_batch(iter([(batch, None)]), list(batch), pad_multiplier=1, qkv_format="bshd", allgather_cp=True)
+    assert result["max_seq_lens"] == [8, 8]
+    assert result["tokens"].tolist() == [[0, 0, 0, 0], [14, 15, 0, 0]]
+    assert result["full_loss_masks"].tolist() == [[0, 0, 0, 0], [1, 0, 0, 0]]
+    assert [values.tolist() for values in result["rollout_log_probs"]] == [[], [-3, -4, -5]]
