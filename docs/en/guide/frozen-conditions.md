@@ -80,7 +80,11 @@ part of this SFT implementation.
 ## Launch and export
 
 The existing image SFT recipe accepts `CONDITION_CACHE_BYTES` and
-`CONDITION_CACHE_ENTRIES`. Its default adapter remains SenseNova. To train Qwen:
+`CONDITION_CACHE_ENTRIES`. Its default adapter remains SenseNova.
+
+Run this example on a dedicated Ray cluster. `RELAX_SKIP_CLUSTER_CLEANUP=1`
+skips the launcher's pre-submission cleanup. The training driver shuts down all
+Ray Serve applications on the cluster when it exits.
 
 ```bash
 MODEL_PATH=/shared/models/Qwen-Image-Edit DATA_ROOT=/shared/data \
@@ -94,8 +98,6 @@ bash scripts/entrypoint/ray-job.sh \
   --model-adapter-path relax.models.qwen_image.edit_sft.QwenImageEditSFTAdapter
 ```
 
-Keep `RELAX_SKIP_CLUSTER_CLEANUP=1` on shared Ray clusters to preserve existing
-jobs, Serve applications and placement groups.
 Use a separate output directory per run. All workers need the complete local
 model snapshot, metadata and images. No model download happens inside training.
 Use the original [image SFT guide](./i2i-sft.md) for data/resume controls.
