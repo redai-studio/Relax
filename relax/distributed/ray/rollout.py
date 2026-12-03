@@ -1607,6 +1607,7 @@ class RolloutManager(ReloadableMixin):
             and not getattr(self.args, "colocate_expert_weight_routing", False)
             and not getattr(self.args, "lora_adapter_mode", False)
             and not getattr(self.args, "use_fault_tolerance", False)
+            and not getattr(self.args, "use_direct_gpu_weight_sync", False)
             and _resolve_rollout_engine_class(self.args) is SGLangEngine
             and bool(self.server.engine_groups)
             and all(
@@ -2323,7 +2324,7 @@ class RolloutManager(ReloadableMixin):
                 "Colocate scale-out requires a training Actor and Ray-native Megatron/SGLang with "
                 "homogeneous regular engines using SGLang PP=DP=1, PG-derived placement, and automatically assigned "
                 "endpoints, a Relax-managed Router, and FULL weights "
-                "(without adapter mode, explicit expert routing, or --use-fault-tolerance)"
+                "(without adapter mode, explicit expert routing, --use-fault-tolerance, or --use-direct-gpu-weight-sync)"
             )
 
         # Mutual exclusion: reject if any scale operation is in progress

@@ -265,6 +265,7 @@ def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, 
 
 def test_independent_engines_reuse_group_and_destroy_only_matching_generation(monkeypatch):
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
+    updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = False
     updater.args = SimpleNamespace(
         offload_train=True,
         colocate=True,

@@ -3135,7 +3135,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 self._report_failed_colocate_full(snapshot["group_name"])
             raise
 
-    def _sync_rollout_weights(self, snapshot: dict | None, retained_source: tuple | None) -> None:
+    def _sync_rollout_weights(
+        self, snapshot: dict | None, retained_source: tuple[dict[str, torch.Tensor], torch.cuda.Event] | None
+    ) -> None:
         retain_actor_weights = retained_source is not None
         if retain_actor_weights:
             from .weight_update.utils import run_rank0_rpc_calls, run_with_distributed_error_check
