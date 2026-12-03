@@ -28,6 +28,11 @@ def patch_glm53_thinking_template(template: str) -> str | None:
     return None
 
 
+def validate_glm53_enable_thinking(kwargs: Mapping[str, Any]) -> None:
+    if "enable_thinking" in kwargs and not isinstance(kwargs["enable_thinking"], bool):
+        raise ValueError("GLM-5.3-Flash enable_thinking must be true or false")
+
+
 def try_patch_glm53_chat_template(
     sample: CanonicalSample,
     template: str | None,
@@ -43,7 +48,6 @@ def try_patch_glm53_chat_template(
     legacy = sample.metadata.get("chat_template_kwargs")
     if "enable_thinking" not in per_sample and isinstance(legacy, Mapping) and "enable_thinking" in legacy:
         resolved["enable_thinking"] = legacy["enable_thinking"]
-    if "enable_thinking" in resolved and not isinstance(resolved["enable_thinking"], bool):
-        raise ValueError("GLM-5.3-Flash enable_thinking must be true or false")
+    validate_glm53_enable_thinking(resolved)
 
     return TemplatePatchResult(template=patched, kwargs=resolved, patch_name="glm53_thinking")

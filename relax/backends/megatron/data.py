@@ -569,7 +569,7 @@ def get_batch(
         # layout for the Bridge, rank-local tokens, and the external SFT loss.
         align_size = 2 * cp_size * mpu.get_tensor_model_parallel_world_size()
         valid_lengths = [t.numel() for t in tokens]
-        padded_lengths = [(length + align_size - 1) // align_size * align_size for length in valid_lengths]
+        padded_lengths = [padded_document_length(length, align_size) for length in valid_lengths]
         padded_tokens = [
             F.pad(t, (0, length - t.numel()), value=pad_token_id)
             for t, length in zip(tokens, padded_lengths, strict=True)
