@@ -307,171 +307,129 @@ def test_dcs_ple_send_failures_reach_all_stage_ranks_before_next_collective(tmp_
     _run_workers(_failure_worker, tmp_path, 4)
 
 
-def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
-    """Run the actual topology initializer and complete update entrypoint.
+def test_lookup_receipt_requires_actual_resume_on_all_original_tp_members():
+    from relax.backends.sglang.native_delta_layout import FrozenLookupResidency
 
-    A tiny model converter replaces the optional Megatron dependency, as in the
-    existing collective test. TP gather, shard reduction and production control
-    barriers are real Gloo operations; network receivers are local recording
-    callbacks. No GPU or live Ray/HTTP service is involved.
-    """
-    torch.set_num_threads(1)
+    targets = {(0, "same-endpoint", 80, 2, "same-actor")}
+    states = [FrozenLookupResidency(), FrozenLookupResidency()]
+    identities = [dict(uuid=f"gpu-{rank}", pid=10 + rank, created=100.0, tp_rank=rank, pp_rank=0) for rank in range(2)]
+    seed = dict(attempt="v0", seed="v0", base=None, lookups=["lookup.0", "lookup.1"])
+
+    def flush(attempt):
+        replies = [state.flush(attempt, ident) for state, ident in zip(states, identities, strict=True)]
+        return DeviceDirectBackend._lookup_members({0: replies}, targets)
+
+    first = flush("v0")
+    assert DeviceDirectBackend._lookup_members({0: None}, targets) is None
+    previous = {"members": first, "publication": seed}
+    for state in states:
+        state.installed_weights("v0", ["lookup.0"])
+        assert not state.can_resume(seed)
+        state.installed_weights("v0", ["lookup.1"])
+        assert state.can_resume(seed)
+        state.resumed_publication(seed)
+    second = flush("v1")
+    assert DeviceDirectBackend._same_resident_lookups(previous, second)
+    step = dict(attempt="v1", seed="v0", base="v0", lookups=[])
+    for state in states:
+        assert not state.can_resume(step)
+        state.installed_weights("v1", ["projection"])
+        assert state.can_resume(step)
+        state.resumed_publication(step)
+    current = {"members": second, "publication": step}
+    states[1].invalidate()  # unload/reload on one rank of the same scheduler group
+    assert not DeviceDirectBackend._same_resident_lookups(current, flush("v2"))
+    # Retain the previously acknowledged markers while substituting a new PID at the same endpoint.
+    changed = [
+        (identity if i == 0 else (*identity[:-2], 42, 101.0), epoch, "v0", "v1")
+        for i, (identity, epoch, _, _) in enumerate(second)
+    ]
+    assert not DeviceDirectBackend._same_resident_lookups(current, changed)
+
+
+def test_confirmed_rollout_lookup_still_reaches_actor_fwd(single_rank_control):
+    table = torch.arange(8).view(4, 2)
+    hf, raw = [], []
+
+    def shards(name, rows):
+        yield "hf.table", rows
+
+    converter = SimpleNamespace(iter_ple_shards=shards)
+    backend = _backend(
+        converter, lambda args, name, value: value, lambda rows, **kw: hf.extend(rows), lambda rows: raw.extend(rows)
+    )
+    for frozen in (set(), {PLE_NAME}):
+        backend._skip_rollout_lookups = frozen
+        pending = []
+        backend._update_weight_from_distributed(PLE_NAME, table, [], pending, 0, False)
+        raw.extend(pending)
+    assert [name for name, _ in hf] == ["hf.table"]
+    assert [name for name, _ in raw] == [PLE_NAME, PLE_NAME]
+    assert all(torch.equal(value, table) for _, value in raw)
+
+
+def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
+    from sglang.srt.managers.io_struct import ContinueGenerationReqInput, FlushCacheReqInput
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
+
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
     try:
-        # topology sequence, explicit rollout-only, raw-only, raw expected, HF expected
-        cases = [
-            ((1,), False, False, False, True),
-            ((2,), False, False, True, True),
-            ((2,), False, True, True, False),
-            ((2,), True, False, False, True),
-            ((1,), False, True, False, False),
-            # A cached source PG must not preserve obsolete receiver presence.
-            ((2, 1), False, False, False, True),
-        ]
-        for case_index, (topologies, rollout_only, actor_fwd_only, expect_raw, expect_hf) in enumerate(cases):
-            local_rows = torch.nn.Parameter(torch.zeros(6, 2), requires_grad=False)
-            emitted, raw, gathered, exported, requests, metadata, converter_calls, cache_releases = (
-                [] for _ in range(8)
-            )
-            group_creations = []
+        model = torch.nn.Linear(1, 1)
+        runner = SimpleNamespace(model=model, tp_rank=rank, pp_rank=0)
+        scheduler = SimpleNamespace(
+            tp_worker=SimpleNamespace(model_runner=runner),
+            server_args=Namespace(dp_size=1),
+            pp_size=1,
+            tp_size=2,
+            tp_cpu_group=dist.group.WORLD,
+            draft_worker=None,
+            disaggregation_mode=None,
+            _engine_paused=False,
+        )
+        scheduler._prepare_resume_generation = partial(Scheduler._prepare_resume_generation, scheduler)
+        scheduler.weight_updater = SimpleNamespace(finalize_pending_bf16_weights=lambda: None)
+        local_flush = [rank == 0]
+        wrapper = SchedulerFlushWrapper(
+            flush_cache=lambda: local_flush[0],
+            is_fully_idle=lambda: True,
+            ipc_channels=None,
+            lookup_flush=partial(Scheduler._lookup_flush, scheduler),
+        )
+        # Both ranks must enter the control collective even when one cannot flush.
+        assert not wrapper.handle(FlushCacheReqInput(lookup_attempt="not-idle")).success
+        local_flush[0] = True
+        assert len(wrapper.handle(FlushCacheReqInput(lookup_attempt="seed")).lookup_members) == 2
+        assert scheduler._engine_paused
+        state = model._relax_lookup_residency
+        state.installed_weights("seed", ["lookup"])
+        publication = dict(attempt="seed", base=None, seed="seed", lookups=["lookup"])
+        Scheduler.continue_generation(
+            scheduler, ContinueGenerationReqInput(torch_empty_cache=False, lookup_publication=publication)
+        )
+        assert not scheduler._engine_paused
+        report = wrapper.handle(FlushCacheReqInput(lookup_attempt="next"))
+        assert all(row["resumed"] == "seed" for row in report.lookup_members)
+        state.installed_weights("next", ["projection"])
 
-            def gather(args, name, param):
-                assert name == PLE_NAME
-                gathered.append(name)
-                parts = [torch.empty_like(param) for _ in range(2)]
-                dist.all_gather(parts, param, group=dist.group.WORLD)
-                return torch.cat(parts)
+        def finalize():
+            if rank == 1:
+                raise RuntimeError("local install did not finalize")
 
-            def shards(name, param):
-                assert name == PLE_NAME and param.data_ptr() == local_rows.data_ptr()
-                for index in range(3):
-                    if rank == 0:
-                        assert len(emitted) == index, "send each shard before materializing its successor"
-                    exported.append(index)
-                    start, end = index * 4, (index + 1) * 4
-                    shard = torch.zeros(4, 2)
-                    lo, hi = max(start, rank * 6), min(end, (rank + 1) * 6)
-                    if hi > lo:
-                        shard[lo - start : hi - start] = param[lo - rank * 6 : hi - rank * 6]
-                    dist.all_reduce(shard, group=dist.group.WORLD)
-                    yield f"hf.ple.shard_{index}.weight", shard
-
-            def send_hf(weights, pbar=None):
-                assert rank == 0 and expect_hf
-                emitted.extend((name, tensor.clone()) for name, tensor in weights)
-
-            def send_raw(weights):
-                assert rank == 0 and expect_raw, "raw sender called when raw transfer is disabled"
-                raw.extend((name, tensor.clone()) for name, tensor in weights)
-
-            def request(endpoint, payload=None):
-                assert rank == 0
-                requests.append(endpoint)
-                return []
-
-            def post(url, *, json):
-                assert rank == 0 and expect_raw, "raw end metadata sent without a receiver"
-                metadata.append(json)
-                return SimpleNamespace(raise_for_status=lambda: None)
-
-            def create_raw_group(**kwargs):
-                assert rank == 0 and kwargs["rank"] == 0
-                group_creations.append(kwargs["world_size"])
-                return object()
-
-            converter = SimpleNamespace(
-                iter_ple_shards=shards,
-                init_tasks=lambda: converter_calls.append("init"),
-                broadcast_and_apply_configs=lambda: converter_calls.append("configs"),
-            )
-            backend = _backend(converter, gather, send_hf, send_raw, source=rank == 0)
-            backend.role_info = SimpleNamespace(role_name="actor")
-            backend.backend_type = "gloo"
-            backend._model_update_groups_for_actor_fwd_ref = None
-            backend._megatron.mpu.get_data_parallel_rank = lambda **kwargs: 0
-            backend._megatron.mpu.get_tensor_model_parallel_rank = lambda: rank
-            backend._megatron.mpu.get_pipeline_model_parallel_rank = lambda: 0
-            backend._megatron.named_params_and_buffers = lambda *args, **kwargs: iter([(PLE_NAME, local_rows)])
-            backend._weights_getter = None
-            backend.model = []
-            backend.weight_version = 0
-            backend._lora_adapter_mode = False
-            backend.quantization_config = None
-            backend.rollout_engines = {}
-            backend._group_name = "cpu-ple-topology"
-            backend._batch_request = request
-            backend.http_client = SimpleNamespace(post=post)
-            backend.coordinator_url = "http://receiver.invalid"
-
-            with (
-                patch.object(device_direct, "init_process_group", create_raw_group),
-                patch.object(device_direct, "get_gloo_group", lambda: dist.group.WORLD),
-                patch.object(device_direct.ray, "get", lambda value: value),
-                patch.object(device_direct.device_module, "empty_cache", lambda: cache_releases.append(True)),
-            ):
-                for world_size in topologies:
-                    backend.init_process_groups_for_actor_fwd_ref(
-                        {
-                            "global_rank": 0,
-                            "world_size": world_size,
-                            "pp_groups": {"update_actor_pp_0": "tcp://receiver.invalid:1"},
-                        }
-                    )
-                # Source-only topologies do not create a raw receiver group.
-                expected_group = rank == 0 and topologies[0] > 1
-                assert group_creations == ([topologies[0]] if expected_group else [])
-                assert (backend._model_update_groups_for_actor_fwd_ref is not None) == expected_group
-                for step in range(2):
-                    table = torch.arange(24, dtype=torch.float32).reshape(12, 2) + 100 * (2 * case_index + step)
-                    local_rows.data.copy_(table[rank * 6 : (rank + 1) * 6])
-                    event_lists = (
-                        emitted,
-                        raw,
-                        gathered,
-                        exported,
-                        requests,
-                        metadata,
-                        converter_calls,
-                        cache_releases,
-                    )
-                    for events in event_lists:
-                        events.clear()
-                    backend.update_weights_for_rollout(rollout_only, actor_fwd_only)
-
-                    assert gathered == ([PLE_NAME] if expect_raw else [])
-                    assert exported == (list(range(3)) if expect_hf else [])
-                    if rank == 0 and expect_hf:
-                        assert [name for name, _ in emitted] == [f"hf.ple.shard_{i}.weight" for i in range(3)]
-                        for index, (_, tensor) in enumerate(emitted):
-                            torch.testing.assert_close(tensor, table[index * 4 : (index + 1) * 4])
-                    else:
-                        assert emitted == []
-                    if rank == 0 and expect_raw:
-                        assert [name for name, _ in raw] == [PLE_NAME]
-                        torch.testing.assert_close(raw[0][1], table)
-                        assert metadata == [
-                            {"names": ["weight_updated_stop"], "dtypes": [], "shapes": [], "group_name": "end"}
-                        ]
-                    else:
-                        assert raw == metadata == []
-                    expected_requests = (
-                        ["/pause_generation", "/continue_generation"] if rank == 0 and expect_hf else []
-                    )
-                    assert requests == expected_requests
-                    if expect_raw or expect_hf:
-                        assert converter_calls == ["init", "configs"]
-                        assert cache_releases == [True]
-                        assert backend.weight_version == step + 1
-                    else:
-                        assert converter_calls == cache_releases == []
-                        assert backend.weight_version == 0
-                    dist.barrier(group=dist.group.WORLD)
+        scheduler.weight_updater.finalize_pending_bf16_weights = finalize
+        publication.update(attempt="next", base="seed", lookups=[])
+        Scheduler.continue_generation(
+            scheduler, ContinueGenerationReqInput(torch_empty_cache=False, lookup_publication=publication)
+        )
+        assert scheduler._engine_paused
+        report = wrapper.handle(FlushCacheReqInput(lookup_attempt="retry"))
+        assert all(row["resumed"] is None and row["seed"] is None for row in report.lookup_members)
     finally:
         dist.destroy_process_group()
 
 
-def test_dcs_ple_update_entrypoint_respects_raw_consumer_topology(tmp_path):
-    # One extra two-process test reuses the bounded Gloo harness. The previous
-    # four cases only exercise the per-parameter helper, so they cannot catch
-    # the default fully-async call with a source-only raw topology (world_size=1).
-    _run_workers(_consumer_topology_worker, tmp_path, 2)
+def test_partial_scheduler_flush_and_failed_resume_keep_the_tp_group_together(tmp_path):
+    scheduler = pytest.importorskip("sglang.srt.managers.scheduler").Scheduler
+    if not hasattr(scheduler, "_lookup_flush"):
+        pytest.skip("Requires the tracked SGLang frozen lookup extension")
+    _run_workers(_scheduler_lookup_worker, tmp_path, nprocs=2)

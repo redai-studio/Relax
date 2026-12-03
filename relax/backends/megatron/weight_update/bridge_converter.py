@@ -660,6 +660,38 @@ class BridgeConverter:
                 named_tensors.append((hf_name + "_packed", tensor.view(torch.uint8)))
         return named_tensors
 
+    def frozen_ple_input(self, name: str, source: torch.Tensor, args: Namespace) -> tuple | None:
+        """Stamp the exact loaded CPU lookup supplied by this publication's
+        weight getter."""
+        from megatron.bridge.models.qwen.qwen4_exp_bridge import PLENGramEmbeddingMapping
+        from megatron.core.transformer.per_layer_embedding import PinnedVocabParallelEmbedding
+
+        _, task = self._lookup_task(_normalize_global_name(name))
+        if task is None or type(task.mapping) is not PLENGramEmbeddingMapping:
+            return None
+        module = task.megatron_module
+        if type(module) is not PinnedVocabParallelEmbedding or not module._table_loaded:
+            return None
+        weight = module.get_buffer("weight")
+        if (
+            weight.requires_grad
+            or weight.device.type != "cpu"
+            or source.dtype != weight.dtype
+            or not source.is_set_to(weight)
+        ):
+            return None  # A separately captured Actor backup has its own lifetime.
+        weight._relax_frozen_lookup = True
+        return (
+            id(weight),
+            weight.data_ptr(),
+            weight._version,
+            tuple(weight.shape),
+            weight.dtype,
+            tuple(task.mapping.hf_param.items()),
+            args.hf_checkpoint,
+            getattr(args, "load", None),
+        )
+
     def iter_ple_shards(
         self, name: str, local_rows: torch.Tensor | None, *, all_pp_stages: bool = False
     ) -> Iterator[tuple[str, torch.Tensor]]:

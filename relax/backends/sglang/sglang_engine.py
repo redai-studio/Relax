@@ -805,7 +805,7 @@ class SGLangEngine(RayActor):
         if method == "flush_cache":
             from relax.distributed.checkpoint_service.backends.device_direct import _flush_dcs_cache
 
-            return _flush_dcs_cache(self.get_url())
+            return _flush_dcs_cache(self.get_url(), **kwargs)
         if method == "make_request":
             endpoint, payload = args
             if endpoint in (

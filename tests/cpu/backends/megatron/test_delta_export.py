@@ -628,3 +628,83 @@ def test_steady_intervals_and_recovery_run_through_the_receiver(options, expecte
             assert source._version == receiver.version == "8" and source._committed_deltas == 5
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_frozen_lookup_flush_after_prestage_replays_only_a_lost_base(monkeypatch, tmp_path, restart):
+    from unittest.mock import Mock
+
+    import torch.distributed as dist
+
+    from relax.backends.megatron.weight_update.delta_export import DeltaWeight
+    from relax.distributed.weight_sync import transport
+    from relax.distributed.weight_sync.config import DeltaSyncConfig
+
+    source = exporter()
+    source.config = DeltaSyncConfig(stream="lookup", transport="nccl_socket", receive_overlap=True)
+    weights = {"weight": torch.zeros(2, 2), "derived": torch.zeros(2)}
+    dist.init_process_group("gloo", init_method=(tmp_path / "gloo").as_uri(), rank=0, world_size=1)
+    try:
+        source.begin(weights)
+        list(source.export(_owner_group=dist.group.WORLD))
+        source.commit()
+        source._version = "0"
+        weights["weight"][0, 0] = 9
+
+        def changed(*args, **kwargs):
+            yield [
+                DeltaWeight(
+                    "hf.weight", (2, 2), torch.float32, torch.tensor([0], dtype=torch.int32), torch.tensor([9.0])
+                )
+            ]
+
+        source.sharded.chunks = changed
+        original, replacement = Mock(), Mock()
+        for channel in (original, replacement):
+            channel.can_reuse.return_value = True
+            channel.connect.return_value = False
+            channel.can_stage.return_value = True
+            channel.route_frame.side_effect = lambda metadata, raw: (metadata, raw)
+            channel.apply.return_value = channel.send.return_value = set()
+            channel.finalize.return_value = {"final_full_names": [], "receivers": [{"force_full_seed": False}]}
+        source.transfer = original
+
+        def reconnect(*args):
+            assert source._version == "0" and not source._acknowledged["weight"].any()
+            assert source._pending is None
+            return replacement
+
+        monkeypatch.setattr(transport, "DeltaTransfer", reconnect)
+        lookup = {"attempt": "new", "same": True, "skip": False, "names": ["hf.lookup"], "publication": {}}
+
+        def flush():
+            # The actual exporter has finished prestaging a real encoded frame; no receiver may install it yet.
+            assert original.stage.called and not original.activate.called
+            lookup["skip"] = not restart
+
+        pause = Mock(side_effect=flush)
+        with source.publication(dist.group.WORLD):
+            result = source.synchronize_lookups(
+                lambda: weights,
+                lookup=lookup,
+                before_first_apply=pause,
+                engines=[],
+                gpu_counts=[],
+                version="1",
+                group=dist.group.WORLD,
+            )
+        pause.assert_called_once()
+        assert result["full"] is restart and source._version == "1"
+        if restart:
+            original.close.assert_called_once()
+            original.activate.assert_not_called()
+            original.finalize.assert_not_called()
+            assert replacement.begin.call_args.kwargs["seed"] is True
+            assert replacement.begin.call_args.kwargs["lookup_attempt"] == "new.seed"
+            replacement.finalize.assert_called_once()
+        else:
+            original.activate.assert_called_once()
+            original.close.assert_not_called()
+            replacement.begin.assert_not_called()
+    finally:
+        dist.destroy_process_group()

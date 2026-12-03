@@ -60,7 +60,9 @@ def _flush_bounds(size: int, pos_bytes: int, val_bytes: int, limit: int) -> tupl
     return begin, value_offset, end
 
 
-def _weight_flushes(weights: Iterable, limit: int) -> Iterator[tuple[list[dict], torch.Tensor, torch.Tensor]]:
+def _weight_flushes(
+    weights: Iterable, limit: int, *, compact_positions: bool = False, scratch_budget_bytes: int = 0
+) -> Iterator[tuple]:
     size = 0
     for (dtype, dense), group in groupby(weights, key=lambda row: (row[2], row[3] is None)):
         entries, indices, values = [], [], []
@@ -94,11 +96,31 @@ def _weight_flushes(weights: Iterable, limit: int) -> Iterator[tuple[list[dict],
         _, _, size = _flush_bounds(size, pos_bytes, count * values[0].element_size(), limit)
         vals = torch.cat(values)
         pos = torch.cat(indices).contiguous().view(torch.uint8) if indices else vals.new_empty(0, dtype=torch.uint8)
+        if compact_positions and not dense:
+            from . import bitmap_codec
+            from .sharded_codec import hash_with_flags
+
+            if (
+                any(bitmap_codec.candidate(e) for e in entries)
+                and bitmap_codec.source_workspace_bytes(entries) <= scratch_budget_bytes
+            ):
+                eligible, flags = bitmap_codec.prepare(entries, pos, vals)
+                value_hash, accepted = hash_with_flags(vals, flags)
+                pos = bitmap_codec.compact(entries, pos, eligible, accepted)
+                yield entries, pos, vals, value_hash
+                continue
         yield entries, pos, vals
 
 
-def encode(weights: Iterable, *, max_bytes: int) -> tuple[dict, torch.Tensor]:
-    return encode_flushes(_weight_flushes(weights, max_bytes), max_bytes=max_bytes)
+def encode(
+    weights: Iterable, *, max_bytes: int, compact_positions: bool = False, scratch_budget_bytes: int = 0
+) -> tuple[dict, torch.Tensor]:
+    return encode_flushes(
+        _weight_flushes(
+            weights, max_bytes, compact_positions=compact_positions, scratch_budget_bytes=scratch_budget_bytes
+        ),
+        max_bytes=max_bytes,
+    )
 
 
 def encode_flushes(
@@ -111,7 +133,7 @@ def encode_flushes(
     """
     slots, flushes, parts = [], [], []
     size = 0
-    for entries, pos, vals in groups:
+    for entries, pos, vals, *cached in groups:
         start = len(slots)
         if (
             not entries
@@ -124,6 +146,8 @@ def encode_flushes(
             or not vals.is_contiguous()
         ):
             raise ValueError("Invalid packed verl positions or values")
+        if len(cached) > 1 or (cached and type(cached[0]) is not int):
+            raise ValueError("Invalid prepared value checksum")
         pos_bytes = entries[-1]["pos_end"]
         if pos.numel() != pos_bytes or vals.numel() != entries[-1]["val_end"]:
             raise ValueError("Packed verl data differs from its slot offsets")
@@ -140,14 +164,20 @@ def encode_flushes(
                 offset=begin,
                 value_offset=value_offset,
                 end=end,
-                encoding="dense" if entries[0]["full"] else "indices",
-                checksum=checksum(pos, vals),
+                encoding="dense"
+                if entries[0]["full"]
+                else "sparse"
+                if any(e["pos_width"] == 0 for e in entries)
+                else "indices",
+                checksum=checksum(pos, vals, value_hash=cached[0]) if cached else checksum(pos, vals),
             )
         )
         size = end
     if not flushes:
         raise ValueError("A wire frame requires at least one tensor")
-    directory = dict(format=2, bytes=size, tensors=slots, flushes=flushes)
+    directory = dict(
+        format=3 if any(f["encoding"] == "sparse" for f in flushes) else 2, bytes=size, tensors=slots, flushes=flushes
+    )
     validate_directory(directory, max_bytes=max_bytes)
     return directory, torch.cat(parts)
 
@@ -166,14 +196,33 @@ def arena_decode_bytes(entries: list[dict]) -> int:
     return largest if largest > NAN_CHUNK_BYTES else 0
 
 
+def receiver_workspace_bytes(entries: list[dict], *, chunk_bytes: int = NAN_CHUNK_BYTES) -> int:
+    """Use one bound at source coalescing and actual scheduler admission."""
+    sizes = [math.prod(e["shape"]) * getattr(torch, e["dtype"]).itemsize for e in entries]
+    bitmap_scratch = 0
+    if any(e.get("pos_width", 4) == 0 for e in entries):
+        from .bitmap_codec import decode_workspace_bytes
+
+        bitmap_scratch = decode_workspace_bytes(entries)
+    return (
+        min(sum(sizes), chunk_bytes)
+        + 4 * max(sizes, default=0)
+        + 8 * max((e["count"] for e in entries if not e["full"]), default=0)
+        + bitmap_scratch
+    )
+
+
 class WireBucket:
     """Batch complete, independently checksummed verl flushes within the proxy
     budget."""
 
-    def __init__(self, limit: int, *, arena_bytes: int = 0, coalesce: bool = True) -> None:
+    def __init__(
+        self, limit: int, *, arena_bytes: int = 0, coalesce: bool = True, workspace_budget_bytes: int = 0
+    ) -> None:
         self.limit = limit
         self.arena_bytes = arena_bytes
         self.coalesce = coalesce
+        self.workspace_budget_bytes = workspace_budget_bytes
         self.peak_coalesced_bytes = 0
         self.decode_bytes = 0
         self.frames = []
@@ -182,6 +231,11 @@ class WireBucket:
     def offer(self, directory: dict, raw: torch.Tensor) -> tuple | None:
         if raw.numel() > self.limit:
             raise ValueError("Single frame exceeds the wire bucket limit")
+        if (
+            self.workspace_budget_bytes
+            and receiver_workspace_bytes(directory["tensors"]) > self.workspace_budget_bytes
+        ):
+            raise ValueError("Single frame exceeds the receiver workspace budget")
         if not self.coalesce:
             # Each encoded input already contains complete native loader groups.
             # Publish its existing storage without retaining or copying another slab.
@@ -192,12 +246,17 @@ class WireBucket:
         decode = arena_decode_bytes(directory["tensors"]) if self.arena_bytes else 0
         combined = _aligned(self.size) + raw.numel()
         largest = max(self.decode_bytes, decode)
+        workspace_exceeded = False
+        if self.frames and self.workspace_budget_bytes:
+            entries = [e for _, old, _ in self.frames for e in old["tensors"]] + directory["tensors"]
+            workspace_exceeded = receiver_workspace_bytes(entries) > self.workspace_budget_bytes
         emit = None
         if self.frames and (
             combined > self.limit
             or (largest and _aligned(combined) + largest > self.arena_bytes)
             or self.entries + count > 4096
             or self.frames[0][1].get("verify") != directory.get("verify")
+            or workspace_exceeded
         ):
             emit = self.finish()
         self.frames.append((_aligned(self.size), directory, raw))
@@ -233,7 +292,7 @@ class WireBucket:
                     )
                 )
             slots.extend(directory["tensors"])
-        directory = dict(format=2, bytes=size, tensors=slots, flushes=groups)
+        directory = dict(format=max(d["format"] for _, d, _ in frames), bytes=size, tensors=slots, flushes=groups)
         if frames[0][1].get("verify"):
             directory["verify"] = True
         return directory, raw
@@ -243,7 +302,7 @@ def validate_directory(meta: dict, *, max_bytes: int) -> None:
     if (
         not isinstance(meta, dict)
         or meta.keys() - {"verify"} != {"format", "bytes", "tensors", "flushes"}
-        or meta["format"] != 2
+        or meta["format"] not in (2, 3)
         or ("verify" in meta and meta["verify"] is not True)
     ):
         raise ValueError("Invalid verl wire directory")
@@ -268,7 +327,8 @@ def validate_directory(meta: dict, *, max_bytes: int) -> None:
             or group["start"] != cursor
             or group["offset"] != _aligned(offset)
             or type(group["checksum"]) is not int
-            or group["encoding"] not in ("dense", "indices")
+            or group["encoding"]
+            not in (("dense", "indices") if meta["format"] == 2 else ("dense", "indices", "sparse"))
         ):
             raise ValueError("Invalid verl flush boundaries")
         dtype = entries[cursor]["dtype"]
@@ -297,16 +357,25 @@ def validate_directory(meta: dict, *, max_bytes: int) -> None:
                 or not 0 <= count <= volume
                 or (dense and count != volume)
                 or (not dense and (volume >= 1 << 31 or _DTYPES[dtype] not in _SPARSE_DTYPES))
-                or slot["pos_width"] != 4
+                or slot["pos_width"] not in ((0, 4) if group["encoding"] == "sparse" else (4,))
                 or slot["pos_start"] != pos
                 or slot["val_start"] != val
             ):
                 raise ValueError("Invalid verl slot coordinates")
-            pos += 0 if dense else 4 * count
+            if not dense and slot["pos_width"] == 0:
+                from .bitmap_codec import bitmap_bytes
+
+                if not count or not volume:
+                    raise ValueError("A bitmap slot requires nonempty positions")
+                pos += bitmap_bytes(volume)
+            else:
+                pos += 0 if dense else 4 * count
             val += count
             if slot["pos_end"] != pos or slot["val_end"] != val:
                 raise ValueError("Invalid verl payload offsets")
         base = _aligned(group["offset"] + pos)
+        if group["encoding"] == "sparse" and not any(e["pos_width"] == 0 for e in entries[cursor:stop]):
+            raise ValueError("A compact sparse flush requires a bitmap slot")
         offset = base + val * _DTYPES[dtype].itemsize
         if group["value_offset"] != base or group["end"] != offset or offset > size:
             raise ValueError("Invalid verl storage ranges")

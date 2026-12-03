@@ -6,7 +6,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import math
 import zlib
 from collections.abc import Iterable
 from typing import Any
@@ -17,6 +16,7 @@ from relax.distributed.weight_sync.codec import (
     WIRE_ALIGNMENT,
     arena_decode_bytes,
     frame_flushes,
+    receiver_workspace_bytes,
     schema_digest,
     validate_directory,
 )
@@ -79,13 +79,7 @@ def validate_transport_storage(model: Any, io: tuple[torch.Tensor, ...]) -> None
 def workspace_bytes(metadata: dict) -> int:
     """Bound NaN expansion, mask/cast scratch and the int64 index
     conversion."""
-    sizes = [math.prod(e["shape"]) * getattr(torch, e["dtype"]).itemsize for e in metadata["tensors"]]
-    largest = max(sizes, default=0)
-    return (
-        min(sum(sizes), CHUNK_BYTES)
-        + 4 * largest
-        + 8 * max((e["count"] for e in metadata["tensors"] if not e["full"]), default=0)
-    )
+    return receiver_workspace_bytes(metadata["tensors"], chunk_bytes=CHUNK_BYTES)
 
 
 class DeltaReceiver:
@@ -112,6 +106,9 @@ class DeltaReceiver:
             "gpu-"
         ) != str(control.get("uuid")).lower().removeprefix("gpu-"):
             raise ValueError("SGLang and its CUDA IPC proxy must share a physical GPU")
+        lookup = getattr(self.model, "_relax_lookup_residency", None)
+        if lookup is not None and not lookup.accepts(control.get("lookup_attempt")):
+            lookup.invalidate()
         self.active = dict(control=control, next_frame=0, schema={}, verified_schema={})
         self.document = None
 
@@ -255,7 +252,7 @@ class DeltaReceiver:
             # Snapshot the fully materialized candidate before starting the independent FULL phase.
             self.verifier = InstalledWeightVerifier(self.model)
         for spec, positions, values in frame_flushes(directory, raw):
-            if workspace is not None and spec["encoding"] == "indices":
+            if workspace is not None and spec["encoding"] in ("indices", "sparse"):
                 spec["decode_workspace"] = workspace
             apply_flush(self.model, spec, positions, values)
         status.zero_()
@@ -303,10 +300,17 @@ class DeltaReceiver:
                 # Charge compilation to the initial FULL before acknowledging it.
                 warmup_copy_present(next(self.model.parameters()))
         status.zero_()
+        if control.get("compact_positions_ack") is True:
+            status[0] = 2
         if payload:
             status[1 + count : 1 + count + len(payload)].copy_(torch.frombuffer(bytearray(payload), dtype=torch.uint8))
         if status.is_cuda:
             torch.cuda.synchronize(status.device)
+        lookup = getattr(self.model, "_relax_lookup_residency", None)
+        if lookup is not None:
+            lookup.installed_weights(
+                active["control"].get("lookup_attempt"), schema if active["control"]["seed"] else ()
+            )
         self.schema, self.version = schema, control["version"]
         self.active = None
 
@@ -353,6 +357,8 @@ def load_delta_weights(model: Any, weights: Iterable[tuple[str, torch.Tensor]]) 
             raise ValueError("Unknown or incomplete receiver command")
     except BaseException as exc:
         receiver.failed = True
+        if lookup := getattr(model, "_relax_lookup_residency", None):
+            lookup.invalidate()
         try:
             receiver.close_verifier()
         except Exception as close_error:

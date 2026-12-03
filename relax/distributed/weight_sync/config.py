@@ -68,6 +68,7 @@ class DeltaSyncConfig:
     verify_every: int = 0
     # Combine encoded NCCL socket frames on ordinary deltas when source memory permits.
     coalesce_delta_frames: bool = True
+    compact_positions: bool = False
 
     @classmethod
     def load(cls, path: str | Path) -> DeltaSyncConfig:
@@ -108,6 +109,7 @@ class DeltaSyncConfig:
             or type(config.sender_pipeline) is not bool
             or type(config.receive_overlap) is not bool
             or type(config.coalesce_delta_frames) is not bool
+            or type(config.compact_positions) is not bool
             or config.transport not in ("tcp", "nccl", "nccl_socket")
         ):
             raise ValueError("Delta mode flags must be boolean and transport must be tcp, nccl or nccl_socket")

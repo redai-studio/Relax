@@ -19,8 +19,12 @@ from .sparse_gather import changed_words, shard_delta_indices
 PLE_TABLE_SUFFIX = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
 
 
+def host_ple_offload_enabled() -> bool:
+    return os.environ.get("QWEN38_PLE_CPU_OFFLOAD") == "1"
+
+
 def is_host_ple_table(name: str) -> bool:
-    return name.endswith(PLE_TABLE_SUFFIX) and os.environ.get("QWEN38_PLE_CPU_OFFLOAD") == "1"
+    return name.endswith(PLE_TABLE_SUFFIX) and host_ple_offload_enabled()
 
 
 class UnsupportedStreamedLayout(ValueError):

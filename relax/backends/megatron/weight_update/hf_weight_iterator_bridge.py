@@ -496,39 +496,15 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
     def frozen_ple_inputs(self, weights: Mapping[str, torch.Tensor]) -> dict[str, tuple] | None:
         """Identify the immutable lookup buffer actually selected for this
         publication."""
-        from megatron.bridge.models.qwen.qwen4_exp_bridge import PLENGramEmbeddingMapping
-        from megatron.core.transformer.per_layer_embedding import PinnedVocabParallelEmbedding
-
         stamps = {}
         for name, global_name in self.host_ple_sources.items():
             key = self._vanilla_key_map.get(name)
             if key is None:
                 continue  # PP non-owner
-            _, task = self._bridge_converter._lookup_task(global_name)
-            if task is None or type(task.mapping) is not PLENGramEmbeddingMapping:
+            stamp = self._bridge_converter.frozen_ple_input(global_name, weights[key], self.args)
+            if stamp is None:
                 return None
-            module = task.megatron_module
-            if type(module) is not PinnedVocabParallelEmbedding or not module._table_loaded:
-                return None
-            weight = module.get_buffer("weight")
-            source = weights[key]
-            if (
-                weight.requires_grad
-                or weight.device.type != "cpu"
-                or source.dtype != weight.dtype
-                or not source.is_set_to(weight)
-            ):
-                return None  # A separately captured Actor backup has its own lifetime.
-            stamps[key] = (
-                id(weight),
-                weight.data_ptr(),
-                weight._version,
-                tuple(weight.shape),
-                weight.dtype,
-                tuple(task.mapping.hf_param.items()),
-                self.args.hf_checkpoint,
-                getattr(self.args, "load", None),
-            )
+            stamps[key] = stamp
         return stamps
 
     def _iter_hf_params(self, megatron_local_weights, *, include_experts=True):

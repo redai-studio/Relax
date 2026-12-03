@@ -136,9 +136,14 @@ def test_frozen_ple_identity_uses_actual_mapped_buffer_and_checkpoint(ple_conver
     assert set(stamp) == {"local"}
     assert iterator.frozen_ple_inputs(dict(weights, local=lookup.weight.detach())) == stamp
     assert iterator.frozen_ple_inputs(dict(weights, local=lookup.weight.clone())) is None
+    from relax.distributed.checkpoint_service.utils import default_weight_loader
+
+    default_weight_loader(lookup.weight, torch.full_like(lookup.weight, 7))
+    updated = iterator.frozen_ple_inputs(weights)
+    assert updated != stamp
     lookup.load_state_dict({"weight": torch.zeros(3, 2)})
     reloaded = iterator.frozen_ple_inputs(weights)
-    assert reloaded != stamp
+    assert reloaded != updated
     iterator.args.hf_checkpoint = "checkpoint2"
     assert iterator.frozen_ple_inputs(weights) != reloaded
     converter._bridge_task_map[name].megatron_module = torch.nn.Embedding(3, 2)

@@ -15,9 +15,8 @@
 """On-wire schema for delta sync: per-parameter manifest, flush container,
 checksum.
 
-One layout: a uint8 positions blob (``indices`` encoding -- int32 absolute
-positions, 4 bytes / nnz) plus a parameter-dtype values tensor, described by a
-per-parameter manifest. Values are sent verbatim in the parameter's dtype.
+Positions use absolute int32 indices or an opt-in word bitmap, followed by
+parameter-dtype values. Values are sent verbatim in the parameter's dtype.
 """
 
 from __future__ import annotations
@@ -40,21 +39,44 @@ class DeltaParam:
     shape: list[int]
     pos_start: int
     pos_end: int
-    pos_width: int  # 2 or 4
+    pos_width: int  # 4 for absolute int32; 0 for a word32 bitmap
     val_start: int
     val_end: int
 
 
-def checksum(positions: torch.Tensor, values: torch.Tensor) -> int:
+def hash_with_flags(tensor: torch.Tensor, flags: torch.Tensor) -> tuple[int, list[int]]:
+    """Read one hash and its device-side admission predicates in one fence."""
+    if flags.device != tensor.device:
+        raise ValueError("Hash predicates must share their payload device")
+    digest = torch.hash_tensor(tensor).reshape(1).view(torch.int64)
+    packed = torch.cat((digest, flags.to(dtype=torch.int64).reshape(-1)))
+    result = packed.cpu().tolist()
+    return int(result[0]) & ((1 << 64) - 1), result[1:]
+
+
+def checksum(
+    positions: torch.Tensor,
+    values: torch.Tensor,
+    *,
+    value_hash: int | None = None,
+    checks: torch.Tensor | None = None,
+) -> int:
     """Wire-corruption check; sender computes pre-flush, receiver post-recv.
 
     Uses ``torch.hash_tensor`` (XOR-reduce over uint64 bitcast); one reduction
     plus one ``.item()`` sync per argument.
     """
-    p = int(torch.hash_tensor(positions).item()) if positions.numel() else 0
+    if checks is None:
+        p = int(torch.hash_tensor(positions).item()) if positions.numel() else 0
+    else:
+        p, valid = hash_with_flags(positions, checks)
+        if not all(valid):
+            raise ValueError("Invalid bitmap position count or tail bits")
     # PyTorch exposes the float8 storage but has no xor reduction for it.
     # Hash the encoded byte, including E8M0, without a numerical conversion.
     if values.element_size() == 1 and values.is_floating_point():
         values = values.view(torch.uint8)
-    v = int(torch.hash_tensor(values).item()) if values.numel() else 0
+    if value_hash is None:
+        value_hash = int(torch.hash_tensor(values).item()) if values.numel() else 0
+    v = value_hash
     return p ^ (v << 1)
