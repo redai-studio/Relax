@@ -570,6 +570,7 @@ def test_expert_slice_loader_registration_preserves_user_loaders(
         sglang_overrides={"custom_weight_loader": existing},
     )
     from relax.backends.sglang.weight_loader import (
+        COLOCATE_NIXL_LOADER,
         EXPERT_IPC_LOADER,
         EXPERT_SLICE_LOADER,
         NATIVE_SYNC_FENCE_LOADER,
@@ -578,7 +579,7 @@ def test_expert_slice_loader_registration_preserves_user_loaders(
 
     expected = list(dict.fromkeys([*(existing or []), EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER]))
     if shard_p2p:
-        expected.extend([EXPERT_IPC_LOADER, TP_IPC_LOADER])
+        expected.extend([EXPERT_IPC_LOADER, TP_IPC_LOADER, COLOCATE_NIXL_LOADER])
     assert result["custom_weight_loader"] == expected
     assert result["custom_weight_loader"] is not existing
 
