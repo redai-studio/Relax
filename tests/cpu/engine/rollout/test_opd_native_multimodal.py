@@ -62,6 +62,7 @@ def _manager(**overrides) -> OpdManager:
         opd_log_prob_top_k=2,
         opd_kl_coef=1.0,
         opd_loss_coef=0.0,
+        opd_fkl_entropy_gate=False,
         opd_teacher_url="http://teacher/generate",
         opd_teacher_routes_map=None,
         sglang_router_ip="student",
@@ -382,7 +383,6 @@ def native_generate(monkeypatch):
         lora_adapter_mode=False,
         sglang_router_policy="round_robin",
         sglang_speculative_algorithm=None,
-        opd_fkl_entropy_gate=False,
     )
     state = SimpleNamespace(
         tokenizer=SimpleNamespace(

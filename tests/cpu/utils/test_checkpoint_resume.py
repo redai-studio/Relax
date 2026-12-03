@@ -68,7 +68,6 @@ def test_fsdp_recovery_keeps_backend_specific_checkpoint_layout(tmp_path):
         no_save_optim=False,
         no_save_rng=False,
         train_backend="fsdp",
-        use_opd=False,
     )
 
     recovery_load_path(args)

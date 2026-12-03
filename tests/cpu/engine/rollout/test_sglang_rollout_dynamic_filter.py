@@ -83,6 +83,7 @@ def run_rollout(monkeypatch: pytest.MonkeyPatch) -> Callable:
             use_rollout_indexer_replay=False,
             lora_rank=0,
             lora_adapter_mode=False,
+            use_opd=False,
         )
         state = SimpleNamespace(
             last_step_current_deficit=0,

@@ -97,7 +97,6 @@ def test_pipeline_accepts_partial_non_sft_arguments():
         train_backend="megatron",
         per_rank_fetch=True,
         loss_type="grpo",
-        use_opd=False,
     )
     configure_sft_data_pipeline(args)
     assert args.per_rank_fetch is True
@@ -114,7 +113,6 @@ def test_pipeline_i2i_fsdp_does_not_require_megatron_arguments():
         train_backend="fsdp",
         max_staleness=1,
         multimodal_keys=None,
-        use_opd=False,
     )
     configure_sft_data_pipeline(args)
     assert not args.per_rank_fetch
