@@ -582,6 +582,8 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         t_convert_total += time.monotonic() - t_g0
                         param_count += 1
                         yield converted
+                        del converted
+                    del param
                     continue
 
                 t_g0 = time.monotonic()
