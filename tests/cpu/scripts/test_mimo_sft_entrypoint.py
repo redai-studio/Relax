@@ -19,6 +19,7 @@ def launch(tmp_path):
     recipes.mkdir(parents=True)
     for recipe in (SCRIPTS / "training/sft").glob("run-mimo-v2.6-flash-*.sh"):
         shutil.copy(recipe, recipes)
+    (tmp_path / "scripts/models").symlink_to(SCRIPTS / "models", target_is_directory=True)
     entry = tmp_path / "scripts/entrypoint"
     entry.mkdir()
     # A regression must never run the local launcher's real process cleanup.
@@ -51,7 +52,6 @@ def launch(tmp_path):
             env={
                 "PATH": f"{tmp_path}:{os.defpath}",
                 "PYTHON": sys.executable,
-                "MODEL_CONFIG_DIR": str(SCRIPTS / "models"),
                 **env,
             },
             text=True,

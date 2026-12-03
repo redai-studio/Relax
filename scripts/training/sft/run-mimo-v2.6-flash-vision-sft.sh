@@ -91,12 +91,6 @@ TRAIN_CMD=(
     "${MODEL_ARGS[@]}" "${CKPT_ARGS[@]}" "${SFT_ARGS[@]}" "${INPUT_ARGS[@]}" "${PERF_ARGS[@]}" "${OPTIMIZER_ARGS[@]}" "$@"
 )
 
-if [[ "${DRY_RUN:-0}" == 1 ]]; then
-    printf '%q ' "${TRAIN_CMD[@]}"
-    printf '\n'
-    exit 0
-fi
-
 # A script used as the entrypoint of an existing Ray Job is already on the driver.
 if [[ -n "${RAY_JOB_CONFIG_JSON_ENV_VAR:-}" ]]; then
     exec "${TRAIN_CMD[@]}"
