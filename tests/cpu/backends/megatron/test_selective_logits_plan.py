@@ -50,7 +50,6 @@ def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge,
     from megatron.core.transformer.multi_token_prediction import roll_tensor
 
     from relax.backends.megatron.loss import get_responses
-    from relax.utils.sft_utils import align_loss_mask_for_sft
 
     cp_size = 4
     widths = [24, 16] if bridge else [16, 8]
@@ -61,7 +60,7 @@ def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge,
     packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=boundaries, cu_seqlens_q_padded=boundaries)
     packed.qsa_select_offsets_cpu = tuple(offsets)
     masks = [torch.tensor([0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1]), torch.tensor([1, 0, 1])]
-    aligned = align_loss_mask_for_sft(masks[0])
+    aligned = torch.tensor([0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0])
     batch = {
         "total_lengths": [11, 7],
         "response_lengths": [11, 3],

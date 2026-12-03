@@ -8,6 +8,16 @@ import torch
 import torch.nn.functional as F
 
 
+def supports_selective_head_rows(output_layer: torch.nn.Module) -> bool:
+    # Megatron's TE MXFP8 output head requires aligned GEMM dimensions.
+    # Compaction can change a valid chunk into an unaligned one.
+    try:
+        from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
+    except ImportError:
+        return True  # Older Megatron builds do not have this output head.
+    return not isinstance(output_layer, TELMHeadColumnParallelLinear)
+
+
 def prepare_selective_logits(batch: dict, args: Namespace) -> None:
     """Attach per-microbatch indices before pinning/copying the CPU batch.
 

@@ -1783,7 +1783,9 @@ def sft_loss_function_chunked(
     """
     plans = batch.get("selective_logit_rows")
     cp_size = batch.get("dynamic_cp_size") or mpu.get_context_parallel_world_size()
-    if batch.get("selective_logit_rows_cp_size", 1) != cp_size:
+    if batch.get("selective_logit_rows_cp_size", 1) != cp_size or not getattr(
+        lm_head_forward, "_relax_supports_selective_rows", True
+    ):
         plans = None
     if plans and cp_size == 1 and Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
         # Compare the CPU-built plan against the actual supervision mask

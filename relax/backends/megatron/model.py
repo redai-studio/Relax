@@ -86,6 +86,7 @@ from .model_provider import (
     validate_mtp_only_trainable_params,
     wrap_model_provider_with_freeze,
 )
+from .selective_logits import supports_selective_head_rows
 
 
 logger = get_logger(__name__)
@@ -261,6 +262,7 @@ def _bypass_output_layer(
     _chunked_call._relax_fused_linear_ce = _fused_ce
     _chunked_call._relax_unfused_head_wgrad = unfused_head_wgrad
     _chunked_call._relax_chunked_grad_overlap_safe = getattr(output_layer, "_relax_chunked_grad_overlap_safe", False)
+    _chunked_call._relax_supports_selective_rows = supports_selective_head_rows(output_layer)
     output_layer.forward = _passthrough
     try:
         yield _chunked_call

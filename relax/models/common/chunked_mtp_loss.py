@@ -13,6 +13,7 @@ from megatron.core.transformer.multi_token_prediction import (
     roll_tensor,
 )
 
+from relax.backends.megatron.selective_logits import supports_selective_head_rows
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
@@ -412,6 +413,7 @@ def process_mtp_loss(
                 and row.numel() <= full_rows
                 for row in rows
             )
+            and supports_selective_head_rows(output_layer)
         ):
             selected_rows_by_depth = rows
             if not getattr(process_mtp_loss, "_selective_logged", False):

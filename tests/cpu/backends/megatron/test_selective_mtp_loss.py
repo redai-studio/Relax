@@ -305,6 +305,65 @@ def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
             assert selected is None
 
 
+def test_mxfp8_mtp_projects_aligned_chunks_with_a_sparse_cp_plan(monkeypatch):
+    te = pytest.importorskip("megatron.core.extensions.transformer_engine")
+    if not hasattr(te, "TELMHeadColumnParallelLinear"):
+        pytest.skip("Megatron does not provide an MXFP8 output head")
+    if not hasattr(patch._mtp_mod, "get_mtp_normalization_counts"):
+        pytest.skip("CP requires the MCore MTP normalization patch")
+
+    class Head(te.TELMHeadColumnParallelLinear):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.weight = torch.nn.Parameter(torch.randn(11, 5))
+            self.sequence_parallel = False
+            self.rows = []
+
+        def forward(self, hidden, weight=None, runtime_gather_output=None):
+            self.rows.append(len(hidden))
+            assert len(hidden) % 8 == 0
+            return F.linear(hidden, self.weight), None
+
+    cp_group = SimpleNamespace(size=lambda: 2)
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SFT_MTP_ACCEPTANCE_METRICS", "0")
+    monkeypatch.setattr(patch, "_resolve_chunk_size", lambda: 16)
+    monkeypatch.setattr(patch, "_main_update_token_normalization_enabled", lambda: False)
+    # Supply the post-exchange local roll and observe the actual MTP loss
+    # passed to autograd. The two chunks still execute the production scorer.
+    monkeypatch.setattr(patch, "_ROLL_TENSOR_PARAMETERS", {"tensors"})
+    monkeypatch.setattr(patch, "roll_tensor", lambda tensors, **_: [F.pad(t[:, 1:], (0, 1)) for t in tensors])
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda counts, *, group: counts.mul_(2))
+    monkeypatch.setattr(patch, "_save_mtp_loss_to_tracker", lambda *_args, **_kwargs: None)
+    captured = []
+
+    def capture_loss(hidden, loss):
+        captured.append(loss)
+        return hidden
+
+    monkeypatch.setattr(patch, "MTPLossAutoScaler", SimpleNamespace(apply=capture_loss))
+    torch.manual_seed(17)
+    head = Head()
+    hidden = torch.randn(64, 1, 5, requires_grad=True)
+    labels = (torch.arange(32) % 11).unsqueeze(0)
+    mask = torch.ones_like(labels)
+    config = SimpleNamespace(
+        mtp_num_layers=1, mtp_loss_scaling_factor=1.0, calculate_per_token_loss=True, mtp_detach_lm_head=False
+    )
+    packed = SimpleNamespace(
+        qkv_format="thd",
+        relax_sft_selective_mtp_rows=(torch.arange(31),),
+        relax_sft_selective_full_rows=32,
+        relax_sft_selective_mtp_cp_size=2,
+    )
+    patch.process_mtp_loss(
+        hidden, labels, mask, head, None, None, True, ce, config, cp_group=cp_group, packed_seq_params=packed
+    )
+    assert head.rows == [16, 16]
+    expected = F.cross_entropy(F.linear(hidden[32:-1, 0], head.weight), labels[0, 1:], reduction="none") * (32 / 31)
+    torch.testing.assert_close(captured[0], F.pad(expected[None], (0, 1)))
+
+
 @pytest.mark.parametrize("all_excluded", [False, True])
 def test_teacher_mask_multi_depth_loss_gradients_and_acceptance(monkeypatch, all_excluded):
     torch.manual_seed(27)
