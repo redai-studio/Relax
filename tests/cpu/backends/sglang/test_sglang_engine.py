@@ -208,8 +208,17 @@ def test_draft_weights_cpu_backup_follows_mtp_and_speculative_config(
     assert _enable_draft_weights_cpu_backup(args, overrides) is expected
 
 
-@pytest.mark.parametrize("omni", [False, True])
-def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engine_module, omni):
+@pytest.mark.parametrize(
+    ("omni", "worker_layout", "ordinary_protocol"),
+    [
+        (False, {"ep_size": 1}, 1),
+        (True, {"ep_size": 16}, 0),
+        (False, {"ep_size": 1, "dp_size": 2, "enable_dp_attention": True}, 0),
+    ],
+)
+def test_expert_sync_layout_uses_runtime_overrides(
+    monkeypatch, expert_sync_engine_module, omni, worker_layout, ordinary_protocol
+):
     from relax.utils import misc
 
     module = expert_sync_engine_module
@@ -222,6 +231,10 @@ def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engi
         "model_path": "/test/runtime-model",
         "tp_size": 16,
         "ep_size": 16,
+        "pp_size": 1,
+        "dp_size": 1,
+        "enable_dp_attention": False,
+        "internal_states": [worker_layout],
         "enable_eplb": True,
         "moe_dp_size": 1,
         "ignored_server_field": "ignored",
@@ -239,6 +252,7 @@ def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engi
     monkeypatch.setattr(module.requests, "get", get)
     monkeypatch.setattr(misc, "get_hf_config", config)
     result = engine.get_expert_weight_sync_layout()
+    assert result["ordinary_tp_protocol"] == ordinary_protocol
     assert result["enable_eplb"] is True
     assert result["num_experts"] == 896
     assert result["num_shared_experts"] == 1

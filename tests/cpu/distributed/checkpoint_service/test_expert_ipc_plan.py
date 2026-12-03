@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from relax.backends.megatron.weight_update import shard_p2p_source as source
 
@@ -27,7 +28,10 @@ def test_cached_expert_rectangles_rebind_without_replanning(monkeypatch):
     assert old.data_ptr() != current.data_ptr()
     torch.testing.assert_close(current, old + 64, rtol=0, atol=0)
     planner.assert_called_once()
-    assert "tensor(" not in repr(vars(cache))
+    old_storage = StorageWeakRef(old.untyped_storage())
+    del old_sources, old
+    planner.reset_mock()
+    assert old_storage.expired()
 
 
 @pytest.mark.parametrize("change", ["alias", "offset", "stride", "replica", "geometry"])

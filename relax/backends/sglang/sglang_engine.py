@@ -890,6 +890,7 @@ class SGLangEngine(RayActor):
     def get_expert_weight_sync_layout(self) -> dict:
         """Return resolved layout settings for opt-in colocated expert routing
         and direct BF16 loading."""
+        from relax.backends.sglang.weight_loader import supports_plain_tp_ipc
         from relax.utils.misc import get_hf_config
 
         if self.node_rank != 0 or self.worker_type != "regular":
@@ -908,6 +909,8 @@ class SGLangEngine(RayActor):
             "tp_size",
             "ep_size",
             "pp_size",
+            "dp_size",
+            "enable_dp_attention",
             "moe_dp_size",
             "dwdp_size",
             "enable_eplb",
@@ -995,7 +998,7 @@ class SGLangEngine(RayActor):
         layout["quantization_config"] = (
             quantization.to_dict() if quantization is not None and not isinstance(quantization, dict) else quantization
         )
-        layout["ordinary_tp_protocol"] = 1
+        layout["ordinary_tp_protocol"] = int(supports_plain_tp_ipc(layout.get))
         return layout
 
     def load_lora_adapter_from_tensors(

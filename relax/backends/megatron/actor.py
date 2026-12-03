@@ -3112,6 +3112,8 @@ class MegatronTrainRayActor(TrainRayActor):
         )
 
     def _collect_initial_shard_specs(self, fallback_reason: str | None, quantization_config) -> None:
+        if self.args.debug_train_only or self.args.debug_rollout_only:
+            return
         from .weight_update.utils import run_with_distributed_error_check
 
         group = get_gloo_group()

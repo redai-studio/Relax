@@ -4,7 +4,7 @@
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -15,6 +15,18 @@ TP_IPC_LOADER = "relax.backends.sglang.shard_p2p_weight_loader.control_tp"
 NATIVE_SYNC_FENCE_LOADER = "relax.backends.sglang.weight_loader.fence_native_weights"
 _SLICE_PREFIX = "relax.expert_slice.v1:"
 _PARAMETER = re.compile(r"model\.layers\.\d+\.mlp\.experts\.(w13_weight|w2_weight)")
+
+
+def supports_plain_tp_ipc(get: Callable[[str], object]) -> bool:
+    tp_size = get("tp_size")
+    return (
+        type(tp_size) is int
+        and tp_size > 0
+        and (get("pp_size"), get("dp_size"), get("ep_size")) == (1, 1, 1)
+        and get("quantization") is None
+        and not (get("enable_dp_attention") or get("enable_lora"))
+        and get("speculative_algorithm") is None
+    )
 
 
 def fence_native_weights(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]]) -> None:

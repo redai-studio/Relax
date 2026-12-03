@@ -11,6 +11,7 @@ import torch
 
 from relax.backends.sglang.weight_loader import EXPERT_IPC_LOADER as EXPERT_IPC_LOADER
 from relax.backends.sglang.weight_loader import TP_IPC_LOADER as TP_IPC_LOADER
+from relax.backends.sglang.weight_loader import supports_plain_tp_ipc
 from relax.distributed.checkpoint_service.backends.shard_p2p.common import worker_identity
 from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import CompiledIPC, validate_target_layouts
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import ExpertGeometry
@@ -248,17 +249,7 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
 
 
 def _decode_command(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]], args) -> dict:
-    if (
-        type(args.tp_size) is not int
-        or args.tp_size <= 0
-        or args.pp_size != 1
-        or args.dp_size != 1
-        or args.ep_size != 1
-        or args.quantization is not None
-        or args.enable_dp_attention
-        or args.enable_lora
-        or args.speculative_algorithm is not None
-    ):
+    if not supports_plain_tp_ipc(lambda name: getattr(args, name)):
         raise ValueError("Expert IPC receiver requires plain BF16 TP/PP1/DP1/EP1")
     if len(weights) != 1 or weights[0][1].numel() != 0:
         raise ValueError("Expert IPC control requires exactly one empty tensor")
@@ -304,9 +295,9 @@ def _control_tp(
             state = getattr(model, "_relax_expert_ipc", None)
             if state is not None:
                 state["failed"] = True
-            lease = getattr(model, "_relax_native_weight_lease", None)
-            if lease is not None:
-                lease.fail()
+            guard = getattr(model, "_relax_native_weight_guard", None)
+            if guard is not None:
+                guard.failed = True
             raise
 
     error, header, command, delivery = None, None, None, None

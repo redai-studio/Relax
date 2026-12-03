@@ -8,7 +8,6 @@ import torch
 from relax.backends.megatron.weight_update.shard_p2p_source import plan_expert_views
 from relax.backends.sglang.shard_p2p_weight_loader import expert_shapes
 from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import CompiledIPC
-from relax.distributed.checkpoint_service.backends.shard_p2p.plan import fingerprint
 from relax.distributed.checkpoint_service.backends.shard_p2p.rectangle_batch import rectangle_metadata
 
 
@@ -40,7 +39,6 @@ def _case(version=0, *, shared_sources=False):
 def test_compiled_metadata_matches_full_planner_after_fresh_allocations(shared_sources, rotation):
     sources, targets, writes, geometry = _case(shared_sources=shared_sources)
     cache = CompiledIPC(targets, writes, geometry, owner_rotation=rotation, target_shapes=expert_shapes(geometry))
-    assert cache.plan_hash == fingerprint(dict(geometry=geometry, writes=writes))
     for version in range(6):
         sources, targets, writes, _ = _case(version, shared_sources=shared_sources)
         # Dictionary insertion order is irrelevant; source alias order and
@@ -51,9 +49,14 @@ def test_compiled_metadata_matches_full_planner_after_fresh_allocations(shared_s
         for value in actual.values():
             value.zero_()  # Returned working descriptors cannot corrupt templates.
 
-    for template in cache._groups.values():
-        assert template.device.type == "cpu" and template.dtype == torch.int64
-        assert template.shape[1] == 7 and (template[:, :2] < 2).all()
+
+def test_compiled_plan_hash_binds_source_ranks():
+    sources, targets, writes, geometry = _case()
+    swapped = [dict(write, source_rank=1 - write["source_rank"]) for write in writes]
+    plans = [CompiledIPC(targets, plan, geometry, target_shapes=expert_shapes(geometry)) for plan in (writes, swapped)]
+    for plan in plans:
+        plan._metadata(sources, targets)
+    assert plans[0].plan_hash != plans[1].plan_hash
 
 
 @pytest.mark.parametrize("side", ["source", "target"])

@@ -46,72 +46,23 @@ def _native_models(manager: Any) -> tuple:
 
 class _WorkerWeightGuard:
     def __init__(self, manager: Any) -> None:
-        from relax.distributed.checkpoint_service.backends.shard_p2p.lifecycle import NativeWeightLease
-
         self.manager = manager
-        self.lease = NativeWeightLease()
         self.models: tuple = ()
-        self.operation_sequence = 0
+        self.failed = False
 
     def refresh(self) -> None:
         import torch
 
-        if self.lease.failed or self.lease.active is not None or self.lease.pending:
-            raise RuntimeError("Native weight allocations are leased or quarantined")
+        if self.failed:
+            raise RuntimeError("Native weight allocations are quarantined")
         models = _native_models(self.manager)
         if not models or any(not isinstance(model, torch.nn.Module) for model in models):
             raise RuntimeError("Native weight guard cannot resolve every actual model")
-        if any(getattr(model, "_relax_native_weight_lease", self.lease) is not self.lease for model in models):
-            raise RuntimeError("Native weights belong to another allocation lease")
+        if any(getattr(model, "_relax_native_weight_guard", self) is not self for model in models):
+            raise RuntimeError("Native weights belong to another scheduler guard")
         for model in models:
-            model._relax_native_weight_lease = self.lease
             model._relax_native_weight_guard = self
         self.models = models
-
-
-def native_weight_lease(model: Any) -> Any:
-    """Resolve proof from the actual scheduler worker before native
-    registration."""
-    guard = getattr(model, "_relax_native_weight_guard", None)
-    if (
-        not isinstance(guard, _WorkerWeightGuard)
-        or getattr(model, "_relax_native_weight_lease", None) is not guard.lease
-        or not any(candidate is model for candidate in guard.models)
-        or not any(candidate is model for candidate in _native_models(guard.manager))
-    ):
-        raise RuntimeError("Remote weights require a guarded actual scheduler model")
-    return guard.lease
-
-
-def commit_native_weight_lease(model: Any, identity: tuple[str, int, str], group: Any) -> None:
-    """Only a complete TP agreement permits native offload after remote
-    writes."""
-    import torch.distributed as dist
-
-    guard = getattr(model, "_relax_native_weight_guard", None)
-    lease = guard.lease if isinstance(guard, _WorkerWeightGuard) else None
-    # A misrouted argument must not move this worker's failure agreement to a
-    # different group and strand the actual TP peers.
-    agreement_group = guard.manager.tp_cpu_group if lease is not None else group
-    header, error = None, None
-    try:
-        lease = native_weight_lease(model)
-        if model._relax_native_weight_guard.manager.tp_cpu_group is not group:
-            raise RuntimeError("Native weight completion used a different TP group")
-        lease.ready(identity)
-        header = identity[:2]
-    except Exception as exc:
-        error = str(exc)
-    try:
-        results = [None] * dist.get_world_size(agreement_group)
-        dist.all_gather_object(results, (header, error), group=agreement_group)
-        if any(peer != header or problem is not None for peer, problem in results):
-            raise RuntimeError(f"Native weight completion was not agreed: {results}")
-        lease.commit(identity)
-    except BaseException:
-        if lease is not None:
-            lease.fail()
-        raise
 
 
 def _guard_native_weights(manager: Any, operation: str) -> _WorkerWeightGuard:
@@ -135,19 +86,13 @@ def _guard_native_weights(manager: Any, operation: str) -> _WorkerWeightGuard:
             raise RuntimeError(f"Native weight lifetime guard rejected {operation}: {outcomes}")
     except BaseException:
         if guard is not None:
-            guard.lease.fail()
+            guard.failed = True
         raise
     return guard
 
 
 def install_native_weight_guard(manager_type: type | None = None) -> None:
-    """Install before SGLang builds its worker dispatcher, never in Ray alone.
-
-    The same guard covers all native weight mutations, including the owning
-    tensor-loader RPC. That RPC may acquire and commit a lease inside its body;
-    subsequent calls never bypass a still-active or failed lease by loader
-    name.
-    """
+    """Guard every SGLang mutation of a model after an IPC update failure."""
     if manager_type is None:
         from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
 
@@ -174,14 +119,11 @@ def install_native_weight_guard(manager_type: type | None = None) -> None:
         def guarded(self, *args, **kwargs):
             guard = _guard_native_weights(self, name)
             try:
-                guard.operation_sequence += 1
                 for model in guard.models:
                     model.__dict__.pop("_relax_weight_sync_reply", None)
                 result = method(self, *args, **kwargs)
-                # A loader returning before remote completion is not permission
-                # for the next request to remap these native allocations.
-                if guard.lease.failed or guard.lease.active is not None or guard.lease.pending:
-                    raise RuntimeError("Native weight loader returned with an unfinished allocation lease")
+                if guard.failed:
+                    raise RuntimeError("Native weight loader quarantined the model")
                 replies = [model.__dict__.pop("_relax_weight_sync_reply", None) for model in guard.models]
                 replies = [reply for reply in replies if reply is not None]
                 if replies and result.success is True:
@@ -190,7 +132,7 @@ def install_native_weight_guard(manager_type: type | None = None) -> None:
                     result.message = replies[0]
                 return result
             except BaseException:
-                guard.lease.fail()
+                guard.failed = True
                 raise
             finally:
                 for model in guard.models:
