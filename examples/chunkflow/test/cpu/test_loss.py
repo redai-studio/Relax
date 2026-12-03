@@ -64,6 +64,7 @@ def test_validation_rejects_unsupported_loss_and_streaming_contracts(options, er
             "fully_async": False,
             "enable_mtp_training": False,
             "use_dynamic_batch_size": False,
+            "use_opsm": False,
             **options,
         },
         mtp_only_training=False,
