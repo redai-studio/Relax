@@ -39,7 +39,12 @@ from relax.utils.reloadable_process_group import retain_process_groups
 
 from ..sglang import FlattenedTensorBucket, FlattenedTensorMetadata, MultiprocessingSerializer
 from .expert_layout import DirectExpertLayout, direct_expert_chunk, expert_slice_chunk
-from .expert_routing import ExpertLayout, validate_bf16_server_layout, validate_server_layout
+from .expert_routing import (
+    ExpertLayout,
+    validate_bf16_server_layout,
+    validate_fp8_server_layout,
+    validate_server_layout,
+)
 from .hf_weight_iterator_base import HfWeightIteratorBase
 from .ipc import dispatch_typed_buckets
 from .ipc_allocator import IpcBucketAllocator
@@ -116,7 +121,11 @@ class UpdateWeightFromTensor:
             and args.colocate
             and args.megatron_to_hf_mode == "bridge"
             and not self.lora_enabled
-            and not quantization_config
+            and (
+                not quantization_config
+                or self.shard_p2p_requested
+                and quantization_config.get("quant_method") == "fp8"
+            )
             and not args.rollout_external
             and isinstance(getattr(args, "num_experts", None), int)
             and args.num_experts > 0
@@ -335,7 +344,7 @@ class UpdateWeightFromTensor:
 
         self._configure_sync_process_groups()
         if getattr(self, "_auto_route_candidate", False) and explicit_placement and not self.use_distribute:
-            self._configure_auto_expert_routing(colocate_gpu_counts, colocate_gpu_offsets)
+            self._configure_auto_expert_routing(colocate_gpu_counts, colocate_gpu_offsets, receiver_layouts)
 
         if self._route_experts and not getattr(self, "_auto_expert_routing", False):
             placement = (tuple(colocate_gpu_offsets), tuple(colocate_gpu_counts))
@@ -446,10 +455,15 @@ class UpdateWeightFromTensor:
                 else f"retain {len(self.process_groups_for_update)} weight-sync groups",
             )
 
-    def _configure_auto_expert_routing(self, gpu_counts: Sequence[int], gpu_offsets: Sequence[int]) -> None:
-        """Negotiate BF16 routing before changing any receiver weights."""
+    def _configure_auto_expert_routing(
+        self, gpu_counts: Sequence[int], gpu_offsets: Sequence[int], receiver_layouts: Sequence[dict] | None = None
+    ) -> None:
+        """Negotiate native expert routing before changing receiver weights."""
         group = get_gloo_group()
-        if self.actor_weight_retention_enabled:
+        fp8 = (self.quantization_config or {}).get("quant_method") == "fp8"
+        if fp8 and (not self.actor_weight_retention_enabled or not receiver_layouts):
+            return
+        if not fp8 and self.actor_weight_retention_enabled:
             # Routed updates can resume generation before the Actor releases its GPU source.
             if dist.get_rank(group=group) == 0:
                 logger.info("Automatic BF16 expert routing disabled for retained Actor weights")
@@ -475,15 +489,22 @@ class UpdateWeightFromTensor:
         dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
         if not ready.item():
             return
-        receivers, reason = _query_receiver_layouts(self.rollout_engines, group)
+        receivers, reason = (receiver_layouts, None) if fp8 else _query_receiver_layouts(self.rollout_engines, group)
         layout = None
         try:
             if reason is not None or not receivers or len(receivers) != len(gpu_counts):
                 raise ValueError(reason or "Missing receiver placement/layout")
             ep_size = receivers[0]["ep_size"]
+            block_size = None
+            validate = validate_fp8_server_layout if fp8 else validate_bf16_server_layout
             for config, count in zip(receivers, gpu_counts, strict=True):
-                validate_bf16_server_layout(config, count, ep_size, self.args.num_experts)
-            layout = ExpertLayout(self.args.num_experts, ep_size, tuple(gpu_offsets), dist.get_world_size(group=group))
+                block = validate(config, count, ep_size, self.args.num_experts)
+                if block_size is not None and block != block_size:
+                    raise ValueError("Native FP8 receivers disagree on their quantization blocks")
+                block_size = block
+            layout = ExpertLayout(
+                self.args.num_experts, ep_size, tuple(gpu_offsets), dist.get_world_size(group=group), block_size
+            )
             configure(layout, payload_group=dist.group.WORLD, metadata_group=group, allow_replicas=True)
         except (ValueError, TypeError, KeyError, RuntimeError) as error:
             reason = str(error)
@@ -496,7 +517,9 @@ class UpdateWeightFromTensor:
         else:
             configure(None)
         if dist.get_rank(group=group) == 0:
-            logger.info("Weight sync BF16 expert routing: %s", layout if agreed.item() else reason or "peer rejected")
+            logger.info(
+                "Weight sync native expert routing: %s", layout if agreed.item() else reason or "peer rejected"
+            )
 
     def _configure_direct_experts(
         self, gpu_counts: Sequence[int], *, receiver_layouts: list[dict] | None = None
@@ -629,7 +652,7 @@ class UpdateWeightFromTensor:
         )
         ordinary = (
             eligible
-            and not (self.lora_enabled or self._route_experts or self.use_distribute)
+            and not (self.lora_enabled or self.use_distribute)
             and self.args.megatron_to_hf_mode == "bridge"
             and 0 < rollout_count <= actor_count
         )
@@ -879,7 +902,7 @@ class UpdateWeightFromTensor:
             and self.args.colocate
             and not getattr(self.args, "hybrid", False)
         )
-        if retained and not self._route_experts:
+        if retained:
             # Fence receiver reads before repacking or releasing the Actor GPU source.
             serialized_empty = [
                 MultiprocessingSerializer.serialize([], output_str=True)
@@ -896,7 +919,7 @@ class UpdateWeightFromTensor:
             call_engines("end_weight_update")
         if self._route_experts or expert_ipc is not None:
             call_engines("update_weight_version", weight_version=str(self.weight_version))
-        if not defer_generation and (self._route_experts or not retained):
+        if not defer_generation and not retained:
             call_engines("continue_generation")
         dist.barrier(group=get_gloo_group())
 

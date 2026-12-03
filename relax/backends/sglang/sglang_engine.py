@@ -1051,9 +1051,11 @@ class SGLangEngine(RayActor):
                     if (
                         result["success"] is True
                         and len(replies) == tp_size
-                        and all(reply == {"supported": True} for reply in replies)
+                        and all(reply.get("supported") is True for reply in replies)
                     ):
                         layout["colocate_nixl_protocol"] = 1
+                        if all(reply.get("native_fp8_experts") for reply in replies):
+                            layout["native_fp8_experts"] = [reply["native_fp8_experts"] for reply in replies]
                 except Exception as exc:
                     layout["colocate_nixl_probe_failed"] = str(exc)
                     logger.error("Colocate NIXL probe failed after worker dispatch: %s", exc)

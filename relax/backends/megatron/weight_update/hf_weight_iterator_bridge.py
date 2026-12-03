@@ -281,6 +281,11 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         rank = dist.get_rank(metadata_group)
         owned, error = [], None
         try:
+            if (
+                layout.fp8_block_size is not None
+                and tuple((self.quantization_config or {}).get("weight_block_size") or ()) != layout.fp8_block_size
+            ):
+                raise ValueError("Native FP8 routing requires matching source and receiver quantization blocks")
             for bucket in source_buckets:
                 for info in bucket:
                     if info.name in self._vanilla_key_map and (
@@ -336,9 +341,10 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
     @property
     def _routed_ipc_budget(self) -> int:
         budget = self.args.update_weight_buffer_size
-        # BF16 uses no quantization scratch and each IPC is acknowledged before
-        # advancing. Preserve the conservative existing MXFP4 staging budget.
-        return max(1, budget // 3) if self.quantization_config else budget
+        # Native FP8 is already bounded by the source and receive plans.
+        if self.quantization_config and self.quantization_config.get("quant_method") != "fp8":
+            return max(1, budget // 3)
+        return budget
 
     def weight_sync_process_groups(self) -> list[dist.ProcessGroup]:
         """All collectives used by this iterator, including ordinary TP/ETP."""
@@ -383,7 +389,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         del tensor
                 raw_bytes = sum(info.size for info in bucket_infos if info.src_rank == router.rank)
                 if sum(t.numel() * t.element_size() for _, t in converted) > raw_bytes:
-                    raise ValueError("Routed MXFP4 tensors exceed their source-byte budget")
+                    raise ValueError("Routed expert tensors exceed their source-byte budget")
             except Exception as exc:
                 error = str(exc)
             convert_seconds += time.monotonic() - start

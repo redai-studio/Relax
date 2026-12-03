@@ -510,6 +510,15 @@ class BridgeConverter:
         Keep MTP/tower experts on the ordinary path. Transposes and fused
         projections remain handled by convert(), including Qwen3.5 mappings.
         """
+        quantization = self._quantization_config or {}
+        fp8 = quantization.get("quant_method") == "fp8"
+        if fp8:
+            from ..sglang import should_deepgemm_weight_requant_ue8m0
+
+            if should_deepgemm_weight_requant_ue8m0 is None or should_deepgemm_weight_requant_ue8m0(
+                weight_block_size=quantization.get("weight_block_size", (128, 128))
+            ):
+                return False
         global_name = _normalize_global_name(name)
         source = re.search(r"\.experts\.linear_fc([12])\.weight(\d+)$", global_name)
         if source is None or re.search(r"(?:^|\.)(?:mtp\w*|nextn\w*|multi_token_prediction)(?:\.|$)", global_name):
@@ -528,6 +537,8 @@ class BridgeConverter:
                 projections.add("up")
             elif output.endswith(".experts.down_proj"):
                 output = output.removesuffix(".down_proj") + f".{expert}.down_proj.weight"
+            if fp8 and output not in self._hf_fp8_scale_names:
+                return False
             coordinate = bf16_expert_projection(output)
             if coordinate is None or coordinate[0] != expert:
                 return False

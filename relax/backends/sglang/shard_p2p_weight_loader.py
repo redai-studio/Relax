@@ -627,6 +627,8 @@ def _control_tp(
         elif command["op"] == "probe_nixl":
             from relax.distributed.checkpoint_service.backends.shard_p2p.remote.common import create_agent
 
+            from .native_expert_layout import describe_native_fp8_experts
+
             try:
                 guard = getattr(model, "_relax_native_weight_guard", None)
                 if guard is None or len(guard.models) != 1 or guard.models[0] is not model:
@@ -639,6 +641,13 @@ def _control_tp(
                 reply = dict(supported=False, reason=str(exc))
             else:
                 reply = dict(supported=True)
+                try:
+                    native_experts = describe_native_fp8_experts(model)
+                except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                    logger.info("Native FP8 expert layout is unavailable: %s", exc)
+                    native_experts = None
+                if native_experts is not None:
+                    reply["native_fp8_experts"] = native_experts
         elif command["op"] == "bind_epoch":
             reply = _bind_epoch(model, command, tp_rank)
         else:
