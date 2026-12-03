@@ -68,7 +68,7 @@ def _insert_teacher_response_prefix(
 
 
 def is_opd_enabled(args, evaluation: bool = False) -> bool:
-    return not evaluation and args.use_opd and getattr(args, "opd_type", None) == "sglang"
+    return not evaluation and getattr(args, "use_opd", False) and getattr(args, "opd_type", None) == "sglang"
 
 
 def is_teacher_routing_enabled(args, evaluation: bool = False) -> bool:
