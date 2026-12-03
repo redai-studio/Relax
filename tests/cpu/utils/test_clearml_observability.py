@@ -38,6 +38,7 @@ def args(tmp_path):
         dump_agentic_obs=str(tmp_path),
         agentic_obs_run_id="run-1",
         reward_key=None,
+        start_rollout_id=None,
     )
 
 

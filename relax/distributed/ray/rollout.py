@@ -5686,13 +5686,13 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
 
 def _resolve_sglang_config(args) -> SglangConfig:
     """Build a SglangConfig from args, choosing the right source."""
-    if getattr(args, "sglang_config", None) is not None:
+    if args.sglang_config is not None:
         config = SglangConfig.from_yaml(args.sglang_config)
         # Validate total GPUs match.
         expected = args.rollout_num_gpus
         actual = config.total_num_gpus
         assert actual == expected, f"sglang_config total GPUs ({actual}) != rollout_num_gpus ({expected})"
-    elif getattr(args, "prefill_num_servers", None) is not None:
+    elif args.prefill_num_servers is not None:
         config = SglangConfig.from_prefill_num_servers(args)
     else:
         # Default: single regular group.

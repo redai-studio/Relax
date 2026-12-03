@@ -398,6 +398,7 @@ def test_advantages_advances_after_actor_retires_final_batch(tq_factory, streami
                 fully_async=True,
                 use_dynamic_batch_size=streaming,
                 true_on_policy_mode=True,
+                megatron_to_hf_mode="raw",
                 kl_coef=0,
                 use_kl_loss=False,
                 use_rollout_logprobs=True,

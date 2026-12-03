@@ -30,6 +30,8 @@ def _args(**overrides):
         _sft_dataset_names=("general", "code/a", "unused"),
     )
     values.update(overrides)
+    values.setdefault("recompute_loss_function_use_reentrant", True)
+    values.setdefault("use_rollout_indexer_replay", False)
     return SimpleNamespace(**values, mtp_only_training=False)
 
 

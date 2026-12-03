@@ -13,8 +13,12 @@ import pytest
 from relax.utils import s3_model_loader as m
 
 
-def _make_s3_args(*, s3_model_download_workers: int = 20, **fields):
-    return SimpleNamespace(s3_model_download_workers=s3_model_download_workers, **fields)
+def _make_s3_args(*, s3_model_download_workers: int = 20, enable_mtp_training: bool = False, **fields):
+    return SimpleNamespace(
+        s3_model_download_workers=s3_model_download_workers,
+        enable_mtp_training=enable_mtp_training,
+        **fields,
+    )
 
 
 @pytest.fixture(autouse=True)
