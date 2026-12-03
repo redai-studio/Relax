@@ -29,6 +29,12 @@ def supports_tp_shard_ipc(get: Callable[[str], object]) -> bool:
     )
 
 
+def supports_expert_shard_layout(get: Callable[[str], object]) -> bool:
+    return (
+        (get("dp_size"), get("ep_size")) == (1, 1) and get("quantization") is None and not get("enable_dp_attention")
+    )
+
+
 def normalize_shard_control_response(response: dict | None, load_format: str | None) -> dict | None:
     """DP schedulers can return the same TP-group reply separated by pipes."""
     if load_format not in (COLOCATE_NIXL_LOADER, EXPERT_IPC_LOADER, TP_IPC_LOADER):

@@ -273,7 +273,6 @@ def test_expert_consumer_qualifies_without_enabling_backup_overlap(module, monke
     updater.args.megatron_to_hf_mode = "bridge"
     updater.args.rollout_num_gpus_per_engine = 1
     updater.rollout_engines = [object()]
-    monkeypatch.setattr(module.dist, "get_world_size", lambda group: 1)
     monkeypatch.setattr(module.dist, "get_rank", lambda group: 0)
     monkeypatch.setattr(
         module.dist, "all_reduce", lambda value, **kwargs: value.zero_() if rejected == "peer" else None
@@ -285,12 +284,12 @@ def test_expert_consumer_qualifies_without_enabling_backup_overlap(module, monke
         dp_size=2 if dp_attention else 1,
         ep_size=1,
         enable_dp_attention=dp_attention,
-        ordinary_tp_protocol=int(not dp_attention),
+        ordinary_tp_protocol=1,
     )
     updater._configure_colocate_expert_ipc(
         ["node", "other-node" if rejected == "remote_source" else "node"],
         [receiver],
     )
     assert updater._colocate_expert_ipc_enabled == (rejected is None)
-    assert updater._colocate_tp_ipc_enabled == (rejected is None)
+    assert updater._colocate_tp_ipc_enabled == (rejected in (None, "dp_attention"))
     assert updater.actor_weight_retention_enabled

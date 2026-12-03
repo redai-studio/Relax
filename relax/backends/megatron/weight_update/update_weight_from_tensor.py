@@ -21,6 +21,7 @@ from relax.backends.sglang.weight_loader import (
     EXPERT_SLICE_LOADER,
     NATIVE_SYNC_FENCE_LOADER,
     TP_IPC_LOADER,
+    supports_expert_shard_layout,
 )
 from relax.utils import device as device_utils
 from relax.utils import megatron_bridge_utils
@@ -643,6 +644,7 @@ class UpdateWeightFromTensor:
             eligible
             and layout is not None
             and (layout.ep_size, layout.moe_dp_size) == (1, 1)
+            and all(supports_expert_shard_layout(receiver.get) for receiver in receiver_layouts)
             and layout.tp_size == self.args.rollout_num_gpus_per_engine
             and rollout_count == actor_count
             and all(

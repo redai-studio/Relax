@@ -15,7 +15,7 @@ import torch
 from relax.backends.sglang.weight_loader import COLOCATE_NIXL_LOADER as COLOCATE_NIXL_LOADER
 from relax.backends.sglang.weight_loader import EXPERT_IPC_LOADER as EXPERT_IPC_LOADER
 from relax.backends.sglang.weight_loader import TP_IPC_LOADER as TP_IPC_LOADER
-from relax.backends.sglang.weight_loader import supports_tp_shard_ipc
+from relax.backends.sglang.weight_loader import supports_expert_shard_layout, supports_tp_shard_ipc
 from relax.distributed.checkpoint_service.backends.shard_p2p.common import worker_identity
 from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import CompiledIPC, validate_target_layouts
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import ExpertGeometry
@@ -517,7 +517,7 @@ def _decode_command(model: torch.nn.Module, weights: Sequence[tuple[str, torch.T
     if (
         command["op"] != "probe_nixl"
         and geometry.get("expert_enabled", True)
-        and (args.dp_size != 1 or args.ep_size != 1 or args.quantization is not None or args.enable_dp_attention)
+        and not supports_expert_shard_layout(lambda name: getattr(args, name))
     ):
         raise ValueError("Direct experts require plain BF16 TP/DP1/EP1")
     return command
