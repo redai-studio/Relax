@@ -1180,8 +1180,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--use-direct-gpu-weight-sync",
                 action="store_true",
-                help="In colocate mode, sync rollout weights directly from actor GPU weights "
-                "while backing them up to CPU.",
+                help=(
+                    "In colocate mode, sync rollout weights directly from actor GPU weights "
+                    "while backing them up to CPU. If the actor passes startup checks, its workers "
+                    "use selective offload for the run. If receivers lack support at startup, weight sync "
+                    "falls back to the original path with selective offload. After direct sync is enabled, "
+                    "losing receiver support on reconnect raises an error."
+                ),
             )
             parser.add_argument(
                 "--update-weight-buffer-size",
@@ -3540,7 +3545,7 @@ def _validate_cpt_args(args) -> None:
         "--sft-mask-reasoning": args.sft_mask_reasoning,
         "--sft-predict-interval": args.sft_predict_interval,
         "--custom-dataset-class": getattr(args, "custom_dataset_class_path", None),
-        "--sft-oversize-strategy custom": getattr(args, "sft_oversize_strategy", None) == "custom",
+        "--sft-oversize-strategy custom": args.sft_oversize_strategy == "custom",
     }
     if args.sft_cpt_template == "multimodal":
         for name in ("--multimodal-keys", "--conversation-key-map", "--apply-chat-template-kwargs"):
@@ -3709,7 +3714,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
             "--calculate-per-token-loss is not supported."
         )
 
-    kl_coef = getattr(args, "kl_coef", 0.0)
+    kl_coef = args.kl_coef
     kl_loss_coef = args.kl_loss_coef
     kl_loss_type = args.kl_loss_type
     use_kl_loss = args.use_kl_loss
@@ -3826,7 +3831,7 @@ def validate_kl_coefficients(args: argparse.Namespace) -> None:
 def _normalize_sync_ppo_kl_args(args) -> bool:
     """Disable KL options that have no ref-logprob producer in sync PPO."""
     is_sync_ppo = getattr(args, "use_critic", False) and not args.fully_async and not args.hybrid
-    if not is_sync_ppo or (not args.use_kl_loss and getattr(args, "kl_coef", 0.0) == 0):
+    if not is_sync_ppo or (not args.use_kl_loss and args.kl_coef == 0):
         return False
 
     args.use_kl_loss = False
@@ -4046,7 +4051,7 @@ def derive_global_batch_size(args, *, enforce_consistency: bool = True) -> None:
     ``1`` should get a global batch of ``rollout * n``, but the validator saw
     the stale value derived from 4 and refused it.
     """
-    if getattr(args, "num_steps_per_rollout", None) is None:
+    if args.num_steps_per_rollout is None:
         return
     global_batch_size = args.rollout_batch_size * args.n_samples_per_prompt // args.num_steps_per_rollout
     if enforce_consistency and args.global_batch_size is not None:
@@ -4333,14 +4338,14 @@ def relax_validate_args(args):
             "whereas 'partial_rollout' introduces partial off-policy behavior. These two features are mutually exclusive."
         )
 
-    if getattr(args, "use_rollout_mm_embedding_replay", False):
+    if args.use_rollout_mm_embedding_replay:
         from relax.distributed.replay_manager.core import enable_reference_replay
         from relax.distributed.replay_manager.validation import validate_mm_embedding_replay_args
 
         enable_reference_replay()
         validate_mm_embedding_replay_args(args, is_offline=is_offline)
 
-    if getattr(args, "use_rollout_indexer_replay", False):
+    if args.use_rollout_indexer_replay:
         unsupported = []
         if is_offline:
             unsupported.append(f"offline training ({args.loss_type})")
@@ -4567,7 +4572,7 @@ def relax_validate_args(args):
         if args.log_probs_max_tokens_per_gpu is None:
             args.log_probs_max_tokens_per_gpu = args.max_tokens_per_gpu
 
-        data_pad_size_multiplier = getattr(args, "data_pad_size_multiplier", 128)
+        data_pad_size_multiplier = args.data_pad_size_multiplier
         assert data_pad_size_multiplier > 0, "--data-pad-size-multiplier must be positive."
         tp_size = getattr(args, "tensor_model_parallel_size", 1)
         local_pad_size = tp_size * data_pad_size_multiplier

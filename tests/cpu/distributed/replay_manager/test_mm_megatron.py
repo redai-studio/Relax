@@ -173,11 +173,16 @@ def test_mm_validation_rejects_unsupported_training_and_capture(monkeypatch, fie
 
     vision = SimpleNamespace(out_hidden_size=2560, spatial_merge_size=2, deepstack_visual_indexes=[])
     config = SimpleNamespace(
-        model_type="qwen4_exp", vision_config=vision, text_config=SimpleNamespace(hidden_size=2560)
+        model_type="qwen4_exp",
+        vision_config=vision,
+        text_config=SimpleNamespace(hidden_size=2560),
     )
     monkeypatch.setattr("relax.utils.misc.get_hf_config", lambda _: config)
     args = SimpleNamespace(
         hf_checkpoint="test-model",
+        kl_coef=0.0,
+        megatron_to_hf_mode="raw",
+        true_on_policy_mode=False,
         train_backend="megatron",
         colocate=True,
         context_parallel_size=1,
@@ -185,6 +190,7 @@ def test_mm_validation_rejects_unsupported_training_and_capture(monkeypatch, fie
         freeze_vision_projection=True,
         multimodal_keys={"image": "images"},
         use_kl_loss=False,
+        use_dynamic_batch_size=False,
     )
     validate_mm_embedding_replay_args(args, is_offline=False)
     setattr(args, field, value)
@@ -229,7 +235,14 @@ def test_mm_input_stage_metrics_initialize_service_once_and_report_each_step(mon
     monkeypatch.setattr(metrics_service_adapter, "_global_adapter", None)
     monkeypatch.setattr(client, "_send_metrics_batch", send_batch)
     monkeypatch.setattr(client, "_send_report_step", report)
-    args = SimpleNamespace(use_metrics_service=True, wandb_always_use_train_step=False, timeline_dump_dir=None)
+    args = SimpleNamespace(
+        use_metrics_service=True,
+        wandb_always_use_train_step=False,
+        timeline_dump_dir=None,
+        kl_coef=0.0,
+        megatron_to_hf_mode="raw",
+        true_on_policy_mode=False,
+    )
     reader = SimpleNamespace(enabled=True, tp_rank=0, metrics={"read_bytes": 5120})
     token = mm_megatron._active_reader.set(reader)
     try:
@@ -352,6 +365,9 @@ def test_qwen35_media_validation_accepts_agentic_pp1_and_rejects_unwired_async(m
     monkeypatch.setattr("relax.utils.misc.get_hf_config", lambda _: config)
     args = SimpleNamespace(
         hf_checkpoint="qwen35",
+        kl_coef=0.0,
+        megatron_to_hf_mode="raw",
+        true_on_policy_mode=False,
         train_backend="megatron",
         colocate=False,
         fully_async=not hybrid,

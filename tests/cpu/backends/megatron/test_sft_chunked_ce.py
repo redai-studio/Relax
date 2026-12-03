@@ -402,7 +402,12 @@ def test_chunked_loss_delegates_to_get_log_probs_and_entropy(monkeypatch):
     monkeypatch.setattr(_loss_mod, "get_log_probs_and_entropy", spy_glpae)
 
     lm_head_marker = object()
-    args = Namespace(qkv_format="thd", calculate_per_token_loss=False, mtp_only_training=False)
+    args = Namespace(
+        qkv_format="thd",
+        calculate_per_token_loss=False,
+        megatron_to_hf_mode="raw",
+        mtp_only_training=False,
+    )
     batch = {
         "unconcat_tokens": [torch.zeros(3, dtype=torch.long)],
         "total_lengths": [3],
@@ -432,7 +437,6 @@ def test_chunked_loss_delegates_to_get_log_probs_and_entropy(monkeypatch):
     [
         (True, True),
         (False, False),
-        (None, True),
     ],
 )
 def test_loss_function_forwards_recompute_checkpoint_mode(monkeypatch, configured_value, expected):
@@ -447,7 +451,9 @@ def test_loss_function_forwards_recompute_checkpoint_mode(monkeypatch, configure
     monkeypatch.setattr(_loss_mod, "get_sum_of_sample_mean", lambda *args, **kwargs: object())
 
     args = Namespace(
+        recompute_loss_function_use_reentrant=True,
         loss_type="sft",
+        megatron_to_hf_mode="raw",
         advantage_estimator=None,
         task_type="causal_lm",
         recompute_loss_function=True,
@@ -492,6 +498,7 @@ def test_should_use_sft_chunked(loss_type, chunked_flag, expected):
     """
     args = Namespace(
         loss_type=loss_type,
+        megatron_to_hf_mode="raw",
         sft_chunked_logits=chunked_flag,
         mtp_only_training=False,
     )

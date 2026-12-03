@@ -22,7 +22,7 @@ def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bo
     """Pause Rollout and select existing weight receivers for this version."""
     component_recovery = getattr(args, "inference_recovery", False)
     rollout_only = actor_fwd_only = False
-    actor_fwd_absent = getattr(args, "true_on_policy_mode", False)
+    actor_fwd_absent = args.true_on_policy_mode
     # Check rollout service
     try:
         if managed:
