@@ -200,6 +200,8 @@ def _make_args() -> SimpleNamespace:
         task_type="causal_lm",
         loss_type="policy_loss",
         advantage_estimator=None,
+        recompute_loss_function=False,
+        use_rollout_indexer_replay=False,
         mtp_only_training=False,
     )
 

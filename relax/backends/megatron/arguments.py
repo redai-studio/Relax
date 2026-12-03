@@ -2,6 +2,7 @@
 
 import ast
 import math
+import os
 from argparse import Namespace
 from typing import Optional
 
@@ -211,6 +212,15 @@ def _validate_qwen38_sft_mok_packing(args: Namespace) -> None:
 def validate_args(args):
     """Run megatron's own validate_args plus slime-specific megatron
     validations."""
+
+    if getattr(args, "use_megatron_fsdp", False):
+        # Generic launchers use 1 for DDP. MCore checks the driver before Ray starts training actors.
+        key = "CUDA_DEVICE_MAX_CONNECTIONS"
+        inherited = os.environ.get(key)
+        default = "32" if inherited in (None, "1") else inherited
+        connections = str(args.train_env_vars.get(key, default))
+        os.environ[key] = connections
+        args.train_env_vars[key] = connections
 
     if getattr(args, "dynamic_context_parallel", False):
         _validate_dynamic_context_parallel(args)
@@ -439,7 +449,7 @@ def _derive_cluster_args_from_resource(args):
     # --- genrm ---
     if "genrm" in args.resource:
         _, genrm_total_gpus = args.resource["genrm"]
-        if getattr(args, "genrm_num_gpus", 1) == 1 and genrm_total_gpus != 1:
+        if args.genrm_num_gpus == 1 and genrm_total_gpus != 1:
             args.genrm_num_gpus = genrm_total_gpus
             logger.info(f"Derived genrm_num_gpus={args.genrm_num_gpus} from --resource")
 

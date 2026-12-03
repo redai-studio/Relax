@@ -148,6 +148,7 @@ from .data import (
     prepack_sft_micro_batch_cpu,
     record_tensors_on_stream,
 )
+from .fsdp_pp_patch import check_fsdp_pp_checkpoint_support
 from .initialize import init, is_megatron_main_rank
 from .loss import compute_advantages_and_returns, get_log_probs_and_entropy, get_values
 from .model import flush_resident_sft_param_sync, forward_only, initialize_model_and_optimizer, save, train
@@ -160,7 +161,7 @@ from .reference_integrity import (
 )
 from .resident_shared_expert import verify_resident_shared_readiness
 from .weight_update.common import named_params_and_buffers
-from .weight_update.train_offload import MegatronTrainStateOffloader
+from .weight_update.train_offload import MegatronTrainStateOffloader, configure_train_process_group_retention
 from .weight_update.update_weight_from_distributed import UpdateWeightFromDistributed
 from .weight_update.update_weight_from_tensor import UpdateWeightFromTensor
 
@@ -422,16 +423,34 @@ class MegatronTrainRayActor(TrainRayActor):
         with_ref: bool = False,
         with_opd_teacher: bool = False,
     ) -> int | None:
+        if (
+            role == "actor"
+            and getattr(args, "use_megatron_fsdp", False)
+            and args.num_distributed_optimizer_instances > 1
+            and args.outer_dp_sharding_strategy == "optim"
+            and args.data_parallel_sharding_strategy == "optim_grads_params"
+        ):
+            publishes_to_rollout = (
+                not args.debug_train_only
+                and not args.debug_rollout_only
+                and "rollout" in (args.resource or {})
+                and (not is_offline_mode(args) or args.sft_predict_interval is not None)
+            )
+            if publishes_to_rollout:
+                raise ValueError(
+                    "Megatron-FSDP rollout weight sync cannot gather two sharded DP dimensions. "
+                    "Set --outer-dp-sharding-strategy no_shard to replicate the outer DP dimension."
+                )
+        if role == "reference" or role == "actor_fwd":
+            process_args(args, role)
         monkey_patch_torch_dist(args)
         from relax.utils.checkpoint_write_patch import patch_checkpoint_write
 
         patch_checkpoint_write()
-        if role == "reference" or role == "actor_fwd":
-            process_args(args, role)
-            if role == "actor_fwd":
-                from relax.distributed.replay_manager.config import validate_reference_training
+        if role == "actor_fwd":
+            from relax.distributed.replay_manager.config import validate_reference_training
 
-                validate_reference_training(args)
+            validate_reference_training(args)
         super().init(args, role, with_ref, with_opd_teacher)
 
         # Materialize an S3 checkpoint on this node before Megatron init(args)
@@ -500,6 +519,8 @@ class MegatronTrainRayActor(TrainRayActor):
             self.args.lr = self.args.critic_lr
             self.args.lr_warmup_iters = self.args.critic_lr_warmup_iters
 
+        if role in ("actor", "critic") and args.save:
+            check_fsdp_pp_checkpoint_support(args)
         self._resident_sft_params_pending = False
         if getattr(args, "moe_flex_dispatcher_backend", None) == "hybridep":
             from .hybridep_preflight import validate_hybridep_worker_group
@@ -513,7 +534,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self.model, self.optimizer, self.opt_param_scheduler, loaded_rollout_id = initialize_model_and_optimizer(
             args, role
         )
-        if role == "actor" and getattr(args, "use_rollout_mm_embedding_replay", False):
+        if role == "actor" and args.use_rollout_mm_embedding_replay:
             from relax.distributed.replay_manager.backend.mm_megatron import initialize_mm_replay_control_groups
 
             initialize_mm_replay_control_groups(self.model, get_gloo_group())
@@ -554,6 +575,11 @@ class MegatronTrainRayActor(TrainRayActor):
         # (VMM pause) or manual selective CPU offload based on TMS availability;
         # both implementations live in the offloader. No-op when offload_train is off.
         self._train_state_offloader = MegatronTrainStateOffloader(self.model, self.optimizer, args)
+        self._keep_train_process_groups = False
+        if role == "actor":
+            self._keep_train_process_groups = configure_train_process_group_retention(
+                args, self._train_state_offloader, get_gloo_group()
+            )
         # Set after training; blocks sleep until weight sync and CPU backup finish.
         self._actor_weights_pending_sync = False
 
@@ -862,7 +888,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self.weights_backuper.backup("actor", on_device=getattr(self, "_weights_backup_on_device", False))
 
     @timer
-    def sleep(self) -> None:
+    def sleep(self, keep_process_groups: bool = False) -> None:
         assert self.args.offload_train
         if getattr(self, "_actor_weights_pending_sync", False):
             raise RuntimeError("Cannot sleep while weight sync owns the training parameters")
@@ -893,7 +919,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 for module in model_chunk.modules():
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
-        destroy_process_groups()
+        if not keep_process_groups:
+            destroy_process_groups()
 
         self._train_state_offloader.offload()
 
@@ -1311,7 +1338,7 @@ class MegatronTrainRayActor(TrainRayActor):
         collect_topk: bool = False,
     ) -> dict[str, list[torch.Tensor]]:
         vision = nullcontext()
-        if store_prefix == "ref_" and getattr(self.args, "use_rollout_mm_embedding_replay", False):
+        if store_prefix == "ref_" and self.args.use_rollout_mm_embedding_replay:
             from relax.distributed.replay_manager.backend.mm_megatron import native_vision_forward
 
             vision = native_vision_forward()
@@ -1518,7 +1545,7 @@ class MegatronTrainRayActor(TrainRayActor):
                         f"got {len(rollout_mini_batches)}."
                     )
                 rollout_data = concat_rollout_batches(rollout_mini_batches)
-                if getattr(self.args, "use_rollout_indexer_replay", False):
+                if self.args.use_rollout_indexer_replay:
                     for mini_batch in rollout_mini_batches:
                         mini_batch.pop("rollout_indexer_topk", None)
                 rollout_data[ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY] = rollout_mini_local_sample_counts
@@ -2074,7 +2101,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if is_preference_mode(self.args):
             rollout_data = expand_preference_rollout_data(rollout_data)
 
-        use_indexer_replay = getattr(self.args, "use_rollout_indexer_replay", False)
+        use_indexer_replay = self.args.use_rollout_indexer_replay
         if use_indexer_replay:
             from relax.utils.training.indexer_replay import IndexerReplay
 
@@ -2336,7 +2363,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and self.args.offload_train
             and not getattr(self, "_actor_weights_pending_sync", False)
         ):
-            self.sleep()
+            self.sleep(keep_process_groups=self._keep_train_process_groups)
 
     def compute_ref_log_prob(self, rollout_id: int) -> None:
         if self.args.use_routing_replay:
@@ -2528,7 +2555,7 @@ class MegatronTrainRayActor(TrainRayActor):
         """
         return (
             self.args.fully_async
-            and getattr(self.args, "use_dynamic_batch_size", False)
+            and self.args.use_dynamic_batch_size
             and mpu.get_pipeline_model_parallel_world_size() == 1
             and (mpu.get_virtual_pipeline_model_parallel_world_size() or 1) == 1
         )
@@ -2815,7 +2842,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         logger.info(f"start to get rollout_id: {rollout_id} data from transfer queue for train step.")
         data_fields = build_async_train_data_fields(self.args)
-        if getattr(self.args, "use_dynamic_batch_size", False):
+        if self.args.use_dynamic_batch_size:
             # Fully-async + dynamic-batch path: drain this DP's bucket from TQ
             # using token-budget fetches, align num_microbatches across DPs
             # via all-reduce(MAX) + dummy mb padding, then run a single
@@ -3212,7 +3239,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self._advance_keep_old_actor_queue()
         if reconnect_rollout_engines:
             self.sleep()
-        elif self.args.offload_train:
+        elif self.args.offload_train and not self._keep_train_process_groups:
             destroy_process_groups()
         if retain_actor_weights:
             # Retention replaces sleep(): the committed CPU snapshot is now

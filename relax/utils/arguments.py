@@ -470,6 +470,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--keep-train-process-groups",
+                action="store_true",
+                help="Keep Megatron Actor training communication groups across Colocate steps with selective offload.",
+            )
+            parser.add_argument(
                 "--disable-weights-backuper",
                 action="store_false",
                 dest="enable_weights_backuper",
@@ -1162,8 +1167,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--use-direct-gpu-weight-sync",
                 action="store_true",
-                help="In colocate mode, sync rollout weights directly from actor GPU weights "
-                "while backing them up to CPU.",
+                help=(
+                    "In colocate mode, sync rollout weights directly from actor GPU weights "
+                    "while backing them up to CPU. If the actor passes startup checks, its workers "
+                    "use selective offload for the run. If receivers lack support at startup, weight sync "
+                    "falls back to the original path with selective offload. After direct sync is enabled, "
+                    "losing receiver support on reconnect raises an error."
+                ),
             )
             parser.add_argument(
                 "--update-weight-buffer-size",
@@ -3228,6 +3238,9 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
 
     relax_validate_args(args)
 
+    if args.train_backend != "megatron" and args.keep_train_process_groups:
+        raise ValueError("--keep-train-process-groups requires --train-backend megatron")
+
     if args.train_backend == "fsdp":
         from relax.backends.fsdp.arguments import validate_generative_config
 
@@ -4312,14 +4325,14 @@ def relax_validate_args(args):
             "whereas 'partial_rollout' introduces partial off-policy behavior. These two features are mutually exclusive."
         )
 
-    if getattr(args, "use_rollout_mm_embedding_replay", False):
+    if args.use_rollout_mm_embedding_replay:
         from relax.distributed.replay_manager.core import enable_reference_replay
         from relax.distributed.replay_manager.validation import validate_mm_embedding_replay_args
 
         enable_reference_replay()
         validate_mm_embedding_replay_args(args, is_offline=is_offline)
 
-    if getattr(args, "use_rollout_indexer_replay", False):
+    if args.use_rollout_indexer_replay:
         unsupported = []
         if is_offline:
             unsupported.append(f"offline training ({args.loss_type})")
