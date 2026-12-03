@@ -267,11 +267,8 @@ def test_adapter_stamp_receipt_failure_keeps_generation_paused(rollout_backend, 
 
     The stamp is what lets generation labels follow each adapter publish, so a
     stamp the engines never confirmed must not look published: the push error
-    is shared to every rank, the lock is still released, generation is never
-    resumed, and the next sync re-pushes the adapter (``adapter_loaded`` stays
-    unset on the first sync). ``weight_version`` stays at the failed call's
-    ordinal — the counter advanced once for the attempt itself (3 to 4). This
-    test covers the failed receipt and the lock release.
+    is shared to every rank, the lock is still released, and generation is never
+    resumed. This test covers the failed receipt and lock release.
     """
     backend, _, _ = rollout_backend
     backend.weight_version = 3

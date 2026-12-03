@@ -12,7 +12,6 @@ from dataclasses import replace
 
 import pytest
 
-from relax.engine.lora_versions import manager as manager_module
 from relax.engine.lora_versions.identity import VersionIdentity
 from relax.engine.lora_versions.manager import (
     CleanupObservation,
@@ -65,39 +64,12 @@ def test_first_publication_and_partial_readiness(manager):
     a = manager.reserve(identity(0), FINGERPRINTS).publication
     assert manager.occupied_versions == 1
     assert manager.default_version is None  # Bootstrap is the exception to RFC I6.
-    assert manager.default_committed_at is None  # No commit has switched the default yet.
     verify(manager, a, "e0")
     with pytest.raises(PublicationError, match="VERSION_NOT_READY"):
         manager.commit(0, a.attempt_id, None)
     verify(manager, a, "e1")
     manager.commit(0, a.attempt_id, None)
     assert manager.bind(key) == a.identity
-
-
-def test_commit_records_the_wall_clock_of_each_default_switch(manager, monkeypatch):
-    """The boundary read judges the default against a caller's past instant.
-
-    Two commits land at controlled wall clocks (the fixture publishes none, so
-    each publish consumes exactly one). After the first, the committed-at
-    timestamp is in force for any instant at or after it; after the second, the
-    timestamp moves forward with the default, so an instant between the two
-    commits (the finalize entry of a Session that completed before the second
-    publication) is no longer covered — the caller must treat the default as
-    not in force there instead of trusting the newer value.
-    """
-
-    first_at, second_at = 10.0, 11.5
-    clocks = iter([first_at, second_at])
-    monkeypatch.setattr(manager_module.time, "time", lambda: next(clocks))
-    publish(manager, 0)
-    assert manager.default_committed_at == first_at
-    publish(manager, 1)
-    assert manager.default_version == 1
-    assert manager.default_committed_at == second_at
-    # In force at the instant between the commits: the first default was, the
-    # second (the current one) is not — the current default postdates 11.0.
-    assert first_at < 11.0 < second_at
-    assert not manager.default_committed_at <= 11.0
 
 
 def test_commit_switches_new_sessions_only_and_bind_retry_keeps_old_version(manager):
