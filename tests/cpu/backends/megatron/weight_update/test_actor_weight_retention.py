@@ -10,7 +10,7 @@ import torch
 
 @pytest.mark.parametrize(
     ("failure", "keep_process_groups"),
-    [(None, False), (None, True), ("receiver", False), ("backup", False), ("skipped", False)],
+    [(None, False), (None, True), ("receiver", False), ("backup", False), ("skipped", False), ("training", False)],
 )
 def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure, keep_process_groups):
     pytest.importorskip("megatron.core", exc_type=ImportError)
@@ -55,7 +55,6 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
     actor._keep_train_process_groups = keep_process_groups
     actor._resident_sft_params_pending = actor._training_state_parked = False
     actor.genrm_manager = None
-    actor._flush_resident_sft_parameters = Mock()
     events, backup_event = [], object()
 
     def begin(live_weights, *, overlap):
@@ -115,6 +114,13 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
         assert not actor._actor_weights_pending_sync
         assert len(events) == 1 and events[0][0] == "sleep"
         torch.testing.assert_close(events[0][1], snapshot)
+    elif failure == "training":
+        error = RuntimeError("injected training error")
+        actor.train = Mock(side_effect=error)
+        monkeypatch.setattr(module.dist, "all_reduce", lambda *args, **kwargs: events.append("all_reduce"))
+        with pytest.raises(RuntimeError) as raised:
+            actor.train_and_update_weights(0)
+        assert raised.value is error and not events
     elif failure:
         with pytest.raises(RuntimeError, match=f"injected {failure} error"):
             module.MegatronTrainRayActor.update_weights.__wrapped__(actor)

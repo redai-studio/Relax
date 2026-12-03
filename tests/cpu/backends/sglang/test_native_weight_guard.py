@@ -1,0 +1,142 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+import json
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from relax.backends.sglang.shard_p2p_weight_loader import _control_tp
+from relax.backends.sglang.weight_sync_guard import (
+    _NATIVE_WEIGHT_OPERATIONS,
+    _guard_native_weights,
+    install_native_weight_guard,
+)
+
+
+def _guarded_manager_type():
+    class Manager:
+        def __init__(self, group):
+            self.tp_cpu_group, self.effects = group, []
+            self.runners = []
+            for _ in range(2):
+                runner = SimpleNamespace(model=torch.nn.Linear(2, 2))
+                runner.weight_updater = SimpleNamespace(get_model=lambda runner=runner: runner.model)
+                self.runners.append(runner)
+            self.tp_worker = SimpleNamespace()
+            self.action = None
+
+        def _select_runners(self, selector="all"):
+            return list(zip(("target", "draft"), self.runners, strict=True))
+
+    def operation(name):
+        def body(self, recv_req):
+            self.effects.append(name)
+            if self.action is not None:
+                result = self.action(self)
+                if result is not None:
+                    return result
+            return name
+
+        return body
+
+    def finalize(self):
+        self.effects.append("finalize_pending_bf16_weights")
+
+    for name in _NATIVE_WEIGHT_OPERATIONS:
+        setattr(Manager, name, finalize if name == "finalize_pending_bf16_weights" else operation(name))
+    return Manager
+
+
+@pytest.fixture
+def native_guard(monkeypatch):
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(dist, "all_gather_object", lambda output, value, group: output.__setitem__(0, value))
+    manager_type = _guarded_manager_type()
+    install_native_weight_guard(manager_type)
+    manager = manager_type(object())
+    guard = _guard_native_weights(manager, "initial")
+    return manager, guard
+
+
+def _native_guard_worker(rank, rendezvous):
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        manager_type = _guarded_manager_type()
+        install_native_weight_guard(manager_type)
+        manager = manager_type(dist.group.WORLD)
+        guard = _guard_native_weights(manager, "initial")
+        guard.failed = rank == 0
+        with pytest.raises(RuntimeError, match="lifetime guard rejected"):
+            manager.release_memory_occupation(None)
+        assert not manager.effects and guard.failed
+    finally:
+        dist.destroy_process_group()
+
+
+def test_native_guard_one_failed_rank_blocks_tp_peers(tmp_path):
+    mp.spawn(_native_guard_worker, args=((tmp_path / "gloo-store").as_uri(),), nprocs=2, join=True)
+
+
+def test_real_scheduler_manager_rejects_mutations_after_ipc_failure(monkeypatch):
+    updater = pytest.importorskip("sglang.srt.managers.scheduler_components.weight_updater")
+    manager_type = updater.SchedulerWeightUpdaterManager
+    operations = [name for name in _NATIVE_WEIGHT_OPERATIONS if callable(getattr(manager_type, name, None))]
+    for name in operations:
+        monkeypatch.setattr(manager_type, name, getattr(manager_type, name))
+    install_native_weight_guard(manager_type)
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(dist, "all_gather_object", lambda output, value, group: output.__setitem__(0, value))
+    target, draft = (SimpleNamespace(model=torch.nn.Linear(2, 2)) for _ in range(2))
+    if callable(getattr(manager_type, "_select_runners", None)):
+        for runner in (target, draft):
+            runner.weight_updater = SimpleNamespace(get_model=lambda runner=runner: runner.model)
+        tp_worker = SimpleNamespace(weight_update_runners=lambda: [("target", target)])
+        draft_worker = SimpleNamespace(weight_update_runners=lambda: [("draft", draft)])
+    else:
+        tp_worker = SimpleNamespace(model_runner=target)
+        draft_worker = SimpleNamespace(draft_model_runner=draft)
+    manager = manager_type(
+        tp_worker=tp_worker,
+        draft_worker=draft_worker,
+        tp_cpu_group=None,
+        memory_saver_adapter=Mock(),
+        flush_cache=Mock(),
+        is_fully_idle=Mock(),
+    )
+    _guard_native_weights(manager, "initial")
+    with pytest.raises(RuntimeError, match="receiver requires"):
+        _control_tp(target.model, [], SimpleNamespace(tp_size=1, pp_size=2, dp_size=1, ep_size=1), 0, None)
+    for name in operations:
+        with pytest.raises(RuntimeError, match="lifetime guard rejected"):
+            getattr(manager, name)(*(() if name == "finalize_pending_bf16_weights" else (SimpleNamespace(),)))
+    assert not manager.offload_tags
+    manager.memory_saver_adapter.pause.assert_not_called()
+    manager.memory_saver_adapter.resume.assert_not_called()
+    manager.flush_cache.assert_not_called()
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_prepare_reply_uses_real_sglang_response_and_never_replays(native_guard, success):
+    pytest.importorskip("sglang.srt.managers.communicator")
+    from sglang.srt.managers.communicator import FanOutCommunicator
+    from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqOutput
+
+    manager, guard = native_guard
+    model = guard.models[0]
+    model._relax_weight_sync_reply = "stale"
+    payload = json.dumps({"shard_p2p_receivers": [{"identity": {"nonce": "current"}}]})
+
+    def prepare(manager):
+        assert not hasattr(model, "_relax_weight_sync_reply")
+        model._relax_weight_sync_reply = payload
+        return UpdateWeightsFromTensorReqOutput(success=success, message="native result")
+
+    manager.action = prepare
+    result = manager.update_weights_from_tensor(None)
+    assert FanOutCommunicator.merge_results([result]) == (success, payload if success else "native result")
+    assert not hasattr(model, "_relax_weight_sync_reply")
