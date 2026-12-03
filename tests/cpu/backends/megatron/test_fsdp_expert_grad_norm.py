@@ -15,20 +15,43 @@ import torch.multiprocessing as mp
 
 def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
     from megatron.core import optimizer as factory
-    from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import ParamAndGradBuffer
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import (
+        ParamAndGradBuffer,
+        make_fsdp_dtensor,
+    )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import FSDPDistributedIndex
     from megatron.core.optimizer.optimizer import FP32Optimizer, MegatronOptimizer
     from torch.distributed.device_mesh import DeviceMesh
-    from torch.distributed.tensor import DTensor, Shard
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
     try:
         singleton_groups = [dist.new_group([member], backend="gloo") for member in range(2)]
-        mesh = DeviceMesh.from_group(singleton_groups[rank], "cpu")
-
-        def distributed_tensor(value: float) -> DTensor:
-            return DTensor.from_local(torch.tensor([value]), mesh, [Shard(0)], run_check=False)
+        dense_mesh = DeviceMesh.from_group(
+            [singleton_groups[rank], dist.group.WORLD],
+            "cpu",
+            mesh=torch.tensor([[0, 1]]),
+            mesh_dim_names=("dp", "tp"),
+        )
 
         for expert_tp_size in (1, 2):
+            expert_group = singleton_groups[rank] if expert_tp_size == 1 else dist.group.WORLD
+            expert_mesh = DeviceMesh.from_group(
+                [singleton_groups[rank], expert_group],
+                "cpu",
+                mesh=torch.tensor([[rank]]) if expert_tp_size == 1 else torch.tensor([[0, 1]]),
+                mesh_dim_names=("dp", "tp"),
+            )
+            index = FSDPDistributedIndex(dense_mesh, dp_shard_dim="dp", tp_dim="tp", expt_device_mesh=expert_mesh)
+
+            def distributed_tensor(value, param):
+                return make_fsdp_dtensor(
+                    torch.tensor([value]),
+                    param,
+                    index,
+                    is_sharded_param=True,
+                    is_expert_param=not param.allreduce,
+                )
+
             # TP shards: 1,2. TP replica: 3. Expert weights: 4,5.
             # Expert biases: independent 6,7 for ETP1, replicated 6 for ETP2.
             specs = [
@@ -44,6 +67,7 @@ def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
                 param = torch.nn.Parameter(torch.zeros(1))
                 param.allreduce = allreduce
                 param.tensor_model_parallel = tp_sharded
+                param.partition_dim = 0 if tp_sharded else -1
                 param.shared = shared
                 originals[name] = param
             # These are the inputs to the actual buffer's parameter conversion;
@@ -54,8 +78,8 @@ def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
                 for p in originals.values()
             ]
             buffer.param_to_name = {param: name for name, param in originals.items()}
-            buffer.dist_main_weight = {name: distributed_tensor(0.0) for name in originals}
-            buffer.dist_index = None
+            buffer.dist_main_weight = {name: distributed_tensor(0.0, p) for name, p in originals.items()}
+            buffer.dist_index = index
             converted = dict(buffer._init_optimizer_named_parameters())
             for decoupled in (False, True):
                 expert_group = singleton_groups[rank] if expert_tp_size == 1 else dist.group.WORLD
@@ -91,7 +115,7 @@ def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
                     param = converted[name]
                     # MegatronFSDP marks converted parameters when replacing the model's parameters.
                     param.__fsdp_param__ = True
-                    grad = None if value is None else distributed_tensor(value)
+                    grad = None if value is None else distributed_tensor(value, originals[name])
                     param.grad = None if decoupled else grad
                     param.decoupled_grad = grad if decoupled else None
                 # Missing ETP preserves the existing no-dedup fallback (127 for ETP2).
