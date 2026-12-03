@@ -235,6 +235,21 @@ def _check_topology(rank, url):
                 results.append(result)
         # TE split weights and pre-distributed parameters can disagree with legacy
         # tensor_model_parallel flags. Exercise the actual FSDP layout constructor.
+        # Select TP1/EP1/ETP2 explicitly; this case is independent of table order.
+        pg = ProcessGroupCollection()
+        for name, part in (
+            ("tp", single),
+            ("mp", single),
+            ("dp", allr),
+            ("dp_cp", allr),
+            ("ep", single),
+            ("expt_tp", pairs),
+            ("expt_dp", cross),
+            ("tp_ep_pp", allr),
+        ):
+            setattr(pg, name, group(part))
+        pg.intra_dist_opt = groups[(0, 1, 2, 3)]
+        config = factory.OptimizerConfig(lr=0.001, use_distributed_optimizer=True)
         dense_mesh = DeviceMesh.from_group(
             [pg.dp_cp, pg.tp], "cpu", mesh=torch.arange(4).reshape(4, 1), mesh_dim_names=("dp", "tp")
         )
