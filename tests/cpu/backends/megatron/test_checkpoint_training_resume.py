@@ -211,8 +211,20 @@ def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_
             torch.testing.assert_close(weight, torch.full_like(weight, 3))
 
 
-@pytest.mark.parametrize("source_layout", ["fused", "marked_split", "unmarked_split", "marked_split_partial"])
-def test_checkpoint_validates_rank_local_qwen_decoder_before_loading(tmp_path, monkeypatch, source_layout):
+@pytest.mark.parametrize(
+    "source_layout,split_pattern",
+    [
+        ("fused", "G-*-"),
+        ("fused", "*-*-"),
+        ("marked_split", "G-*-"),
+        ("unmarked_split", "G-*-"),
+        ("unmarked_split", "*-*-"),
+        ("marked_split_partial", "G-*-"),
+    ],
+)
+def test_checkpoint_validates_rank_local_qwen_decoder_before_loading(
+    tmp_path, monkeypatch, source_layout, split_pattern
+):
     pytest.importorskip("megatron.training.state")
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
     from megatron.core.models.gpt.gpt_model import GPTModel
@@ -248,7 +260,7 @@ def test_checkpoint_validates_rank_local_qwen_decoder_before_loading(tmp_path, m
             vocab_size=8,
             max_sequence_length=8,
             position_embedding_type="none",
-            hybrid_layer_pattern="G-*-",
+            hybrid_layer_pattern=split_pattern,
         )
 
     options = "--ckpt-format torch --no-save-optim --no-load-optim --no-save-tokenizer-assets"
