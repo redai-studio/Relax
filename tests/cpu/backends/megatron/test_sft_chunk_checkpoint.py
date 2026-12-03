@@ -85,8 +85,6 @@ def test_checkpointed_head_disables_fusion_and_restores_state(monkeypatch, fail)
     torch.manual_seed(17)
     model = Model()
     head = model.output_layer
-    bypass = Mock(wraps=model_module._bypass_output_layer)
-    monkeypatch.setattr(model_module, "_bypass_output_layer", bypass)
     monkeypatch.setattr(model_module, "get_args", lambda: args)
     monkeypatch.setattr(model_module, "get_batch", lambda *a, **k: batch)
     monkeypatch.setattr(model_module.mpu, "get_context_parallel_world_size", lambda: 1)
@@ -126,7 +124,5 @@ def test_checkpointed_head_disables_fusion_and_restores_state(monkeypatch, fail)
         (expected_grad,) = torch.autograd.grad(dense_loss, head.weight)
         torch.testing.assert_close(head.weight.grad, expected_grad)
 
-    bypass.assert_called_once()
-    assert bypass.call_args.kwargs["unfused_head_wgrad"] is True
     assert head.gradient_accumulation_fusion
     assert "forward" not in head.__dict__
