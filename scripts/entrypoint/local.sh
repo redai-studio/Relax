@@ -64,6 +64,8 @@ export MEGATRON=${MEGATRON:-/root/Megatron-LM/}
 export RELAX=${RELAX:-${_LOCAL_SH_DIR}/../../}
 export PYTHONPATH=${RELAX}:$MEGATRON:$RELAX:${PYTHONPATH:-}
 export MODEL_CONFIG_DIR="${_LOCAL_SH_DIR}/../models"
+LD_LIBRARY_PATH=$(python3 -m relax.utils.cuda_compat)
+export LD_LIBRARY_PATH
 
 relax_kernel_cache_configure "${RELAX_RUN_SCRIPT_PATH:-${BASH_SOURCE[1]:-}}" "$@"
 relax_kernel_cache_prepare_local

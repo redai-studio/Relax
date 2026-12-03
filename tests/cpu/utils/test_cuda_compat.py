@@ -1,0 +1,41 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+"""CUDA driver selection with versioned library symlinks."""
+
+from pathlib import Path
+
+import pytest
+
+from relax.utils.cuda_compat import select_library_path
+
+
+@pytest.mark.parametrize(
+    "host, image, use_compat",
+    [
+        ("550.163.01", "575.57.08", True),
+        ("570.195.03", "580.126.20", True),
+        ("580.178.04", "575.57.08", False),
+        ("580.105.08", "580.126.20", False),
+    ],
+)
+def test_driver_selection(tmp_path: Path, host: str, image: str, use_compat: bool) -> None:
+    cuda = tmp_path / "cuda"
+    toolkit = tmp_path / "toolkit"
+    (toolkit / "compat").mkdir(parents=True)
+    cuda.symlink_to(toolkit)
+    compat = cuda / "compat"
+    driver = compat / f"libcuda.so.{image}"
+    driver.touch()
+    (compat / "libcuda.so.1").symlink_to(driver.name)
+    version = tmp_path / "version"
+    version.write_text(f"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  {host}  Release Build\n")
+    expected = f"{compat}:torch:nvshmem" if use_compat else "torch:nvshmem"
+    for inherited in ("torch:nvshmem", f"{compat}:torch:{compat.resolve()}:nvshmem"):
+        assert select_library_path(inherited, cuda, version) == expected
+
+
+def test_missing_driver_metadata_preserves_existing_path(tmp_path: Path) -> None:
+    compat = tmp_path / "compat"
+    compat.mkdir()
+    (compat / "libcuda.so.1").touch()
+    inherited = f"torch:{compat}"
+    assert select_library_path(inherited, tmp_path, tmp_path / "version") == inherited
