@@ -34,7 +34,13 @@ class IpcBucketAllocator:
         reuse_singleton_min_bytes: int | None = None,
         check_source_allocation: bool = False,
     ) -> None:
-        self.live_storage_ptrs = {t.untyped_storage().data_ptr() for t in live_sources if t.device == device}
+        self.live_storage_ptrs = set()
+        for tensor in live_sources:
+            # Megatron-FSDP stores model weights as DTensors. IPC can alias
+            # their CUDA-local shard, but the wrapper has no backing storage.
+            local_tensor = getattr(tensor, "_local_tensor", tensor)
+            if local_tensor.device == device:
+                self.live_storage_ptrs.add(local_tensor.untyped_storage().data_ptr())
         self.reuse_singleton_min_bytes = reuse_singleton_min_bytes
         self.check_source_allocation = check_source_allocation
         self.source_allocations_shareable = False

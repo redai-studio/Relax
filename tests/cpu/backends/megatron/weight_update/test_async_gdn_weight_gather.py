@@ -153,6 +153,7 @@ def test_gather_restores_flash_kda_components(monkeypatch):
     param = shards[0]
     param.tensor_model_parallel = True
     param.partition_dim = 0
+    param.partition_stride = 1
     config = SimpleNamespace(
         model_type="glm5_next_text",
         linear_attn_config={"num_heads": 4, "head_dim": 2},

@@ -512,11 +512,11 @@ class UpdateWeightFromTensor:
         """version++, flush caches, process buckets with pipelining.
 
         Pipelining: overlap chunk N's IPC transfer with chunk N+1's HF
-        conversion + serialization + Gloo gather. At most two GPU chunks
-        can be in flight together. A chunk at or above
-        ``update_weight_buffer_size`` completes its IPC before the next
-        conversion. Routed experts complete each IPC before advancing the
-        iterator to agree on failures before the next collective.
+        conversion + serialization + Gloo gather. For chunks at or above
+        ``update_weight_buffer_size``, ordinary IPC gather leaders wait for
+        the receiver before converting the next chunk. Other members may
+        begin conversion earlier. Retained ranks coordinate large-chunk
+        waits, and routed experts coordinate after every chunk.
 
         In LoRA merge mode the adapters are folded into the base weights during
         HF export so the rollout engine serves one merged model; otherwise all
