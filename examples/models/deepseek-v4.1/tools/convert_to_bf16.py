@@ -21,19 +21,15 @@ from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
-from relax.utils.deepseek_v41_assets import (
-    NATIVE_VISION_FILES,
-    validate_vision_entry,
-    validate_vision_files,
-    vision_tensor_shapes,
-)
 from relax.utils.logging_utils import get_logger
+from scripts.tools import load_model_assets
 
 
 if TYPE_CHECKING:
     import torch
 
 logger = get_logger(__name__)
+v41_assets = load_model_assets("deepseekv41")
 COPY_BYTES = 64 * 1024**2
 RAW_SUFFIXES = (".engram.embed.weight", ".engram.embed.scale")
 DROP_PREFIXES = ("mtp.", "vision.", "aligner.", "image_")
@@ -121,9 +117,9 @@ def plan_conversion(
     config = convert_config(
         json.loads((src / "config.json").read_text()), keep_vision=keep_vision, decoder_layers=decoder_layers
     )
-    visual = vision_tensor_shapes(config) if keep_vision else {}
+    visual = v41_assets.vision_tensor_shapes(config) if keep_vision else {}
     if keep_vision:
-        validate_vision_files(src)
+        v41_assets.validate_vision_files(src)
     weight_map = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
     shards, output, all_entries = {}, {}, {}
     for filename in sorted(set(weight_map.values())):
@@ -148,7 +144,7 @@ def plan_conversion(
             if int(layer) >= decoder_layers:
                 continue
         if name in visual:
-            validate_vision_entry(name, entry, visual[name])
+            v41_assets.validate_vision_entry(name, entry, visual[name])
         elif keep_vision and name.startswith(("vision.", "aligner.", "image_")):
             raise ValueError(f"Unrecognized native vision tensor: {name}")
         elif not kept(name):
@@ -305,7 +301,7 @@ def convert(
         dtypes = Counter(entry["dtype"] for shard in output.values() for entry in shard.values())
         logger.info(
             "Native frozen vision tensors including router biases: %d; planned dtypes: %s",
-            len(vision_tensor_shapes(config)),
+            len(v41_assets.vision_tensor_shapes(config)),
             dict(dtypes),
         )
     if check_only:
@@ -327,7 +323,7 @@ def convert(
         if path.is_file()
     ]
     if keep_vision:
-        assets.extend(map(Path, NATIVE_VISION_FILES))
+        assets.extend(map(Path, v41_assets.NATIVE_VISION_FILES))
         identity["mode"] = "frozen_vision"
         identity["decoder_layers"] = decoder_layers
         identity["assets_sha256"] = {str(p): hashlib.sha256((src / p).read_bytes()).hexdigest() for p in assets}

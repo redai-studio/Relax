@@ -4,6 +4,7 @@ from argparse import Namespace
 from collections.abc import Callable, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
 import numpy as np
@@ -24,6 +25,7 @@ from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_utils import compute_rollout_step
+from relax.utils.misc import load_function
 from relax.utils.multimodal.stats import count_images, get_multimodal_token_counts
 from relax.utils.opd.opd_utils import OPD_ROLLOUT_LOG_SKIP_FIELDS
 from relax.utils.straggler import straggler_rollout_end
@@ -47,6 +49,7 @@ from .qsa_layout_metadata import bind_physical_layout, rebind_mapped_layout, val
 
 
 logger = get_logger(__name__)
+_load_multimodal_input_packer = cache(load_function)
 
 ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY = "rollout_mini_local_sample_counts"
 ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY = "rollout_mini_global_sample_counts"
@@ -835,15 +838,14 @@ def get_batch(
 
     # Process multimodal training tensors if present
     multimodal_train_inputs = batch.get("multimodal_train_inputs", None)
-    if multimodal_train_inputs is not None and getattr(get_args(), "uses_packed_multimodal_inputs", False):
-        from relax.models.deepseekv41.thd.images import pack_image_inputs
-
-        if qkv_format != "thd":
-            raise ValueError("DeepSeek V4.1 packed image training requires --qkv-format thd")
-        batch["multimodal_train_inputs"] = pack_image_inputs(
+    packer_path = getattr(get_args(), "multimodal_input_packer_path", None)
+    if multimodal_train_inputs is not None and packer_path:
+        pack_inputs = _load_multimodal_input_packer(packer_path)
+        batch["multimodal_train_inputs"] = pack_inputs(
             multimodal_train_inputs,
             [sample.numel() for sample in batch["unconcat_tokens"]],
-            include_pixels=mpu.is_pipeline_first_stage(),
+            qkv_format=qkv_format,
+            is_pipeline_first_stage=mpu.is_pipeline_first_stage(),
         )
     elif multimodal_train_inputs is not None:
         multimodal_data = {}  # key -> concatenated tensor

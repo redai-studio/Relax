@@ -26,7 +26,7 @@ except ImportError:
     repatch = None
 
 from tensordict import TensorDict
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoTokenizer
 
 from relax.algorithms import algorithm_needs_critic
 from relax.distributed.checkpoint_service.client.engine import create_client
@@ -49,6 +49,7 @@ from relax.engine.sft.runtime import (
     should_run_sft_predict,
     should_skip_sft_weight_management,
 )
+from relax.models import load_training_hf_config
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
 from relax.utils.agentic_obs import agentic_obs_enabled
@@ -494,13 +495,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # read config and tokenizer serialized to prevent concurrent writing bug.
         for i in range(args.num_gpus_per_node):
             if i == dist.get_rank() % args.num_gpus_per_node:
-                self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-                if self.hf_config.model_type in ("deepseek_v41", "deepseek_v41_text"):
-                    # SGLang flattens V4.1 configs and changes their architecture to V4.
-                    from relax.models.deepseekv41.configuration import register_hf_config
-
-                    register_hf_config(for_training=True)
-                    self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+                self.hf_config = load_training_hf_config(args.hf_checkpoint)
                 self.tokenizer = AutoTokenizer.from_pretrained(self.args.hf_checkpoint, trust_remote_code=True)
             dist.barrier(group=get_gloo_group())
 

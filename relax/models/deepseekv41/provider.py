@@ -1,17 +1,23 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from argparse import Namespace
 from copy import copy
 from dataclasses import dataclass, field
-from typing import Any
+from functools import partial
+from pathlib import Path
+from typing import Any, ClassVar
 
 from megatron.bridge.models.mla_provider import MLAModelProvider
 from megatron.core.models.gpt import GPTModel
+
+from .configuration import ARCHITECTURE_KEYS, configure_runtime
 
 
 @dataclass
 class DeepSeekV41ModelProvider(MLAModelProvider):
     """V4.1 text architecture and execution provider."""
 
+    relax_architecture_keys: ClassVar[set[str]] = ARCHITECTURE_KEYS
     experimental_attention_variant: str | None = None
     mtp_num_layers: int | None = None
     moe_n_hash_layers: int = 0
@@ -41,12 +47,23 @@ class DeepSeekV41ModelProvider(MLAModelProvider):
         return bool(self.v41_hf_config.get("vision_config"))
 
     @property
-    def relax_uses_packed_multimodal_inputs(self) -> bool:
-        return self.relax_is_multimodal
+    def relax_multimodal_input_packer_path(self) -> str | None:
+        return "relax.models.deepseekv41.thd.images.pack_image_inputs" if self.relax_is_multimodal else None
+
+    def configure_runtime(self, args: Namespace) -> None:
+        configure_runtime(self, args)
 
     @property
     def v41_image_token_id(self) -> int | None:
         return int(self.v41_hf_config["image_token_id"]) if self.relax_is_multimodal else None
+
+    @property
+    def relax_checkpoint_base_check(self) -> partial[None] | None:
+        from .assets import check_frozen_base
+
+        if self.relax_is_multimodal:
+            return partial(check_frozen_base, base=Path(self.v41_hf_checkpoint))
+        return None
 
     def finalize(self) -> None:
         relax_thd_cp = (

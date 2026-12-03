@@ -121,7 +121,7 @@ def _checkpoint(
     first["layers.0.ffn.gate.bias_vl"] = torch.ones(1, dtype=torch.float32)
 
     if multimodal:
-        from relax.utils.deepseek_v41_assets import vision_tensor_shapes
+        from relax.models.deepseekv41.assets import vision_tensor_shapes
 
         del first["vision.weight"], first["aligner.weight"]
         for offset, (name, shape) in enumerate(vision_tensor_shapes(config).items(), start=1):
@@ -222,7 +222,7 @@ def test_resume_rejects_a_truncated_output_shard(converter: ModuleType, tmp_path
 def test_frozen_vision_sft_checkpoint_roundtrip(converter: ModuleType, tmp_path: Path) -> None:
     import torch.distributed.checkpoint as dcp
 
-    from relax.utils.deepseek_v41_assets import check_frozen_base
+    from relax.models.deepseekv41.assets import check_frozen_base
     from scripts.tools.convert_checkpoint_to_hf_cpu import export_checkpoint
 
     src, base, dcp_dir, output = (tmp_path / name for name in ("src", "base", "iter_0000001", "export"))

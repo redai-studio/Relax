@@ -9,9 +9,12 @@ def pack_image_inputs(
     samples: Sequence[dict[str, torch.Tensor] | None],
     lengths: Sequence[int],
     *,
-    include_pixels: bool,
+    qkv_format: str,
+    is_pipeline_first_stage: bool,
 ) -> dict:
     """Rebase the processor's sample-local image spans onto the contiguous packed stream."""
+    if qkv_format != "thd":
+        raise ValueError("DeepSeek V4.1 packed image training requires --qkv-format thd")
     grids, spans, pixels = [], [], []
     offset = 0
     for sample, length in zip(samples, lengths, strict=True):
@@ -31,7 +34,7 @@ def pack_image_inputs(
                 spans.append((offset + start, size))
                 end = start + size
                 num_patches += h * w
-            if include_pixels:
+            if is_pipeline_first_stage:
                 value = sample["pixel_values"]
                 if value.shape[0] != num_patches:
                     raise ValueError("DeepSeek V4.1 patch count disagrees with the per-image grids")

@@ -86,6 +86,7 @@ def validate_vision_entry(name: str, entry: dict[str, Any], shape: tuple[int, ..
 
 
 FROZEN_BASE_RECORD = "v41-frozen-base.json"
+CHECKPOINT_BASE_REQUIREMENTS = {FROZEN_BASE_RECORD: "the original composite DeepSeek V4.1 BF16 base"}
 
 
 @lru_cache(maxsize=4)

@@ -52,6 +52,7 @@ def _runtime(cp_size: int, cp_rank: int, tp_size: int = 1) -> tuple[dict[str, An
             "slice_log_prob_with_cp",
             "get_logits_and_tokens_offset_with_cp",
             "maybe_padded_total_lengths",
+            "needs_unsplit_forward",
         },
         {"torch": torch, "F": F, "mpu": mpu, "Callable": Callable},
     )
@@ -95,6 +96,7 @@ def _post_process(
 ) -> None:
     cp_module = ModuleType("relax.backends.megatron.cp_utils")
     cp_module.maybe_padded_total_lengths = data["maybe_padded_total_lengths"]
+    cp_module.needs_unsplit_forward = data["needs_unsplit_forward"]
     cp_module.slice_log_prob_with_cp = data["slice_log_prob_with_cp"]
     monkeypatch.setitem(sys.modules, cp_module.__name__, cp_module)
     stream = _load_functions(

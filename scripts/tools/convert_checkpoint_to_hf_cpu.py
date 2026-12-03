@@ -48,19 +48,14 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from relax.utils.deepseek_v41_assets import (
-    FROZEN_BASE_RECORD,
-    NATIVE_VISION_FILES,
-    check_frozen_base,
-    validate_vision_entry,
-    vision_tensor_shapes,
-)
 from relax.utils.logging_utils import get_logger
+from scripts.tools import load_model_assets
 from scripts.tools.convert_checkpoint_mapping import Conversion, TensorSlice, build_conversions, model_key
 from scripts.tools.convert_checkpoint_reader import READ_BLOCK_BYTES, prepare_range_reads, read_tensor_range
 
 
 logger = get_logger(__name__)
+v41_assets = load_model_assets("deepseekv41")
 
 
 def _needs_owned_copy(tensor: Any) -> bool:
@@ -500,7 +495,7 @@ def _copy_assets(source: Path, output: Path, native_vision: bool = False) -> Non
         "chat_template.json",
     }
     if native_vision:
-        for asset in NATIVE_VISION_FILES:
+        for asset in v41_assets.NATIVE_VISION_FILES:
             (output / asset).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / asset, output / asset)
         names.update(path.name for path in source.glob("LICENSE*"))
@@ -544,8 +539,8 @@ def export_checkpoint(
     v41 = config.get("model_type") in ("deepseek_v41", "deepseek_v41_text")
     native_vision = v41 and bool(config.get("vision_config"))
     if native_vision:
-        check_frozen_base(checkpoint, model)
-    elif (checkpoint / FROZEN_BASE_RECORD).is_file():
+        v41_assets.check_frozen_base(checkpoint, model)
+    elif (checkpoint / v41_assets.FROZEN_BASE_RECORD).is_file():
         raise ValueError("This DCP requires the original composite DeepSeek V4.1 BF16 base.")
     fingerprint = hashlib.sha256((checkpoint / ".metadata").read_bytes()).hexdigest()
     reader = make_reader(checkpoint, read_workers)
@@ -629,10 +624,10 @@ def export_checkpoint(
                     raise ValueError(f"Missing or invalid frozen V4.1 Engram tensor: {name}")
                 groups[name] = "engram"
         if native_vision:
-            for name, shape in vision_tensor_shapes(config).items():
+            for name, shape in v41_assets.vision_tensor_shapes(config).items():
                 if name not in schema:
                     raise ValueError(f"Missing native vision tensor: {name}")
-                validate_vision_entry(name, schema[name], shape)
+                v41_assets.validate_vision_entry(name, schema[name], shape)
                 groups[name] = "vision"
         forbidden = [key for key in missing if groups.get(key) not in allow_base_fallback]
     else:

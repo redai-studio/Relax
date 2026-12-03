@@ -45,7 +45,10 @@ def _runtime(cp_size: int, cp_rank: int, tp_size: int = 1, tp_rank: int = 0) -> 
     )
     cp_path = "relax/backends/megatron/cp_utils.py"
     namespace = _compile_nodes(
-        _source_nodes(cp_path, {"slice_bshd_contiguous_cp", "slice_with_cp", "maybe_padded_total_lengths"}),
+        _source_nodes(
+            cp_path,
+            {"slice_bshd_contiguous_cp", "slice_with_cp", "maybe_padded_total_lengths", "needs_unsplit_forward"},
+        ),
         cp_path,
         {"torch": torch, "F": torch.nn.functional, "Callable": Callable, "mpu": mpu},
     )

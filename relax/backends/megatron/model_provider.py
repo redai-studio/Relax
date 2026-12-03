@@ -311,7 +311,8 @@ def get_model_provider_func(
     # Resolve once, after provider selection and before model/data setup. A VL
     # checkpoint can produce a text-only provider despite its processor files.
     args.is_vl_model = resolve_is_vl_model(provider, getattr(args, "hf_checkpoint", None))
-    args.uses_packed_multimodal_inputs = getattr(provider, "relax_uses_packed_multimodal_inputs", False) is True
+    args.multimodal_input_packer_path = getattr(provider, "relax_multimodal_input_packer_path", None)
+    args.uses_packed_multimodal_inputs = args.multimodal_input_packer_path is not None
 
     # Support custom model provider path (similar to --custom-rm-path for reward models)
     if getattr(args, "custom_model_provider_path", None):
@@ -348,13 +349,11 @@ def get_model_provider_func(
 
     if args.megatron_to_hf_mode == "bridge":
         is_kimi_k3 = hasattr(provider, "kimi_kda_layers")
+        architecture_keys = getattr(provider, "relax_architecture_keys", ())
         if is_kimi_k3:
             from relax.models.kimi_k3.configuration import ARCHITECTURE_KEYS, configure_runtime
 
-        is_deepseek_v41 = hasattr(provider, "v41_hf_config")
-        if is_deepseek_v41:
-            from relax.models.deepseekv41.configuration import ARCHITECTURE_KEYS as V41_ARCHITECTURE_KEYS
-            from relax.models.deepseekv41.configuration import configure_runtime as configure_v41_runtime
+            architecture_keys = ARCHITECTURE_KEYS
 
         # Override provider attributes with matching args values
         bridge_keys = [
@@ -472,7 +471,7 @@ def get_model_provider_func(
         args_dict = vars(args)
         for attr in vars(provider):
             if attr in args_dict and attr in bridge_keys:
-                if (is_kimi_k3 and attr in ARCHITECTURE_KEYS) or (is_deepseek_v41 and attr in V41_ARCHITECTURE_KEYS):
+                if attr in architecture_keys:
                     continue
                 old_val = getattr(provider, attr)
                 new_val = args_dict[attr]
@@ -484,9 +483,6 @@ def get_model_provider_func(
                 if old_val != new_val:
                     logger.info(f"Override provider.{attr}: {old_val!r} -> {new_val!r}")
                 setattr(provider, attr, new_val)
-
-        if is_deepseek_v41:
-            configure_v41_runtime(provider, args)
 
         if callable(getattr(provider, "configure_runtime", None)):
             provider.configure_runtime(args)

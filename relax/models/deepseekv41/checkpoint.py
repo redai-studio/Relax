@@ -8,7 +8,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from relax.utils.deepseek_v41_assets import validate_vision_entry, validate_vision_files, vision_tensor_shapes
+from .assets import validate_vision_entry, validate_vision_files, vision_tensor_shapes
 
 
 _V41_MODEL_TYPES = {"deepseek_v41", "deepseek_v41_text"}

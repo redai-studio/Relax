@@ -22,8 +22,7 @@ from megatron.bridge.models.deepseek.deepseek_v4_bridge import _HCAlphaMapping, 
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.core.models.gpt import GPTModel
 
-from relax.utils.deepseek_v41_assets import V41_REPLICATED_LAYER_WEIGHTS
-
+from .assets import V41_REPLICATED_LAYER_WEIGHTS
 from .configuration import V41_CONFIG_FIELDS, hf_config_dict, normalize_text_config
 from .provider import DeepSeekV41ModelProvider
 

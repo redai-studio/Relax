@@ -1,9 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from .configuration import register_hf_config
+from .configuration import register_hf_config as register_hf_config
 
-
-register_hf_config()
 
 __all__ = ["DeepSeekV41Bridge", "DeepSeekV41ModelProvider"]
 

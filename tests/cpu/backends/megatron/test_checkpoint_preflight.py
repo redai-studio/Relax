@@ -19,7 +19,7 @@ from torch.distributed.checkpoint import save
 
 from relax.backends.megatron import checkpoint_metadata, compat
 from relax.engine.sft.runtime import is_rm_mode
-from relax.utils.deepseek_v41_assets import FROZEN_BASE_RECORD, check_frozen_base
+from relax.models import CHECKPOINT_BASE_REQUIREMENTS
 from relax.utils.logging_utils import get_logger
 from relax.utils.model_source import is_model_source_alias
 
@@ -34,7 +34,7 @@ def _load_checkpoint_module():
     names = {
         "_resolve_checkpoint_iteration_dir",
         "_checkpoint_load_state",
-        "_v41_multimodal_base",
+        "_checkpoint_base_check",
         "load_checkpoint",
         "is_megatron_checkpoint",
         "_is_hf_checkpoint",
@@ -53,8 +53,7 @@ def _load_checkpoint_module():
     module.__dict__.update(
         Namespace=Namespace,
         Path=Path,
-        FROZEN_BASE_RECORD=FROZEN_BASE_RECORD,
-        check_frozen_base=check_frozen_base,
+        CHECKPOINT_BASE_REQUIREMENTS=CHECKPOINT_BASE_REQUIREMENTS,
         os=os,
         re=re,
         nullcontext=nullcontext,
@@ -168,6 +167,18 @@ def test_checkpoint_explicit_model_only_load(monkeypatch, tmp_path, no_load_opti
     checkpoint.load_checkpoint(None, object(), None, {}, False)
     assert calls == [("dcp",)]
     assert args.no_load_optim is no_load_optim
+
+
+def test_checkpoint_rejects_composite_frozen_base_record_for_other_models(monkeypatch, tmp_path):
+    directory = tmp_path / "iter_0000007"
+    directory.mkdir()
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("7")
+    (directory / "v41-frozen-base.json").write_text("{}")
+    calls = _stub_loaders(monkeypatch, Namespace(load=str(tmp_path), ckpt_format="torch_dist"))
+
+    with pytest.raises(RuntimeError, match="requires the original composite DeepSeek V4.1 BF16 base"):
+        checkpoint.load_checkpoint([Namespace(config=Namespace())], None, None, {}, False)
+    assert calls == []
 
 
 def test_checkpoint_missing_optimizer_requires_explicit_reset(monkeypatch, tmp_path):

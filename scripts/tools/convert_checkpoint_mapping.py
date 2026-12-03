@@ -13,7 +13,10 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from relax.utils.deepseek_v41_assets import V41_REPLICATED_LAYER_WEIGHTS
+from scripts.tools import load_model_assets
+
+
+v41_assets = load_model_assets("deepseekv41")
 
 
 @dataclass(frozen=True)
@@ -93,7 +96,7 @@ def _v41_conversions(
         "decoder.final_layernorm.weight": "norm.weight",
     }
     direct = {
-        **V41_REPLICATED_LAYER_WEIGHTS,
+        **v41_assets.V41_REPLICATED_LAYER_WEIGHTS,
         "self_attention.linear_q_up_proj.weight": "attn.wq_b.weight",
         "self_attention.linear_o_group_proj": "attn.wo_a.weight",
         "self_attention.core_attention.attn_sink": "attn.attn_sink",

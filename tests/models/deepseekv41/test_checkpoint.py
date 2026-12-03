@@ -3,7 +3,6 @@
 """Validate the execution checkpoint using headers only, without model
 dependencies."""
 
-import importlib.util
 import json
 import struct
 import subprocess
@@ -13,13 +12,7 @@ from pathlib import Path
 
 import pytest
 
-
-_SOURCE = Path(__file__).resolve().parents[3] / "relax/models/deepseekv41/checkpoint.py"
-_SPEC = importlib.util.spec_from_file_location("v41_checkpoint_test", _SOURCE)
-assert _SPEC is not None and _SPEC.loader is not None
-_MODULE = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(_MODULE)
-validate_bf16_checkpoint = _MODULE.validate_bf16_checkpoint
+from relax.models.deepseekv41.checkpoint import validate_bf16_checkpoint
 
 
 def _checkpoint(path: Path, *, dtype: str = "BF16", frozen_dtype: str = "F8_E4M3") -> Path:

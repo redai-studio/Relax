@@ -487,7 +487,11 @@ def test_gather_multimodal_metrics_weights_dp_samples_and_preserves_extrema(monk
 def test_native_vision_thd_keeps_image_spans_across_cp_and_text_samples(monkeypatch, first_stage):
     data = _load_data_module(monkeypatch)
     args = Namespace(
-        loss_type="sft", is_vl_model=True, uses_packed_multimodal_inputs=True, cp_partition_mode="contiguous"
+        loss_type="sft",
+        is_vl_model=True,
+        uses_packed_multimodal_inputs=True,
+        multimodal_input_packer_path="relax.models.deepseekv41.thd.images.pack_image_inputs",
+        cp_partition_mode="contiguous",
     )
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data, "PackedSeqParams", types.SimpleNamespace)

@@ -28,11 +28,9 @@ from megatron.bridge.models.conversion.param_mapping import (  # noqa: E402
 
 from relax.models.deepseekv41.bridge import DeepSeekV41Bridge  # noqa: E402
 from relax.models.deepseekv41.configuration import (  # noqa: E402
-    ARCHITECTURE_KEYS,
     V41_CONFIG_FIELDS,
     DeepSeekV41Config,
     DeepSeekV41TextConfig,
-    configure_runtime,
     normalize_text_config,
     register_hf_config,
 )
@@ -201,24 +199,27 @@ def test_hf_config_registration_round_trip(checkpoint_config: dict[str, Any], tm
 
 
 def test_training_registration_restores_rollout_override_without_rebinding_config(
-    monkeypatch: pytest.MonkeyPatch, checkpoint_config: dict[str, Any]
+    monkeypatch: pytest.MonkeyPatch, checkpoint_config: dict[str, Any], tmp_path: Path
 ) -> None:
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
+    from relax.models import load_training_hf_config
     from relax.models.deepseekv41 import configuration
 
     class RolloutOnlyConfig(transformers.PretrainedConfig):
         model_type = "deepseek_v41"
 
     original = configuration.DeepSeekV41Config
+    original(**deepcopy(checkpoint_config)).save_pretrained(tmp_path)
     monkeypatch.setitem(CONFIG_MAPPING._extra_content, "deepseek_v41", RolloutOnlyConfig)
     register_hf_config()
     assert CONFIG_MAPPING["deepseek_v41"] is RolloutOnlyConfig
     assert configuration.DeepSeekV41Config is original
-    register_hf_config(for_training=True)
+    config = load_training_hf_config(str(tmp_path))
     assert CONFIG_MAPPING["deepseek_v41"] is original
-    config = original(**deepcopy(checkpoint_config))
     assert type(pickle.loads(pickle.dumps(config))) is original
+    assert config.text_config.num_hidden_layers == checkpoint_config["text_config"]["num_hidden_layers"]
+    assert config.vision_config == checkpoint_config["vision_config"]
 
 
 def test_autobridge_selects_v41_provider_without_hf_model_instantiation(checkpoint_config: dict[str, Any]) -> None:
@@ -275,8 +276,16 @@ def test_provider_uses_text_architecture_without_mutating_hf_config(
     for name in V41_CONFIG_FIELDS:
         expected = tuple(text[name]) if isinstance(text[name], list) else text[name]
         assert getattr(provider, f"v41_{name}") == expected
-    assert {"num_layers", "q_lora_rank", "moe_ffn_hidden_size", "mtp_num_layers"} <= ARCHITECTURE_KEYS
-    assert "moe_router_dtype" in ARCHITECTURE_KEYS
+    assert {"num_layers", "q_lora_rank", "moe_ffn_hidden_size", "mtp_num_layers", "moe_router_dtype"} <= (
+        provider.relax_architecture_keys
+    )
+    if flattened:
+        assert provider.relax_multimodal_input_packer_path is None
+    else:
+        from relax.models.deepseekv41.thd.images import pack_image_inputs
+        from relax.utils.misc import load_function
+
+        assert load_function(provider.relax_multimodal_input_packer_path) is pack_image_inputs
 
 
 @pytest.mark.parametrize("flattened", [False, True])
@@ -317,7 +326,7 @@ def test_provider_rejects_unsupported_execution_geometry(bridge: DeepSeekV41Brid
     with pytest.raises(ValueError, match="kernels require kv_lora_rank=512"):
         provider.provide(pre_process=True, post_process=True, vp_stage=None)
     with pytest.raises(ValueError, match="MTP/DSpark"):
-        configure_runtime(provider, SimpleNamespace(mtp_num_layers=1))
+        provider.configure_runtime(SimpleNamespace(mtp_num_layers=1))
 
 
 def test_bridge_does_not_advertise_complete_hf_checkpoint_export(bridge: DeepSeekV41Bridge) -> None:

@@ -10,6 +10,7 @@ from typing import Any
 DeepSeekV41Config: type[Any]
 DeepSeekV41TextConfig: type[Any]
 
+_HF_CONFIG_NAMES = {"deepseek_v41_text": "DeepSeekV41TextConfig", "deepseek_v41": "DeepSeekV41Config"}
 
 V41_CONFIG_FIELDS = (
     "kv_source_layer_ids",
@@ -108,10 +109,7 @@ def register_hf_config(*, for_training: bool = False) -> None:
     from transformers import AutoConfig, PretrainedConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
-    for model_type, name in (
-        ("deepseek_v41_text", "DeepSeekV41TextConfig"),
-        ("deepseek_v41", "DeepSeekV41Config"),
-    ):
+    for model_type, name in _HF_CONFIG_NAMES.items():
         config_class = globals().get(name)
         if config_class is None and model_type in CONFIG_MAPPING:
             candidate = CONFIG_MAPPING[model_type]
@@ -126,12 +124,22 @@ def register_hf_config(*, for_training: bool = False) -> None:
             AutoConfig.register(model_type, config_class, exist_ok=True)
 
 
+def _load_training_hf_config(checkpoint: str) -> Any:
+    """Restore the composite checkpoint after SGLang registers its flattened inference config."""
+    from transformers import AutoConfig
+
+    register_hf_config(for_training=True)
+    return AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
+
+
+TRAINING_HF_CONFIG_LOADERS = dict.fromkeys(_HF_CONFIG_NAMES, _load_training_hf_config)
+
+
 def configure_runtime(provider: Any, args: Namespace) -> None:
-    """Keep unsupported auxiliary architectures out of the text-only
-    provider."""
+    """Apply training options after the checkpoint's architecture has been loaded."""
     from .execution_config import configure_execution_runtime
 
     if getattr(args, "mtp_num_layers", None):
-        raise ValueError("DeepSeek V4.1 supports text-only training; MTP/DSpark training is unsupported.")
+        raise ValueError("DeepSeek V4.1 training does not support MTP/DSpark.")
     provider.mtp_num_layers = None
     configure_execution_runtime(provider, args)
