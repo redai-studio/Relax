@@ -24,6 +24,7 @@ def operator_imports(monkeypatch):
     monkeypatch.setitem(sys.modules, "relax.backends.megatron", backend)
     existing = set(sys.modules)
     exports = {
+        "cute_qsa_attn": ("cute_tile_queries",),
         "cp": ("rotary_rows", "selector_query_plan", "restore_selected_shards"),
         "layout": ("block_metadata", "validate_bounds"),
         "selector": ("select_ids",),
@@ -109,7 +110,12 @@ def test_cp_selector_tiles_restore_ids_with_empty_owners(operator_imports, bound
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_imports, local):
+@pytest.mark.parametrize("geometry", [(1, 1), (2, 1), (3, 1), (4, 1), (6, 2), (12, 1)])
+def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_imports, local, geometry):
+    from relax.models.qwen3_8.ops.qsa_mixed_ops.geometry import validate_geometry
+
+    validate_geometry("cute", *geometry, 256, 256)
+    tile_queries = operator_imports.cute_tile_queries(*geometry)
     bounds = (0, 0, 1, 8, 12, 23)
     positions = torch.tensor([0, 1, 4, 7, 8, 11, 12, 18, 22]) if local else torch.arange(23)
     cu = torch.tensor(bounds)
@@ -121,7 +127,7 @@ def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_im
     )[None].int()
     meta = operator_imports.block_metadata(ids, bounds, positions)
     superset = operator_imports.build_qsa_supersets(
-        meta.indices, meta.counts, meta.bases, meta.ends, meta.bases.numel(), 3
+        meta.indices, meta.counts, meta.bases, meta.ends, meta.bases.numel(), tile_queries
     )
     csr = operator_imports.build_qsa_kv_tile_csr(meta.indices, meta.counts, meta.bases.numel(), 4)
     for row, (absolute, relative, doc) in enumerate(zip(positions.tolist(), doc_pos.tolist(), docs.tolist())):
@@ -131,9 +137,9 @@ def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_im
                 expected.update(range(bounds[doc] + block * 4, bounds[doc] + block * 4 + 4))
         expected.update(range(bounds[doc] + (relative + 1) // 4 * 4, absolute + 1))
         actual = set()
-        tile = row // 3
+        tile = row // tile_queries
         for entry in range(int(superset.tile_offsets[tile]), int(superset.tile_offsets[tile + 1])):
-            if superset.membership[entry, row % 3]:
+            if superset.membership[entry, row % tile_queries]:
                 actual.update(
                     range(int(superset.entry_base[entry]), min(int(superset.entry_end[entry]), absolute + 1))
                 )
@@ -256,13 +262,13 @@ def test_qsa_cp_rejects_dynamic_groups_before_collectives(operator_imports):
         cp.producer_bounds(SimpleNamespace(local_cp_size=1), 16, 2)
 
 
-@pytest.mark.parametrize("unsupported_group", [3, 129])
+@pytest.mark.parametrize("unsupported_group", [0, 129])
 def test_qsa_cute_rejects_unsupported_group_before_kernel_import(operator_imports, unsupported_group):
     from relax.models.qwen3_8.ops.qsa_mixed_ops.geometry import validate_geometry
 
     validate_geometry("cute", 12, 1, 256, 256)
     validate_geometry("cute", 6, 1, 256, 256)
-    with pytest.raises(NotImplementedError, match="membership"):
+    with pytest.raises(NotImplementedError, match="positive" if unsupported_group == 0 else "membership"):
         validate_geometry("cute", unsupported_group, 1, 256, 256)
 
 
