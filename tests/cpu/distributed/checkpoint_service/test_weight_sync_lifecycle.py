@@ -270,8 +270,8 @@ def test_adapter_stamp_receipt_failure_keeps_generation_paused(rollout_backend, 
     is shared to every rank, the lock is still released, generation is never
     resumed, and the next sync re-pushes the adapter (``adapter_loaded`` stays
     unset on the first sync). ``weight_version`` stays at the failed call's
-    ordinal: the counter advances per call (the attempt did happen), and the
-    retry that eventually succeeds publishes from that same ordinal.
+    ordinal — the counter advanced once for the attempt itself (3 to 4). This
+    test covers the failed receipt and the lock release.
     """
     backend, _, _ = rollout_backend
     backend.weight_version = 3
