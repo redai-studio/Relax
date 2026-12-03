@@ -87,6 +87,35 @@ class _Mxfp4OnlineQuantizer:
             raise ValueError(f"Invalid E8M0 scale output from quantizer: {scale.dtype} {tuple(scale.shape)}")
         return packed, scale
 
+    def compiled(self, weight: torch.Tensor, block_size: tuple[int, int]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fuse the reference arithmetic while preserving eager numerics."""
+        if (
+            weight.device.type != "cuda"
+            or weight.dtype != torch.bfloat16
+            or not weight.is_contiguous()
+            or weight.ndim != 2
+            or block_size != (1, 32)
+            or weight.shape[1] % 32
+        ):
+            return self(weight, block_size)
+        from torch._inductor import config
+
+        numerics = getattr(config, "eager_numerics", None)
+        if not all(hasattr(numerics, name) for name in ("division_rounding", "disable_ftz")):
+            return self(weight, block_size)
+        if getattr(self, "_compiled", None) is None:
+            self._compiled = torch.compile(
+                self,
+                fullgraph=True,
+                dynamic=False,
+                options={
+                    "triton.cudagraphs": False,
+                    "eager_numerics.division_rounding": True,
+                    "eager_numerics.disable_ftz": True,
+                },
+            )
+        return self._compiled(weight, block_size)
+
 
 def _resolve_hf_name_against_checkpoint(hf_name: str, checkpoint_keys: Collection[str]) -> str:
     """Resolve a known bidirectional alias against the source checkpoint
@@ -585,7 +614,7 @@ class BridgeConverter:
         return quantize_params(self._args, name, [(hf_name, scale)], self._quantization_config)
 
     def _convert_mxfp4_expert(
-        self, global_name: str, name: str, param: torch.Tensor, task: Any, mapping: Any
+        self, global_name: str, name: str, param: torch.Tensor, task: Any, mapping: Any, *, compile_mxfp4: bool = False
     ) -> list[tuple[str, torch.Tensor]]:
         """Routed experts of an mxfp4-pack-quantized release (Kimi K3).
 
@@ -599,8 +628,9 @@ class BridgeConverter:
         """
         with self._disable_mapping_collectives(mapping):
             try:
+                quantizer = self._mxfp4_quantizer.compiled if compile_mxfp4 else self._mxfp4_quantizer
                 converted_dict = mapping.megatron_to_hf_quant(
-                    param, task.megatron_module, lambda _hf_name: True, self._mxfp4_quantizer, (1, 32)
+                    param, task.megatron_module, lambda _hf_name: True, quantizer, (1, 32)
                 )
             except Exception:
                 logger.error(
@@ -728,7 +758,9 @@ class BridgeConverter:
                     raise ValueError(f"Bridge does not describe the canonical expert ETP interval: {view.name}")
         return [(view.name, view.weight.detach()) for view in views]
 
-    def convert(self, name: str, param: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
+    def convert(
+        self, name: str, param: torch.Tensor, *, compile_mxfp4: bool = False
+    ) -> list[tuple[str, torch.Tensor]]:
         """Convert a single TP/EP-gathered parameter to HF format.
 
         Args:
@@ -783,7 +815,7 @@ class BridgeConverter:
         mapping = task.mapping
 
         if self._mxfp4_pack_format and _is_mxfp4_routed_expert(mapping):
-            return self._convert_mxfp4_expert(global_name, name, param, task, mapping)
+            return self._convert_mxfp4_expert(global_name, name, param, task, mapping, compile_mxfp4=compile_mxfp4)
 
         with self._disable_mapping_collectives(mapping):
             param = remove_padding(name, param, self._args.vocab_size)

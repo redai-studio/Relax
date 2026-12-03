@@ -22,6 +22,7 @@ except ImportError:  # bridge <= 0.5.x
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
+from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     is_lora_adapter_mode,
@@ -45,6 +46,7 @@ from .expert_gather import Bf16ExpertGather, PackedExpertGather, bucket_expert_p
 from .expert_layout import DirectExpertLayout
 from .expert_routing import ExpertLayout, ExpertRouter
 from .hf_weight_iterator_base import HfWeightIteratorBase
+from .utils import raise_if_any_rank_failed
 
 
 logger = get_logger(__name__)
@@ -540,17 +542,29 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             if native_expert_export
             else getattr(self, "_unrouted_expert_broadcast_caches", [])
         )
+        compile_mxfp4 = bool(skip_names) and (self.quantization_config or {}).get("format") == "mxfp4-pack-quantized"
+        convert_options = {"compile_mxfp4": True} if compile_mxfp4 else {}
         for bucket_infos, phase_caches in zip(expert_buckets, caches, strict=True):
             t_c0 = time.monotonic()
             params = load_bucket(bucket_infos)
             all_converted = []
+            conversion_error = None
             for info, param in zip(bucket_infos, params, strict=True):
                 gathered = all_gather_param(self.args, info.name, param)
                 if rank == info.src_rank:
-                    all_converted.append(self._bridge_converter.convert(info.name, gathered))
+                    try:
+                        all_converted.append(self._bridge_converter.convert(info.name, gathered, **convert_options))
+                    except Exception as exc:
+                        if not compile_mxfp4:
+                            raise
+                        conversion_error = f"{type(exc).__name__}: {exc}"
+                        all_converted.append(None)
                 else:
                     all_converted.append(None)
                 del gathered
+            if compile_mxfp4:
+                # Settle bucket gathers on every rank before reporting an owner-side failure.
+                raise_if_any_rank_failed(conversion_error, get_gloo_group(), "MXFP4 expert export failed")
             del params
             t_convert_total += time.monotonic() - t_c0
 
