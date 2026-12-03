@@ -44,6 +44,18 @@ class ConditionRequest:
     tensors: dict[str, torch.Tensor] | None
 
 
+@dataclass(frozen=True)
+class _CacheEntry:
+    tensors: dict[str, torch.Tensor]
+    size: int
+    versions: tuple[tuple[str, torch.Tensor, int], ...]
+
+    def intact(self) -> bool:
+        return len(self.tensors) == len(self.versions) and all(
+            self.tensors.get(name) is tensor and tensor._version == version for name, tensor, version in self.versions
+        )
+
+
 class FrozenConditionCache:
     """Byte/entry bounded LRU. Returned tensors are borrowed read-only.
 
@@ -58,7 +70,7 @@ class FrozenConditionCache:
         if type(max_bytes) is not int or max_bytes <= 0 or type(max_entries) is not int or max_entries <= 0:
             raise ValueError("Frozen condition cache requires positive integer byte and entry limits")
         self.max_bytes, self.max_entries = max_bytes, max_entries
-        self._entries: OrderedDict[bytes, tuple[dict[str, torch.Tensor], int]] = OrderedDict()
+        self._entries: OrderedDict[bytes, _CacheEntry] = OrderedDict()
         self.resident_bytes = 0
         self.peak_bytes = 0
         self.lookups = self.local_hits = self.hits = self.encodes = self.evictions = self.oversized = 0
@@ -66,16 +78,23 @@ class FrozenConditionCache:
     def lookup(self, key: bytes) -> ConditionRequest:
         self.lookups += 1
         entry = self._entries.get(key)
-        if entry is not None:
-            self.local_hits += 1
-            self._entries.move_to_end(key)
-        return ConditionRequest(key, None if entry is None else entry[0])
+        if entry is None:
+            return ConditionRequest(key, None)
+        if not entry.intact():
+            del self._entries[key]
+            self.resident_bytes -= entry.size
+            self.evictions += 1
+            return ConditionRequest(key, None)
+        self.local_hits += 1
+        self._entries.move_to_end(key)
+        return ConditionRequest(key, entry.tensors)
 
     def put(self, key: bytes, tensors: dict[str, torch.Tensor]) -> None:
         # This is the adapter/cache boundary. Reject a graph instead of silently
         # detaching trainable conditions and producing incorrect gradients.
         if not tensors or any(t.requires_grad or t.grad_fn is not None for t in tensors.values()):
             raise ValueError("Frozen conditions must be nonempty tensors encoded without autograd")
+        versions = tuple((name, tensor, tensor._version) for name, tensor in tensors.items())
         storages = {}
         for tensor in tensors.values():
             storage = tensor.untyped_storage()
@@ -83,17 +102,17 @@ class FrozenConditionCache:
         size = sum(storages.values())
         old = self._entries.pop(key, None)
         if old is not None:
-            self.resident_bytes -= old[1]
+            self.resident_bytes -= old.size
         if size > self.max_bytes:
             self.oversized += 1
             return
         while self._entries and (
             self.resident_bytes + size > self.max_bytes or len(self._entries) >= self.max_entries
         ):
-            _, (_, removed) = self._entries.popitem(last=False)
-            self.resident_bytes -= removed
+            _, removed = self._entries.popitem(last=False)
+            self.resident_bytes -= removed.size
             self.evictions += 1
-        self._entries[key] = (tensors, size)
+        self._entries[key] = _CacheEntry(tensors, size, versions)
         self.resident_bytes += size
         self.peak_bytes = max(self.peak_bytes, self.resident_bytes)
 

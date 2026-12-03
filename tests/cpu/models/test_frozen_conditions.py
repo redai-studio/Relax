@@ -55,6 +55,29 @@ def test_borrowed_frozen_tensor_can_participate_in_generation_backward():
     assert agree_condition_request(cache.lookup(b"key"), True).tensors["x"] is condition
 
 
+@pytest.mark.parametrize("change", ["clear", "replace", "in_place"])
+def test_changed_condition_is_evicted_before_counting_a_hit(change):
+    cache = FrozenConditionCache(64, 2)
+    condition = torch.ones(8)
+    cache.put(b"key", {"x": condition})
+    borrowed = cache.lookup(b"key").tensors
+    if change == "clear":
+        borrowed.clear()
+    elif change == "replace":
+        borrowed["x"] = condition.clone()
+    else:
+        borrowed["x"][1:].add_(1)
+
+    assert cache.lookup(b"key").tensors is None
+    assert cache.metrics()["local_hits"] == 1
+    assert cache.metrics()["evictions"] == 1
+    assert cache.resident_bytes == cache.metrics()["entries"] == 0
+
+    fresh = torch.ones(8)
+    cache.put(b"key", {"x": fresh})
+    assert cache.lookup(b"key").tensors["x"] is fresh
+
+
 def test_actual_inputs_and_geometry_determine_key():
     data = {"prompt": "edit", "image": Image.new("RGB", (32, 32)), "edit_image": [Image.new("RGB", (32, 32))]}
 

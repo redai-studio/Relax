@@ -60,8 +60,9 @@ preprocessing must finish before keying; stochastic encoder outputs cannot be
 registered as reusable fields.
 
 The training stream borrows tensors read-only without copies or host transfers.
-Any rank miss causes all ranks to encode, using the existing decode-error
-rendezvous. This preserves nested FSDP collective order. Rank rotation or small
+Lookup evicts entries with changed fields or tensor versions. Any rank miss
+causes all ranks to encode, using the existing decode-error rendezvous. This
+preserves nested FSDP collective order. Rank rotation or small
 budgets can reduce the **effective** hit rate below local hit rates; measure it.
 Errors, final completion and explicit trainer close release entries. Worker
 termination releases process-owned GPU memory. Checkpoints do not store cache
@@ -87,11 +88,14 @@ METADATA_PATH=/shared/data/train.json DATASET_SIZE=64 \
 GPUS=2 MODE=lora CONDITIONING_IMAGES=1 MAX_PIXELS=262144 \
 CONDITION_CACHE_BYTES=2147483648 CONDITION_CACHE_ENTRIES=128 \
 SAVE_DIR=/shared/runs/qwen-edit STEPS=64 RAY_NO_WAIT=1 \
+RELAX_SKIP_CLUSTER_CLEANUP=1 \
 bash scripts/entrypoint/ray-job.sh \
   scripts/training/diffusion/run-sensenova-i2i-sft-8xgpu.sh \
   --model-adapter-path relax.models.qwen_image.edit_sft.QwenImageEditSFTAdapter
 ```
 
+Keep `RELAX_SKIP_CLUSTER_CLEANUP=1` on shared Ray clusters to preserve existing
+jobs, Serve applications and placement groups.
 Use a separate output directory per run. All workers need the complete local
 model snapshot, metadata and images. No model download happens inside training.
 Use the original [image SFT guide](./i2i-sft.md) for data/resume controls.
