@@ -187,7 +187,8 @@ import os
 runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}")
 env = runtime.setdefault("env_vars", {})
 for name, value in os.environ.items():
-    if name.startswith(("CLEARML_", "RELAX_QWEN38_")) or name in (
+    if name.startswith("RELAX_QWEN38_") or name in (
+        "CLEARML_LOG_ENVIRONMENT",
         "PYTHONPATH", "MEGATRON", "RELAX", "PYTHONNOUSERSITE",
         "QWEN38_PLE_CPU_OFFLOAD", "MCORE_QSA_SPARSE_BACKEND",
         "NVTE_USE_CUTLASS_GROUPED_GEMM", "SGLANG_VLM_CACHE_SIZE_MB",
