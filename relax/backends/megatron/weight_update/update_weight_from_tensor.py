@@ -612,22 +612,26 @@ class UpdateWeightFromTensor:
             )
         )
         eligible = self.actor_weight_retention_enabled and receiver_support and bool(actor_nodes) and all(actor_nodes)
+        group = get_gloo_group()
+        actor_count = dist.get_world_size(group)
+        rollout_count = self.args.rollout_num_gpus_per_engine * len(self.rollout_engines)
         layout = self._direct_expert_layout
         experts = (
             eligible
             and layout is not None
             and (layout.ep_size, layout.moe_dp_size) == (1, 1)
+            and layout.tp_size == self.args.rollout_num_gpus_per_engine
+            and rollout_count == actor_count
             and all(
                 getattr(self.args, name, None) == 1
                 for name in ("pipeline_model_parallel_size", "context_parallel_size", "expert_tensor_parallel_size")
             )
         )
-        group = get_gloo_group()
         ordinary = (
             eligible
-            and not (self.lora_enabled or self.quantization_config or self._route_experts or self.use_distribute)
+            and not (self.lora_enabled or self._route_experts or self.use_distribute)
             and self.args.megatron_to_hf_mode == "bridge"
-            and self.args.rollout_num_gpus_per_engine * len(self.rollout_engines) == dist.get_world_size(group)
+            and 0 < rollout_count <= actor_count
         )
         decision = torch.tensor([int(experts), int(ordinary)], dtype=torch.int32, device="cpu")
         dist.all_reduce(decision, op=dist.ReduceOp.MIN, group=group)
@@ -703,15 +707,18 @@ class UpdateWeightFromTensor:
         self.weight_version += 1
         retained = live_weights is not None
         pack_error_group = get_gloo_group() if retained else None
-        if retained and self.quantization_config and self._ipc_engine is not None:
-            self._ipc_bucket_allocator = run_with_distributed_error_check(
-                lambda: IpcBucketAllocator(
-                    make_current_torch_device(),
-                    live_weights.values(),
-                    reuse_singleton_min_bytes=(self.args.update_weight_buffer_size + 1) // 2,
-                ),
-                pack_error_group,
-            )
+        if retained and self.quantization_config:
+
+            def create_ipc_allocator():
+                if self._ipc_engine is not None:
+                    return IpcBucketAllocator(
+                        make_current_torch_device(),
+                        live_weights.values(),
+                        reuse_singleton_min_bytes=(self.args.update_weight_buffer_size + 1) // 2,
+                    )
+                return None
+
+            self._ipc_bucket_allocator = run_with_distributed_error_check(create_ipc_allocator, pack_error_group)
             self._ipc_allocator_version = self.weight_version
 
         # Pause/flush must cover both IPC and distributed-broadcast engines,
@@ -1220,6 +1227,9 @@ class UpdateWeightFromTensor:
                 pack_error_group=pack_error_group,
             )
             all_refs.extend(refs_colocated)
+        elif pack_error_group is not None:
+            # Teacher GPUs have no student IPC engine but share its error agreement.
+            run_with_distributed_error_check(lambda: None, pack_error_group)
 
         if self.use_distribute and self._is_distributed_src_rank:
             refs_distributed = update_weights_from_distributed(

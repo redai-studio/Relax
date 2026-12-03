@@ -124,6 +124,18 @@ def _expert_partial_dispatch_worker(rank, rendezvous, directory, failure):
     )
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=20))
+    student_group = dist.new_group(ranks=[0], backend="gloo")
+    updater = object.__new__(module.UpdateWeightFromTensor)
+    updater._ipc_engine = Mock() if rank == 0 else None
+    updater._ipc_allocator_version = updater.weight_version = 1
+    updater._ipc_bucket_allocator = object()
+    updater._ipc_gather_src, updater._ipc_gather_group = 0, student_group if rank == 0 else None
+    updater._route_experts = updater.use_distribute = False
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(module, "make_current_torch_device", lambda: torch.device("cpu"))
+        patch.setattr(module, "_pack_native_bucket", Mock(side_effect=ValueError("student packing failed")))
+        with pytest.raises(RuntimeError, match="student packing failed"):
+            updater._send_hf_params([("p", torch.ones(1))], pack_error_group=dist.group.WORLD)
     marker = Path(directory) / "late-reader-fenced"
     helper = object.__new__(ShardP2PSynchronizer)
     held = {"source": object()}
@@ -257,10 +269,11 @@ def test_expert_consumer_qualifies_without_enabling_backup_overlap(module, monke
     updater._colocate_expert_ipc = None
     updater.lora_enabled = updater._route_experts = updater.use_distribute = False
     updater.quantization_config = None
-    updater._direct_expert_layout = SimpleNamespace(ep_size=1, moe_dp_size=1)
+    updater._direct_expert_layout = SimpleNamespace(ep_size=1, moe_dp_size=1, tp_size=1)
     updater.args.megatron_to_hf_mode = "bridge"
     updater.args.rollout_num_gpus_per_engine = 1
     updater.rollout_engines = [object()]
+    monkeypatch.setattr(module.dist, "get_world_size", lambda group: 1)
     monkeypatch.setattr(module.dist, "get_rank", lambda group: 0)
     monkeypatch.setattr(
         module.dist, "all_reduce", lambda value, **kwargs: value.zero_() if rejected == "peer" else None

@@ -3131,8 +3131,11 @@ class MegatronTrainRayActor(TrainRayActor):
         from .weight_update.utils import run_with_distributed_error_check
 
         group = get_gloo_group()
+        # Partial rollout placement can already have teachers onloaded when
+        # the first sync starts. Keep the initial Actor source on CPU there.
+        full_rollout = fallback_reason is None and self.args.resource["actor"][1] == self.args.resource["rollout"][1]
         ready = torch.tensor(
-            [int(fallback_reason is None and self._per_step_rollout and not quantization_config)],
+            [int(full_rollout and self._per_step_rollout and not quantization_config)],
             dtype=torch.int32,
             device="cpu",
         )
@@ -3357,7 +3360,13 @@ class MegatronTrainRayActor(TrainRayActor):
             calls = [self.rollout_manager.onload_kv.remote]
             if self.genrm_manager and not getattr(self.args, "defer_reward_to_post_process", False):
                 calls.extend(manager.onload.remote for manager in self.genrm_manager)
-            run_rank0_rpc_calls(calls, get_gloo_group())
+            # Teachers share the remaining Actor GPUs. Restore them only after
+            # all Actor weights and update buffers have been released above.
+            run_rank0_rpc_calls(
+                calls,
+                get_gloo_group(),
+                append_handles=lambda handles: append_managed_opd_teacher_onload_handle(handles, self),
+            )
         elif self.args.offload_rollout:
             self._onload_rollout_kv()
         if retain_actor_weights and not getattr(self.args, "inference_recovery", False):
