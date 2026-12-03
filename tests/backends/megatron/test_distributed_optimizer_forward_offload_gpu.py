@@ -131,6 +131,7 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
             recompute_loss_function=False,
             use_dynamic_batch_size=False,
             use_rollout_indexer_replay=False,
+            mtp_only_training=False,
         )
         monkeypatch.setattr(module, "get_args", lambda: args)
         monkeypatch.setattr(module.capture_hooks, "begin_step_for", Mock())

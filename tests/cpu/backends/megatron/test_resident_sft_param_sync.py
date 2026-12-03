@@ -57,6 +57,7 @@ def _args():
         _relax_resident_sft_actor_verified=True,
         keep_old_actor=False,
         use_rollout_indexer_replay=False,
+        sft_predict_interval=None,
     )
 
 

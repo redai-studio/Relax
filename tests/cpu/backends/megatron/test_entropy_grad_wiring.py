@@ -42,6 +42,7 @@ def test_get_log_probs_and_entropy_wires_entropy_grad(
         opd_log_prob_top_k=0,
         qkv_format="thd",
         rollout_temperature=1.0,
+        mtp_only_training=False,
     )
     logits = torch.tensor(
         [[[1.0, 2.0, 3.0, 4.0], [4.0, 1.0, 0.5, 2.0], [-1.0, 3.0, 2.0, 0.0]]],
@@ -100,6 +101,7 @@ def test_policy_checkpoint_entropy_matches_eager(monkeypatch, coef, reentrant, r
         log_probs_chunk_size=-1,
         opd_token_selection="student_sampled",
         recompute_loss_function_use_reentrant=reentrant,
+        mtp_only_training=False,
     )
     batch = {
         "advantages": torch.tensor([1.0, -0.5]),
@@ -156,6 +158,7 @@ def test_sft_chunked_lm_head_matches_log_softmax_gradients(monkeypatch: pytest.M
         rollout_temperature=temperature,
         sft_chunked_logits=True,
         sft_logits_chunk_size=2,
+        mtp_only_training=False,
     )
 
     def lm_head_forward(hidden_sub: torch.Tensor) -> tuple[torch.Tensor, None]:
@@ -210,6 +213,7 @@ def test_sft_chunked_allgather_cp_padding_rank_keeps_graph(monkeypatch: pytest.M
         sft_chunked_logits=True,
         sft_logits_chunk_size=2,
         recompute_loss_function=True,
+        mtp_only_training=False,
     )
 
     def lm_head_forward(hidden_sub: torch.Tensor) -> tuple[torch.Tensor, None]:
@@ -277,7 +281,7 @@ def test_allgather_cp_empty_response_keeps_graph_and_topk_shape(monkeypatch, tra
     loss_module._allgather_cp_redistribute(
         values,
         logits=torch.empty(1, 2, 5),
-        args=Namespace(qkv_format="thd"),
+        args=Namespace(qkv_format="thd", mtp_only_training=False),
         total_lengths=[10],
         response_lengths=[4],
     )
