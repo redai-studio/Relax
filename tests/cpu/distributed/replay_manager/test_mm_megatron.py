@@ -186,6 +186,7 @@ def test_mm_validation_rejects_unsupported_training_and_capture(monkeypatch, fie
         multimodal_keys={"image": "images"},
         use_kl_loss=False,
         use_dynamic_batch_size=False,
+        use_opd=False,
     )
     validate_mm_embedding_replay_args(args, is_offline=False)
     setattr(args, field, value)
@@ -369,6 +370,7 @@ def test_qwen35_media_validation_accepts_agentic_pp1_and_rejects_unwired_async(m
         freeze_vision_projection=True,
         multimodal_keys={"image": "images"},
         use_kl_loss=False,
+        use_opd=False,
     )
     validate_mm_embedding_replay_args(args, is_offline=False)
     if not hybrid:

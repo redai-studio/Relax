@@ -3865,7 +3865,7 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         raise ValueError(
             "score_centering requires a text token policy-loss backend; the current FSDP backend trains diffusion."
         )
-    if getattr(args, "use_opd", False) or getattr(args, "opd_fkl_entropy_gate", False):
+    if args.use_opd or args.opd_fkl_entropy_gate:
         raise ValueError(
             "score_centering and OPD cannot be enabled together: centering the advantage-injected distillation "
             "signal can cancel its update. This release also excludes standalone OPD loss and EOPD."

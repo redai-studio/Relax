@@ -382,6 +382,7 @@ def native_generate(monkeypatch):
         lora_adapter_mode=False,
         sglang_router_policy="round_robin",
         sglang_speculative_algorithm=None,
+        opd_fkl_entropy_gate=False,
     )
     state = SimpleNamespace(
         tokenizer=SimpleNamespace(

@@ -92,6 +92,7 @@ def test_preference_rows_expand_before_generic_rollout_post_processing(monkeypat
         use_opd=False,
         use_rollout_indexer_replay=False,
         generation_task=None,
+        opd_fkl_entropy_gate=False,
     )
     monkeypatch.setattr(stream_dataloader.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
 

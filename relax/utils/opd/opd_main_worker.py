@@ -235,7 +235,7 @@ class TopkWorker:
         return cls(
             args.opd_token_selection,
             args.opd_log_prob_top_k,
-            opd_kl_coef=(0.0 if bool(getattr(args, "opd_fkl_entropy_gate", False)) else args.opd_kl_coef),
+            opd_kl_coef=(0.0 if bool(args.opd_fkl_entropy_gate) else args.opd_kl_coef),
             opd_loss_coef=args.opd_loss_coef,
         )
 

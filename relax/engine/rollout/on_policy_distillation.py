@@ -68,7 +68,7 @@ def _insert_teacher_response_prefix(
 
 
 def is_opd_enabled(args, evaluation: bool = False) -> bool:
-    return not evaluation and getattr(args, "use_opd", False) and getattr(args, "opd_type", None) == "sglang"
+    return not evaluation and args.use_opd and getattr(args, "opd_type", None) == "sglang"
 
 
 def is_teacher_routing_enabled(args, evaluation: bool = False) -> bool:
@@ -213,7 +213,7 @@ class OpdManager:
         token_selection = args.opd_token_selection
         if token_selection != "student_sampled":
             self.topk_worker = opd_main_worker.TopkWorker.from_args(args)
-            if bool(getattr(args, "opd_fkl_entropy_gate", False)):
+            if bool(args.opd_fkl_entropy_gate):
                 # EOPD: sampled-token reverse-KL advantages ride alongside the
                 # entropy-gated top-k forward-KL loss; both workers are active.
                 self.sampled_worker = opd_main_worker.SampledTokenWorker.from_args(args)
