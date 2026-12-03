@@ -302,9 +302,11 @@ def test_cpu_export_merges_native_lora_before_hf_mapping(tmp_path: Path, referen
         assert "quantization_config" not in config and config["ple_embedding_dtype"] == "bfloat16"
 
 
-@pytest.mark.parametrize("missing", ["linear_out", "base"])
+@pytest.mark.parametrize(
+    "missing,error", [("linear_out", "incomplete LoRA adapter pair"), ("base", "Missing LoRA base")]
+)
 @_cpu_only
-def test_cpu_export_rejects_incomplete_native_lora(tmp_path: Path, missing: str) -> None:
+def test_cpu_export_rejects_incomplete_native_lora(tmp_path: Path, missing: str, error: str) -> None:
     checkpoint, model = tmp_path / "dcp", tmp_path / "model"
     prefix = "language_model.decoder.layers.0.self_attention.out_proj"
     state = {prefix + ".adapter.linear_in.weight": torch.ones(1, 2)}
@@ -317,9 +319,41 @@ def test_cpu_export_rejects_incomplete_native_lora(tmp_path: Path, missing: str)
     model.mkdir()
     (model / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
     save_file({"model.layers.0.linear_attn.out_proj.weight": torch.zeros(2, 2)}, model / "model.safetensors")
-    with pytest.raises(ValueError, match="Incomplete LoRA adapter pair|incompatible full DCP base"):
+    with pytest.raises(ValueError, match=error):
         export_checkpoint(checkpoint, model, tmp_path / "output")
     assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("explicit_expert_axis", [False, True])
+@_cpu_only
+def test_cpu_export_grouped_expert_lora(tmp_path: Path, explicit_expert_axis: bool) -> None:
+    checkpoint, model, output = (tmp_path / name for name in ("dcp", "hf", "output"))
+    prefix = "language_model.decoder.layers.0.mlp.experts.experts.linear_fc2"
+    target = "model.layers.0.mlp.experts.down_proj"
+    weight = torch.arange(12.0).reshape(2, 3, 2)
+    a = torch.tensor([[1.0, 2.0]])
+    b = torch.tensor([[1.0], [2.0], [3.0]])
+    state = {
+        prefix + ".weight": weight,
+        prefix + ".adapter.linear_in.weight": torch.stack((a, -a)) if explicit_expert_axis else a,
+        prefix + ".adapter.linear_out.weight": torch.stack((b, b)) if explicit_expert_axis else b,
+    }
+    dcp.save(state, checkpoint_id=checkpoint, no_dist=True)
+    torch.save({"args": {"lora_rank": 1, "lora_alpha": 1}}, checkpoint / "common.pt")
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "qwen4_exp_text"}))
+    save_file({target: torch.zeros_like(weight)}, model / "model.safetensors")
+    if not explicit_expert_axis:
+        with pytest.raises(ValueError, match="explicit expert axis"):
+            export_checkpoint(checkpoint, model, output)
+        assert not output.exists()
+        return
+
+    export_checkpoint(checkpoint, model, output)
+    index = json.loads((output / "model.safetensors.index.json").read_text())["weight_map"]
+    with safe_open(output / index[target], framework="pt") as handle:
+        delta = b @ a
+        torch.testing.assert_close(handle.get_tensor(target), torch.stack((weight[0] + delta, weight[1] - delta)))
 
 
 @pytest.mark.parametrize("entrypoint", ["shell", "python", "module"])

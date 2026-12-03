@@ -117,6 +117,37 @@ def read_lora_args(checkpoint: Path, reader: Any) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
+class LoRAFactorPair:
+    a: str
+    b: str
+    rank: int
+
+
+def pair_lora_factors(shapes: dict[str, tuple[int, ...]]) -> dict[str, LoRAFactorPair]:
+    """Pair native DCP factor keys and validate their matrix dimensions."""
+    pairs = {}
+    for key in shapes:
+        prefix, separator, side = key.rpartition(".adapter.")
+        if not separator or side not in ("linear_in.weight", "linear_out.weight"):
+            raise ValueError(f"Unsupported native LoRA factor: {key}")
+        if prefix in pairs:
+            continue
+        a, b = prefix + ".adapter.linear_in.weight", prefix + ".adapter.linear_out.weight"
+        if a not in shapes or b not in shapes:
+            raise ValueError(f"Checkpoint contains an incomplete LoRA adapter pair: {prefix}")
+        a_shape, b_shape = shapes[a], shapes[b]
+        if (
+            len(a_shape) not in (2, 3)
+            or len(a_shape) != len(b_shape)
+            or a_shape[:-2] != b_shape[:-2]
+            or a_shape[-2] != b_shape[-1]
+        ):
+            raise ValueError(f"Incompatible LoRA factor shapes for {prefix}: A={a_shape}, B={b_shape}")
+        pairs[prefix] = LoRAFactorPair(a, b, a_shape[-2])
+    return pairs
+
+
+@dataclass(frozen=True)
 class LoRAMerge:
     base: TensorSlice
     a: TensorSlice
@@ -162,28 +193,15 @@ def build_lora_conversions(
     if args.get("relax_lora_checkpoint_metadata") is not None:
         raise ValueError("CPU LoRA export requires a full DCP containing the base weights")
     bases = {key: value for key, value in tensors.items() if ".adapter." not in key}
-    pairs: dict[str, dict[str, str]] = {}
-    for key in tensors.keys() - bases.keys():
-        prefix, side = key.rsplit(".adapter.", 1)
-        if side not in ("linear_in.weight", "linear_out.weight"):
-            raise ValueError(f"Unsupported native LoRA factor: {key}")
-        pairs.setdefault(prefix, {})[side] = key
+    shapes = {key: tuple(value.size) for key, value in tensors.items() if key not in bases}
 
     bindings = {}
     floating = (torch.float16, torch.bfloat16, torch.float32)
-    for prefix, pair in pairs.items():
-        if len(pair) != 2:
-            raise ValueError(f"Incomplete LoRA adapter pair: {prefix}")
-        a_key, b_key = pair["linear_in.weight"], pair["linear_out.weight"]
-        a_shape, b_shape = tuple(tensors[a_key].size), tuple(tensors[b_key].size)
-        if (
-            len(a_shape) not in (2, 3)
-            or len(b_shape) != len(a_shape)
-            or a_shape[:-2] != b_shape[:-2]
-            or a_shape[-2] != rank
-            or b_shape[-1] != rank
-        ):
-            raise ValueError(f"Unsupported native LoRA factor shapes for {prefix}: {a_shape}, {b_shape}, rank={rank}")
+    for prefix, pair in pair_lora_factors(shapes).items():
+        a_key, b_key = pair.a, pair.b
+        a_shape, b_shape = shapes[a_key], shapes[b_key]
+        if pair.rank != rank:
+            raise ValueError(f"LoRA rank mismatch for {prefix}: factors={pair.rank}, saved lora_rank={rank}")
         if tensors[a_key].properties.dtype not in floating or tensors[b_key].properties.dtype not in floating:
             raise ValueError(f"Expected floating-point LoRA factors for {prefix}")
         weight = prefix + ".weight"
@@ -204,8 +222,22 @@ def build_lora_conversions(
             if start * tp != b_shape[0]:
                 raise ValueError(f"GDN projection rows do not match LoRA B: {b_key}")
         else:
-            if weight not in bases or tuple(bases[weight].size) != (*a_shape[:-2], b_shape[-2], a_shape[-1]):
-                raise ValueError(f"Missing or incompatible full DCP base for LoRA: {weight}")
+            if weight not in bases:
+                raise ValueError(f"Missing LoRA base tensor in full DCP: {weight}")
+            base_shape = tuple(bases[weight].size)
+            expected = (*a_shape[:-2], b_shape[-2], a_shape[-1])
+            if base_shape != expected:
+                message = f"Incompatible LoRA base shape for {weight}: W={base_shape}, A={a_shape}, B={b_shape}"
+                if (
+                    prefix.endswith((".mlp.experts.experts.linear_fc1", ".mlp.experts.experts.linear_fc2"))
+                    and len(base_shape) == 3
+                    and base_shape[1:] == expected
+                ):
+                    message += (
+                        ". CPU export requires an explicit expert axis on both factors. "
+                        "Legacy shared 2-D factors are unsupported."
+                    )
+                raise ValueError(message)
             bindings[weight] = (a_key, b_key, None)
 
     result = []

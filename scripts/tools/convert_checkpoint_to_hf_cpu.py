@@ -20,6 +20,8 @@ preflight is excluded from seconds.
 Full native LoRA checkpoints merge their saved factors in FP32 before mapping
 to HF. A Qwen3.8 FP8 reference can provide the HF schema for these exports:
 quantized targets are written in BF16 from the floating-point DCP weights.
+For a grouped MoE base [experts, out, in], both LoRA factors must include the
+expert axis. Legacy checkpoints with shared 2-D expert factors are unsupported.
 """
 
 from __future__ import annotations

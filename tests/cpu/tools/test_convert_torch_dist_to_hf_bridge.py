@@ -97,6 +97,14 @@ def test_build_lora_checkpoint_spec_rejects_half_pair():
         converter._build_lora_checkpoint_spec(metadata)
 
 
+@pytest.mark.parametrize("out_shape", [(3, 8, 2), (2, 8, 3)])
+def test_build_lora_checkpoint_spec_rejects_incompatible_expert_factors(out_shape):
+    prefix = "decoder.layers.0.mlp.experts.experts.linear_fc1.adapter."
+    metadata = _metadata({prefix + "linear_in.weight": (2, 2, 4), prefix + "linear_out.weight": out_shape})
+    with pytest.raises(ValueError, match="Incompatible LoRA factor shapes"):
+        converter._build_lora_checkpoint_spec(metadata)
+
+
 def test_assert_adapter_coverage_rejects_silent_adapter_drop():
     expected = {
         "decoder.layers.0.in_proj.adapter.linear_in.weight",

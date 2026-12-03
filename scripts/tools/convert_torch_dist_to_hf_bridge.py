@@ -21,6 +21,7 @@ _pythonpath_entries = [
 os.environ["PYTHONPATH"] = os.pathsep.join([_RELAX_ROOT, *_pythonpath_entries])
 
 from relax.utils.logging_utils import get_logger  # noqa: E402
+from scripts.tools.convert_checkpoint_lora import pair_lora_factors  # noqa: E402
 
 
 logger = get_logger(__name__)
@@ -69,36 +70,8 @@ def _build_lora_checkpoint_spec(metadata):
     if not adapter_shapes:
         return None
 
-    suffixes = (".adapter.linear_in.weight", ".adapter.linear_out.weight")
-    pairs = {}
-    unrecognized = []
-    for key in adapter_shapes:
-        for side, suffix in zip(("in", "out"), suffixes):
-            if key.endswith(suffix):
-                pairs.setdefault(key[: -len(suffix)], {})[side] = key
-                break
-        else:
-            unrecognized.append(key)
-
-    if unrecognized:
-        raise ValueError(
-            f"Checkpoint contains {len(unrecognized)} unsupported adapter weight key(s), "
-            f"e.g. {sorted(unrecognized)[:3]}"
-        )
-    incomplete = sorted(prefix for prefix, pair in pairs.items() if set(pair) != {"in", "out"})
-    if incomplete:
-        raise ValueError(f"Checkpoint contains {len(incomplete)} incomplete LoRA adapter pair(s): {incomplete[:3]}")
-
-    ranks = set()
-    for pair in pairs.values():
-        in_shape = adapter_shapes[pair["in"]]
-        out_shape = adapter_shapes[pair["out"]]
-        if len(in_shape) not in (2, 3) or len(out_shape) != len(in_shape):
-            raise ValueError(f"Unsupported LoRA adapter shapes: linear_in={in_shape}, linear_out={out_shape}")
-        ranks.add(in_shape[-2])
-        if out_shape[-1] != in_shape[-2] or out_shape[:-2] != in_shape[:-2]:
-            raise ValueError(f"LoRA rank mismatch: linear_in={in_shape}, linear_out={out_shape}")
-
+    pairs = pair_lora_factors(adapter_shapes)
+    ranks = {pair.rank for pair in pairs.values()}
     if len(ranks) != 1:
         raise ValueError(
             f"Checkpoint contains multiple LoRA ranks {sorted(ranks)}; automatic reconstruction is unsafe"
@@ -113,7 +86,7 @@ def _build_lora_checkpoint_spec(metadata):
     gdn_sections = {}
     for prefix, pair in pairs.items():
         if prefix.endswith(".self_attention.in_proj") and f"{prefix}.weight.query" in metadata.state_dict_metadata:
-            gdn_sections[pair["out"]] = tuple(
+            gdn_sections[pair.b] = tuple(
                 metadata.state_dict_metadata[f"{prefix}.weight.{field}"].size[0]
                 for field in ("query", "key", "value", "z", "beta", "alpha")
             )
@@ -125,7 +98,7 @@ def _build_lora_checkpoint_spec(metadata):
         # Vision layers also prepend a layer axis to otherwise dense adapters.
         # Only grouped MoE paths carry an expert axis.
         "share_expert_adapters": not any(
-            ".mlp.experts." in prefix and len(adapter_shapes[pair["in"]]) == 3 for prefix, pair in pairs.items()
+            ".mlp.experts." in prefix and len(adapter_shapes[pair.a]) == 3 for prefix, pair in pairs.items()
         ),
     }
 
