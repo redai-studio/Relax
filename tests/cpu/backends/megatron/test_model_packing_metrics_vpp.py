@@ -52,6 +52,7 @@ def test_train_one_step_counts_each_logical_microbatch_once(
     model_module = pytest.importorskip("relax.backends.megatron.model")
 
     args = Namespace(
+        recompute_loss_function=False,
         advantage_estimator="score_centering" if score_centering else None,
         loss_type="policy_loss" if score_centering else "sft",
         allgather_cp=False,
@@ -75,6 +76,7 @@ def test_train_one_step_counts_each_logical_microbatch_once(
         use_opd=False,
         use_rollout_indexer_replay=replay,
         uses_unsplit_forward=False,
+        use_dynamic_batch_size=False,
     )
     batch = {
         "full_loss_masks": None,

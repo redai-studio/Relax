@@ -4325,14 +4325,14 @@ def relax_validate_args(args):
             "whereas 'partial_rollout' introduces partial off-policy behavior. These two features are mutually exclusive."
         )
 
-    if getattr(args, "use_rollout_mm_embedding_replay", False):
+    if args.use_rollout_mm_embedding_replay:
         from relax.distributed.replay_manager.core import enable_reference_replay
         from relax.distributed.replay_manager.validation import validate_mm_embedding_replay_args
 
         enable_reference_replay()
         validate_mm_embedding_replay_args(args, is_offline=is_offline)
 
-    if getattr(args, "use_rollout_indexer_replay", False):
+    if args.use_rollout_indexer_replay:
         unsupported = []
         if is_offline:
             unsupported.append(f"offline training ({args.loss_type})")

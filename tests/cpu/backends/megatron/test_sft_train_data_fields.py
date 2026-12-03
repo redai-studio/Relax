@@ -86,7 +86,12 @@ def test_preference_rows_expand_before_generic_rollout_post_processing(monkeypat
         "rejected_total_lengths": [2],
     }
     args = Namespace(
-        qkv_format="thd", is_vl_model=False, uses_unsplit_forward=False, use_opd=False, generation_task=None
+        qkv_format="thd",
+        is_vl_model=False,
+        uses_unsplit_forward=False,
+        use_opd=False,
+        use_rollout_indexer_replay=False,
+        generation_task=None,
     )
     monkeypatch.setattr(stream_dataloader.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
 
