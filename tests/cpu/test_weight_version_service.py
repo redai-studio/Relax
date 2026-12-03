@@ -169,7 +169,7 @@ async def test_completion_weight_version_skips_rpc_when_observability_off():
     assert not shard._trajectory_recorder.enabled
     shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=AsyncMock()))
     shard._generation_backend = SimpleNamespace(get_default_weight_version=AsyncMock())
-    assert await shard._completion_weight_version(session) == (None, None)
+    assert await shard._completion_weight_version(session, time.time()) == (None, None)
     shard._lora_runtime.status.remote.assert_not_awaited()
     shard._generation_backend.get_default_weight_version.assert_not_awaited()
 
@@ -184,13 +184,13 @@ async def test_completion_weight_version_returns_none_on_hung_rpc(monkeypatch):
     # status.remote() is sync in Ray and returns an awaitable ObjectRef.
     shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=Mock(return_value=hung)))
     started = time.monotonic()
-    assert await shard._completion_weight_version(session) == (None, None)
+    assert await shard._completion_weight_version(session, time.time()) == (None, None)
     assert time.monotonic() - started < 1.0
     shard._lora_runtime.status.remote.assert_called_once()
 
 
 async def test_completion_stamp_reads_the_release_ledger_at_the_event(tmp_path):
-    """The reviewer's v3 -> v4 -> v5 scenario, Session layer to stats layer.
+    """Use the release published during the final tool call for the stamp.
 
     The final segment generates at v3; v4 is published while the Session's last
     tool call is still returning (no new attempt exists to echo it); training
@@ -208,13 +208,19 @@ async def test_completion_stamp_reads_the_release_ledger_at_the_event(tmp_path):
     # the v4 publication happens after it, during the tool return).
     ir = _requeue_ir()
     shard._apply_generate_result(ir, _result([97], "stop", "3"), session=session)
-    # The ledger read at the completion event reports the confirmed default.
+    # The ledger read at the completion event confirms the default was already
+    # in force at finalize entry: v4's commit predates that instant.
     shard._lora_runtime = SimpleNamespace(
-        status=SimpleNamespace(remote=AsyncMock(return_value={"default_version": 4}))
+        status=SimpleNamespace(
+            remote=AsyncMock(
+                return_value={"default_version": 4, "default_in_force_as_of": True, "default_committed_at": 10.0}
+            )
+        )
     )
-    completion, engine_default = await shard._completion_weight_version(session)
+    completion, engine_default = await shard._completion_weight_version(session, 11.0)
     assert completion == "4"  # the release in force at the completion event
     assert engine_default is None  # managed path: no separate probe event
+    shard._lora_runtime.status.remote.assert_called_once_with(as_of=11.0)
 
     stats = compute_sample_stats(
         [dataclasses.asdict(span) for span in ir.pending_weight_version_spans],
@@ -226,14 +232,16 @@ async def test_completion_stamp_reads_the_release_ledger_at_the_event(tmp_path):
     assert stats["post_generation_lag"] == 1  # 5 - 4: the true wait
 
 
-async def test_completion_stamp_includes_a_release_published_during_the_tool_return(tmp_path):
-    """A publication landing between the last attempt and completion counts.
+async def test_completion_stamp_is_unknown_when_a_release_lands_inside_the_read_window(tmp_path):
+    """A publication landing between finalize entry and the actor-side read.
 
-    The engine echo of the last attempt could only ever see v3 (its labels were
-    fixed when that attempt ran), and the ledger at the completion event
-    reports v4. The stamp must reflect the ledger: the release landed before
-    the Session completed, so it belongs to the boundary, and only what lands
-    after the read stays outside the wait.
+    The status RPC is submitted at finalize entry but the runtime actor reads
+    the ledger only when the RPC executes. Interleaved with asyncio events,
+    the v5 commit lands in between: finalize entered with the ledger at v4,
+    the actor reads v5. The read is judged against the finalize-entry instant
+    — v5's commit is later than it — so the stamp is unknown (left empty), not
+    v5: at v5 consumption the wait must not read 0 when a release crossed the
+    boundary.
     """
 
     shard, session = _completion_version_shard()
@@ -241,12 +249,35 @@ async def test_completion_stamp_includes_a_release_published_during_the_tool_ret
         SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
     )
     assert shard._trajectory_recorder.enabled
-    shard._apply_generate_result(_requeue_ir(), _result([97], "stop", "3"), session=session)
-    shard._lora_runtime = SimpleNamespace(
-        status=SimpleNamespace(remote=AsyncMock(return_value={"default_version": 4}))
+    # One attempt generated at v3; the ledger held v4 when finalize entered.
+    ir = _requeue_ir()
+    shard._apply_generate_result(ir, _result([97], "stop", "3"), session=session)
+    finalize_entry_at = 11.0
+    submitted = asyncio.Event()
+
+    async def read_after_the_commit(*, as_of=None):
+        # The actor executes the read only after the caller has submitted the
+        # RPC; the v5 commit (committed_at 11.5) lands in that window — after
+        # finalize entry (11.0), before the read.
+        submitted.set()
+        await asyncio.sleep(0)
+        return {"default_version": 5, "default_in_force_as_of": False, "default_committed_at": 11.5}
+
+    shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=Mock(side_effect=read_after_the_commit)))
+    read_task = asyncio.ensure_future(shard._completion_weight_version(session, finalize_entry_at))
+    await submitted.wait()
+    completion, engine_default = await asyncio.wait_for(read_task, 2.0)
+    assert completion is None  # the ledger value is unusable as the boundary
+    assert engine_default is None
+
+    stats = compute_sample_stats(
+        [dataclasses.asdict(span) for span in ir.pending_weight_version_spans],
+        consumed_weight_version="5",
+        effective_ranges=[(0, 1)],
+        completion_weight_version=completion,
     )
-    completion, _engine_default = await shard._completion_weight_version(session)
-    assert completion == "4"
+    assert stats["newest_segment_lag"] == 2  # 5 - 3: bound from the newest segment
+    assert stats["post_generation_lag"] is None  # the exact wait stays unknown
 
 
 async def test_completion_stamp_is_unknown_when_the_status_has_no_default(tmp_path):
@@ -258,7 +289,7 @@ async def test_completion_stamp_is_unknown_when_the_status_has_no_default(tmp_pa
     )
     assert shard._trajectory_recorder.enabled
     shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=AsyncMock(return_value={})))
-    assert await shard._completion_weight_version(session) == (None, None)
+    assert await shard._completion_weight_version(session, time.time()) == (None, None)
 
 
 async def test_completion_stamp_is_unknown_on_ordinary_paths(tmp_path):
@@ -278,7 +309,7 @@ async def test_completion_stamp_is_unknown_on_ordinary_paths(tmp_path):
     shard._lora_runtime = None
     shard._apply_generate_result(_requeue_ir(), _result([97], "stop", "3"), session=session)
     shard._generation_backend = SimpleNamespace(get_default_weight_version=AsyncMock(return_value="5"))
-    assert await shard._completion_weight_version(session) == (None, "5")
+    assert await shard._completion_weight_version(session, time.time()) == (None, "5")
 
 
 async def test_engine_probe_failure_leaves_both_slots_unknown(tmp_path, monkeypatch):
@@ -296,7 +327,7 @@ async def test_engine_probe_failure_leaves_both_slots_unknown(tmp_path, monkeypa
     hung = asyncio.get_running_loop().create_future()
     shard._generation_backend = SimpleNamespace(get_default_weight_version=Mock(return_value=hung))
     started = time.monotonic()
-    assert await shard._completion_weight_version(session) == (None, None)
+    assert await shard._completion_weight_version(session, time.time()) == (None, None)
     assert time.monotonic() - started < 1.0
     shard._generation_backend.get_default_weight_version.assert_called_once()
 
@@ -304,7 +335,7 @@ async def test_engine_probe_failure_leaves_both_slots_unknown(tmp_path, monkeypa
     shard._generation_backend = SimpleNamespace(
         get_default_weight_version=AsyncMock(side_effect=RuntimeError("router unreachable"))
     )
-    assert await shard._completion_weight_version(session) == (None, None)
+    assert await shard._completion_weight_version(session, time.time()) == (None, None)
 
 
 async def test_apply_generate_result_records_span_per_attempt():

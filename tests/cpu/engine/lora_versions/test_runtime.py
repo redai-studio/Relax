@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 import ray
 
+from relax.engine.lora_versions import manager as manager_module
 from relax.engine.lora_versions import runtime as runtime_mod
 from relax.engine.lora_versions.manager import LoRAVersionManager, PublicationError, SessionKey
 from relax.engine.lora_versions.runtime import LoRAVersionRuntime
@@ -42,6 +43,36 @@ async def test_runtime_routes_only_live_fixed_bindings():
     assert not await host.release(key)
     with pytest.raises(PublicationError, match="SESSION_CLOSED"):
         await host.route(key, bound)
+
+
+async def test_runtime_status_judges_the_default_against_a_callers_instant(monkeypatch):
+    """Two commits, then one status read per judgement mode.
+
+    Without ``as_of`` the status always reports the current default. With an
+    ``as_of`` between the two commits, the reply marks the current default as
+    not in force there — the second commit landed after that instant, so a
+    completion boundary sampled there must not trust the newer value; with an
+    ``as_of`` at or after the second commit it is in force.
+    """
+
+    host, manager = host_with_version()
+    # host_with_version committed v0 on the real clock; under the patch only
+    # the v1 commit below reads the controlled clock, so give it one value.
+    monkeypatch.setattr(manager_module.time, "time", lambda: 11.5)
+    publish(manager, 1)  # commit 1 at t=11.5
+    plain = await host.status()
+    assert plain["default_version"] == 1
+    assert plain["default_committed_at"] == 11.5
+    # No as_of given: nothing to judge, so no verdict either way.
+    assert plain["default_in_force_as_of"] is False
+
+    between = await host.status(as_of=11.0)
+    assert between["default_version"] == 1  # the pair still travels with the reply
+    assert between["default_in_force_as_of"] is False  # commit 1 postdates the instant
+
+    after = await host.status(as_of=11.5)
+    assert after["default_version"] == 1
+    assert after["default_in_force_as_of"] is True  # commit at-or-before the instant
 
 
 async def test_runtime_does_not_reclaim_a_timed_out_shard():

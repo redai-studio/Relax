@@ -11,6 +11,7 @@ acknowledged a load. Engine-side compare-and-unload remains required.
 
 import hashlib
 import json
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -153,10 +154,24 @@ class LoRAVersionManager:
         self._shards: dict[str, _Shard] = {}
         self._default: int | None = None
         self._next_attempt = 0
+        self._default_committed_at: float | None = None
 
     @property
     def default_version(self) -> int | None:
         return self._default
+
+    @property
+    def default_committed_at(self) -> float | None:
+        """Wall clock of the commit that set the current default.
+
+        ``None`` until the first commit. Read together with ``default_version``
+        by callers that must decide whether this default was already in force
+        at some earlier moment they observed (the completion-boundary read):
+        both fields are owned by this serial decision maker, so the pair is a
+        single consistent snapshot without any lock.
+        """
+
+        return self._default_committed_at
 
     def engine_instance(self, engine_id: str) -> str:
         """Return the current process identity for replacement CAS retries."""
@@ -289,6 +304,7 @@ class LoRAVersionManager:
             old.state = VersionState.RETIRED if old.session_count else VersionState.DRAINING
         v.state = VersionState.PUBLISHED
         self._default = version_id
+        self._default_committed_at = time.time()
         return self.publication(version_id)
 
     def cancel(self, version_id: int, attempt_id: int) -> bool:

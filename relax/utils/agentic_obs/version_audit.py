@@ -160,11 +160,13 @@ def compute_sample_stats(
     ``completion_weight_version`` is the confirmed publication of the same
     policy read at the Session completion event (trajectory trace field of the
     same name; managed LoRA reads the publication ledger's ``default_version``
-    at the very start of finalize). With it, ``post_generation_lag`` is the
-    wait after generation completed rather than an upper bound derived from
-    the newest segment; when it is missing — the ordinary paths expose no
-    ledger at that event, the read failed or timed out, or observability was
-    off — that lag is ``None``.
+    at the very start of finalize, judged against the finalize-entry instant so
+    a release landing inside the read window cannot leak into the stamp). With
+    it, ``post_generation_lag`` is the wait after generation completed rather
+    than an upper bound derived from the newest segment; when it is missing —
+    the ordinary paths expose no ledger at that event, the read failed or
+    timed out, a release landed inside the read window so the boundary is
+    unconfirmable, or observability was off — that lag is ``None``.
 
     ``engine_default_weight_version`` is the separate late observation the
     finalizer probes after the completion boundary (one engine's default
@@ -698,8 +700,8 @@ def _completion_version(trajectory: dict[str, Any]) -> str | None:
     Written by ``SessionShard._build_sample`` into the trajectory trace's
     ``events`` mapping, the same place the finalize timestamps live. Absent for
     the ordinary paths (no publication ledger at that event), failed or bounded
-    reads, observability-off runs, and older exports — in all of which the
-    post-generation wait stays unknown.
+    reads, boundaries a release landed inside the read window of, and older
+    exports — in all of which the post-generation wait stays unknown.
     """
 
     trace = trajectory.get("agentic_trace")

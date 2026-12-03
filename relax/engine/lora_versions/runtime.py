@@ -269,11 +269,44 @@ class LoRAVersionRuntime:
                 self._errors["maintenance"] = str(error)
             await asyncio.sleep(interval)
 
-    async def status(self) -> dict[str, Any]:
+    async def status(self, as_of: float | None = None) -> dict[str, Any]:
+        """Snapshot the ledger, optionally judged against a past instant.
+
+        Without ``as_of`` the reply always carries the current
+        ``default_version``. With ``as_of`` (a wall-clock instant the caller
+        already passed through, e.g. the entry of Session finalize) the reply
+        separates the pair ``default_version`` / ``default_committed_at`` from
+        the verdict ``default_in_force_as_of``: ``True`` only when the latest
+        commit's wall clock is not after ``as_of``, i.e. no publication landed
+        between the caller's instant and this read. A commit that landed in
+        that window leaves the ledger value unusable as a boundary for that
+        instant, so the verdict is ``False`` and the caller must treat the
+        boundary as unknown rather than trust the newer value.
+
+        ``commit`` and ``status`` run on this actor's single event loop, so
+        the version/committed-at pair is one consistent snapshot with no
+        lock; the wall clocks come from different processes, and clock skew
+        can only turn a boundary verdict from ``True`` into ``False`` — the
+        unknown direction — never the reverse.
+        """
+
         publisher = self._publisher
+        default_version = publisher.manager.default_version if publisher else None
+        default_committed_at = publisher.manager.default_committed_at if publisher else None
+        # No default yet, or no as_of given: nothing to judge. A bare
+        # default_committed_at of None (never committed) with an as_of is
+        # still nothing to judge — there is no boundary value to confirm.
+        in_force = (
+            default_committed_at is not None
+            and default_version is not None
+            and as_of is not None
+            and default_committed_at <= as_of
+        )
         return {
             "closing": self._closing,
-            "default_version": publisher.manager.default_version if publisher else None,
+            "default_version": default_version,
+            "default_committed_at": default_committed_at,
+            "default_in_force_as_of": in_force,
             "occupied_versions": publisher.manager.occupied_versions if publisher else 0,
             "serving_engines": (
                 tuple(engine for engine in publisher.manager.serving_engines if engine not in self._replacing)

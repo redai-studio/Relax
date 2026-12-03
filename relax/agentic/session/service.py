@@ -3312,7 +3312,7 @@ class AgenticSessionShard:
         finalize_arrive_at = time.time()
         outcome: _SessionResultPayload
         failure = None
-        completion_version, engine_default_version = await self._completion_weight_version(session)
+        completion_version, engine_default_version = await self._completion_weight_version(session, finalize_arrive_at)
         async with session.lock:
             finalize_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
@@ -3357,7 +3357,9 @@ class AgenticSessionShard:
                 failure = ("export_failed", "infra", str(outcome))
         await self._finish_session(session, outcome, failure=failure)
 
-    async def _completion_weight_version(self, session: _SessionRecord) -> tuple[str | None, str | None]:
+    async def _completion_weight_version(
+        self, session: _SessionRecord, finalize_arrive_at: float
+    ) -> tuple[str | None, str | None]:
         """Confirmed release in force at the Session completion event.
 
         Returns ``(completion, engine_default)``. The completion stamp is read
@@ -3372,6 +3374,21 @@ class AgenticSessionShard:
         guessed when the ledger cannot be read: the audit then reports the
         post-generation wait as unknown instead of replacing it with some other
         observation.
+
+        The status RPC is asynchronous: the runtime actor executes the ledger
+        read only after finalize submits it, so a commit landing between the
+        submit and the actor-side read would otherwise leak into the stamp
+        even though it postdates the completion event. The read is therefore
+        judged against ``finalize_arrive_at`` — a wall-clock instant sampled
+        locally before any await — and the stamp is accepted only when the
+        runtime confirms the default was already in force at that instant
+        (``default_in_force_as_of``: the latest commit's wall clock is not
+        after it). A commit inside that window makes the ledger value
+        unusable as the boundary, so the stamp is ``None`` — left empty, never
+        approximated. Both clocks are wall clocks from different processes;
+        within a skew window a commit that is really older can only push the
+        verdict to ``None``, never let a newer commit pass as the boundary, so
+        skew degrades in the safe direction.
 
         Two earlier sources were rejected as the boundary and must not return.
         A probe of the engine's default version cannot serve: it is read after
@@ -3409,7 +3426,9 @@ class AgenticSessionShard:
             return None, None
         if runtime is not None:
             try:
-                status = await asyncio.wait_for(runtime.status.remote(), timeout=_COMPLETION_VERSION_TIMEOUT_S)
+                status = await asyncio.wait_for(
+                    runtime.status.remote(as_of=finalize_arrive_at), timeout=_COMPLETION_VERSION_TIMEOUT_S
+                )
             except asyncio.TimeoutError:
                 logger.warning(
                     "agentic_obs: completion weight version timed out after %ss for session_id=%s",
@@ -3425,10 +3444,17 @@ class AgenticSessionShard:
                     error,
                 )
                 return None, None
-            default = status.get("default_version") if isinstance(status, dict) else None
-            # The ledger value read at the completion event is the boundary
-            # itself; a missing value (no publisher, bare status shape) leaves
-            # the wait unknown rather than borrowing any other observation.
+            if not (isinstance(status, dict) and status.get("default_in_force_as_of")):
+                # No publication in force at the completion event — a
+                # publication landed between finalize entry and the actor-side
+                # read, or the reply carries no confirmed boundary at all.
+                # The exact wait stays unknown; nothing else may stand in.
+                return None, None
+            default = status.get("default_version")
+            # The ledger value confirmed in force at finalize entry is the
+            # boundary itself; a missing value (no publisher, bare status
+            # shape) leaves the wait unknown rather than borrowing any other
+            # observation.
             return (None if default is None else str(default)), None
         try:
             probed = await asyncio.wait_for(
