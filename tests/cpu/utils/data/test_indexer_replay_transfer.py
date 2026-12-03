@@ -53,6 +53,8 @@ def test_indexer_replay_field_is_actor_only():
         multimodal_keys=None,
         use_kl_loss=False,
         use_opd=False,
+        true_on_policy_mode=False,
+        use_rollout_logprobs=False,
         use_rollout_indexer_replay=True,
         use_rollout_routing_replay=False,
         opd_fkl_entropy_gate=False,
@@ -82,6 +84,9 @@ def test_indexer_replay_dynamic_sample_field_round_trips_when_enabled():
 def test_indexer_replay_field_is_absent_when_flag_is_false():
     args = Namespace(
         advantage_estimator="grpo",
+        kl_coef=0.0,
+        true_on_policy_mode=False,
+        use_rollout_logprobs=False,
         loss_type="policy_loss",
         multimodal_keys=None,
         use_opd=False,

@@ -188,6 +188,7 @@ def _opd_args() -> SimpleNamespace:
         rollout_function_path="relax.engine.rollout.generate_rollout",
         eval_function_path=None,
         num_steps_per_rollout=None,
+        data_pad_size_multiplier=128,
         over_sampling_batch_size=None,
         num_epoch=None,
         num_rollout=1,

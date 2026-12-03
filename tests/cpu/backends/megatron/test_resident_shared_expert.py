@@ -118,7 +118,7 @@ def test_empty_chunks_are_not_a_gateless_pipeline_stage():
 
 def test_shared_args_cannot_bypass_actual_configuration(monkeypatch):
     monkeypatch.setenv("RELAX_SFT_RESIDENT_PARAM_OVERLAP", "1")
-    args = Namespace(moe_shared_expert_overlap=False)
+    args = Namespace(moe_shared_expert_overlap=False, megatron_to_hf_mode="raw")
     with pytest.raises(ValueError, match="disagree"):
         verify_resident_shared_readiness(args, [DDP(ready_module())])
 
@@ -126,7 +126,9 @@ def test_shared_args_cannot_bypass_actual_configuration(monkeypatch):
 @pytest.mark.parametrize("resident,shared", [(False, True), (True, False)])
 def test_disabled_verification_clears_stale_state_without_importing_megatron(monkeypatch, resident, shared):
     monkeypatch.setenv("RELAX_SFT_RESIDENT_PARAM_OVERLAP", "1" if resident else "0")
-    args = Namespace(moe_shared_expert_overlap=shared, _relax_shared_expert_gate_ready_verified=True)
+    args = Namespace(
+        moe_shared_expert_overlap=shared, _relax_shared_expert_gate_ready_verified=True, megatron_to_hf_mode="raw"
+    )
     verify_resident_shared_readiness(args, [object()])
     assert args._relax_shared_expert_gate_ready_verified is False
 
@@ -146,6 +148,7 @@ def test_unvalidated_configuration_rejected_before_optional_import(monkeypatch, 
     monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32")
     args = Namespace(
         moe_shared_expert_overlap=True,
+        megatron_to_hf_mode="raw",
         moe_token_dispatcher_type="flex",
         moe_flex_dispatcher_backend="deepep",
         cuda_graph_impl="none",
@@ -163,6 +166,7 @@ def test_runtime_requires_successful_verification(monkeypatch):
     monkeypatch.setenv("RELAX_SFT_RESIDENT_PARAM_OVERLAP", "1")
     args = Namespace(
         loss_type="sft",
+        megatron_to_hf_mode="raw",
         use_distributed_optimizer=True,
         overlap_grad_reduce=True,
         overlap_param_gather=True,

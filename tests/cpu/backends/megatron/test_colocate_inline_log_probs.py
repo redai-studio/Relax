@@ -12,6 +12,8 @@ from relax.utils.training.inline_log_probs import can_reuse_colocate_log_probs
 @pytest.fixture
 def actor():
     args = SimpleNamespace(
+        num_steps_per_rollout=None,
+        data_pad_size_multiplier=128,
         colocate=True,
         true_on_policy_mode=True,
         fully_async=False,
@@ -169,6 +171,7 @@ def test_zero_kl_uses_sampling_shape_without_sampling_values(monkeypatch):
     args = SimpleNamespace(
         advantage_estimator="grpo",
         kl_coef=0,
+        num_steps_per_rollout=None,
         use_rollout_logprobs=False,
         qkv_format="thd",
         use_opd=False,
