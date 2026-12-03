@@ -31,6 +31,7 @@ def process_environment(monkeypatch, tmp_path):
     monkeypatch.setattr(sdk_tracing, "_TRACER_PROVIDER", None)
     monkeypatch.setattr(sdk_tracing, "_TRACER", None)
     monkeypatch.setattr(sdk_tracing, "_TRACER_INITIALIZATION_FAILED", False)
+    monkeypatch.setattr(sdk_tracing, "_PROCESS_ATTRIBUTES", None)
     yield
     if sdk_tracing._TRACER_PROVIDER is not None:
         sdk_tracing._TRACER_PROVIDER.shutdown()
@@ -167,8 +168,10 @@ import json, sys
 from argparse import Namespace
 sys.path.insert(0, sys.argv[1])
 sys.path.insert(0, sys.argv[2])
-from rl_lens import RLTracer
-with RLTracer().train_rank("actor", rank=0, world_size=1, parent_headers=json.loads(sys.argv[3])) as span:
+from rl_lens import RLTracer, set_process_attribute
+set_process_attribute("rl.parallel.global.rank", 0)
+set_process_attribute("rl.parallel.global.world_size", 1)
+with RLTracer().train_rank("actor", parent_headers=json.loads(sys.argv[3])) as span:
     assert span.span is not None
 """,
             str(repo),
@@ -278,24 +281,28 @@ def test_training_rpc_preserves_role_and_propagates_parent(monkeypatch, tmp_path
     monkeypatch.setenv("RL_LENS_EXPORTER", "file")
     args = Namespace()
     tracing.initialize_run(args)
-    owner = SimpleNamespace(args=args, role=role, _rank=1, _world_size=2)
+    owner = SimpleNamespace(args=args, role=role)
     result = object()
 
     @rl_train_trace.training_rpc
     def train(owner, rollout_id):
         rank = rl_train_trace.current_rank_span()
-        assert rank.span.attributes["rl.rank.global"] == 1
-        assert rank.span.attributes["rl.rank.world_size"] == 2
+        assert rank.span.attributes["rl.parallel.global.rank"] == 1
+        assert rank.span.attributes["rl.parallel.global.world_size"] == 2
         assert rank.span.attributes["rl.step.id"] == rollout_id
+        assert rank.span.attributes["rl.timing.scope"] == "operation"
         return result
 
-    with RLTracer().train_step(role, step=3, world_size=2) as parent:
+    with RLTracer().train_step(role, step=3) as parent:
+        tracing.set_process_attribute("rl.parallel.global.rank", 1)
+        tracing.set_process_attribute("rl.parallel.global.world_size", 2)
         assert train(owner, 3, trace_headers=parent.headers()) is result
     assert rl_train_trace.current_rank_span() is None
     root = tmp_path / "rl-lens-traces" / tracing.run_id()
     records = read_spans(root)
     dispatch = next(record for record in records if record["name"] == f"rl.{role}.train_step")
     rank = next(record for record in records if record["name"] == f"rl.{role}.train_rank")
+    assert "rl.parallel.global.world_size" not in dispatch["attributes"]
     assert rank["parentSpanId"] == dispatch["spanId"]
     assert rank["traceId"] == dispatch["traceId"]
 

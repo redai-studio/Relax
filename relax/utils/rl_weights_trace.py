@@ -32,7 +32,11 @@ def trace_weight_sync(function: Callable) -> Callable:
                 return function(owner, *args, **kwargs)
         elif getattr(owner.args, "debug_train_only", False) or getattr(owner.args, "debug_rollout_only", False):
             return function(owner, *args, **kwargs)
-        attrs = {"rl.execution.side": "training", "rl.rank.global": owner._rank, "rl.backend.name": "megatron"}
+        attrs = {
+            "rl.execution.side": "training",
+            "rl.parallel.global.rank": owner._rank,
+            "rl.backend.name": "megatron",
+        }
         with stages.weight_sync(parent=rank, attributes=attrs):
             return function(owner, *args, **kwargs)
 

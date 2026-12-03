@@ -36,6 +36,7 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(sdk_tracing, "_TRACER_PROVIDER", None)
     monkeypatch.setattr(sdk_tracing, "_TRACER", None)
     monkeypatch.setattr(sdk_tracing, "_TRACER_INITIALIZATION_FAILED", False)
+    monkeypatch.setattr(sdk_tracing, "_PROCESS_ATTRIBUTES", None)
     args = Namespace(
         hf_checkpoint="models/policy",
         rm_type="math",
@@ -858,6 +859,66 @@ def test_agent_trace_preserves_branches_attempts_and_cross_step_identity(run):
     assert {item["export_id"] for item in data["exports"]} == {"11", "12"}
 
 
+def test_megatron_process_topology_reaches_rank_phase_and_direct_spans(run, monkeypatch):
+    from relax.utils import rl_train_trace as train
+
+    args, root = run
+    args.advantage_estimator = "grpo"
+
+    def dp_rank(*, with_context_parallel):
+        assert with_context_parallel is False
+        return 1
+
+    mpu = SimpleNamespace(
+        get_data_parallel_rank=dp_rank,
+        get_context_parallel_rank=lambda: 2,
+        get_tensor_model_parallel_rank=lambda: 0,
+        get_pipeline_model_parallel_rank=lambda: 3,
+        get_expert_model_parallel_rank=lambda: 4,
+        get_data_parallel_world_size=lambda **kwargs: 2,
+        get_context_parallel_world_size=lambda: 4,
+        get_tensor_model_parallel_world_size=lambda: 1,
+        get_pipeline_model_parallel_world_size=lambda: 4,
+        get_expert_model_parallel_world_size=lambda: 8,
+        is_pipeline_last_stage=lambda **kwargs: True,
+    )
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    with tracing.stage(args, "before_process_topology"):
+        pass
+    train.set_megatron_process_attributes(5, 32)
+
+    @train.training_rpc
+    def execute(owner, rollout_id):
+        with tracing.stages.advantage_compute():
+            pass
+        with train.window(args, "actor", rollout_id):
+            pass
+
+    with tracing.stages.train_step("actor", step=7) as dispatch:
+        worker = SimpleNamespace(args=args, role="actor", _rank=5, _world_size=32)
+        execute(worker, 7, trace_headers=dispatch.headers())
+    records = spans(root)
+    coordinates = {
+        "rl.parallel.global.rank": "5",
+        "rl.parallel.global.world_size": "32",
+        "rl.parallel.dp.rank": "1",
+        "rl.parallel.dp.world_size": "2",
+        "rl.parallel.cp.rank": "2",
+        "rl.parallel.cp.world_size": "4",
+        "rl.parallel.tp.rank": "0",
+        "rl.parallel.tp.world_size": "1",
+        "rl.parallel.pp.rank": "3",
+        "rl.parallel.pp.world_size": "4",
+        "rl.parallel.ep.rank": "4",
+        "rl.parallel.ep.world_size": "8",
+    }
+    early = next(record for record in records if record["name"] == "before_process_topology")
+    assert coordinates.keys().isdisjoint(attrs(early))
+    for name in ("rl.actor.train_rank", "rl.actor.train", "rl.advantage.compute"):
+        (record,) = [record for record in records if record["name"] == name]
+        assert coordinates.items() <= attrs(record).items()
+
+
 @pytest.mark.parametrize("identity_kind", ["export", "index"])
 @pytest.mark.parametrize("masked_value", [4.0, float("nan")])
 @pytest.mark.parametrize("full_advantage", [False, True])
@@ -884,6 +945,12 @@ def test_training_rpc_retains_each_cp_shard_on_its_worker(
         get_data_parallel_rank=lambda **kwargs: 0,
         get_context_parallel_rank=lambda: cp["rank"],
         get_pipeline_model_parallel_rank=lambda: 0,
+        get_expert_model_parallel_rank=lambda: 0,
+        get_data_parallel_world_size=lambda **kwargs: 1,
+        get_context_parallel_world_size=lambda: 2,
+        get_tensor_model_parallel_world_size=lambda: 1,
+        get_pipeline_model_parallel_world_size=lambda: 1,
+        get_expert_model_parallel_world_size=lambda: 1,
     )
     monkeypatch.setitem(sys.modules, "megatron", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
@@ -919,9 +986,10 @@ def test_training_rpc_retains_each_cp_shard_on_its_worker(
         time.sleep(0.01)  # checkpoint/offload outside the observed window
         cp["rank"] += 10  # live group queries are no longer valid after offload
 
-    with tracing.stage(args, "rl.actor.train_step", step=0, attributes={"rl.rank.world_size": 2}) as dispatch:
+    with tracing.stage(args, "rl.actor.train_step", step=0) as dispatch:
         for rank in (0, 1):
             cp["rank"] = rank
+            train.set_megatron_process_attributes(rank, 2)
             worker = SimpleNamespace(args=args, role="actor", _rank=rank, _world_size=2)
             assert execute(worker, 0, trace_headers=dispatch.headers()) is None
     rank_spans = {r["spanId"]: r for r in spans(root, "rl.actor.train_rank")}
@@ -929,10 +997,10 @@ def test_training_rpc_retains_each_cp_shard_on_its_worker(
     assert len(stages) == len(rank_spans) == 2
     assert not spans(root, "rl.actor.train.sample")
     for record in stages:
-        rank = int(attrs(record)["rl.rank.global"])
-        assert attrs(record)["rl.timing.rank.cp"] == str(rank)
+        rank = int(attrs(record)["rl.parallel.global.rank"])
+        assert attrs(record)["rl.parallel.cp.rank"] == str(rank)
         assert record["traceId"] == dispatch.context()["trace_id"]
-        assert attrs(rank_spans[record["parentSpanId"]])["rl.rank.global"] == str(rank)
+        assert attrs(rank_spans[record["parentSpanId"]])["rl.parallel.global.rank"] == str(rank)
         assert attrs(record)["rl.batch.size"] == "1"
         result = artifact(record, "rl.train.results")
         assert result["updates"] == [
@@ -1207,6 +1275,26 @@ def test_validator_rejects_synthetic_result_spans_in_new_scope(run):
         validate(root)
 
 
+@pytest.mark.parametrize("world_sizes", [(2, 2), (2,), (2, 3)], ids=["complete", "missing-rank", "size-mismatch"])
+def test_validator_uses_worker_world_sizes_for_training_dispatch(run, world_sizes):
+    from scripts.tools.validate_rl_traces import validate
+
+    _, root = run
+    with tracing.stages.train_step("actor", step=0) as dispatch:
+        for rank, world_size in enumerate(world_sizes):
+            tracing.set_process_attribute("rl.parallel.global.rank", rank)
+            tracing.set_process_attribute("rl.parallel.global.world_size", world_size)
+            with tracing.stages.train_rank("actor", step=0, parent_headers=dispatch.headers()):
+                pass
+    (record,) = spans(root, "rl.actor.train_step")
+    assert "rl.parallel.global.world_size" not in attrs(record)
+    if world_sizes == (2, 2):
+        validate(root)
+    else:
+        with pytest.raises(ValueError, match="missing rank spans"):
+            validate(root)
+
+
 def test_validator_accepts_reward_batch_parented_to_sample(run):
     from scripts.tools.validate_rl_traces import validate
 
@@ -1341,6 +1429,7 @@ def test_dispatch_preserves_async_refs_errors_and_backend_arguments(run, monkeyp
     futures[1].set_result(None)
     (parent,) = spans(root, "rl.critic.train_step")
     assert parent["status"]["code"] == 2
+    assert "rl.parallel.global.world_size" not in attrs(parent)
     assert "rank 0 failed" in parent["status"]["message"]
     args.train_backend = "fsdp"
     assert dispatch_training(group, "train", 4) == refs
@@ -1394,12 +1483,15 @@ def test_rank_weight_sync_preserves_publication_and_independent_startup(run, mon
         weight_version=4,
         rollout_engines=[SimpleNamespace(_actor_id=b"target")],
     )
+    tracing.set_process_attribute("rl.parallel.global.rank", worker._rank)
+    tracing.set_process_attribute("rl.parallel.global.world_size", worker._world_size)
     sync(worker)
-    with tracing.stage(args, "rl.actor.train_step", step=1, attributes={"rl.rank.world_size": 2}) as dispatch:
+    with tracing.stage(args, "rl.actor.train_step", step=1) as dispatch:
         for rank in range(2):
             worker._rank = rank
+            tracing.set_process_attribute("rl.parallel.global.rank", rank)
             execute(worker, 1, trace_headers=dispatch.headers())
-    workers = {attrs(s)["rl.rank.global"]: s for s in spans(root, "rl.actor.train_rank")}
+    workers = {attrs(s)["rl.parallel.global.rank"]: s for s in spans(root, "rl.actor.train_rank")}
     standalone, first, second = spans(root, "rl.weight.sync")
     assert all(attrs(s)["rl.level"] == "1" for s in (standalone, first, second))
     assert not standalone.get("parentSpanId")

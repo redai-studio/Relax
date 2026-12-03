@@ -11,7 +11,7 @@ import pytest
 
 from relax.utils import rl_train_trace as train
 from relax.utils.rl_trace_hooks import trace_forward, trace_iteration
-from relax.utils.rl_tracing import initialize_run, set_process_role
+from relax.utils.rl_tracing import initialize_run, set_process_attribute, set_process_role
 from scripts.tools.validate_rl_traces import attributes, validate
 
 
@@ -21,6 +21,8 @@ class _CPUWorker:
         self.args = config
         self.role = "actor"
         set_process_role("actor_rank", group="actor")
+        set_process_attribute("rl.parallel.global.rank", self._rank)
+        set_process_attribute("rl.parallel.global.world_size", self._world_size)
 
     @train.training_rpc
     @trace_iteration
@@ -116,7 +118,7 @@ def test_ray_dispatch_exports_one_child_per_worker_process(tmp_path, monkeypatch
             assert all(attributes(s["attributes"])["rl.process.group"] == "actor" for s, _ in rows)
             workers = {s["spanId"]: (s, r) for s, r in rows if s["name"] == "rl.actor.train_rank"}
             assert len(workers) == 2
-            assert {int(attributes(s["attributes"])["rl.rank.global"]) for s, _ in workers.values()} == {0, 1}
+            assert {int(attributes(s["attributes"])["rl.parallel.global.rank"]) for s, _ in workers.values()} == {0, 1}
             assert {int(r["process.pid"]) for _, r in workers.values()} == set(pids)
             assert all(
                 (s["traceId"], s["parentSpanId"]) == (parent["traceId"], parent["spanId"]) for s, _ in workers.values()

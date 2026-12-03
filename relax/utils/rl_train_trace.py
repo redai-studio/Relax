@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator
 
 from relax.utils.agentic_obs.writers import BoundedWorker, best_effort
 from relax.utils.logging_utils import get_logger
-from relax.utils.rl_tracing import Stage, enabled, iteration_attributes, model_name, stages
+from relax.utils.rl_tracing import Stage, enabled, iteration_attributes, model_name, set_process_attribute, stages
 
 
 logger = get_logger(__name__)
@@ -31,7 +31,6 @@ logger = get_logger(__name__)
 @dataclass
 class _RankRequest:
     span: Stage
-    global_rank: int
     pending: list[tuple[Stage, dict, BaseException | None]] = field(default_factory=list)
 
 
@@ -69,6 +68,29 @@ def _cpu_list(value: Any) -> list:
     return result
 
 
+@best_effort
+def set_megatron_process_attributes(rank: int, world_size: int) -> None:
+    """Register fixed topology after Megatron model parallel initialization."""
+    from megatron.core import mpu
+
+    coordinates = {
+        "rl.parallel.global.rank": rank,
+        "rl.parallel.global.world_size": world_size,
+        "rl.parallel.dp.rank": mpu.get_data_parallel_rank(with_context_parallel=False),
+        "rl.parallel.dp.world_size": mpu.get_data_parallel_world_size(with_context_parallel=False),
+        "rl.parallel.cp.rank": mpu.get_context_parallel_rank(),
+        "rl.parallel.cp.world_size": mpu.get_context_parallel_world_size(),
+        "rl.parallel.tp.rank": mpu.get_tensor_model_parallel_rank(),
+        "rl.parallel.tp.world_size": mpu.get_tensor_model_parallel_world_size(),
+        "rl.parallel.pp.rank": mpu.get_pipeline_model_parallel_rank(),
+        "rl.parallel.pp.world_size": mpu.get_pipeline_model_parallel_world_size(),
+        "rl.parallel.ep.rank": mpu.get_expert_model_parallel_rank(),
+        "rl.parallel.ep.world_size": mpu.get_expert_model_parallel_world_size(),
+    }
+    for key, value in coordinates.items():
+        set_process_attribute(key, value)
+
+
 def dispatch_training(group: Any, method: str, rollout_id: int) -> list:
     """Fan out one request, preserving the existing nonblocking ObjectRef
     API."""
@@ -83,7 +105,6 @@ def dispatch_training(group: Any, method: str, rollout_id: int) -> list:
         step=rollout_id,
         execution_side="training",
         backend_name="megatron",
-        world_size=len(workers),
     )
     headers = parent.headers()
     kwargs = {"trace_headers": headers} if headers else {}
@@ -153,11 +174,9 @@ def training_rpc(function: Callable) -> Callable:
             step=rollout_id,
             execution_side="training",
             backend_name="megatron",
-            rank=owner._rank,
-            world_size=owner._world_size,
             parent_headers=trace_headers,
         ) as rank:
-            request = _RankRequest(rank, owner._rank)
+            request = _RankRequest(rank)
             token = _REQUEST.set(request)
             try:
                 with _native_parent(rank):
@@ -194,26 +213,14 @@ def window(
     if request is None:
         yield
         return
-    from megatron.core import mpu
-
     name = name or ("rl.advantage.compute" if role == "advantage" else f"rl.{role}.train")
-    coordinates = {
-        "rl.timing.rank.dp": mpu.get_data_parallel_rank(with_context_parallel=False),
-        "rl.timing.rank.cp": mpu.get_context_parallel_rank(),
-        "rl.timing.rank.tp": mpu.get_tensor_model_parallel_rank(),
-        "rl.timing.rank.pp": mpu.get_pipeline_model_parallel_rank(),
-    }
-    for key, value in coordinates.items():
-        request.span.set(key, value)
     attrs = {
         **iteration_attributes(rollout_id),
         **(attributes or {}),
-        **coordinates,
         "rl.timing.scope": "rank_local",
         "rl.execution.side": "training",
         "rl.backend.name": "megatron",
         "rl.batch.id": uuid.uuid4().hex,
-        "rl.rank.global": request.global_rank,
     }
     if role == "advantage":
         attrs["rl.advantage.estimator"] = estimator

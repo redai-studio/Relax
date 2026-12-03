@@ -92,7 +92,7 @@ from relax.utils.reloadable_process_group import destroy_process_groups, monkey_
 from relax.utils.replay import capture_hooks
 from relax.utils.rl_trace_hooks import trace_forward, trace_iteration
 from relax.utils.rl_tracing import enabled, model_name
-from relax.utils.rl_train_trace import training_rpc, window
+from relax.utils.rl_train_trace import set_megatron_process_attributes, training_rpc, window
 from relax.utils.rl_weights_trace import trace_weight_sync
 from relax.utils.rotate_ckpt import rotate_ckpt
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
@@ -438,6 +438,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if repatch is not None:
             repatch(args)
         init(args)
+        set_megatron_process_attributes(self._rank, self._world_size)
         self.data_system_client = attach_tq_client(
             args.tq_config,
             role=role,

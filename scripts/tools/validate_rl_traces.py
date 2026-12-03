@@ -166,26 +166,21 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
             parent_key = (trace_id, span.get("parentSpanId"))
             parent = records.get(parent_key)
             if name in ("rl.actor.train_step", "rl.critic.train_step"):
-                if int(attrs.get("rl.rank.world_size", -1)) < 0 or span.get("parentSpanId"):
+                if span.get("parentSpanId"):
                     raise ValueError("Invalid training dispatch")
             if name in ("rl.actor.train_rank", "rl.critic.train_rank"):
                 if parent is None or parent[0]["name"] != name.replace("train_rank", "train_step"):
                     raise ValueError("Missing training dispatch parent")
-                size = int(parent[1]["rl.rank.world_size"])
-                rank = int(attrs["rl.rank.global"])
-                if (
-                    not 0 <= rank < size
-                    or int(attrs["rl.rank.world_size"]) != size
-                    or scope != "rank_local"
-                    or attrs["rl.step.id"] != parent[1]["rl.step.id"]
-                ):
+                size = int(attrs["rl.parallel.global.world_size"])
+                rank = int(attrs["rl.parallel.global.rank"])
+                if not 0 <= rank < size or scope != "operation" or attrs["rl.step.id"] != parent[1]["rl.step.id"]:
                     raise ValueError("Invalid training rank identity")
-                rank_children.setdefault(parent_key, set()).add(rank)
+                rank_children.setdefault(parent_key, {})[rank] = size
             elif scope == "rank_local" or (name == "rl.weight.sync" and span.get("parentSpanId")):
                 if (
                     parent is None
                     or parent[0]["name"] not in ("rl.actor.train_rank", "rl.critic.train_rank")
-                    or attrs["rl.rank.global"] != parent[1]["rl.rank.global"]
+                    or attrs["rl.parallel.global.rank"] != parent[1]["rl.parallel.global.rank"]
                     or attrs["rl.step.id"] != parent[1]["rl.step.id"]
                     or processes[(trace_id, span_id)] != processes[parent_key]
                 ):
@@ -277,7 +272,9 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
                 children[parent[0]["name"]] += 1
     for key, (span, attrs, minor) in records.items():
         if minor >= 18 and span["name"] in ("rl.actor.train_step", "rl.critic.train_step"):
-            if rank_children.get(key, set()) != set(range(int(attrs["rl.rank.world_size"]))):
+            ranks = rank_children.get(key, {})
+            sizes = set(ranks.values())
+            if len(sizes) != 1 or set(ranks) != set(range(next(iter(sizes)))):
                 raise ValueError("Training dispatch is missing rank spans")
     if len(runs) != 1 or len(steps) < min_train_steps:
         raise ValueError(f"Expected one run and >= {min_train_steps} train steps; got {runs}, {steps}")
