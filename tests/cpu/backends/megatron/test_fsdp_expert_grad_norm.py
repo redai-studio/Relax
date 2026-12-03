@@ -5,6 +5,7 @@ groups."""
 from datetime import timedelta
 from time import monotonic
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -12,9 +13,10 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
-def _check_fsdp_norm(rank: int, rendezvous: str) -> None:
+def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
+    from megatron.core import optimizer as factory
     from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import ParamAndGradBuffer
-    from megatron.core.optimizer.optimizer import MegatronOptimizer
+    from megatron.core.optimizer.optimizer import FP32Optimizer, MegatronOptimizer
     from torch.distributed.device_mesh import DeviceMesh
     from torch.distributed.tensor import DTensor, Shard
 
@@ -53,14 +55,35 @@ def _check_fsdp_norm(rank: int, rendezvous: str) -> None:
             buffer.dist_index = None
             converted = dict(buffer._init_optimizer_named_parameters())
             for decoupled in (False, True):
-                optimizer = SimpleNamespace(
-                    config=SimpleNamespace(
-                        use_precision_aware_optimizer_no_fp8_or_ds_fp8=False,
-                        use_precision_aware_optimizer=decoupled,
+                expert_group = singleton_groups[rank] if expert_tp_size == 1 else dist.group.WORLD
+                collection = SimpleNamespace(tp=dist.group.WORLD, expt_tp=expert_group)
+                if collection_kind == "legacy":
+                    collection = None
+                elif collection_kind == "missing_expert_group":
+                    collection = SimpleNamespace(tp=dist.group.WORLD)
+
+                def legacy_expert_group(check_initialized=True):
+                    assert collection_kind == "legacy", "Explicit collections must not borrow global expert groups"
+                    assert not check_initialized
+                    return expert_group
+
+                def cpu_wrapper(_optimizer, config, _init_state_fn):
+                    # Isolate the CUDA-only constructor, retaining actual wrapper methods.
+                    wrapper = object.__new__(FP32Optimizer)
+                    wrapper.config = config
+                    return wrapper
+
+                with (
+                    patch.object(factory, "FP32Optimizer", cpu_wrapper),
+                    patch.object(
+                        factory.parallel_state, "get_tensor_model_parallel_group", return_value=dist.group.WORLD
                     ),
-                    tp_group=dist.group.WORLD,
-                    expert_tp_group=singleton_groups[rank] if expert_tp_size == 1 else dist.group.WORLD,
-                )
+                    patch.object(factory.parallel_state, "get_expert_tensor_parallel_group", legacy_expert_group),
+                ):
+                    optimizer = factory._get_megatron_optimizer_based_on_param_groups(
+                        config=factory.OptimizerConfig(), model_chunks=[], param_groups=[], pg_collection=collection
+                    )
+                optimizer.config.use_precision_aware_optimizer = decoupled
                 for name, _, _, _, value in specs:
                     param = converted[name]
                     # MegatronFSDP marks converted parameters when replacing the model's parameters.
@@ -68,7 +91,11 @@ def _check_fsdp_norm(rank: int, rendezvous: str) -> None:
                     grad = None if value is None else distributed_tensor(value)
                     param.grad = None if decoupled else grad
                     param.decoupled_grad = grad if decoupled else None
-                for exclude_bias, expected in ((False, 140.0 if expert_tp_size == 1 else 91.0), (True, 55.0)):
+                # Missing ETP preserves the existing no-dedup fallback (127 for ETP2).
+                full_norm = (
+                    140.0 if expert_tp_size == 1 else (127.0 if collection_kind == "missing_expert_group" else 91.0)
+                )
+                for exclude_bias, expected in ((False, full_norm), (True, 55.0)):
                     grads = MegatronOptimizer._filter_grads_for_norm(
                         optimizer,
                         list(converted.values()),
@@ -97,11 +124,14 @@ def _check_fsdp_norm(rank: int, rendezvous: str) -> None:
         dist.destroy_process_group()
 
 
-def test_fsdp_expert_grad_norm_counts_independent_experts_and_deduplicates_replicas(tmp_path) -> None:
+@pytest.mark.parametrize("collection_kind", ["explicit", "legacy", "missing_expert_group"])
+def test_fsdp_expert_grad_norm_counts_independent_experts_and_deduplicates_replicas(tmp_path, collection_kind) -> None:
     pytest.importorskip("megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer")
     if not dist.is_gloo_available():
         pytest.skip("Requires the CPU Gloo backend")
-    context = mp.spawn(_check_fsdp_norm, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=False)
+    context = mp.spawn(
+        _check_fsdp_norm, args=((tmp_path / "rendezvous").as_uri(), collection_kind), nprocs=2, join=False
+    )
     try:
         deadline = monotonic() + 120
         while not context.join(timeout=1):
@@ -113,29 +143,3 @@ def test_fsdp_expert_grad_norm_counts_independent_experts_and_deduplicates_repli
                 process.terminate()
         for process in context.processes:
             process.join(timeout=5)
-
-
-@pytest.mark.parametrize("collection_kind", ["explicit", "legacy", "missing_expert_group"])
-def test_fsdp_optimizer_factory_preserves_expert_group_ownership(monkeypatch, collection_kind: str) -> None:
-    factory = pytest.importorskip("megatron.core.optimizer")
-    tp_group, expert_group = object(), object()
-    collection = SimpleNamespace(tp=tp_group, expt_tp=expert_group)
-    if collection_kind == "legacy":
-        collection = None
-    elif collection_kind == "missing_expert_group":
-        collection = SimpleNamespace(tp=tp_group)
-
-    def legacy_expert_group(check_initialized: bool = True):
-        assert collection_kind == "legacy", "Explicit collections must not borrow global expert groups"
-        assert not check_initialized
-        return expert_group
-
-    monkeypatch.setattr(factory.parallel_state, "get_tensor_model_parallel_group", lambda: tp_group)
-    monkeypatch.setattr(factory.parallel_state, "get_expert_tensor_parallel_group", legacy_expert_group)
-    # Isolate the CUDA-only optimizer constructor; the real factory owns group selection.
-    monkeypatch.setattr(factory, "FP32Optimizer", lambda *args: SimpleNamespace())
-    optimizer = factory._get_megatron_optimizer_based_on_param_groups(
-        config=factory.OptimizerConfig(), model_chunks=[], param_groups=[], pg_collection=collection
-    )
-    assert optimizer.tp_group is tp_group
-    assert optimizer.expert_tp_group is (None if collection_kind == "missing_expert_group" else expert_group)

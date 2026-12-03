@@ -10527,24 +10527,67 @@ diff --git a/megatron/core/optimizer/__init__.py b/megatron/core/optimizer/__ini
  
      return optimizer
  
-@@ -903,6 +910,13 @@
+@@ -903,6 +910,7 @@
              else:
                  tp_group = pg_collection.tp
              setattr(optimizer, 'tp_group', tp_group)
-+            # Legacy bootstrap callers have no explicit process-group collection.
-+            expert_tp_group = (
-+                parallel_state.get_expert_tensor_parallel_group(check_initialized=False)
-+                if pg_collection is None
-+                else getattr(pg_collection, 'expt_tp', None)
-+            )
-+            setattr(optimizer, 'expert_tp_group', expert_tp_group)
++            setattr(optimizer, 'expert_tp_group', getattr(pg_collection, 'expt_tp', None))
              results.append(optimizer)
              continue
          else:
+@@ -1080,13 +1088,9 @@
+     model_chunk_offset = 0
+     ddp_config = model_chunks[0].ddp_config  # Use the first model chunk's DDP config
+     if ddp_config.use_megatron_fsdp:
+-        # For no_shard, gradients are replicated across DP ranks after all-reduce, so grad stats
+-        # should only be reduced over TP/PP (model_parallel_group) to avoid inflating the norm.
+-        effective_intra_dist_opt_group = (
+-            mp_group
+-            if ddp_config.data_parallel_sharding_strategy == 'no_shard'
+-            else intra_dist_opt_group
+-        )
++        # Both dense and expert model shards must contribute, even when EP exceeds TP.
++        # For no_shard, select one DP copy per parameter before reducing the norm.
++        no_shard = ddp_config.data_parallel_sharding_strategy == 'no_shard'
+         for model_chunk, overlap_param_gather_with_optimizer_step in zip(
+             all_dense_model_chunks, overlap_param_gather_with_optimizer_step_flags
+         ):
+@@ -1108,10 +1112,15 @@
+                 data_parallel_group=dp_cp_group,
+                 data_parallel_group_gloo=intra_dp_cp_group_gloo,
+                 data_parallel_group_idx=model_parallel_rank,
+-                intra_dist_opt_group=effective_intra_dist_opt_group,
++                intra_dist_opt_group=intra_dist_opt_group,
+                 distributed_optimizer_instance_id=distributed_optimizer_instance_id,
+                 pg_collection=pg_collection,
+             )
++            if no_shard:
++                optimizer_part.fsdp_dense_grad_norm_owner = get_pg_rank(intra_dp_cp_group) == 0
++                optimizer_part.fsdp_expert_grad_norm_owner = get_pg_rank(intra_expt_dp_group) == 0
++                # Zero counting retains its existing reduction policy; only norms change.
++                optimizer_part.grad_zero_count_parallel_group = mp_group
+             if (
+                 not USING_PYTORCH_OPTIMIZER
+                 and config.use_precision_aware_optimizer
 diff --git a/megatron/core/optimizer/optimizer.py b/megatron/core/optimizer/optimizer.py
 --- a/megatron/core/optimizer/optimizer.py
 +++ b/megatron/core/optimizer/optimizer.py
-@@ -354,7 +354,11 @@
+@@ -333,6 +333,14 @@
+         for param in params:
+             if param_filter is not None and not param_filter(param):
+                 continue
++            if getattr(param, "__fsdp_param__", False):
++                owner_attribute = (
++                    'fsdp_dense_grad_norm_owner'
++                    if getattr(param, 'allreduce', True)
++                    else 'fsdp_expert_grad_norm_owner'
++                )
++                if not getattr(self, owner_attribute, True):
++                    continue
+             if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8 or (
+                 # Megatron-FSDP always uses decoupled_grad with FusedAdam.
+                 self.config.use_precision_aware_optimizer
+@@ -354,7 +362,11 @@
              grad_not_none = grad is not None
              is_not_shared = param_is_not_shared(param)
              is_not_tp_duplicate = tensor_parallel.param_is_not_tensor_parallel_duplicate(
@@ -10557,6 +10600,30 @@ diff --git a/megatron/core/optimizer/optimizer.py b/megatron/core/optimizer/opti
              )
              if grad_not_none and is_not_shared and is_not_tp_duplicate:
                  grads_for_norm.append(grad)
+@@ -513,7 +525,9 @@
+         params = self.get_parameters()
+         return count_zeros_fp32(
+             params,
+-            grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
++            grad_stats_parallel_group=getattr(
++                self, 'grad_zero_count_parallel_group', self.get_grad_stats_parallel_group()
++            ),
+             use_decoupled_grad=self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+             or (
+                 # Megatron-FSDP always uses decoupled_grad with FusedAdam.
+@@ -1953,7 +1967,11 @@
+                 params += optimizer.get_parameters()
+             return count_zeros_fp32(
+                 params,
+-                grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
++                grad_stats_parallel_group=getattr(
++                    self.chained_optimizers[0],
++                    'grad_zero_count_parallel_group',
++                    self.get_grad_stats_parallel_group(),
++                ),
+                 use_decoupled_grad=self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+                 or (
+                     # Megatron-FSDP always uses decoupled_grad with FusedAdam.
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py
