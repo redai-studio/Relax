@@ -189,19 +189,22 @@ class BridgeConverter:
     # ------------------------------------------------------------------
 
     def _bind_model_export_hook(self, bridge: Any) -> None:
-        """Bind the installed Bridge's model-owned HF export contract for opt-
-        in publication."""
+        """Bind the model-owned HF export contract for BF16 fully async
+        publication."""
         if (
-            not getattr(self._args, "memory_weight_sync_config", None)
-            or not getattr(self._args, "fully_async", False)
+            not getattr(self._args, "fully_async", False)
             or getattr(self._args, "hybrid", False)
             or not getattr(self._args, "bf16", False)
             or self._quantization_config
         ):
             return
+        model_bridge = bridge._model_bridge
+        if not getattr(self._args, "memory_weight_sync_config", None) and not getattr(
+            model_bridge, "hf_export_preserves_tensors", False
+        ):
+            return
         from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
 
-        model_bridge = bridge._model_bridge
         method = "maybe_modify_converted_hf_weight"
         implementation = getattr(type(model_bridge), method, None)
         if implementation is None or implementation is getattr(MegatronModelBridge, method, None):

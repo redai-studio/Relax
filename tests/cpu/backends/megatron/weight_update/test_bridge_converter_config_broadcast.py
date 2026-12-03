@@ -7,12 +7,46 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 
 pytest.importorskip("megatron.core")
 from megatron.core.process_groups_config import ProcessGroupCollection  # noqa: E402
 
 from relax.backends.megatron.weight_update import bridge_converter  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "sync_config,preserves_tensors,filtered",
+    [(None, False, False), (None, True, True), ({"type": "delta_sharded"}, False, True)],
+    ids=["native_full_default", "native_full_directory_filter", "delta"],
+)
+def test_model_export_hook_preserves_checkpoint_schema(sync_config, preserves_tensors, filtered):
+    task = object()
+    state = {"model.weight": None}
+
+    class ModelExport:
+        def maybe_modify_converted_hf_weight(self, actual_task, weights, actual_state):
+            assert actual_task is task
+            assert actual_state is state
+            return {name: value for name, value in weights.items() if name in actual_state}
+
+    model_bridge = ModelExport()
+    model_bridge.hf_export_preserves_tensors = preserves_tensors
+    args = SimpleNamespace(memory_weight_sync_config=sync_config, fully_async=True, hybrid=False, bf16=True)
+    converter = bridge_converter.BridgeConverter(args, [], None)
+    converter._bridge_task_map = {"decoder.weight": task}
+    converter._bind_model_export_hook(
+        SimpleNamespace(_model_bridge=model_bridge, hf_pretrained=SimpleNamespace(state=state))
+    )
+    weight = torch.tensor([1.0, -0.0], dtype=torch.bfloat16)
+    result = converter.postprocess_hf_outputs(
+        "decoder.weight", {"model.weight": weight, "model.synthetic.weight": torch.ones_like(weight)}
+    )
+    assert [name for name, _ in result] == (
+        ["model.weight"] if filtered else ["model.weight", "model.synthetic.weight"]
+    )
+    assert result[0][1] is weight
 
 
 class _RuntimeState:
