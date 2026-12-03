@@ -142,7 +142,7 @@ def scheduler_lookup_flush(scheduler, attempt: str, success: bool) -> tuple[bool
     path."""
     import torch.distributed as dist
 
-    if scheduler.pp_size != 1 or scheduler.server_args.dp_size != 1 or scheduler.draft_worker is not None:
+    if scheduler.pp_group.world_size != 1 or scheduler.server_args.dp_size != 1 or scheduler.draft_worker is not None:
         return success, None
     runner = scheduler.tp_worker.model_runner
     state = getattr(runner.model, "_relax_lookup_residency", None)
@@ -155,8 +155,8 @@ def scheduler_lookup_flush(scheduler, attempt: str, success: bool) -> tuple[bool
             record = state.flush(attempt, scheduler_identity(runner))
         except Exception:
             logger.exception("Could not identify scheduler for frozen lookup publication")
-    results = [(success, record)] * scheduler.tp_size
-    if scheduler.tp_size > 1:
+    results = [(success, record)] * scheduler.tp_group.world_size
+    if scheduler.tp_group.world_size > 1:
         dist.all_gather_object(results, (success, record), group=scheduler.tp_cpu_group)
     success = all(flushed for flushed, _ in results)
     if success:
@@ -183,7 +183,7 @@ def scheduler_lookup_resume(scheduler, publication: dict, prepare) -> bool:
         except Exception:
             logger.exception("Failed to prepare generation resume for lookup publication")
             ok = False
-    if scheduler.tp_size > 1:
+    if scheduler.tp_group.world_size > 1:
         common = torch.tensor(int(ok), dtype=torch.int32)
         dist.all_reduce(common, op=dist.ReduceOp.MIN, group=scheduler.tp_cpu_group)
         ok = bool(common.item())

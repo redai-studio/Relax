@@ -372,7 +372,11 @@ def test_confirmed_rollout_lookup_still_reaches_actor_fwd(single_rank_control):
 
 
 def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
-    from sglang.srt.managers.io_struct import ContinueGenerationReqInput, FlushCacheReqInput
+    from sglang.srt.managers.io_struct import (
+        ContinueGenerationReqInput,
+        DestroyWeightsUpdateGroupReqInput,
+        FlushCacheReqInput,
+    )
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
     from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
@@ -384,8 +388,8 @@ def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
         scheduler = SimpleNamespace(
             tp_worker=SimpleNamespace(model_runner=runner),
             server_args=Namespace(dp_size=1),
-            pp_size=1,
-            tp_size=2,
+            pp_group=SimpleNamespace(world_size=1),
+            tp_group=SimpleNamespace(world_size=dist.get_world_size()),
             tp_cpu_group=dist.group.WORLD,
             draft_worker=None,
             disaggregation_mode=None,
@@ -440,6 +444,14 @@ def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
         assert scheduler._engine_paused
         report = wrapper.handle(FlushCacheReqInput(lookup_attempt="retry"))
         assert all(row["resumed"] is None and row["seed"] is None for row in report.lookup_members)
+
+        # A replacement rank lacks the native group but must still observe a surviving peer's retirement failure.
+        runner.weight_updater = SimpleNamespace(_model_update_group={"old": object()} if rank == 0 else {})
+        req = DestroyWeightsUpdateGroupReqInput(group_name="old", lookup_rebuild=True)
+        for success in (True, False):
+            scheduler.tp_worker.destroy_weights_update_group = lambda request, result=success: (result, "old")
+            result = scheduler.weight_updater.destroy_weights_update_group(req)
+            assert result.success is success
     finally:
         dist.destroy_process_group()
 
