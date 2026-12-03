@@ -184,6 +184,8 @@ def _prepare_delivery(model: torch.nn.Module, command: dict) -> dict:
     )
     if binding["logical_plan_hash"] != command["plan_hash"]:
         raise ValueError("Expert delivery logical checksum differs")
+    if binding["delivery"]["routes"]["nixl"] and getattr(model, "_relax_nixl_agent", None) is None:
+        raise ValueError("Remote shard delivery requires a successful receiver probe")
     return dict(
         identity=_delivery_identity(command), geometry=command["geometry"], writes=command["writes"], **binding
     )
@@ -325,18 +327,10 @@ def _accept_delivery(model: torch.nn.Module, command: dict) -> dict:
 
 
 @torch.no_grad()
-def _receiver_nixl_agent(model: torch.nn.Module):
-    from relax.distributed.checkpoint_service.backends.shard_p2p.remote.common import create_agent
-
-    agent = model.__dict__.pop("_relax_nixl_probe_agent", None)
-    return agent if agent is not None else create_agent()
-
-
-@torch.no_grad()
 def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
     """Validate session and monotonic version before any source import."""
     if "tp" in command or "remote" in command:
-        raise ValueError("This receiver supports local expert delivery only")
+        raise ValueError("Unsupported shard delivery command fields")
     if (
         command.get("tp_rank") != tp_rank
         or type(command.get("version")) is not int
@@ -406,7 +400,7 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
         if remote_ids:
             from relax.distributed.checkpoint_service.backends.shard_p2p.remote.plan import ReceiptValidator
 
-            state["nixl_agent"] = _receiver_nixl_agent(model)
+            state["nixl_agent"] = model._relax_nixl_agent
             state["remote_receipt_validator"] = ReceiptValidator(
                 dict(writes=[write for write in writes if write["id"] in remote_ids])
             )
@@ -630,8 +624,8 @@ def _control_tp(
                 guard = getattr(model, "_relax_native_weight_guard", None)
                 if guard is None or len(guard.models) != 1 or guard.models[0] is not model:
                     raise NotImplementedError("Colocate NIXL requires one guarded native model")
-                if getattr(model, "_relax_nixl_probe_agent", None) is None:
-                    model._relax_nixl_probe_agent = create_agent()
+                if getattr(model, "_relax_nixl_agent", None) is None:
+                    model._relax_nixl_agent = create_agent()
             except Exception as exc:
                 # Unsupported UCX is a capability result, not an uncertain
                 # native write. Do not quarantine an otherwise usable model.

@@ -1004,6 +1004,13 @@ class SGLangEngine(RayActor):
             require_nixl
             and layout["ordinary_tp_protocol"]
             and layout["is_cuda"]
+            and layout.get("dtype") == "bfloat16"
+            and layout.get("quantization") is None
+            and layout["quantization_config"] is None
+            and layout.get("pp_size") == layout.get("ep_size") == info.get("dp_size", 1) == 1
+            and not (
+                layout.get("enable_lora") or layout.get("speculative_algorithm") or info.get("enable_dp_attention")
+            )
             and getattr(self.args, "colocate", False)
             and getattr(self.args, "use_shard_p2p_weight_sync", False)
         ):
