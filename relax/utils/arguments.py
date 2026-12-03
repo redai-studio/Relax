@@ -1167,8 +1167,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--use-direct-gpu-weight-sync",
                 action="store_true",
-                help="In colocate mode, sync rollout weights directly from actor GPU weights "
-                "while backing them up to CPU.",
+                help=(
+                    "In colocate mode, sync rollout weights directly from actor GPU weights "
+                    "while backing them up to CPU. If the actor passes startup checks, its workers "
+                    "use selective offload for the run. If receivers lack support at startup, weight sync "
+                    "falls back to the original path with selective offload. After direct sync is enabled, "
+                    "losing receiver support on reconnect raises an error."
+                ),
             )
             parser.add_argument(
                 "--update-weight-buffer-size",
