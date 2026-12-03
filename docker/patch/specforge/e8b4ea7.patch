@@ -1,0 +1,239 @@
+diff --git a/pyproject.toml b/pyproject.toml
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -11,8 +11,8 @@
+ authors = [{name = "SGLang Team"}]
+ urls = {Homepage = "https://github.com/sgl-project/SpecForge"}
+ dependencies = [
+-    "torch==2.11.0",
+-    "transformers==5.8.1",
++    "torch==2.13.0",
++    "transformers==5.16.0",
+     "datasets",
+     "tqdm",
+     "accelerate",
+@@ -23,7 +23,7 @@
+     "psutil",
+     "pyyaml",
+     "safetensors",
+-    "sglang==0.5.14",
++    "sglang==0.5.21",
+     "requests",
+     "tensorboard",
+     "typing-extensions",
+diff --git a/specforge/training/backend.py b/specforge/training/backend.py
+index 6508e5e..f56533c 100644
+--- a/specforge/training/backend.py
++++ b/specforge/training/backend.py
+@@ -274,8 +274,8 @@ class FSDPTrainingBackend(TrainingBackend):
+                             transformer_auto_wrap_policy,
+                             transformer_layer_cls=block_classes,
+                         ),
+-                        forward_prefetch=True,
+-                        backward_prefetch=BackwardPrefetch.BACKWARD_PRE,
++                        forward_prefetch=False,
++                        backward_prefetch=BackwardPrefetch.BACKWARD_POST,
+                         limit_all_gathers=True,
+                     )
+                 model = FSDP(model, **fsdp_kwargs)
+
+diff --git a/specforge/config/schema.py b/specforge/config/schema.py
+index 177a3a3..a512eb7 100644
+--- a/specforge/config/schema.py
++++ b/specforge/config/schema.py
+@@ -171,7 +171,12 @@ class DataConfig(StrictConfigModel):
+ class TrackingConfig(StrictConfigModel):
+     """Optional experiment tracking behind the trainer's logger seam."""
+
+-    report_to: Literal["none", "wandb", "tensorboard", "swanlab", "mlflow"] = "none"
++    report_to: Literal[
++        "none", "wandb", "tensorboard", "swanlab", "mlflow", "jsonl"
++    ] = "none"
++    jsonl_path: Optional[str] = None
++    attempt_id: Optional[str] = None
++
+     wandb_project: Optional[str] = None
+     wandb_name: Optional[str] = None
+     wandb_key: Optional[str] = None
+@@ -184,6 +189,12 @@ class TrackingConfig(StrictConfigModel):
+     mlflow_experiment_name: Optional[str] = None
+     mlflow_run_name: Optional[str] = None
+
++    @model_validator(mode="after")
++    def _validate_jsonl(self):
++        if self.report_to == "jsonl" and not (self.jsonl_path and self.attempt_id):
++            raise ValueError("jsonl tracking requires jsonl_path and attempt_id")
++        return self
++
+
+ class ProfilingConfig(StrictConfigModel):
+     """Per-rank PyTorch trace window in completed optimizer steps."""
+diff --git a/specforge/tracker.py b/specforge/tracker.py
+index 1189ed6..019f234 100644
+--- a/specforge/tracker.py
++++ b/specforge/tracker.py
+@@ -1,9 +1,13 @@
+ # tracker.py
+
+ import abc
++import json
++import logging
++import math
+ import netrc
+ import os
+ from collections.abc import Mapping
++from pathlib import Path
+ from typing import Any, Dict, Optional
+
+ import torch.distributed as dist
+@@ -129,6 +133,98 @@ class NoOpTracker(Tracker):
+         pass  # Do nothing
+
+
++
++class JsonlTracker(Tracker):
++    """Rank-zero scalar journal; remote reporting never runs in the trainer."""
++
++    MAX_BYTES = 64 * 1024 * 1024
++
++    @classmethod
++    def validate_args(cls, parser, args):
++        if not (
++            getattr(args, "jsonl_path", None) and getattr(args, "attempt_id", None)
++        ):
++            parser.error("jsonl tracking requires jsonl_path and attempt_id")
++
++    def __init__(self, args, output_dir: str):
++        super().__init__(args, output_dir)
++        if not (dist.is_available() and dist.is_initialized()):
++            self.rank = int(os.environ.get("RANK", "0"))
++        self._sequence = 0
++        self._bytes = 0
++        self._dropped = 0
++        self._warned_invalid = False
++        self.path = Path(args.jsonl_path)
++        if self.rank == 0:
++            try:
++                self.path.parent.mkdir(parents=True, exist_ok=True)
++                # Each launch has a new attempt. Refuse a second writer/stale journal.
++                self.path.open("x").close()
++                self.is_initialized = True
++            except OSError as error:
++                logging.getLogger(__name__).warning(
++                    "JSONL tracking disabled: %s", error
++                )
++
++    def _write(self, kind, step, **payload):
++        if self.rank != 0 or not self.is_initialized:
++            return
++        self._sequence += 1
++        event = {
++            "schema_version": 1,
++            "attempt_id": self.args.attempt_id,
++            "source": "trainer",
++            "event_id": self._sequence,
++            "kind": kind,
++            "global_step": step,
++            **payload,
++        }
++        try:
++            line = json.dumps(event, allow_nan=False) + "\n"
++            size = len(line.encode("utf-8"))
++            if kind == "metrics" and self._bytes + size > self.MAX_BYTES:
++                self._dropped += 1
++                if self._dropped == 1:
++                    logging.getLogger(__name__).warning(
++                        "JSONL tracking size limit reached: %s", self.path
++                    )
++                return
++            with self.path.open("a", encoding="utf-8") as stream:
++                stream.write(line)
++            self._bytes += size
++        except (OSError, TypeError, ValueError) as error:
++            self.is_initialized = False
++            logging.getLogger(__name__).warning("JSONL tracking disabled: %s", error)
++
++    def log(self, log_dict: Dict[str, Any], step: Optional[int] = None):
++        values = {
++            key: float(value)
++            for key, value in log_dict.items()
++            if isinstance(value, (int, float))
++            and not isinstance(value, bool)
++            and math.isfinite(value)
++        }
++        if len(values) != len(log_dict) and not self._warned_invalid and self.rank == 0:
++            self._warned_invalid = True
++            logging.getLogger(__name__).warning(
++                "JSONL tracking skipped non-finite/non-scalar metrics"
++            )
++        self._write("metrics", step, metrics=values)
++
++    def report_training_state(self, step: int, status: str, total_steps=None):
++        kind = "training_start" if status == "running" else "training_end"
++        self._write(
++            kind,
++            step,
++            status=status,
++            total_steps=total_steps,
++            dropped_events=self._dropped,
++        )
++
++    def close(self):
++        self.is_initialized = False
++
++
+ class WandbTracker(Tracker):
+     """Tracks experiments using Weights & Biases."""
+
+@@ -354,6 +450,7 @@ class MLflowTracker(Tracker):
+
+ # --- Tracker Factory ---
+ TRACKER_REGISTRY = {
++    "jsonl": JsonlTracker,
+     "wandb": WandbTracker,
+     "swanlab": SwanlabTracker,
+     "tensorboard": TensorboardTracker,
+diff --git a/specforge/training/tracking.py b/specforge/training/tracking.py
+index d84855a..52ff1b5 100644
+--- a/specforge/training/tracking.py
++++ b/specforge/training/tracking.py
+@@ -92,6 +92,11 @@ class TrackerLogger:
+             self.console_logger(values, step)
+         self.tracker.log(values, step=step)
+
++    def report_training_state(self, step: int, status: str, total_steps=None) -> None:
++        finish = getattr(self.tracker, "report_training_state", None)
++        if not self._closed and callable(finish):
++            finish(step, status, total_steps)
++
+     def close(self) -> None:
+         if not self._closed:
+             self.tracker.close()
+diff --git a/specforge/training/trainer.py b/specforge/training/trainer.py
+index d465b94..aa951d4 100644
+--- a/specforge/training/trainer.py
++++ b/specforge/training/trainer.py
+@@ -525,6 +525,9 @@ class Trainer:
+                 close()
+
+         try:
++            report_state = getattr(self._logger, "report_training_state", None)
++            if callable(report_state):
++                report_state(self.global_step, "running", self._controller.total_steps)
+             context = (
+                 self._fit_context if self._fit_context is not None else nullcontext()
+             )
+@@ -561,6 +564,13 @@ class Trainer:
+             )
+             if self._on_fit_finally is not None:
+                 capture_cleanup("on_fit_finally", self._on_fit_finally)
++            finish_tracking = getattr(self._logger, "report_training_state", None)
++            if callable(finish_tracking):
++                status = "failed" if primary_exception or cleanup_errors else "completed"
++                capture_cleanup(
++                    "logger.report_training_state",
++                    lambda: finish_tracking(self.global_step, status, self._controller.total_steps),
++                )
+             close_logger = getattr(self._logger, "close", None)
+             if callable(close_logger):
+                 capture_cleanup("logger.close", close_logger)

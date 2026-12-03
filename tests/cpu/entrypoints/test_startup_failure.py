@@ -21,6 +21,7 @@ import pytest
 import yaml
 
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
+from relax.core.optional_roles import is_draft_only
 from relax.distributed.replay_manager import (
     ReplayConfig,
     ReplayManager,
@@ -51,6 +52,7 @@ def _train_namespace():
     namespace = {
         "asyncio": asyncio,
         "configure_training_replay": Mock(),
+        "is_draft_only": is_draft_only,
         "os": os,
         "sys": sys,
         "signal": Mock(SIGTERM=signal.SIGTERM, SIGINT=signal.SIGINT, Signals=signal.Signals),
@@ -224,6 +226,8 @@ def test_train_cleans_up_if_tracking_fails_before_controller(monkeypatch):
 
     assert exc.value.code == 1
     assert events == ["serve", "ray", ("exit", 1)]
+    ns["init_tracking"].assert_called_once()
+    ns["Controller"].assert_not_called()
 
 
 @pytest.mark.parametrize("failure_stage", [None, "startup", "training", "checkpoint"])
@@ -682,6 +686,7 @@ def test_controller_partial_startup_cleans_teacher_and_routers(monkeypatch, mode
         "logger": Mock(),
         "ROLES": SimpleNamespace(rollout="rollout", sft="sft"),
         "checkpoint_saving_enabled": checkpoint_saving_enabled,
+        "is_draft_only": is_draft_only,
         "asyncio": asyncio,
         "run": asyncio.run,
         "threading": threading,

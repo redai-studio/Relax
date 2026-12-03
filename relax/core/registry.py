@@ -19,8 +19,10 @@ from relax.components.actor import Actor
 from relax.components.actor_fwd import ActorFwd
 from relax.components.advantages import Advantages
 from relax.components.critic import Critic
+from relax.components.draft import Draft
 from relax.components.rollout import Rollout
 from relax.components.sft import SFT
+from relax.core.optional_roles import is_draft_only
 from relax.engine.sft.runtime import is_offline_mode
 
 
@@ -60,6 +62,10 @@ class ROLES_FSDP_TURBO(StrEnum):
 class ROLES_SFT_ONLY(StrEnum):
     sft: str = "sft"
     actor: str = "actor"
+
+
+class ROLES_DRAFT_ONLY(StrEnum):
+    draft: str = "draft"
 
 
 class ROLES_FULLY_ASYNC_ON_POLICY(StrEnum):
@@ -129,9 +135,14 @@ ALGOS["sft"] = {
     ROLES.sft: SFT,
     ROLES.actor: Actor,
 }
+ALGOS["draft"] = {
+    ROLES_DRAFT_ONLY.draft: Draft,
+}
 
 
 def process_role(config):
+    if is_draft_only(config):
+        return ROLES_DRAFT_ONLY
     if config.debug_rollout_only:
         return ROLES_ROLLOUT_ONLY
     if config.debug_train_only:

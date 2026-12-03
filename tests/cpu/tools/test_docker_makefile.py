@@ -12,7 +12,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 IMAGE_PREFIX = "registry.example/relax"
-VARIANTS = ("cu12", "cu13-blackwell", "cu13-hopper")
+VARIANTS = ("cu12", "cu13-blackwell", "cu13-hopper", "cu12-blackwell")
 MakeResult = tuple[subprocess.CompletedProcess[str], list[list[str]]]
 
 
@@ -64,6 +64,8 @@ def docker_make(tmp_path: Path) -> Callable[..., MakeResult]:
             "CU13_HOPPER_TRAIN_IMAGE",
             "CU13_BLACKWELL_DEV_IMAGE",
             "CU13_HOPPER_DEV_IMAGE",
+            "CU12_BLACKWELL_TRAIN_IMAGE",
+            "CU12_BLACKWELL_DEV_IMAGE",
         ):
             env.pop(name, None)
         env.update(environment or {})
@@ -102,11 +104,11 @@ def test_docker_makefile_pairs_variants(docker_make: Callable[..., MakeResult], 
     stages = ("train", "dev") if target == "docker-dev" else ("train",)
     assert tags == [image_tag(stage, variant) for variant in VARIANTS for stage in stages]
     for build, tag in zip(builds, tags):
-        is_cu12 = tag.endswith("-cu12")
+        is_cu12 = "-cu12" in tag
         assert build[build.index("-f") + 1] == ("docker/Dockerfile" if is_cu12 else "docker/Dockerfile.cu13")
         assert ("BASE_IMAGE=cu12-base" if is_cu12 else "BASE_IMAGE=cu13-base") in build
         assert "PATCH_VERSION=latest" in build
-        if not is_cu12:
+        if not tag.endswith("-cu12"):
             assert ("GPU_ARCH=blackwell" if tag.endswith("-blackwell") else "GPU_ARCH=hopper") in build
         if ":dev-" in tag:
             assert build[build.index("--target") + 1] == "relax"
@@ -148,6 +150,7 @@ def test_docker_makefile_continues_cu13_after_skipping_cu12(
         cu12_tag,
         image_tag("train", "cu13-blackwell"),
         image_tag("train", "cu13-hopper"),
+        image_tag("train", "cu12-blackwell"),
     ]
     tags = [call[call.index("-t") + 1] for call in calls if call[0] == "build"]
     assert tags == [image_tag("train", variant) for variant in VARIANTS[1:]]
@@ -158,13 +161,14 @@ def test_docker_makefile_keeps_cu12_overrides_out_of_cu13(docker_make: Callable[
     result, calls = docker_make("docker-dev", "TRAIN_IMAGE=custom-train", "DEV_IMAGE=custom-dev")
     assert result.returncode == 0, result.stdout + result.stderr
     builds = [call for call in calls if call[0] == "build"]
-    assert len(builds) == 5
+    assert len(builds) == 7
     assert "TRAIN_IMAGE=custom-train" in builds[0]
     assert builds[0][builds[0].index("-t") + 1] == "custom-dev"
     for build in builds[1:]:
         assert "TRAIN_IMAGE=custom-train" not in build
         assert "custom-dev" not in build
-        assert "BASE_IMAGE=cu13-base" in build
+        expected_base = "cu12-base" if "docker/Dockerfile" in build else "cu13-base"
+        assert f"BASE_IMAGE={expected_base}" in build
 
 
 @pytest.mark.parametrize("push", [False, True])
@@ -185,6 +189,8 @@ def test_docker_makefile_uses_per_variant_dev_cache_tags(
             "CU13_HOPPER_TRAIN_IMAGE": trains[2],
             "CU13_BLACKWELL_DEV_IMAGE": tags[1],
             "CU13_HOPPER_DEV_IMAGE": tags[2],
+            "CU12_BLACKWELL_TRAIN_IMAGE": trains[3],
+            "CU12_BLACKWELL_DEV_IMAGE": tags[3],
         },
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -230,7 +236,7 @@ def test_docker_makefile_empty_cu13_dev_overrides_keep_defaults(
 
 
 def test_docker_makefile_dev_command_line_overrides_environment(docker_make: Callable[..., MakeResult]) -> None:
-    variables = ("DEV_IMAGE", "CU13_BLACKWELL_DEV_IMAGE", "CU13_HOPPER_DEV_IMAGE")
+    variables = ("DEV_IMAGE", "CU13_BLACKWELL_DEV_IMAGE", "CU13_HOPPER_DEV_IMAGE", "CU12_BLACKWELL_DEV_IMAGE")
     tags = tuple(f"registry.example:5000/team/relax:custom-{variant}" for variant in VARIANTS)
     result, calls = docker_make(
         "docker-dev",
@@ -276,18 +282,23 @@ def test_docker_makefile_reads_external_images_from_environment(docker_make: Cal
             "TRAIN_IMAGE": "external-cu12-train",
             "CU13_BLACKWELL_TRAIN_IMAGE": "external-blackwell-train",
             "CU13_HOPPER_TRAIN_IMAGE": "external-hopper-train",
+            "CU12_BLACKWELL_TRAIN_IMAGE": "external-cu12-blackwell-train",
         },
     )
     assert result.returncode == 0, result.stdout + result.stderr
     builds = [call for call in calls if call[0] == "build"]
-    assert len(builds) == 3
+    assert len(builds) == 4
     for build, variant, train in zip(
-        builds, VARIANTS, ("external-cu12-train", "external-blackwell-train", "external-hopper-train")
+        builds,
+        VARIANTS,
+        ("external-cu12-train", "external-blackwell-train", "external-hopper-train", "external-cu12-blackwell-train"),
     ):
         assert build[build.index("--target") + 1] == "relax"
         assert build[build.index("-t") + 1] == image_tag("dev", variant)
         assert f"TRAIN_IMAGE={train}" in build
-        assert ("BASE_IMAGE=external-cu12-base" if variant == "cu12" else "BASE_IMAGE=external-cu13-base") in build
+        assert (
+            "BASE_IMAGE=external-cu12-base" if variant.startswith("cu12") else "BASE_IMAGE=external-cu13-base"
+        ) in build
 
 
 @pytest.mark.parametrize("variant", ["cu13-blackwell", "cu13-hopper"])
@@ -320,11 +331,11 @@ def test_docker_makefile_stops_after_build_failure(docker_make: Callable[..., Ma
 
 
 @pytest.mark.parametrize("kind", ["train", "dev"])
-@pytest.mark.parametrize("variant,arch", [("cu12", None), ("cu13-blackwell", "blackwell"), ("cu13-hopper", "hopper")])
+@pytest.mark.parametrize("target_suffix,variant", [(v, v) for v in VARIANTS] + [("cu12-hopper", "cu12")])
 def test_docker_makefile_builds_one_variant(
-    docker_make: Callable[..., MakeResult], variant: str, arch: str | None, kind: str
+    docker_make: Callable[..., MakeResult], target_suffix: str, variant: str, kind: str
 ) -> None:
-    target = f"docker-{kind}-cu13-{arch}" if arch else f"docker-{kind}-cu12"
+    target = f"docker-{kind}-{target_suffix}"
     result, calls = docker_make(target)
     assert result.returncode == 0, result.stdout + result.stderr
     assert [call[call.index("-t") + 1] for call in calls if call[0] == "build"] == [

@@ -222,6 +222,24 @@ class Service:
         self._task_ref = self.handle.run.remote()
         return self._task_ref
 
+    def shutdown(self, timeout: float = 30) -> None:
+        """Stop the deployment and release a self-owned placement group.
+
+        This is intentionally idempotent so signal, error, and normal-exit
+        paths can all invoke it without coordinating ownership externally.
+        """
+        self._stop_heartbeat_thread()
+        try:
+            self._http_call(self.role, "/stop_service", method="POST", timeout=timeout)
+        except Exception as e:
+            logger.warning(f"[{self.role}] Failed to gracefully stop deployment: {e}")
+        try:
+            serve.delete(self.role)
+        except Exception as e:
+            logger.warning(f"[{self.role}] Failed to delete deployment: {e}")
+
+        self._release_placement_group()
+
     async def set_rollout_manager(self, rollout_manager: Any) -> None:
         await self.handle.set_rollout_manager.remote(rollout_manager)
 

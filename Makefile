@@ -1,4 +1,4 @@
-.PHONY: help install test lint format clean docs docs-dev docs-build docs-preview check-registry check-train-image check-ascend-qs-base-image check-qs-dockerfile train docker-train docker-train-cu12 docker-train-cu13-blackwell docker-train-cu13-hopper docker-train-image docker-dev docker-dev-cu12 docker-dev-cu13-blackwell docker-dev-cu13-hopper docker-dev-image docker-ascend docker-qs-ascend
+.PHONY: help install test lint format clean docs docs-dev docs-build docs-preview check-registry check-train-image check-ascend-qs-base-image check-qs-dockerfile train docker-train docker-train-cu12 docker-train-cu13-blackwell docker-train-cu13-hopper docker-train-image docker-dev docker-dev-cu12 docker-dev-cu13-blackwell docker-dev-cu13-hopper docker-dev-image docker-ascend docker-qs-ascend docker-dev-cu12-hopper docker-train-cu12-hopper docker-dev-cu12-blackwell docker-train-cu12-blackwell
 
 DOCKER ?= docker
 DOCKERFILE ?= docker/Dockerfile
@@ -66,14 +66,14 @@ help:
 	@echo "  make docs-build    - Build documentation"
 	@echo "  make docs-preview  - Preview built documentation"
 	@echo "  REGISTRY=... make train - Alias for docker-train"
-	@echo "  REGISTRY=... make docker-train - Build and push the CUDA 12, CUDA 13 Blackwell, and CUDA 13 Hopper train images"
-	@echo "  REGISTRY=... make docker-train-cu12 - Build and push only the CUDA 12 train stage"
+	@echo "  REGISTRY=... make docker-train - Build and push Hopper and Blackwell train images for CUDA 12.9 and 13"
+	@echo "  REGISTRY=... make docker-train-cu12-{hopper,blackwell} - Select a CUDA 12.9 train architecture (cu12 aliases Hopper)"
 	@echo "  REGISTRY=... make docker-train-cu13-blackwell - Build and push the CUDA 13 Blackwell train stage"
 	@echo "  REGISTRY=... make docker-train-cu13-hopper - Build and push the CUDA 13 Hopper train stage"
 	@echo "  CUDA 13 targets accept CU13_BASE_IMAGE=... independently of BASE_IMAGE"
 	@echo "  CUDA 13 dev targets reuse CU13_BLACKWELL_TRAIN_IMAGE=... or CU13_HOPPER_TRAIN_IMAGE=... when set"
-	@echo "  REGISTRY=... make docker-dev - Build and push the CUDA 12, CUDA 13 Blackwell, and CUDA 13 Hopper dev images"
-	@echo "  REGISTRY=... make docker-dev-cu12 - Build and push only the CUDA 12 dev image"
+	@echo "  REGISTRY=... make docker-dev - Build and push Hopper and Blackwell dev images for CUDA 12.9 and 13"
+	@echo "  REGISTRY=... make docker-dev-cu12-{hopper,blackwell} - Select a CUDA 12.9 dev architecture (cu12 aliases Hopper)"
 	@echo "  REGISTRY=... make docker-dev-cu13-blackwell - Build and push only the CUDA 13 Blackwell dev image"
 	@echo "  REGISTRY=... make docker-dev-cu13-hopper - Build and push only the CUDA 13 Hopper dev image"
 	@echo "  REGISTRY=... TRAIN_IMAGE=... make docker-dev-cu12 - Build cu12 dev from an existing train image"
@@ -135,7 +135,17 @@ check-qs-dockerfile:
 
 train: docker-train
 
-docker-train: docker-train-cu12 docker-train-cu13-blackwell docker-train-cu13-hopper
+docker-train: docker-train-cu12 docker-train-cu13-blackwell docker-train-cu13-hopper docker-train-cu12-blackwell
+
+docker-train-cu12-hopper: docker-train-cu12
+docker-dev-cu12-hopper: docker-dev-cu12
+
+docker-train-cu12-blackwell docker-dev-cu12-blackwell: docker-%-cu12-blackwell:
+	+$(MAKE) --no-print-directory docker-$*-image \
+		TRAIN_IMAGE="$(or $(strip $(CU12_BLACKWELL_TRAIN_IMAGE)),$(DEFAULT_TRAIN_IMAGE)-blackwell)" \
+		DEV_IMAGE="$(or $(strip $(CU12_BLACKWELL_DEV_IMAGE)),$(IMAGE_REGISTRY)/$(IMAGE_REPOSITORY):dev-$(BUILD_DATE)-$(GIT_SHORT_HASH)-cu12-blackwell)" \
+		BUILD_DEFAULT_TRAIN=$(if $(strip $(CU12_BLACKWELL_TRAIN_IMAGE)),0,1) \
+		DOCKER_BUILD_ARGS="$(DOCKER_BUILD_ARGS) --build-arg GPU_ARCH=blackwell"
 
 docker-train-cu12: docker-train-image
 
@@ -161,7 +171,7 @@ docker-train-image: check-registry
 		if [ "$(DO_PUSH)" != "0" ]; then $(DOCKER) push "$(TRAIN_IMAGE)"; fi; \
 	fi
 
-docker-dev: docker-dev-cu12 docker-dev-cu13-blackwell docker-dev-cu13-hopper
+docker-dev: docker-dev-cu12 docker-dev-cu13-blackwell docker-dev-cu13-hopper docker-dev-cu12-blackwell
 
 docker-dev-cu12: docker-dev-image
 

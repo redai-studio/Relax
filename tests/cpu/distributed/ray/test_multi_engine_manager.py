@@ -115,6 +115,7 @@ def _patch_ray(monkeypatch):
                         if rank == state.fail_create_rank:
                             raise RuntimeError("actor creation failed")
                         engine = _FakeEngine(f"engine-{rank}")
+                        engine.ctor_kwargs = ctor_kwargs
                         created.append(engine)
                         return engine
 
@@ -140,6 +141,20 @@ def _patch_ray(monkeypatch):
     monkeypatch.setattr(mem.ray.exceptions, "RayActorError", RuntimeError, raising=False)
 
     yield state
+
+
+@pytest.mark.parametrize("override", [None, 123.0])
+def test_manager_bounds_engine_health_wait_and_preserves_explicit_budget(_patch_ray, monkeypatch, override):
+    from relax.distributed.ray.multi_engine_manager import _ENGINE_REBUILD_TIMEOUT_S
+
+    if override is not None:
+        monkeypatch.setattr(
+            _FakeManager, "_build_engine_ctor_kwargs", lambda self, rank: {"startup_timeout": override}
+        )
+    manager = _FakeManager(num_slots=2)
+    assert [engine.ctor_kwargs["startup_timeout"] for engine in manager.all_engines] == [
+        _ENGINE_REBUILD_TIMEOUT_S if override is None else override
+    ] * 2
 
 
 def test_fanout_isolates_one_dead_engine_from_the_rest(_patch_ray):
@@ -370,3 +385,62 @@ def test_multinode_recovery_failure_cleans_group_and_preserves_healthy_engine(_p
     assert manager.all_engines == [None, None, *healthy_engines]
     assert set(manager._engine_placements) == {2, 3}
     assert all(engine not in _patch_ray.killed for engine in healthy_engines)
+
+
+@pytest.mark.parametrize("stage", ["placement", "construction", "ports", "submission", "wait", "interrupt"])
+def test_initialization_rolls_back_every_acquired_slot(_patch_ray, monkeypatch, stage):
+
+    removed = []
+    monkeypatch.setattr(sys.modules["ray.util.placement_group"], "remove_placement_group", removed.append)
+    manager = object.__new__(_FakeManager)
+    placement = _FakeManager._resolve_placement
+
+    def resolve(self, rank):
+        if stage == "placement" and rank == 1:
+            raise RuntimeError("injected")
+        return placement(self, rank)
+
+    def resources(self, rank):
+        if stage == "construction" and rank == 1:
+            raise RuntimeError("injected")
+        return {}
+
+    def ports(self, *, new_engines):
+        if stage == "ports":
+            raise RuntimeError("injected")
+        return {rank: {} for rank, _ in new_engines}
+
+    def init_kwargs(self, rank, addresses):
+        if stage == "submission" and rank == 1:
+            raise RuntimeError("injected")
+        return addresses
+
+    def wait(self, handles):
+        if stage == "interrupt":
+            raise KeyboardInterrupt("injected")
+        raise TimeoutError("injected")
+
+    monkeypatch.setattr(_FakeManager, "_resolve_placement", resolve)
+    monkeypatch.setattr(_FakeManager, "_ray_resource_kwargs", resources)
+    monkeypatch.setattr(_FakeManager, "_allocate_engine_addr_and_ports", ports)
+    monkeypatch.setattr(_FakeManager, "_build_engine_init_kwargs", init_kwargs)
+    monkeypatch.setattr(_FakeManager, "_wait_for_initialization", wait)
+    with pytest.raises((RuntimeError, TimeoutError, KeyboardInterrupt), match="injected"):
+        manager.__init__(2, owns_pg=True)
+    assert manager.all_engines == [None, None]
+    assert set(_patch_ray.killed) == set(_patch_ray.created)
+    assert all("shutdown" in engine.calls for engine in _patch_ray.created)
+    assert removed == (["pg-0"] if stage == "placement" else ["pg-0", "pg-1"])
+    manager.shutdown()
+    assert len(_patch_ray.killed) == len(_patch_ray.created)
+
+
+def test_shutdown_closes_followers_and_submits_all_before_waiting(_patch_ray, monkeypatch):
+
+    manager = _FakeManager(num_slots=4)
+    manager.nodes_per_engine = 2
+    engines = list(manager.all_engines)
+    manager.shutdown()
+    assert set(_patch_ray.killed) == set(engines)
+    assert all(engine.calls[-1] == "shutdown" for engine in engines)
+    assert manager.all_engines == [None] * 4

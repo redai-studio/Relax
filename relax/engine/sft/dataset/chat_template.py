@@ -121,6 +121,10 @@ def _to_chat_messages(
             d["tool_call_id"] = m.tool_call_id
         if include_tool_correlation and m.name is not None:
             d["name"] = m.name
+        if m.tools is not None:
+            d["tools"] = m.tools
+        if m.response_format is not None:
+            d["response_format"] = m.response_format
         out.append(d)
     return out
 
