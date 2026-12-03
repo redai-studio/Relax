@@ -82,3 +82,69 @@ def test_bridge_ple_shards_restores_pp_group_on_early_close(ple_converter, monke
     shards.close()
     assert mapping.pp_group is pp_group
     assert mapping.tp_group is tp_group
+
+
+@pytest.mark.parametrize("ple_converter", [(False, 1), (True, 1)], indirect=True)
+def test_host_ple_passes_only_owner_rows_to_native_pp_mapping(ple_converter, monkeypatch):
+    from relax.backends.megatron.weight_update import bridge_converter
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+
+    converter, name, mapping, tp, pp = ple_converter
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    monkeypatch.setattr(bridge_converter, "make_current_torch_device", lambda: torch.device("cpu"))
+    global_name = "module.module." + name
+    owner = name in converter._bridge_task_map
+    local_rows = torch.arange(6).view(3, 2)
+    weights = {"local": local_rows} if owner else {}
+    iterator = bridge.HfWeightIteratorBridge.__new__(bridge.HfWeightIteratorBridge)
+    iterator._non_expert_buckets = [[SimpleNamespace(name=global_name, src_rank=7)]]
+    iterator._vanilla_key_map = {global_name: "local"} if owner else {}
+
+    def native(self, rows, module):
+        assert self.pp_group is pp and self.tp_group is tp
+        assert rows is (local_rows if owner else None)
+        return {"hf.table": torch.tensor([17])}
+
+    monkeypatch.setattr(type(mapping), "megatron_to_hf", native)
+    (rows,) = iterator._load_non_expert_bucket(
+        iterator._non_expert_buckets[0], weights, torch.device("meta"), 7 if owner else 3, None
+    )
+    (result,) = converter.iter_ple_shards(global_name, rows, all_pp_stages=True)
+    assert result[0] == "hf.table" and result[1].tolist() == [17]
+
+
+@pytest.mark.parametrize("ple_converter", [(True, 0)], indirect=True)
+def test_frozen_ple_identity_uses_actual_mapped_buffer_and_checkpoint(ple_converter, monkeypatch):
+    host_module = pytest.importorskip("megatron.core.transformer.per_layer_embedding")
+    from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import HfWeightIteratorBridge
+
+    converter, name, _, _, _ = ple_converter
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    # Use pageable host memory for the CPU identity check. No table contents are read.
+    lookup = host_module.PinnedVocabParallelEmbedding.__new__(host_module.PinnedVocabParallelEmbedding)
+    torch.nn.Module.__init__(lookup)
+    lookup.register_buffer("weight", torch.ones(3, 2))
+    lookup._table_loaded = True
+    converter._bridge_task_map[name].megatron_module = lookup
+    iterator = HfWeightIteratorBridge.__new__(HfWeightIteratorBridge)
+    iterator.args = SimpleNamespace(hf_checkpoint="checkpoint1")
+    iterator._bridge_converter = converter
+    iterator._non_expert_buckets = [[SimpleNamespace(name=name), SimpleNamespace(name=name + "_projection")]]
+    iterator._vanilla_key_map = {name: "local", name + "_projection": "projection"}
+    weights = {"local": lookup.weight, "projection": torch.nn.Parameter(torch.ones(2))}
+    stamp = iterator.frozen_ple_inputs(weights)
+    assert set(stamp) == {"local"}
+    assert iterator.frozen_ple_inputs(dict(weights, local=lookup.weight.detach())) == stamp
+    assert iterator.frozen_ple_inputs(dict(weights, local=lookup.weight.clone())) is None
+    from relax.distributed.checkpoint_service.utils import default_weight_loader
+
+    default_weight_loader(lookup.weight, torch.full_like(lookup.weight, 7))
+    updated = iterator.frozen_ple_inputs(weights)
+    assert updated != stamp
+    lookup.load_state_dict({"weight": torch.zeros(3, 2)})
+    reloaded = iterator.frozen_ple_inputs(weights)
+    assert reloaded != updated
+    iterator.args.hf_checkpoint = "checkpoint2"
+    assert iterator.frozen_ple_inputs(weights) != reloaded
+    converter._bridge_task_map[name].megatron_module = torch.nn.Embedding(3, 2)
+    assert iterator.frozen_ple_inputs(weights) is None
