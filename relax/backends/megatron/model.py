@@ -83,9 +83,11 @@ from .loss import loss_function, normalize_reduced_loss_metrics
 from .model_provider import (
     get_bridge_distributed_model,
     get_model_provider_func,
+    synchronize_unsplit_forward,
     validate_mtp_only_trainable_params,
     wrap_model_provider_with_freeze,
 )
+from .selective_logits import supports_selective_head_rows
 
 
 logger = get_logger(__name__)
@@ -261,6 +263,7 @@ def _bypass_output_layer(
     _chunked_call._relax_fused_linear_ce = _fused_ce
     _chunked_call._relax_unfused_head_wgrad = unfused_head_wgrad
     _chunked_call._relax_chunked_grad_overlap_safe = getattr(output_layer, "_relax_chunked_grad_overlap_safe", False)
+    _chunked_call._relax_supports_selective_rows = supports_selective_head_rows(output_layer)
     output_layer.forward = _passthrough
     try:
         yield _chunked_call
@@ -587,6 +590,7 @@ def setup_model_and_optimizer(
             ModelType.encoder_or_decoder,
             wrap_with_ddp=role in ["actor", "critic"],
         )
+    synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
     validate_mtp_only_trainable_params(args, model)
     _configure_chunked_head_grad_sync(args, model)

@@ -10,6 +10,7 @@ import pickle
 import re
 from collections.abc import Sequence
 from contextlib import nullcontext
+from math import lcm
 from typing import Any, Literal
 
 import torch
@@ -75,7 +76,7 @@ def configure_gdn_a_log_fp32(model: torch.nn.Module) -> None:
 
 def configure_mtp_detach_paths(args: argparse.Namespace, model: torch.nn.Module) -> None:
     """Propagate MTP detach-path settings to every Megatron model config."""
-    detach_paths = frozenset(getattr(args, "mtp_detach_paths", ("embedding", "backbone", "lm-head")))
+    detach_paths = frozenset(args.mtp_detach_paths)
     detach_all_paths = {"embedding", "backbone", "lm-head"}.issubset(detach_paths)
     seen_configs: set[int] = set()
     for module in model.modules():
@@ -524,8 +525,13 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
         getattr(chunk, "supports_qwen38_sft_mok_packing", False) for chunk in chunks
     ):
         raise ValueError("--qwen38-sft-mok-packing needs a Bridge model that consumes qwen38_sft_document_alignment")
-    if any(getattr(chunk, "uses_unsplit_forward", False) for chunk in chunks):
+    unsplit_chunks = [chunk for chunk in chunks if getattr(chunk, "uses_unsplit_forward", False)]
+    if unsplit_chunks:
+        alignments = [getattr(chunk, "unsplit_token_alignment", 1) for chunk in unsplit_chunks]
+        if any(type(alignment) is not int or alignment < 1 for alignment in alignments):
+            raise ValueError("unsplit_token_alignment must be a positive integer")
         args.uses_unsplit_forward = True
+        args.unsplit_token_alignment = lcm(getattr(args, "unsplit_token_alignment", 1), *alignments)
         return
     try:
         from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
@@ -533,6 +539,21 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
         return
     if any(isinstance(chunk, Qwen3VLModel) for chunk in chunks):
         args.uses_unsplit_forward = True
+
+
+def synchronize_unsplit_forward(args: argparse.Namespace) -> None:
+    """Agree on the packing contract after all local model chunks are built."""
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return
+    from relax.utils.distributed_utils import get_gloo_group
+
+    group = get_gloo_group()
+    local = (getattr(args, "uses_unsplit_forward", False), getattr(args, "unsplit_token_alignment", 1))
+    contracts = [None] * dist.get_world_size(group)
+    dist.all_gather_object(contracts, local, group=group)
+    if any(uses_unsplit for uses_unsplit, _ in contracts):
+        args.uses_unsplit_forward = True
+        args.unsplit_token_alignment = lcm(*(alignment for _, alignment in contracts))
 
 
 def _install_cp_probe(model: torch.nn.Module) -> None:

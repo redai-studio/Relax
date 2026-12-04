@@ -851,7 +851,7 @@ class SGLangEngine(RayActor):
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
             if (
                 getattr(self.args, "train_backend", None) == "fsdp_turbo"
-                and not getattr(self.args, "debug_rollout_only", False)
+                and not self.args.debug_rollout_only
                 and self.is_policy_engine
             ):
                 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override

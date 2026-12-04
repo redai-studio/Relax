@@ -12255,3 +12255,28 @@ diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b
 
      @contextmanager
      def _observe_weight_load(self, source: str) -> Iterator[None]:
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index adafa3c..1c9c0f2 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -957,6 +957,7 @@ class GenerateReqInput:
+             ),
+             image_data=self.image_data[i],
+             video_data=self.video_data[i],
++            video_config=self.video_config,
+             audio_data=self.audio_data[i],
+             mm_hashes=self.mm_hashes[i] if self.mm_hashes is not None else None,
+             mm_content_hashes=(
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index 13210da..b330ea3 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -1695,7 +1695,7 @@ class KVCacheConfigurator:
+         common = {
+             "page_size": get_schedule().page_size,
+             "device": self.device,
+-            "enable_memory_saver": False,
++            "enable_memory_saver": get_exec().features.enable_memory_saver,
+         }
+         full_pool_kwargs = {
+             **common,

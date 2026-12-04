@@ -90,7 +90,7 @@ def agentic_obs_enabled(args: Optional[Namespace]) -> bool:
     so they cannot drift.
     """
 
-    return bool(getattr(args, "dump_agentic_obs", None)) if args is not None else False
+    return bool(getattr(args, "dump_agentic_obs", False)) if args is not None else False
 
 
 def train_generation_args(args: Namespace) -> Namespace:
@@ -121,7 +121,7 @@ def resolve_agentic_obs_config(args: Optional[Namespace]) -> Optional[AgenticObs
 
     if not agentic_obs_enabled(args):
         return None
-    root_dir = getattr(args, "dump_agentic_obs", None)
+    root_dir = args.dump_agentic_obs
     run_id = getattr(args, "agentic_obs_run_id", None)
     if not run_id:
         # Derived in relax_validate_args, never parsed, so a missing value means
@@ -182,7 +182,7 @@ def build_manifest(args: Namespace, config: AgenticObsConfig, *, cp_size: int | 
         "rollout_batch_size": getattr(args, "rollout_batch_size", None),
         "advantage_estimator": getattr(args, "advantage_estimator", None),
         "agentic_custom_advantage_path": getattr(args, "agentic_custom_advantage_path", None),
-        "reward_key": args.reward_key,
+        "reward_key": getattr(args, "reward_key", None),
     }
 
 

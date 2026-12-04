@@ -5181,10 +5181,8 @@ def _allocate_rollout_engine_addr_and_ports_normal(
 
     genrm_instances = getattr(args, "_genrm_instances_resolved", None)
     if genrm_instances is None:
-        genrm_instances = getattr(args, "genrm_instances", None)
-    genrm_count = (
-        len(genrm_instances) if genrm_instances is not None else int(bool(getattr(args, "genrm_model_path", None)))
-    )
+        genrm_instances = args.genrm_instances
+    genrm_count = len(genrm_instances) if genrm_instances is not None else int(bool(args.genrm_model_path))
     genrm_ports = None
     if genrm_count:
         from .genrm import _GENRM_PORT_BASE, _GENRM_PORT_WINDOW_SIZE

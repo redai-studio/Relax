@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import json
 import os
 import socket
 from argparse import Namespace
@@ -10,6 +11,7 @@ from typing import Any, Dict, List, Optional, Union
 import numpy as np
 import ray
 import torch
+from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 from tensordict import TensorDict, TensorDictBase
 
 from relax.algorithms import get_algorithm
@@ -347,7 +349,7 @@ def post_process_rewards(args: Any, samples: list[Sample] | list[list[Sample]]):
         custom_reward_post_process_func = load_function(args.custom_reward_post_process_path)
         return custom_reward_post_process_func(args, samples)
 
-    if getattr(args, "agentic_custom_advantage_path", None) is not None:
+    if args.agentic_custom_advantage_path is not None:
         return [sample.custom_advantage for sample in samples]
 
     raw_rewards = [sample.get_reward_value(args) for sample in samples]
@@ -628,6 +630,13 @@ def post_process_env(args, env):
         if not var or var in env["env_vars"]:
             continue
         val = os.environ.get(var)
+        if var == "LD_LIBRARY_PATH":
+            # Ray Jobs gives the driver the original runtime environment.
+            # Keep the reference so each worker expands its own library path.
+            job_env = json.loads(os.environ.get(RAY_JOB_CONFIG_JSON_ENV_VAR, "{}")).get("runtime_env", {})
+            job_path = job_env.get("env_vars", {}).get(var, "")
+            if "${LD_LIBRARY_PATH}" in job_path:
+                val = job_path
         if val is not None:
             env["env_vars"][var] = val
 
