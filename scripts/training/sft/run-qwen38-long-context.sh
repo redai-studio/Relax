@@ -407,7 +407,7 @@ METRICS_ARGS=(
     --tb-experiment-name "${EXP_NAME}-${now}"
 )
 
-if [[ "${USE_CLEARML:-0}" == 1 ]]; then METRICS_ARGS+=(--use-clearml); fi
+if [[ "${USE_CLEARML:-1}" == 1 ]]; then METRICS_ARGS+=(--use-clearml); fi
 if [[ "${RESUME:-0}" == 1 ]]; then CKPT_ARGS+=(--use-checkpoint-opt_param-scheduler); fi
 
 TRAIN_ARGS=(
