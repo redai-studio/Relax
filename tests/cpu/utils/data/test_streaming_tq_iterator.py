@@ -801,7 +801,7 @@ def test_sc_topk_stays_host_resident_while_training_fields_move(monkeypatch, dyn
         dynamic_context_parallel=dynamic_cp,
         allgather_cp=False,
         rollout_top_logprobs_num=2,
-        train_backend="fsdp",
+        train_backend="megatron",
     )
     stream.post_process_rollout_data(args, data)
     assert data["tokens"][0].device.type == "meta"
