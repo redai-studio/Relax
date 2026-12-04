@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Select the CUDA driver search path before starting a node or Ray worker."""
+"""Print the CUDA driver search path for a process on this node."""
 
 import os
 import re
@@ -22,22 +22,20 @@ def select_library_path(library_path: str, cuda_home: Path, driver_version: Path
         return library_path
 
     resolved = compat.resolve()
-    paths = [path for path in library_path.split(os.pathsep) if path and Path(path).resolve() != resolved]
+    entries = re.split("[:;]", library_path) if library_path else []
+    paths = [path for path in entries if not path or Path(path).resolve() != resolved]
     if int(host[1]) < int(image[1]):
         paths.insert(0, str(compat))
+    if paths == entries:
+        return library_path
     return os.pathsep.join(paths)
 
 
 if __name__ == "__main__":
-    selected = select_library_path(
-        os.environ.get("LD_LIBRARY_PATH", ""),
-        Path(os.environ.get("CUDA_HOME") or "/usr/local/cuda"),
-        Path("/proc/driver/nvidia/version"),
+    sys.stdout.write(
+        select_library_path(
+            os.environ.get("LD_LIBRARY_PATH", ""),
+            Path(os.environ.get("CUDA_HOME") or "/usr/local/cuda"),
+            Path("/proc/driver/nvidia/version"),
+        )
     )
-    if len(sys.argv) == 1:
-        sys.stdout.write(selected)
-    else:
-        # External clusters already have running raylets. Apply the local path
-        # at exec time, before the dynamic loader initializes the Python worker.
-        os.environ["LD_LIBRARY_PATH"] = selected
-        os.execv(sys.executable, [sys.executable, *sys.argv[1:]])

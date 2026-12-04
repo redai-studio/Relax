@@ -131,6 +131,7 @@ if [ "$MASTER_ADDR" = "$POD_NAME" ]; then
     echo "=== Launching training script: $RUN_SCRIPT ==="
     export RELAX_ENTRYPOINT_MODE="spmd-multinode"
 
+    # Let Ray expand LD_LIBRARY_PATH from each worker node's environment.
     # Cap OMP/MKL/OpenBLAS threads (default 24) to avoid CPU oversubscription when colocating multiple Ray actors per node.
     export RUNTIME_ENV_JSON="{
 \"worker_process_setup_hook\": \"relax.utils.logging_utils.install_asyncio_noise_filter\",
@@ -150,7 +151,8 @@ if [ "$MASTER_ADDR" = "$POD_NAME" ]; then
    \"INDEXER_ROPE_NEOX_STYLE\": \"${INDEXER_ROPE_NEOX_STYLE:-0}\",
    \"NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME\": \"${NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME:-${NCCL_SOCKET_IFNAME}}\",
    \"NVTE_USE_CUTLASS_GROUPED_GEMM\": \"${NVTE_USE_CUTLASS_GROUPED_GEMM:-0}\",
-   \"NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK\": \"${NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK:-1}\"
+   \"NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK\": \"${NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK:-1}\",
+   \"LD_LIBRARY_PATH\": \"\${LD_LIBRARY_PATH}\"
 }
 }"
     relax_kernel_cache_inject_runtime_env

@@ -11,6 +11,7 @@ description: 修改或审查 Relax 的 Dockerfile、镜像构建脚本及依赖�
 
 - 不要把 CUDA compat 目录加入镜像默认的 `LD_LIBRARY_PATH` 或系统动态库搜索路径。基础镜像已注入该目录时，在最终镜像中移除该搜索路径。镜像可以保留 `cuda-compat` 包，供旧宿主机按需使用。
 - 通过 [CUDA compat 启动脚本](../../scripts/entrypoint/cuda_compat.py) 在相应节点的 CUDA 进程启动前选择驱动库。宿主驱动分支低于镜像内 compat 库的分支时，按需加入 compat 目录。同分支或更高分支使用宿主驱动，避免镜像中的兼容库抢先加载导致初始化失败。
+- 已有 Ray 集群由集群启动层在每个节点选择路径。跨节点提交时，作业可以用 Ray 的 `${LD_LIBRARY_PATH}` 引用继承各节点的路径。CPU 测试需要导入 CUDA 扩展时，可以只在对应测试进程中加入 `${CUDA_HOME}/compat`。
 
 ## 把高频变更放在后面
 

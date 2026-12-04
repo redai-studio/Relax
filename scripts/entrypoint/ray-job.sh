@@ -242,7 +242,6 @@ relax_kernel_cache_start_agents cluster
 
 # Cap OMP/MKL/OpenBLAS threads (default 24) to avoid CPU oversubscription when colocating multiple Ray actors per node.
 export RUNTIME_ENV_JSON="{
-\"py_executable\": \"python3 -m scripts.entrypoint.cuda_compat\",
 \"worker_process_setup_hook\": \"relax.utils.logging_utils.install_asyncio_noise_filter\",
 \"env_vars\": {
    \"PATH\": \"${PATH}\",
