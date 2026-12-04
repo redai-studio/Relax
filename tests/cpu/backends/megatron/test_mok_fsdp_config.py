@@ -44,3 +44,90 @@ def test_mok_ordinary_ddp_still_requires_fused_accumulation():
 def test_mok_fsdp_rejects_incompatible_weight_storage(overrides):
     with pytest.raises(ValueError, match="split BF16 parameters"):
         _config(**overrides)
+
+
+@pytest.mark.parametrize("setting", ["false", 1])
+def test_mok_backend_requires_explicit_boolean_fsdp_switch(monkeypatch, setting):
+    import sys
+    from types import ModuleType
+
+    from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
+
+    # Isolate the optional kernel package; execute the actual backend's gate.
+    functional = ModuleType("mok.functional")
+    functional.MoKConfig = object
+    monkeypatch.setitem(sys.modules, "mok.functional", functional)
+    config = _config()
+    config.moe_megakernel_backend_config["fsdp_bf16"] = setting
+    with pytest.raises(ValueError, match="gradient_accumulation_fusion=True"):
+        MoKMegakernel(config, None, None, None, 4)
+
+
+@pytest.mark.parametrize(
+    "main_dtype,comm_dtype,rejected",
+    [("fp16", "bf16", True), ("fp32", "fp16", True), ("auto", "auto", False), ("fp32", "bf16", False)],
+)
+def test_mok_fsdp_cli_validates_gradient_dtypes(monkeypatch, main_dtype, comm_dtype, rejected):
+    import sys
+
+    from megatron.training import arguments
+
+    class ReachedHardwareValidation(Exception):
+        pass
+
+    def hardware_boundary(*args, **kwargs):
+        raise ReachedHardwareValidation
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", hardware_boundary)
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32")
+    monkeypatch.setattr(arguments, "get_device_arch_version", lambda: 10)
+    import shlex
+
+    argv = shlex.split(
+        """test --num-layers 2 --hidden-size 256 --num-attention-heads 4
+        --max-position-embeddings 512 --seq-length 512 --micro-batch-size 1 --global-batch-size 4
+        --num-experts 4 --moe-ffn-hidden-size 256 --moe-router-topk 2 --moe-grouped-gemm --bf16
+        --use-megatron-fsdp --data-parallel-sharding-strategy optim_grads_params
+        --no-gradient-accumulation-fusion --moe-megakernel-backend mok
+        --moe-megakernel-backend-config '{"fsdp_bf16":true,"shared_expert_mode":"native"}'
+        --ckpt-format fsdp_dtensor --untie-embeddings-and-output-weights"""
+    )
+    argv += ["--megatron-fsdp-main-grads-dtype", main_dtype, "--megatron-fsdp-grad-comm-dtype", comm_dtype]
+    monkeypatch.setattr(sys, "argv", argv)
+    args = arguments.parse_args()
+    args.world_size = 4
+    if rejected:
+        with pytest.raises(ValueError, match="FP32 or BF16 main and communication gradients"):
+            arguments.validate_args(args)
+    else:
+        with pytest.raises(ReachedHardwareValidation):
+            arguments.validate_args(args)
+
+
+@pytest.mark.parametrize("freeze_expert,allreduce", [(True, True), (True, False), (False, True)])
+def test_mok_fsdp_checks_frozen_experts_before_distributed_setup(monkeypatch, freeze_expert, allreduce):
+    from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
+    from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
+
+    class ReachedDistributedSetup(Exception):
+        pass
+
+    def distributed_boundary(*args, **kwargs):
+        raise ReachedDistributedSetup
+
+    module = torch.nn.Module()
+    module.layer = torch.nn.Module()
+    module.layer.experts = torch.nn.Linear(2, 2, bias=False)
+    module.layer.experts.weight.allreduce = allreduce
+    module.layer.router = torch.nn.Linear(2, 2, bias=False)
+    module.layer.router.requires_grad_(False)
+    if freeze_expert:
+        module.layer.experts.requires_grad_(False)
+    monkeypatch.setattr(FullyShardedDataParallel, "_init_dist_index", distributed_boundary)
+    if freeze_expert:
+        with pytest.raises(ValueError, match="frozen routed expert weights"):
+            FullyShardedDataParallel(_config(), DistributedDataParallelConfig(), module)
+    else:
+        # Frozen non-expert weights must reach the external distributed boundary.
+        with pytest.raises(ReachedDistributedSetup):
+            FullyShardedDataParallel(_config(), DistributedDataParallelConfig(), module)

@@ -2,6 +2,7 @@
 """Exercise MoK parameter rebinding and gradient accumulation through real
 FSDP."""
 
+import traceback
 from datetime import timedelta
 from pathlib import Path
 from time import monotonic
@@ -11,6 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
+from torch.distributed.tensor import Shard
 
 
 def _check_close(actual, expected, label):
@@ -146,21 +148,37 @@ def _worker(rank, rendezvous):
             owner.finish_grad_sync()
             for grad in grads.values():
                 dist.all_reduce(grad, group=ps.get_expert_data_parallel_group())
-            for name, param in owner.param_and_grad_buffer.optimizer_named_parameters:
-                raw = param.orig_param
+            parameters = owner.param_and_grad_buffer.optimizer_named_parameters
+            # Gather every shard shape before local assertions, including empty shards.
+            local_rows = torch.tensor([param.to_local().shape[0] for _, param in parameters], device="cuda")
+            gathered = [torch.empty_like(local_rows) for _ in range(4)]
+            dist.all_gather(gathered, local_rows, group=ps.get_expert_data_parallel_group())
+            rows_by_rank = torch.stack(gathered).cpu().tolist()
+            for index, (name, param) in enumerate(parameters):
                 layer = 1 if "linear_fc1" in name else 2
                 expert = int(name.rsplit("weight", 1)[1])
-                start, end = raw._gbuf._get_item_slice_in_shard(raw._item_id)
-                assert raw._gbuf.data_parallel_group.size() == 4 and raw._gbuf.is_data_distributed
-                if start != end:
-                    actual_grad = param.grad.to_local().flatten()
-                    _check_close(actual_grad, grads[expert, layer].flatten()[start:end], name)
-                    with torch.no_grad():
-                        param.to_local().flatten().add_(actual_grad, alpha=-0.01)
+                assert param.device_mesh.size() == 4
+                assert param.placements == (Shard(0),)
+                # A bucket can split individual parameters unevenly, including empty shards.
+                local = param.to_local()
+                rows = [counts[index] for counts in rows_by_rank]
+                assert sum(rows) == param.shape[0]
+                start = sum(rows[: param.device_mesh.get_local_rank()])
+                expected_grad = grads[expert, layer].narrow(0, start, local.shape[0])
+                if local.numel() == 0:
+                    assert param.grad is None
+                    continue
+                assert param.grad.device_mesh == param.device_mesh
+                _check_close(param.grad.to_local(), expected_grad, name)
+                with torch.no_grad():
+                    local.add_(param.grad.to_local(), alpha=-0.01)
             owner.install_optimized_model_weights()
             for key, weight in master.items():
                 weight.add_(grads[key], alpha=-0.01)
         owner.synchronize_param_gather()
+    except BaseException:
+        traceback.print_exc()
+        raise
     finally:
         ps.destroy_model_parallel()
         dist.destroy_process_group()
@@ -172,6 +190,7 @@ def test_mok_fsdp_rebinds_weights_and_accumulates_microbatches(tmp_path: Path, m
         pytest.skip("The pinned MoK extension requires Blackwell")
     pytest.importorskip("mok")
     monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32")
+    monkeypatch.setenv("NVSHMEM_DISABLE_NCCL", "1")
     context = mp.spawn(_worker, args=((tmp_path / "mok-fsdp").as_uri(),), nprocs=4, join=False)
     try:
         deadline = monotonic() + 240
