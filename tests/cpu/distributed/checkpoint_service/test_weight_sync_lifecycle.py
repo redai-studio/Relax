@@ -295,7 +295,7 @@ def test_adapter_stamp_receipt_failure_keeps_generation_paused(rollout_backend, 
     ]
     assert backend.lock.release.remote.called
     assert all(e != ("request", "/continue_generation") for e in timeline)  # generation stays paused
-    assert not backend._lora_sync.adapter_loaded  # first sync: the adapter is re-pushed next time
+    assert not backend._lora_sync.adapter_loaded  # the receipt failed, so the push never confirmed
     assert backend._lora_sync.prev_state == {"stale": True}  # the failed push stored no snapshot
     assert backend.weight_version == 4  # the attempt was counted; production code keeps the advance
     assert backend.weight_sync_attempts == 1

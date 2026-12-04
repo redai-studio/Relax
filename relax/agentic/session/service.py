@@ -3376,10 +3376,11 @@ class AgenticSessionShard:
         taken where that marker lands — the same single event loop the commits
         run on, so the stamp and every publication are totally ordered and no
         cross-process clock comparison is involved. The edge sits after the
-        Session's completion event by at most one RPC transit, so a release
-        committing inside that transit is folded into the stamp and the wait
-        can undercount by at most one such release; the guide documents this
-        bounded approximation explicitly. Failed, timed-out, or empty reads
+        Session's completion event by one RPC transit, and every release
+        committing between the Session's completion and the status read is
+        folded into the stamp, so the wait undercounts all of them — there is
+        no bound of one release; the guide documents this bounded
+        approximation explicitly. Failed, timed-out, or empty reads
         leave the wait unknown — never a substitute observation.
 
         Two earlier sources were rejected as the boundary and must not return.

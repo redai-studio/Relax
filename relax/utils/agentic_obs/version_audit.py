@@ -161,9 +161,10 @@ def compute_sample_stats(
     policy read where the completion marker reaches the ledger (trajectory
     trace field of the same name; managed LoRA reads the publication ledger's
     ``default_version`` at the very start of finalize — the read is ordered
-    against every commit on the same actor event loop, and the boundary sits at
-    most one RPC transit after the Session's completion event, so a release
-    committing inside that transit is folded into the stamp). With it,
+    against every commit on the same actor event loop, and the boundary sits
+    one RPC transit after the Session's completion event, so every release
+    committing between the Session's completion and the status read is folded
+    into the stamp). With it,
     ``post_generation_lag`` is the wait after generation completed rather than
     an upper bound derived from the newest segment; when it is missing — the
     ordinary paths expose no ledger at that event, the read failed or timed
