@@ -65,6 +65,7 @@ GDN_GATE_PARTS = ("in_proj_b", "in_proj_a")
 MEGATRON_TO_HF_MODULES = {
     "linear_qkv": ["q_proj", "k_proj", "v_proj"],
     "linear_proj": ["o_proj"],
+    "output_layer": ["lm_head"],
     "linear_fc1": ["gate_proj", "up_proj"],
     "linear_fc2": ["down_proj"],
     "router": ["gate"],
@@ -526,8 +527,11 @@ def write_hf_peft_adapter(
     with open(adapter_dir / "adapter_config.json", "w") as f:
         json.dump(config_dict, f)
 
-    # safetensors requires contiguous CPU tensors.
-    state = {name: t.contiguous() for name, t in merged.items()}
+    # Bridge emits HF model paths; PEFT loads them under its base_model.model wrapper.
+    prefix = "base_model.model."
+    state = {prefix + name.removeprefix(prefix): t.contiguous() for name, t in merged.items()}
+    if len(state) != len(merged):
+        raise ValueError("Duplicate LoRA adapter keys after adding the PEFT model prefix")
     save_file(state, str(adapter_dir / "adapter_model.safetensors"))
     return str(adapter_dir)
 

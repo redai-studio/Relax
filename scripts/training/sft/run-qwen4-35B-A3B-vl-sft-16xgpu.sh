@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # BF16 Qwen4 language SFT with frozen vision tower, projection, QSA indexer and PLE table.
-# HF_CHECKPOINT and DATA_PATH (messages/images/tools JSONL) must be visible on both nodes.
-# The default run consumes 6,400 samples at GBS 128. Pass --save and --save-hf for checkpoint output.
+# Set MODEL_DIR, DATA_DIR (containing train.jsonl) and optionally SAVE_DIR on storage visible to both nodes.
+# HF_CHECKPOINT and DATA_PATH can override the input paths. The default run consumes 6,400 samples at GBS 128.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
@@ -10,8 +10,11 @@ if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     exec bash "$ROOT/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
 fi
 source "$ROOT/scripts/models/qwen4-35B-A3B.sh"
-: "${HF_CHECKPOINT:?Set HF_CHECKPOINT to Qwen4-35B-A3B}"
-: "${DATA_PATH:?Set DATA_PATH to the training JSONL}"
+HF_CHECKPOINT=${HF_CHECKPOINT:-${MODEL_DIR:?Set MODEL_DIR or HF_CHECKPOINT}}
+DATA_PATH=${DATA_PATH:-${DATA_DIR:?Set DATA_DIR or DATA_PATH}/train.jsonl}
+if [[ -n "${SAVE_DIR:-}" ]]; then
+    set -- --save "$SAVE_DIR/native" --save-hf "$SAVE_DIR/hf-{rollout_id}" --save-interval "${NUM_STEPS:-50}" "$@"
+fi
 seq_length=${SEQ_LENGTH:-40960}
 
 # These settings must also reach the Megatron Ray actors, including the worker node.
