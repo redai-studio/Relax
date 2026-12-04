@@ -152,7 +152,7 @@ def test_delta_controls_bind_manager_owners_by_id_and_prune_without_killing(monk
 
     backend = object.__new__(DeviceDirectBackend)
     backend.args = SimpleNamespace(fully_async=True, hybrid=False, offload_rollout=False, rollout_http_timeout=2)
-    backend.delta_exporter = SimpleNamespace(config=SimpleNamespace(full_only=False))
+    backend.delta_exporter = SimpleNamespace(config=SimpleNamespace(full_only=False, auto_select=False))
     backend._lora_enabled = False
     backend.rollout_manager = Mock()
     backend.rollout_engines = {}
@@ -201,7 +201,7 @@ def test_legacy_control_actors_remain_owned(monkeypatch, execution):
     backend.args = SimpleNamespace(
         fully_async=execution != "non_async", hybrid=execution == "hybrid", rollout_http_timeout=2
     )
-    backend.delta_exporter = SimpleNamespace(config=SimpleNamespace(full_only=execution == "full"))
+    backend.delta_exporter = SimpleNamespace(config=SimpleNamespace(full_only=execution == "full", auto_select=False))
     backend.rollout_manager = Mock()
     backend._lora_enabled = execution == "lora"
     backend.rollout_engines = {}
