@@ -12037,3 +12037,45 @@ index 645ee3c..9dcf1a8 100644
          elif config.model_type in _CONFIG_REGISTRY:
              model_type = config.model_type
              if model_type == "deepseek_vl_v2" and is_ocr:
+diff --git a/python/sglang/srt/utils/hf_transformers/processor.py b/python/sglang/srt/utils/hf_transformers/processor.py
+--- a/python/sglang/srt/utils/hf_transformers/processor.py
++++ b/python/sglang/srt/utils/hf_transformers/processor.py
+@@ -40,6 +40,7 @@ from .common import (
+ )
++from .config import _try_load_qwen4_moe_config
+ from .mistral_utils import (
+     is_mistral_model,
+     load_mistral_config,
+     patch_mistral_common_tokenizer,
+     wrap_as_pixtral,
+@@ -243,17 +244,18 @@ def get_processor(
+-    elif model_name is not None:
+-        config = AutoConfig.from_pretrained(
+-            model_name,
+-            trust_remote_code=trust_remote_code,
+-            revision=revision,
+-            **kwargs,
+-        )
+     else:
+-        config = AutoConfig.from_pretrained(
+-            tokenizer_name,
+-            trust_remote_code=trust_remote_code,
+-            revision=revision,
+-            **kwargs,
++        # Processor subprocesses do not inherit Megatron's config registry.
++        config_name = model_name if model_name is not None else tokenizer_name
++        config = _try_load_qwen4_moe_config(
++            config_name,
++            revision,
++            **kwargs,
+         )
++        if config is None:
++            config = AutoConfig.from_pretrained(
++                config_name,
++                trust_remote_code=trust_remote_code,
++                revision=revision,
++                **kwargs,
++            )
+     if config.model_type == "deepseek_v41" and config.vision_n_layers > 0:
+         return get_tokenizer(
+             tokenizer_name, trust_remote_code=trust_remote_code, revision=revision

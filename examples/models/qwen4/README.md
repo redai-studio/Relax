@@ -4,7 +4,7 @@
 
 当前脚本直接加载官方 `qwen4_moe` checkpoint，训练与 rollout 均使用 **BF16 KV**。它不等价于 Miles 默认的 FP4 KV 训练，不能把 smoke 成功报告为已经复现其 95 步效果。原生接入沿用 [Relax #894](https://github.com/redai-studio/Relax/pull/894) 的模型注册和 tokenizer 适配思路，保留本实验的 BF16 数值路径。
 
-需要用本 PR 的依赖补丁构建训练镜像，或使用已包含这些补丁的镜像；只更新 Relax Python 代码不足以让旧镜像识别原生模型。Megatron 注册位于主补丁的 `common` 段，CUDA 12 / CUDA 13 均会应用；SGLang 适配位于固定的 `v0.5.21.patch`。无需修改源 checkpoint 的 `config.json`。
+Megatron 原生模型注册复用 main 中的 `relax/models/qwen4/bridge.py`（[#892](https://github.com/redai-studio/Relax/pull/892)），本 recipe 不再增加 Megatron 注册补丁。Rollout 仍需要镜像包含本 PR 的 SGLang `v0.5.21.patch` 适配；只更新 Relax Python 代码不足以让旧版 SGLang 识别原生模型。CUDA 12 / CUDA 13 使用同一适配，无需修改源 checkpoint 的 `config.json`。
 
 ## 配置与对照
 
@@ -21,7 +21,7 @@
 | KV 数值    | 两侧使用旧 Qwen4-Exp 的 BF16 路径                                           | 正式实验两侧 FP4 往返量化；另有双端关闭 FP4 的对照            |
 | 步数       | 默认 3 步验收；完整数据入口默认 1,087 步，95 步为中途观察点                 | 报告 95 步；launcher 默认 5 步                                |
 
-禁用 MTP、MM replay、dynamic sampling filter 和 TIS；本轮先检查原始 mismatch。冻结 vision、projector 和 QSA indexer，沿用现有 Qwen3.8 的共卡框架路径。正式效果对照仍需核对 Miles 的完整调用命令和样本顺序，不能只根据 PR 默认脚本声称完全相同。
+禁用 MTP、MM replay、dynamic sampling filter 和 TIS；本轮先检查原始 mismatch。冻结 vision、projector 和 QSA indexer，沿用现有 Qwen3.8 的共卡框架路径。模型尺寸脚本与 SFT 共用，RL recipe 显式将 MoE 辅助损失覆盖为 `none / 0.0`。正式效果对照仍需核对 Miles 的完整调用命令和样本顺序，不能只根据 PR 默认脚本声称完全相同。
 
 Rollout 当前配置开启 full decode CUDA Graph，捕获 batch 上限为 64；prefill Graph 保持关闭以兼容 Qwen4 与共卡 offload。每个 engine 的请求上限和 Mamba state 数均为 64，KV 池按 `mem_fraction_static=0.65` 自动定容，不再手动限制为 65,536 tokens。每轮仍生成 128 条回答，4 个 engine 通常各分到约 32 条，64 是上限而非固定批次。此前通过的 3 步使用 eager decode 和每 engine 16 条上限；新版需实测 Graph 命中、KV 容量、R3 数值和共卡权重更新后才能报告收益。
 
@@ -94,11 +94,11 @@ Miles 正式 FP4 + R3 实验报告 reward 从约 0.48 升至 0.7–0.8（5 步�
 ## Relax 支持与剩余工作
 
 - 已补 `metadata.prompt_token_ids`：eager / streaming 长度检查和 SGLang 请求保留原生 ID，actor `Sample.tokens` 与 rollout 一致；普通文本路径保持原有行为。
-- Megatron 注册 `qwen4_moe` / `qwen4_moe_text` / `qwen4_moe_vision` 配置，保留原生名称及嵌套尺寸；Bridge 复用既有文本 / VL 权重映射，支持官方 architecture 名称。SGLang 在内存中映射到现有 Qwen4-Exp 执行器，保留来源标记，不改源文件。
+- Megatron 复用 `relax.models.qwen4.bridge` 对官方 `Qwen4MoeForConditionalGeneration` 的注册，保留原生 VL 配置和嵌套尺寸；本 recipe 使用发布版 VL checkpoint 的文本 RL 路径，不额外注册独立的 text-only Megatron checkpoint。SGLang 在内存中映射到现有 Qwen4-Exp 执行器，保留来源标记，不改源文件。
 - FLOPs 注册两个原生模型名称，复用按实际尺寸读取 GDN / QSA / MoE / HC / PLE 的公式。BF16 / FP8 导出与 FP8 导入精度保护均识别新名称；这不表示本 recipe 启用了 FP8，也不表示 FLOPs 估算可替代 profiler 或支持 LoRA 的所有冻结策略。
 - SGLang 的 Qwen4 tokenizer / processor 保留原生 token IDs，避免显示文本往返编码丢失信息。多模态 processor 路径的代码接入不等于多模态 RL 已完成实机验收。
 - Miles 的 FP4 KV 要同时接入训练侧 STE 往返量化与 rollout 侧对应实现，并验证 qk-norm / RoPE 后的位置、scale、rounding、重算和梯度。只开启单侧或只改 `kv_cache_dtype` 都不等价。当前镜像没有被证明具备这套联合实现。
 - 冻结 PLE 不等于免同步。现有共卡 Bridge 会在 PP ranks 上临时物化约 19.1 GiB 的 TP 本地表，再逐分片导出；先测发布峰值。跳过后续冻结表同步需要额外覆盖首次导入、engine 重建和恢复，不能全局过滤所有 `requires_grad=False` 参数。
 - CPU / streamed PLE、FSDP、MM replay 和多模态 OpenR1MM 不在本次文本 recipe 的实机验收范围。现有 MM replay 的 Qwen4-Exp 校验还固定 H2560，不能直接套到 H2048。新模型名没有据此放开该校验。
 
-本轮修改现有 Megatron / SGLang 依赖补丁，不升级依赖版本，不修改 Controller、Service、Launcher 或参数解析。此前 3 步结果属于兼容配置路径；本 PR 原生接入后的 16 卡训练、数值和权重同步仍需用新镜像重新验收。
+本轮复用 main 的 Megatron 模型注册，并修改现有 SGLang 依赖补丁，不升级依赖版本，不修改 Controller、Service、Launcher 或参数解析。此前 3 步结果属于兼容配置路径；本 PR 原生接入后的 16 卡训练、数值和权重同步仍需用新镜像重新验收。

@@ -21,13 +21,22 @@ def main() -> None:
     parser.add_argument("train_args", nargs=argparse.REMAINDER, help="Optional exact training argv after --")
     args = parser.parse_args()
 
+    # Rollout subprocesses do not inherit the training backend's config registry.
+    subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("preflight_sglang.py")), "--model", str(args.model)],
+        check=True,
+        timeout=180,
+    )
+
     from prepare_qwen4_smoke import inspect_checkpoint
 
     checkpoint = inspect_checkpoint(args.model)
+    # Use Relax's native registration shared with the Qwen4 SFT recipe.
     from megatron.bridge import AutoBridge
     from transformers import AutoConfig, AutoTokenizer
 
     from relax.backends.sglang.arguments import validate_router_replay_support
+    from relax.models.qwen4 import bridge as qwen4_bridge  # noqa: F401
     from relax.utils.data.processing_utils import load_processor
 
     validate_router_replay_support()
@@ -47,6 +56,11 @@ def main() -> None:
             training_mode = {"colocate": training.colocate, "fully_async": training.fully_async}
         finally:
             sys.argv = original_argv
+
+        # Exercise the same tokenizer builder as Megatron worker initialization.
+        from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
+
+        build_tokenizer(training)
 
     config = AutoConfig.from_pretrained(args.model, trust_remote_code=True)
     if config.model_type != "qwen4_moe" or config.text_config.num_hidden_layers != 40:

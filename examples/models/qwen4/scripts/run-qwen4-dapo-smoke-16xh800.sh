@@ -58,6 +58,8 @@ export NCCL_P2P_PXN_LEVEL=0
 
 CKPT_ARGS=(
     --hf-checkpoint "${MODEL_DIR}"
+    # The published checkpoint ships the Qwen4 tokenizer as local custom code.
+    --trust-remote-code
     --megatron-to-hf-mode bridge
     --load "${SAVE_DIR}/${EXP_NAME}"
     --save "${SAVE_DIR}/${EXP_NAME}"
