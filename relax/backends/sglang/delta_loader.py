@@ -101,6 +101,9 @@ class DeltaReceiver:
             raise ValueError("DELTA does not match the acknowledged version")
         if type(control.get("verify", False)) is not bool or (control["seed"] and control.get("verify")):
             raise ValueError("Invalid verification request")
+        native_full = control.get("native_full", False)
+        if type(native_full) is not bool or (native_full and (not control["seed"] or control.get("base") is not None)):
+            raise ValueError("Native FULL tracking requires an explicit seed without a base")
         device = next(self.model.parameters()).device
         if device.type == "cuda" and str(torch.cuda.get_device_properties(device).uuid).lower().removeprefix(
             "gpu-"
@@ -110,7 +113,49 @@ class DeltaReceiver:
         if lookup is not None and not lookup.accepts(control.get("lookup_attempt")):
             lookup.invalidate()
         self.active = dict(control=control, next_frame=0, schema={}, verified_schema={})
+        if native_full:
+            self.active.update(native_schema={}, native_failed=False)
         self.document = None
+
+    def record_native_full(self, version, names, shapes, dtypes, success: bool) -> None:
+        """Observe the real native loader result without changing its
+        behavior."""
+        active = self.active
+        if active is None or not active["control"].get("native_full"):
+            return
+        if success is not True or version != active["control"]["version"]:
+            active["native_failed"] = True
+            return
+        if len(names) != len(shapes) or len(names) != len(dtypes):
+            active["native_failed"] = True
+            return
+        for name, shape, dtype in zip(names, shapes, dtypes, strict=True):
+            if name in active["native_schema"]:
+                active["native_failed"] = True
+            active["native_schema"][name] = (tuple(shape), str(dtype).removeprefix("torch."))
+
+    def _native_full_schema(self) -> dict:
+        active, document = self.active, self.document
+        metadata = document.get("metadata") if document is not None else None
+        if (
+            active["native_failed"]
+            or not active["native_schema"]
+            or active["next_frame"]
+            or not isinstance(metadata, dict)
+            or metadata.get("version") != active["control"]["version"]
+            or not isinstance(metadata.get("schema"), dict)
+            or not isinstance(metadata.get("preserve_names"), list)
+        ):
+            raise ValueError("Native FULL lacks complete successful worker installation")
+        sent = {name: (tuple(shape), dtype) for name, (shape, dtype) in metadata["schema"].items()}
+        preserve = metadata["preserve_names"]
+        if (
+            active["native_schema"] != sent
+            or len(set(preserve)) != len(preserve)
+            or any(name not in self.schema or name in sent for name in preserve)
+        ):
+            raise ValueError("Native FULL installed directory or preserved baseline differs")
+        return dict(sorted({**sent, **{name: self.schema[name] for name in preserve}}.items()))
 
     def accept_document(self, control: dict) -> None:
         if self.active is None or control.get("kind") != "frame":
@@ -160,6 +205,8 @@ class DeltaReceiver:
 
     def consume(self, control: dict, raw: torch.Tensor, status: torch.Tensor) -> None:
         active = self.active
+        if active is not None and active["control"].get("native_full"):
+            raise ValueError("Native FULL tracking cannot install delta payloads")
         if (
             active is None
             or control.get("version") != active["control"]["version"]
@@ -263,20 +310,26 @@ class DeltaReceiver:
 
     def finalize(self, control: dict, status: torch.Tensor) -> None:
         active = self.active
+        native_full = active is not None and active["control"].get("native_full")
         if (
             active is None
-            or self.document is not None
+            or (self.document is not None and not native_full)
             or control.get("version") != active["control"]["version"]
             or control.get("frames") != active["next_frame"]
         ):
             raise ValueError("Incomplete version at SGLang final acknowledgement")
-        schema = active["schema"] if active["control"]["seed"] else self.schema
+        schema = (
+            self._native_full_schema()
+            if native_full
+            else (active["schema"] if active["control"]["seed"] else self.schema)
+        )
         count = control.get("full_required_count", 0)
         verify_capacity = control.get("verify_ack_bytes", 0)
         verify = active["control"].get("verify", False)
         if (
             not schema
             or type(count) is not int
+            or (native_full and count != len(schema))
             or verify_capacity != (VERIFY_ACK_BYTES if verify else 0)
             or status.numel() != 1 + count + verify_capacity
             or (count and (count != len(schema) or control.get("full_required_schema") != schema_digest(schema)))
@@ -313,6 +366,7 @@ class DeltaReceiver:
             )
         self.schema, self.version = schema, control["version"]
         self.active = None
+        self.document = None
 
     def close_verifier(self) -> None:
         if self.verifier is not None:

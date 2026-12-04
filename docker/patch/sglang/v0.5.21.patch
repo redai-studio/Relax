@@ -12165,7 +12165,7 @@ diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b
              # only the target runner joined the update group; drafts load its receive
              target = self.tp_worker.model_runner.weight_updater
              try:
-@@ -213,6 +236,11 @@
+@@ -213,6 +236,16 @@
                      )
                  self.flush_cache_after_weight_update(recv_req)
                  self.record_weight_version_after_update(recv_req.weight_version)
@@ -12174,6 +12174,11 @@ diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b
 +                    state.installed_weights(recv_req.lookup_attempt, recv_req.names)
 +                else:
 +                    state.invalidate()
++            receiver = getattr(self.tp_worker.model_runner.model, "_relax_delta_receiver", None)
++            if receiver is not None:
++                receiver.record_native_full(
++                    recv_req.weight_version, recv_req.names, recv_req.shapes, recv_req.dtypes, success
++                )
              return UpdateWeightsFromDistributedReqOutput(
                  success=success, message=message
              )

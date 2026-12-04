@@ -2053,7 +2053,17 @@ class SGLangEngine(RayActor):
         """Operate only this engine's per-GPU data owners; no pause/resume."""
         from .weight_sync_proxy import WeightSyncProxy
 
-        if action not in ("prepare", "join", "receive", "ready", "begin", "consume", "finalize", "close"):
+        if action not in (
+            "prepare",
+            "join",
+            "receive",
+            "ready",
+            "begin",
+            "consume",
+            "adopt_schema",
+            "finalize",
+            "close",
+        ):
             raise ValueError("Unknown delta data operation")
         proxy = getattr(self, "_weight_sync_proxy", None)
         if action not in ("close", "prepare") and (proxy is None or not proxy.identities):

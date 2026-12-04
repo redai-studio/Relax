@@ -480,6 +480,7 @@ class DeviceDirectBackend(CommBackend):
         if (
             delta is not None
             and not delta.config.full_only
+            and not delta.config.auto_select
             and self.args.fully_async
             and not self.args.hybrid
             and not self._lora_enabled
@@ -770,7 +771,10 @@ class DeviceDirectBackend(CommBackend):
             new_sig = self._rollout_topology_signature_of(self.rollout_topology)
             if (
                 not require_retirement
-                and (self._model_update_groups is not None or getattr(self, "delta_exporter", None) is not None)
+                and (
+                    self._model_update_groups is not None
+                    or (self.delta_exporter is not None and not self.delta_exporter.config.auto_select)
+                )
                 and new_sig == self._rollout_topology_signature
                 and self.rollout_engines
                 and not self._healthcheck_rollout_engines()
@@ -795,7 +799,7 @@ class DeviceDirectBackend(CommBackend):
                 self._create_rollout_engines(self.rollout_topology)
                 self._update_rollout_engines()
 
-            if self.delta_exporter is not None:
+            if self.delta_exporter is not None and not self.delta_exporter.config.auto_select:
                 # Keep the existing DCS topology/health owners. The engine's
                 # per-GPU proxy owns the NCCL receive group for delta payloads.
                 self._rollout_topology_signature = self._rollout_topology_signature_of(self.rollout_topology)
@@ -1133,6 +1137,43 @@ class DeviceDirectBackend(CommBackend):
                 members.append((identity, r["epoch"], r["seed"], r["resumed"]))
         return members or None
 
+    def _auto_sync_route(self) -> tuple[str, str]:
+        group = get_gloo_group()
+        state = [getattr(self, "_auto_sync_state", None)]
+        if dist.get_rank(group) == 0 and state[0] is None:
+            state[0] = dict(phase="seed", full_seconds=None, delta_seconds=None, choice=None)
+        dist.broadcast_object_list(state, src=dist.get_process_group_ranks(group)[0], group=group)
+        self._auto_sync_state = state[0]
+        phase = state[0]["phase"]
+        route = state[0]["choice"] if phase == "selected" else ("delta" if phase == "probe_delta" else "full")
+        return phase, route
+
+    def record_auto_sync(self, elapsed: float) -> None:
+        """Record rank zero's complete, committed Actor API boundary once."""
+        delivery = getattr(self, "_auto_sync_delivery", None)
+        self._auto_sync_delivery = None
+        if delivery is None or dist.get_rank(get_gloo_group()) != 0:
+            return
+        version, phase, route = delivery
+        if self.delta_exporter.acknowledged_version != version:
+            return
+        state = self._auto_sync_state
+        if phase == "seed" or (phase == "probe_delta" and route == "full"):
+            state.update(phase="probe_full", full_seconds=None, delta_seconds=None)
+        elif phase == "probe_full":
+            state.update(phase="probe_delta", full_seconds=elapsed)
+        elif phase == "probe_delta":
+            choice = "delta" if elapsed < state["full_seconds"] else "full"
+            state.update(phase="selected", delta_seconds=elapsed, choice=choice)
+        logger.info(
+            "Auto weight sync committed: version=%s route=%s phase=%s actor_seconds=%.9f state=%s",
+            version,
+            route,
+            phase,
+            elapsed,
+            state,
+        )
+
     @torch.no_grad()
     def update_weights_for_rollout(self, rollout_only=False, actor_fwd_only=False) -> None:
         """Update weights used by rollout nodes.
@@ -1147,8 +1188,20 @@ class DeviceDirectBackend(CommBackend):
                 return
             rollout_only = True
         self.weight_version += 1
+        self._auto_sync_delivery = None
+        self._native_delta_schema = None
         delta = getattr(self, "delta_exporter", None) is not None and not actor_fwd_only
         delta_active, delta_engines, delta_counts = self._delta_rollout_recipients() if delta else (False, None, None)
+        auto = delta and self.delta_exporter.config.auto_select
+        auto_active = auto and delta_active
+        auto_native = False
+        if auto:
+            auto_phase, route = self._auto_sync_route()
+            delta = delta_active = auto_active and route == "delta"
+            auto_native = auto_active and route == "full"
+            if not auto_active and dist.get_rank(get_gloo_group()) == 0:
+                if self._auto_sync_state["phase"] != "selected":
+                    self._auto_sync_state.update(phase="seed", full_seconds=None, delta_seconds=None)
         managed = self.managed_lora_publication_enabled
         if managed and self._lora_sync.base_sync_done and rollout_only and not actor_fwd_only:
             self._publish_managed_lora()
@@ -1222,7 +1275,7 @@ class DeviceDirectBackend(CommBackend):
         if not actor_fwd_only:
             self._previous_lookup = None
         lookup, selected = self._frozen_lookups(previous) if tracking else (None, None)
-        if managed or delta_active or lookup is not None:
+        if managed or delta_active or auto_active or lookup is not None:
             from relax.engine.lora_versions.training import run_on_training_rank_zero
 
         self._lookup_publication = None
@@ -1242,9 +1295,14 @@ class DeviceDirectBackend(CommBackend):
                 return self._lookup_members(dict(zip(self.rollout_engines, results, strict=True)), lookup["targets"])
             return None
 
+        paused = session_started = False
+
         def pause_for_apply() -> None:
+            nonlocal paused, session_started
+            if paused:
+                return
             members = None
-            if managed or delta_active or lookup is not None:
+            if managed or delta_active or auto_active or lookup is not None:
                 phase = "DCS delta pause/flush" if delta_active else "DCS frozen lookup pause/flush"
                 if managed:
                     phase = "initial LoRA base pause"
@@ -1260,7 +1318,7 @@ class DeviceDirectBackend(CommBackend):
                     native_mesh = getattr(self, "_native_lookup_mesh", None)
                     if delta_active and previous and previous["members"]:
                         lookup["restarted"] = self._restarted_lookup_engines(previous["members"], members)
-                    if not delta_active:
+                    if not delta_active or auto:
                         if native_mesh is not None and native_mesh != identities:
                             error = None
                             try:
@@ -1292,13 +1350,15 @@ class DeviceDirectBackend(CommBackend):
 
                 if _sglang_has_weight_update_session():
                     self._rollout_control_request("/begin_weight_update")
+                    session_started = True
             if reload_quantized_base:
                 self._rollout_control_request(
                     "/post_process_weights",
                     {"restore_weights_before_load": True, "post_process_quantization": False},
                 )
+            paused = True
 
-        def synchronize_delta() -> None:
+        def weights_getter() -> Mapping[str, torch.Tensor]:
             getter = (lambda: selected) if selected is not None else self._weights_getter
             if getter is None:
                 getter = lambda: dict(
@@ -1309,11 +1369,14 @@ class DeviceDirectBackend(CommBackend):
                         include_persistent_buffers=self._use_bridge,
                     )
                 )
+            return getter()
+
+        def synchronize_delta() -> None:
             synchronize = (
                 self.delta_exporter.synchronize if lookup is None else self.delta_exporter.synchronize_lookups
             )
-            synchronize(
-                getter,
+            result = synchronize(
+                weights_getter,
                 engines=delta_engines,
                 gpu_counts=delta_counts,
                 version=str(self.weight_version),
@@ -1322,13 +1385,40 @@ class DeviceDirectBackend(CommBackend):
                 before_first_apply=pause_for_apply if delta_overlap else None,
                 **({"lookup": lookup} if lookup is not None else {}),
             )
+            if auto_active:
+                if result["full"]:
+                    raise RuntimeError("Auto Delta calibration requires a real Delta publication")
+                self._auto_sync_delivery = (str(self.weight_version), auto_phase, "delta")
 
-        if delta_overlap:
+        if auto_active and delta_active:
+            from relax.backends.megatron.weight_update.delta_export import NativeFullRequired
+
+            if not delta_overlap:
+                pause_for_apply()
+            try:
+                synchronize_delta()
+            except NativeFullRequired as exc:
+                logger.info("Auto returns to native FULL: %s", exc)
+                delta = delta_active = delta_overlap = False
+                auto_native = True
+                pause_for_apply()
+        elif delta_overlap:
             # Finish the HF iterator before running the separate raw DCS
             # iterator so they cannot interleave Bridge process-group scopes.
             synchronize_delta()
         elif pause_rollout:
             pause_for_apply()
+
+        if auto_native:
+            self._native_delta_schema = {}
+            native_reseed = self.delta_exporter.prepare_native(
+                weights_getter,
+                engines=delta_engines,
+                gpu_counts=delta_counts,
+                version=str(self.weight_version),
+                group=get_gloo_group(),
+                lookup=lookup,
+            )
 
         if not (delta and rollout_only):
             buffer_size = 0
@@ -1381,8 +1471,20 @@ class DeviceDirectBackend(CommBackend):
             else:
                 self._run_expert_pass(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only or delta, pbar=pbar)
             dist.barrier(group=get_gloo_group())
-        if delta_active and not delta_overlap:
+        if delta_active and not delta_overlap and not auto_active:
             synchronize_delta()
+        if auto_native:
+            result = self.delta_exporter.complete_native(
+                self._native_delta_schema,
+                version=str(self.weight_version),
+                group=get_gloo_group(),
+                preserve_names=lookup["names"] if lookup is not None and lookup["skip"] else (),
+            )
+            self._native_delta_schema = None
+            phase = "seed" if native_reseed and auto_phase != "selected" else auto_phase
+            self._auto_sync_delivery = (str(self.weight_version), phase, "full")
+            if dist.get_rank(get_gloo_group()) == 0:
+                logger.info("Auto native FULL baseline delivered: version=%s receipts=%s", self.weight_version, result)
         if not rollout_only:
             self._finish_actor_fwd_ref_sync()
 
@@ -1438,7 +1540,7 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
-            if delta_active:
+            if session_started:
                 from relax.backends.sglang.sglang_engine import _sglang_has_weight_update_session
 
                 if _sglang_has_weight_update_session():
@@ -1463,7 +1565,7 @@ class DeviceDirectBackend(CommBackend):
         # fragmented, which can cause OOM when the optimizer later tries
         # to allocate contiguous Adam state buffers.
         device_module.empty_cache()
-        if delta_active:
+        if delta_active or auto_native:
             self.delta_exporter.finish_delivery()
         if lookup is not None and lookup["publication"] is not None:
             self._previous_lookup = lookup
@@ -1863,6 +1965,12 @@ class DeviceDirectBackend(CommBackend):
             for handle in handles:
                 handle.wait()
             ray.get(futures)  # Ensure remote update completes
+            schema = getattr(self, "_native_delta_schema", None)
+            if schema is not None:
+                for name, tensor in converted_named_tensors:
+                    if name in schema:
+                        raise ValueError(f"Duplicate native FULL slot: {name}")
+                    schema[name] = (tuple(tensor.shape), tensor.dtype)
             completed = True
         finally:
             try:

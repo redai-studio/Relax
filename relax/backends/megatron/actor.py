@@ -376,8 +376,13 @@ def _confirm_delta_after_publication(method):
         backend = getattr(getattr(actor, "checkpoint_engine_client", None), "backend", None)
         updater = backend if backend is not None else getattr(actor, "weight_updater", None)
         delta = getattr(updater, "delta_exporter", None)
+        started = time.perf_counter()
         with delta.publication(get_gloo_group()) if delta is not None else nullcontext():
-            return method(actor, *args, **kwargs)
+            result = method(actor, *args, **kwargs)
+        elapsed = time.perf_counter() - started
+        if delta is not None and delta.config.auto_select:
+            updater.record_auto_sync(elapsed)
+        return result
 
     return wrapped
 

@@ -10,7 +10,7 @@ layouts.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy
@@ -136,6 +136,10 @@ class FrozenLookupReseed(RuntimeError):
     frame was installed."""
 
 
+class NativeFullRequired(RuntimeError):
+    """Auto must return to the original DCS FULL before sending weight data."""
+
+
 class ShardDeltaExporter:
     """Keep one pending local snapshot until every recipient acknowledges
     publication."""
@@ -223,6 +227,8 @@ class ShardDeltaExporter:
             return self.synchronize(weights_getter, lookup=lookup, before_first_apply=before_first_apply, **options)
         except FrozenLookupReseed:
             # The old transfer and its uncommitted bank have been retired on every rank.
+            if self.config.auto_select:
+                raise NativeFullRequired("Frozen lookup residency requires native FULL") from None
             lookup["attempt"] += ".seed"
             if lookup["publication"] is not None:
                 lookup["publication"].update(
@@ -383,6 +389,8 @@ class ShardDeltaExporter:
             reason = status[0]
             verify = reason == "delta_verify"
             seed = reason not in ("delta", "delta_verify")
+            if seed and self.config.auto_select:
+                raise NativeFullRequired(reason)
             applying = before_first_apply is None
             overlap = bool(self.config.receive_overlap and not seed and not force_full and not applying)
             constraints = set()
@@ -661,6 +669,9 @@ class ShardDeltaExporter:
             if rank == 0:
                 logger.info("Delta weight data delivery complete (pending lifecycle commit): %s", status[0])
             return status[0]
+        except NativeFullRequired:
+            self.abort()
+            raise
         except FrozenLookupReseed:
             # No scheduler begin or install has happened. Retire only fenced, unexported proxy slabs.
             error = None
@@ -707,6 +718,117 @@ class ShardDeltaExporter:
         if self._pending is not None:
             raise RuntimeError("Cannot invalidate an in-flight delta export")
         self._force_full = True
+
+    @property
+    def acknowledged_version(self) -> str | None:
+        return self._version
+
+    @contextmanager
+    def _native_phase(self, group: dist.ProcessGroup) -> Iterator[None]:
+        error = None
+        try:
+            yield
+        except Exception as exc:
+            error = exc
+        errors = [None] * dist.get_world_size(group)
+        dist.all_gather_object(errors, str(error) if error is not None else None, group=group)
+        if any(errors):
+            self.failed = True
+            self.abort()
+            raise RuntimeError(f"Native FULL delta baseline failed across source ranks: {errors}") from error
+
+    def prepare_native(
+        self,
+        weights_getter: Callable[[], Mapping[str, torch.Tensor]],
+        *,
+        engines: list | None,
+        gpu_counts: list[int] | None,
+        version: str,
+        group: dist.ProcessGroup,
+        lookup: dict | None = None,
+    ) -> bool:
+        """Capture raw shards and begin receiver coverage before native DCS
+        sends."""
+        from relax.distributed.weight_sync.transport import DeltaTransfer
+
+        if self.failed:
+            raise RuntimeError("A failed delta transport requires recipient retirement before reuse")
+        with self._native_phase(group):
+            shards = weights_getter()
+            host_sources = getattr(self.sharded.iterator, "host_ple_sources", {})
+            frozen = self.sharded.iterator.frozen_ple_inputs(shards) if host_sources else {}
+        states = [None] * dist.get_world_size(group)
+        dist.all_gather_object(states, frozen is not None, group=group)
+        if not all(states):
+            frozen = {}
+        self.sharded.frozen_rows = set(host_sources.values()) if all(states) else set()
+        live = self.config.sender_pipeline and self._can_read_live(
+            {name: value for name, value in shards.items() if name not in frozen}
+        )
+        dist.all_gather_object(states, live, group=group)
+        reconnected = [False]
+        with self._native_phase(group):
+            self.begin(shards, live_locked=all(states), frozen=frozen)
+            if dist.get_rank(group) == 0:
+                if self.transfer is None:
+                    from relax.utils.device import make_current_torch_device
+
+                    self.transfer = DeltaTransfer(self.config, make_current_torch_device())
+                restart = {"restarted": lookup["restarted"]} if lookup and lookup.get("restarted") else {}
+                reconnected[0] = self.transfer.connect(engines, gpu_counts, **restart)
+                self.transfer.begin(
+                    version=version,
+                    base=None,
+                    seed=True,
+                    native_full=True,
+                    **({"lookup_attempt": lookup["attempt"]} if lookup and lookup["publication"] else {}),
+                )
+        dist.broadcast_object_list(reconnected, src=dist.get_process_group_ranks(group)[0], group=group)
+        dist.all_gather_object(states, self._force_full or self._pending_frozen != self._ack_frozen, group=group)
+        return reconnected[0] or any(states)
+
+    def complete_native(
+        self,
+        local_schema: dict,
+        *,
+        version: str,
+        group: dist.ProcessGroup,
+        preserve_names: Sequence[str] = (),
+    ) -> dict:
+        """Adopt actual native bucket metadata without another conversion or
+        weight send."""
+        directories = [None] * dist.get_world_size(group)
+        dist.all_gather_object(directories, local_schema, group=group)
+        with self._native_phase(group):
+            sent = {}
+            for directory in directories:
+                if sent.keys() & directory.keys():
+                    raise ValueError("Native FULL has duplicate PP source slots")
+                sent.update(directory)
+            preserved = set(preserve_names)
+            if preserved - self.sharded.schema.keys() or preserved & sent.keys():
+                raise ValueError("Native FULL may preserve only omitted acknowledged frozen slots")
+            schema = dict(sorted({**{n: self.sharded.schema[n] for n in preserved}, **sent}.items()))
+            if not schema:
+                raise ValueError("Native FULL did not publish any weight slots")
+            self.sharded.adopt_schema(schema)
+            if self._backup is not None:
+                self._finish_live_reads()
+        self.sharded.prepare(group)
+        replies = [None]
+        with self._native_phase(group):
+            if dist.get_rank(group) == 0:
+                wire = lambda directory: {
+                    name: (shape, str(dtype).removeprefix("torch.")) for name, (shape, dtype) in directory.items()
+                }
+                replies[0] = self.transfer.adopt_native(wire(schema), wire(sent), sorted(preserved))
+        dist.broadcast_object_list(replies, src=dist.get_process_group_ranks(group)[0], group=group)
+        self.full_names.clear()
+        self._pending_version = version
+        self._pending_delta = False
+        self._seed_after_commit = any(row["force_full_seed"] for row in replies[0]["receivers"])
+        self._exported = True
+        return replies[0]
 
     def disconnect(self, *, group: dist.ProcessGroup) -> None:
         """Join the original trainer sleep boundary after a completed

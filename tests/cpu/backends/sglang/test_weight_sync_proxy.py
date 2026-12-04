@@ -580,6 +580,127 @@ def test_inline_roundtrip_uses_existing_loader_ipc_status_and_version(monkeypatc
                 assert all(torch.equal(p.view(torch.int16), words.reshape(2, 2).T) for p in model.parameters())
 
 
+@pytest.mark.parametrize("failure", [None, "worker_failed", "missing_worker", "wrong_version"])
+def test_native_full_adoption_uses_actual_worker_results_without_resending_weights(
+    monkeypatch, native_serializer, failure
+):
+    import json
+
+    import ray
+
+    from relax.backends.sglang import delta_loader
+    from relax.backends.sglang import weight_sync_proxy as wire
+    from relax.distributed.weight_sync.config import DeltaSyncConfig
+    from relax.distributed.weight_sync.transport import DeltaTransfer
+
+    class Matrix(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16), requires_grad=False)
+            self.frozen = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16), requires_grad=False)
+            self.loads = 0
+
+        def load_weights(self, items):
+            self.loads += 1
+            for name, value in items:
+                getattr(self, name).copy_(value)
+
+    models = [Matrix(), Matrix()]
+    proxy = WeightSyncProxy(None)
+    proxy.tp_size = 2
+    proxy.children = [None] * 2
+    proxy.identities = [dict(uuid=f"cpu-{rank}") for rank in range(2)]
+    statuses, controls, delivered_bytes = [], [], []
+
+    def request(endpoint, body, *, deadline):
+        if endpoint == "update_weight_version":
+            assert all(model._relax_delta_receiver.version == body["new_version"] for model in models)
+            return
+        for model, serialized in zip(models, body["serialized_named_tensors"], strict=True):
+            items = native_serializer.deserialize(serialized)
+            controls.append(json.loads(items[0][0])["op"])
+            delivered_bytes.append(items[0][1].numel())
+            delta_loader.load_delta_weights(model, items)
+
+    def commands(cmds, *, deadline):
+        if cmds[0]["op"] == "export":
+            statuses[:] = [torch.full((cmd["count"],), 255, dtype=torch.uint8) for cmd in cmds]
+            return [
+                dict(serialized=wire._serialize(cmd["control"], torch.empty(0, dtype=torch.uint8), status))
+                for cmd, status in zip(cmds, statuses, strict=True)
+            ]
+        if cmds[0]["op"] == "status":
+            return [dict(full_required=status.tolist()) for status in statuses]
+        if cmds[0]["op"] == "receive":
+            assert all(cmd["batch"]["bytes"] == 0 for cmd in cmds)
+        return [dict(success=True)] * len(cmds)
+
+    monkeypatch.setattr(proxy, "_request", request)
+    monkeypatch.setattr(proxy, "_commands", commands)
+    monkeypatch.setattr(ray, "get", lambda value, **kwargs: value)
+    engine = SimpleNamespace(
+        delta_weight_sync=SimpleNamespace(remote=lambda action, **kw: getattr(proxy, action)(**kw))
+    )
+    transfer = DeltaTransfer(DeltaSyncConfig(stream="native", staging_budget_bytes=1024), "cpu")
+    transfer.engines = (engine,)
+    complete = {name: ((2,), "bfloat16") for name in ("weight", "frozen")}
+    for version in ("0", "1"):
+        transfer.begin(version=version, base=None, seed=True, native_full=True)
+        sent = complete if version == "0" else {"weight": complete["weight"]}
+        for rank, model in enumerate(models):
+            values = [(name, torch.full((2,), int(version) + 1, dtype=torch.bfloat16)) for name in sent]
+            model.load_weights(values)  # The existing native model-loader boundary.
+            receiver = model._relax_delta_receiver
+            if version == "1" and rank == 1 and failure == "missing_worker":
+                continue
+            receiver.record_native_full(
+                "stale" if version == "1" and rank == 1 and failure == "wrong_version" else version,
+                list(sent),
+                [(2,)] * len(sent),
+                ["bfloat16"] * len(sent),
+                not (version == "1" and rank == 1 and failure == "worker_failed"),
+            )
+        if version == "1" and failure is not None:
+            with pytest.raises(ValueError, match="successful worker installation"):
+                transfer.adopt_native(complete, sent, ["frozen"])
+            assert models[1]._relax_delta_receiver.version == "0"
+            assert models[1]._relax_delta_receiver.failed
+        else:
+            assert transfer.adopt_native(complete, sent, [] if version == "0" else ["frozen"])["frames"] == 0
+            assert all(model._relax_delta_receiver.version == version for model in models)
+    assert all(model.loads == 2 for model in models)
+    assert not any(delivered_bytes) and "consume" not in controls
+    for model in models:
+        assert torch.equal(model.weight, torch.full((2,), 2, dtype=torch.bfloat16))
+        assert torch.equal(model.frozen, torch.ones(2, dtype=torch.bfloat16))
+    if failure is None:
+        from relax.distributed.weight_sync.codec import encode
+
+        metadata, raw = encode(
+            [
+                (
+                    "weight",
+                    (2,),
+                    torch.bfloat16,
+                    torch.tensor([1], dtype=torch.int32),
+                    torch.tensor([3], dtype=torch.bfloat16),
+                )
+            ],
+            max_bytes=1024,
+        )
+        for model in models:
+            receiver = model._relax_delta_receiver
+            receiver.begin(
+                dict(seed=False, version="2", base="1", receiver_gpu_budget_bytes=4096, staging_budget_bytes=1024)
+            )
+            receiver.consume(
+                dict(version="2", frame=0, metadata=metadata), raw, torch.full((1,), 255, dtype=torch.uint8)
+            )
+            receiver.finalize(dict(version="2", frames=1), torch.full((1,), 255, dtype=torch.uint8))
+            assert torch.equal(model.weight, torch.tensor([2, 3], dtype=torch.bfloat16))
+            assert torch.equal(model.frozen, torch.ones(2, dtype=torch.bfloat16))
+
+
 def test_inline_ambiguous_payload_error_does_not_start_legacy_delivery(monkeypatch, native_serializer):
     proxy = WeightSyncProxy(None)
     proxy.children = [None] * 4

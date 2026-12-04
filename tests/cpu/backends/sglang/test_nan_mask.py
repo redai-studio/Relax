@@ -824,6 +824,34 @@ def test_bitmap_capability_requires_new_proxy_finalize_request(begin_request, fi
     assert receiver.version == "1" and receiver.active is None
 
 
+@pytest.mark.parametrize("failure", ["missing_slot", "preserve_unacknowledged", "failed_then_success"])
+def test_native_full_rejects_uninstalled_or_unacknowledged_slots(failure):
+    import hashlib
+
+    model = NativeCopyModel({name: torch.zeros(2, dtype=torch.bfloat16) for name in ("weight", "frozen")})
+    receiver = delta_loader.DeltaReceiver(model)
+    receiver.begin(dict(seed=True, native_full=True, version="1", base=None))
+    names = ["weight"] if failure != "failed_then_success" else ["weight", "frozen"]
+    model.load_weights([(name, torch.ones(2, dtype=torch.bfloat16)) for name in names])
+    if failure == "failed_then_success":
+        receiver.record_native_full("1", names, [(2,)] * len(names), ["bfloat16"] * len(names), False)
+    receiver.record_native_full("1", names, [(2,)] * len(names), ["bfloat16"] * len(names), True)
+    schema = {name: ((2,), "bfloat16") for name in ("weight", "frozen")}
+    sent = {"weight": schema["weight"]} if failure == "preserve_unacknowledged" else schema
+    data = json.dumps(dict(version="1", schema=sent, preserve_names=["frozen"] if sent != schema else []))
+    receiver.accept_document(
+        dict(kind="frame", id=hashlib.sha256(data.encode()).hexdigest(), index=0, count=1, data=data)
+    )
+    status = torch.full((3,), 255, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="Native FULL"):
+        receiver.finalize(
+            dict(version="1", frames=0, full_required_count=2, full_required_schema=codec.schema_digest(schema)),
+            status,
+        )
+    assert receiver.version is None and not receiver.schema
+    assert status.tolist() == [255, 255, 255]
+
+
 def test_bitmap_coalescing_respects_complete_receiver_workspace():
     volume, count = 1 << 21, 5 << 18
     staging, workspace = 24 << 20, 47 << 20

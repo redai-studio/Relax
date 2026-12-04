@@ -182,6 +182,7 @@ class DeltaTransfer:
         defer_apply: bool = False,
         verify: bool = False,
         lookup_attempt: str | None = None,
+        native_full: bool = False,
     ) -> None:
         self._require_drained()
         if self._staged or self._active_raw is not None or self._prepared is not None:
@@ -216,6 +217,8 @@ class DeltaTransfer:
         )
         if lookup_attempt is not None:
             self._control["lookup_attempt"] = lookup_attempt
+        if native_full:
+            self._control["native_full"] = True
         self._final_schema = {} if seed else None
         if self.config.compact_positions:
             self._control["compact_positions"] = True
@@ -587,6 +590,36 @@ class DeltaTransfer:
                     raise RuntimeError(f"Receiver final {field} GPU or rank identity changed")
             result.append(rows)
         return result
+
+    def adopt_native(self, schema: dict, sent_schema: dict, preserve_names: list[str]) -> dict:
+        """Acknowledge native DCS data through the existing per-worker
+        fences."""
+        import ray
+
+        self._require_drained()
+        if not self._applying or not self._control.get("native_full") or self.frame:
+            raise RuntimeError("Native adoption requires an active native FULL without delta frames")
+        replies = ray.get(
+            [
+                engine.delta_weight_sync.remote(
+                    "adopt_schema",
+                    version=self.version,
+                    schema=sent_schema,
+                    preserve_names=preserve_names,
+                    timeout=self.config.sync_timeout_s,
+                )
+                for engine in self.engines
+            ],
+            timeout=self.config.sync_timeout_s,
+        )
+        if (
+            not replies
+            or len(replies) != len(self.engines)
+            or any(not isinstance(reply, dict) or reply.get("success") is not True for reply in replies)
+        ):
+            raise RuntimeError("Incomplete native FULL schema delivery")
+        self._final_schema = dict(sorted(schema.items()))
+        return self.finalize()
 
     def finalize(self) -> dict:
         import ray

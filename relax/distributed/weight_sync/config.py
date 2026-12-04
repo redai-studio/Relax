@@ -62,6 +62,7 @@ class DeltaSyncConfig:
     sync_timeout_s: int = 120
     anchor_interval: int = 0
     full_only: bool = False
+    auto_select: bool = False
     transport: str = "tcp"
     sender_pipeline: bool = False
     receive_overlap: bool = False
@@ -106,6 +107,7 @@ class DeltaSyncConfig:
             raise ValueError("Delta staging_budget_bytes exceeds receiver_gpu_budget_bytes")
         if (
             type(config.full_only) is not bool
+            or type(config.auto_select) is not bool
             or type(config.sender_pipeline) is not bool
             or type(config.receive_overlap) is not bool
             or type(config.coalesce_delta_frames) is not bool
@@ -113,4 +115,6 @@ class DeltaSyncConfig:
             or config.transport not in ("tcp", "nccl", "nccl_socket")
         ):
             raise ValueError("Delta mode flags must be boolean and transport must be tcp, nccl or nccl_socket")
+        if config.auto_select and config.full_only:
+            raise ValueError("auto_select and full_only are mutually exclusive")
         return config
