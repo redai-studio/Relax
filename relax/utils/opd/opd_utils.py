@@ -1032,7 +1032,7 @@ def _get_opd_transfer_schema(args: Namespace) -> list[str]:
 
 
 def consume_opd_train_data(data_fields: list[str], args: Namespace) -> None:
-    if not (args.use_opd and getattr(args, "opd_type", None) == "sglang"):
+    if not (getattr(args, "use_opd", False) and getattr(args, "opd_type", None) == "sglang"):
         return
     for _f in _get_opd_transfer_schema(args):
         if _f not in data_fields:
@@ -1040,7 +1040,7 @@ def consume_opd_train_data(data_fields: list[str], args: Namespace) -> None:
 
 
 def consume_opd_advantage_data(data_fields: list[str], args: Namespace) -> None:
-    if not args.use_opd:
+    if not getattr(args, "use_opd", False):
         return
     for _f in _get_opd_transfer_schema(args):
         if _f not in data_fields:
