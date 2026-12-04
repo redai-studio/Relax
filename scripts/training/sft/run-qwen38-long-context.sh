@@ -348,30 +348,50 @@ import sys
 from pathlib import Path
 
 selective_options = {"--sft-selective-logits": True, "--no-sft-selective-logits": False}
+legacy_env = "RELAX_SFT_SELECTIVE_LOGITS"
 
 
 def selective_logits_override(argv):
     return next((selective_options[arg] for arg in reversed(argv) if arg in selective_options), None)
 
 
-def saved_selective_logits(root, extra_args):
+def normalize_worker_overrides(argv, *, legacy=False):
+    normalized = []
+    last_value = None
+    args = iter(argv)
+    for arg in args:
+        option, equals, value = arg.partition("=")
+        if option != "--train-env-vars":
+            normalized.append(arg)
+            continue
+        worker_env = json.loads(value if equals else next(args))
+        if legacy_env in worker_env and not legacy:
+            raise SystemExit(f"Remove {legacy_env} from --train-env-vars and use a selective logits CLI switch")
+        last_value = worker_env.pop(legacy_env, None)
+        # Keep an empty override: the last --train-env-vars replaces the built-in one.
+        normalized.extend((option, json.dumps(worker_env, sort_keys=True)))
+    return normalized, last_value
+
+
+def saved_selective_logits(root, extra_args, worker_value):
+    effective_path = root / "logs/effective-config.json"
+    effective = json.loads(effective_path.read_text()) if effective_path.is_file() else {}
+    effective_argv = effective.get("argv", [])
+    requested = selective_logits_override(effective_argv)
+    if requested is not None:
+        return requested  # A prior resume may have replaced the legacy runtime record.
     requested = selective_logits_override(extra_args)
     if requested is not None:
         return requested
-    effective_path = root / "logs/effective-config.json"
-    if not effective_path.is_file():
-        return True  # Original recipe default when the effective record is unavailable.
-    effective = json.loads(effective_path.read_text())
-    requested = selective_logits_override(effective["argv"])
-    if requested is not None:
-        return requested  # A prior resume may have replaced the legacy runtime record.
-    name = "RELAX_SFT_SELECTIVE_LOGITS"
-    value = effective["env_vars"].get(name)
-    if value is None:
-        return True
+    if worker_value is None:
+        _, worker_value = normalize_worker_overrides(effective_argv, legacy=True)
+        if worker_value is None:
+            worker_value = effective.get("env_vars", {}).get(legacy_env)
+    if worker_value is None:
+        return None
     from relax.utils.env import EnvProperty
 
-    return EnvProperty(name, bool, False).parse(value)
+    return EnvProperty(legacy_env, bool, False).parse(worker_value)
 
 
 root, resume, dry = Path(sys.argv[1]), sys.argv[2] == "1", sys.argv[3] == "1"
@@ -387,6 +407,7 @@ for arg in extra:
         identity["extra_args"].append(arg)
 requested = selective_logits_override(identity["extra_args"])
 identity["extra_args"] = [arg for arg in identity["extra_args"] if arg not in selective_options]
+identity["extra_args"], _ = normalize_worker_overrides(identity["extra_args"])
 tracker = root / "latest_checkpointed_iteration.txt"
 manifest = root / "recipe-config.json"
 saved = None
@@ -394,8 +415,15 @@ if resume:
     if not tracker.is_file() or not manifest.is_file():
         raise SystemExit("Resume requires the original checkpoint tracker and recipe-config.json")
     saved = json.loads(manifest.read_text())
-    if "sft_selective_logits" not in saved:
-        saved["sft_selective_logits"] = saved_selective_logits(root, saved["extra_args"])
+    migrate = "sft_selective_logits" not in saved
+    saved["extra_args"], worker_value = normalize_worker_overrides(saved["extra_args"], legacy=migrate)
+    if migrate:
+        enabled = saved_selective_logits(root, saved["extra_args"], worker_value)
+        if enabled is None:
+            if requested is None:
+                raise SystemExit("Cannot determine the saved selective logits setting. Confirm the original setting with --sft-selective-logits or --no-sft-selective-logits")
+            enabled = requested
+        saved["sft_selective_logits"] = enabled
         saved["extra_args"] = [arg for arg in saved["extra_args"] if arg not in selective_options]
 elif tracker.exists():
     raise SystemExit("Checkpoint already exists: use RESUME=1 or choose a new EXP_NAME")

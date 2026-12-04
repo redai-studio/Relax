@@ -63,6 +63,10 @@ EXP_NAME=qwen38-512k-save RESUME=1 SAVE_INTERVAL=100 \
 
 A fresh run rejects an existing checkpoint instead of resuming implicitly. Resume requires `RESUME=1`, the original `EXP_NAME`, the checkpoint tracker, and the generated `recipe-config.json`. The entrypoint compares context length, data/model paths, parallel configuration, packing budget, GBS, seed, learning rates, and extra arguments to prevent loading incompatible configurations. Do not edit the record to bypass validation.
 
+The 512K and 1M recipes enable selective logits for new runs. Append `--no-sft-selective-logits` to disable it. A resumed run inherits its recorded setting. If an older checkpoint's records do not establish the setting, append `--sft-selective-logits` or `--no-sft-selective-logits` to match the original run.
+
+If your old command passed `RELAX_SFT_SELECTIVE_LOGITS` through `--train-env-vars`, remove that key from the JSON and keep the other entries. Keep `--train-env-vars '{}'` if the old key was the only entry, to preserve the explicit worker environment override.
+
 Resume automatically adds `--use-checkpoint-opt_param-scheduler`, restoring the saved LR/WD schedule. `NUM_STEPS` controls the stopping point, not a new restored schedule. Model, optimizer, and data position use native checkpoint recovery. Without `SAVE_INTERVAL`, data position is not saved separately; this recipe has no separate data-state directory.
 
 ## Validation scope

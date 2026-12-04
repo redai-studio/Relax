@@ -182,8 +182,18 @@ def test_checkpoint_identity_and_resume_scheduler(tmp_path):
         assert mismatch.returncode != 0 and "differs from the saved" in mismatch.stderr
 
 
-@pytest.mark.parametrize("context,enabled", [("512k", True), ("1m", False)])
-def test_legacy_checkpoint_preserves_selective_logits_across_resumes(tmp_path, context, enabled):
+@pytest.mark.parametrize(
+    "context,enabled,history",
+    [
+        ("512k", True, "runtime"),
+        ("1m", False, "runtime"),
+        ("512k", True, "missing"),
+        ("1m", False, "missing"),
+        ("1m", False, "worker-empty"),
+        ("1m", False, "worker-other-env"),
+    ],
+)
+def test_legacy_checkpoint_preserves_selective_logits_across_resumes(tmp_path, context, enabled, history):
     checkpoint = tmp_path / "save/saved"
     logs = checkpoint / "logs"
     logs.mkdir(parents=True)
@@ -206,17 +216,35 @@ def test_legacy_checkpoint_preserves_selective_logits_across_resumes(tmp_path, c
         pipeline_layout="Et*24|t*24mL",
         extra_args=["--log-interval", "2"],
     )
-    legacy_env = {"RELAX_SFT_SELECTIVE_LOGITS": str(int(enabled))}
+    legacy_key = "RELAX_SFT_SELECTIVE_LOGITS"
+    worker_override = history.startswith("worker")
+    legacy_env = {legacy_key: str(int(enabled or worker_override))}
+    common_args = ("--log-interval", "2")
+    if worker_override:
+        worker_env = {"CUDA_DEVICE_MAX_CONNECTIONS": "2"} if history == "worker-other-env" else {}
+        legacy_identity["extra_args"] += [
+            "--train-env-vars",
+            json.dumps({legacy_key: "1"}),
+            "--train-env-vars=" + json.dumps({**worker_env, legacy_key: "0"}),
+        ]
+        common_args += ("--train-env-vars={}", "--train-env-vars", json.dumps(worker_env))
     manifest.write_text(json.dumps(legacy_identity))
-    effective.write_text(json.dumps(dict(argv=legacy_identity["extra_args"], env_vars=legacy_env)))
+    if history != "missing":
+        effective.write_text(json.dumps(dict(argv=legacy_identity["extra_args"], env_vars=legacy_env)))
     flag, opposite = "--sft-selective-logits", "--no-sft-selective-logits"
     if not enabled:
         flag, opposite = opposite, flag
-    common_args = ("--log-interval", "2")
     resume = dict(CONTEXT_LENGTH=context, RESUME="1", EXP_NAME="saved")
 
-    changed = run_recipe(tmp_path, extra=(*common_args, opposite), **resume)
-    assert changed.returncode != 0 and "differs from the saved" in changed.stderr
+    if history == "missing":
+        unknown = run_recipe(tmp_path, extra=common_args, **resume)
+        assert unknown.returncode != 0 and "Confirm the original setting" in unknown.stderr
+    else:
+        changed = run_recipe(tmp_path, extra=(*common_args, opposite), **resume)
+        assert changed.returncode != 0 and "differs from the saved" in changed.stderr
+    if worker_override:
+        missing_override = run_recipe(tmp_path, extra=("--log-interval", "2", flag), **resume)
+        assert missing_override.returncode != 0 and "differs from the saved" in missing_override.stderr
 
     ray = tmp_path / "bin/ray"
     ray.parent.mkdir()
@@ -232,13 +260,23 @@ def test_legacy_checkpoint_preserves_selective_logits_across_resumes(tmp_path, c
     assert matching.returncode == 0, matching.stderr
     recorded = json.loads(effective.read_text())
     assert [arg for arg in recorded["argv"] if arg in (opposite, flag)] == [opposite, flag]
-    assert "RELAX_SFT_SELECTIVE_LOGITS" not in recorded["env_vars"]
+    assert legacy_key not in recorded["env_vars"]
+    if worker_override:
+        assert json.loads(option(recorded["argv"], "--train-env-vars")) == worker_env
     assert json.loads(manifest.read_text()) == legacy_identity
 
     inherited = run_recipe(tmp_path, extra=common_args, **resume)
     assert inherited.returncode == 0, inherited.stderr
     argv = json.loads(inherited.stdout)["argv"]
     assert [arg for arg in argv if arg in (opposite, flag)] == [flag]
+    changed = run_recipe(tmp_path, extra=(*common_args, opposite), **resume)
+    assert changed.returncode != 0 and "differs from the saved" in changed.stderr
+    if worker_override:
+        retired_override = run_recipe(tmp_path, extra=(*legacy_identity["extra_args"], flag), **resume)
+        assert (
+            retired_override.returncode != 0
+            and f"Remove {legacy_key} from --train-env-vars" in retired_override.stderr
+        )
 
 
 @pytest.mark.parametrize("extra", [("--load", "/other"), ("--load=/other",), ("--save", "/other"), ("--save=/other",)])
