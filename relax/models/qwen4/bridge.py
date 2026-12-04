@@ -9,8 +9,8 @@ from transformers import AutoConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 
-# Older Relax images have the Flash-Next Transformers schema. Keep all three
-# published model types intact, including when serializing the config again.
+# Transformers 5.16 in the training image only registers the experimental schema.
+# Drop these aliases once all supported images register qwen4_moe natively.
 if "qwen4_moe" not in CONFIG_MAPPING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import (
         Qwen4ExpConfig,
@@ -43,7 +43,7 @@ class Qwen4MoeVLBridge(Qwen4ExpVLBridge):
     def provider_bridge(self, hf_pretrained) -> Qwen4ExpVLMoEModelProvider:
         config = hf_pretrained.config
         if "indexed_attention" in config.text_config.layer_types:
-            # Newer Transformers names the checkpoint's sparse layers differently.
+            # Remove this translation once all supported Bridge providers accept indexed_attention.
             config = copy(config)
             config.text_config = copy(config.text_config)
             config.text_config.layer_types = [

@@ -6,7 +6,7 @@ import asyncio
 import json
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterable, Optional
 import torch
 
 from relax.engine.sft.dataset.chat_template import (
+    qwen4_chat_messages,
     render_text_chat_batch,
     render_to_text,
     render_with_loss_mask,
@@ -1174,9 +1175,14 @@ class SFTStreamingDataset:
             return None
         rendered_text = None
         processor_kwargs = None
-        image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
         if has_multimodal_content(sample):
-            if self.training_mode != "cpt" and qwen4_chat_encoder(self.tokenizer) is not None:
+            encoder_cls = qwen4_chat_encoder(self.tokenizer)
+            if self.training_mode != "cpt" and encoder_cls is not None:
+                if any(m.role == "tool" and m.tool_call_id is not None for m in sample.messages):
+                    # Native encoding reorders correlated tool results into call order.
+                    messages = encoder_cls(self.tokenizer).normalize_messages(qwen4_chat_messages(sample))
+                    media = collect_message_multimodal_data(messages)
+                    sample = replace(sample, images=media["image"], videos=media["video"], audios=media["audio"])
                 # The reference processor expands media pads in token space.
                 # Re-tokenizing rendered text promotes literal control strings.
                 processor_kwargs = {
@@ -1212,6 +1218,7 @@ class SFTStreamingDataset:
                         "return_tensors": "pt",
                         "add_special_tokens": False,
                     }
+        image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
         return _RenderedSample(
             idx=idx,
             sample=sample,
