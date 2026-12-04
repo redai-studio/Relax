@@ -109,6 +109,7 @@ PERF_ARGS=(
    --no-rope-fusion
 
    --cross-entropy-loss-fusion
+   --cross-entropy-backend native
    --sft-selective-logits
    --sft-selective-multimodal-logits
    --sft-chunked-logits

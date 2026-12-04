@@ -199,7 +199,6 @@ PARALLEL_ARGS=(
     --colocate
     --no-rope-fusion
     --cross-entropy-backend fused_linear_ce
-    --sft-selective-logits
     --sft-chunked-logits
     --sft-logits-chunk-size 2048
     --recompute-granularity full
@@ -339,7 +338,7 @@ TRAIN_ARGS=(
 
 # Keep data semantics and parallel/optimizer settings consistent on resume.
 # This is a recipe check; checkpoint loading and data-position recovery remain native.
-python3 - "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
+SELECTIVE_LOGITS_ARG=$(python3 - "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
     "${CONTEXT_LENGTH}" "${MODEL_DIR}" "${DATA_DIR}" "${SEQ_LENGTH}" "${CP_SIZE}" \
     "${MAX_TOKENS_PER_GPU}" "${GBS:-32}" "${SEED:-9714}" \
     "${QWEN38_PLE_INPUT_HALO_TRANSPORT}" "${LR:-2e-5}" "${MIN_LR:-2e-6}" \
@@ -347,6 +346,33 @@ python3 - "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
 import json
 import sys
 from pathlib import Path
+
+selective_options = {"--sft-selective-logits": True, "--no-sft-selective-logits": False}
+
+
+def selective_logits_override(argv):
+    return next((selective_options[arg] for arg in reversed(argv) if arg in selective_options), None)
+
+
+def saved_selective_logits(root, extra_args):
+    requested = selective_logits_override(extra_args)
+    if requested is not None:
+        return requested
+    effective_path = root / "logs/effective-config.json"
+    if not effective_path.is_file():
+        return True  # Original recipe default when the effective record is unavailable.
+    effective = json.loads(effective_path.read_text())
+    requested = selective_logits_override(effective["argv"])
+    if requested is not None:
+        return requested  # A prior resume may have replaced the legacy runtime record.
+    name = "RELAX_SFT_SELECTIVE_LOGITS"
+    value = effective["env_vars"].get(name)
+    if value is None:
+        return True
+    from relax.utils.env import EnvProperty
+
+    return EnvProperty(name, bool, False).parse(value)
+
 
 root, resume, dry = Path(sys.argv[1]), sys.argv[2] == "1", sys.argv[3] == "1"
 keys = ("context_length", "model", "data", "seq_length", "cp", "packing_budget", "gbs", "seed",
@@ -359,19 +385,34 @@ for arg in extra:
         next(extra)
     elif not arg.startswith("--ckpt-step=") and arg != "--use-checkpoint-opt_param-scheduler":
         identity["extra_args"].append(arg)
+requested = selective_logits_override(identity["extra_args"])
+identity["extra_args"] = [arg for arg in identity["extra_args"] if arg not in selective_options]
 tracker = root / "latest_checkpointed_iteration.txt"
 manifest = root / "recipe-config.json"
+saved = None
 if resume:
     if not tracker.is_file() or not manifest.is_file():
         raise SystemExit("Resume requires the original checkpoint tracker and recipe-config.json")
-    if json.loads(manifest.read_text()) != identity:
-        raise SystemExit("Resume recipe differs from the saved configuration; keep context length, data and training settings unchanged")
+    saved = json.loads(manifest.read_text())
+    if "sft_selective_logits" not in saved:
+        saved["sft_selective_logits"] = saved_selective_logits(root, saved["extra_args"])
+        saved["extra_args"] = [arg for arg in saved["extra_args"] if arg not in selective_options]
 elif tracker.exists():
     raise SystemExit("Checkpoint already exists: use RESUME=1 or choose a new EXP_NAME")
+enabled = True if saved is None else saved["sft_selective_logits"]
+if requested is not None:
+    enabled = requested
+identity["sft_selective_logits"] = enabled
+if saved is not None and (type(saved["sft_selective_logits"]) is not bool or saved != identity):
+    raise SystemExit("Resume recipe differs from the saved configuration; keep context length, data and training settings unchanged")
 if not dry and not resume:
     root.mkdir(parents=True, exist_ok=True)
     manifest.write_text(json.dumps(identity, indent=2) + "\n")
+if requested is None:
+    print("--sft-selective-logits" if enabled else "--no-sft-selective-logits")
 PYIDENTITY
+)
+if [[ -n "${SELECTIVE_LOGITS_ARG}" ]]; then TRAIN_ARGS+=("${SELECTIVE_LOGITS_ARG}"); fi
 
 # Record the effective argv and worker environment for reproducibility.
 if [[ "${DRY_RUN:-0}" != 1 ]]; then

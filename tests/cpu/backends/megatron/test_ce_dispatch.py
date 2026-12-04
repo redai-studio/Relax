@@ -23,20 +23,22 @@ import torch
 kernel_module = "relax.backends.megatron.kernels.linear_cross_entropy"
 if sys.argv[1] == "True":
     importlib.import_module(kernel_module)
+else:
+    # Model a CuTe installation that lacks the Blackwell-specific helpers.
+    sys.modules["cutlass.utils.blackwell_helpers"] = None
+
 from relax.backends.megatron import fused_linear_ce
 original = fused_linear_ce.linear_cross_entropy
-if sys.argv[1] == "False":
-    assert kernel_module not in sys.modules
-kernel = importlib.import_module(kernel_module)
-assert fused_linear_ce.linear_cross_entropy is original
-
 backport_result, hopper_result = object(), object()
-kernel.linear_cross_entropy = lambda *args, **kwargs: backport_result
 fused_linear_ce._LinearCE.apply = lambda *args: hopper_result
 hidden = SimpleNamespace(is_cuda=True, device=torch.device("cuda:0"), numel=lambda: 1)
-for architecture, expected in ((10, backport_result), (9, hopper_result)):
-    torch.cuda.get_device_capability = lambda *_: (architecture, 0)
-    assert fused_linear_ce.linear_cross_entropy(hidden, hidden, hidden, None) is expected
+torch.cuda.get_device_capability = lambda *_: (9, 0)
+assert original(hidden, hidden, hidden, None) is hopper_result
+
+kernel = importlib.import_module(kernel_module)
+kernel.linear_cross_entropy = lambda *args, **kwargs: backport_result
+torch.cuda.get_device_capability = lambda *_: (10, 0)
+assert fused_linear_ce.linear_cross_entropy(hidden, hidden, hidden, None) is backport_result
 assert fused_linear_ce.linear_cross_entropy is original
 """
     result = subprocess.run(

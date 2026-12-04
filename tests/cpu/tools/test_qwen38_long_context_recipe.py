@@ -182,6 +182,65 @@ def test_checkpoint_identity_and_resume_scheduler(tmp_path):
         assert mismatch.returncode != 0 and "differs from the saved" in mismatch.stderr
 
 
+@pytest.mark.parametrize("context,enabled", [("512k", True), ("1m", False)])
+def test_legacy_checkpoint_preserves_selective_logits_across_resumes(tmp_path, context, enabled):
+    checkpoint = tmp_path / "save/saved"
+    logs = checkpoint / "logs"
+    logs.mkdir(parents=True)
+    (checkpoint / "latest_checkpointed_iteration.txt").write_text("99\n")
+    manifest = checkpoint / "recipe-config.json"
+    effective = logs / "effective-config.json"
+    # Main cc9e465e recorded the recipe identity and the worker environment separately.
+    legacy_identity = dict(
+        context_length=context,
+        model=str(tmp_path / "model"),
+        data=str(tmp_path / "data.jsonl"),
+        seq_length="524288" if context == "512k" else "1048576",
+        cp="8" if context == "512k" else "16",
+        packing_budget="65536" if context == "512k" else "32768",
+        gbs="32",
+        seed="9714",
+        ple_transport="full" if context == "512k" else "adaptive",
+        lr="2e-5",
+        min_lr="2e-6",
+        pipeline_layout="Et*24|t*24mL",
+        extra_args=["--log-interval", "2"],
+    )
+    legacy_env = {"RELAX_SFT_SELECTIVE_LOGITS": str(int(enabled))}
+    manifest.write_text(json.dumps(legacy_identity))
+    effective.write_text(json.dumps(dict(argv=legacy_identity["extra_args"], env_vars=legacy_env)))
+    flag, opposite = "--sft-selective-logits", "--no-sft-selective-logits"
+    if not enabled:
+        flag, opposite = opposite, flag
+    common_args = ("--log-interval", "2")
+    resume = dict(CONTEXT_LENGTH=context, RESUME="1", EXP_NAME="saved")
+
+    changed = run_recipe(tmp_path, extra=(*common_args, opposite), **resume)
+    assert changed.returncode != 0 and "differs from the saved" in changed.stderr
+
+    ray = tmp_path / "bin/ray"
+    ray.parent.mkdir()
+    ray.write_text("#!/bin/sh\nexit 0\n")
+    ray.chmod(0o755)
+    matching = run_recipe(
+        tmp_path,
+        extra=(*common_args, opposite, flag),
+        **resume,
+        DRY_RUN="0",
+        PATH=str(ray.parent) + os.pathsep + os.environ["PATH"],
+    )
+    assert matching.returncode == 0, matching.stderr
+    recorded = json.loads(effective.read_text())
+    assert [arg for arg in recorded["argv"] if arg in (opposite, flag)] == [opposite, flag]
+    assert "RELAX_SFT_SELECTIVE_LOGITS" not in recorded["env_vars"]
+    assert json.loads(manifest.read_text()) == legacy_identity
+
+    inherited = run_recipe(tmp_path, extra=common_args, **resume)
+    assert inherited.returncode == 0, inherited.stderr
+    argv = json.loads(inherited.stdout)["argv"]
+    assert [arg for arg in argv if arg in (opposite, flag)] == [flag]
+
+
 @pytest.mark.parametrize("extra", [("--load", "/other"), ("--load=/other",), ("--save", "/other"), ("--save=/other",)])
 def test_checkpoint_path_override_rejected(tmp_path, extra):
     result = run_recipe(tmp_path, extra=extra)
