@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,42 @@ from relax.utils.types import Sample
 
 
 sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
+
+
+def test_generate_sends_exact_preencoded_ids_and_preserves_them_for_training(monkeypatch):
+    args = SimpleNamespace(
+        ci_test=False,
+        fully_async=False,
+        sglang_router_ip="localhost",
+        sglang_router_port=1,
+        sglang_router_policy="round_robin",
+        prefill_num_servers=None,
+        sglang_speculative_algorithm=None,
+        use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        lora_rank=0,
+        lora_adapter_mode=False,
+    )
+    state = SimpleNamespace(tokenizer=SimpleNamespace(encode=lambda *_args, **_kwargs: [10]), processor=None)
+    sent_ids = []
+
+    async def post(url, payload, **kwargs):
+        sent_ids.append(payload["input_ids"])
+        return {
+            "text": "answer",
+            "meta_info": {"output_token_logprobs": [[-0.1, 11]], "finish_reason": {"type": "stop"}},
+        }
+
+    monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: state)
+    monkeypatch.setattr(sglang_rollout, "post", post)
+    sample = Sample(prompt="readable prompt", metadata={"prompt_token_ids": [20, 21]}, tokens=[10])
+
+    result = asyncio.run(sglang_rollout.generate(args, sample, {"max_new_tokens": 1}))
+
+    assert sent_ids == [[20, 21]]
+    assert result.tokens == result.rollout_tokens == [20, 21, 11]
+    assert result.rollout_log_probs == [-0.1]
+    assert result.metadata["prompt_token_ids"] == [20, 21]
 
 
 @pytest.mark.parametrize(

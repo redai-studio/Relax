@@ -371,11 +371,19 @@ def process_raw_sample(
     Returns:
         Processed Sample object
     """
+    metadata = data.get(metadata_key) or {}
+    preencoded_ids = get_preencoded_text_prompt_ids(Sample(prompt=data.get(prompt_key), metadata=metadata))
+    if preencoded_ids is not None and (
+        apply_chat_template
+        or system_prompt is not None
+        or custom_prompt_func is not None
+        or multimodal_keys is not None
+    ):
+        raise ValueError("preencoded prompts cannot be combined with prompt transforms or multimodal keys")
+
     # Both chat templates and multimodal inputs require conversation format
     as_conversation = apply_chat_template or (multimodal_keys is not None)
     prompt = build_messages(data, prompt_key, system_prompt, as_conversation, multimodal_keys, custom_prompt_func)
-
-    metadata = data.get(metadata_key) or {}
 
     # MOPD: surface top-level ``data_source`` column into metadata so the
     # per-sample teacher router (``_pick_teacher_url``) can look it up via
@@ -416,8 +424,8 @@ def process_raw_sample(
     else:
         output_prompt = prompt
 
-    # Process multimodal inputs
-    if processor:
+    # A multimodal checkpoint may also consume already encoded, text-only rows.
+    if processor and preencoded_ids is None:
         from relax.utils.data.processing_utils import process_vision_info
 
         assert isinstance(prompt, list), (
@@ -458,6 +466,25 @@ def process_raw_sample(
     )
 
 
+def get_preencoded_text_prompt_ids(sample: Sample) -> list[int] | None:
+    """Return exact prompt IDs carried by a preprocessed text rollout row."""
+    token_ids = sample.metadata.get("prompt_token_ids") if isinstance(sample.metadata, dict) else None
+    if token_ids is None:
+        # A nullable Parquet metadata field is absent on unencoded rows.
+        return None
+    if (
+        not isinstance(token_ids, list)
+        or not token_ids
+        or any(type(token_id) is not int or token_id < 0 for token_id in token_ids)
+    ):
+        raise ValueError("metadata.prompt_token_ids must be a non-empty list of non-negative integers")
+    if not isinstance(sample.prompt, str) or any(
+        (sample.multimodal_inputs or {}).get(key) for key in ("images", "videos", "audio")
+    ):
+        raise ValueError("metadata.prompt_token_ids is only supported for text prompts without media")
+    return token_ids
+
+
 def check_sample_length(
     sample: Sample,
     tokenizer: Any,
@@ -477,6 +504,9 @@ def check_sample_length(
     Returns:
         True if sample is valid (not too long), False otherwise
     """
+    token_ids = get_preencoded_text_prompt_ids(sample)
+    if token_ids is not None:
+        return len(token_ids) <= max_length
     try:
         tools = sample.metadata.get("tools") if isinstance(sample.metadata, dict) else None
         # Honor per-sample apply_chat_template_kwargs (same merge as process_raw_sample)
@@ -590,7 +620,22 @@ def filter_long_prompts(
         logger.warning("Skipping max_length check for unsupported prompt type.")
         return samples
 
-    if processor:
+    if any(
+        isinstance(sample.metadata, dict) and sample.metadata.get("prompt_token_ids") is not None for sample in samples
+    ):
+        # The eager text fast path below re-encodes prompts in a batch.
+        filtered_samples = [
+            sample
+            for sample in samples
+            if check_sample_length(
+                sample,
+                tokenizer,
+                processor,
+                max_length,
+                apply_chat_template_kwargs=apply_chat_template_kwargs,
+            )
+        ]
+    elif processor:
         actual_workers = min(multiprocessing.cpu_count(), len(samples), 8) if num_workers <= 0 else num_workers
 
         if actual_workers > 1 and len(samples) > 1:
