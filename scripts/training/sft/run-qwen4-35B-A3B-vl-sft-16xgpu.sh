@@ -13,7 +13,15 @@ source "$ROOT/scripts/models/qwen4-35B-A3B.sh"
 HF_CHECKPOINT=${HF_CHECKPOINT:-${MODEL_DIR:?Set MODEL_DIR or HF_CHECKPOINT}}
 DATA_PATH=${DATA_PATH:-${DATA_DIR:?Set DATA_DIR or DATA_PATH}/train.jsonl}
 if [[ -n "${SAVE_DIR:-}" ]]; then
-    set -- --load "$SAVE_DIR/native" --save "$SAVE_DIR/native" \
+    native_save="$SAVE_DIR/native"
+    overrides=("$@")
+    for ((i = 0; i < ${#overrides[@]}; i++)); do
+        case "${overrides[i]}" in
+            --save) native_save=${overrides[i+1]:?Missing directory after --save} ;;
+            --save=*) native_save=${overrides[i]#--save=} ;;
+        esac
+    done
+    set -- --load "$native_save" --save "$native_save" \
         --save-hf "$SAVE_DIR/hf-{rollout_id}" --save-interval "${NUM_STEPS:-50}" "$@"
 fi
 seq_length=${SEQ_LENGTH:-40960}

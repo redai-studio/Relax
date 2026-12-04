@@ -67,6 +67,9 @@ class Qwen4MoeVLBridge(Qwen4ExpVLBridge):
                 task, converted_weights_dict, adapter_weights, num_moe_experts
             )
 
+        if task.mapping.tp_size > 1 and ".linear_fc1." in f".{task.param_name}.":
+            raise ValueError("Qwen4 grouped expert FC1 LoRA export with EP > 1 requires expert tensor parallel size 1")
+
         # Grouped export packs the same local expert from each EP rank on axis 0.
         # Gather just that expert's adapter and pair each base slice with its owner.
         per_rank = num_moe_experts // ep_size

@@ -47,6 +47,7 @@ from relax.utils.agentic_obs import agentic_obs_enabled
 from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS
 from relax.utils.data.stream_dataloader import MicroBatchListIterator, StreamingTQIterator
 from relax.utils.device import device_module
+from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_bridge_utils import patch_megatron_model
@@ -620,6 +621,11 @@ def setup_model_and_optimizer(
         )
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
+    if getattr(args, "enable_mtp_training", False) and getattr(args, "sft_chunked_logits", False):
+        for chunk in model:
+            head = _find_lm_output_layer(chunk)
+            if getattr(getattr(head, "to_wrap", None), "sequence_parallel", False):
+                raise ValueError("Chunked MTP with sequence parallelism requires an output head without LoRA")
     validate_mtp_only_trainable_params(args, model)
     _configure_chunked_head_grad_sync(args, model)
     for model_chunk in model:
@@ -2496,7 +2502,15 @@ def _hf_export_reference(args: Namespace) -> str:
     return reference
 
 
-def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bool = False) -> None:
+def save_hf_model(
+    args,
+    rollout_id: int,
+    model: Sequence[DDP],
+    *,
+    force_sync: bool = False,
+    native_source: str | None = None,
+    resume_final: bool = False,
+) -> None:
     """Save Megatron model in HuggingFace format.
 
     Args:
@@ -2512,6 +2526,25 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
 
         path = _resolve_save_hf_path(args.save_hf, rollout_id)
 
+        is_export_writer = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+        completion = path / ".relax-export-complete"
+        source = None
+        if native_source and is_export_writer:
+            # Match the exact native checkpoint, even if an output path is reused.
+            root = Path(native_source)
+            iteration = f"iter_{rollout_id:07d}"
+            native_dir = root if root.name == iteration else root / iteration
+            metadata = native_dir / ".metadata"
+            if metadata.is_file():
+                source = f"{native_dir.resolve()}\n{metadata.stat().st_mtime_ns}\n"
+        if resume_final:
+            complete = [bool(source and completion.is_file() and completion.read_text() == source)]
+            if torch.distributed.is_initialized():
+                torch.distributed.broadcast_object_list(complete, src=0, group=get_gloo_group())
+            if complete[0]:
+                return
+        if native_source and is_export_writer:
+            completion.unlink(missing_ok=True)
         if should_log:
             logger.info(f"Saving model in HuggingFace format to {path}")
 
@@ -2590,10 +2623,6 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         # Vision is not supplemented here -- it goes in through the generator above, or
         # not at all. Bridge writes on WORLD rank 0, so reconcile there. FP8 has its own
         # streaming index and is skipped.
-        is_export_writer = (
-            not torch.distributed.is_initialized()
-            or torch.distributed.get_rank(group=torch.distributed.group.WORLD) == 0
-        )
         if (allow_missing_mtp_keys or allow_missing_vision_keys) and is_export_writer and not save_fp8:
             reconcile_hf_export_index(
                 str(path),
@@ -2618,6 +2647,8 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         if should_log:
             logger.info(f"Successfully saved HuggingFace model to {path}")
 
+        if source:
+            completion.write_text(source)
         if is_export_writer:
             _invoke_save_hf_post_hook(args, path, rollout_id, is_lora=is_lora_enabled(args), force_sync=force_sync)
     except Exception as e:
