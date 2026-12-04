@@ -47,7 +47,6 @@ from relax.utils.agentic_obs import agentic_obs_enabled
 from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS
 from relax.utils.data.stream_dataloader import MicroBatchListIterator, StreamingTQIterator
 from relax.utils.device import device_module
-from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_bridge_utils import patch_megatron_model
@@ -621,7 +620,7 @@ def setup_model_and_optimizer(
         )
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
-    if getattr(args, "enable_mtp_training", False) and getattr(args, "sft_chunked_logits", False):
+    if args.enable_mtp_training and args.sft_chunked_logits:
         for chunk in model:
             head = _find_lm_output_layer(chunk)
             if getattr(getattr(head, "to_wrap", None), "sequence_parallel", False):
@@ -2502,6 +2501,39 @@ def _hf_export_reference(args: Namespace) -> str:
     return reference
 
 
+def _prepare_hf_export_marker(
+    args: Namespace, marker: Path, native_source: str, rollout_id: int, resume_final: bool
+) -> tuple[bytes | None, bool]:
+    root = Path(native_source)
+    iteration = f"iter_{rollout_id:07d}"
+    native_dir = root if root.name == iteration else root / iteration
+    try:
+        mtime = (native_dir / ".metadata").stat().st_mtime_ns
+    except FileNotFoundError:
+        signature = None
+    else:
+        fields = {"checkpoint": str(native_dir.resolve()), "mtime_ns": mtime, "dtype": args.save_hf_dtype}
+        if args.save_hf_dtype == "fp8":
+            fields.update(quant_mode=args.save_hf_fp8_quant_mode, block_size=args.save_hf_fp8_block_size)
+        signature = json.dumps(fields, sort_keys=True).encode()
+    if resume_final and signature is not None:
+        try:
+            if marker.read_bytes() == signature:
+                return signature, True
+        except FileNotFoundError:
+            pass
+    marker.unlink(missing_ok=True)
+    return signature, False
+
+
+def _run_hf_marker_io(operation: Callable[[], Any]) -> Any:
+    if not torch.distributed.is_initialized():
+        return operation()
+    from relax.engine.lora_versions.training import run_on_training_rank_zero
+
+    return run_on_training_rank_zero(operation, phase="HF export completion marker")
+
+
 def save_hf_model(
     args,
     rollout_id: int,
@@ -2529,22 +2561,12 @@ def save_hf_model(
         is_export_writer = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
         completion = path / ".relax-export-complete"
         source = None
-        if native_source and is_export_writer:
-            # Match the exact native checkpoint, even if an output path is reused.
-            root = Path(native_source)
-            iteration = f"iter_{rollout_id:07d}"
-            native_dir = root if root.name == iteration else root / iteration
-            metadata = native_dir / ".metadata"
-            if metadata.is_file():
-                source = f"{native_dir.resolve()}\n{metadata.stat().st_mtime_ns}\n"
-        if resume_final:
-            complete = [bool(source and completion.is_file() and completion.read_text() == source)]
-            if torch.distributed.is_initialized():
-                torch.distributed.broadcast_object_list(complete, src=0, group=get_gloo_group())
-            if complete[0]:
+        if native_source:
+            source, complete = _run_hf_marker_io(
+                lambda: _prepare_hf_export_marker(args, completion, native_source, rollout_id, resume_final)
+            )
+            if complete:
                 return
-        if native_source and is_export_writer:
-            completion.unlink(missing_ok=True)
         if should_log:
             logger.info(f"Saving model in HuggingFace format to {path}")
 
@@ -2648,7 +2670,7 @@ def save_hf_model(
             logger.info(f"Successfully saved HuggingFace model to {path}")
 
         if source:
-            completion.write_text(source)
+            _run_hf_marker_io(lambda: completion.write_bytes(source))
         if is_export_writer:
             _invoke_save_hf_post_hook(args, path, rollout_id, is_lora=is_lora_enabled(args), force_sync=force_sync)
     except Exception as e:

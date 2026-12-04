@@ -2986,7 +2986,7 @@ class MegatronTrainRayActor(TrainRayActor):
     def _is_final_qwen4_sft_step(self, rollout_id: int) -> bool:
         return (
             is_sft_mode(self.args)
-            and getattr(self.hf_config, "model_type", None) == "qwen4_moe"
+            and self.hf_config.model_type == "qwen4_moe"
             and rollout_id + 1 == self.args.num_rollout
         )
 
