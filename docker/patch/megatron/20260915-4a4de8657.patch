@@ -10659,6 +10659,48 @@ diff --git a/megatron/core/optimizer/optimizer.py b/megatron/core/optimizer/opti
                  use_decoupled_grad=self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
                  or (
                      # Megatron-FSDP always uses decoupled_grad with FusedAdam.
+diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
+--- a/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
++++ b/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
+@@ -4198,7 +4198,7 @@
+         with torch.cuda.stream(reduce_scatter_stream):
+             with _coalescing_manager(dp_group):
+                 # List of gradient accumulation closure tasks.
+-                # (grad_buffer, reduced_grad)
++                # (grad_buffer, reduced_grad, accumulate)
+                 grad_accum_closure = []
+                 for bucket_id in bucket_group:
+ 
+@@ -4243,7 +4243,7 @@
+                             # Reduction used a temporary communication buffer.
+                             grad_accum_closure.append(
+                                 # Un-sharded buffer data.
+-                                (gbuf.data, unreduced_grad)
++                                (gbuf.data, unreduced_grad, False)
+                             )
+                     else:
+                         # Slice a gradient shard from the communication bucket.
+@@ -4265,15 +4265,16 @@
+                         if gbuf.is_data_distributed or custom_grad_comm_dtype:
+                             grad_accum_closure.append(
+                                 # Target for sharded or un-sharded gradient buffers.
+-                                (gbuf.get_shard_from_local_buffer(), grad_shard)
++                                (gbuf.get_shard_from_local_buffer(), grad_shard, gbuf.is_data_distributed)
+                             )
+ 
+                     # Mark bucket ID as CUDA work-in-progress.
+                     self.bucket_status[bucket_id] = BucketStatus.COMMUNICATING
+ 
+-            for local_grad, reduced_grad in grad_accum_closure:
+-                if ddp_config.data_parallel_sharding_strategy in ["no_shard", "optim"]:
+-                    # Copy the reduced gradient into the main gradient buffer.
++            for local_grad, reduced_grad, accumulate in grad_accum_closure:
++                if not accumulate:
++                    # Unsharded buckets already hold the accumulated gradients.
++                    # Install the temporary communication result without adding twice.
+                     local_grad.copy_(reduced_grad)
+                 else:
+                     # Accumulate the reduced gradient into the local gradient buffer.
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py
