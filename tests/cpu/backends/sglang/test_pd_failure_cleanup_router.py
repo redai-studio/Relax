@@ -33,6 +33,7 @@ class Fault:
         self.register.set()
         self.registered = threading.Event()
         self.abort_received = threading.Event()
+        self.repeat_abort_received = threading.Event()
         self.terminal = threading.Event()
         self.allow_terminal = threading.Event()
         self.allow_terminal.set()
@@ -56,6 +57,8 @@ class Fault:
         if handler.path == "/abort_request":
             with self.lock:
                 self.aborts.append(request)
+                if len(self.aborts) >= 2:
+                    self.repeat_abort_received.set()
                 if rid in self.active:
                     self.release.set()
             self.abort_received.set()
@@ -81,7 +84,7 @@ class Fault:
             self.disconnect_socket(handler)
             return
         if self.broken_body:
-            handler.send_response(200)
+            handler.send_response(self.status or 200)
             handler.send_header("Content-Length", "1000")
             handler.end_headers()
             handler.wfile.write(b"{")
@@ -207,7 +210,7 @@ def test_pd_abort_ack_does_not_release_original_response(router, origin_status):
     client, outcome = background_request(router)
     try:
         assert peer.abort_received.wait(timeout=3)
-        time.sleep(0.3)
+        assert peer.repeat_abort_received.wait(timeout=3), "Router did not process the first abort ACK"
         assert client.is_alive() and not peer.terminal.is_set()
         peer.allow_terminal.set()
         code, body, _ = join_request(client, outcome)
@@ -228,7 +231,11 @@ def test_pd_terminal_response_joins_pending_abort_control(router):
     client, outcome = background_request(router)
     try:
         assert peer.terminal.wait(timeout=3)
-        time.sleep(0.2)
+        deadline = time.monotonic() + 3
+        marker = "PD sibling terminal response observed; joining abort control"
+        while marker not in p.router_log_path.read_text():
+            assert time.monotonic() < deadline, p.router_log_path.read_text()
+            time.sleep(0.01)
         assert client.is_alive(), "a late abort could cancel the next use of this RID"
         peer.allow_ack.set()
         code, body, _ = join_request(client, outcome)
@@ -360,3 +367,58 @@ def test_pd_early_decode_stream_keeps_bytes_and_prefill_metadata(router):
         assert_single_pair((p, d))
     finally:
         p.response_gate.set()
+
+
+def assert_uncertain_session_stays_owned(router):
+    if not router[1][0].session_policy:
+        return
+    deadline = time.monotonic() + 3
+    while True:
+        with urlopen(router[0] + "/session_routes", timeout=3) as response:
+            state = json.load(response)
+        if state["active_requests"] == 0:
+            break
+        assert time.monotonic() < deadline, state
+        time.sleep(0.01)
+    assert state["cleanup_unconfirmed"] == 1
+    with urlopen(
+        Request(
+            router[0] + "/session_routes/close",
+            data=json.dumps({"session_id": "fault-session"}).encode(),
+            headers={"Content-Type": "application/json"},
+        ),
+        timeout=3,
+    ) as response:
+        ack = json.load(response)
+    assert ack["sealed"] and not ack["binding_released"]
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("stream", [False, True])
+def test_pd_incomplete_error_body_keeps_cleanup_unconfirmed(router, side, stream):
+    _, workers = router
+    peer = Fault(workers[1 - side])
+    failed = Fault(workers[side], status=500, broken_body=True)
+    failed.wait_for = peer.registered
+    code, body, headers = request_outcome(router, stream=stream)
+    assert code == (500 if side == 0 else 502), body
+    assert headers.get("x-sglang-pd-cleanup") == "unconfirmed"
+    assert failed.abort_received.is_set()
+    assert peer.terminal.is_set()
+    assert_single_pair(workers)
+    assert_uncertain_session_stays_owned(router)
+
+
+def test_pd_sse_eof_without_done_does_not_confirm_decode_cleanup(router):
+    _, (p, d) = router
+    failed = Fault(p, status=503)
+    # A complete HTTP body can still be an incomplete generation stream.
+    d.result = [b'data: {"text":"partial"}\n\n']
+    failed.wait_for = d.response_finished
+    code, body, headers = request_outcome(router, stream=True)
+    assert code == 503, body
+    assert headers.get("x-sglang-pd-cleanup") == "unconfirmed"
+    # Normal worker records controls separately in its requests list.
+    assert any(path == "/abort_request" for path, _ in d.controls)
+    assert_single_pair((p, d))
+    assert_uncertain_session_stays_owned(router)

@@ -4424,14 +4424,34 @@ def _shutdown_admission_coordinator(coordinator: Optional[Any]) -> None:
 
 
 def _shutdown_agentic_session_shards(shards: Tuple[Any, ...]) -> None:
-    """Best-effort join and kill of the Shards that actually exist."""
+    """Join every Shard within one deadline before killing remaining owners."""
 
     if not shards:
         return
+    deadline = time.monotonic() + _RESOURCE_CLEANUP_TIMEOUT_S + 2 * _SHUTDOWN_CLEANUP_GRACE_S
+    pending = []
     try:
-        ray.get([shard.shutdown.remote() for shard in shards])
-    except Exception as error:
-        logger.warning("Failed to join one or more Agentic SessionShards: %s", error)
+        for shard in shards:
+            try:
+                pending.append(shard.shutdown.remote())
+            except Exception as error:
+                logger.warning("Failed to submit Agentic SessionShard shutdown: %s", error)
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, pending = ray.wait(pending, num_returns=1, timeout=remaining)
+            if not ready:
+                break
+            for ref in ready:
+                try:
+                    ray.get(ref)
+                except Exception as error:
+                    # One failed Shard must not cancel other Shards' final close
+                    # attempts or recorder flushes.
+                    logger.warning("Failed to join Agentic SessionShard: %s", error)
+        if pending:
+            logger.warning("Agentic fleet shutdown deadline left %s unfinished Shards", len(pending))
     finally:
         for shard in shards:
             try:

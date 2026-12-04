@@ -773,12 +773,21 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
     assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {secret}"}
 
 
-def test_file_hicache_config_enables_versioned_weight_control(monkeypatch, sglang_engine_module, tmp_path):
+@pytest.mark.parametrize("suffix", [".json", ".yaml", ".toml"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_file_hicache_config_enables_versioned_weight_control(
+    monkeypatch, sglang_engine_module, tmp_path, suffix, enabled
+):
     import json
 
     module = sglang_engine_module
-    config = tmp_path / "cache.json"
-    config.write_text(json.dumps({"relax_weight_versioned_cache": True, "extra_backend_tag": "run-layout"}))
+    config = tmp_path / ("cache" + suffix)
+    contents = {
+        ".json": json.dumps({"relax_weight_versioned_cache": enabled, "extra_backend_tag": "run-layout"}),
+        ".yaml": f"relax_weight_versioned_cache: {str(enabled).lower()}\nextra_backend_tag: run-layout\n",
+        ".toml": f'relax_weight_versioned_cache = {str(enabled).lower()}\nextra_backend_tag = "run-layout"\n',
+    }
+    config.write_text(contents[suffix])
     key = tmp_path / "admin.key"
     key.write_text("shared-test-admin")
     key.chmod(0o600)
@@ -798,8 +807,16 @@ def test_file_hicache_config_enables_versioned_weight_control(monkeypatch, sglan
     engine._init_external = Mock()
     engine.get_pid_and_node_id = lambda: {}
     engine.init("worker:8001", 8000, 8002, host="worker", skip_dcs_registration=True)
-    assert engine._weight_versioned_hicache
-    assert engine._admin_request_kwargs == {"headers": {"Authorization": "Bearer shared-test-admin"}}
+    assert engine._weight_versioned_hicache is enabled
     effective = engine._init_external.call_args.args[0]
-    assert effective["admin_api_key"] == "shared-test-admin"
-    assert json.loads(effective["hicache_storage_backend_extra_config"])["relax_weight_versioned_cache"] is True
+    assert effective.get("admin_api_key") == ("shared-test-admin" if enabled else None)
+    assert json.loads(effective["hicache_storage_backend_extra_config"]) == {
+        "relax_weight_versioned_cache": enabled,
+        "extra_backend_tag": "run-layout",
+    }
+    response = Mock(status_code=200)
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
+    engine.flush_cache(timeout_s=2)
+    assert module.requests.get.call_args.kwargs.get("headers") == (
+        {"Authorization": "Bearer shared-test-admin"} if enabled else None
+    )

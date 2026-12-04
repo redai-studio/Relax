@@ -441,7 +441,7 @@ async def post_generation_request(
     rid = payload.get("rid", "")
     agentic_routes = rid.startswith(AGENTIC_R3_REQUEST_PREFIX) and payload.get("return_routed_experts")
     if not agentic_routes and not rid.startswith((ATTEMPT_PREFIX, ROUTE_ATTEMPT_PREFIX)):
-        return await post(url, payload, headers=headers, fail_fast_no_workers=fail_fast_no_workers)
+        return await post(url, payload, headers=headers, fail_fast_no_workers=fail_fast_no_workers, max_retries=1)
 
     if retry_after_no_workers:
         # The previous registry close may still be in flight after the router's 503.

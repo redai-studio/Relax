@@ -376,3 +376,40 @@ def test_cross_call_retry_preserves_independent_control_acks(runtime, failed_con
             assert calls["worker" if failed_control == "seal" else "seal"] == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("session_policy", [False, True])
+def test_cancel_after_all_acks_preserves_empty_pending_set_for_retry(runtime, session_policy):
+    module, _ = runtime
+
+    async def run():
+        calls = Counter()
+        owner = None
+        cancel_once = True
+        expected = 2 if session_policy else 1
+
+        async def transport(request):
+            nonlocal cancel_once
+            assert request.method == "POST", "acknowledged targets must not be rediscovered"
+            calls[request.url.path] += 1
+            # Cancel the awaiting owner on the next loop turn, after the final
+            # child has recorded its successful HTTP ACK.
+            if cancel_once and sum(calls.values()) == expected:
+                cancel_once = False
+                asyncio.get_running_loop().call_soon(owner.cancel)
+            return httpx.Response(202, json={"sealed": True})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            backend = make_backend(module, client, ["http://a:8000"])
+            if session_policy:
+                backend._args.router_decode_policy = "session_least_load"
+            owner = asyncio.create_task(backend.close_session(SID, timeout_s=1))
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+            assert backend._session_endpoints[SID] == set()
+            before = calls.copy()
+            assert await backend.close_session(SID, timeout_s=1)
+            assert calls == before
+            assert SID not in backend._session_endpoints
+
+    asyncio.run(run())

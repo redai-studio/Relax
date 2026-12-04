@@ -616,8 +616,21 @@ class SGLangEngine(RayActor):
         extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
         if isinstance(extra_cache_config, str):
             if extra_cache_config.startswith("@"):
-                with open(extra_cache_config[1:]) as config_file:
-                    extra_cache_config = json.load(config_file)
+                filename = extra_cache_config[1:]
+                suffix = os.path.splitext(filename)[1].lower()
+                with open(filename, "rb" if suffix == ".toml" else "r") as config_file:
+                    if suffix == ".json":
+                        extra_cache_config = json.load(config_file)
+                    elif suffix in (".yaml", ".yml"):
+                        import yaml
+
+                        extra_cache_config = yaml.safe_load(config_file)
+                    elif suffix == ".toml":
+                        import tomllib
+
+                        extra_cache_config = tomllib.load(config_file)
+                    else:
+                        raise ValueError(f"Unsupported HiCache config format: {suffix}")
                 # Pass the same parsed configuration to SGLang and DCS detection.
                 server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(extra_cache_config)
             elif extra_cache_config.lstrip().startswith("{"):

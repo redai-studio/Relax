@@ -1150,7 +1150,8 @@ def forward_only(
         response_head = f is get_log_probs_and_entropy and _use_score_centering_response_head(args)
         score = f
         if response_head:
-            forward_kwargs["fp32_output"] = False
+            if args.bf16 or args.fp16:
+                forward_kwargs["fp32_output"] = False
             with _bypass_output_layer(model) as lm_head_forward:
                 output_tensor = model(**forward_kwargs)
             score = partial(f, lm_head_forward=lm_head_forward)
@@ -1386,6 +1387,8 @@ def train_one_step(
         and gradient norm for logging.
     """
     args = get_args()
+    # Validate before combined-1F1B can bypass the ordinary model forward.
+    response_head = _use_score_centering_response_head(args)
     from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
     from relax.distributed.replay_manager.backend.megatron import RoutingReplay
 
@@ -1591,8 +1594,7 @@ def train_one_step(
             # SFT chunking defers the main lm_head into the loss. MTP-only
             # bypasses that main head entirely while preserving the preceding
             # MTP head calls that build the auxiliary-loss autograd graph.
-            if _use_score_centering_response_head(args):
-                forward_kwargs["fp32_output"] = False
+            if response_head:
                 with _bypass_output_layer(model, recompute_chunks=True) as lm_head_forward:
                     if use_indexer_replay:
                         with IndexerReplay.forward_stage():

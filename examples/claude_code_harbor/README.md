@@ -145,7 +145,7 @@ bash scripts/entrypoint/ray-job.sh \
 
 验收应确认至少完成 2 次 optimizer update、真实 Harbor 任务评分、训练权重同步到 rollout，以及 `${SAVE_DIR}/${EXP_NAME}` 下成功写入 checkpoint。通过后去掉小批量环境覆盖即可使用默认 512 样本批量；默认运行 200 轮，每 20 轮保存，最多保留 2 个 actor checkpoint。
 
-8P8D 脚本的默认 `EXP_NAME` 继续使用原 `qwen38-flash-next-cc-harness-harbor-192xgpu-7p9d-async-muon-sc` 检查点名。`--load` 和 `--save` 都使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，重启时保持这两个变量即可从已有 checkpoint 恢复；实验日志名带时间戳，但 checkpoint 路径不变。默认阻塞提交时，提交与 driver 输出位于 `examples/claude_code_harbor/scripts/log/${EXP_NAME}-<timestamp>.log`；设置 `RAY_NO_WAIT=1` 时该文件只保留提交输出，driver 日志用 `ray job logs --address="$RAY_DASHBOARD_ADDRESS" <job-id>` 查看。训练使用 ClearML 和 metrics service。ClearML 配置和凭证需要对 Ray worker 可见。
+8P8D 脚本的默认 `EXP_NAME` 为 `qwen38-flash-next-cc-harness-harbor-192xgpu-8p8d-async-muon-sc`。从旧 7P9D 实验恢复时，须显式设置 `EXP_NAME=qwen38-flash-next-cc-harness-harbor-192xgpu-7p9d-async-muon-sc`，并沿用原 `SAVE_DIR`；只设置 `SAVE_DIR` 不会自动查找旧实验目录。`--load` 和 `--save` 都使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，重启时保持这两个变量即可从已有 checkpoint 恢复；实验日志名带时间戳，但 checkpoint 路径不变。默认阻塞提交时，提交与 driver 输出位于 `examples/claude_code_harbor/scripts/log/${EXP_NAME}-<timestamp>.log`；设置 `RAY_NO_WAIT=1` 时该文件只保留提交输出，driver 日志用 `ray job logs --address="$RAY_DASHBOARD_ADDRESS" <job-id>` 查看。训练使用 ClearML 和 metrics service。ClearML 配置和凭证需要对 Ray worker 可见。
 
 脚本不管理 GPU 占卡进程。本次验收由 `tmp` 内的外部监督器负责运行前释放占卡，以及结束或失败后恢复占卡。
 

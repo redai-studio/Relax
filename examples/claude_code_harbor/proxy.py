@@ -146,10 +146,14 @@ class ContextCapture:
         self._committed_messages: list[dict[str, Any]] | None = None
         self._source_message_count: int | None = None
         self._source_context: dict[str, Any] | None = None
+        self._last_request: dict[str, Any] | None = None
+        self._last_response: dict[str, Any] | None = None
         self._lock = threading.Lock()
         self._sealed = False
 
-    def prepare(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int, dict[str, Any], str]:
+    def prepare(
+        self, payload: dict[str, Any]
+    ) -> tuple[dict[str, Any], int, dict[str, Any], str, dict[str, Any] | None]:
         source_message_count = len(payload["messages"])
         source_request = _chat_request(payload)
         source_context = {
@@ -160,8 +164,10 @@ class ContextCapture:
         with self._lock:
             if self._sealed:
                 raise RuntimeError("Context capture is closed")
+            if source_request == self._last_request and self._last_response is not None:
+                return source_context, source_message_count, source_request, "replay", self._last_response
             if self._committed_messages is None or self._source_message_count is None or self._source_context is None:
-                return source_context, source_message_count, source_request, "new"
+                return source_context, source_message_count, source_request, "new", None
 
             raw_messages = payload["messages"]
             prefix_request = _chat_request(payload, raw_messages[: self._source_message_count])
@@ -171,17 +177,23 @@ class ContextCapture:
                 "chat_template_kwargs": prefix_request["chat_template_kwargs"],
             }
             if prefix_context != self._source_context:
-                return source_context, source_message_count, source_request, "new"
+                return source_context, source_message_count, source_request, "new", None
             last_assistant = max(
-                index
-                for index in range(self._source_message_count, len(raw_messages))
-                if raw_messages[index]["role"] == "assistant"
+                (
+                    index
+                    for index in range(self._source_message_count, len(raw_messages))
+                    if raw_messages[index]["role"] == "assistant"
+                ),
+                default=None,
             )
+            if last_assistant is None:
+                # A changed request without a new assistant turn is a new branch.
+                return source_context, source_message_count, source_request, "new", None
             source_request["messages"] = [
                 *self._committed_messages,
                 *_chat_messages(raw_messages[last_assistant + 1 :]),
             ]
-            return source_context, source_message_count, source_request, "normal"
+            return source_context, source_message_count, source_request, "normal", None
 
     def record(
         self,
@@ -208,6 +220,8 @@ class ContextCapture:
             self._committed_messages = messages
             self._source_message_count = source_message_count
             self._source_context = source_context
+            self._last_request = {**request, **source_context}
+            self._last_response = response
 
     def seal(self) -> None:
         with self._lock:
@@ -484,7 +498,9 @@ class LocalModelProxy:
 
     def _complete(self, payload: dict[str, Any], task: _ModelRequest) -> tuple[int, dict[str, Any]]:
         upstream = self._upstream
-        source_context, source_message_count, request, mode = self.capture.prepare(payload)
+        source_context, source_message_count, request, mode, replay = self.capture.prepare(payload)
+        if replay is not None:
+            return 200, replay
         connection = http.client.HTTPConnection(upstream.hostname, upstream.port, timeout=10)
         active_socket: socket.socket | None = None
         try:

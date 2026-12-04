@@ -83,6 +83,7 @@ class Handler(BaseHTTPRequestHandler):
             fault.handle(self, request)
             return
         if self.path != "/generate":
+            self.server.controls.append((self.path, request))
             self.reply({"success": True})
             return
         self.server.wire_attempts.append((self.client_address, request))
@@ -161,15 +162,18 @@ def router(tmp_path, request):
         worker.role, worker.model_path, worker.received = role, str(tokenizer), []
         worker.response_status, worker.response_gate, worker.disconnect = 200, None, False
         worker.stale_after_s, worker.wire_attempts, worker.stale_resets = None, [], []
+        worker.controls = []
         worker.result = response(3, 1, [1] * 12)
         worker.url = f"http://127.0.0.1:{worker.server_port}"
         thread = threading.Thread(target=worker.serve_forever, daemon=True)
         thread.start()
         workers.append(worker)
         threads.append(thread)
-    with socket.socket() as reservation:
+    with socket.socket() as reservation, socket.socket() as metrics_reservation:
         reservation.bind(("127.0.0.1", 0))
+        metrics_reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
+        metrics_port = metrics_reservation.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
     log_path = tmp_path / "router.log"
     for worker in workers:
@@ -208,6 +212,12 @@ def router(tmp_path, request):
         "--request-timeout-secs",
         "10",
         "--disable-health-check",
+        "--log-level",
+        "debug",
+        "--prometheus-host",
+        "127.0.0.1",
+        "--prometheus-port",
+        str(metrics_port),
     ]
     with log_path.open("wb") as log:
         process = subprocess.Popen(

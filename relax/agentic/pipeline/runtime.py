@@ -1020,6 +1020,7 @@ class SGLangBackendAdapter:
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
 
+        confirmed = False
         try:
             for attempt in range(1, 4):
                 started = time.monotonic()
@@ -1043,6 +1044,7 @@ class SGLangBackendAdapter:
                             attempt,
                             outcomes,
                         )
+                    confirmed = True
                     self._session_endpoints.pop(session_id, None)
                     self._session_route_seals.discard(session_id)
                     return True
@@ -1062,7 +1064,7 @@ class SGLangBackendAdapter:
         finally:
             # Lost close controls retain their original endpoints for the next
             # owned retry, independently of request-abort and process receipts.
-            if pending is not None and (pending or seal_pending):
+            if pending is not None and not confirmed:
                 self._session_endpoints[session_id] = set(pending)
 
     async def _worker_urls(self) -> list[str]:

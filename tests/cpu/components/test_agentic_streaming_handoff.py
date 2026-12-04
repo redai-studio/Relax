@@ -31,6 +31,7 @@ def _args(**overrides):
         custom_reward_post_process_path=None,
         agentic_custom_advantage_path="already-computed-by-group",
         debug_train_only=False,
+        save_debug_rollout_data=None,
         use_rollout_indexer_replay=False,
         multimodal_keys=None,
         use_opd=False,

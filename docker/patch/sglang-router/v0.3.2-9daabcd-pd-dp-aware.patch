@@ -3294,3 +3294,180 @@ diff --git a/src/policies/cache_aware.rs b/src/policies/cache_aware.rs
 +        );
 +    }
 +}
+diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
+--- a/src/routers/http/pd_router.rs
++++ b/src/routers/http/pd_router.rs
+@@ -679,7 +679,7 @@
+         if response.status().as_u16() != 499 {
+             return (Ok(response), false, false);
+         }
+-        let (response, aborted, settled) = Self::finish_pd_response(Ok(response), false, false).await;
++        let (response, aborted, settled) = Self::finish_pd_response(Ok(response), false, false, false).await;
+         let response = match response {
+             Ok(response) => response,
+             Err(error) => return (Err(error), aborted, settled),
+@@ -701,8 +701,9 @@
+         response: Result<reqwest::Response, reqwest::Error>,
+         aborted: bool,
+         settled: bool,
++        is_stream: bool,
+     ) -> (Result<reqwest::Response, reqwest::Error>, bool, bool) {
+-        if settled {
++        if settled && !is_stream {
+             return (response, aborted, true);
+         }
+         let response = match response {
+@@ -716,11 +717,17 @@
+             Ok(body) => body,
+             Err(error) => return (Err(error), aborted, false),
+         };
++        let terminal = !is_stream
++            || !status.is_success()
++            || body.split(|byte| *byte == b'\n').any(|line| {
++                line.strip_prefix(b"data:")
++                    .is_some_and(|data| data.trim_ascii() == b"[DONE]")
++            });
+         let mut response = http::Response::new(body);
+         *response.status_mut() = status;
+         *response.headers_mut() = headers;
+         *response.version_mut() = version;
+-        (Ok(response.into()), aborted, true)
++        (Ok(response.into()), aborted, terminal)
+     }
+ 
+     async fn native_abort_response(response: reqwest::Response) -> Response {
+@@ -868,6 +875,7 @@
+                         // Join the control request too: dropping an in-flight
+                         // abort could let it cancel the next use of this RID.
+                         result = &mut future => {
++                            debug!("PD sibling terminal response observed; joining abort control");
+                             aborts_confirmed &= (&mut abort).await;
+                             return if aborts_confirmed {
+                                 Ok(result)
+@@ -1050,7 +1058,7 @@
+         let original = result.expect_err("failed prefill response");
+         let finish = async {
+             let (response, aborted, settled) = decode_future.await;
+-            Self::finish_pd_response(response, aborted, settled).await
++            Self::finish_pd_response(response, aborted, settled, context.is_stream).await
+         };
+         let peer = self
+             .settle_failed_peer(
+@@ -1065,6 +1073,12 @@
+             Err(cleanup_error) if aborted => cleanup_error,
+             Err(_) => Self::mark_cleanup_unconfirmed(original, "sibling_cleanup_failed"),
+             Ok((response, peer_aborted, peer_settled)) => {
++                if !peer_settled {
++                    self.abort_pd_peer(
++                        decode.as_ref(), rids, headers,
++                        tokio::time::Instant::now() + Duration::from_secs(1),
++                    ).await;
++                }
+                 if aborted {
+                     if !peer_settled {
+                         return Self::cancellation_unconfirmed(
+@@ -1104,7 +1118,7 @@
+     )]
+     async fn finish_decode_failure<F>(
+         &self,
+-        (result, aborted, _settled): (Result<reqwest::Response, reqwest::Error>, bool, bool),
++        (result, aborted, settled): (Result<reqwest::Response, reqwest::Error>, bool, bool),
+         prefill_future: F,
+         context: &PDRequestContext<'_>,
+         prefill: Arc<dyn Worker>,
+@@ -1114,18 +1128,10 @@
+         request: &Value,
+     ) -> Response
+     where
+-        F: Future<
+-            Output = (
+-                Result<(StatusCode, Option<bytes::Bytes>), Response>,
+-                bool,
+-                bool,
+-            ),
+-        >,
++        F: Future<Output = (Result<(StatusCode, Option<bytes::Bytes>), Response>, bool, bool)>,
+     {
+-        let origin_uncertain = result.is_err();
++        let transport_uncertain = result.is_err();
+         if let Err(error) = &result {
+-            // Record the observed transport failure before potentially waiting
+-            // 30 seconds for cleanup. Display alone omits reqwest's source chain.
+             error!(
+                 error_source = ?std::error::Error::source(error),
+                 is_connect = error.is_connect(),
+@@ -1134,15 +1140,40 @@
+                 "Decode HTTP failure observed before cleanup"
+             );
+         }
+-        let peer = self
+-            .settle_failed_peer(
++        let origin_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
++        let mut finished_origin = None;
++        let finish = async {
++            // Keep polling P while reading D: an unpolled request must not be
++            // dispatched after its abort was already acknowledged.
++            let (_, peer) = tokio::join!(
++                async {
++                    let outcome = Self::finish_pd_response(
++                        result, aborted, settled, context.is_stream,
++                    ).await;
++                    if !transport_uncertain && (outcome.0.is_err() || !outcome.2) {
++                        self.abort_pd_peer(decode.as_ref(), rids, headers, origin_deadline).await;
++                    }
++                    finished_origin = Some(outcome);
++                },
+                 prefill_future,
+-                prefill.as_ref(),
+-                origin_uncertain.then_some(decode.as_ref()),
+-                rids,
+-                headers,
+-            )
+-            .await;
++            );
++            peer
++        };
++        let peer = self.settle_failed_peer(
++            finish, prefill.as_ref(),
++            transport_uncertain.then_some(decode.as_ref()), rids, headers,
++        ).await;
++        let Some((result, aborted, origin_settled)) = finished_origin else {
++            self.abort_pd_peer(
++                decode.as_ref(), rids, headers,
++                tokio::time::Instant::now() + Duration::from_secs(1),
++            ).await;
++            return Self::mark_cleanup_unconfirmed(
++                error::bad_gateway("decode_server_error", "Decode response body did not finish".to_string()),
++                "origin_response_incomplete",
++            );
++        };
++        let origin_uncertain = result.is_err() || !origin_settled;
+         let cleanup_unconfirmed = match peer {
+             Err(cleanup_error) if aborted => return cleanup_error,
+             Err(_) => true,
+@@ -1165,14 +1196,11 @@
+         if aborted {
+             return Self::native_abort_response(result.expect("known PD abort response")).await;
+         }
+-        let response = self
+-            .decode_failure_response(result, context, prefill, decode)
+-            .await;
++        let response = self.decode_failure_response(result, context, prefill, decode).await;
+         if cleanup_unconfirmed || origin_uncertain {
+-            warn!(origin_uncertain, sibling_cleanup_unconfirmed = cleanup_unconfirmed, "PD failure cleanup outcome");
+             Self::mark_cleanup_unconfirmed(
+                 response,
+-                if origin_uncertain { "origin_transport_uncertain" } else { "sibling_cleanup_failed" },
++                if origin_uncertain { "origin_response_incomplete" } else { "sibling_cleanup_failed" },
+             )
+         } else {
+             response
+@@ -1260,7 +1288,7 @@
+             // Non-streaming already buffers the complete D body below. Poll it
+             // concurrently with P so a truncated body cannot leave P stranded.
+             if !context.is_stream && response.as_ref().is_ok_and(|r| r.status().is_success()) {
+-                Self::finish_pd_response(response, aborted, settled).await
++                Self::finish_pd_response(response, aborted, settled, context.is_stream).await
+             } else {
+                 (response, aborted, settled)
+             }
