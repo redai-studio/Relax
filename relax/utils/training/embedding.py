@@ -77,7 +77,7 @@ def validate_embedding_args(args: Namespace) -> None:
         raise ValueError("embedding requires --sft-oversize-strategy keep; pairs cannot be truncated or dropped")
     if not getattr(args, "use_gloo_process_groups", False):
         raise ValueError("embedding requires --use-gloo-process-groups for DP batch agreement")
-    if getattr(args, "sft_training_mode", "sft") != "sft":
+    if args.sft_training_mode != "sft":
         raise ValueError("embedding requires the SFT pair producer, not CPT token packing")
 
 

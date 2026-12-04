@@ -194,7 +194,7 @@ def should_skip_sft_weight_management(
     return bool(
         is_sft_mode(args)
         and args.sft_predict_interval is None
-        and not getattr(args, "offload_train", False)
+        and not args.offload_train
         and not with_ref
         and not with_opd_teacher
         and not args.keep_old_actor

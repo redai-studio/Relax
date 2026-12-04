@@ -347,7 +347,7 @@ def post_process_rewards(args: Any, samples: list[Sample] | list[list[Sample]]):
         custom_reward_post_process_func = load_function(args.custom_reward_post_process_path)
         return custom_reward_post_process_func(args, samples)
 
-    if getattr(args, "agentic_custom_advantage_path", None) is not None:
+    if args.agentic_custom_advantage_path is not None:
         return [sample.custom_advantage for sample in samples]
 
     raw_rewards = [sample.get_reward_value(args) for sample in samples]

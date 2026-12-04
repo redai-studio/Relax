@@ -53,7 +53,7 @@ class PartialGenRM:
             raise ValueError("genrm_generate must default to None for evaluation and non-partial rollout")
         if not inspect.iscoroutinefunction(reward):
             raise ValueError("Partial GenRM requires an async custom reward")
-        if not (getattr(args, "genrm_model_path", None) or getattr(args, "_genrm_instances_resolved", None)):
+        if not (args.genrm_model_path or getattr(args, "_genrm_instances_resolved", None)):
             raise ValueError("Partial GenRM requires a configured local GenRM")
         if (
             getattr(args, "group_rm", False)

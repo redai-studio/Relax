@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import argparse
 from argparse import Namespace
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -62,10 +63,15 @@ def test_configure_mtp_detach_paths_updates_all_module_configs(detach_paths, exp
         assert (config.mtp_detach_embedding, config.mtp_detach_backbone, config.mtp_detach_lm_head) == expected
 
 
-def test_configure_mtp_detach_paths_defaults_to_all_detached():
+def test_configure_mtp_detach_paths_defaults_to_all_detached(arguments_module, monkeypatch):
+    monkeypatch.setattr(arguments_module, "RouterArgs", SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser))
+    # Drive the real registrar so a change to the --mtp-detach-paths default fails here.
+    parser = argparse.ArgumentParser()
+    arguments_module.get_slime_extra_args_provider()(parser)
+    args = parser.parse_args([])
     model = _ConfiguredModule(Namespace())
 
-    configure_mtp_detach_paths(Namespace(), model)
+    configure_mtp_detach_paths(args, model)
 
     assert model.config.mtp_detach_embedding is True
     assert model.config.mtp_detach_backbone is True

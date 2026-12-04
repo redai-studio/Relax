@@ -101,7 +101,7 @@ def get_turbo_dp_size(args) -> int:
     shards = int(distributed.get("fully_shard_parallel_size") or 1)
     context = int(distributed.get("ulysses_parallel_size") or 1)
     tensor = int(distributed.get("tensor_parallel_size") or 1)
-    resource = getattr(args, "resource", None) or {}
+    resource = args.resource or {}
     world_size = int(resource["actor"][1]) if "actor" in resource else replicas * shards * tensor
     if (
         min(replicas, shards, context, tensor) < 1

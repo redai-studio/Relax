@@ -140,7 +140,7 @@ class RayTrainGroup:
         if (
             self.args.offload_train
             and self.args.train_backend == "megatron"
-            and not getattr(self.args, "selective_offload", False)
+            and not self.args.selective_offload
             and not self._selective_offload_for_weight_sync
         ):
             import torch_memory_saver

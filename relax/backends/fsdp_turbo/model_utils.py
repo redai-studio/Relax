@@ -1398,8 +1398,8 @@ def _apply_param_freeze(model: torch.nn.Module, args: Namespace) -> None:
     FSDP2 shards parameters individually, but ``requires_grad`` must be settled
     before gradient machinery is built.
     """
-    only_train = getattr(args, "only_train_params_name_list", None)
-    freeze = getattr(args, "freeze_params_name_list", None)
+    only_train = args.only_train_params_name_list
+    freeze = args.freeze_params_name_list
     if not only_train and not freeze:
         return
 
