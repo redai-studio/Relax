@@ -101,7 +101,7 @@ def get_turbo_dp_size(args) -> int:
     shards = int(distributed.get("fully_shard_parallel_size") or 1)
     context = int(distributed.get("ulysses_parallel_size") or 1)
     tensor = int(distributed.get("tensor_parallel_size") or 1)
-    resource = getattr(args, "resource", None) or {}
+    resource = args.resource or {}
     world_size = int(resource["actor"][1]) if "actor" in resource else replicas * shards * tensor
     if (
         min(replicas, shards, context, tensor) < 1
@@ -232,9 +232,9 @@ def validate_fsdp_turbo_args(args) -> None:
         problems.append("only --loss-type sft and policy_loss are supported")
     if not args.colocate:
         problems.append("--colocate is required (fsdp_turbo is colocate-only)")
-    if getattr(args, "fully_async", False):
+    if args.fully_async:
         problems.append("--fully-async is not supported")
-    if getattr(args, "hybrid", False):
+    if args.hybrid:
         problems.append("--hybrid is not supported")
     if args.sft_predict_interval is not None:
         problems.append("--sft-predict-interval is not supported (SFT on fsdp_turbo runs no rollout service)")

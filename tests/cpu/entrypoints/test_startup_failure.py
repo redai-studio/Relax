@@ -85,6 +85,13 @@ def _main_args(**overrides):
         use_health_check=False,
         fault_events_port=0,
         rollout_external=False,
+        fully_async=False,
+        hybrid=False,
+        qkv_format="thd",
+        rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
+        custom_generate_function_path=None,
+        custom_convert_samples_to_train_data_path=None,
+        dump_agentic_obs=None,
         megatron_to_hf_mode="raw",
     )
     vars(args).update(overrides)

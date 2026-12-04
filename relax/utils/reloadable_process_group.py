@@ -2,6 +2,7 @@
 
 import os
 import time
+from argparse import Namespace
 from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import timedelta
@@ -27,7 +28,7 @@ _wrap_low_level_call_enabled = False
 _skip_reload_for_fsdp = False
 
 
-def monkey_patch_torch_dist(args=None):
+def monkey_patch_torch_dist(args: Namespace | None = None):
     global _wrap_low_level_call_enabled, _skip_reload_for_fsdp
     _wrap_low_level_call_enabled = args.enable_cuda_memory_check if args is not None else False
     _skip_reload_for_fsdp = getattr(args, "use_megatron_fsdp", False) if args is not None else False
@@ -42,7 +43,7 @@ def monkey_patch_torch_dist(args=None):
     old_new_group = dist.new_group
     old_new_group_dict[pid] = old_new_group
     dist.old_new_group = old_new_group
-    use_reloadable_groups = getattr(args, "offload_train", True)
+    use_reloadable_groups = True if args is None else args.offload_train
 
     def new_group(*args, **kwargs):
         group = old_new_group(*args, **kwargs)

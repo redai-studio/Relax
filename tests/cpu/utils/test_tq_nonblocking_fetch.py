@@ -24,6 +24,7 @@ def _configure_timeout(monkeypatch, *, references=True, replay=True, fully_async
         hybrid=hybrid,
         polling_mode=polling,
         use_opd=False,
+        qkv_format="thd",
     )
     runtime_env = {"env_vars": {"TQ_CONTROLLER_GET_METADATA_TIMEOUT": "3"}}
     core.configure_training_replay(args, runtime_env)

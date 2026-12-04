@@ -1259,7 +1259,10 @@ class MegatronTrainRayActor(TrainRayActor):
                 padded_total_lengths = maybe_padded_total_lengths(
                     [t.shape[0] for t in tokens],
                     self.args.qkv_format,
-                    getattr(self.args, "is_vl_model", False),
+                    getattr(self.args, "is_vl_model", False)
+                    or "multimodal_train_inputs" in rollout_data
+                    or getattr(self.args, "uses_unsplit_forward", False),
+                    args=self.args,
                 )
                 if padded_total_lengths is not None:
                     per_sample_topk = [
@@ -2590,6 +2593,7 @@ class MegatronTrainRayActor(TrainRayActor):
             data_fields=data_fields,
             rollout_id=rollout_id,
             token_budget=token_budget,
+            max_stream_stall_s=getattr(self.args, "streaming_tq_stall_timeout_s", 7200),
             loss_scale=1.0,  # forward-only: __loss_scale__ is unused
             # streaming=True drained predicate; PP=1 here (see _use_streaming_fwd) so
             # all_consumed's PP reduction is harmless.
@@ -3517,6 +3521,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     data_fields=data_fields,
                     rollout_id=rollout_id,
                     token_budget=token_budget,
+                    max_stream_stall_s=getattr(self.args, "streaming_tq_stall_timeout_s", 7200),
                     loss_scale=loss_scale,
                     # PP-collective-free PER-WINDOW end-of-stream check: the
                     # streaming PP schedule pulls per-stage at different schedule
@@ -3905,6 +3910,7 @@ class MegatronTrainRayActor(TrainRayActor):
             getattr(self.args, "is_vl_model", False)
             or "multimodal_train_inputs" in rollout_data
             or getattr(self.args, "uses_unsplit_forward", False),
+            args=self.args,
         )
         if padded_total_lengths is None:
             padded_total_lengths = [None] * len(total_lengths)

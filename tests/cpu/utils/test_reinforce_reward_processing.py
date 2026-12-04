@@ -42,6 +42,7 @@ def _args(**overrides):
         custom_convert_samples_to_train_data_path=None,
         use_rollout_indexer_replay=False,
         agentic_custom_advantage_path=None,
+        dump_agentic_obs=None,
         advantage_estimator="reinforce_plus_plus_baseline",
         rewards_normalization=True,
         n_samples_per_prompt=2,

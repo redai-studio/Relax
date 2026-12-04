@@ -43,6 +43,7 @@ def _args(estimator="grpo", **overrides):
         rewards_normalization=True,
         grpo_std_normalization=True,
         custom_reward_post_process_path=None,
+        agentic_custom_advantage_path=None,
         reward_key=None,
     )
     base.update(overrides)

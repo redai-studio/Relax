@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import json
 import os
 import socket
 from argparse import Namespace
@@ -10,6 +11,7 @@ from typing import Any, Dict, List, Optional, Union
 import numpy as np
 import ray
 import torch
+from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 from tensordict import TensorDict, TensorDictBase
 
 from relax.algorithms import get_algorithm
@@ -264,9 +266,13 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         for sample in samples:
             validate_score_centering_sample(sample, args.rollout_top_logprobs_num, vocab_size=sc_vocab_size)
         for field in SCORE_CENTERING_FIELDS:
-            # TQ's numeric nested-list path expects one flat variable-length row
-            # per sample. Restore [R, K] at the training ingestion boundary.
-            train_data[field] = [getattr(sample, field).reshape(-1).tolist() for sample in samples]
+            # Keep candidate arrays on the tensor-list path: materializing
+            # R*K Python scalars per row stalls long agentic rollouts. Preserve
+            # the previous wire dtypes and restore [R, K] at training ingestion.
+            dtype = torch.int64 if field == "rollout_topk_token_ids" else torch.float32
+            train_data[field] = [
+                torch.from_numpy(getattr(sample, field).reshape(-1)).to(dtype=dtype) for sample in samples
+            ]
         train_data["rollout_topk_support_complete"] = [
             torch.from_numpy(sample.rollout_topk_support_complete)
             if sample.rollout_topk_support_complete is not None
@@ -347,7 +353,7 @@ def post_process_rewards(args: Any, samples: list[Sample] | list[list[Sample]]):
         custom_reward_post_process_func = load_function(args.custom_reward_post_process_path)
         return custom_reward_post_process_func(args, samples)
 
-    if getattr(args, "agentic_custom_advantage_path", None) is not None:
+    if args.agentic_custom_advantage_path is not None:
         return [sample.custom_advantage for sample in samples]
 
     raw_rewards = [sample.get_reward_value(args) for sample in samples]
@@ -628,6 +634,13 @@ def post_process_env(args, env):
         if not var or var in env["env_vars"]:
             continue
         val = os.environ.get(var)
+        if var == "LD_LIBRARY_PATH":
+            # Ray Jobs gives the driver the original runtime environment.
+            # Keep the reference so each worker expands its own library path.
+            job_env = json.loads(os.environ.get(RAY_JOB_CONFIG_JSON_ENV_VAR, "{}")).get("runtime_env", {})
+            job_path = job_env.get("env_vars", {}).get(var, "")
+            if "${LD_LIBRARY_PATH}" in job_path:
+                val = job_path
         if val is not None:
             env["env_vars"][var] = val
 

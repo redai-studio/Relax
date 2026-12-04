@@ -557,6 +557,26 @@ class EngineGroup:
                 key: os.environ.get(key, default_val)
                 for key, default_val in {
                     "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
+                    "SGLANG_QSA_DETERMINISTIC_TOPK": "0",
+                    "SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE": "0",
+                    "RELAX_QWEN38_FP32_ROUTER": "0",
+                    "RELAX_QWEN_ROUTED_FP32_REDUCE": "0",
+                    "RELAX_SG_ATTN_TP_FP32_REDUCE": "0",
+                    "RELAX_GDN_PREFILL_FP32_PRODUCT": "0",
+                    "RELAX_GDN_DECODE_FP32_PRODUCT": "0",
+                    "RELAX_GDN_NORM_BF16_ROUND": "0",
+                    "RELAX_HC_MCORE_PRECISION": "0",
+                    "RELAX_HC_MCORE_PRECISION_SCOPE": "both",
+                    "RELAX_GDN_MATCH_TRAINING_CONV": "0",
+                    "RELAX_HC_MATCH_TRAINING": "0",
+                    "RELAX_MOE_MCORE_WEIGHTED_ACTIVATION": "0",
+                    "RELAX_QWEN38_PLE_MCORE_GATE": "0",
+                    "RELAX_QWEN38_HC_FIXED_DOWN": "0",
+                    "RELAX_GDN_STABLE_SOFTPLUS": "0",
+                    "RELAX_GDN_PREFILL_BETA_BF16": "0",
+                    "RELAX_GDN_PREFILL_FULLCORE": "0",
+                    "RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT": "0",
+                    "RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT": "0",
                     # Mooncake's default 15000-17000 overlaps allocated HTTP ports
                     # before they bind. Use the upper range reserved by ray-job.sh.
                     "MC_MIN_RPC_PORT": "65001",
@@ -5168,10 +5188,8 @@ def _allocate_rollout_engine_addr_and_ports_normal(
 
     genrm_instances = getattr(args, "_genrm_instances_resolved", None)
     if genrm_instances is None:
-        genrm_instances = getattr(args, "genrm_instances", None)
-    genrm_count = (
-        len(genrm_instances) if genrm_instances is not None else int(bool(getattr(args, "genrm_model_path", None)))
-    )
+        genrm_instances = args.genrm_instances
+    genrm_count = len(genrm_instances) if genrm_instances is not None else int(bool(args.genrm_model_path))
     genrm_ports = None
     if genrm_count:
         from .genrm import _GENRM_PORT_BASE, _GENRM_PORT_WINDOW_SIZE

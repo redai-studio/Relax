@@ -312,6 +312,7 @@ def test_partial_genrm_requires_explicit_async_opt_in(monkeypatch):
         custom_rm_path="reward",
         genrm_model_path="judge",
         defer_reward_to_post_process=False,
+        custom_generate_function_path=None,
     )
     monkeypatch.setattr(partial_genrm, "load_function", lambda path: legacy)
     assert PartialGenRM.from_args(args, None) is None
