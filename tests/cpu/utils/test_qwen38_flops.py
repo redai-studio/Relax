@@ -92,12 +92,25 @@ def test_qwen38_flops_sparse_pairs_match_causal_block_enumeration(budget, ratio)
 
 
 @pytest.mark.parametrize("mtp_on,expected", [(False, 233.897266774016), (True, 261.24036079616)])
-@pytest.mark.parametrize("text_only,sparse_label", [(False, False), (True, True)])
+@pytest.mark.parametrize(
+    "text_only,sparse_label",
+    [
+        (False, "full_attention"),
+        (True, "qwen_sparse_attention"),
+        (False, "indexed_attention"),
+        (True, "indexed_attention"),
+    ],
+)
 def test_flops_counter_qwen38_reference_and_mtp_golden(qwen38_config, mtp_on, expected, text_only, sparse_label):
     text = qwen38_config.text_config
-    if sparse_label:
-        text.layer_types = ["qwen_sparse_attention" if t == "full_attention" else t for t in text.layer_types]
-        text.mtp = {"layer_types": ["qwen_sparse_attention"]}
+    text.layer_types = [sparse_label if t == "full_attention" else t for t in text.layer_types]
+    if sparse_label == "indexed_attention":
+        qwen38_config.model_type = "qwen4_moe"
+        text.model_type = "qwen4_moe_text"
+        text.mtp_layer_types = [sparse_label]
+        del text.mtp
+    elif sparse_label == "qwen_sparse_attention":
+        text.mtp = {"layer_types": [sparse_label]}
     counter = FlopsCounter(text if text_only else qwen38_config)
     # Baseline from a15d94a3; independently audited MTP1 adds 27.343094022144 TFLOPs:
     # one QSA/MoE block, three HC mixers, two HC injections, e/h projections,
