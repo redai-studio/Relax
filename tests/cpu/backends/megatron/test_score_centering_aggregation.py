@@ -155,6 +155,78 @@ def test_score_centering_outer_loss_is_invariant_to_microbatch_and_dp_partition(
         torch.testing.assert_close(sample["mask"], original)
 
 
+def test_sc_packed_candidates_preserve_reduced_loss_and_gradient(monkeypatch):
+    from relax.utils.data import stream_dataloader
+    from relax.utils.types import Sample
+    from relax.utils.utils import convert_samples_to_train_data
+
+    args = _args(
+        score_centering_vocab_size=3,
+        rollout_top_logprobs_num=2,
+        calculate_per_token_loss=True,
+        recompute_loss_function=False,
+        global_batch_size=2,
+        custom_convert_samples_to_train_data_path=None,
+        use_rollout_indexer_replay=False,
+        debug_train_only=False,
+        multimodal_keys=None,
+        use_opd=False,
+        reward_key=None,
+        custom_reward_post_process_path=None,
+        rewards_normalization=False,
+    )
+    rows, logits = _samples_and_logits(args.rollout_temperature)
+    rows = rows[:2]
+    logits = logits[:, : sum(len(row["tokens"]) for row in rows)]
+    samples = [
+        Sample(
+            index=i,
+            tokens=row["tokens"].tolist(),
+            response_length=len(row["mask"]),
+            reward=1.0,
+            loss_mask=row["mask"].int().tolist(),
+            rollout_log_probs=row["sample_q"].tolist(),
+            rollout_topk_token_ids=row["head_ids"].int().numpy(),
+            rollout_topk_log_probs=row["head_q"].numpy(),
+        )
+        for i, row in enumerate(rows)
+    ]
+    td = convert_samples_to_train_data(args, samples)
+    assert td["rollout_topk_token_ids"].dtype == torch.int32
+    # Unbind the jagged TensorDict just as the TP reader does; exercise the real
+    # training ingress and outer loss on CPU.
+    data = {
+        key: list(td[key].unbind())
+        for key in (
+            "tokens",
+            "loss_masks",
+            "rollout_topk_token_ids",
+            "rollout_topk_log_probs",
+            "rollout_topk_support_complete",
+            "rollout_log_probs",
+        )
+    }
+    data.update({key: td[key].tolist() for key in ("total_lengths", "response_lengths")})
+    monkeypatch.setattr(stream_dataloader.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    loss_module, _ = _backend(monkeypatch)
+    monkeypatch.setattr(loss_module, "compute_policy_opd_loss", lambda **kwargs: (None, {}))
+    stream_dataloader.post_process_rollout_data(args, data)
+    assert all(ids.dtype == torch.long for ids in data["rollout_topk_token_ids"])
+    direct = _batch(rows, range(len(rows)))
+    packed = {**direct, **data, "unconcat_tokens": data["tokens"]}
+
+    def reduced(batch):
+        scores = logits.clone().requires_grad_()
+        loss, count, log = loss_module.loss_function(args, batch, 1, scores)
+        loss = loss / count
+        return loss, torch.autograd.grad(loss, scores)[0], count, log["values"]
+
+    expected = reduced(direct)
+    assert expected[2] == 6 and expected[1].count_nonzero() > 0
+    for result, reference in zip(reduced(packed), expected, strict=True):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
 def test_score_centering_outer_empty_masked_and_dummy_microbatches_have_no_signal(monkeypatch):
     loss_module, _ = _backend(monkeypatch)
     monkeypatch.setattr(loss_module, "compute_policy_opd_loss", lambda **kwargs: (None, {}))

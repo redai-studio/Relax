@@ -129,6 +129,12 @@ def _validate_turbo_rollout_payload(args: Any, train_data: Any) -> None:
         raise ValueError("fsdp_turbo supports text GRPO only; multimodal rollout payloads are unsupported")
 
 
+def _flat_sc_tensor(values: np.ndarray) -> torch.Tensor:
+    row = values.ravel()
+    # from_numpy requires a writable buffer; native rollout arrays already are.
+    return torch.from_numpy(row if row.flags.writeable else row.copy())
+
+
 def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[Sample]]):
     """Convert inference generated samples to training data."""
     if getattr(args, "train_backend", None) == "fsdp_turbo" and getattr(args, "loss_type", None) != "sft":
@@ -264,11 +270,9 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         for sample in samples:
             validate_score_centering_sample(sample, args.rollout_top_logprobs_num, vocab_size=sc_vocab_size)
         for field in SCORE_CENTERING_FIELDS:
-            # TQ's numeric nested-list path expects one flat variable-length row
-            # per sample. Restore [R, K] at the training ingestion boundary.
-            train_data[field] = [getattr(sample, field).reshape(-1).tolist() for sample in samples]
+            train_data[field] = [_flat_sc_tensor(getattr(sample, field)) for sample in samples]
         train_data["rollout_topk_support_complete"] = [
-            torch.from_numpy(sample.rollout_topk_support_complete)
+            _flat_sc_tensor(sample.rollout_topk_support_complete)
             if sample.rollout_topk_support_complete is not None
             else torch.zeros(sample.response_length, dtype=torch.bool)
             for sample in samples
