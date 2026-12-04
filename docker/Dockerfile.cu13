@@ -442,7 +442,8 @@ FROM relax_ep as relax_hopper
 RUN --mount=type=bind,from=fa3_builder,source=/opt/fa3-wheels,target=/tmp/fa3-wheels \
     pip install --no-cache-dir --force-reinstall --no-deps /tmp/fa3-wheels/*.whl && \
     python -c "import torch; import flash_attn_3._C"
-ENV LD_LIBRARY_PATH=/usr/local/cuda/compat:/opt/sglang/lib/python3.12/site-packages/torch/lib:${LD_LIBRARY_PATH}
+# The launch scripts enable CUDA forward compatibility on older hosts.
+ENV LD_LIBRARY_PATH=/opt/sglang/lib/python3.12/site-packages/torch/lib:${LD_LIBRARY_PATH}
 
 FROM relax_ep as relax_blackwell
 
