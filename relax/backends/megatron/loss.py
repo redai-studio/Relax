@@ -750,6 +750,7 @@ def compute_advantages_and_returns(
         getattr(args, "is_vl_model", False)
         or rollout_data.get("multimodal_train_inputs") is not None
         or getattr(args, "uses_unsplit_forward", False),
+        args=args,
     )
 
     # return when not the last pp stage.

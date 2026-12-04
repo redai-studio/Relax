@@ -83,6 +83,7 @@ from .loss import loss_function, normalize_reduced_loss_metrics
 from .model_provider import (
     get_bridge_distributed_model,
     get_model_provider_func,
+    synchronize_unsplit_forward,
     validate_mtp_only_trainable_params,
     wrap_model_provider_with_freeze,
 )
@@ -589,6 +590,7 @@ def setup_model_and_optimizer(
             ModelType.encoder_or_decoder,
             wrap_with_ddp=role in ["actor", "critic"],
         )
+    synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
     validate_mtp_only_trainable_params(args, model)
     _configure_chunked_head_grad_sync(args, model)
