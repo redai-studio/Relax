@@ -117,4 +117,6 @@ class DeltaSyncConfig:
             raise ValueError("Delta mode flags must be boolean and transport must be tcp, nccl or nccl_socket")
         if config.auto_select and config.full_only:
             raise ValueError("auto_select and full_only are mutually exclusive")
+        if config.auto_select and config.anchor_interval in (1, 2):
+            raise ValueError("auto_select requires anchor_interval zero or at least 3 to measure a Delta probe")
         return config

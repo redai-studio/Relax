@@ -1414,7 +1414,7 @@ class DeviceDirectBackend(CommBackend):
                 if members is not None:
                     identities = [row[0] for row in members]
                     native_mesh = getattr(self, "_native_lookup_mesh", None)
-                    if delta_active and previous and previous["members"]:
+                    if (delta_active or auto) and previous and previous["members"]:
                         lookup["restarted"] = self._restarted_lookup_engines(previous["members"], members)
                     if not delta_active or auto:
                         if native_mesh is not None and native_mesh != identities:

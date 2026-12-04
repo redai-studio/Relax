@@ -283,6 +283,57 @@ def test_auto_reconnected_native_full_does_not_count_as_the_full_probe(case):
     assert torch.equal(case.model.weight, torch.tensor([4, 3], dtype=torch.bfloat16))
 
 
+def test_auto_native_full_retires_a_confirmed_restarted_lookup_owner(case, monkeypatch):
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    backend = case.backend
+    identity = dict(uuid="gpu", pid=10, created=1, epoch=0, pp_rank=0, tp_rank=0, seed=None, resumed=None)
+    backend.rollout_engines[0].flush_cache.remote = lambda **kwargs: [dict(identity)]
+    backend._frozen_lookups = lambda previous: (
+        dict(
+            attempt=str(backend.weight_version),
+            targets=[(0, "host", 80, 1, "engine")],
+            eligible=True,
+            same=False,
+            names=[],
+            stamps={},
+            publication=None,
+        ),
+        None,
+    )
+    retirements = []
+    backend.init_process_group_for_rollout = lambda *a, **kw: retirements.append(kw)
+    connect = case.wire.connect
+    connections = []
+
+    def reconnect(*args, **kwargs):
+        connections.append(kwargs.get("restarted", set()))
+        return connect(*args, **kwargs) or bool(connections[-1])
+
+    case.wire.connect = reconnect
+    case.publish([1, 1])
+    identity.update(pid=20, created=2)
+    case.publish([2, 1])
+    assert connections == [set(), {"engine"}]
+    assert retirements == [{"require_retirement": True}]
+    assert len(case.native) == 2 and case.source.acknowledged_version == "2"
+    assert case.backend._auto_sync_state["full_seconds"] is None
+
+
+def test_auto_native_prepare_stops_before_data_on_an_empty_message_exception(case):
+    case.publish([1, 1])
+    previous = case.source._acknowledged
+
+    def unavailable():
+        raise TimeoutError
+
+    case.wire.connect = lambda *args, **kwargs: unavailable()
+    with pytest.raises(RuntimeError, match="Native FULL delta baseline.*TimeoutError"):
+        case.publish([2, 1])
+    assert len(case.native) == 1
+    assert case.source.failed and case.source._pending is None
+    assert case.source._acknowledged is previous and case.source.acknowledged_version == "1"
+
+
 def _two_ranks(rank, rendezvous):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=45))
     native_group = dist.new_group([0], backend="gloo")
@@ -309,7 +360,14 @@ def test_auto_config_loads_the_opt_in_and_rejects_ambiguous_modes(tmp_path):
     path = tmp_path / "delta.json"
     path.write_text(json.dumps(dict(stream="auto", auto_select=True)))
     assert DeltaSyncConfig.load(path).auto_select
-    for options in (dict(auto_select=1), dict(auto_select=True, full_only=True)):
+    for options in (
+        dict(auto_select=1),
+        dict(auto_select=True, full_only=True),
+        dict(auto_select=True, anchor_interval=1),
+        dict(auto_select=True, anchor_interval=2),
+    ):
         path.write_text(json.dumps(dict(stream="auto", **options)))
         with pytest.raises(ValueError):
             DeltaSyncConfig.load(path)
+    path.write_text(json.dumps(dict(stream="auto", auto_select=True, anchor_interval=3)))
+    assert DeltaSyncConfig.load(path).anchor_interval == 3
