@@ -232,9 +232,9 @@ def validate_fsdp_turbo_args(args) -> None:
         problems.append("only --loss-type sft and policy_loss are supported")
     if not args.colocate:
         problems.append("--colocate is required (fsdp_turbo is colocate-only)")
-    if getattr(args, "fully_async", False):
+    if args.fully_async:
         problems.append("--fully-async is not supported")
-    if getattr(args, "hybrid", False):
+    if args.hybrid:
         problems.append("--hybrid is not supported")
     if args.sft_predict_interval is not None:
         problems.append("--sft-predict-interval is not supported (SFT on fsdp_turbo runs no rollout service)")

@@ -996,7 +996,16 @@ def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, 
     samples = {dataset.name: Sample(index=i, group_index=0) for i, dataset in enumerate(datasets)}
     monkeypatch.setattr(rollout_module, "_build_eval_samples", lambda args, dataset: [samples[dataset.name]])
     monkeypatch.setattr(rollout_module, "_agentic_eval_runtime_concurrency", lambda *args: 1)
-    runtime = SimpleNamespace(collect_agentic_kv_metrics=AsyncMock(return_value={}), shutdown=AsyncMock())
+    runtime = SimpleNamespace(
+        collect_agentic_kv_metrics=AsyncMock(return_value={}),
+        collect_first_request_metrics=AsyncMock(
+            side_effect=[
+                {"agentic/startup/first_ir_ready_count": 1.0},
+                {"agentic/startup/first_ir_ready_count": 2.0},
+            ]
+        ),
+        shutdown=AsyncMock(),
+    )
     monkeypatch.setattr(rollout_module.RuntimeDomain, "connect", AsyncMock(return_value=runtime))
 
     async def scored_groups(**kwargs):
@@ -1022,6 +1031,8 @@ def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, 
     assert {row["operation"] for row in rows} == {"eval"}
     assert {row["status"] for row in rows} == {"passed"}
     assert result.data["dataset_b"]["rewards"] == [1.5]
+    assert result.metrics["eval/dataset_a/agentic/startup/first_ir_ready_count"] == 1.0
+    assert result.metrics["eval/dataset_b/agentic/startup/first_ir_ready_count"] == 2.0
     assert runtime.shutdown.await_count == 2
 
 
@@ -1478,6 +1489,11 @@ def test_runtime_drop_joins_inflight_export_delivery(tmp_path, cancelled):
         runtime._resident_group_permits = asyncio.Semaphore(0)
         runtime._state_changed = asyncio.Event()
         runtime._cleanup_tasks = set()
+        runtime._reserved_group_shards = {}
+        runtime._session_capacity = None
+        runtime._require_resource_release = False
+        runtime._group_cleanup_tasks = {}
+        runtime._pending_capacity_cleanup = {}
 
         async def take():
             take_started.set()
@@ -2083,7 +2099,7 @@ def test_deferred_prepare_does_not_create_failed_or_duplicate_sessions(tmp_path,
             decision.set_result(False)
             assert await runtime.prepare_group(group_input, decision) is None
 
-        async def start_group(mode, group_id, specs):
+        async def start_group(mode, group_id, specs, *, startup_metrics_scope: str):
             binding.group_streams[group_id].first_request_barrier.set_result(True)
 
         binding.handle = SimpleNamespace(start_group=SimpleNamespace(remote=start_group))
@@ -2496,7 +2512,7 @@ def test_registration_error_after_shard_execution_has_only_one_session_end(tmp_p
         shard, _ = _session_observation_fixture(tmp_path)
         shard._groups.clear()
         shard._session_records.clear()
-        shard._start_session = lambda *a: (_ for _ in ()).throw(RuntimeError("launch failed"))
+        shard._start_session = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("launch failed"))
         binding = runtime_module._SessionShardBinding(
             "shard", SimpleNamespace(start_group=SimpleNamespace(remote=shard.start_group))
         )

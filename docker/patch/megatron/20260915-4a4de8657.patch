@@ -1067,10 +1067,68 @@ index b3b829b..8e21e01 100644
  
  
 diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
-index 4bb6d95..6a8d1c4 100644
+index 4bb6d954baec..a6a8d69a1f6c 100644
 --- a/megatron/core/ssm/gated_delta_net/gdn.py
 +++ b/megatron/core/ssm/gated_delta_net/gdn.py
-@@ -368,16 +368,17 @@ class GatedDeltaNet(_GDNBase):
+@@ -27,6 +27,7 @@
+     get_parameter_local_cp,
+     l2norm,
+ )
++from megatron.core.ssm.gated_delta_net.gate_precision import bf16_exp
+ from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx_range_push
+ 
+ 
+@@ -35,6 +36,9 @@
+ 
+     def _setup_variant_attrs(self):
+         """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
++        from relax.utils.env import Envs
++
++        self._gdn_bf16_exp_enabled = Envs.RELAX_QWEN38_GDN_BF16_EXP
+         self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
+         if self.config.deterministic_mode and self.gdn_pre_gated_delta_rule_fusion:
+             raise ValueError(
+@@ -86,8 +90,15 @@
+         """Compute the per-head log-decay g and the write strength beta."""
+         # ``gate_feats`` arrives in ``in_proj_split_names`` order: beta, then alpha.
+         beta, alpha = gate_feats
+-        g = -A_log_local_cp.exp() * F.softplus(alpha.float() + dt_bias_local_cp)  # In fp32
+-        beta = beta.float().sigmoid()
++        if getattr(self, "_gdn_bf16_exp_enabled", False) and alpha.dtype == torch.bfloat16:
++            a_exp = bf16_exp(A_log_local_cp)
++        else:
++            a_exp = A_log_local_cp.exp()
++        g = -a_exp * F.softplus(alpha.float() + dt_bias_local_cp)  # In fp32
++        # Ordinary Qwen3.5/Next retains FP32 gates and non-saturated gradients.
++        if self.config.linear_attention_beta_in_fp32:
++            beta = beta.float()
++        beta = beta.sigmoid()
+         return g, {"beta": beta.contiguous()}
+ 
+     @jit_fuser
+@@ -100,7 +111,7 @@
+         # Output gate. In the fused pre-GDR path, gate is a strided view of
+         # qkvzba's Z channels. Keep it 4-D so this pointwise operation reads Z
+         # through its strides instead of reshape() materializing a copy.
+-        y = y * self.act_fn(gate.float())
++        y = y * self.gate_act_fn(gate.float())
+         y = y.to(x_dtype)
+         return y
+ 
+@@ -307,7 +318,11 @@
+         """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
+         # Input projection
+         nvtx_range_push(suffix="in_proj")
+-        qkvzba, _ = self.in_proj(hidden_states)
++        if getattr(self.config, "_relax_qwen35_optimized", False):
++            from relax.models.qwen3_5.projection_hooks import run_projection
++            qkvzba, _ = run_projection(self.in_proj, hidden_states, self.in_proj)
++        else:
++            qkvzba, _ = self.in_proj(hidden_states)
+         nvtx_range_pop(suffix="in_proj")
+ 
+         qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
+@@ -368,21 +383,29 @@
                      "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. Padding "
                      "chunk-local causal-conv inputs can change later chunk numerics."
                  )
@@ -1084,7 +1142,11 @@ index 4bb6d95..6a8d1c4 100644
 -                chunkwise_cp_context,
 -                packed_seq_params=packed_seq_params,
 -            )
-+            with torch._dynamo.config.patch(disable=True):
++            from relax.models.qwen3_8.legacy_precision import prep_compile
++
++            with torch._dynamo.config.patch(
++                disable=not prep_compile()
++            ):
 +                query, key, value, gate, beta, g = self.pre_gated_delta_rule(
 +                    qkvzba,
 +                    batch,
@@ -1098,6 +1160,89 @@ index 4bb6d95..6a8d1c4 100644
              kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
              nvtx_range_pop(suffix="pre_gated_delta_rule")
  
+         nvtx_range_push(suffix="gated_delta_rule")
+-        core_attn_out, _ = self.gated_delta_rule(
++        rule = self.gated_delta_rule
++        if getattr(self.config, "_relax_qwen35_optimized", False):
++            from relax.models.qwen3_5.gdn_backend import rule
++        core_attn_out, _ = rule(
+             **kernel_inputs,
+             initial_state=None,
+             output_final_state=False,
+@@ -424,7 +447,11 @@
+ 
+         # Output projection
+         nvtx_range_push(suffix="out_proj")
+-        out, out_bias = self.out_proj(norm_out)
++        if getattr(self.config, "_relax_qwen35_optimized", False):
++            from relax.models.qwen3_5.projection_hooks import run_projection
++            out, out_bias = run_projection(self.out_proj, norm_out, self.out_proj)
++        else:
++            out, out_bias = self.out_proj(norm_out)
+         nvtx_range_pop(suffix="out_proj")
+ 
+         if self.recompute_norm_out and self.training:
+@@ -470,6 +497,10 @@
+     ):
+         """Prepare QKV, gate, beta, and decay tensors before the gated delta rule."""
+ 
++        if getattr(self.config, "_relax_qwen35_optimized", False):
++            from relax.models.qwen3_5.gdn_preprocessing import pre
++            return pre(self, qkvzba, batch, seq_len, cp_size_headwise,
++                       cp_group_headwise, cu_seqlens_q, chunkwise_cp_context, packed_seq_params)
+         qkvzba = qkvzba.transpose(0, 1)
+         qkv, gate, beta, alpha = torch.split(
+             qkvzba, self._get_feat_dim_split(cp_size_headwise), dim=-1
+diff --git a/megatron/core/ssm/gated_delta_net/gate_precision.py b/megatron/core/ssm/gated_delta_net/gate_precision.py
+new file mode 100644
+index 000000000000..719baf83f40f
+--- /dev/null
++++ b/megatron/core/ssm/gated_delta_net/gate_precision.py
+@@ -0,0 +1,44 @@
++# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++"""Explicit BF16 exp boundaries with eager-equivalent first-order gradients."""
++
++import torch
++
++
++@torch.library.custom_op("megatron_gdn::bf16_exp", mutates_args=())
++def bf16_exp(a_log: torch.Tensor) -> torch.Tensor:
++    """Keep FP32 parameter storage while materializing BF16 input and exp output."""
++    if a_log.dtype != torch.float32:
++        raise ValueError("GDN BF16 exp requires FP32 A_log storage")
++    return a_log.to(torch.bfloat16).exp().float()
++
++
++@bf16_exp.register_fake
++def _bf16_exp_fake(a_log: torch.Tensor) -> torch.Tensor:
++    return torch.empty_like(a_log, dtype=torch.float32)
++
++
++@torch.library.custom_op("megatron_gdn::bf16_exp_backward", mutates_args=())
++def _bf16_exp_backward(grad_output: torch.Tensor, exp_output: torch.Tensor) -> torch.Tensor:
++    # Eager cast backward first rounds the incoming gradient to BF16. ExpBackward
++    # multiplies it by the saved BF16 result and rounds that product before the
++    # original FP32 parameter receives it. Keep both boundaries opaque to Inductor.
++    grad_bf16 = grad_output.to(torch.bfloat16)
++    exp_bf16 = exp_output.to(torch.bfloat16)
++    return (grad_bf16 * exp_bf16).float()
++
++
++@_bf16_exp_backward.register_fake
++def _bf16_exp_backward_fake(grad_output: torch.Tensor, exp_output: torch.Tensor) -> torch.Tensor:
++    return torch.empty_like(exp_output, dtype=torch.float32)
++
++
++def _setup_context(ctx, inputs, output) -> None:
++    ctx.save_for_backward(output)
++
++
++def _backward(ctx, grad_output: torch.Tensor):
++    (exp_output,) = ctx.saved_tensors
++    return _bf16_exp_backward(grad_output, exp_output)
++
++
++bf16_exp.register_autograd(_backward, setup_context=_setup_context)
 diff --git a/megatron/core/tensor_parallel/random.py b/megatron/core/tensor_parallel/random.py
 index 8a76c8e..8f54840 100644
 --- a/megatron/core/tensor_parallel/random.py
@@ -5478,65 +5623,6 @@ index 0efb82142..f07a1f6a4 100644
 -        y = y * self.act_fn(gate.float())
 +        y = y * self.gate_act_fn(gate.float())
          y = y.to(x_dtype)
-diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
-index 6a8d1c4a3..dac49f22c 100644
---- a/megatron/core/ssm/gated_delta_net/gdn.py
-+++ b/megatron/core/ssm/gated_delta_net/gdn.py
-@@ -89,3 +89,6 @@ class GatedDeltaNet(_GDNBase):
-         g = -A_log_local_cp.exp() * F.softplus(alpha.float() + dt_bias_local_cp)  # In fp32
--        beta = beta.float().sigmoid()
-+        # Ordinary Qwen3.5/Next retains FP32 gates and non-saturated gradients.
-+        if self.config.linear_attention_beta_in_fp32:
-+            beta = beta.float()
-+        beta = beta.sigmoid()
-         return g, {"beta": beta.contiguous()}
-@@ -102,3 +105,3 @@ class GatedDeltaNet(_GDNBase):
-         # through its strides instead of reshape() materializing a copy.
--        y = y * self.act_fn(gate.float())
-+        y = y * self.gate_act_fn(gate.float())
-         y = y.to(x_dtype)
-@@ -309,3 +312,7 @@ class GatedDeltaNet(_GDNBase):
-         nvtx_range_push(suffix="in_proj")
--        qkvzba, _ = self.in_proj(hidden_states)
-+        if getattr(self.config, "_relax_qwen35_optimized", False):
-+            from relax.models.qwen3_5.projection_hooks import run_projection
-+            qkvzba, _ = run_projection(self.in_proj, hidden_states, self.in_proj)
-+        else:
-+            qkvzba, _ = self.in_proj(hidden_states)
-         nvtx_range_pop(suffix="in_proj")
-@@ -370,3 +377,7 @@ class GatedDeltaNet(_GDNBase):
-                 )
--            with torch._dynamo.config.patch(disable=True):
-+            from relax.models.qwen3_8.legacy_precision import prep_compile
-+
-+            with torch._dynamo.config.patch(
-+                disable=not prep_compile()
-+            ):
-                 query, key, value, gate, beta, g = self.pre_gated_delta_rule(
-@@ -385,3 +396,6 @@ class GatedDeltaNet(_GDNBase):
-         nvtx_range_push(suffix="gated_delta_rule")
--        core_attn_out, _ = self.gated_delta_rule(
-+        rule = self.gated_delta_rule
-+        if getattr(self.config, "_relax_qwen35_optimized", False):
-+            from relax.models.qwen3_5.gdn_backend import rule
-+        core_attn_out, _ = rule(
-             **kernel_inputs,
-@@ -427,3 +441,7 @@ class GatedDeltaNet(_GDNBase):
-         nvtx_range_push(suffix="out_proj")
--        out, out_bias = self.out_proj(norm_out)
-+        if getattr(self.config, "_relax_qwen35_optimized", False):
-+            from relax.models.qwen3_5.projection_hooks import run_projection
-+            out, out_bias = run_projection(self.out_proj, norm_out, self.out_proj)
-+        else:
-+            out, out_bias = self.out_proj(norm_out)
-         nvtx_range_pop(suffix="out_proj")
-@@ -473,2 +491,6 @@ class GatedDeltaNet(_GDNBase):
- 
-+        if getattr(self.config, "_relax_qwen35_optimized", False):
-+            from relax.models.qwen3_5.gdn_preprocessing import pre
-+            return pre(self, qkvzba, batch, seq_len, cp_size_headwise,
-+                       cp_group_headwise, cu_seqlens_q, chunkwise_cp_context, packed_seq_params)
-         qkvzba = qkvzba.transpose(0, 1)
 diff --git a/megatron/core/ssm/mamba_context_parallel.py b/megatron/core/ssm/mamba_context_parallel.py
 index 0968571c3..92c4d0f46 100644
 --- a/megatron/core/ssm/mamba_context_parallel.py
@@ -10996,6 +11082,200 @@ diff --git a/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py b/megatron/cor
  
          if has_config_logger_enabled(config):
              log_config_to_disk(config, locals(), prefix=type(self).__name__)
+diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/transformer/hyper_connection.py
+--- a/megatron/core/transformer/hyper_connection.py
++++ b/megatron/core/transformer/hyper_connection.py
+@@ -909,6 +909,30 @@
+ # ============================================================================
+ 
+ 
++def _checkpoint_gated_residual_head(module, hidden_states):
++    """Opt-in native head recomputation; replay preserves FSDP module hooks."""
++    from relax.utils.env import Envs
++
++    if (
++        not Envs.RELAX_QWEN38_HC_HEAD_RECOMPUTE
++        or not module.training
++        or not torch.is_grad_enabled()
++        or not hidden_states.requires_grad
++    ):
++        return None
++    from megatron.core.tensor_parallel import checkpoint
++    from megatron.core.tensor_parallel.random import is_checkpointing
++    from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
++
++    if is_checkpointing() or is_graph_warmup() or is_graph_capturing():
++        return None
++    if not module.config.bf16 or module.config.fp8 or module.config.fp4:
++        raise ValueError("HC head recomputation requires BF16")
++    # Re-enter __call__ on replay: invoking forward directly would bypass
++    # the pre-forward parameter-gather hooks on non-unit FSDP modules.
++    return checkpoint(module, False, hidden_states)
++
++
+ def gated_residual_group_rmsnorm(x: Tensor, weight: Tensor, n: int, eps: float) -> Tensor:
+     """Zero-centered RMSNorm applied independently to each of the ``n`` residual streams.
+ 
+@@ -956,6 +980,9 @@
+     """Normalize flattened MTP hidden streams, matching the SGLang draft model."""
+ 
+     def forward(self, hidden_states: Tensor) -> Tensor:
++        checkpointed = _checkpoint_gated_residual_head(self, hidden_states)
++        if checkpointed is not None:
++            return checkpointed
+         shape = hidden_states.shape
+         assert shape[-2:] == (self.num_streams, self.hidden_size)
+         # MTP normalizes n*H jointly; backbone HC keeps independent stream norms.
+@@ -1160,6 +1187,9 @@
+ 
+     def forward(self, hidden_states: Tensor) -> Tensor:  # type: ignore[override]
+         """[s, b, n*C] streams -> [s, b, C] mixed output."""
++        checkpointed = _checkpoint_gated_residual_head(self, hidden_states)
++        if checkpointed is not None:
++            return checkpointed
+         block_input, _ = self._mix(hidden_states)
+         return block_input
+ 
+
+diff --git a/megatron/core/transformer/ple_input_halo_cp.py b/megatron/core/transformer/ple_input_halo_cp.py
+--- a/megatron/core/transformer/ple_input_halo_cp.py
++++ b/megatron/core/transformer/ple_input_halo_cp.py
+@@ -99,16 +99,20 @@
+     else:
+         raise ValueError("PLE transport must be halo or full")
+     embeddings = layer.ple_embedding(layer._ngram_ids.index_select(1, indices)).to(x.dtype)
+-    key = norm(layer.key_proj(embeddings), layer.norm_key.weight, layer.n, layer.norm_eps)
++    from relax.utils.env import Envs
++
++    chunk_rows = Envs.RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS
++    if chunk_rows < 0:
++        raise ValueError("PLE pointwise chunk rows must be nonnegative")
++    raw_key = layer.key_proj(embeddings)
+     value = layer.value_proj(embeddings)
+-    query = norm(x, layer.norm_query.weight, layer.n, layer.norm_eps)
+-    shape = (*x.shape[:2], layer.n, layer.hidden_size)
+-    gate = (key.float().view(shape) * query.float().view(shape)).sum(-1, keepdim=True) / math.sqrt(
+-        layer.hidden_size
+-    )
+-    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+-    gated = (torch.sigmoid(gate) * value.float().unsqueeze(-2)).to(x.dtype).reshape_as(x)
+-    normalized = norm(gated, layer.norm_conv.weight, layer.n, layer.norm_eps)
++    if chunk_rows > 0:
++        gated, normalized = _chunked_pointwise(layer, x, raw_key, value, chunk_rows)
++    else:
++        gated, normalized = _pointwise(
++            x, raw_key, value, layer.norm_key.weight, layer.norm_query.weight,
++            layer.norm_conv.weight, layer.n, layer.hidden_size, layer.norm_eps,
++        )
+     # Invalid prefix outputs are discarded; each retained output has its complete
+     # document-bounded halo in the same interval. Document starts retain zero padding.
+     position_tensor = torch.tensor(positions, device=x.device, dtype=torch.long).view(-1, 1)
+@@ -211,3 +215,38 @@
+     # when a later microbatch is prepared before an earlier one recomputes.
+     layer._cp_packed_seq_params.ple_input_halo_lengths = lengths
+     layer._cp_packed_seq_params.ple_input_halo_packed = packed
++
++
++def _chunked_pointwise(layer, x, raw_key, value, rows):
++    """Checkpoint independent rows; convolution and its adjoint stay unpartitioned."""
++    from torch.utils.checkpoint import checkpoint
++
++    # Frozen FSDP views may be released after forward; retain only small owned copies.
++    key_weight = layer.norm_key.weight.detach().clone()
++    query_weight = layer.norm_query.weight.detach().clone()
++    conv_weight = layer.norm_conv.weight.detach().clone()
++    n, channels, eps = layer.n, layer.hidden_size, layer.norm_eps
++
++    def pointwise(hidden, key_raw, values):
++        return _pointwise(hidden, key_raw, values, key_weight, query_weight, conv_weight, n, channels, eps)
++
++    pieces = []
++    # One SplitBackward joins all input gradients instead of zero-filling a
++    # full-sized input gradient for every independent SliceBackward.
++    for inputs in zip(x.split(rows, dim=0), raw_key.split(rows, dim=0), value.split(rows, dim=0)):
++        if torch.is_grad_enabled() and any(t.requires_grad for t in inputs):
++            pieces.append(checkpoint(pointwise, *inputs, use_reentrant=False, preserve_rng_state=False))
++        else:
++            pieces.append(pointwise(*inputs))
++    return tuple(torch.cat([piece[i] for piece in pieces], dim=0) for i in range(2))
++
++
++def _pointwise(hidden, key_raw, values, key_weight, query_weight, conv_weight, n, channels, eps):
++    key = norm(key_raw, key_weight, n, eps)
++    query = norm(hidden, query_weight, n, eps)
++    shape = (*hidden.shape[:2], n, channels)
++    gate = (key.float().view(shape) * query.float().view(shape)).sum(-1, keepdim=True) / math.sqrt(channels)
++    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
++    gated = (torch.sigmoid(gate) * values.float().unsqueeze(-2)).to(hidden.dtype).reshape_as(hidden)
++    normalized = norm(gated, conv_weight, n, eps)
++    return gated, normalized
+
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+@@ -521,6 +521,8 @@
+     ):
+         from relax.utils.env import Envs
+         if any(getattr(layer, "_relax_qsa_attention_retained", False) for layer in self.layers):
++            if Envs.RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD:
++                raise ValueError("Checkpoint CPU offload requires native full-layer recomputation")
+             from relax.models.qwen3_8.qsa_bridge_recompute import qsa_bridge_checkpointed_forward
+ 
+             return qsa_bridge_checkpointed_forward(self, hidden_states, attention_mask, context, context_mask, rotary_pos_emb, attention_bias, packed_seq_params, padding_mask, use_inner_fp8_context, visual_pos_masks, deepstack_visual_embeds)
+@@ -609,7 +611,7 @@
+ 
+         deepstack_visual_embeds_tuple = tuple(deepstack_visual_embeds) if deepstack_visual_embeds else ()
+ 
+-        def checkpoint_handler(forward_func):
++        def native_checkpoint_handler(forward_func):
+             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
+             if self.config.fp8:
+                 return te_checkpoint(
+@@ -639,6 +641,17 @@
+                     visual_pos_masks,
+                     *deepstack_visual_embeds_tuple,
+                 )
++
++        from relax.models.qwen3_8.checkpoint_offload import CheckpointPrefetchState, checkpoint_offload_context
++
++        prefetch_state = CheckpointPrefetchState()
++
++        def checkpoint_handler(forward_func):
++            with checkpoint_offload_context(
++                self, hidden_states, prefetch_state,
++                has_visual_inputs=visual_pos_masks is not None or bool(deepstack_visual_embeds),
++            ):
++                return native_checkpoint_handler(forward_func)
+ 
+         if self.config.recompute_method == "uniform":
+             # Uniformly divide the total number of Transformer layers and checkpoint
+
+diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/transformer/transformer_block.py
+--- a/megatron/core/transformer/transformer_block.py
++++ b/megatron/core/transformer/transformer_block.py
+@@ -639,12 +639,20 @@
+                 return (hidden_states, context)
+             return custom_forward
+ 
+-        def checkpoint_handler(forward_func):
++        def native_checkpoint_handler(forward_func):
+             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
+             if self.config.fp8 or self.config.fp4:
+                 return te_checkpoint(forward_func, self.config.distribute_saved_activations, tensor_parallel.random.get_cuda_rng_tracker, self.pg_collection.tp, hidden_states, attention_mask, context, context_mask, *rotary_pos_emb, padding_mask)
+             else:
+                 return tensor_parallel.checkpoint(forward_func, self.config.distribute_saved_activations, hidden_states, attention_mask, context, context_mask, *rotary_pos_emb, padding_mask)
++        from relax.models.qwen3_8.checkpoint_offload import CheckpointPrefetchState, checkpoint_offload_context
++
++        prefetch_state = CheckpointPrefetchState()
++
++        def checkpoint_handler(forward_func):
++            with checkpoint_offload_context(self, hidden_states, prefetch_state):
++                return native_checkpoint_handler(forward_func)
++
+         if self.config.recompute_method == 'uniform':
+             layer_idx = 0
+             while layer_idx < self.num_layers_per_pipeline_rank:
+
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py

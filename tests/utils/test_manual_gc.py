@@ -1,10 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import ast
 import gc
 from argparse import Namespace
 from collections.abc import Iterator
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -171,24 +169,17 @@ def test_negative_interval_fails_before_touching_gc_state(
     assert gc.isenabled() == initially_enabled
 
 
-def test_train_one_step_collects_after_clearing_gradients(args: Namespace, collect: Mock) -> None:
-    # Execute the production boundary, stopping before model computation needs CUDA.
-    source = Path(__file__).resolve().parents[2] / "relax/backends/megatron/model.py"
-    functions = [
-        node
-        for node in ast.parse(source.read_text()).body
-        if isinstance(node, ast.FunctionDef) and node.name in {"_prepare_mtp_training_window", "train_one_step"}
-    ]
-    module = ast.parse("from __future__ import annotations")
-    module.body.extend(functions)
+def test_train_one_step_collects_after_clearing_gradients(
+    args: Namespace, collect: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from relax.backends.megatron import model
+
+    # Run the complete production entrypoint. Stop after gradient cleanup,
+    # before the pipeline schedule would need a CUDA model.
     args.custom_megatron_before_train_step_hook_path = None
-    namespace = {
-        "get_args": lambda: args,
-        "capture_hooks": Mock(),
-        "collect_manual_gc": collect_manual_gc,
-        "PackingMetrics": Mock(side_effect=RuntimeError("stop before model computation")),
-    }
-    exec(compile(module, str(source), "exec"), namespace)
+    args.advantage_estimator = "grpo"
+    monkeypatch.setattr(model, "get_args", lambda: args)
+    monkeypatch.setattr(model, "PackingMetrics", Mock(side_effect=RuntimeError("stop before model computation")))
     events = []
     chunk = SimpleNamespace(zero_grad_buffer=lambda: events.append("model gradients"))
     optimizer = SimpleNamespace(zero_grad=lambda: events.append("optimizer gradients"))
@@ -196,5 +187,5 @@ def test_train_one_step_collects_after_clearing_gradients(args: Namespace, colle
     for step in range(7):
         events.clear()
         with pytest.raises(RuntimeError, match="stop before model computation"):
-            namespace["train_one_step"](args, step // 2, step % 2, [], [chunk], optimizer, None, 1, 1)
+            model.train_one_step(args, step // 2, step % 2, [], [chunk], optimizer, None, 1, 1)
         assert events == ["model gradients", "optimizer gradients"] + (["gc"] if step in (0, 6) else [])
