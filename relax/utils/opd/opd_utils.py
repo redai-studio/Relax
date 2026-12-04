@@ -853,7 +853,7 @@ def add_opd_arguments(parser: Any) -> Any:
 
 
 def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -> None:
-    shared = getattr(args, "opd_teacher_delta_dir", None)
+    shared = args.opd_teacher_delta_dir
     if shared and (is_offline or not is_managed_opd_teacher_colocate(args) or not args.opd_teacher_routes):
         raise ValueError("--opd-teacher-delta-dir requires colocated SGLang OPD with --opd-teacher-routes.")
 
@@ -867,7 +867,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
     # per-source metrics (compute_mopd_metrics) get a consistent value even when
     # the user didn't pass --opd-teacher-key. The arg default stays None so that
     # compute_mopd_metrics remains a no-op in non-OPD runs.
-    if getattr(args, "opd_teacher_key", None) is None:
+    if args.opd_teacher_key is None:
         args.opd_teacher_key = "data_source"
 
     if args.opd_type is None:
@@ -877,12 +877,12 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
     if args.opd_log_prob_top_k < 0:
         raise ValueError("--opd-log-prob-top-k must be >= 0.")
     student_eos_token_id = getattr(args, "opd_student_eos_token_id", None)
-    teacher_eos_token_id = getattr(args, "opd_teacher_eos_token_id", None)
+    teacher_eos_token_id = args.opd_teacher_eos_token_id
     if (student_eos_token_id is None) != (teacher_eos_token_id is None):
         raise ValueError("--opd-student-eos-token-id and --opd-teacher-eos-token-id must be set together.")
     if student_eos_token_id is not None and (student_eos_token_id < 0 or teacher_eos_token_id < 0):
         raise ValueError("OPD EOS token ids must be >= 0.")
-    teacher_response_prefix_token_ids = getattr(args, "opd_teacher_response_prefix_token_ids", None) or ()
+    teacher_response_prefix_token_ids = args.opd_teacher_response_prefix_token_ids or ()
     if any(token_id < 0 for token_id in teacher_response_prefix_token_ids):
         raise ValueError("OPD teacher response prefix token ids must be >= 0.")
     token_selection = args.opd_token_selection
@@ -926,7 +926,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
             "--opd-kl-coef=0.0 --opd-loss-coef=X for loss mode."
         )
 
-    if getattr(args, "opd_teacher_prompt_key", None) is not None:
+    if args.opd_teacher_prompt_key is not None:
         if args.opd_type != "sglang":
             raise ValueError(
                 "--opd-teacher-prompt-key currently only supports --opd-type=sglang "
@@ -934,7 +934,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
                 "yet rebuild a teacher-side data_iterator from teacher_tokens."
             )
 
-    if getattr(args, "opd_teacher_image_key", None) is not None:
+    if args.opd_teacher_image_key is not None:
         if args.opd_type != "sglang":
             raise ValueError("--opd-teacher-image-key currently only supports --opd-type=sglang.")
         if not args.multimodal_keys:
@@ -984,7 +984,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
         # Relax-managed multi-teacher MOPD. The runtime URL map
         # (args.opd_teacher_routes_map) is populated at launch by
         # _start_managed_multi_teacher; here we only validate the spec.
-        opd_teacher_routes = getattr(args, "opd_teacher_routes", None)
+        opd_teacher_routes = args.opd_teacher_routes
         if opd_teacher_routes is not None:
             if getattr(args, "teacher_hf_checkpoint", None) is not None:
                 raise ValueError(
@@ -1005,7 +1005,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
                 log.info(
                     "MOPD managed multi-teacher enabled: %d teachers, key='%s', sources=%s",
                     len(routes_map),
-                    getattr(args, "opd_teacher_key", None) or "data_source",
+                    args.opd_teacher_key or "data_source",
                     list(routes_map.keys()),
                 )
 
