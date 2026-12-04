@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from relax.models.qwen3_8.activation_offload import _is_parameter_storage, configure_provider
+from relax.models.qwen3_8.activation_offload import _checkpoint_layer, _is_parameter_storage, configure_provider
 
 
 def _provider():
@@ -67,3 +67,14 @@ def test_activation_offload_recognizes_views_after_parameter_republication():
     assert not _is_parameter_storage(old_view, layer)
     assert _is_parameter_storage(layer.weight.detach().t(), layer)
     assert _is_parameter_storage(replacement[20:24], layer)
+
+
+def test_activation_offload_preserves_parameter_gradients_with_frozen_inputs():
+    weight = torch.nn.Parameter(torch.tensor([2.0, 3.0]))
+
+    def forward(*, hidden_states):
+        return hidden_states * weight
+
+    output = _checkpoint_layer(forward, (), {"hidden_states": torch.tensor([5.0, 7.0])})
+    output.sum().backward()
+    torch.testing.assert_close(weight.grad, torch.tensor([5.0, 7.0]))

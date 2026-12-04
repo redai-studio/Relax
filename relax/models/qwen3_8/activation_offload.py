@@ -3,10 +3,11 @@
 """Experimental QSA-layer activation offload using Transformer Engine 2.18.
 
 The last two decoder layers stay resident to give TE a copy/compute overlap
-window. GDN layers, MTP and heads remain resident. GDN and MoE use MCore's
-native checkpoints; there is no second transfer scheduler here. Only sequential
-PP=1 training is supported, with each microbatch's backward completed before
-the next forward.
+window. GDN layers use whole-layer MCore checkpoints, except layers containing
+PLE, which retain selective GDN/MoE checkpoints. QSA layers checkpoint MoE; MTP
+and heads remain resident. There is no second transfer scheduler. Only
+sequential PP=1 training is supported, with each microbatch's backward
+completed before the next forward.
 """
 
 from functools import wraps
@@ -77,10 +78,36 @@ def _is_parameter_storage(tensor: torch.Tensor, layer: torch.nn.Module) -> bool:
     )
 
 
+def _checkpoint_layer(native_forward: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    """Checkpoint inside the existing FSDP unit without changing module
+    names."""
+    inputs = (*args, *kwargs.values())
+    if not any(isinstance(value, torch.Tensor) and value.requires_grad for value in inputs):
+        # A frozen embedding can leave the first layer without a differentiable
+        # input. Reentrant checkpointing would also drop its parameter gradients.
+        return native_forward(*args, **kwargs)
+    from megatron.core.tensor_parallel import checkpoint
+
+    positional_count = len(args)
+    keys = tuple(kwargs)
+
+    def replay(*inputs: Any) -> Any:
+        return native_forward(*inputs[:positional_count], **dict(zip(keys, inputs[positional_count:])))
+
+    # Include keyword tensors, especially hidden_states, in autograd's inputs.
+    # The replay closure retains no original tensor arguments.
+    return checkpoint(replay, False, *inputs)
+
+
 class _DecoderOffload:
     """Adapt TE's saved tensor hooks without transferring FSDP weight views."""
 
-    def __init__(self, layers: list[torch.nn.Module], offload_layers: set[int] | None = None) -> None:
+    def __init__(
+        self,
+        layers: list[torch.nn.Module],
+        offload_layers: set[int] | None = None,
+        checkpoint_layers: set[int] | None = None,
+    ) -> None:
         from transformer_engine.pytorch import cpu_offload
 
         if version("transformer-engine").split(".")[:2] != ["2", "18"] or cpu_offload.NVTE_CPU_OFFLOAD_V1:
@@ -96,6 +123,9 @@ class _DecoderOffload:
         # this adapter relies on the synchronizer's push/pop implementation.
         self.synchronizer = self.context.offload_synchronizer
         self.offload_layers = frozenset(range(len(layers)) if offload_layers is None else offload_layers)
+        self.checkpoint_layers = frozenset(checkpoint_layers or ())
+        if self.checkpoint_layers & self.offload_layers:
+            raise ValueError("Whole-layer checkpoints and offload must select disjoint layers")
         self.next_layer = 0
         self.pending_backward = False
         for index, layer in enumerate(layers):
@@ -123,8 +153,16 @@ class _DecoderOffload:
                 raise RuntimeError(
                     "Activation offload requires ordered layers and a completed backward per microbatch"
                 )
-            with self.context, torch.autograd.graph.saved_tensors_hooks(pack, self.synchronizer.pop_tensor):
-                result = native_forward(*args, **kwargs)
+            if index in self.checkpoint_layers:
+                # Advance an empty TE group, then save the layer input on GPU.
+                # The original FSDP output hook gathers weights before replay;
+                # its input hook releases them after checkpoint backward.
+                with self.context:
+                    pass
+                result = _checkpoint_layer(native_forward, args, kwargs)
+            else:
+                with self.context, torch.autograd.graph.saved_tensors_hooks(pack, self.synchronizer.pop_tensor):
+                    result = native_forward(*args, **kwargs)
             hidden = result[0] if isinstance(result, tuple) else result
             self.commit(hidden)
             self.next_layer += 1
@@ -197,10 +235,22 @@ def install(chunks: list[torch.nn.Module]) -> None:
                 parameter.requires_grad for parameter in module.indexer.parameters()
             ):
                 raise ValueError("Activation offload requires frozen QSA indexer parameters")
-    stack._relax_activation_offload = _DecoderOffload(layers, offload_layers)
+    checkpoint_layers = {
+        index
+        for index, layer in enumerate(layers)
+        if index not in offload_layers and getattr(layer, "per_layer_embedding", None) is None
+    }
+    for index in checkpoint_layers:
+        layers[index].self_attention.recompute_gdn = False
+        for module in layers[index].modules():
+            if isinstance(module, MoELayer):
+                module.moe_layer_recompute = False
+    stack._relax_activation_offload = _DecoderOffload(layers, offload_layers, checkpoint_layers)
     logger.info(
-        "Qwen3.8 activation offload enabled for %d/%d QSA layers; GDN layers, last two layers, MTP and heads "
-        "stay resident. TE retains small/noncontiguous saves; parameter storage stays under FSDP ownership.",
+        "Qwen3.8 activation offload enabled for %d/%d QSA layers; %d GDN layers use whole-layer checkpoints. "
+        "PLE layers retain selective checkpoints. Last two layers, MTP and heads have no transfers. "
+        "TE retains small/noncontiguous saves; parameter storage stays under FSDP ownership.",
         sum(index < len(layers) - 2 for index in offload_layers),
         len(offload_layers),
+        len(checkpoint_layers),
     )

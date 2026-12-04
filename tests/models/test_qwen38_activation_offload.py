@@ -35,25 +35,31 @@ class _Layer(torch.nn.Module):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.randn(512, 512, device="cuda", dtype=torch.bfloat16) / 512**0.5)
         self.branch = _CheckpointedBranch()
+        self.checkpoint_branch = True
         self.calls = 0
 
     def forward(self, hidden):
         self.calls += 1
         # Ordinary contiguous weight views must remain under FSDP ownership.
         hidden = torch.sin(hidden @ self.weight.view_as(self.weight))
-        hidden = hidden + checkpoint(self.branch, hidden, use_reentrant=True)
+        branch = checkpoint(self.branch, hidden, use_reentrant=True) if self.checkpoint_branch else self.branch(hidden)
+        hidden = hidden + branch
         return hidden, None
 
 
-@pytest.mark.parametrize("offload_layers", [None, {1, 3}])
-def test_activation_offload_transfers_and_preserves_gradients_across_microbatches(offload_layers):
+@pytest.mark.parametrize("offload_layers,checkpoint_layers", [(None, None), ({1, 3}, None), ({1, 3}, {0, 2})])
+def test_activation_offload_transfers_and_preserves_gradients_across_microbatches(offload_layers, checkpoint_layers):
     te = pytest.importorskip("transformer_engine.pytorch.cpu_offload")
     if version("transformer-engine").split(".")[:2] != ["2", "18"] or te.NVTE_CPU_OFFLOAD_V1:
         pytest.skip("Adapter requires the TE 2.18 v2 offload engine")
     torch.manual_seed(812)
     reference = torch.nn.ModuleList([_Layer() for _ in range(4)])
     actual = deepcopy(reference)
-    adapter = _DecoderOffload(list(actual), offload_layers)
+    if checkpoint_layers:
+        pytest.importorskip("megatron.core.tensor_parallel")
+        for index in checkpoint_layers:
+            actual[index].checkpoint_branch = False
+    adapter = _DecoderOffload(list(actual), offload_layers, checkpoint_layers)
     for iteration, rows in enumerate((1024, 1280), start=1):
         x = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         y = x.detach().clone().requires_grad_()
@@ -61,7 +67,7 @@ def test_activation_offload_transfers_and_preserves_gradients_across_microbatche
         for layer in reference:
             expected = layer(expected)[0]
         for layer in actual:
-            result = layer(result)[0]
+            result = layer(hidden=result)[0]
         assert adapter.synchronizer.get_offloaded_total_size_mb() > 0
         # Unselected/resident groups stay empty; weight views never become CPU saves.
         for index, state in adapter.synchronizer.layer_states.items():
@@ -79,7 +85,9 @@ def test_activation_offload_transfers_and_preserves_gradients_across_microbatche
             parameter.grad = expected_parameter.grad = None
         assert not adapter.pending_backward
         assert adapter.synchronizer.get_offloaded_total_size_mb() == 0
-        assert all(layer.calls == iteration and layer.branch.calls == 2 * iteration for layer in actual)
+        for index, layer in enumerate(actual):
+            assert layer.calls == iteration * (2 if index in (checkpoint_layers or ()) else 1)
+            assert layer.branch.calls == 2 * iteration
     with torch.no_grad():
         hidden = torch.randn(7, 512, device="cuda", dtype=torch.bfloat16)
         for layer in actual:
