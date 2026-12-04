@@ -3,12 +3,16 @@
 """CPU-only bin packing shared by local and wholepack scheduling."""
 
 from argparse import Namespace
+from math import lcm
 
 
 def vl_cp_document_alignment(args: Namespace | None, tp_size: int, cp_size: int) -> int:
     # The Qwen3.8 SFT recipes need a complete MXFP8 tile per local shard.
     local_rows = 32 if getattr(args, "qwen38_sft_mok_packing", False) else 2
-    return tp_size * cp_size * local_rows
+    # Model-provided alignment applies to the full local shard.
+    unsplit_alignment = getattr(args, "unsplit_token_alignment", 1)
+    alignment = tp_size * cp_size * local_rows
+    return lcm(alignment, cp_size * unsplit_alignment) if unsplit_alignment > 1 else alignment
 
 
 def padded_document_length(length: int, alignment: int) -> int:

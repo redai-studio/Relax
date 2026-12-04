@@ -187,6 +187,7 @@ def _opd_args() -> SimpleNamespace:
         rollout_function_path="relax.engine.rollout.generate_rollout",
         eval_function_path=None,
         num_steps_per_rollout=None,
+        data_pad_size_multiplier=128,
         over_sampling_batch_size=None,
         num_epoch=None,
         num_rollout=1,
@@ -216,6 +217,8 @@ def _opd_args() -> SimpleNamespace:
         save_hf_fp8_quant_mode="block",
         save_hf_fp8_block_size=None,
         save_hf_post_hook_path=None,
+        use_rollout_indexer_replay=False,
+        use_rollout_mm_embedding_replay=False,
     )
 
 

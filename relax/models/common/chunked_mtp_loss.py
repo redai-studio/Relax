@@ -13,6 +13,7 @@ from megatron.core.transformer.multi_token_prediction import (
     roll_tensor,
 )
 
+from relax.backends.megatron.selective_logits import supports_selective_head_rows
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
@@ -290,7 +291,7 @@ def _main_update_token_normalization_enabled() -> bool:
         raise ValueError(f"Unsupported mtp_loss_normalization: {mode!r}")
     if (
         getattr(args, "loss_type", None) != "sft"
-        or not getattr(args, "enable_mtp_training", False)
+        or not args.enable_mtp_training
         or not getattr(args, "sft_chunked_logits", False)
         or not getattr(args, "calculate_per_token_loss", False)
         or getattr(args, "mtp_num_layers", None) != 1
@@ -394,7 +395,8 @@ def process_mtp_loss(
         and labels.shape[0] == 1
         and packed_seq_params is not None
         and getattr(packed_seq_params, "qkv_format", None) == "thd"
-        and (cp_group.size() if cp_group is not None else parallel_state.get_context_parallel_world_size()) in (0, 1)
+        and getattr(packed_seq_params, "relax_sft_selective_mtp_cp_size", 1)
+        == (cp_group.size() if cp_group is not None else 1)
     ):
         rows = getattr(packed_seq_params, "relax_sft_selective_mtp_rows", None)
         full_rows = getattr(packed_seq_params, "relax_sft_selective_full_rows", None)
@@ -411,6 +413,7 @@ def process_mtp_loss(
                 and row.numel() <= full_rows
                 for row in rows
             )
+            and supports_selective_head_rows(output_layer)
         ):
             selected_rows_by_depth = rows
             if not getattr(process_mtp_loss, "_selective_logged", False):

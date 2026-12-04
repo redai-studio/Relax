@@ -139,7 +139,15 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
         return process
 
     monkeypatch.setattr(module, "launch_server_process", launch)
-    engine = module.GenRMEngine(SimpleNamespace(rollout_external=False), rank=0)
+    engine = module.GenRMEngine(
+        SimpleNamespace(
+            rollout_external=False,
+            optimize_routing_replay=False,
+            sglang_external_model_package=None,
+            warm_hf_checkpoint_page_cache=False,
+        ),
+        rank=0,
+    )
     engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
     assert engine.process is process
     http_server.launch_server.assert_called_once_with(
@@ -168,7 +176,13 @@ def test_engine_rejects_mm_replay_without_local_capture(
 ):
     module = sglang_engine_module
     args = SimpleNamespace(
-        rollout_external=external, use_rollout_mm_embedding_replay=True, sglang_router_ip=None, sglang_router_port=None
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
+        rollout_external=external,
+        use_rollout_mm_embedding_replay=True,
+        sglang_router_ip=None,
+        sglang_router_port=None,
     )
     engine = module.SGLangEngine(args, rank=0)
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)
@@ -268,6 +282,9 @@ def test_distributed_update_selects_same_checkpoint_nextn_runners(
 ):
     module = sglang_engine_module
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
         rollout_external=external_draft is not None,
         sglang_router_ip=None,
         sglang_router_port=None,
@@ -437,6 +454,9 @@ def test_genrm_prefill_cuda_graph_respects_memory_saver_and_overrides(
     monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", fields))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
         genrm_num_gpus_per_engine=1,
         num_gpus_per_node=8,
         genrm_model_path="/test/genrm",
@@ -476,6 +496,8 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
     monkeypatch.setattr(module, "ServerArgs", server_args)
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=2,
         num_gpus_per_node=8,
         hf_checkpoint="/test/model",
@@ -488,6 +510,7 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
         fp16=False,
         sglang_disable_shared_experts_fusion=False,
         sglang_enforce_shared_experts_fusion=enforce,
+        use_rollout_indexer_replay=False,
     )
 
     result, _ = module._compute_server_args(
@@ -505,6 +528,8 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
     monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", [("custom_weight_loader", list, None)]))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda value: value)
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=2,
         num_gpus_per_node=8,
         hf_checkpoint="/test/model",
@@ -515,6 +540,7 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
         fp16=False,
+        use_rollout_indexer_replay=False,
         colocate=True,
     )
     result, _ = module._compute_server_args(
@@ -546,6 +572,8 @@ def test_policy_pd_routing_replay_accepts_configured_topology(monkeypatch, sglan
     )
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=2,
         num_gpus_per_node=8,
         hf_checkpoint="/test/model",
@@ -557,6 +585,7 @@ def test_policy_pd_routing_replay_accepts_configured_topology(monkeypatch, sglan
         use_rollout_routing_replay=True,
         sglang_disaggregation_mode=None,
         fp16=False,
+        use_rollout_indexer_replay=False,
     )
     result, _ = module._compute_server_args(
         args,
@@ -644,6 +673,9 @@ def _compute_engine_server_args(
     parser = add_sglang_arguments(argparse.ArgumentParser(add_help=False))
     parsed = parser.parse_args(cli)
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=gpus,
         genrm_num_gpus_per_engine=engine_gpus or 2,
         num_gpus_per_node=8,

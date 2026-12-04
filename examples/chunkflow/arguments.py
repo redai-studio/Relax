@@ -74,7 +74,7 @@ def validate_args(args: Namespace) -> None:
             "--use-chunkflow requires --calculate-per-token-loss: sample-mean loss would treat "
             "each chunk as a separate sample and change the training objective."
         )
-    if getattr(args, "enable_mtp_training", False):
+    if args.enable_mtp_training:
         raise ValueError(
             "--use-chunkflow does not support --enable-mtp-training: "
             "chunk-local MTP labels omit supervision across chunk boundaries."
@@ -83,7 +83,7 @@ def validate_args(args: Namespace) -> None:
 
     algorithm = ALGORITHM_SPECS.get(args.advantage_estimator)
     if args.loss_type == "policy_loss" and (
-        getattr(args, "use_opsm", False)
+        args.use_opsm
         or (
             algorithm is not None
             and (
@@ -97,7 +97,7 @@ def validate_args(args: Namespace) -> None:
             "--use-chunkflow does not support sequence/batch-level objectives (GSPO/OPSM/M2PO): "
             "chunk-local statistics cannot replace full-response or batch reductions."
         )
-    if args.fully_async and getattr(args, "use_dynamic_batch_size", False):
+    if args.fully_async and args.use_dynamic_batch_size:
         raise ValueError(
             "--use-chunkflow does not support --fully-async with --use-dynamic-batch-size: "
             "streaming iterators have an unknown micro-batch count, but ChunkFlow requires a fixed plan. "

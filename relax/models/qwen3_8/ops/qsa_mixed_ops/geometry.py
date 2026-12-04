@@ -24,7 +24,7 @@ def validate_geometry(backend: str, q_heads: int, kv_heads: int, q_dim: int, k_d
             "integral local GQA groups (Q heads divisible by KV heads), and D256 for Q and K."
         )
 
-    if backend == "cute" and not 5 <= q_heads // kv_heads <= 128:
+    if backend == "cute" and q_heads // kv_heads > 128:
         raise NotImplementedError(
-            "CuTe QSA requires a local GQA group of 5–128 for its membership bitmask and MMA tile"
+            "CuTe QSA requires a local GQA group of 1–128 for its membership bitmask and MMA tile"
         )

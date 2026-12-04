@@ -35,6 +35,7 @@ def make_args(**overrides):
         multimodal_keys=None,
     )
     values.update(overrides)
+    values.setdefault("use_rollout_indexer_replay", False)
     return SimpleNamespace(**values)
 
 
