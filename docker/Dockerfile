@@ -134,6 +134,9 @@ RUN if [ -z "${PREBUILD_CACHE_TAR_URL}" ]; then \
 COPY docker/scripts/repair_te_wheel_metadata.py \
     docker/patch/transformer_engine/2.14.1-cu12-wheel-tag.patch /opt/relax/
 RUN pip install --no-cache-dir --no-deps pandas==3.0.6 pyarrow==24.0.0 && \
+    python -m pip install --no-cache-dir --only-binary=:all: --no-deps mooncake-transfer-engine==0.3.14 && \
+    python -c "import aiohttp, msgpack, requests; from mooncake.store import MooncakeDistributedStore" && \
+    command -v mooncake_master >/dev/null && \
     python /opt/relax/repair_te_wheel_metadata.py /opt/relax/2.14.1-cu12-wheel-tag.patch && \
     pip check && python -c "import pandas, pyarrow, datasets"
 

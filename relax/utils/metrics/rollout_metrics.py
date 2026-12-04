@@ -144,6 +144,10 @@ def _compute_prefix_cache_metrics(args: Namespace, all_samples: list[Sample]) ->
 
     metrics["prefix_cache_hit_rate"] = total_cached_tokens / total_prompt_tokens if total_prompt_tokens > 0 else 0.0
     metrics["avg_cached_tokens_per_sample"] = total_cached_tokens / num_samples
+    storage_tokens = sum(sample.prefix_cache_info.storage_cached_tokens for sample in all_samples)
+    if storage_tokens or getattr(args, "sglang_hicache_storage_backend", None):
+        metrics["prefix_cache_storage_cached_tokens"] = storage_tokens
+        metrics["prefix_cache_storage_hit_rate"] = storage_tokens / total_prompt_tokens if total_prompt_tokens else 0.0
     return metrics
 
 

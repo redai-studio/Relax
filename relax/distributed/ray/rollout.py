@@ -5569,6 +5569,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
     Note: ``init_http_client`` should be called separately before this,
     as the HTTP client is shared across all servers.
     """
+    args._mooncake_cache_namespace = uuid.uuid4().hex
     config = _resolve_sglang_config(args)
 
     servers: dict[str, RolloutServer] = {}
