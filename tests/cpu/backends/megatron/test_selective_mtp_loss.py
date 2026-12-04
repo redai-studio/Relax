@@ -268,6 +268,7 @@ def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
     monkeypatch.setattr(patch, "_chunked_head_ce", chunked)
     config = SimpleNamespace(
         mtp_num_layers=2,
+        megatron_to_hf_mode="raw",
         mtp_loss_scaling_factor=0.3,
         calculate_per_token_loss=True,
         cross_entropy_loss_fusion=False,
@@ -408,6 +409,7 @@ def test_teacher_mask_multi_depth_loss_gradients_and_acceptance(monkeypatch, all
     )
     config = SimpleNamespace(
         mtp_num_layers=2,
+        megatron_to_hf_mode="raw",
         mtp_loss_scaling_factor=0.3,
         calculate_per_token_loss=True,
         cross_entropy_loss_fusion=False,

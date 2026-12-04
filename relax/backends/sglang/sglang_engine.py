@@ -729,7 +729,7 @@ class SGLangEngine(RayActor):
                 )
 
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
-        if getattr(self.args, "optimize_routing_replay", False):
+        if self.args.optimize_routing_replay:
             os.environ["RELAX_OPTIMIZE_ROUTING_REPLAY"] = "1"
 
         if Envs.RELAX_OPD_PER_POS_TOKEN_IDS:
@@ -744,7 +744,7 @@ class SGLangEngine(RayActor):
         # Must be set before launch_server_process() spawns child process
         # (multiprocessing start_method='spawn'), because the child inherits
         # the parent's os.environ at spawn time.
-        external_pkg = getattr(self.args, "sglang_external_model_package", None)
+        external_pkg = self.args.sglang_external_model_package
         if external_pkg:
             os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = external_pkg
             os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = external_pkg
@@ -757,7 +757,7 @@ class SGLangEngine(RayActor):
         # subprocess mmaps the safetensors. Applies uniformly to rollout / genrm /
         # teacher because they all take this path; the shared marker keyed by
         # abs_path collapses repeated calls on the same node to a single read.
-        if getattr(self.args, "warm_hf_checkpoint_page_cache", False):
+        if self.args.warm_hf_checkpoint_page_cache:
             from relax.utils.hf_page_cache import warm_hf_checkpoint_page_cache
 
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
@@ -2019,7 +2019,7 @@ def _uses_target_checkpoint_for_draft(server_args: dict) -> bool:
 
 
 def _enable_draft_weights_cpu_backup(args, sglang_overrides: dict | None = None) -> bool:
-    if getattr(args, "enable_mtp_training", False):
+    if args.enable_mtp_training:
         return False
 
     speculative_algorithm = getattr(args, "sglang_speculative_algorithm", None)
@@ -2275,7 +2275,7 @@ def _compute_server_args(
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
-    if getattr(args, "use_rollout_indexer_replay", False):
+    if args.use_rollout_indexer_replay:
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"

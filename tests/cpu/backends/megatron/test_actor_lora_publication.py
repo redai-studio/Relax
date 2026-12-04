@@ -36,6 +36,7 @@ def test_checkpoint_sender_uses_effective_rollout_quantization(monkeypatch, tmp_
         coordinator_url="http://coordinator.test",
         model_name="test-model",
         checkpoint_engine_backend="test",
+        sglang_config=None,
     )
     actor.model = []
     actor.lock = object()

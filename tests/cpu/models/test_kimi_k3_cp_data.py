@@ -53,7 +53,7 @@ def test_kimi_k3_processor_batch_model_keeps_only_k3_grid_on_cpu(monkeypatch, vi
     )
     grid = inputs["image_grid_thw"]
     mask = inputs.pop(KIMI_K3_SFT_LOSS_MASK)
-    args = SimpleNamespace(dynamic_context_parallel=False)
+    args = SimpleNamespace(dynamic_context_parallel=False, megatron_to_hf_mode="raw")
     spec = importlib.util.spec_from_file_location(
         "_k3_grid_configuration", Path(__file__).parents[3] / "relax/models/kimi_k3/configuration.py"
     )
@@ -143,10 +143,11 @@ def test_kimi_k3_processor_batch_model_keeps_only_k3_grid_on_cpu(monkeypatch, vi
     monkeypatch.setattr(module.dist, "all_reduce", lambda tensor, group: None)
     config = SimpleNamespace(
         provide_language_model=lambda **_: LanguageModel(),
+        megatron_to_hf_mode="raw",
         sequence_parallel=False,
         image_token_id=processor.tokenizer.convert_tokens_to_ids("<|media_pad|>"),
         vision_dp_when_tp=vision_mode == "tp_frozen",
-        vision_config=SimpleNamespace(merge_kernel_size=(2, 2), vt_hidden_size=3),
+        vision_config=SimpleNamespace(merge_kernel_size=(2, 2), vt_hidden_size=3, megatron_to_hf_mode="raw"),
     )
     model = module.KimiK3VLModel(config).eval()
     result = model(moved["tokens"], **mm_inputs)
@@ -234,7 +235,10 @@ def test_kimi_k3_cp_layout_consumes_real_prepacked_batch_and_loss_coordinates(mo
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "_build_vision_modules", lambda _: (torch.nn.Identity(), torch.nn.Identity()))
     config = SimpleNamespace(
-        provide_language_model=lambda **_: LanguageModel(), image_token_id=31, sequence_parallel=False
+        provide_language_model=lambda **_: LanguageModel(),
+        image_token_id=31,
+        sequence_parallel=False,
+        megatron_to_hf_mode="raw",
     )
     model = module.KimiK3VLModel(config).eval()
     output = model(batch["unsplit_tokens"], attention_mask=batch["unsplit_attention_mask"], packed_seq_params=packed)

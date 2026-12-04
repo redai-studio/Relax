@@ -398,7 +398,7 @@ def _chunked_sft_log_probs(
                 continue
 
         labels = targets[start:stop]
-        if getattr(args, "recompute_loss_function", False) and torch.is_grad_enabled():
+        if args.recompute_loss_function and torch.is_grad_enabled():
             # Checkpoint the head and CE together. Chunking only the forward
             # would still retain every chunk's full-vocabulary softmax until
             # backward, using O(sequence * vocabulary / TP) activation memory.
@@ -512,8 +512,8 @@ def get_log_probs_and_entropy(
             "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
         )
         unfused_wgrad = getattr(lm_head_forward, "_relax_unfused_head_wgrad", False)
-        if getattr(args, "recompute_loss_function", False) and not unfused_wgrad:
-            if not getattr(args, "recompute_loss_function_use_reentrant", True):
+        if args.recompute_loss_function and not unfused_wgrad:
+            if not args.recompute_loss_function_use_reentrant:
                 raise ValueError("Chunked SFT recomputation requires reentrant checkpointing to preserve main_grad")
             if getattr(args, "overlap_grad_reduce", False) and not getattr(
                 lm_head_forward, "_relax_chunked_grad_overlap_safe", False
@@ -529,7 +529,7 @@ def get_log_probs_and_entropy(
 
     # Keep entropy metrics, but skip saving entropy-backward activations when
     # the entropy term cannot affect the loss.
-    with_entropy_grad = with_entropy and getattr(args, "entropy_coef", 0.0) != 0
+    with_entropy_grad = with_entropy and args.entropy_coef != 0
     responses = get_responses(
         logits,
         args=args,
@@ -1047,7 +1047,7 @@ def policy_loss_function(
     if is_token_global:
         sum_of_sample_mean = _get_reinforce_plus_plus_mask_safe_reducer(sum_of_sample_mean, batch["loss_masks"])
 
-    true_on_policy = getattr(args, "true_on_policy_mode", False)
+    true_on_policy = args.true_on_policy_mode
     # In true on-policy mode, actor_fwd is absent so batch["log_probs"] is missing;
     # old_log_probs is derived inline from this forward (assigned after the pass below).
     if not true_on_policy:
@@ -1215,7 +1215,7 @@ def policy_loss_function(
             )
 
     # Determine pg_loss reducer: use custom if specified, otherwise default
-    if getattr(args, "custom_pg_loss_reducer_function_path", None) is not None:
+    if args.custom_pg_loss_reducer_function_path is not None:
         custom_pg_loss_reducer_func = load_function(args.custom_pg_loss_reducer_function_path)
         # Determine which loss_masks to use for pg_loss reducer
         pg_loss_masks = modified_response_masks if (args.get_mismatch_metrics or args.use_tis) else batch["loss_masks"]
@@ -1705,7 +1705,7 @@ def embedding_loss_function(
         padded_lengths=batch.get("padded_total_lengths"),
     )
     group = mpu.get_data_parallel_group(with_context_parallel=False)
-    loss_path = getattr(args, "custom_loss_function_path", None)
+    loss_path = args.custom_loss_function_path
     compute_loss = load_function(loss_path) if loss_path else infonce_loss
     mean_loss = compute_loss(
         features[::2], features[1::2], temperature=args.contrastive_temperature, process_group=group
@@ -1888,7 +1888,7 @@ def _compute_loss_and_metrics(
                 raise ValueError(f"Unknown loss type: {args.loss_type}")
 
     if args.recompute_loss_function:
-        use_reentrant = getattr(args, "recompute_loss_function_use_reentrant", True)
+        use_reentrant = args.recompute_loss_function_use_reentrant
         if use_reentrant and func is policy_loss_function:
             func = partial(func, reentrant_checkpoint=True)
         return checkpoint(

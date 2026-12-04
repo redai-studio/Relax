@@ -31,6 +31,9 @@ def test_get_log_probs_and_entropy_wires_entropy_grad(
     monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_group", lambda: None)
 
     args = Namespace(
+        custom_pg_loss_reducer_function_path=None,
+        recompute_loss_function=False,
+        recompute_loss_function_use_reentrant=True,
         allgather_cp=False,
         entropy_coef=entropy_coef,
         log_probs_chunk_size=-1,
@@ -77,6 +80,8 @@ def test_policy_checkpoint_entropy_matches_eager(monkeypatch, coef, reentrant, r
     kernel = Mock(wraps=loss_module.calculate_log_probs_and_entropy)
     monkeypatch.setattr(loss_module, "calculate_log_probs_and_entropy", kernel)
     args = Namespace(
+        custom_pg_loss_reducer_function_path=None,
+        recompute_loss_function=False,
         loss_type="policy_loss",
         task_type="causal_lm",
         advantage_estimator="grpo",
@@ -141,6 +146,9 @@ def test_sft_chunked_lm_head_matches_log_softmax_gradients(monkeypatch: pytest.M
     loss_weights = torch.tensor([0.25, -0.5, 1.5, 0.75], dtype=torch.float32)
     temperature = 0.7
     args = Namespace(
+        custom_pg_loss_reducer_function_path=None,
+        recompute_loss_function=False,
+        recompute_loss_function_use_reentrant=True,
         allgather_cp=False,
         entropy_coef=0.0,
         loss_type="sft",
@@ -193,6 +201,8 @@ def test_sft_chunked_allgather_cp_padding_rank_keeps_graph(monkeypatch: pytest.M
     weight = torch.ones(5, 3, dtype=torch.bfloat16, requires_grad=True)
     tokens = torch.tensor([2, 4, 1, 3, 2], dtype=torch.long)
     args = Namespace(
+        custom_pg_loss_reducer_function_path=None,
+        recompute_loss_function_use_reentrant=True,
         allgather_cp=True,
         entropy_coef=0.0,
         loss_type="sft",

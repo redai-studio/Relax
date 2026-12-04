@@ -291,7 +291,7 @@ def _main_update_token_normalization_enabled() -> bool:
         raise ValueError(f"Unsupported mtp_loss_normalization: {mode!r}")
     if (
         getattr(args, "loss_type", None) != "sft"
-        or not getattr(args, "enable_mtp_training", False)
+        or not args.enable_mtp_training
         or not getattr(args, "sft_chunked_logits", False)
         or not getattr(args, "calculate_per_token_loss", False)
         or getattr(args, "mtp_num_layers", None) != 1

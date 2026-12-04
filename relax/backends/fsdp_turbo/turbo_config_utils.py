@@ -238,7 +238,7 @@ def validate_fsdp_turbo_args(args) -> None:
         problems.append("--hybrid is not supported")
     if args.sft_predict_interval is not None:
         problems.append("--sft-predict-interval is not supported (SFT on fsdp_turbo runs no rollout service)")
-    if getattr(args, "kl_coef", 0.0) != 0:
+    if args.kl_coef != 0:
         problems.append("--kl-coef must be 0 (reference model is not supported)")
     if args.use_kl_loss:
         problems.append("--use-kl-loss is not supported")
@@ -264,7 +264,7 @@ def validate_fsdp_turbo_args(args) -> None:
         for name in ("normalize_advantages", "use_tis", "use_opd", "use_opsm", "custom_pg_loss_reducer_function_path"):
             if getattr(args, name, False):
                 problems.append(f"--{name.replace('_', '-')} is not implemented for fsdp_turbo RL")
-        if getattr(args, "entropy_coef", 0.0) != 0:
+        if args.entropy_coef != 0:
             problems.append("--entropy-coef must be 0 (entropy regularization is not implemented)")
         if float(getattr(args, "rollout_temperature", 1.0)) <= 0:
             problems.append("--rollout-temperature must be positive for RL log-probabilities")
