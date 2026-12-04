@@ -16,22 +16,37 @@ from tests.cpu.utils.test_arguments_opd_teacher_colocate import (
 arguments_module = _arguments_module_fixture
 
 
+def test_sft_reasoning_mask_is_opt_in(arguments_module):
+    arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser)
+    parser = arguments_module.get_slime_extra_args_provider()(argparse.ArgumentParser())
+    assert parser.parse_args([]).sft_mask_reasoning is False
+    args = parser.parse_args(["--loss-type", "sft", "--sft-mask-reasoning"])
+    assert args.sft_mask_reasoning is True
+    arguments_module._validate_sft_mask_reasoning_args(args)
+
+
 def test_sft_legacy_prepack_allows_single_in_flight_step(arguments_module):
-    args = SimpleNamespace(sft_max_in_flight_steps=1, sft_async_prepack=True, max_staleness=0)
+    args = SimpleNamespace(
+        sft_max_in_flight_steps=1, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+    )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
     assert args.max_staleness == 0
 
 
 def test_sft_legacy_prepack_allows_zero_max_staleness_without_alias(arguments_module):
-    args = SimpleNamespace(sft_max_in_flight_steps=None, sft_async_prepack=True, max_staleness=0)
+    args = SimpleNamespace(
+        sft_max_in_flight_steps=None, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+    )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
     assert args.max_staleness == 0
 
 
 def test_sft_async_prepack_maps_two_in_flight_steps_to_one_stale_step(arguments_module):
-    args = SimpleNamespace(sft_max_in_flight_steps=2, sft_async_prepack=True, max_staleness=0)
+    args = SimpleNamespace(
+        sft_max_in_flight_steps=2, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+    )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
 
@@ -39,7 +54,9 @@ def test_sft_async_prepack_maps_two_in_flight_steps_to_one_stale_step(arguments_
 
 
 def test_sft_without_async_prepack_allows_one_in_flight_step(arguments_module):
-    args = SimpleNamespace(sft_max_in_flight_steps=1, sft_async_prepack=False, max_staleness=0)
+    args = SimpleNamespace(
+        sft_max_in_flight_steps=1, sft_async_prepack=False, max_staleness=0, data_pad_size_multiplier=128
+    )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
 
@@ -47,7 +64,7 @@ def test_sft_without_async_prepack_allows_one_in_flight_step(arguments_module):
 
 
 def test_sft_rejects_zero_in_flight_steps(arguments_module):
-    args = SimpleNamespace(sft_max_in_flight_steps=0, max_staleness=0)
+    args = SimpleNamespace(sft_max_in_flight_steps=0, max_staleness=0, data_pad_size_multiplier=128)
     with pytest.raises(ValueError, match="must be >= 1"):
         arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
 
@@ -83,7 +100,7 @@ def test_offline_loss_selects_dataset_training(arguments_module, loss_type):
     args.per_rank_fetch = True
     args.sft_max_in_flight_steps = 2
 
-    arguments_module.slime_validate_args(args)
+    arguments_module.relax_validate_args(args)
 
     assert args.loss_type == ("sft" if loss_type in {"sft_loss", "sft-loss"} else loss_type)
     assert not args.compute_advantages_and_returns
@@ -140,7 +157,7 @@ def test_dpo_initial_reference_and_resume_keep_separate_checkpoint_roles(
         no_load_rng=load_mode == "finetune",
     )
 
-    arguments_module.slime_validate_args(args)
+    arguments_module.relax_validate_args(args)
 
     assert args.ref_load == str(reference)
     assert args.load == str(resume if load_mode == "resume" else reference)
@@ -171,7 +188,7 @@ def test_i2i_sft_preserves_native_checkpoint_and_image_batching(arguments_module
         no_load_rng=False,
         finetune=False,
     )
-    arguments_module.slime_validate_args(args)
+    arguments_module.relax_validate_args(args)
     assert args.load == str(tmp_path / "i2i_sft")
     assert args.start_rollout_id == 7
     assert not args.balance_data
@@ -187,3 +204,43 @@ def test_sft_packing_preserves_default_and_archived_recipe(arguments_module, cli
     parser = argparse.ArgumentParser()
     arguments_module.get_slime_extra_args_provider()(parser)
     assert parser.parse_args(cli).sft_packing_strategy == expected
+
+
+def test_sft_epoch_interval_overrides_native_megatron_parser_type(arguments_module):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--save-interval", type=int)
+    parser.add_argument("--eval-interval", type=int)
+    arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser)
+    arguments_module.get_slime_extra_args_provider()(parser)
+    args = parser.parse_args(["--loss-type", "sft", "--save-interval", "epoch", "--eval-interval", "epoch"])
+    assert args.save_interval == args.eval_interval == "epoch"
+    # `_parse_args_impl` merges the pre-parsed mode fields before validation;
+    # this case only needs the mode switch that the regular parser omits.
+    args.debug_rollout_only = False
+    arguments_module._validate_sft_epoch_eval_args(args)
+
+
+@pytest.mark.parametrize("mode", ["bridge", "raw"])
+@pytest.mark.parametrize("configured", [None, 7])
+def test_art_preserves_native_checkpoint_and_defers_the_cursor_to_its_backend(
+    arguments_module, tmp_path, mode, configured
+):
+    args = _opd_args()
+    vars(args).update(
+        generation_task="i2i",
+        train_backend="fsdp",
+        sampling_config={"algorithm": "art"},
+        use_opd=False,
+        load=str(tmp_path / "art"),
+        ref_load=None,
+        ref_ckpt_step=None,
+        start_rollout_id=configured,
+        megatron_to_hf_mode=mode,
+        no_load_optim=False,
+        no_load_rng=False,
+        finetune=False,
+    )
+    arguments_module.relax_validate_args(args)
+    assert args.load == str(tmp_path / "art")
+    assert args.start_rollout_id == configured
+    assert not args.no_load_optim and not args.no_load_rng and not args.finetune

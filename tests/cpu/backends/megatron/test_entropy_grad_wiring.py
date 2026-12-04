@@ -3,6 +3,7 @@
 """Regression tests for fused log-probability and entropy wiring."""
 
 from argparse import Namespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -30,13 +31,18 @@ def test_get_log_probs_and_entropy_wires_entropy_grad(
     monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_group", lambda: None)
 
     args = Namespace(
+        custom_pg_loss_reducer_function_path=None,
+        recompute_loss_function=False,
+        recompute_loss_function_use_reentrant=True,
         allgather_cp=False,
         entropy_coef=entropy_coef,
         log_probs_chunk_size=-1,
         loss_type="grpo",
+        advantage_estimator=None,
         opd_log_prob_top_k=0,
         qkv_format="thd",
         rollout_temperature=1.0,
+        mtp_only_training=False,
     )
     logits = torch.tensor(
         [[[1.0, 2.0, 3.0, 4.0], [4.0, 1.0, 0.5, 2.0], [-1.0, 3.0, 2.0, 0.0]]],
@@ -65,6 +71,70 @@ def test_get_log_probs_and_entropy_wires_entropy_grad(
     assert logits.grad is not None
 
 
+@pytest.mark.parametrize(
+    ("coef", "reentrant", "replay_entropy"), [(0.0, True, False), (0.1, True, True), (0.0, False, True)]
+)
+def test_policy_checkpoint_entropy_matches_eager(monkeypatch, coef, reentrant, replay_entropy):
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_group", lambda: None)
+    kernel = Mock(wraps=loss_module.calculate_log_probs_and_entropy)
+    monkeypatch.setattr(loss_module, "calculate_log_probs_and_entropy", kernel)
+    args = Namespace(
+        custom_pg_loss_reducer_function_path=None,
+        recompute_loss_function=False,
+        loss_type="policy_loss",
+        task_type="causal_lm",
+        advantage_estimator="grpo",
+        true_on_policy_mode=True,
+        use_opsm=False,
+        use_tis=False,
+        get_mismatch_metrics=False,
+        use_kl_loss=False,
+        eps_clip=0.2,
+        eps_clip_high=0.2,
+        entropy_coef=coef,
+        calculate_per_token_loss=True,
+        global_batch_size=1,
+        qkv_format="thd",
+        allgather_cp=False,
+        rollout_temperature=1.0,
+        log_probs_chunk_size=-1,
+        opd_token_selection="student_sampled",
+        recompute_loss_function_use_reentrant=reentrant,
+        mtp_only_training=False,
+    )
+    batch = {
+        "advantages": torch.tensor([1.0, -0.5]),
+        "unconcat_tokens": [torch.tensor([2, 1, 0])],
+        "total_lengths": [3],
+        "response_lengths": [2],
+        "loss_masks": [torch.tensor([1.0, 0.0])],
+    }
+    inputs = torch.tensor([[[1.0, -2.0, 0.5], [2.0, 0.0, -1.0], [0.0, 1.0, 2.0]]])
+
+    def run(recompute):
+        args.recompute_loss_function = recompute
+        logits = inputs.clone().requires_grad_()
+        loss, _, metrics = loss_module.loss_function(args, batch, 1, logits)
+        loss.backward()
+        entropy = metrics["values"][1 + metrics["keys"].index("entropy_loss")]
+        return loss.detach(), entropy, logits.grad
+
+    ref_logits = inputs.clone().requires_grad_()
+    # Only the first response token (target 1) contributes, with unit advantage and on-policy ratio 1.
+    log_probs = ref_logits[0, 0].log_softmax(dim=-1)
+    ref_entropy = -(log_probs.exp() * log_probs).sum()
+    ratio = (log_probs[1] - log_probs[1].detach()).exp()
+    ref_loss = -ratio - coef * ref_entropy
+    (ref_grad,) = torch.autograd.grad(ref_loss, ref_logits)
+
+    for loss, entropy, grad in (run(False), run(True)):
+        torch.testing.assert_close(grad, ref_grad)
+        torch.testing.assert_close(loss, ref_loss.detach())
+        torch.testing.assert_close(entropy, ref_entropy.detach())
+    assert [call.kwargs["with_entropy"] for call in kernel.call_args_list] == [True, True, replay_entropy]
+
+
 def test_sft_chunked_lm_head_matches_log_softmax_gradients(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 1)
     monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_group", lambda: None)
@@ -76,14 +146,19 @@ def test_sft_chunked_lm_head_matches_log_softmax_gradients(monkeypatch: pytest.M
     loss_weights = torch.tensor([0.25, -0.5, 1.5, 0.75], dtype=torch.float32)
     temperature = 0.7
     args = Namespace(
+        custom_pg_loss_reducer_function_path=None,
+        recompute_loss_function=False,
+        recompute_loss_function_use_reentrant=True,
         allgather_cp=False,
         entropy_coef=0.0,
         loss_type="sft",
+        advantage_estimator=None,
         opd_log_prob_top_k=0,
         qkv_format="thd",
         rollout_temperature=temperature,
         sft_chunked_logits=True,
         sft_logits_chunk_size=2,
+        mtp_only_training=False,
     )
 
     def lm_head_forward(hidden_sub: torch.Tensor) -> tuple[torch.Tensor, None]:
@@ -112,6 +187,60 @@ def test_sft_chunked_lm_head_matches_log_softmax_gradients(monkeypatch: pytest.M
     torch.testing.assert_close(actual_log_probs, expected_log_probs, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(hidden.grad, reference_hidden.grad, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(weight.grad, reference_weight.grad, atol=1e-6, rtol=1e-6)
+
+
+def test_sft_chunked_allgather_cp_padding_rank_keeps_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_rank", lambda: 3)
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_group", lambda: object())
+    monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_group", lambda: None)
+    monkeypatch.setattr(loss_module.dist.nn, "all_reduce", lambda value, group: value)
+
+    # Five real tokens padded to eight leave contiguous CP rank 3 with only padding.
+    hidden = torch.ones(1, 2, 3, dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.ones(5, 3, dtype=torch.bfloat16, requires_grad=True)
+    tokens = torch.tensor([2, 4, 1, 3, 2], dtype=torch.long)
+    args = Namespace(
+        custom_pg_loss_reducer_function_path=None,
+        recompute_loss_function_use_reentrant=True,
+        allgather_cp=True,
+        entropy_coef=0.0,
+        loss_type="sft",
+        advantage_estimator=None,
+        opd_log_prob_top_k=0,
+        qkv_format="thd",
+        rollout_temperature=1.0,
+        sft_chunked_logits=True,
+        sft_logits_chunk_size=2,
+        recompute_loss_function=True,
+        mtp_only_training=False,
+    )
+
+    def lm_head_forward(hidden_sub: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return torch.nn.functional.linear(hidden_sub, weight), None
+
+    def get_log_probs() -> torch.Tensor:
+        _, result = loss_module.get_log_probs_and_entropy(
+            hidden,
+            args=args,
+            unconcat_tokens=[tokens],
+            total_lengths=[5],
+            response_lengths=[5],
+            lm_head_forward=lm_head_forward,
+        )
+        return result["log_probs"][0]
+
+    log_probs = get_log_probs()
+    assert log_probs.shape == (1,)
+    assert log_probs.dtype == torch.float32
+    assert log_probs.requires_grad
+    torch.testing.assert_close(log_probs, torch.zeros_like(log_probs))
+    log_probs.sum().backward()
+    assert hidden.grad is not None
+    torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden))
+
+    with torch.no_grad():
+        assert not get_log_probs().requires_grad
 
 
 @pytest.mark.parametrize("entropy_grad", [False, True])
@@ -152,7 +281,7 @@ def test_allgather_cp_empty_response_keeps_graph_and_topk_shape(monkeypatch, tra
     loss_module._allgather_cp_redistribute(
         values,
         logits=torch.empty(1, 2, 5),
-        args=Namespace(qkv_format="thd"),
+        args=Namespace(qkv_format="thd", mtp_only_training=False),
         total_lengths=[10],
         response_lengths=[4],
     )

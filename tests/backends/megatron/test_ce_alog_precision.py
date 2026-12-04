@@ -114,7 +114,11 @@ def test_gdn_a_log_preserves_fp32_checkpoint_through_bf16_wrapper(device):
     from relax.backends.megatron.model_provider import configure_gdn_a_log_fp32
 
     config = SimpleNamespace(
-        params_dtype=torch.bfloat16, fp16=False, bf16=True, virtual_pipeline_model_parallel_size=None
+        params_dtype=torch.bfloat16,
+        fp16=False,
+        bf16=True,
+        virtual_pipeline_model_parallel_size=None,
+        megatron_to_hf_mode="raw",
     )
     # Use the installed GDN type without allocating its unrelated projections.
     layer = GatedDeltaNet.__new__(GatedDeltaNet)

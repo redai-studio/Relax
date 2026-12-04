@@ -36,9 +36,11 @@ def _setup(monkeypatch, labels, chunk_size, temperature):
     monkeypatch.setattr(loss_module, "validate_opd_topk_gather", lambda *_: None)
     monkeypatch.setattr(loss_module, "get_responses", lambda hidden, **_: iter([(hidden.squeeze(0), labels)]))
     return Namespace(
+        recompute_loss_function_use_reentrant=True,
         sft_logits_chunk_size=chunk_size,
         rollout_temperature=temperature,
         entropy_coef=0,
+        advantage_estimator=None,
         allgather_cp=False,
         recompute_loss_function=True,
     )

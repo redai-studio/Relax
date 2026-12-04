@@ -34,7 +34,13 @@ class _SaveSpy:
 
 
 def _spy(**over):
-    base = dict(save="/tmp/ckpt", save_interval=20, num_rollout=100, rotate_ckpt=False)
+    base = dict(
+        save="/tmp/ckpt",
+        save_interval=20,
+        num_rollout=100,
+        rotate_ckpt=False,
+        loss_type="policy_loss",
+    )
     base.update(over)
     return _SaveSpy(**base)
 
@@ -146,7 +152,7 @@ def test_empty_training_batch_does_not_advance_or_sync():
     from relax.utils.timer import Timer
 
     shell = object.__new__(FSDPTrainRayActor)
-    shell.args = SimpleNamespace()
+    shell.args = SimpleNamespace(sampling_config=None, loss_type="policy_loss")
     shell.policy_version = 7
     shell._load_train_batches = lambda *_args: []
     shell._assert_microbatch_count_aligned = lambda *_args: None
@@ -282,10 +288,17 @@ def test_run_step_evaluation_does_not_wait_before_final_step(monkeypatch):
 def _valid_args(**over):
     base = dict(
         train_backend="fsdp",
+        task_type="causal_lm",
+        advantage_estimator="grpo",
         generation_task="t2i",
+        loss_type="policy_loss",
         model_adapter_path="relax.models.qwen_image.adapter.QwenImageAdapter",
         model_path="/models/Qwen-Image",
         fsdp_trainable_mode="full",
+        fsdp_activation_checkpointing=False,
+        model_revision=None,
+        eps_clip=0.2,
+        debug_train_only=False,
         weight_sync_wire_dtype="bf16",
         rollout_num_gpus_per_engine=1,
         multimodal_keys={},
@@ -303,6 +316,24 @@ def _valid_args(**over):
         hybrid=False,
         kl_coef=0.0,
         use_kl_loss=False,
+        offload_train=False,
+        fsdp_cpu_offload=False,
+        use_streaming_dataset=False,
+        lora_adapter_mode=False,
+        lora_rank=0,
+        lora_dropout=0.0,
+        fsdp_master_dtype=None,
+        weight_sync_mode="full",
+        actor_num_nodes=1,
+        actor_num_gpus_per_node=8,
+        use_dynamic_batch_size=False,
+        max_tokens_per_gpu=None,
+        autoscaler_config=None,
+        save_hf=None,
+        load_debug_rollout_data=None,
+        save_debug_train_data=None,
+        fsdp_lr_scheduler="constant",
+        async_save=False,
     )
     base.update(over)
     return Namespace(**base)
@@ -482,7 +513,7 @@ def test_validate_rejects_unconsumed_flags():
 
 
 def test_validate_warns_but_accepts_inert_flags(caplog):
-    # async_save is forced by slime_validate_args alongside --rotate-ckpt, so it
+    # async_save is forced by relax_validate_args alongside --rotate-ckpt, so it
     # must warn rather than fail.
     validate_generative_config(_valid_args(async_save=True))
 
@@ -490,7 +521,7 @@ def test_validate_warns_but_accepts_inert_flags(caplog):
 def test_lr_at_step_constant_by_default():
     from relax.backends.fsdp.actor import lr_at_step
 
-    args = Namespace(lr_warmup_iters=0, fsdp_lr_scheduler="constant", lr_decay_iters=None, min_lr=0.0)
+    args = Namespace(lr_warmup_iters=0, fsdp_lr_scheduler="constant", lr_decay_iters=None, min_lr=0.0, kl_coef=0.0)
     assert lr_at_step(args, 0, 1e-5) == 1e-5
     assert lr_at_step(args, 500, 1e-5) == 1e-5
 
@@ -498,7 +529,7 @@ def test_lr_at_step_constant_by_default():
 def test_lr_at_step_warmup_then_cosine_decays_to_min():
     from relax.backends.fsdp.actor import lr_at_step
 
-    args = Namespace(lr_warmup_iters=10, fsdp_lr_scheduler="cosine", lr_decay_iters=110, min_lr=1e-6)
+    args = Namespace(lr_warmup_iters=10, fsdp_lr_scheduler="cosine", lr_decay_iters=110, min_lr=1e-6, kl_coef=0.0)
     assert lr_at_step(args, 0, 1e-4) == pytest.approx(1e-5)  # first warmup step
     assert lr_at_step(args, 9, 1e-4) == pytest.approx(1e-4)  # warmup complete
     assert lr_at_step(args, 110, 1e-4) == pytest.approx(1e-6)  # decayed to the floor

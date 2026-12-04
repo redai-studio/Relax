@@ -14,7 +14,7 @@ from numbers import Integral
 from types import SimpleNamespace
 from typing import Any
 
-from relax.utils.data.packing import get_binpack_partitions
+from relax.utils.data.packing import get_binpack_partitions, vl_cp_document_alignment
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
 from relax.utils.logging_utils import get_logger
 from relax.utils.training.flops_counter import _ESTIMATE_FUNC
@@ -184,7 +184,11 @@ def get_dp_packing_geometry(args: Namespace, task_name: str) -> dict[str, int] |
     unsplit = getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
     return dict(
         capacity=budget * cp,
-        sequence_alignment=tp * cp * 2 if cp > 1 and getattr(args, "qkv_format", "thd") == "thd" and unsplit else 1,
+        sequence_alignment=(
+            vl_cp_document_alignment(args, tp, cp)
+            if cp > 1 and getattr(args, "qkv_format", "thd") == "thd" and unsplit
+            else 1
+        ),
         microbatch_group_size=getattr(args, "flops_microbatch_group_size", 1),
         context_parallel_size=cp,
         tensor_parallel_size=tp,

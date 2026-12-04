@@ -89,9 +89,7 @@ async def run_episode(
     if sample.metadata.get("protocol_id") != VERSION:
         raise ValueError("Author-tag rollout is not the historical JSON protocol")
     prompt_ids = tokenizer.encode(sample.prompt, add_special_tokens=False)
-    if len(prompt_ids) > (
-        (getattr(args, "eval_max_prompt_len", None) if evaluation else None) or args.rollout_max_prompt_len
-    ):
+    if len(prompt_ids) > ((args.eval_max_prompt_len if evaluation else None) or args.rollout_max_prompt_len):
         raise ValueError("Full author-protocol prompt exceeds the fixed prompt budget")
     sample.tokens = list(prompt_ids)
     sample.rollout_tokens = list(prompt_ids)
@@ -103,7 +101,7 @@ async def run_episode(
     total_budget = sampling_params["max_new_tokens"]
     if type(total_budget) is not int or total_budget < 1 or args.max_turns < 1:
         raise ValueError("Positive response budget and turn count required")
-    context = getattr(args, "eval_max_context_len", None) if evaluation else None
+    context = args.eval_max_context_len if evaluation else None
     context = context or args.rollout_max_context_len
     try:
         for turn in range(args.max_turns):

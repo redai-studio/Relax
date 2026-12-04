@@ -57,8 +57,12 @@ def _setup(monkeypatch, *, cp=1, vpp=1, rank=0, peer_error=False, real_collectiv
         max_tokens_per_gpu=20,
         sft_packing_strategy="balanced",
         qkv_format="thd",
+        allgather_cp=False,
         dynamic_context_parallel=False,
         loss_type="sft",
+        task_type="causal_lm",
+        partial_rollout=False,
+        use_dynamic_global_batch_size=False,
         is_vl_model=True,
         context_parallel_size=cp,
         tensor_model_parallel_size=2,
@@ -189,13 +193,18 @@ def test_flops_full_batch_loss_gradients_and_fp32_update(monkeypatch, moe, per_t
     total_tokens = sum(mask.sum().item() for mask in masks)
     args = SimpleNamespace(
         loss_type="sft",
+        task_type="causal_lm",
+        advantage_estimator=None,
         calculate_per_token_loss=per_token,
         global_batch_size=len(lengths) - 1,
         qkv_format="thd",
         allgather_cp=False,
         rollout_temperature=1.0,
+        entropy_coef=0.0,
         log_probs_chunk_size=-1,
         recompute_loss_function=False,
+        mtp_only_training=False,
+        sft_chunked_logits=False,
     )
 
     def run(enabled):
