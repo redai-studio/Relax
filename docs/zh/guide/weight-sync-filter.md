@@ -26,10 +26,12 @@ Megatron 的 Qwen3.8 PLE 推荐使用专用选项：
 # 同时配置训练 worker 的环境；不能只设置提交端 shell。
 export QWEN38_PLE_CPU_OFFLOAD=1
 
-# 加入现有训练参数数组。
---freeze-params-name-list '(^|\.)per_layer_embedding\.' \
+# 合并到已有冻结列表，保留原有规则；这里以 Qwen3.8 的 indexer 为例。
+--freeze-params-name-list 'self_attention\.indexer\.' '(^|\.)per_layer_embedding\.' \
 --qwen38-skip-frozen-ple-sync
 ```
+
+不要重复追加 `--freeze-params-name-list`：重复声明会用最后一组值覆盖已有规则。
 
 `--qwen38-skip-frozen-ple-sync` 不负责冻结或 offload。它根据实际模型检查 PLE 表：找到目标表，且各训练 rank 上的目标表均位于 CPU、`requires_grad=False` 时，才生成 PLE 省传规则。检查也包括以持久化 buffer 保存的表。不满足条件时不启用该自动规则；不要以“传入了选项”代替检查实际冻结和设备状态。
 
@@ -56,7 +58,8 @@ export RAY_DASHBOARD_ADDRESS='http://<ray-head-ip>:8265'
 
 export EXP_NAME=qwen38-8l-grpo-ple-skip
 export QWEN38_SKIP_FROZEN_PLE_SYNC=1
-bash scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
+unset RAY_NO_WAIT
+bash scripts/entrypoint/ray-job.sh scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
 ```
 
 `MODEL_DIR` 直接指向实际 8 层 HF checkpoint，包含完整 PLE 表；`DATA_DIR` 下需要有 `dapo-math-17k/dapo-math-17k.jsonl`。脚本会配置 PLE 冻结、CPU offload 和 worker 环境传播，并在开关为 `1` 时添加 `--qwen38-skip-frozen-ple-sync`。
@@ -68,10 +71,11 @@ bash scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
 ```bash
 export EXP_NAME=qwen38-8l-grpo-full-sync
 export QWEN38_SKIP_FROZEN_PLE_SYNC=0
-bash scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
+unset RAY_NO_WAIT
+bash scripts/entrypoint/ray-job.sh scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
 ```
 
-独立对照使用不同的 `EXP_NAME`，避免加载另一组的 checkpoint。脚本将保存和恢复路径设为 `$SAVE_DIR/$EXP_NAME`，默认阻塞等待 Ray Job；显式设置 `RAY_NO_WAIT=1` 才异步提交。
+独立对照使用不同的 `EXP_NAME`，避免加载另一组的 checkpoint。脚本将保存和恢复路径设为 `$SAVE_DIR/$EXP_NAME`。取消设置 `RAY_NO_WAIT` 或将其设为空时，提交会阻塞等待 Ray Job 完成；任何非空值（包括 `0`）都会异步提交。
 
 ## 推理端权重卸载
 
