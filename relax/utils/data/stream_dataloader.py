@@ -1206,7 +1206,7 @@ def post_process_rollout_data(args, rollout_data):
     replay_consumer.receive_references(rollout_data)
     if (
         args.loss_type == "sft"
-        and getattr(args, "sft_selective_logits", True)
+        and getattr(args, "sft_selective_logits", False)
         and getattr(args, "task_type", "causal_lm") == "causal_lm"
     ):
         masks = rollout_data["loss_masks"]

@@ -591,7 +591,7 @@ def get_log_probs_and_entropy(
     # Keep entropy metrics, but skip saving entropy-backward activations when
     # the entropy term cannot affect the loss.
     with_entropy_grad = with_entropy and getattr(args, "entropy_coef", 0.0) != 0
-    batched = getattr(args, "batched_log_probs", True) and len(total_lengths) > 1 and not is_score_centering
+    batched = getattr(args, "batched_log_probs", False) and len(total_lengths) > 1 and not is_score_centering
     responses = get_responses(
         logits,
         args=args,
@@ -624,7 +624,7 @@ def get_log_probs_and_entropy(
     else:
         cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
         plans = None
-        if lm_head_forward is not None and getattr(args, "sft_selective_logits", True) and cp_size == 1:
+        if lm_head_forward is not None and getattr(args, "sft_selective_logits", False) and cp_size == 1:
             plans = selective_logit_rows
 
         def score(features: torch.Tensor, targets: torch.Tensor) -> dict[str, torch.Tensor]:

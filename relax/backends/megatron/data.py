@@ -927,7 +927,7 @@ def get_batch(
 
     args = get_args()
     if (
-        getattr(args, "sft_selective_logits", True)
+        getattr(args, "sft_selective_logits", False)
         and cp_size == 1
         and qkv_format == "thd"
         and (not has_mm_inputs or getattr(args, "sft_selective_multimodal_logits", False))

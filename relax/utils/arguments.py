@@ -610,20 +610,22 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--batched-log-probs",
                 action=argparse.BooleanOptionalAction,
-                default=True,
-                help="Score response tokens across samples within each microbatch before restoring sample order.",
+                default=False,
+                help="Score response tokens across samples within each microbatch before restoring sample order. "
+                "Disabled by default.",
             )
             parser.add_argument(
                 "--sft-selective-logits",
                 action=argparse.BooleanOptionalAction,
-                default=True,
-                help="Restrict eligible packed SFT output heads to supervised rows (THD, effective CP=1).",
+                default=False,
+                help="Restrict eligible packed SFT output heads to supervised rows (THD, effective CP=1). "
+                "Disabled by default.",
             )
             parser.add_argument(
                 "--sft-selective-multimodal-logits",
                 action=argparse.BooleanOptionalAction,
                 default=False,
-                help="Allow selective SFT projection for batches containing multimodal inputs.",
+                help="Allow selective SFT projection for multimodal batches when --sft-selective-logits is enabled.",
             )
             parser.add_argument(
                 "--sft-logits-chunk-size",

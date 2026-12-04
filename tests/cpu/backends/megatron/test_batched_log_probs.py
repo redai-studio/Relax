@@ -184,6 +184,7 @@ def test_sft_deferred_head_matches_dense_loss_and_gradients(monkeypatch, selecti
         mtp_only_training=False,
         calculate_per_token_loss=True,
         sft_chunked_logits=not selective,
+        sft_selective_logits=selective,
         sft_logits_chunk_size=2,
         rollout_temperature=0.75,
         global_batch_size=2,
