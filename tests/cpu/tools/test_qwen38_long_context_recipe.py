@@ -113,13 +113,14 @@ def test_native_recipe_cli_and_real_parser(tmp_path, monkeypatch, context, seq, 
     assert "--custom-dataset-class" not in argv
     assert option(argv, "--num-rollout") == "200"
     assert option(argv, "--load").endswith(f"qwen38-{context}-32gpu")
-    assert "--save" not in argv and "--use-clearml" not in argv
+    assert "--save" not in argv
     assert env["QWEN38_PLE_INPUT_HALO_TRANSPORT"] == mode
     assert json.loads(option(argv, "--train-env-vars"))["QWEN38_PLE_INPUT_HALO_TRANSPORT"] == mode
     assert not (tmp_path / "save").exists()
     import torch
 
     args = parse_recipe_args(monkeypatch, payload)
+    assert args.use_clearml
     assert (args.seq_length, args.context_parallel_size, args.pipeline_model_parallel_size) == (seq, cp, 2)
     assert (args.tensor_model_parallel_size, args.expert_model_parallel_size, args.global_batch_size) == (1, 8, 32)
     assert args.num_layers == 48 and args.mtp_num_layers == 1
