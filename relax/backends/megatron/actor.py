@@ -693,8 +693,9 @@ class MegatronTrainRayActor(TrainRayActor):
             self.checkpoint_engine_client = self._create_checkpoint_engine_client(role)
         else:
             logger.info("Offline SFT: skipping weight snapshots, rollout updater, and DCS client")
-        # empty cache after initialization
-        clear_memory()
+        # Decoder construction can leave a second PLE table in the pinned
+        # allocator cache. Reclaim unused host blocks before activation offload.
+        clear_memory(clear_host_memory=Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD)
 
         if getattr(self, "_use_dcs_hybrid_weight_sync", False) and self._active_model_tag != "actor":
             # LoRA export reads live tensors, so restore actor before the first DCS push.

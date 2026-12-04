@@ -2,6 +2,8 @@
 """HC fusion parity, checkpoint, parameter-publication and fallback checks."""
 
 import importlib.util
+from copy import deepcopy
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -217,6 +219,68 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine
 
 
 @gpu
+@pytest.mark.parametrize("triton", [False, True])
+def test_hc_offload_bounds_saved_activations_and_preserves_gradients(runtime, monkeypatch, triton):
+    from relax.models.qwen3_8.activation_offload import _DecoderOffload
+
+    te = pytest.importorskip("transformer_engine.pytorch.cpu_offload")
+    if version("transformer-engine").split(".")[:2] != ["2", "18"] or te.NVTE_CPU_OFFLOAD_V1:
+        pytest.skip("Requires the TE 2.18 v2 offload engine")
+    make, original = runtime
+    monkeypatch.setenv("RELAX_QWEN38_ACTIVATION_OFFLOAD", "1")
+    monkeypatch.setenv("RELAX_QWEN38_HC_RECOMPUTE", "1")
+    # The offload memory bound also applies when the ordinary HC path uses Triton.
+    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "1" if triton else "0")
+
+    class HCLayer(torch.nn.Module):
+        def __init__(self, hc, eager):
+            super().__init__()
+            self.hc = hc
+            self.eager = eager
+
+        def forward(self, hidden):
+            block, self.gate = original(self.hc, hidden) if self.eager else self.hc._mix(hidden)
+            return block, None
+
+    class Tail(torch.nn.Module):
+        def forward(self, hidden):
+            return torch.sin(hidden), None
+
+    torch.manual_seed(9814)
+    reference = torch.nn.ModuleList([HCLayer(make(hidden_size=2560, rank=320), True), Tail(), Tail()])
+    actual = deepcopy(reference)
+    actual[0].eager = False
+    adapter = _DecoderOffload(list(actual))
+    # Both lengths exceed TE's transfer threshold and exercise reuse after backward.
+    for rows in (512, 640):
+        x = torch.randn(rows, 1, 10240, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        y = x.detach().clone().requires_grad_()
+        expected, result = x, y
+        for layer in reference:
+            expected = layer(expected)[0]
+        for layer in actual:
+            result = layer(result)[0]
+        saved_bytes = sum(
+            tensor.numel() * tensor.element_size()
+            for state in adapter.synchronizer.layer_states.values()
+            for tensor in state.cpu_tensor_group.tensor_list
+        )
+        # Expanded FP32 intermediates previously multiplied host memory per HC.
+        # Allow small metadata saves, but bound transfers by the input activation.
+        assert 0 < saved_bytes <= 1.05 * x.numel() * x.element_size()
+        _close(result, expected)
+        _close(actual[0].gate, reference[0].gate)
+        (expected.float().square().mean() + reference[0].gate.float().square().mean()).backward()
+        (result.float().square().mean() + actual[0].gate.float().square().mean()).backward()
+        _close(y.grad, x.grad)
+        for parameter, reference_parameter in zip(actual.parameters(), reference.parameters()):
+            _close(parameter.grad, reference_parameter.grad)
+            parameter.grad = reference_parameter.grad = None
+        assert not adapter.pending_backward
+        assert adapter.synchronizer.get_offloaded_total_size_mb() == 0
+
+
+@gpu
 def test_hc_mixer_cache_limit_preserves_output_and_gradients(runtime):
     from torch import _dynamo
 
@@ -301,7 +365,7 @@ def test_hc_inner_recompute_matches_mcore_outer_gradients(
         calls.append(torch.is_grad_enabled())
         return compiled(*args)
 
-    monkeypatch.setattr(patch, "compiled_mix", lambda fixed_width: observed)
+    monkeypatch.setattr(patch, "compiled_mix", lambda fixed_width, offload_activations=False: observed)
     monkeypatch.setenv("RELAX_QWEN38_HC_RECOMPUTE", "1" if enabled else "0")
     monkeypatch.setenv("RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS", "8")
     result = tp_random.checkpoint(loss, False, x) if outer else loss(x)

@@ -117,12 +117,28 @@ def _supported(hc: Any, x: torch.Tensor, ensure_ready: Callable | None) -> bool:
     return True
 
 
-@lru_cache(maxsize=2)
-def compiled_mix(fixed_width: bool) -> Callable:
+@lru_cache(maxsize=4)
+def compiled_mix(fixed_width: bool, offload_activations: bool = False) -> Callable:
     # Other models and CPU fallbacks need not initialize Inductor at all.
     options = {"emulate_precision_casts": True}
     if fixed_width:
         options.update(shape_padding=False, unroll_reductions_threshold=0)
+    if offload_activations:
+        from torch._functorch import config as aot_config
+
+        def offload_backend(graph, inputs):
+            # HC's expanded FP32 intermediates are much larger than its input.
+            # Save/offload the input and rebuild intermediates in backward.
+            with aot_config.patch(activation_memory_budget=0.0):
+                return torch._inductor.compile(graph, inputs, options=options)
+
+        return torch.compile(
+            _qwen38_mix if fixed_width else gated_residual_mix,
+            dynamic=True,
+            # Eager fallback would retain the expanded intermediates again.
+            fullgraph=True,
+            backend=offload_backend,
+        )
     return torch.compile(
         _qwen38_mix if fixed_width else gated_residual_mix,
         dynamic=True,
@@ -186,12 +202,12 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
         and weights[2].shape == (10240, 320)
         and (inject is None or inject.shape == (4, 10240))
     )
-    if fixed_width and inject is not None and Envs.RELAX_QWEN38_HC_TRITON_MIX:
+    if fixed_width and inject is not None and Envs.RELAX_QWEN38_HC_TRITON_MIX and not offload_activations:
         from relax.models.qwen3_8.ops.hc_triton_mix import triton_mix
 
         fn = triton_mix
     else:
-        fn = compiled_mix(fixed_width)
+        fn = compiled_mix(fixed_width, offload_activations)
     if os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1" and torch.is_grad_enabled() and not offload_activations:
         from megatron.core.tensor_parallel.random import is_checkpointing
         from torch.utils.checkpoint import checkpoint
