@@ -31,11 +31,13 @@
 │   ├── log_probs.pt
 │   ├── entropy.pt
 │   ├── kl.pt
-│   └── advantages.pt
+│   ├── advantages.pt
+│   └── final_loss_masks.pt   # 可选：loss 侧最终目标 mask（见下）
 └── COMPLETE         # 完成哨兵（多 rank 时为 COMPLETE.<rank> + 最终 COMPLETE）
 ```
 
-- **文本走 JSON**：`index.json` 保存 JSON 兼容元数据（sample_id、group_index、长度、loss_mask、记录的 reward 等）；prompt/response 原文按 redaction policy 以 hash/截断代替。
+- **文本走 JSON**：`index.json` 保存 JSON 兼容元数据（sample_id、group_index、长度、loss_mask、记录的 reward 等）；prompt/response 原文按 redaction policy 以 hash/截断代替。per-sample 的 `loss_mask` 是**输入** mask 快照，不等于 loss 最终训练的目标（见下方 `final_loss_masks`）。
+- **`final_loss_masks` 是 loss 侧最终目标 mask**：step 级 payload，仅在 loss 路径确实发生过快照之后的下游置零（OPSM 的整序列 mask、rejection sampling 的 `tis_func`）时写出。它是输入 mask 与快照之后所有 loss 侧 mask 的逐元素乘积，审计侧据此可以陈述 loss 实际训练到的 token，并与 `index.json` 的输入 `loss_mask` 对照。无下游置零时该 payload 缺席——此时输入 mask 即最终 mask。replay adapter 不消费它，它只是审计输入。
 - **张量走 `weights_only=True`**：`payloads/` 只允许 `torch.Tensor`，读取时 `weights_only=True` 并递归拒绝 Python object。
 - **完整性**：writer 先写临时目录、再写 payload 与 manifest hash、最后原子 rename；缺少 `COMPLETE`、payload、rank shard 或 checksum 不一致时，在 stage 执行前失败。
 

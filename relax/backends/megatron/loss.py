@@ -1216,6 +1216,22 @@ def policy_loss_function(
                 sum_of_sample_mean, modified_response_masks
             )
 
+    # The mask the loss actually trains on, after every loss-side zeroing
+    # downstream of the training-input snapshot: OPSM zeroes a whole rejected
+    # sequence, a rejection-sampling tis_func rewrites its masks, and the
+    # input mask gates both. Recorded only for the replay bundle (detached, no
+    # CPU sync); the ordinary loss math never consumes this list. When neither
+    # side effect applies the input masks are the final ones, so no per-token
+    # product is materialized and the payload carries no second copy.
+    final_loss_masks = batch["loss_masks"]
+    if args.use_opsm:
+        opsm_slices = opsm_mask.split(response_lengths, dim=0)
+        final_loss_masks = [mask * slice for mask, slice in zip(final_loss_masks, opsm_slices, strict=True)]
+    if not is_score_centering and (args.get_mismatch_metrics or args.use_tis):
+        final_loss_masks = [
+            mask * modified for mask, modified in zip(final_loss_masks, modified_response_masks, strict=True)
+        ]
+
     # Determine pg_loss reducer: use custom if specified, otherwise default
     if getattr(args, "custom_pg_loss_reducer_function_path", None) is not None:
         custom_pg_loss_reducer_func = load_function(args.custom_pg_loss_reducer_function_path)
@@ -1311,6 +1327,7 @@ def policy_loss_function(
         total_lengths=total_lengths,
         reported_loss=reported_loss,
         micro_batch_index=batch.get("micro_batch_index"),
+        final_loss_masks=final_loss_masks,
     )
 
     if train_rollout_logprob_abs_diff is not None:

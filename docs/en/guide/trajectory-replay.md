@@ -31,11 +31,13 @@ A bundle is a directory:
 │   ├── log_probs.pt
 │   ├── entropy.pt
 │   ├── kl.pt
-│   └── advantages.pt
+│   ├── advantages.pt
+│   └── final_loss_masks.pt   # optional: loss-side final objective mask (see below)
 └── COMPLETE         # completion sentinel (COMPLETE.<rank> + final COMPLETE for multi-rank)
 ```
 
-- **Text goes through JSON**: `index.json` holds only JSON-compatible metadata (sample_id, group_index, lengths, loss_mask, recorded rewards, ...). Raw prompt/response text is replaced by hash/truncation per the redaction policy.
+- **Text goes through JSON**: `index.json` holds only JSON-compatible metadata (sample_id, group_index, lengths, loss_mask, recorded rewards, ...). Raw prompt/response text is replaced by hash/truncation per the redaction policy. The per-sample `loss_mask` is the **input** mask snapshot, not what the loss finally trained on (see `final_loss_masks` below).
+- **`final_loss_masks` is the loss-side final objective mask**: a step-level payload written only when the loss path had evidence of downstream zeroing (OPSM's whole-sequence mask, a rejection-sampling `tis_func`). It is the elementwise product of the input masks with every loss-side mask applied after that snapshot, so an audit can state the tokens the loss actually trained on and compare against `index.json`'s input `loss_mask`. Absent when no downstream zeroing applies — the input masks are then the final ones. The replay adapters do not consume it; it is an audit input.
 - **Tensors use `weights_only=True`**: `payloads/` accepts only `torch.Tensor`; loading is `weights_only=True` and recursively rejects Python objects.
 - **Integrity**: the writer stages into a temp directory, writes payloads and manifest hashes, then atomically renames. A missing `COMPLETE`, payload, rank shard, or a checksum mismatch fails before any stage runs.
 
