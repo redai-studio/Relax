@@ -4,7 +4,7 @@
 
 import ast
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,12 +30,16 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
     owner = next(
         node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "HfWeightIteratorBridge"
     )
-    method = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "_iter_hf_params")
+    methods = [
+        node
+        for node in owner.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"_iter_hf_params", "_load_non_expert_bucket"}
+    ]
     suffix = next(
         node
-        for node in tree.body
+        for node in ast.parse(source.with_name("streamed_row_projection.py").read_text()).body
         if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "_QWEN4EXP_PLE_TABLE_SUFFIX" for target in node.targets)
+        and any(isinstance(t, ast.Name) and t.id == "PLE_TABLE_SUFFIX" for t in node.targets)
     )
     infos = [
         SimpleNamespace(
@@ -64,8 +68,8 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
         assert name in dense_names
         return [(name, param)]
 
-    def ple_shards(name: str, param: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
-        assert name not in dense_names
+    def ple_shards(name: str, param: torch.Tensor, *, all_pp_stages: bool) -> Iterator[tuple[str, torch.Tensor]]:
+        assert all_pp_stages and name not in dense_names
         for shard in range(2):
             produced_shards.append((name, shard))
             yield f"{name}.shard{shard}", param + shard
@@ -84,11 +88,11 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
         _vanilla_key_map={},
         _async_weight_gather=async_mode,
         _gdn_split_sizes=gdn_split_sizes,
+        host_ple_sources={},
     )
     namespace = {
         "time": time,
         "torch": torch,
-        "Sequence": Sequence,
         "ParamInfo": SimpleNamespace,
         "dist": SimpleNamespace(get_rank=lambda: 1),
         "device_utils": SimpleNamespace(make_current_torch_device=lambda: torch.device("cpu")),
@@ -99,7 +103,8 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
         "all_gather_param": gather_sync,
         "all_gather_params_async": gather_async,
     }
-    exec(compile(ast.Module(body=[suffix, method], type_ignores=[]), str(source), "exec"), namespace)
+    exec(compile(ast.Module(body=[suffix, *methods], type_ignores=[]), str(source), "exec"), namespace)
+    actor._load_non_expert_bucket = namespace["_load_non_expert_bucket"].__get__(actor)
     stream = namespace["_iter_hf_params"](actor, {}, native_expert_export=False)
     assert produced_shards == []
     expected_shards = []
@@ -118,3 +123,50 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
         next(stream)
     assert async_calls == ([dense_names] if async_mode else [])
     assert sync_calls == ([] if async_mode else dense_names)
+
+
+@pytest.mark.parametrize("backup_pending", [False, True])
+def test_mixed_host_ple_keeps_ordinary_gather_and_backup_fence(monkeypatch, backup_pending):
+    from unittest.mock import Mock
+
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("megatron.bridge")
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+
+    host, dense = (SimpleNamespace(name=name, src_rank=0, attrs={}) for name in ("host", "dense"))
+    rows, weight = torch.arange(6).view(3, 2), torch.tensor([5])
+    actor = bridge.HfWeightIteratorBridge.__new__(bridge.HfWeightIteratorBridge)
+    actor.host_ple_sources = {"host": "host"}
+    actor._vanilla_key_map = {"dense": "dense", "host": "host"}
+    timeline = Mock()
+    monkeypatch.setattr(bridge, "device_module", timeline.device)
+
+    def gather(param, name):
+        timeline.gather(name)
+        return param
+
+    monkeypatch.setattr(bridge, "fsdp_gather_local_param", gather)
+    monkeypatch.setattr(bridge, "_pp_broadcast", lambda infos, params: timeline.pp([i.name for i in infos]))
+    monkeypatch.setattr(bridge, "_ep_broadcast", lambda infos, params: timeline.ep([i.name for i in infos]))
+
+    result = actor._load_non_expert_bucket(
+        [host, dense],
+        {"host": rows, "dense": weight},
+        torch.device("cpu"),
+        0,
+        None,
+        backup_done=object() if backup_pending else None,
+        use_fsdp=True,
+    )
+    if backup_pending:
+        timeline.device.current_stream.return_value.synchronize.assert_called_once()
+        timeline.device.synchronize.assert_not_called()
+    else:
+        timeline.device.synchronize.assert_called_once()
+        timeline.device.current_stream.assert_not_called()
+    assert [c[0] for c in timeline.mock_calls if not c[0].startswith("device.")] == ["gather", "pp", "ep", "gather"]
+    assert [c.args for c in timeline.gather.call_args_list] == [("dense",), ("host",)]
+    timeline.pp.assert_called_once_with(["dense"])
+    timeline.ep.assert_called_once_with(["dense"])
+    assert result[0] is rows
+    torch.testing.assert_close(result[1], weight)

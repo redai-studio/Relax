@@ -10,7 +10,7 @@ import time
 from argparse import Namespace
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from functools import partial
+from functools import partial, wraps
 from threading import Event
 from typing import Any, List
 
@@ -368,9 +368,30 @@ class _SFTPrepackedDeviceIterator:
         self._next_ready_event = None
 
 
+def _confirm_delta_after_publication(method):
+    @wraps(method)
+    def wrapped(actor, *args, **kwargs):
+        if not getattr(getattr(actor, "args", None), "memory_weight_sync_config", None):
+            return method(actor, *args, **kwargs)
+        backend = getattr(getattr(actor, "checkpoint_engine_client", None), "backend", None)
+        updater = backend if backend is not None else getattr(actor, "weight_updater", None)
+        delta = getattr(updater, "delta_exporter", None)
+        started = time.perf_counter()
+        with delta.publication(get_gloo_group()) if delta is not None else nullcontext():
+            result = method(actor, *args, **kwargs)
+        elapsed = time.perf_counter() - started
+        if delta is not None and delta.config.auto_select:
+            updater.record_auto_sync(elapsed)
+        return result
+
+    return wrapped
+
+
 class MegatronTrainRayActor(TrainRayActor):
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         super().set_rollout_manager(rollout_manager)
+        if hasattr(self, "checkpoint_engine_client"):
+            self.checkpoint_engine_client.backend.rollout_manager = rollout_manager
         config = ray.get(rollout_manager.get_lora_training_config.remote())
         self._managed_lora_publication = config is not None
         if config is not None:
@@ -649,7 +670,6 @@ class MegatronTrainRayActor(TrainRayActor):
                     role, weights_getter=lambda: self.weights_backuper.get("actor")
                 )
             else:
-                update_weight_cls = UpdateWeightFromTensor if self.args.colocate else UpdateWeightFromDistributed
                 # Push-side repack uses the effective rollout config: FP8 auto-routes
                 # through quantize_params_fp8, a compressed-tensors release through
                 # quantize_params_compressed_tensors, an unquantized BF16 dir is passed
@@ -661,6 +681,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 # would try to INT4-pack those BF16 tensors and SGLang would reject
                 # them with "weight_packed not found in params_dict".
                 push_quant_config = self._resolve_push_quantization_config()
+                update_weight_cls = UpdateWeightFromTensor if self.args.colocate else UpdateWeightFromDistributed
                 self.weight_updater = update_weight_cls(
                     self.args,
                     self.model,
@@ -3287,6 +3308,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 ray.get(handles)
 
     @timer
+    @_confirm_delta_after_publication
     def update_weights_fully_async(
         self,
         rollout_id,
@@ -3350,6 +3372,12 @@ class MegatronTrainRayActor(TrainRayActor):
                 except Exception:
                     # Publication is unconfirmed; retry after the next successful
                     # sync without stranding other ranks at their barrier.
+                    backend = getattr(self.checkpoint_engine_client, "backend", None)
+                    if getattr(backend, "_previous_lookup", None) is not None:
+                        backend._previous_lookup = None
+                    delta = getattr(backend, "delta_exporter", None)
+                    if delta is not None:
+                        delta.recipients_confirmed = False
                     logger.exception("Recovered engine Router publication failed; will retry after weight sync")
         finally:
             if managed:

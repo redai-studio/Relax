@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from contextlib import ExitStack, nullcontext
 from typing import Any, Optional
 from urllib.parse import quote, urlsplit
 
@@ -34,6 +35,7 @@ except ImportError:
 
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
+from relax.distributed.weight_sync.config import DeltaSyncConfig, supports_delta_layout, supports_multinode_tp
 from relax.utils import device as device_utils
 from relax.utils import scale_utils
 from relax.utils.async_utils import run
@@ -364,8 +366,14 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
+def _launch_server_with_patches(
+    server_args: ServerArgs, parent_pid: int, reference_publication: bool = False, probe_dir=None
+):
     """Launch the server with the capture hooks configured by its engine."""
+    if probe_dir:
+        os.environ["RELAX_NATIVE_DELTA_PROBE_DIR"] = probe_dir
+    else:
+        os.environ.pop("RELAX_NATIVE_DELTA_PROBE_DIR", None)
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
 
@@ -422,7 +430,9 @@ def _resolve_external_model_arch(package_name):
     return None
 
 
-def launch_server_process(server_args: ServerArgs, *, reference_publication: bool = False) -> multiprocessing.Process:
+def launch_server_process(
+    server_args: ServerArgs, *, reference_publication: bool = False, probe_dir=None
+) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
     # Each SGLang patch is controlled by its own env flag and applied
@@ -438,7 +448,7 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
     )
 
     p = multiprocessing.Process(
-        target=_launch_server_with_patches, args=(server_args, os.getpid(), reference_publication)
+        target=_launch_server_with_patches, args=(server_args, os.getpid(), reference_publication, probe_dir)
     )
     p.start()
 
@@ -634,22 +644,94 @@ class SGLangEngine(RayActor):
         # exist, especially for scaled-out engines whose init() runs concurrently
         # with the training loop.
         self.checkpoint_engine_client = None
-        if self.args.rollout_external or init_external_kwargs:
-            if not init_external_kwargs:
-                init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
-            self._init_external(server_args_dict, **init_external_kwargs)
-        else:
-            self._sync_nextn_draft = server_args_dict.get(
-                "speculative_algorithm"
-            ) == "NEXTN" and _uses_target_checkpoint_for_draft(server_args_dict)
-            self._init_normal(server_args_dict, reference_publication=reference_publication)
+        with ExitStack() as startup:
+            if self.args.rollout_external or init_external_kwargs:
+                if not init_external_kwargs:
+                    init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
+                self._init_external(server_args_dict, **init_external_kwargs)
+            else:
+                self._sync_nextn_draft = server_args_dict.get(
+                    "speculative_algorithm"
+                ) == "NEXTN" and _uses_target_checkpoint_for_draft(server_args_dict)
+                options = {}
+                if (
+                    not skip_dcs_registration
+                    and not skip_router_registration
+                    and getattr(self.args, "memory_weight_sync_config", None)
+                    and not getattr(self.args, "rollout_engine_class_path", None)
+                ):
+                    options["receiver_startup"] = startup
+                self._init_normal(server_args_dict, reference_publication=reference_publication, **options)
+            if not skip_dcs_registration:
+                self.register_dcs()
+            result = {"url": self.get_url(), **self.get_pid_and_node_id()}
+            startup.pop_all()
+            return result
 
-        # Register to DCS coordinator only if not skipped (e.g., for scaled-out engines)
-        # Scaled-out engines use direct weight sync from seed engine instead of DCS.
-        # Done after engine startup so the coordinator can immediately reach the server.
-        if not skip_dcs_registration:
-            self.register_dcs()
-        return {"url": self.get_url(), **self.get_pid_and_node_id()}
+    def _prewarm_weight_sync_receivers(self, server_args: ServerArgs, startup: ExitStack) -> None:
+        args = self.args
+        if (
+            not getattr(args, "memory_weight_sync_config", None)
+            or not args.fully_async
+            or not getattr(args, "bf16", False)
+            or getattr(args, "hybrid", False)
+            or self._is_scaled_out
+            or self.worker_type != "regular"
+            or self.node_rank != 0
+            or getattr(args, "train_backend", "megatron") != "megatron"
+            or getattr(args, "megatron_to_hf_mode", "bridge") != "bridge"
+            or getattr(args, "sglang_config", None) is not None
+            or getattr(args, "mtp_num_layers", 0)
+            or getattr(args, "use_lora", False)
+            or is_lora_enabled(args)
+            or getattr(server_args, "quantization", None)
+            or getattr(server_args, "dtype", None) not in (None, "auto", "bfloat16", "bf16")
+            or getattr(server_args, "json_model_override_args", None) not in (None, "", "{}")
+            or getattr(self, "_weight_sync_proxy", None) is not None
+        ):
+            return
+        count = self.num_gpus_per_engine or args.rollout_num_gpus_per_engine
+        path = server_args.model_path
+        if (
+            not path
+            or path != args.hf_checkpoint
+            or getattr(self, "_weight_sync_server_args", {}).get("native_delta_reason")
+        ):
+            return
+        if not self._delta_layout_supported(count):
+            return
+        from relax.utils.quant_cast import read_quantization_config
+
+        try:
+            if not os.path.isfile(os.path.join(path, "config.json")) or read_quantization_config(path):
+                return
+            from .weight_sync_proxy import WeightSyncProxy
+
+            # This synchronous actor serializes init, prepare and close.
+            # Each child waits for prepare before selecting a CUDA device.
+            hint = None
+            sync = DeltaSyncConfig.load(args.memory_weight_sync_config)
+            if sync.transport in ("nccl", "nccl_socket"):
+                # Match the training group's default and explicit override.
+                # Only prepare knows the source's actual runtime setting.
+                hint = getattr(args, "train_env_vars", {}).get("NCCL_CUMEM_ENABLE", Envs.NCCL_CUMEM_ENABLE)
+            proxy = self._weight_sync_proxy = WeightSyncProxy(self)
+
+            def cancel_prewarm():
+                # Only this init's new, unbound processes belong to the stack.
+                try:
+                    proxy.close_unbound()
+                except Exception:
+                    logger.exception("Failed to retire prestarted receivers after engine startup failure")
+                else:
+                    if self._weight_sync_proxy is proxy:
+                        self._weight_sync_proxy = None
+
+            startup.callback(cancel_prewarm)
+            pids = proxy.prewarm(count, nccl_cumem_enable=hint)
+            logger.info("Prestarted delta receiver PIDs %s on engine %s", pids, self.rank)
+        except (OSError, ValueError):
+            logger.warning("Receiver prestart failed, retaining on-demand preparation", exc_info=True)
 
     def register_dcs(self):
         if self.node_rank == 0 and self.args.fully_async:
@@ -667,9 +749,57 @@ class SGLangEngine(RayActor):
                         "num_gpus_per_engine": effective_num_gpus,
                         "actor_id": ray.get_runtime_context().get_actor_id(),
                         "sync_nextn_draft": self._sync_nextn_draft,
+                        "delta_gpu_local": self._delta_layout_supported(effective_num_gpus),
+                        **(
+                            {"delta_tp_nodes": self._weight_sync_server_args["nnodes"]}
+                            if "node_rank" in getattr(self, "_weight_sync_server_args", {})
+                            else {}
+                        ),
+                        "native_delta_reason": getattr(self, "_weight_sync_server_args", {}).get(
+                            "native_delta_reason"
+                        ),
                     },
                 )
             )
+            self._dcs_control_registered = True
+
+    def _dcs_control(self, identity: tuple, method: str, *args, **kwargs):
+        """Run one DCS operation against this exact registered leader."""
+        client = self.checkpoint_engine_client
+        actual = (
+            self.rank,
+            self.server_host,
+            self.server_port,
+            self.num_gpus_per_engine or self.args.rollout_num_gpus_per_engine,
+            ray.get_runtime_context().get_actor_id(),
+        )
+        if (
+            self.node_rank != 0
+            or not getattr(self, "_dcs_control_registered", False)
+            or client is None
+            or not client.is_registered
+            or identity != actual
+        ):
+            raise RuntimeError(f"Delta rollout control registration changed: expected {identity}, found {actual}")
+        if not self.process.is_alive():
+            raise RuntimeError("The registered DCS rollout server has exited")
+        if method == "health" and kwargs["generate"] is True:
+            return self.health_generate(timeout=kwargs["timeout"])
+        if method == "flush_cache":
+            from relax.distributed.checkpoint_service.backends.device_direct import _flush_dcs_cache
+
+            return _flush_dcs_cache(self.get_url(), **kwargs)
+        if method == "make_request":
+            endpoint, payload = args
+            if endpoint in (
+                "/pause_generation",
+                "/continue_generation",
+                "/begin_weight_update",
+                "/end_weight_update",
+                "/post_process_weights",
+            ):
+                return self._make_request(endpoint.lstrip("/"), payload)
+        raise ValueError(f"Unsupported DCS delta control: {method}")
 
     def _init_external(self, expect_server_args, external_engine_need_check_fields, timeout: float = 300):
         logger.info(f"Use external SGLang engine (rank={self.rank}, expect_server_args={expect_server_args})")
@@ -708,7 +838,12 @@ class SGLangEngine(RayActor):
             self.register_to_router()
 
     def _init_normal(
-        self, server_args_dict, *, apply_policy_load_plan: bool = True, reference_publication: bool = False
+        self,
+        server_args_dict,
+        *,
+        apply_policy_load_plan: bool = True,
+        reference_publication: bool = False,
+        receiver_startup: ExitStack | None = None,
     ):
         if apply_policy_load_plan:
             if self._is_scaled_out:
@@ -764,11 +899,61 @@ class SGLangEngine(RayActor):
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
         server_args = ServerArgs(**server_args_dict)
+        multi_node = False
+        if (
+            getattr(self.args, "memory_weight_sync_config", None)
+            and self.args.fully_async
+            and not getattr(self.args, "hybrid", False)
+            and getattr(self.args, "bf16", False)
+        ):
+            self._weight_sync_server_args = {
+                key: getattr(server_args, key)
+                for key in (
+                    "nnodes",
+                    "tp_size",
+                    "pp_size",
+                    "dp_size",
+                    "base_gpu_id",
+                    "gpu_id_step",
+                    "speculative_algorithm",
+                )
+            }
+            from relax.utils.quant_cast import read_quantization_config
+
+            topology = self._weight_sync_server_args
+            topology["dtype"] = getattr(server_args, "dtype", None)
+            topology["quantized"] = bool(
+                getattr(server_args, "quantization", None) or read_quantization_config(server_args.model_path)
+            )
+            if supports_multinode_tp(topology):
+                sync = DeltaSyncConfig.load(self.args.memory_weight_sync_config)
+                multi_node = sync.transport == "nccl_socket" and not self.args.offload_rollout
+                if multi_node:
+                    topology.update(node_rank=server_args.node_rank, dist_init_addr=server_args.dist_init_addr)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        self.process = launch_server_process(server_args, reference_publication=reference_publication)
+        with tempfile.TemporaryDirectory(prefix="relax-native-delta-") if multi_node else nullcontext() as directory:
+            options = {"probe_dir": directory} if directory else {}
+            if receiver_startup is not None:
+                self._prewarm_weight_sync_receivers(server_args, receiver_startup)
+            self.process = launch_server_process(server_args, reference_publication=reference_publication, **options)
+            if directory:
+                from .native_delta_layout import read_scheduler_layout
+
+                width = server_args.tp_size // server_args.nnodes
+                start = server_args.node_rank * width
+                topology.update(
+                    read_scheduler_layout(
+                        directory,
+                        self.process.pid,
+                        topology,
+                        local_ranks=range(start, start + width),
+                        timeout=sync.sync_timeout_s,
+                    )
+                )
+                logger.info("Delta target scheduler identities: %s", topology)
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
@@ -1159,6 +1344,16 @@ class SGLangEngine(RayActor):
             process = getattr(self, "process", None)
             if process is not None:
                 kill_process_tree(process.pid)
+            proxy = getattr(self, "_weight_sync_proxy", None)
+            if proxy is not None:
+                # Unresolved IPC producers may retire only after their model
+                # consumers exited; killing the server above establishes that.
+                proxy.close(timeout=10, after_worker_exit=True)
+                self._weight_sync_proxy = None
+            local = getattr(self, "_local_delta_proxy", None)
+            if local is not None:
+                local.close(timeout=10, after_worker_exit=True)
+                self._local_delta_proxy = None
 
     def shutdown_for_recovery(self, timeout: float = 15.0) -> None:
         """Confirm the still-observable local server tree exits after
@@ -1491,7 +1686,12 @@ class SGLangEngine(RayActor):
 
     def release_memory_occupation(self):
         self.flush_cache()
-        return self._make_request("release_memory_occupation")
+        response = self._make_request("release_memory_occupation")
+        if getattr(self, "_weight_sync_proxy", None) is not None:
+            # All update consumers finished before this original offload
+            # boundary. Retire extra contexts as well as the staging arena.
+            self.delta_weight_sync("close", timeout=30)
+        return response
 
     def resume_memory_occupation(self, tags: list[str] = None):
         """Available tags for multi-stage resume: weights, kv_cache."""
@@ -1839,6 +2039,71 @@ class SGLangEngine(RayActor):
         response.raise_for_status()
         return response
 
+    def bind_delta_engine_owners(self, owners, *, timeout):
+        from .multinode_weight_sync import bind_owners
+
+        return bind_owners(self, owners, timeout=timeout)
+
+    def delta_local_owner(self, operation, generation, **kwargs):
+        from .multinode_weight_sync import local_operation
+
+        return local_operation(self, operation, generation, **kwargs)
+
+    def delta_weight_sync(self, action: str, **kwargs):
+        """Operate only this engine's per-GPU data owners; no pause/resume."""
+        from .weight_sync_proxy import WeightSyncProxy
+
+        if action not in (
+            "prepare",
+            "join",
+            "receive",
+            "ready",
+            "begin",
+            "consume",
+            "adopt_schema",
+            "finalize",
+            "close",
+        ):
+            raise ValueError("Unknown delta data operation")
+        proxy = getattr(self, "_weight_sync_proxy", None)
+        if action not in ("close", "prepare") and (proxy is None or not proxy.identities):
+            raise ValueError("Delta GPU receivers must be prepared before data delivery")
+        if proxy is None:
+            if action == "close":
+                return
+            if getattr(self, "_delta_mesh_owners", None):
+                from .multinode_weight_sync import MultiNodeWeightSyncProxy
+
+                proxy = MultiNodeWeightSyncProxy(self)
+            else:
+                proxy = WeightSyncProxy(self)
+            self._weight_sync_proxy = proxy
+        if action == "prepare":
+            try:
+                return proxy.prepare(**kwargs)
+            except Exception:
+                proxy.close_unbound()
+                raise
+        if action == "close" and (group := kwargs.pop("retiring_group", None)) is not None:
+            # A restarted engine may already have prewarmed the next generation.
+            if proxy.connection is None and not proxy.identities:
+                return
+            if proxy.connection is None or proxy.connection["group_name"] != group:
+                raise RuntimeError("Cannot retire a different delta proxy group")
+        result = getattr(proxy, action)(**kwargs)
+        if action == "close":
+            self._weight_sync_proxy = None
+        return result
+
+    def get_delta_weight_sync_layout(self) -> dict:
+        """Resolved CPU topology only; GPU identities come from their
+        owners."""
+        return dict(getattr(self, "_weight_sync_server_args", {}))
+
+    def _delta_layout_supported(self, gpu_count: int) -> bool:
+        layout = getattr(self, "_weight_sync_server_args", {})
+        return supports_delta_layout(layout, gpu_count)
+
     def post_process_weights(
         self,
         restore_weights_before_load: bool = False,
@@ -1873,6 +2138,9 @@ class SGLangEngine(RayActor):
     def unregister_dcs(self):
         if self.node_rank == 0 and self.checkpoint_engine_client is not None:
             logger.info(f"Unregistering checkpoint engine client for engine {self.server_host}:{self.server_port}...")
+            # Even an ambiguous DELETE revokes local permission to publish.
+            # Keep the client so unregister can still be retried.
+            self._dcs_control_registered = False
             run(self.checkpoint_engine_client.unregister())
 
 
@@ -2331,6 +2599,13 @@ def _compute_server_args(
             loaders.append(EXPERT_SLICE_LOADER)
         if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
+        if getattr(args, "memory_weight_sync_config", None):
+            from relax.backends.sglang.delta_loader import LOADER
+            from relax.backends.sglang.delta_pipeline import PIPELINE_LOADER
+
+            for loader in (LOADER, PIPELINE_LOADER):
+                if loader not in loaders:
+                    loaders.append(loader)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names

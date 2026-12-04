@@ -435,3 +435,55 @@ def test_mixed_hdo_resume_drops_only_cpu_owned_group_counter_before_chained_save
         assert state["step"].item() == 40
         assert state["exp_avg"] is moment
         assert state["master_param"] is parameter
+
+
+@pytest.mark.parametrize("src_dtype,dst_dtype", [(torch.float32, torch.bfloat16), (torch.float16, torch.float32)])
+def test_hdo_large_master_cast_preserves_strided_parameters(monkeypatch, src_dtype, dst_dtype):
+    if not hasattr(hybrid_module, "_copy_cpu_master_to_gpu"):
+        pytest.skip("Requires the bounded HDO copy-back patch")
+    src = torch.linspace(-5, 5, 6 * 7 * 3, dtype=src_dtype).view(2, 3, 7, 3)[..., 1].transpose(0, 2)
+    src[0, 0, 0] = -0.0
+    src[1, 0, 0] = float("nan")
+    dst_storage = torch.full((2, 3, 7, 3), 42, dtype=dst_dtype)
+    expected = dst_storage.clone()
+    dst = dst_storage[..., 2].transpose(0, 2)
+    expected[..., 2].transpose(0, 2).copy_(src)
+    tile_bytes = 4 * src.element_size()
+    monkeypatch.setattr(hybrid_module, "_COPY_BACK_STAGING_BYTES", tile_bytes)
+    # Retain real CPU strided views and dtype conversions and model only the device predicate.
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is dst))
+    copies = []
+    native_copy = torch.Tensor.copy_
+
+    def copy_(target, source, non_blocking=False):
+        copies.append((target.untyped_storage().data_ptr(), source.untyped_storage().data_ptr(), source.nbytes))
+        assert non_blocking
+        return native_copy(target, source, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", copy_)
+    hybrid_module._copy_cpu_master_to_gpu(dst, src)
+
+    assert len(copies) > 2
+    scratch = copies[0][0]
+    assert scratch not in (src.untyped_storage().data_ptr(), dst.untyped_storage().data_ptr())
+    for upload, cast in zip(copies[::2], copies[1::2], strict=True):
+        assert upload == (scratch, src.untyped_storage().data_ptr(), cast[2])
+        assert cast == (dst.untyped_storage().data_ptr(), scratch, upload[2])
+        assert 0 < upload[2] <= tile_bytes
+    assert sum(size for _, _, size in copies[::2]) == src.nbytes
+    assert torch.equal(dst_storage.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype,numel", [(torch.float32, torch.float32, 11), (torch.float32, torch.float16, 4)]
+)
+def test_hdo_same_dtype_or_small_master_retains_native_copy(monkeypatch, src_dtype, dst_dtype, numel):
+    if not hasattr(hybrid_module, "_copy_cpu_master_to_gpu"):
+        pytest.skip("Requires the bounded HDO copy-back patch")
+    src = torch.arange(numel, dtype=src_dtype)
+    dst = torch.empty_like(src, dtype=dst_dtype)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is dst))
+    monkeypatch.setattr(hybrid_module, "_COPY_BACK_STAGING_BYTES", 16)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: pytest.fail("Unexpected staging allocation"))
+    hybrid_module._copy_cpu_master_to_gpu(dst, src)
+    assert torch.equal(dst, src.to(dst_dtype))
