@@ -7,12 +7,18 @@ import hashlib
 import importlib.metadata as md
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 from install_legacy_fla import SOURCE_SHA256, source_hash
 from record_qwen35_runtime import validate_pip_check
+
+
+def _canonical_name(name: str) -> str:
+    """Normalize a distribution name the way PEP 503 does."""
+    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def main() -> None:
@@ -37,7 +43,11 @@ def main() -> None:
     expected["torch"] = md.version("torch")
     expected["transformer-engine"] = md.version("transformer-engine")
     hybrid_dist = next(
-        (dist for dist in md.distributions() if dist.metadata["Name"] == "relax-hybrid-ep"),
+        (
+            dist
+            for dist in md.distributions()
+            if _canonical_name(dist.metadata["Name"] or "") == "relax-hybrid-ep"
+        ),
         None,
     )
     if hybrid_dist is not None:
