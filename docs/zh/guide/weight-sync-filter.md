@@ -6,18 +6,6 @@
 
 ## 通用配置
 
-用户已配置冻结时，在现有训练参数中加入 `--skip-frozen-parameter-sync`，即可自动选择实际 `requires_grad=False` 的参数，无需再写省传正则。例如：
-
-```bash
-# 合并到已有冻结列表，保留其它规则。
---freeze-params-name-list '(^|\.)vision_model\.' \
---skip-frozen-parameter-sync
-```
-
-自动选择支持已接入的 Megatron 和 FSDP-Turbo 同步路径，在首次同步前读取实际模型，各 rank 中同名参数只要有一份可训练就不省略。选中的参数须在整个训练期间保持不变，不支持中途解冻。普通 buffer 可能在没有梯度时改变，不会自动选择；Qwen3.8 冻结 CPU PLE 表复用下文的专用检查，包含其持久化 buffer 表示。
-
-LoRA 包装底座可能包含变化的合并增量，已知多输入融合导出也依赖完整输入组；自动模式保守保留这些权重的同步。LoRA adapter 模式继续使用已有的底座首次同步、后续发布完整 adapter 的协议。选中冻结专家时使用标准专家导出，避免完整专家投影的打包或路由路径绕过过滤。
-
 在现有训练启动参数中加入 `--weight-sync-skip-params`，后面跟一个或多个正则表达式。它对训练端的参数或持久化 buffer 名称执行 `re.search`；Megatron Bridge 使用全局 Megatron 名称，而不是转换后的 HF 名称。
 
 例如，在具有 `vision_model` 和 `vision_projection` 模块的 Megatron 多模态模型中，可以冻结并省传这两个模块：
@@ -44,8 +32,6 @@ export QWEN38_PLE_CPU_OFFLOAD=1
 ```
 
 不要重复追加 `--freeze-params-name-list`：重复声明会用最后一组值覆盖已有规则。
-
-若希望同时自动省略其它冻结参数，可用 `--skip-frozen-parameter-sync` 替代上述专用选项，保留 CPU offload 和冻结配置。专用选项仍可用于仅省略 PLE 表。
 
 `--qwen38-skip-frozen-ple-sync` 不负责冻结或 offload。它根据实际模型检查 PLE 表：找到目标表，且各训练 rank 上的目标表均位于 CPU、`requires_grad=False` 时，才生成 PLE 省传规则。检查也包括以持久化 buffer 保存的表。不满足条件时不启用该自动规则；不要以“传入了选项”代替检查实际冻结和设备状态。
 

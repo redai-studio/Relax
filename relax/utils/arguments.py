@@ -1165,12 +1165,6 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             # update weight
             parser.add_argument(
-                "--skip-frozen-parameter-sync",
-                action="store_true",
-                help="Automatically omit frozen parameters after a successful full weight sync. "
-                "Keep parameters frozen throughout training; LoRA-wrapped and multi-input export weights still sync.",
-            )
-            parser.add_argument(
                 "--weight-sync-skip-params",
                 nargs="+",
                 default=None,
