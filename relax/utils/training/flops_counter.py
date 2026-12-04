@@ -555,6 +555,8 @@ _ESTIMATE_FUNC = {
     "qwen3_vl_moe": _estimate_qwen3_vl_moe_flops,
     "qwen4_exp": _estimate_qwen38_flops,
     "qwen4_exp_text": _estimate_qwen38_flops,
+    "qwen4_moe": _estimate_qwen38_flops,
+    "qwen4_moe_text": _estimate_qwen38_flops,
 }
 
 
