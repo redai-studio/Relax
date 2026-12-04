@@ -189,6 +189,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "moe_megakernel_backend",
         "moe_megakernel_backend_config",
         "moe_shared_expert_overlap",
+        "moe_shared_expert_staged_overlap",
         "moe_enable_deepep",
         "moe_flex_dispatcher_backend",
         "moe_flex_dispatcher_num_sms",
@@ -248,6 +249,10 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     ]
 
     args_dict = vars(args)
+    if args_dict.get("moe_shared_expert_staged_overlap", False) and not hasattr(
+        provider, "moe_shared_expert_staged_overlap"
+    ):
+        raise RuntimeError("Staged shared-expert overlap requires the current Relax Megatron image patch.")
     for attr in vars(provider):
         if attr in args_dict and attr in bridge_keys:
             if is_kimi_k3 and attr in ARCHITECTURE_KEYS:
@@ -738,6 +743,10 @@ def get_model_provider_func(
         # Experimental loading arguments from yaml
         if config is None:
             config = core_transformer_config_from_args(args)
+        if getattr(args, "moe_shared_expert_staged_overlap", False) and not getattr(
+            config, "moe_shared_expert_staged_overlap", False
+        ):
+            raise RuntimeError("Staged shared-expert overlap requires the current Relax Megatron image patch.")
         _validate_linear_cp_mode(args, config)
 
         if args.spec is not None:

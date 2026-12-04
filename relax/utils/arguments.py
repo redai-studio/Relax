@@ -410,6 +410,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
 
         def add_train_arguments(parser):
             # --train-backend is parsed early in _pre_parse_mode() and merged later.
+            reset_arg(
+                parser,
+                "--moe-shared-expert-staged-overlap",
+                action="store_true",
+                default=False,
+                help=(
+                    "Stage shared-expert communication around routing, DeepEP dispatch, routed experts and combine. "
+                    "Requires --moe-shared-expert-overlap and the Flex DeepEP dispatcher. Disabled by default."
+                ),
+            )
             parser.add_argument(
                 "--qkv-format",
                 type=str,

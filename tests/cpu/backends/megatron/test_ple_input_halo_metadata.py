@@ -160,7 +160,8 @@ def test_batch_producer_binds_ple_layout_without_qsa_flag(monkeypatch, vl, enabl
     )
     packed = batch["vlm_packed_seq_params" if vl else "packed_seq_params"]
     record = valid_physical_layout(packed)
-    assert (record is not None) == (enabled == "1")
+    # Native QSA also consumes the layout when the PLE optimization is disabled.
+    assert record is not None
     if record is not None:
         mapped = data._map_packed_seq_params(packed, lambda x: x.clone() if isinstance(x, torch.Tensor) else x)
         assert valid_physical_layout(mapped) == record
