@@ -375,7 +375,11 @@ def normalize_worker_overrides(argv, *, legacy=False):
 
 def saved_selective_logits(root, extra_args, worker_value):
     effective_path = root / "logs/effective-config.json"
-    effective = json.loads(effective_path.read_text()) if effective_path.is_file() else {}
+    try:
+        effective = json.loads(effective_path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        # An older run may have been interrupted while writing its effective config.
+        effective = {}
     effective_argv = effective.get("argv", [])
     requested = selective_logits_override(effective_argv)
     if requested is not None:

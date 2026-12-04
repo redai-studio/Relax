@@ -189,6 +189,7 @@ def test_checkpoint_identity_and_resume_scheduler(tmp_path):
         ("1m", False, "runtime"),
         ("512k", True, "missing"),
         ("1m", False, "missing"),
+        ("1m", False, "truncated"),
         ("1m", False, "worker-empty"),
         ("1m", False, "worker-other-env"),
     ],
@@ -229,14 +230,16 @@ def test_legacy_checkpoint_preserves_selective_logits_across_resumes(tmp_path, c
         ]
         common_args += ("--train-env-vars={}", "--train-env-vars", json.dumps(worker_env))
     manifest.write_text(json.dumps(legacy_identity))
-    if history != "missing":
+    if history == "truncated":
+        effective.write_text('{"argv": [')
+    elif history != "missing":
         effective.write_text(json.dumps(dict(argv=legacy_identity["extra_args"], env_vars=legacy_env)))
     flag, opposite = "--sft-selective-logits", "--no-sft-selective-logits"
     if not enabled:
         flag, opposite = opposite, flag
     resume = dict(CONTEXT_LENGTH=context, RESUME="1", EXP_NAME="saved")
 
-    if history == "missing":
+    if history in ("missing", "truncated"):
         unknown = run_recipe(tmp_path, extra=common_args, **resume)
         assert unknown.returncode != 0 and "Confirm the original setting" in unknown.stderr
     else:
