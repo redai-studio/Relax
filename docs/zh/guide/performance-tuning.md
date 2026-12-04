@@ -407,7 +407,7 @@ memory_weight_sync_config: /shared/config/delta.json
 
 每个训练 rank 的主存预算需要容纳已确认和待确认的两份本地分片。暂存区至少应容纳最大的原生加载组，接收端 GPU 还需为展开后的稠密 NaN 输入预留显存。将 `receive_overlap` 设为 `true` 可以在生成期间预收满足条件的不可变差分，安装仍在暂停生成后进行。
 
-在 JSON 中设置 `auto_select: true`，可在每个任务内选择一次原生 DCS FULL 或 Delta。首发使用原生 FULL 并建立 Delta 基线；随后两次更新分别测量原生 FULL 和 Delta 的完整 Actor 同步调用耗时，包含快照维护和发布确认。从第三次更新开始，所有训练 rank 统一使用较快的路径，耗时相同则选 FULL。失败发布和恢复用的 FULL 播种不计作 Delta 样本；校准期间发生恢复播种时，重新进行两次探测。即使最终选择 FULL，auto 仍维护已确认的 CPU 快照，预算需包含相应的内存和复制开销。`auto_select` 默认关闭，不能与 `full_only: true` 同时启用。
+在 JSON 中设置 `auto_select: true`，可在每个任务内选择一次原生 DCS FULL 或 Delta。首发使用原生 FULL 并建立 Delta 基线；随后两次更新分别测量原生 FULL 和 Delta 的完整 Actor 同步调用耗时，包含快照维护和发布确认。从第三次更新开始，所有训练 rank 统一使用较快的路径，耗时相同则选 FULL。失败发布和恢复用的 FULL 播种不计作 Delta 样本；校准期间发生恢复播种时，重新进行两次探测。即使最终选择 FULL，auto 仍维护已确认的 CPU 快照，预算需包含相应的内存和复制开销。`auto_select` 默认关闭，不能与 `full_only: true` 同时启用。开启 auto 时，`anchor_interval` 须为零或至少为 3，以留出完成两次探测的更新。
 
 对于 Qwen3.8 PLE 等由 Bridge 按行分片导出的嵌入表，训练 rank 按窗口比较原生 HF 分片，并对变化元素执行映射原有的 TP 求和。首发全量无法确认行范围或完整 TP 所有者组时，后续同步继续发送原生全量权重。发布记录给出 `unsupported_streamed_layout` 和训练 rank 判定回退的具体原因。
 

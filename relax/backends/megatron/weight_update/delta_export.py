@@ -731,8 +731,8 @@ class ShardDeltaExporter:
         except Exception as exc:
             error = exc
         errors = [None] * dist.get_world_size(group)
-        dist.all_gather_object(errors, str(error) if error is not None else None, group=group)
-        if any(errors):
+        dist.all_gather_object(errors, f"{type(error).__name__}: {error}" if error is not None else None, group=group)
+        if any(message is not None for message in errors):
             self.failed = True
             self.abort()
             raise RuntimeError(f"Native FULL delta baseline failed across source ranks: {errors}") from error
