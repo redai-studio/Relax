@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Qwen4 language LoRA on 2 x 8 GPUs. Set MODEL_DIR, DATA_DIR (containing train.jsonl) and SAVE_DIR.
+# Resume training from SAVE_DIR/native and use the merged SAVE_DIR/hf-{rollout_id} for inference.
 set -euo pipefail
 
 export RELAX_LORA_SHARE_EXPERT_ADAPTERS=false

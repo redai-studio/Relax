@@ -65,7 +65,6 @@ GDN_GATE_PARTS = ("in_proj_b", "in_proj_a")
 MEGATRON_TO_HF_MODULES = {
     "linear_qkv": ["q_proj", "k_proj", "v_proj"],
     "linear_proj": ["o_proj"],
-    "output_layer": ["lm_head"],
     "linear_fc1": ["gate_proj", "up_proj"],
     "linear_fc2": ["down_proj"],
     "router": ["gate"],
@@ -476,19 +475,6 @@ def build_hf_peft_config_dict(
     }
 
 
-def grouped_expert_peft_paths(target_parameters: Iterable[str]) -> dict[str, str]:
-    """Map Qwen grouped parameters to PEFT wrappers (gate/up registered before
-    down)."""
-    paths = {}
-    for name in sorted(target_parameters):
-        parent, _, leaf = name.rpartition(".")
-        if leaf == "gate_up_proj" and f"{parent}.down_proj" in paths:
-            paths[name] = f"{parent}.base_layer"
-        else:
-            paths[name] = parent
-    return paths
-
-
 def write_hf_peft_adapter(
     merged: dict[str, torch.Tensor],
     adapter_dir,
@@ -537,33 +523,11 @@ def write_hf_peft_adapter(
         lora_dropout=lora_dropout,
         task_type=task_type,
     )
-    # Bridge emits HF model paths; PEFT loads them under its base_model.model wrapper.
-    prefix = "base_model.model."
-    state = {prefix + name.removeprefix(prefix): t.contiguous() for name, t in merged.items()}
-    if len(state) != len(merged):
-        raise ValueError("Duplicate LoRA adapter keys after adding the PEFT model prefix")
-    # Qwen experts store both grouped GEMMs as parameters on the same module.
-    grouped = {
-        name.removeprefix(prefix).rsplit(".lora_", 1)[0]
-        for name, tensor in state.items()
-        if tensor.ndim == 3 and name.rsplit(".lora_", 1)[0].endswith((".experts.gate_up_proj", ".experts.down_proj"))
-    }
-    if grouped:
-        paths = grouped_expert_peft_paths(grouped)
-        config_dict["target_parameters"] = list(paths)
-        config_dict["target_modules"] = sorted(
-            {name.removeprefix(prefix).rsplit(".lora_", 1)[0] for name, tensor in state.items() if tensor.ndim == 2}
-        )
-        config_dict["lora_dropout"] = 0.0  # PEFT ParamWrapper supports inference with zero dropout.
-        for name, wrapper in paths.items():
-            a = state.pop(f"{prefix}{name}.lora_A.weight")
-            b = state.pop(f"{prefix}{name}.lora_B.weight")
-            # ParamWrapper contracts A[e,r,i] with B[o,r,e] for an [e,o,i] parameter.
-            state[f"{prefix}{wrapper}.lora_A.weight"] = a.flatten(0, 1).contiguous()
-            state[f"{prefix}{wrapper}.lora_B.weight"] = b.permute(1, 2, 0).flatten(1).contiguous()
-
     with open(adapter_dir / "adapter_config.json", "w") as f:
         json.dump(config_dict, f)
+
+    # safetensors requires contiguous CPU tensors.
+    state = {name: t.contiguous() for name, t in merged.items()}
     save_file(state, str(adapter_dir / "adapter_model.safetensors"))
     return str(adapter_dir)
 
