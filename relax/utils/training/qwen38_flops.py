@@ -89,6 +89,7 @@ def _estimate_qwen38_flops(
     if kwargs.get("enable_mtp_training", False):
         mtp = getattr(text, "mtp", None)
         mtp_types = mtp.get("layer_types") if isinstance(mtp, dict) else getattr(mtp, "layer_types", None)
+        mtp_types = getattr(text, "mtp_layer_types", None) or mtp_types
         detach_paths = kwargs.get("mtp_detach_paths", ("embedding", "backbone", "lm-head"))
         if detach_paths in ("none", ("none",), ["none"]):
             detach_paths = ()
@@ -102,7 +103,7 @@ def _estimate_qwen38_flops(
         if (
             kwargs.get("mtp_num_layers") != 1
             or not valid_detach_paths
-            or mtp_types not in (["full_attention"], ["qwen_sparse_attention"])
+            or mtp_types not in (["full_attention"], ["qwen_sparse_attention"], ["indexed_attention"])
             or not frozen_mtp_indexer
             or kwargs.get("mtp_only_training", False)
         ):
@@ -128,8 +129,10 @@ def _estimate_qwen38_flops(
         return 0.0
     hidden, layers = text.hidden_size, text.num_hidden_layers + mtp_layers
     linear_layers = text.layer_types.count("linear_attention")
-    # Qwen4ExpTextConfig rewrites the checkpoint's full_attention labels.
-    qsa_layers = sum(layer in {"full_attention", "qwen_sparse_attention"} for layer in text.layer_types) + mtp_layers
+    qsa_layers = (
+        sum(layer in {"full_attention", "qwen_sparse_attention", "indexed_attention"} for layer in text.layer_types)
+        + mtp_layers
+    )
     budget, ratio = text.indexer_budget, text.indexer_compress_ratio
     if budget <= 0 or ratio <= 0 or budget % ratio:
         raise ValueError(

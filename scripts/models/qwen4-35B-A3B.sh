@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Official Qwen4-35B-A3B dimensions; Bridge reads GDN/QSA/HC/PLE from HF config.
+
+# Qwen4-35B-A3B decoder. The VL Bridge reads GDN, QSA, PLE and vision shapes from HF.
 MODEL_ARGS=(
     --num-layers 40
     --hidden-size 2048
@@ -22,8 +23,8 @@ MODEL_ARGS=(
     --num-experts 256
     --moe-ffn-hidden-size 512
     --moe-router-topk 8
-    --moe-router-load-balancing-type none
-    --moe-aux-loss-coeff 0.0
+    --moe-router-load-balancing-type global_aux_loss
+    --moe-aux-loss-coeff 0.001
     --moe-router-dtype fp32
     --moe-permute-fusion
     --moe-shared-expert-intermediate-size 512

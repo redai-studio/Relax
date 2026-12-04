@@ -236,6 +236,7 @@ NVSHMEM_LIB_PATH="${NVSHMEM_LIB_PATH:-/usr/local/lib/python3.12/dist-packages/nv
 # torch lib path is required for fake_int4_quant_cuda.so to find libc10.so / libtorch.so
 TORCH_LIB_PATH="${TORCH_LIB_PATH:-/usr/local/lib/python3.12/dist-packages/torch/lib}"
 CURRENT_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${NVSHMEM_LIB_PATH}:${TORCH_LIB_PATH}"
+CURRENT_LD_LIBRARY_PATH="${RELAX_RAY_LD_LIBRARY_PATH:-$CURRENT_LD_LIBRARY_PATH}"
 
 relax_kernel_cache_configure "${_RAY_JOB_RUN_SCRIPT}" "$@"
 relax_kernel_cache_start_agents cluster

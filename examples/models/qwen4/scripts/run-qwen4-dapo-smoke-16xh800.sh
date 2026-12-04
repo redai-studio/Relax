@@ -109,6 +109,9 @@ PERF_ARGS=(
     --no-rope-fusion
 )
 GRPO_ARGS=(
+    # Override the shared model's SFT auxiliary loss for this RL recipe.
+    --moe-router-load-balancing-type none
+    --moe-aux-loss-coeff 0.0
     --advantage-estimator grpo
     --calculate-per-token-loss
     --eps-clip 0.2
