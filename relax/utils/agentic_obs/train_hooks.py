@@ -306,6 +306,18 @@ def _capture(state: _Update, batch: Any) -> None:
     state.size_bytes += size_bytes
 
 
+def final_mask_observation_active() -> bool:
+    """Whether an active update will consume the loss-side final mask.
+
+    The loss path calls this before deriving anything for the audit: when no
+    update is being observed, the derived mask would be computed and then
+    dropped, so the caller skips the work entirely. The replay capture has its
+    own gate (:func:`relax.utils.replay.capture.current_step`).
+    """
+
+    return _CURRENT.get() is not None
+
+
 @best_effort
 def record_final_loss_masks(final_loss_masks: Any, response_lengths: Any, micro_batch_index: Any = None) -> None:
     """Snapshot the loss-side final objective mask inside an active update.
@@ -608,6 +620,7 @@ __all__ = [
     "capture_training_input",
     "close_train_appenders",
     "emit_train_scalars",
+    "final_mask_observation_active",
     "observe_train_step",
     "record_final_loss_masks",
     "record_optimizer_result",

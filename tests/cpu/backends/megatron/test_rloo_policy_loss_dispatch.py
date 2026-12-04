@@ -323,6 +323,7 @@ def test_capture_records_opsm_whole_sequence_zeroing_as_final_loss_masks(monkeyp
     monkeypatch.setattr(
         loss_module.mpu, "get_dynamic_data_context_parallel_groups", lambda group_size: None, raising=False
     )
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 1, raising=False)
     monkeypatch.setattr(
         loss_module,
         "all_gather_with_cp",
@@ -515,6 +516,7 @@ def test_final_loss_masks_reach_the_consumption_record(monkeypatch):
     monkeypatch.setattr(
         loss_module.mpu, "get_dynamic_data_context_parallel_groups", lambda group_size: None, raising=False
     )
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 1, raising=False)
     monkeypatch.setattr(loss_module, "all_gather_with_cp", lambda tensor, *args, **kwargs: tensor)
     monkeypatch.setattr(
         loss_module,
@@ -566,6 +568,13 @@ def test_final_loss_masks_reach_the_consumption_record(monkeypatch):
     def _spy(final_loss_masks, response_lengths_arg, micro_batch_index=None):
         recorded.append(([mask.clone() for mask in final_loss_masks], list(response_lengths_arg), micro_batch_index))
 
+    # The record hook only fires when a consumer exists: an active agentic-obs
+    # update declares itself here so the test exercises the dispatch, not the
+    # gate (the gate-off case is the CP/dummy/off tests below and the
+    # train_hooks suite).
+    monkeypatch.setattr(
+        "relax.utils.agentic_obs.train_hooks.final_mask_observation_active", lambda: True, raising=False
+    )
     monkeypatch.setattr("relax.utils.agentic_obs.train_hooks.record_final_loss_masks", _spy, raising=False)
     loss, _metrics = loss_module.policy_loss_function(
         args=_args(), batch=batch, logits=torch.empty(1, 1, 1), sum_of_sample_mean=lambda values: values.sum()
@@ -588,6 +597,170 @@ def test_final_loss_masks_reach_the_consumption_record(monkeypatch):
         sum_of_sample_mean=lambda values: values.sum(),
     )
     assert recorded == []
+
+
+def _cp2_batch(advantages, old_local):
+    """A CP=2 micro-batch: full-response lengths and masks, CP-local advantages
+    and log-probs for a 4-token response split across two ranks."""
+
+    return {
+        "advantages": [advantages],
+        "log_probs": [old_local],
+        "response_lengths": [4],
+        "total_lengths": [6],
+        "unconcat_tokens": [torch.arange(6)],
+        "loss_masks": [torch.tensor([1.0, 1.0, 1.0, 1.0])],
+        "dynamic_cp_size": 2,
+        "dynamic_cp_rank": 0,
+    }
+
+
+def _opsm_args():
+    return SimpleNamespace(
+        advantage_estimator="grpo",
+        task_type="causal_lm",
+        true_on_policy_mode=False,
+        use_rollout_logprobs=False,
+        use_opsm=True,
+        opsm_delta=1e-4,
+        get_mismatch_metrics=False,
+        use_tis=False,
+        custom_tis_function_path=None,
+        custom_pg_loss_reducer_function_path=None,
+        calculate_per_token_loss=True,
+        qkv_format="thd",
+        entropy_coef=0.0,
+        use_kl_loss=False,
+        eps_clip=0.2,
+        eps_clip_high=0.28,
+    )
+
+
+def _cp2_fixtures(monkeypatch):
+    """Wire the OPSM path for CP=2: full-response all-gather, CP-local inputs.
+
+    A 4-token response split across two ranks leaves this rank with two local
+    tokens whose log-probs drifted up (mean seq_kl 3 > opsm_delta), so the
+    whole local shard is OPSM-rejected. Reproduces the reviewer's crash shape:
+    splitting the CP-local opsm_mask by the full response length used to raise
+    ``split_sizes=[4] vs local length 2``.
+    """
+
+    local_log_probs = torch.tensor([-0.5, -0.5], dtype=torch.float64, requires_grad=True)
+    advantages = torch.tensor([-1.0, -1.0], dtype=torch.float64)
+    old_local = torch.tensor([2.5, 2.5], dtype=torch.float64)
+    full_old = torch.tensor([2.5, 2.5, 2.5, 2.5], dtype=torch.float64)
+
+    monkeypatch.setattr(
+        loss_module.mpu, "get_dynamic_data_context_parallel_groups", lambda group_size: None, raising=False
+    )
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(loss_module, "all_gather_with_cp", lambda tensor, *args, **kwargs: full_old)
+    monkeypatch.setattr(
+        loss_module,
+        "get_log_probs_and_entropy",
+        lambda *_args, **_kwargs: (
+            None,
+            {"log_probs": [local_log_probs], "entropy": [torch.zeros_like(local_log_probs)]},
+        ),
+    )
+    monkeypatch.setattr(loss_module, "resolve_opd_gather_topk_token_ids", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(loss_module, "compute_policy_opd_loss", lambda **_kwargs: (None, {}))
+    return local_log_probs, advantages, old_local
+
+
+def test_cp2_without_capture_survives_opsm_loss_and_backward(monkeypatch):
+    """OPSOM + CP=2 with every capture off must train as before.
+
+    The audit-mask derivation sits behind its consumer gate, so a plain OPSM+CP
+    step — replay capture off, agentic-obs update off — neither derives the
+    unprovable mask nor touches the record hook: the loss and backward run
+    exactly as the pre-audit baseline did.
+    """
+
+    from relax.utils.agentic_obs import train_hooks
+
+    local_log_probs, advantages, old_local = _cp2_fixtures(monkeypatch)
+    recorded = []
+    monkeypatch.setattr(
+        train_hooks, "record_final_loss_masks", lambda *call_args, **_kw: recorded.append(call_args), raising=False
+    )
+    loss, _metrics = loss_module.policy_loss_function(
+        _opsm_args(), _cp2_batch(advantages, old_local), torch.empty(1, 1, 1), lambda values: values.sum()
+    )
+    loss.backward()
+    # No final-mask consumer, no derivation, no record: the local pg-loss math
+    # (which multiplies the CP-local opsm_mask) is untouched.
+    assert recorded == []
+    torch.testing.assert_close(local_log_probs.grad, torch.zeros(2, dtype=torch.float64), rtol=0, atol=0)
+
+
+def test_cp2_with_active_observation_records_no_final_mask(monkeypatch):
+    """CP=2 cannot prove the final mask in response coordinates.
+
+    Even with an agentic-obs update waiting for the mask, a zig-zag shard holds
+    only this rank's half of each response: deriving a mask here would mean
+    pairing CP-local OPSM slices against full-response lengths, which is
+    exactly the crash. The hook stays silent and the train record reports the
+    tokens as unknown.
+    """
+
+    from relax.utils.agentic_obs import train_hooks
+
+    _local_log_probs, advantages, old_local = _cp2_fixtures(monkeypatch)
+    recorded = []
+    monkeypatch.setattr(
+        train_hooks, "record_final_loss_masks", lambda *call_args, **_kw: recorded.append(call_args), raising=False
+    )
+    monkeypatch.setattr(train_hooks, "final_mask_observation_active", lambda: True, raising=False)
+    loss, _metrics = loss_module.policy_loss_function(
+        _opsm_args(), _cp2_batch(advantages, old_local), torch.empty(1, 1, 1), lambda values: values.sum()
+    )
+    loss.backward()
+    assert recorded == []
+
+
+def test_cp2_with_capture_writes_no_final_loss_mask_payload(monkeypatch, tmp_path):
+    """The replay payload carries no final_loss_masks under CP > 1.
+
+    A CP-local final mask cannot be reordered into response coordinates offline
+    either, so the bundle omits the tensor entirely instead of writing a shard
+    the reader would misread as full-response; the input masks and scalar
+    metrics are still captured for the step.
+    """
+
+    from relax.utils.replay.capture import (
+        CaptureConfig,
+        begin_step,
+        current_step,
+        disable,
+        enable,
+        end_step,
+    )
+    from relax.utils.replay.schema import ActorStepId, Identity, RecomputeConfig, StageId
+
+    local_log_probs, advantages, old_local = _cp2_fixtures(monkeypatch)
+    identity = Identity(
+        actor_step_id=ActorStepId(rollout_id=130, step_id=0), rank={"dp": 0, "tp": 0, "pp": 0, "cp": 2}
+    )
+    config = RecomputeConfig(advantage_estimator="grpo")
+    enable(CaptureConfig(enabled=True, output_dir=str(tmp_path)))
+    begin_step((130, 0), identity=identity, config=config, bundle_id="b-cp2")
+    try:
+        loss, _metrics = loss_module.policy_loss_function(
+            _opsm_args(), _cp2_batch(advantages, old_local), torch.empty(1, 1, 1), lambda values: values.sum()
+        )
+        loss.backward()
+    finally:
+        step = current_step()
+        end_step()
+        disable()
+
+    assert step is not None
+    assert "final_loss_masks" not in step.tensors
+    # The rest of the loss.policy stage is captured normally.
+    assert step.loss_masks_tensor is not None
+    assert "pg_loss" in step.expected[StageId.LOSS_POLICY.value]
 
 
 def test_get_responses_cp1_returns_matching_empty_chunks_for_empty_response():
