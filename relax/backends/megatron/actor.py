@@ -3338,7 +3338,10 @@ class MegatronTrainRayActor(TrainRayActor):
             synced_actor_ids = run(
                 self.checkpoint_engine_client.update_weights_for_rollout(rollout_only, actor_fwd_only, **sync_options)
             )
-            if not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and synced_actor_ids:
+            full_sync_reported = bool(
+                synced_actor_ids or getattr(self.checkpoint_engine_client, "_last_rollout_full_sync_reported", False)
+            )
+            if not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and full_sync_reported:
                 try:
                     ray.get(
                         self.rollout_manager.register_recovered_engines.remote(synced_actor_ids),

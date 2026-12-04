@@ -37,6 +37,10 @@ class GenRMManager(MultiEngineManager):
     - Initializing genRM engines
     - Health checking
     - Onload/offload operations
+
+    TODO(agent): When elastic GenRM HPA horizontal scale-out is enabled, reuse
+    the Mooncake-TENT seed weight-cloning path so newly added judge replicas can
+    clone fixed-version weights directly from an online judge replica.
     """
 
     def __init__(self, args, pg, bundle_offset: int = 0, port_window_index: int = 0):
