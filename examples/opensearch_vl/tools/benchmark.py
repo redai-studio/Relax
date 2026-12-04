@@ -5,6 +5,7 @@
 import base64
 import hashlib
 import io
+import json
 from functools import lru_cache
 from pathlib import Path
 
@@ -57,9 +58,23 @@ class HTTPRunner:
     def __init__(self, processor_path: Path, client, model: str) -> None:
         from transformers import AutoProcessor
 
-        self.processor = AutoProcessor.from_pretrained(processor_path, local_files_only=True)
-        self.template_sha256 = sha256(preserve_history_template(self.processor).encode())
-        self.chat_template_kwargs = inference_chat_kwargs(self.processor)
+        config = json.loads((processor_path / "config.json").read_text())
+        self.qwen4_native = config.get("model_type") == "qwen4_moe"
+        self.processor = AutoProcessor.from_pretrained(
+            processor_path, local_files_only=True, trust_remote_code=self.qwen4_native
+        )
+        if self.qwen4_native:
+            # The released Qwen4 checkpoint implements the chat protocol in Python.
+            sources = ["encoding_qwen4.py", "tokenization_qwen4.py", "processing_qwen4.py"]
+            self.template_sha256 = sha256(
+                json.dumps(
+                    {name: sha256((processor_path / name).read_bytes()) for name in sources}, sort_keys=True
+                ).encode()
+            )
+            self.chat_template_kwargs = {"reasoning_effort": "high", "preserve_thinking": True}
+        else:
+            self.template_sha256 = sha256(preserve_history_template(self.processor).encode())
+            self.chat_template_kwargs = inference_chat_kwargs(self.processor)
         self.client, self.model = client, model
         self.requests: list[dict] = []
         self.error: str | None = None
@@ -90,8 +105,15 @@ class HTTPRunner:
                     encoded = base64.b64encode(payload).decode()
                     parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
             role = "assistant" if item["role"] == "model" else "user"
-            hf_messages.append({"role": role, "content": hf_parts})
-            messages.append({"role": role, "content": parts})
+            history_fields = {"role": role}
+            if self.qwen4_native and role == "assistant" and parts and parts[0]["type"] == "text":
+                previous = parts[0]["text"]
+                if previous.startswith("<think>") and "</think>" in previous:
+                    reasoning, _, answer = previous[len("<think>") :].partition("</think>")
+                    history_fields["reasoning_content"] = reasoning
+                    parts[0] = hf_parts[0] = {"type": "text", "text": answer}
+            hf_messages.append({**history_fields, "content": hf_parts})
+            messages.append({**history_fields, "content": parts})
         inputs = self.processor.apply_chat_template(
             hf_messages,
             tokenize=True,

@@ -40,6 +40,7 @@ from relax.engine.sft.dataset.qwen_chat_template_patch import (
 from relax.engine.sft.dataset.raw_text import _render_raw_text_concat, raw_text_concat_enabled
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 from relax.utils.data.kimi_k3 import encode_kimi_k3_sft, is_kimi_k3_tokenizer, make_kimi_k3_sft_request
+from relax.utils.data.qwen4 import encode_qwen4_sft, qwen4_chat_encoder
 from relax.utils.logging_utils import get_logger
 
 
@@ -1156,6 +1157,26 @@ def render_with_loss_mask(
         if mask_reasoning:
             raise ValueError("Reasoning masking is unsupported with raw-text concatenation")
         return _render_raw_text_concat(sample, tokenizer=tokenizer)
+    if qwen4_chat_encoder(tokenizer) is not None:
+        kwargs = {**(apply_chat_template_kwargs or {}), **(sample.metadata.get("apply_chat_template_kwargs") or {})}
+        if kwargs.pop("add_generation_prompt", False):
+            raise ValueError("Qwen4 SFT expects complete messages, without a generation prompt")
+        last_round = _last_round_learn_indices(sample) if last_turn_only else None
+        learn = [
+            msg.learn and (last_round is None or i in last_round)
+            for i, msg in enumerate(sample.messages)
+            if msg.role == "assistant"
+        ]
+        ids, mask = encode_qwen4_sft(
+            tokenizer,
+            _to_chat_messages(sample),
+            sample.tools,
+            learn,
+            kwargs,
+            mask_reasoning=mask_reasoning,
+            ignore_empty_think=ignore_empty_think,
+        )
+        return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long)
     if is_kimi_k3_tokenizer(tokenizer):
         if mask_reasoning:
             raise ValueError("Reasoning masking is not implemented for the Kimi K3 encoder")

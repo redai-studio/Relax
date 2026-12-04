@@ -41,6 +41,7 @@ from relax.utils.data.kimi_k3 import (
     is_kimi_k3_tokenizer,
     make_kimi_k3_sft_request,
 )
+from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -1175,7 +1176,15 @@ class SFTStreamingDataset:
         processor_kwargs = None
         image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
         if has_multimodal_content(sample):
-            if is_kimi_k3_tokenizer(self.tokenizer):
+            if self.training_mode != "cpt" and qwen4_chat_encoder(self.tokenizer) is not None:
+                # The reference processor expands media pads in token space.
+                # Re-tokenizing rendered text promotes literal control strings.
+                processor_kwargs = {
+                    "input_ids": short_ids.tolist(),
+                    "return_mm_token_type_ids": False,
+                    "return_tensors": "pt",
+                }
+            elif is_kimi_k3_tokenizer(self.tokenizer):
                 # Image dimensions are only known inside the processor worker.
                 # K3 must encode its original segments after those prompts are
                 # available; a rendered string would lose literal-token safety.
