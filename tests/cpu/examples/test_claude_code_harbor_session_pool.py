@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import multiprocessing
 import os
 import signal
@@ -68,6 +69,24 @@ def _worker(cache: str, session_root: str, session_id: str, capacity: int, conne
             connection.send(("done", session_id))
 
     asyncio.run(execute())
+
+
+def test_session_resource_guard_handoff_cannot_release_an_unconfirmed_attempt(tmp_path, monkeypatch):
+    from examples.claude_code_harbor.resource_release import session_resource_release
+
+    path = tmp_path / "resource.json"
+    monkeypatch.setenv("RELAX_REQUIRE_RESOURCE_RELEASE", "1")
+    monkeypatch.setenv("RELAX_RESOURCE_RELEASE_PATH", str(path))
+    monkeypatch.setenv("RELAX_RESOURCE_RELEASE_NONCE", "owned-attempt")
+    monkeypatch.setenv("RELAX_SESSION_ID", "owned")
+    with pytest.raises(RuntimeError, match="controlled startup failure"):
+        with session_resource_release():
+            guard = ResourceReleaseGuard.for_environment()
+            with pytest.raises(RuntimeError, match="exactly one Environment"):
+                ResourceReleaseGuard.for_environment()
+            guard.before_start()
+            raise RuntimeError("controlled startup failure")
+    assert json.loads(path.read_text())["status"] == "unknown"
 
 
 @pytest.fixture
@@ -239,6 +258,46 @@ def test_wrapper_disabled_preserves_original_agent_path(monkeypatch):
     monkeypatch.setitem(sys.modules, "examples.claude_code_harbor.agent", SimpleNamespace(main_async=external_agent))
     asyncio.run(main_async())
     assert called == [True]
+
+
+def test_wrapper_releases_slot_when_agent_admission_rejects_before_environment(tmp_path, monkeypatch):
+    from examples.claude_code_harbor import agent
+    from examples.claude_code_harbor.node_admission import NodeAdmissionRejectedError
+    from examples.claude_code_harbor.session_command import main_async
+
+    input_path = tmp_path / "input.json"
+    input_path.write_text('{"metadata":{"harbor":{"task":"rejected-task"}}}')
+    environment = {
+        "HARBOR_SESSION_CAPACITY_PER_NODE": "1",
+        "HARBOR_SESSION_POOL_SCOPE": "rejected-start",
+        "HARBOR_SIF_CACHE_ROOT": str(tmp_path / "cache"),
+        "HARBOR_TASK_ROOT": str(tmp_path),
+        "RELAX_SESSION_ID": "rejected",
+        "RELAX_SESSION_IO_DIR": str(tmp_path),
+        "RELAX_INPUT_JSON": str(input_path),
+        "RELAX_OUTPUT_JSON": str(tmp_path / "output.json"),
+        "RELAX_ROLLOUT_MODE": "train",
+        "RELAX_REQUIRE_RESOURCE_RELEASE": "1",
+        "RELAX_RESOURCE_RELEASE_PATH": str(tmp_path / "resource.json"),
+        "RELAX_RESOURCE_RELEASE_NONCE": "rejected-start-nonce",
+    }
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+
+    def reject(**_kwargs):
+        raise NodeAdmissionRejectedError("controlled admission rejection")
+
+    monkeypatch.setattr(agent, "check_node_admission", reject)
+
+    async def execute():
+        with pytest.raises(NodeAdmissionRejectedError, match="controlled admission rejection"):
+            await main_async()
+        pool = SessionPool.from_environment()
+        async with asyncio.timeout(1):
+            async with pool.acquire("replacement", tmp_path, asyncio.Event()):
+                pass
+
+    asyncio.run(execute())
 
 
 def _wrapper_waiter(cache: str, session_root: str, session_id: str, capacity: int, connection, proof: str) -> None:

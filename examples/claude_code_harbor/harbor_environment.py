@@ -216,7 +216,7 @@ class BoundedApptainerEnvironment(SingularityEnvironment):
         pids_limit: int,
         **kwargs,
     ) -> None:
-        self._resource_guard = ResourceReleaseGuard()
+        self._resource_guard = ResourceReleaseGuard.for_environment()
         self._pids_limit = pids_limit
         self._sif_cache_root = Path(os.environ["HARBOR_SIF_CACHE_ROOT"])
         self._image_context = None

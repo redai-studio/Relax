@@ -353,6 +353,7 @@ class AgenticResidentPipeline:
                 metrics.update(self._scheduler_metrics())
             metrics.update(_aggregate_agentic_timing(samples))
             metrics.update(self.reward_domain.collect_metrics())
+            metrics.update(await self.runtime_domain.collect_first_request_metrics())
             metrics["rollout/groups_delivered"] = len(output.samples)
             if self.runtime_domain.teacher_routing_enabled:
                 metrics.update(self._opd_manager.response_stats.metrics())
@@ -1490,9 +1491,20 @@ async def _eval_rollout(
                 observed_group_ids=group_ids,
             )
             if dataset_index + 1 == len(args.eval_datasets):
-                eval_metrics = {
-                    f"eval/{key}": value for key, value in (await runtime_domain.collect_agentic_kv_metrics()).items()
+                eval_metrics.update(
+                    {
+                        f"eval/{key}": value
+                        for key, value in (await runtime_domain.collect_agentic_kv_metrics()).items()
+                    }
+                )
+            # Drain each dataset's startup window before its Runtime releases
+            # the shared inventory, and keep Eval separate from train metrics.
+            eval_metrics.update(
+                {
+                    f"eval/{dataset_cfg.name}/{key}": value
+                    for key, value in (await runtime_domain.collect_first_request_metrics()).items()
                 }
+            )
         finally:
             try:
                 await finish_before_cancellation(

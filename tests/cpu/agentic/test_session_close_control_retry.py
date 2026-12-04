@@ -121,13 +121,38 @@ def test_all_http_failures_are_bounded_and_safe(runtime):
             backend = make_backend(module, client, ["http://a:8000", "http://b:8000"])
             assert await backend.close_session(SID, timeout_s=0.1) is False
             assert calls == {"a": 3, "b": 3}
-            assert SID not in backend._session_endpoints
+            assert backend._session_endpoints[SID] == {"http://a:8000", "http://b:8000"}
             assert list(backend._requests) == ["keep"]
 
     asyncio.run(run())
     text = "\n".join(lines)
     assert "'http_status': 503" in text and "HTTPStatusError" in text and "attempt=3/3" in text
     assert SECRET not in text
+
+
+def test_failed_close_retains_original_targets_for_later_retry(runtime):
+    module, _ = runtime
+
+    async def run():
+        calls = Counter()
+        recovered = False
+
+        async def transport(request):
+            assert request.method == "POST", "A retry must retain the original failed endpoint"
+            calls[request.url.host] += 1
+            status = 503 if request.url.host == "b" and not recovered else 200
+            return httpx.Response(status)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            backend = make_backend(module, client, ["http://a:8000", "http://b:8000"])
+            assert await backend.close_session(SID, timeout_s=0.1) is False
+            assert backend._session_endpoints.get(SID) == {"http://b:8000"}
+            recovered = True
+            assert await backend.close_session(SID, timeout_s=0.1) is True
+            assert calls == {"a": 1, "b": 4}
+            assert SID not in backend._session_endpoints
+
+    asyncio.run(run())
 
 
 def test_external_cancellation_awaits_all_children_without_retry(runtime):
@@ -160,7 +185,7 @@ def test_external_cancellation_awaits_all_children_without_retry(runtime):
                 await task
             assert not active and finished == {"a", "b"}
             assert calls == {"a": 1, "b": 1}
-            assert SID not in backend._session_endpoints
+            assert backend._session_endpoints[SID] == {"http://a:8000", "http://b:8000"}
 
     asyncio.run(run())
 

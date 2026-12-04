@@ -49,9 +49,9 @@ _SUPERVISOR_TERMINATION_TIMEOUT_SECONDS = 2 * _TERMINATION_RESPONSE_TIMEOUT_SECO
 _LAUNCHER_BOOTSTRAP_TIMEOUT_SECONDS = 30.0
 # Wire-format version shared by LauncherClient and the daemon. A mismatch is a
 # hard compatibility break and must be rolled out atomically.
-_LAUNCHER_PROTOCOL_VERSION = 2
-# Keep receipt-aware connections separate from already running v2 daemons.
-_LAUNCHER_IMPLEMENTATION_REVISION = "resource-release-v2"
+_LAUNCHER_PROTOCOL_VERSION = 3
+# Keep explicit-ACK connections separate from already running receipt-aware daemons.
+_LAUNCHER_IMPLEMENTATION_REVISION = "resource-release-ack-v3"
 # Four-byte network-order length prefix. Changing it makes every existing
 # launcher connection undecodable.
 _LAUNCHER_MESSAGE_SIZE = struct.Struct("!I")
@@ -170,6 +170,12 @@ class _LauncherProcess:
             if not self._closed.done():
                 self._closed.cancel()
             await asyncio.gather(self._closed, return_exceptions=True)
+
+    async def acknowledge_resource_release(self) -> None:
+        """Allow receipt GC only after the owner validates physical release."""
+        if self.group_closed is not True:
+            raise LauncherProtocolError("cannot acknowledge an unclosed process tree")
+        await _write_launcher_message(self._writer, {"op": "release_ack"})
 
     async def _read_exit(self) -> int:
         """Decode the daemon exit frame."""
@@ -619,6 +625,8 @@ class ManagedAgentProcess:
             self.resource_released = group_closed and _valid_resource_release(
                 release_path, self._session_id, release_nonce
             )
+            if self.resource_released:
+                await process.acknowledge_resource_release()
         except asyncio.CancelledError:
             self.resource_released = False
             raise
@@ -963,17 +971,14 @@ async def _supervise_launcher_process(
             try:
                 request = request_task.result()
             except asyncio.IncompleteReadError:
-                return True
+                return not require_resource_release
             if request.get("op") != "terminate":
                 raise LauncherProtocolError(f"launcher expected a terminate message, got {request!r}")
             return_code = await supervisor.terminate()
         try:
             await _write_launcher_message(writer, {"op": "exit", "return_code": return_code})
         except (BrokenPipeError, ConnectionResetError):
-            return True
-        if not request_task.done():
-            request_task.cancel()
-            await asyncio.gather(request_task, return_exceptions=True)
+            return not require_resource_release
         if require_resource_release:
             # Root exit is already delivered. Physical cleanup has its own frame;
             # the owner retains its receipt files until it consumes that frame.
@@ -981,7 +986,20 @@ async def _supervise_launcher_process(
             try:
                 await _write_launcher_message(writer, {"op": "closed", "group_closed": group_closed})
             except (BrokenPipeError, ConnectionResetError):
-                return True
+                return False
+            try:
+                request = await request_task
+                # A terminate sent just as root exit arrived may still be queued.
+                if request.get("op") == "terminate":
+                    request = await _read_launcher_message(reader)
+            except asyncio.IncompleteReadError:
+                return False
+            if request != {"op": "release_ack"} or not group_closed:
+                raise LauncherProtocolError("launcher expected a confirmed resource release ACK")
+            return True
+        if not request_task.done():
+            request_task.cancel()
+            await asyncio.gather(request_task, return_exceptions=True)
         await reader.read()
         return True
     finally:
@@ -1029,14 +1047,15 @@ async def _launch_for_client(
         raise LauncherProtocolError("launcher env must be a JSON object")
     session_path = _validated_session_dir(session_dir)
     supervisor = await _SessionSupervisor.start(request)
+    require_resource_release = env.get("RELAX_REQUIRE_RESOURCE_RELEASE") == "1"
     owner_released = False
     try:
         await _write_launcher_message(writer, {"op": "started"})
         owner_released = await _supervise_launcher_process(
-            reader, writer, supervisor, require_resource_release=env.get("RELAX_REQUIRE_RESOURCE_RELEASE") == "1"
+            reader, writer, supervisor, require_resource_release=require_resource_release
         )
     except (BrokenPipeError, ConnectionResetError):
-        owner_released = True
+        owner_released = not require_resource_release
     finally:
         group_closed = await supervisor.close()
         if group_closed and owner_released:

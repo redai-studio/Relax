@@ -181,9 +181,16 @@ bash scripts/entrypoint/ray-job.sh \
 作用域由本轮 submission ID 传入；所有参与进程必须使用相同配额。
 槽位复用要求现有 `ResourceReleaseGuard` 对精确 Session/nonce 发布 `released`：
 已确认 supervisor 退出、后代回收且任务 cgroup 为空。根进程退出、超时或逻辑完成不能替代证明。
+Agent 入口先持有资源证明，再由唯一 Environment 接管；在 Admission、配置解析等尚未启动
+环境的阶段失败，也会发布未分配资源的释放证明。IPC 收到 owner 校验后的 `release_ack`
+才删除 Session 目录；断连不代表确认，未确认的凭据与诊断保留。该 ACK 使用独立的 v3
+Launcher 协议和 socket 命名空间，不与运行中的旧 Launcher 混用。
 清理不确定时槽位保持隔离，不因 TTL 自动回收，也不撤销已成功导出的结果；应检查相应
 资源证明和诊断文件，而不是删除活跃池状态。新代码应先在真实 Harbor 沙箱验证该释放链，
 再验收完整训练步、权重同步和有效组吞吐；CPU 槽位测试不代表端到端提速。
+
+后端 `close_session` 的成功仅表示控制送达，不表示 KV 已物理释放。关闭失败时保留原目标
+与 Session 清理 owner，按退避重试；它与进程／容器的释放凭据及已发布的结果独立。
 
 ### 可选的 Prefill Mooncake L3
 

@@ -10,8 +10,11 @@ import os
 import secrets
 import sys
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Iterator
 
 
 def cgroup_v2_path(text: str) -> str:
@@ -129,6 +132,7 @@ class ResourceReleaseGuard:
         self.supervisor_cleanup: dict | None = None
         self.attempt_nonce: str | None = None
         self.finished = False
+        self._environment_claimed = False
         if self.required:
             # One permanent owner only: a second environment must never replace
             # another live environment's unknown receipt with its own success.
@@ -139,6 +143,18 @@ class ResourceReleaseGuard:
             except FileExistsError as error:
                 raise RuntimeError("Session resource proof requires exactly one Environment owner") from error
             self._publish("unknown")
+
+    @classmethod
+    def for_environment(cls) -> "ResourceReleaseGuard":
+        """Claim the entry-point guard before any physical environment
+        start."""
+        guard = _session_resource_guard.get()
+        if guard is None:
+            return cls()
+        if guard._environment_claimed:
+            raise RuntimeError("Session resource proof requires exactly one Environment owner")
+        guard._environment_claimed = True
+        return guard
 
     def before_start(self) -> None:
         if not self.required:
@@ -266,6 +282,27 @@ class ResourceReleaseGuard:
             os.chmod(temporary, 0o600)
             json.dump(data, target)
         temporary.replace(path)
+
+
+_session_resource_guard: ContextVar[ResourceReleaseGuard | None] = ContextVar("harbor-resource-guard", default=None)
+
+
+@contextmanager
+def session_resource_release() -> Iterator[None]:
+    """Own never-started proof until the single Environment claims this
+    guard."""
+    guard = ResourceReleaseGuard()
+    if not guard.required:
+        yield
+        return
+    token = _session_resource_guard.set(guard)
+    try:
+        yield
+    finally:
+        try:
+            guard.finish()
+        finally:
+            _session_resource_guard.reset(token)
 
 
 def identify_and_exec(identity_path: Path, accepted_path: Path, nonce: str, command: list[str]) -> None:

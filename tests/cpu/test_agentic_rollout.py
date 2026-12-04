@@ -1472,6 +1472,8 @@ async def test_close_session_fans_out_and_is_fail_open(monkeypatch) -> None:
     assert sorted(posts) == [
         ("http://engine-0/close_session", {"session_id": "session-1"}),
         ("http://engine-1/close_session", {"session_id": "session-1"}),
+        ("http://engine-1/close_session", {"session_id": "session-1"}),
+        ("http://engine-1/close_session", {"session_id": "session-1"}),
     ]
 
     adapter._session_lifecycle = False
@@ -3282,7 +3284,7 @@ async def test_managed_backend_direct_transport_never_resends_and_cleans_endpoin
         assert cleanup.call_args.args[0] == "http://managed/abort_request"
         assert not await adapter.close_session("s", timeout_s=1)
         assert adapter._requests["r"].targets == {"http://managed"}
-        assert not adapter._session_endpoints
+        assert adapter._session_endpoints == {"s": {"http://managed"}}
     finally:
         await adapter._managed_http.aclose()
 

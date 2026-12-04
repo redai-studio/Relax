@@ -38,6 +38,7 @@ from relax.agentic.pipeline import (
 from relax.agentic.pipeline.session_capacity import SessionCapacity, SessionReservation
 from relax.agentic.profile import mark_sample_agentic_event
 from relax.agentic.session.state import check_messages
+from relax.agentic.startup_metrics import aggregate_first_request_metrics
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import post_generation_request
 from relax.engine.rollout import on_policy_distillation as opd
@@ -1034,6 +1035,7 @@ class SGLangBackendAdapter:
                             attempt,
                             outcomes,
                         )
+                    self._session_endpoints.pop(session_id, None)
                     return True
                 logger.warning(
                     "Backend session close control unconfirmed session_id=%s attempt=%d/3 stage=%s "
@@ -1049,8 +1051,10 @@ class SGLangBackendAdapter:
                     await asyncio.sleep(0.25)
             return False
         finally:
-            # Keep request-abort and physical process receipts independent.
-            self._session_endpoints.pop(session_id, None)
+            # Lost close controls retain their original endpoints for the next
+            # owned retry, independently of request-abort and process receipts.
+            if pending is not None and (pending or seal_pending):
+                self._session_endpoints[session_id] = set(pending)
 
     async def _worker_urls(self) -> list[str]:
         """Include unhealthy workers: health is not proof that a request
@@ -2030,6 +2034,22 @@ class RuntimeDomain:
             "backend_request_count": sum(snapshot["backend_request_count"] for snapshot in shard_snapshots),
             "live_process_count": sum(snapshot["live_process_count"] for snapshot in shard_snapshots),
         }
+
+    async def collect_first_request_metrics(self) -> dict[str, float]:
+        async def read(shard: _SessionShardBinding) -> dict[str, Any]:
+            return await asyncio.wait_for(
+                shard.handle.first_request_metrics.remote(self.rollout_mode, reset=True), timeout=2.0
+            )
+
+        snapshots = await asyncio.gather(
+            *(read(shard) for shard in self._shards),
+            return_exceptions=True,
+        )
+        available = [snapshot for snapshot in snapshots if isinstance(snapshot, dict)]
+        metrics = aggregate_first_request_metrics(available)
+        metrics["agentic/startup/reporting_shard_count"] = float(len(available))
+        metrics["agentic/startup/missing_shard_count"] = float(len(snapshots) - len(available))
+        return metrics
 
     async def collect_agentic_kv_metrics(self) -> dict[str, float]:
         if not getattr(self.args, "agentic_program_admission", False) and not getattr(

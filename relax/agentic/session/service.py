@@ -72,6 +72,7 @@ from relax.agentic.session.state import (
     normalize_template_kwargs,
     normalize_tools,
 )
+from relax.agentic.startup_metrics import FirstRequestMetrics
 from relax.distributed import replay_manager
 from relax.distributed.replay_manager.producer import prepare_replay_export
 from relax.engine.lora_versions.identity import VersionIdentity
@@ -109,6 +110,7 @@ _AGENTIC_SHARD_ALLOCATOR_ENV = {
 # value permits more live Python coroutines and memory pressure.
 _AGENTIC_SHARD_MAX_CONCURRENCY = 4096
 _SESSION_CLOSE_TIMEOUT_S = 2.0
+_BACKEND_CLEANUP_RETRY_SECONDS = 1.0
 _AGENT_CLEANUP_TIMEOUT_S = 150.0
 # Explicit external-resource accounting includes the supervisor's separate root
 # and descendant TERM/KILL windows, without delaying logical Session retirement.
@@ -1510,6 +1512,8 @@ class _SessionRecord:
     eager_timeout_active: bool = False
     finish_task: Optional["asyncio.Task[None]"] = None
     cleanup_task: Optional["asyncio.Task[None]"] = None
+    cleanup_retry: Optional[asyncio.TimerHandle] = None
+    cleanup_retry_delay_s: float = 0.0
     protection_pending_until_resume: bool = False
     protected_until_finalize: bool = False
     lora_key: Optional[SessionKey] = None
@@ -1586,6 +1590,23 @@ class AgenticSessionShard:
         """Expose this owner's node once when Runtime borrows its handle."""
 
         return ray.get_runtime_context().get_node_id()
+
+    @best_effort
+    def _record_startup_event(self, session: _SessionRecord, event: str) -> None:
+        # Lazy initialization also keeps metrics independent of recorder setup.
+        if not hasattr(self, "_first_request_metrics"):
+            self._first_request_metrics = FirstRequestMetrics()
+        observer = self._first_request_metrics
+        if event == "start":
+            observer.start(session.session_id, session.group.rollout_mode)
+        else:
+            getattr(observer, event)(session.session_id)
+
+    async def first_request_metrics(self, rollout_mode: str, reset: bool = False) -> dict[str, Any]:
+        observer = getattr(self, "_first_request_metrics", None)
+        if observer is None:
+            observer = FirstRequestMetrics()
+        return observer.snapshot(rollout_mode, reset=reset)
 
     async def set_router_address(self, router_ip: str, router_port: int) -> None:
         """Bind the ready managed router before any Session is launched."""
@@ -2613,6 +2634,7 @@ class AgenticSessionShard:
             session.queued_irs.append(ir)
             group.first_ir_seen_session_ids.add(session.session_id)
             session.first_ir_ready.set()
+            self._record_startup_event(session, "arrive")
             if session.observation is not None:
                 self._observe_session(
                     session,
@@ -2745,6 +2767,7 @@ class AgenticSessionShard:
             if require_resource_release
             else self._agent_launcher.start_agent(session_input)
         )
+        self._record_startup_event(session, "start")
         if session.observation is not None:
             log_path = self._trajectory_recorder.session_log_path(session.session_id)
             if log_path is not None:
@@ -3459,6 +3482,7 @@ class AgenticSessionShard:
         if session.phase is not SessionPhase.ACTIVE or self._session_records.get(session.session_id) is not session:
             return
         if not done and not session.first_ir_ready.is_set() and not process_wait.done():
+            self._record_startup_event(session, "timeout")
             process_error = AgentExecutionError(
                 f"agent did not create its first IR within {_FIRST_IR_TIMEOUT_S:g} seconds",
                 reason_code="agent_startup_timeout",
@@ -3785,6 +3809,7 @@ class AgenticSessionShard:
             session.replay.transfer_exports(group.replay, outcome.exports)
         group.sessions.remove(session)
         self._session_records.pop(session.session_id, None)
+        self._record_startup_event(session, "discard")
         if outcome is None or isinstance(outcome, RuntimeGroupError):
             group.drop_committed = True
         session.protected_until_finalize = False
@@ -3805,13 +3830,16 @@ class AgenticSessionShard:
     def _schedule_agent_cleanup(self, session: _SessionRecord, outcome: _SessionResultPayload) -> None:
         if session.cleanup_task is not None and not session.cleanup_task.done():
             return
+        if session.cleanup_retry is not None:
+            session.cleanup_retry.cancel()
+            session.cleanup_retry = None
         self._pending_backend_cleanups[session.session_id] = session
         task = asyncio.create_task(
             self._cleanup_session_once(session, outcome), name=f"agent-cleanup:{session.session_id}"
         )
         session.cleanup_task = task
         self._agent_cleanup_tasks.add(task)
-        if session.group.requires_resource_release:
+        if session.group.requires_resource_release and session.resources is not None:
             session.group.resource_cleanup_tasks.add(task)
 
         def expire() -> None:
@@ -3823,7 +3851,21 @@ class AgenticSessionShard:
         )
         deadline = asyncio.get_running_loop().call_later(timeout_s, expire)
         task.add_done_callback(lambda _: deadline.cancel())
-        task.add_done_callback(self._agent_cleanup_done)
+
+        def completed(finished: asyncio.Task[None]) -> None:
+            self._agent_cleanup_done(finished)
+            if (
+                session.session_id in self._pending_backend_cleanups
+                and self.args.agentic_session_lifecycle
+                and not getattr(self, "_closed", False)
+            ):
+                delay = session.cleanup_retry_delay_s or _BACKEND_CLEANUP_RETRY_SECONDS
+                session.cleanup_retry_delay_s = min(delay * 2, 30.0)
+                session.cleanup_retry = asyncio.get_running_loop().call_later(
+                    delay, self._schedule_agent_cleanup, session, outcome
+                )
+
+        task.add_done_callback(completed)
 
     def _agent_cleanup_done(self, task: asyncio.Task[None]) -> None:
         self._agent_cleanup_tasks.discard(task)
@@ -3880,6 +3922,7 @@ class AgenticSessionShard:
                         category="infra",
                         reason="backend session close was not confirmed",
                     )
+                    raise RuntimeGroupError(f"Backend session close is unconfirmed for {session.session_id}")
             elif session.lora_key is not None:
                 try:
                     await self._generation_backend.close_session(

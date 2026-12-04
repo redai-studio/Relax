@@ -15,6 +15,7 @@ import yaml
 
 from examples.claude_code_harbor.node_admission import check_node_admission
 from examples.claude_code_harbor.proxy import LocalModelProxy
+from examples.claude_code_harbor.resource_release import session_resource_release
 
 
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
@@ -143,6 +144,11 @@ async def _run_trial(config: Any, stop: asyncio.Event) -> Any:
 
 
 async def main_async() -> None:
+    with session_resource_release():
+        await _main_async()
+
+
+async def _main_async() -> None:
     input_path = Path(os.environ["RELAX_INPUT_JSON"])
     output_path = Path(os.environ["RELAX_OUTPUT_JSON"])
     session_dir = Path(os.environ["RELAX_SESSION_IO_DIR"]).resolve()
@@ -169,9 +175,8 @@ async def main_async() -> None:
     parent_watch = asyncio.create_task(watch_parent(), name=f"relax-parent:{parent_pid}")
 
     proxy = LocalModelProxy(os.environ["RELAX_BASE_URL"], os.environ["RELAX_SESSION_ID"])
-    proxy.start()
-
     try:
+        proxy.start()
         result = await _run_trial(_trial_config(task, session_dir, proxy.base_url), stop)
         info = result.exception_info
         if info is not None and info.exception_type == "VerifierTimeoutError":

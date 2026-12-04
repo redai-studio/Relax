@@ -996,7 +996,16 @@ def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, 
     samples = {dataset.name: Sample(index=i, group_index=0) for i, dataset in enumerate(datasets)}
     monkeypatch.setattr(rollout_module, "_build_eval_samples", lambda args, dataset: [samples[dataset.name]])
     monkeypatch.setattr(rollout_module, "_agentic_eval_runtime_concurrency", lambda *args: 1)
-    runtime = SimpleNamespace(collect_agentic_kv_metrics=AsyncMock(return_value={}), shutdown=AsyncMock())
+    runtime = SimpleNamespace(
+        collect_agentic_kv_metrics=AsyncMock(return_value={}),
+        collect_first_request_metrics=AsyncMock(
+            side_effect=[
+                {"agentic/startup/first_ir_ready_count": 1.0},
+                {"agentic/startup/first_ir_ready_count": 2.0},
+            ]
+        ),
+        shutdown=AsyncMock(),
+    )
     monkeypatch.setattr(rollout_module.RuntimeDomain, "connect", AsyncMock(return_value=runtime))
 
     async def scored_groups(**kwargs):
@@ -1022,6 +1031,8 @@ def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, 
     assert {row["operation"] for row in rows} == {"eval"}
     assert {row["status"] for row in rows} == {"passed"}
     assert result.data["dataset_b"]["rewards"] == [1.5]
+    assert result.metrics["eval/dataset_a/agentic/startup/first_ir_ready_count"] == 1.0
+    assert result.metrics["eval/dataset_b/agentic/startup/first_ir_ready_count"] == 2.0
     assert runtime.shutdown.await_count == 2
 
 
