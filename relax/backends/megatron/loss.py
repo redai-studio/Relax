@@ -30,6 +30,7 @@ from relax.utils.opd.opd_utils import (
 from relax.utils.replay import capture_hooks
 from relax.utils.training.dataset_metrics import dataset_loss_sums, finalize_dataset_loss_metrics
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
+from relax.utils.training.packing_metrics import record_head_rows
 from relax.utils.training.ppo_utils import (
     calculate_log_probs_and_entropy,
     compute_approx_kl,
@@ -576,6 +577,7 @@ def get_log_probs_and_entropy(
                     hidden = hidden.index_select(0, indices)
                     tokens = tokens.index_select(0, indices)
 
+            record_head_rows("lm", hidden.size(0))
             log_prob = _chunked_sft_log_probs(
                 hidden,
                 tokens,

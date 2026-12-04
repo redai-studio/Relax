@@ -8,7 +8,12 @@ set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
 export RELAX="${RELAX_ROOT}"
-source "${RELAX_ROOT}/scripts/models/qwen38-flash-next.sh"
+export QWEN_LONG_CONTEXT_MODEL="${QWEN_LONG_CONTEXT_MODEL:-qwen38}"
+case "${QWEN_LONG_CONTEXT_MODEL}" in
+    qwen38) source "${RELAX_ROOT}/scripts/models/qwen38-flash-next.sh" ;;
+    qwen4) source "${RELAX_ROOT}/scripts/models/qwen4-35B-A3B.sh" ;;
+    *) echo 'QWEN_LONG_CONTEXT_MODEL must be qwen38 or qwen4' >&2; exit 2 ;;
+esac
 # Checkpoint paths must agree with the recipe's saved configuration.
 for arg in "$@"; do
     case "${arg}" in
@@ -25,6 +30,10 @@ esac
 if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 && "${RELAX_SKIP_NONFINITE_GRAD:-0}" == 1 ]]; then
     echo 'RELAX_SKIP_NONFINITE_GRAD=1 is incompatible with MoK/FSDP' >&2; exit 2
 fi
+if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then
+    [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]] || { echo 'Qwen4 requires MoK BF16/FSDP' >&2; exit 2; }
+    CONTEXT_LENGTH="${CONTEXT_LENGTH:-128k}"
+fi
 export CONTEXT_LENGTH="${CONTEXT_LENGTH:-512k}"
 case "${CONTEXT_LENGTH}" in
     128k) SEQ_LENGTH=131072; CP_SIZE=8; budget=16384; transport=halo ;;
@@ -40,6 +49,15 @@ CKPT_FORMAT=torch_dist
 if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
     PP_SIZE=1; CP_SIZE=8; budget=$((SEQ_LENGTH / CP_SIZE)); transport=halo
     DEFAULT_LAYOUT='Et*48mL'; TOKEN_DISPATCHER=alltoall; CKPT_FORMAT=fsdp_dtensor
+    if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then
+        case "${CONTEXT_LENGTH}" in
+            128k) CP_SIZE=1 ;; 256k) CP_SIZE=2 ;; 512k) CP_SIZE=4 ;; 1m) CP_SIZE=8 ;;
+        esac
+        budget=$((SEQ_LENGTH / CP_SIZE)); DEFAULT_LAYOUT='Et*40mL'
+        export QWEN38_DOSA_VARIANT="${QWEN38_DOSA_VARIANT:-boundary}"
+        dosa_interval_default='{"coarse_rows":128,"coarse_keys":128,"chunk_rows":1024,"compact_tile":1024,"refine_tile":64,"capacity":256,"half_scores":true,"boundary_reuse_topk":true}'
+        export QWEN38_DOSA_INTERVAL_CONFIG="${QWEN38_DOSA_INTERVAL_CONFIG:-${dosa_interval_default}}"
+    fi
     export QWEN38_CUDA_DEVICE_MAX_CONNECTIONS="${QWEN38_CUDA_DEVICE_MAX_CONNECTIONS:-32}"
     default_pointwise=0; default_offload=0
     if (( SEQ_LENGTH >= 524288 )); then default_pointwise=32768; default_offload=1; fi
@@ -93,8 +111,8 @@ if [[ ! "${SEQ_LENGTH}" =~ ^[1-9][0-9]*$ || ! "${MAX_TOKENS_PER_GPU}" =~ ^[1-9][
 fi
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
-export EXP_NAME="${EXP_NAME:-qwen38-${CONTEXT_LENGTH}-32gpu}"
-export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-long-context}"
+export EXP_NAME="${EXP_NAME:-${QWEN_LONG_CONTEXT_MODEL}-${CONTEXT_LENGTH}-32gpu}"
+export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context}"
 export LOAD_DIR="${LOAD_DIR:-${SAVE_DIR}/${EXP_NAME}}"
 if [[ "${RESUME:-0}" != 1 && "${LOAD_DIR}" != "${SAVE_DIR}/${EXP_NAME}" ]]; then
     echo 'A separate LOAD_DIR requires RESUME=1' >&2; exit 2
@@ -112,9 +130,9 @@ fi
 # Explicit driver/actor settings override entrypoint defaults (notably connections=1).
 ENV_ARGS=(
     "QWEN48_PP_PAYLOAD_UNBATCHED=${QWEN48_PP_PAYLOAD_UNBATCHED:-1}"
-    "QWEN38_PLE_INPUT_HALO_CP=${QWEN38_PLE_INPUT_HALO_CP:-1}"
+    "QWEN38_PLE_INPUT_HALO_CP=${QWEN38_PLE_INPUT_HALO_CP:-$((CP_SIZE > 1))}"
     "QWEN38_PLE_INPUT_HALO_TRANSPORT=${QWEN38_PLE_INPUT_HALO_TRANSPORT:-full}"
-    RELAX_QWEN38_QSA_CP=1
+    "RELAX_QWEN38_QSA_CP=$((CP_SIZE > 1))"
     RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=cute
     "RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE=${RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE:-0}"
     RELAX_QWEN38_PLE_CP_FUSED_CONV=0
@@ -304,6 +322,11 @@ CKPT_ARGS=(
     --max-actor-ckpt-to-keep 2
 )
 
+if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then CKPT_ARGS+=(--trust-remote-code); fi
+chat_template_kwargs='{"add_generation_prompt":false,"preserve_thinking":true,"add_non_thinking_prefix":false}'
+if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then
+    chat_template_kwargs='{"add_generation_prompt":false,"preserve_thinking":true}'
+fi
 SFT_ARGS=(
     --loss-type sft
     --prompt-data "${DATA_DIR}"
@@ -311,7 +334,7 @@ SFT_ARGS=(
     --input-key messages
     --tool-key tools
     --apply-chat-template
-    --apply-chat-template-kwargs '{"add_generation_prompt":false,"preserve_thinking":true,"add_non_thinking_prefix":false}'
+    --apply-chat-template-kwargs "${chat_template_kwargs}"
     --sft-invalid-multimodal-strategy error
     --sft-oversize-strategy custom
     --sft-oversize-custom-function-path relax.engine.sft.dataset.oversize.keep_within_sequence_limit

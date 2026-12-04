@@ -179,7 +179,15 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
         and weights[2].shape == (10240, 320)
         and (inject is None or inject.shape == (4, 10240))
     )
-    if fixed_width and inject is not None and Envs.RELAX_QWEN38_HC_TRITON_MIX:
+    qwen4_width = (
+        hidden_states.shape[1:] == (1, 8192)
+        and weights[0].shape == (8192,)
+        and weights[1].shape == (256, 8192)
+        and weights[2].shape == (8192, 256)
+        and inject is not None
+        and inject.shape == (4, 8192)
+    )
+    if (fixed_width or qwen4_width) and inject is not None and Envs.RELAX_QWEN38_HC_TRITON_MIX:
         from relax.models.qwen3_8.ops.hc_triton_mix import triton_mix
 
         fn = triton_mix
