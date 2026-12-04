@@ -2099,7 +2099,7 @@ def test_deferred_prepare_does_not_create_failed_or_duplicate_sessions(tmp_path,
             decision.set_result(False)
             assert await runtime.prepare_group(group_input, decision) is None
 
-        async def start_group(mode, group_id, specs):
+        async def start_group(mode, group_id, specs, *, startup_metrics_scope: str):
             binding.group_streams[group_id].first_request_barrier.set_result(True)
 
         binding.handle = SimpleNamespace(start_group=SimpleNamespace(remote=start_group))

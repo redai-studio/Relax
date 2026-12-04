@@ -173,7 +173,7 @@ async def test_dynamic_zero_variance_filter_controls_replenishment(monkeypatch, 
     specs_by_group = {}
     released = []
 
-    async def start_group(mode, group_id, specs):
+    async def start_group(mode, group_id, specs, *, startup_metrics_scope: str):
         assert mode == "train"
         specs_by_group[group_id] = specs
         shard.group_streams[group_id].first_request_barrier.set_result(True)
