@@ -15,14 +15,6 @@ sm100 = pytest.mark.skipif(
 )
 
 
-@pytest.fixture
-def patched_ce(monkeypatch):
-    from relax.backends.megatron import fused_linear_ce
-
-    monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "1")
-    return fused_linear_ce.linear_cross_entropy
-
-
 def _assert_gradient_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     assert torch.isfinite(actual).all()
     assert torch.isfinite(expected).all()
@@ -33,7 +25,9 @@ def _assert_gradient_close(actual: torch.Tensor, expected: torch.Tensor) -> None
 
 @sm100
 @pytest.mark.parametrize("accumulate", [False, True], ids=["autograd", "checkpoint-main-grad"])
-def test_ce_patch_matches_fp64_loss_and_gradients(patched_ce, accumulate):
+def test_ce_patch_matches_fp64_loss_and_gradients(accumulate):
+    from relax.backends.megatron.fused_linear_ce import linear_cross_entropy
+
     generator = torch.Generator(device="cuda").manual_seed(63)
     weight = torch.nn.Parameter(torch.randn(3136, 256, device="cuda", generator=generator).bfloat16() / 16)
     weight.main_grad = torch.full_like(weight, 0.125, dtype=torch.float32)
@@ -55,7 +49,7 @@ def test_ce_patch_matches_fp64_loss_and_gradients(patched_ce, accumulate):
         dx64, dw64 = torch.autograd.grad(expected, (x64, w64), upstream.double())
 
         def loss_fn(value):
-            return patched_ce(value, weight, labels, None, accumulate=accumulate)[0]
+            return linear_cross_entropy(value, weight, labels, None, accumulate=accumulate)[0]
 
         if accumulate:
             actual = checkpoint(loss_fn, hidden, use_reentrant=True)
@@ -67,7 +61,7 @@ def test_ce_patch_matches_fp64_loss_and_gradients(patched_ce, accumulate):
             assert weight.grad_added_to_main_grad
             assert weight.grad is not None and torch.count_nonzero(weight.grad) == 0
         else:
-            actual, metric_logits = patched_ce(hidden, weight, labels, None, return_logits=True)
+            actual, metric_logits = linear_cross_entropy(hidden, weight, labels, None, return_logits=True)
             dx, dw = torch.autograd.grad(actual, (hidden, weight), upstream)
             _assert_gradient_close(dw, dw64)
             assert not metric_logits.requires_grad
@@ -90,12 +84,13 @@ def test_ce_patch_preserves_nonunit_temperature_fallback(monkeypatch):
         calls.append(args)
         return result
 
-    monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "1")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
     monkeypatch.setattr(fused_linear_ce._LinearCE, "apply", original)
     monkeypatch.setattr(fused_linear_ce, "_log_enabled", lambda *args: None)
-    hidden = torch.ones(1, requires_grad=True)
-    hidden.main_grad = torch.zeros(1)
-    args = (hidden, hidden, object(), object())
+    hidden = SimpleNamespace(is_cuda=True, device=torch.device("cuda:0"), numel=lambda: 1)
+    weight = torch.ones(1, requires_grad=True)
+    weight.main_grad = torch.zeros(1)
+    args = (hidden, weight, object(), object())
     assert fused_linear_ce.linear_cross_entropy(*args, temperature=0.7, accumulate=True, return_logits=True) is result
     assert calls == [(*args, 1.0 / 0.7, True, True)]
 

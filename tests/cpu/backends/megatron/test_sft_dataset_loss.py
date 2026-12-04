@@ -63,7 +63,6 @@ def test_source_loss_uses_token_weights_across_microbatches_and_missing_sources(
 def test_source_metrics_preserve_training_loss_and_gradients(monkeypatch, path, per_token):
     loss_module, _ = _backend(monkeypatch)
     loss_module.mpu.get_data_parallel_world_size = lambda **_: 1
-    monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "0")
     ordinary = path in {"ordinary", "recomputed"}
     args = _args(
         calculate_per_token_loss=per_token,

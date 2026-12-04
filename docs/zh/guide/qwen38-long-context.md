@@ -63,6 +63,10 @@ EXP_NAME=qwen38-512k-save RESUME=1 SAVE_INTERVAL=100 \
 
 新训练发现已有 checkpoint 时会拒绝自动恢复。续训要求显式 `RESUME=1`、原 `EXP_NAME`、checkpoint tracker 和入口生成的 `recipe-config.json`。入口检查序列上限、数据/模型路径、并行配置、packing 预算、GBS、seed、学习率及附加参数，防止加载不匹配的配置；不要修改该记录绕过检查。
 
+512K 和 1M 配方在新训练中开启选择性 logits，可追加 `--no-sft-selective-logits` 关闭。续训会继承已保存的选择性 logits 设置。如果旧 checkpoint 的记录无法确定该设置，追加 `--sft-selective-logits` 或 `--no-sft-selective-logits`，以匹配原训练。
+
+如果原命令通过 `--train-env-vars` 设置了 `RELAX_SFT_SELECTIVE_LOGITS`，从 JSON 中移除该键并保留其他条目。如果 JSON 只有这一个键，保留 `--train-env-vars '{}'`，以延续原命令对 worker 环境变量的覆盖。
+
 续训自动添加 `--use-checkpoint-opt_param-scheduler`，恢复保存的 LR/WD 计划；`NUM_STEPS` 只控制训练停止位置，不重新定义恢复后的计划。模型、优化器和数据位置由框架原生 checkpoint 逻辑恢复。未设置 `SAVE_INTERVAL` 时不另存数据位置；本 recipe 不支持独立的数据位置目录。
 
 ## 验证范围

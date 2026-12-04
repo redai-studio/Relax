@@ -689,7 +689,23 @@ def _calculate_log_probs_and_entropy_chunk(
     with_entropy: bool,
     with_entropy_grad: bool = True,
     log_prob_keep_mask: torch.Tensor | None,
+    backend: str,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if backend in ("te", "fused_linear_ce"):
+        # A fused linear head is selected before projection; materialized
+        # logits use the TE CE kernel for either fused backend.
+        from relax.utils.training.fused_ce import te_log_probs_and_entropy
+
+        return te_log_probs_and_entropy(
+            logits,
+            tokens,
+            tp_group,
+            with_entropy=with_entropy,
+            with_entropy_grad=with_entropy_grad,
+            log_prob_keep_mask=log_prob_keep_mask,
+        )
+    if backend != "native":
+        raise ValueError(f"Unknown cross-entropy backend: {backend!r}")
     log_prob, entropy = _VocabParallelLogProbEntropy.apply(
         logits,
         tokens,
@@ -1249,7 +1265,11 @@ def calculate_log_probs_and_entropy(
     chunk_size: int = -1,
     log_prob_keep_mask=None,
     with_entropy_grad: bool = True,
+    *,
+    backend: str = "native",
 ):
+    """Score temperature-scaled local vocabulary rows using the selected
+    Megatron CE backend."""
     logits = logits.contiguous()
     entropy = None
     if logits.size(0) != 0:
@@ -1271,6 +1291,7 @@ def calculate_log_probs_and_entropy(
                     with_entropy=with_entropy,
                     with_entropy_grad=with_entropy_grad,
                     log_prob_keep_mask=mask_chunk,
+                    backend=backend,
                 )
                 log_probs.append(log_prob)
                 if entropy_chunk is not None:
@@ -1286,6 +1307,7 @@ def calculate_log_probs_and_entropy(
                 with_entropy=with_entropy,
                 with_entropy_grad=with_entropy_grad,
                 log_prob_keep_mask=log_prob_keep_mask,
+                backend=backend,
             )
     else:
         # Empty CP response shards still participate in differentiable

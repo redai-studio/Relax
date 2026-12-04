@@ -11,7 +11,7 @@ from relax.backends.megatron.selective_logits import prepare_selective_logits, p
 def test_main_selection_preserves_weights_and_empty_rows():
     masks = [torch.tensor([0.0, 0.5, 0.0, 1.0]), torch.zeros(2)]
     batch = {"loss_masks": masks, "full_loss_masks": torch.cat(masks)[None]}
-    prepare_selective_logits(batch, Namespace(enable_mtp_training=False))
+    prepare_selective_logits(batch, Namespace(enable_mtp_training=True, sft_chunked_logits=False))
     assert [n for n, _ in batch["selective_logit_rows"]] == [4, 2]
     assert batch["selective_logit_rows"][0][1].tolist() == [1, 3]
     assert batch["selective_logit_rows"][1][1].numel() == 0
@@ -34,7 +34,7 @@ def test_mtp_plan_respects_document_and_physical_padding():
         "full_loss_masks": torch.tensor([[0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]]),
         "packed_seq_params": packed,
     }
-    prepare_selective_logits(batch, Namespace(enable_mtp_training=True, mtp_num_layers=2))
+    prepare_selective_logits(batch, Namespace(enable_mtp_training=True, sft_chunked_logits=True, mtp_num_layers=2))
     assert [x.tolist() for x in packed.relax_sft_selective_mtp_rows] == [[0, 1, 5, 6], [0, 4, 5]]
     mapped = move_tensors_to_device(batch, torch.device("cpu"))["packed_seq_params"]
     assert mapped is not packed
@@ -126,8 +126,9 @@ def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge,
 def test_zigzag_batch_with_multimodal_slots(monkeypatch, has_image):
     from relax.backends.megatron import data
 
-    args = Namespace(loss_type="sft", sft_chunked_logits=True, enable_mtp_training=True, mtp_num_layers=1)
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    args = Namespace(
+        loss_type="sft", sft_chunked_logits=True, sft_selective_logits=True, enable_mtp_training=True, mtp_num_layers=1
+    )
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2)
     monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 0)
@@ -172,13 +173,13 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
     from relax.backends.megatron.selective_logits import prepare_selective_logits_from_cpu_masks
     from relax.utils.data import stream_dataloader
 
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", "1" if case == "vl_with_images" else "0")
     args = Namespace(
         loss_type="sft",
         task_type="causal_lm",
         qkv_format="thd",
         sft_chunked_logits=True,
+        sft_selective_logits=True,
+        sft_selective_multimodal_logits=case == "vl_with_images",
         enable_mtp_training=True,
         mtp_num_layers=2,
         allgather_cp=allgather_cp,

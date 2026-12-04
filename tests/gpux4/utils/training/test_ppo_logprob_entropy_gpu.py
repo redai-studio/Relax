@@ -351,5 +351,60 @@ def test_calculate_log_probs_and_entropy_matches_legacy_megatron_cuda_tp2():
     )
 
 
+def _te_tp2_worker(rank: int, port: int) -> None:
+    import torch.distributed as dist
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    try:
+        full = _full_logits().cuda()
+        labels = torch.tensor([5, 0, 3, 2], device=full.device)
+        logp_weights = full.new_tensor([0.1, 0.2, -0.4, 0.3])
+        entropy_weights = full.new_tensor([-0.25, 0.1, 0.3, 0.5])
+        full_mask = _keep_mask().cuda()
+        full_mask[0].fill_(False)  # Only the sampled token on rank 1 remains.
+        for mask, entropy_grad in ((None, False), (full_mask, True)):
+            shard = full.chunk(2, dim=-1)[rank].contiguous().requires_grad_()
+            scaled = shard / 0.7
+            original = scaled.detach().clone()
+            logp, entropy = calculate_log_probs_and_entropy(
+                scaled,
+                labels,
+                dist.group.WORLD,
+                with_entropy=True,
+                chunk_size=2,
+                log_prob_keep_mask=None if mask is None else mask.chunk(2, dim=-1)[rank],
+                with_entropy_grad=entropy_grad,
+                backend="te",
+            )
+            torch.testing.assert_close(scaled, original, rtol=0, atol=0)
+            assert entropy.requires_grad == entropy_grad
+
+            reference = full.double().requires_grad_()
+            distribution = (reference / 0.7).log_softmax(dim=-1)
+            expected_entropy = -(distribution.exp() * distribution).sum(dim=-1)
+            if mask is not None:
+                mask = mask.scatter(1, labels[:, None], True)
+                distribution = (reference / 0.7).masked_fill(~mask, -torch.inf).log_softmax(dim=-1)
+            expected_logp = distribution.gather(1, labels[:, None])
+            torch.testing.assert_close(logp, expected_logp.float(), rtol=1e-6, atol=2e-6)
+            torch.testing.assert_close(entropy, expected_entropy.float(), rtol=1e-6, atol=2e-6)
+
+            (logp.flatten() @ logp_weights + entropy @ entropy_weights).backward()
+            objective = expected_logp.flatten() @ logp_weights.double()
+            if entropy_grad:
+                objective += expected_entropy @ entropy_weights.double()
+            objective.backward()
+            torch.testing.assert_close(shard.grad, reference.grad.chunk(2, dim=-1)[rank].float(), atol=2e-6, rtol=1e-6)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="TE vocabulary-parallel CE requires two GPUs for this test")
+def test_te_log_probs_and_entropy_tp2_matches_dense_policy() -> None:
+    pytest.importorskip("transformer_engine.pytorch.cross_entropy")
+    torch.multiprocessing.spawn(_te_tp2_worker, args=(_free_port(),), nprocs=2)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
