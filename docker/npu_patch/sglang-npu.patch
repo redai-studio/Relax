@@ -1,44 +1,36 @@
-From c6f70d174afee6b80f562c1e16ef72e9617d9725 Mon Sep 17 00:00:00 2001
+From 1203e4f5d769c267f7ae64e65bcebbf63d8efba4 Mon Sep 17 00:00:00 2001
 From: TheUgliestofWuli <ilanzhu@icloud.com>
 Date: Fri, 20 Nov 2026 16:20:54 +0000
-Subject: [PATCH] fix(npu): adapt SGLang to Relax weight updates and KV offload
+Subject: [PATCH] fix(npu): keep Relax runtime compatibility on Qwen3.8 SGLang
 
-Keep the graph, routing, health check and distributed weight update
-compatibility changes for Relax. Clear and synchronize KV caches
-before offloading them and skip redundant flushes while offloaded.
-Allow 1800 seconds for unbalanced model loading.
 ---
- python/pyproject_npu.toml                     |  2 +-
- python/sglang/srt/arg_groups/fields/exec_.py  |  5 +-
- python/sglang/srt/entrypoints/http_server.py  |  2 +-
- .../npu/quantization/moe_methods.py           |  5 +-
- python/sglang/srt/managers/io_struct.py       | 17 +++-
- python/sglang/srt/managers/scheduler.py       |  8 ++
- .../scheduler_components/flush_wrapper.py     | 51 ++++++++++++
- .../scheduler_components/weight_updater.py    | 82 +++++++++++++++++--
- .../srt/managers/tokenizer_control_mixin.py   | 14 +++-
- .../load_model_utils.py                       |  2 +-
- .../srt/utils/torch_memory_saver_adapter.py   |  8 +-
- 11 files changed, 174 insertions(+), 22 deletions(-)
+ python/pyproject_npu.toml                          |    2 +-
+ python/sglang/srt/arg_groups/fields/exec_.py       |    5 ++++-
+ python/sglang/srt/entrypoints/http_server.py       |    2 +-
+ .../npu/quantization/moe_methods.py                |    3 ++-
+ python/sglang/srt/managers/io_struct.py            |   13 +++++++++++++
+ python/sglang/srt/utils/auth.py                    |    6 +++---
+ .../sglang/srt/utils/torch_memory_saver_adapter.py |    8 ++++----
+ 7 files changed, 28 insertions(+), 11 deletions(-)
 
 diff --git a/python/pyproject_npu.toml b/python/pyproject_npu.toml
-index 47284904e5..726f365cb4 100644
+index ac71e7123d..5deca21494 100644
 --- a/python/pyproject_npu.toml
 +++ b/python/pyproject_npu.toml
-@@ -68,7 +68,7 @@ dependencies = [
+@@ -68,7 +68,7 @@
    "tiktoken",
    "timm==1.0.25",
    "tqdm",
 -  "transformers==5.19.0",
 +  "transformers==5.16.1",
+   "urllib3>=2.3",
    "uvicorn",
    "uvloop",
-   "xxhash",
 diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
-index dcdc59f60a..2ad250a1bd 100644
+index 66aea299a3..be36a31821 100644
 --- a/python/sglang/srt/arg_groups/fields/exec_.py
 +++ b/python/sglang/srt/arg_groups/fields/exec_.py
-@@ -707,7 +707,10 @@ class ExecGraph(msgspec.Struct):
+@@ -761,7 +761,10 @@
      ] = None
      cuda_graph_bs_decode: A[
          Optional[List[int]],
@@ -51,39 +43,37 @@ index dcdc59f60a..2ad250a1bd 100644
      cuda_graph_bs_prefill: A[
          Optional[List[int]],
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
-index 8c55e2a35a..f42850d91d 100644
+index 4ab7804517..856ac451d1 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
 +++ b/python/sglang/srt/entrypoints/http_server.py
 @@ -792,7 +792,7 @@ async def health_generate(request: Request) -> Response:
      ):
          return Response(status_code=200)
-
+ 
 -    sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
 +    sampling_params = {"max_new_tokens": 1, "temperature": 1.0, "top_k": -1, "top_p": 1.0}
      # uuid keeps rids unique across tokenizer workers (a bare time.time() can
      # collide, and colliding rids overwrite each other's detokenize state).
      rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
 diff --git a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py b/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
-index 8b7427c6d4..300ca1eb48 100644
+index f0159d5d81..8156570d6f 100644
 --- a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
 +++ b/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
-@@ -1012,7 +1012,10 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
-         self._validate_weight_prefix(layer, weight_prefix)
-
-         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
--        weight.data = npu_format_cast(weight)
-+        # Unquant GMM consumes ND-contiguous expert weights.  The FRACTAL_NZ
-+        # re-layout corrupts the values read by the GMM2 raw-pointer path (the
-+        # same issue fixed by the removed NPU unquant format-cast hunk).
-+        weight.data = weight.data.contiguous()
-
+@@ -1033,7 +1033,8 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
+             # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+             release_mega_moe_stacked_weight(layer, weight_prefix)
+         else:
+-            weight.data = npu_format_cast(weight)
++            # The BF16 grouped-matmul fallback consumes ND-contiguous weights.
++            weight.data = weight.data.contiguous()
+ 
          if weight_prefix == "w13":
              self._set_moe_dispatch_dtype(layer, "bf16")
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
-index d98554a0e7..7eb6216829 100644
+index 9bf7b02a97..2fac9e64f3 100644
 --- a/python/sglang/srt/managers/io_struct.py
 +++ b/python/sglang/srt/managers/io_struct.py
-@@ -26,6 +26,7 @@ import copy
+@@ -26,6 +26,7 @@
  import logging
  import pickle
  import uuid
@@ -91,8 +81,8 @@ index d98554a0e7..7eb6216829 100644
  from array import array
  from collections import Counter
  from dataclasses import dataclass, field
-@@ -347,6 +348,9 @@ class GenerateReqInput:
-
+@@ -355,6 +356,9 @@
+ 
      # For DP routing — external router assigns a specific DP worker
      routed_dp_rank: Optional[int] = None
 +    # Router 0.3.2+slime.dpaware still sends data_parallel_rank on its regular
@@ -101,7 +91,7 @@ index d98554a0e7..7eb6216829 100644
      # For PD disagg — hint telling decode which prefill DP worker has the KV cache
      disagg_prefill_dp_rank: Optional[int] = None
      # Routing key for routing-key schedule policy
-@@ -478,6 +482,15 @@ class GenerateReqInput:
+@@ -487,6 +491,15 @@
              ValueError: If inputs are not properly specified (e.g., none or all of
                         text, input_ids, input_embeds are provided)
          """
@@ -117,324 +107,25 @@ index d98554a0e7..7eb6216829 100644
          self._validate_inputs()
          self._determine_batch_size()
          if self.session_id is not None and self.session_params is not None:
-@@ -2030,6 +2043,8 @@ class ClearHiCacheReqOutput(BaseReq, kw_only=True):
-
- class FlushCacheReqInput(BaseReq, kw_only=True):
-     timeout_s: Optional[float] = None
-+    # Abort-mode pauses are owned by the tokenizer, not the scheduler.
-+    prepare_weight_update: bool = False
-
-
- class FlushCacheReqOutput(BaseReq, kw_only=True):
-@@ -2190,7 +2205,7 @@ class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
-     # Optional format specification for loading
-     load_format: Optional[str] = None
-     # which runners the op applies to
--    selector: Literal["target", "draft", "all"] = "all"
-+    selector: Optional[Literal["target", "draft", "all"]] = None
-     # Whether to call torch.cuda.empty_cache() during flush
-     torch_empty_cache: bool = False
-
-diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 04ef6ae4dc..76992ceac2 100644
---- a/python/sglang/srt/managers/scheduler.py
-+++ b/python/sglang/srt/managers/scheduler.py
-@@ -331,6 +331,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
- )
- from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
- from sglang.srt.managers.scheduler_components.state_check import CheckPhase
-+from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
- from sglang.srt.managers.scheduler_components.weight_updater import (
-     SchedulerWeightUpdaterManager,
- )
-@@ -1427,6 +1428,7 @@ class Scheduler(
-             flush_cache=self.flush_cache,
-             is_fully_idle=self.is_fully_idle,
-             send_output=self.send_control_output,
-+            weight_update_rejection=lambda: self.weight_updater.legacy_update_rejection(),
-         )
-         self._last_logged_elastic_radix_namespace: Optional[str] = None
-         self.session_controller = SessionController(self.tree_cache)
-@@ -6054,6 +6056,8 @@ class Scheduler(
-         self.metrics_reporter.record_scheduler_idle()
-
-     def _record_scheduler_state_for_paused_engine(self) -> None:
-+        if self.enable_hierarchical_cache:
-+            self.tree_cache.check_hicache_events()
-         if self.deferred_responses.has_pending():
-             self.deferred_responses.stream_released()
-             time.sleep(0)
-@@ -6253,6 +6257,9 @@ class Scheduler(
-     def flush_cache(self, empty_cache: bool = True):
-         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
-         if self.is_fully_idle(ignore_waiting=self.pause_state.paused):
-+            if GPU_MEMORY_TYPE_KV_CACHE in self.weight_updater.offload_tags:
-+                # The release already cleared and synchronized these pools.
-+                return True
-             self.cur_batch_for_debug = None
-             self.last_batch = None
-             if self.uocr_runtime is not None:
-@@ -6669,6 +6676,7 @@ class Scheduler(
-         self.kv_events_publisher.publish_kv_events()
-
-     def continue_generation(self, recv_req: ContinueGenerationReqInput):
-+        self.flush_wrapper.weight_update_ready = False
-         if recv_req.torch_empty_cache:
-             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
-             torch.cuda.empty_cache()
-diff --git a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
-index 5dd7caafe2..a2c39b8cf9 100644
---- a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
-+++ b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
-@@ -2,7 +2,33 @@ import logging
- import time
- from typing import Callable, Optional, Tuple
-
-+import torch
-+
- from sglang.srt.managers.io_struct import FlushCacheReqInput, FlushCacheReqOutput
-+from sglang.srt.runtime_context import get_exec, get_parallel
-+
-+
-+def _weight_update_ready(ready: bool) -> bool:
-+    # Match RequestReceiver's control broadcast. With local control, another
-+    # DP replica may still be running the scheduler's TP-wide all-gather.
-+    parallel = get_parallel()
-+    if parallel.attn_dp_enabled and (
-+        parallel.enable_dp_attention_local_control_broadcast or get_exec().moe.is_ep_scale_joiner
-+    ):
-+        groups = []
-+        if parallel.attn_tp_size > 1:
-+            groups.append(parallel.attn_tp_group.cpu_group)
-+        if parallel.attn_cp_size > 1:
-+            groups.append(parallel.attn_cp_group.cpu_group)
-+    else:
-+        groups = [parallel.tp_group.cpu_group] if parallel.tp_size > 1 else []
-+
-+    if not groups:
-+        return ready
-+    busy = torch.tensor([int(not ready)], device="cpu")
-+    for group in groups:
-+        torch.distributed.all_reduce(busy, op=torch.distributed.ReduceOp.MAX, group=group)
-+    return not busy.item()
-
-
- class SchedulerFlushWrapper:
-@@ -12,14 +38,39 @@ class SchedulerFlushWrapper:
-         flush_cache: Callable[[], bool],
-         is_fully_idle: Callable[[], bool],
-         send_output: Callable[[FlushCacheReqOutput, FlushCacheReqInput], None],
-+        weight_update_rejection: Optional[Callable[[], Optional[str]]] = None,
-     ) -> None:
-+        self._weight_update_rejection = weight_update_rejection
-+        self._last_weight_update_error: Optional[str] = None
-         self._flush_cache = flush_cache
-         self._is_fully_idle = is_fully_idle
-         # Answers a deferred flush through the scheduler's control-reply path.
-         self._send_output = send_output
-+        self.weight_update_ready = False
-         self._pending: Optional[Tuple[FlushCacheReqInput, float]] = None
-
-     def handle(self, recv_req: FlushCacheReqInput) -> Optional[FlushCacheReqOutput]:
-+        if recv_req.prepare_weight_update:
-+            # Only the synchronous control request reaches all TP ranks together.
-+            # Deferred flush callbacks can run on different scheduler iterations.
-+            self.weight_update_ready = False
-+            ready = self._pending is None and self._flush_cache()
-+            error = None
-+            if ready and self._weight_update_rejection is not None:
-+                try:
-+                    error = self._weight_update_rejection()
-+                except Exception as exc:
-+                    # Still join the readiness reduction on every control rank.
-+                    logging.exception("Weight update preflight failed")
-+                    error = f"Weight update preflight failed: {exc}"
-+            # Relax polls on HTTP errors and only the leader returns its message.
-+            if error and error != self._last_weight_update_error:
-+                logging.error("Distributed weight update rejected: %s", error)
-+            self._last_weight_update_error = error
-+            ready = _weight_update_ready(ready and error is None)
-+            self.weight_update_ready = ready
-+            return FlushCacheReqOutput(success=ready, message=error or "")
-+
-         if self._pending is not None:
-             return FlushCacheReqOutput(
-                 success=False,
-diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 21c199d49b..b39a96f578 100644
---- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
-+++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-@@ -218,18 +218,64 @@ class SchedulerWeightUpdaterManager:
-             runners += self.draft_worker.weight_update_runners()
-         return runners
-
-+    def legacy_update_rejection(self) -> Optional[str]:
-+        # Both Relax distributed senders register slime-pp_<rank> groups.
-+        # A plain flush or a tensor update may precede an explicit session.
-+        if self._session is not None:
-+            return None
-+        groups = self.tp_worker.model_runner.weight_updater._model_update_group
-+        if not any(name.startswith("slime-pp_") for name in groups):
-+            return None
-+
-+        # The selector only arrives with the bucket. Check every possible
-+        # destination before acknowledging the paused flush.
-+        for role, runner in self._select_runners():
-+            error = self._legacy_runner_rejection(role, runner)
-+            if error:
-+                return error
-+            error = runner.weight_updater.load_rejection(
-+                "update_weights_from_distributed"
-+            )
-+            if error:
-+                return error
-+        return None
-+
-+    @staticmethod
-+    def _legacy_runner_rejection(role, runner) -> Optional[str]:
-+        config = runner.model_config
-+        if config.quantization is not None or config.dtype not in (
-+            torch.bfloat16,
-+            torch.float16,
-+        ):
-+            return (
-+                f"{role} needs an explicit weight-update session "
-+                f"(dtype={config.dtype}, quantization={config.quantization})"
-+            )
-+        return None
-+
-     def update_weights_from_distributed(
-         self,
-         recv_req: UpdateWeightsFromDistributedReqInput,
-     ) -> Tuple[bool, str]:
-         """Update the online model parameter, fanning out to the selected runners."""
--        if self._session is None:
-+        # Once the flush succeeds the sender may already be broadcasting.
-+        # Do not refuse the receive on dtype, draft presence or a new idle check.
-+        # Remove this fallback once DeviceDirectBackend and UpdateWeightFromDistributed
-+        # both use begin_weight_update/end_weight_update or a supported equivalent.
-+        if self._session is None and (
-+            self.scheduler is None
-+            or not self.scheduler.flush_wrapper.weight_update_ready
-+        ):
-             return UpdateWeightsFromDistributedReqOutput(
-                 success=False,
-                 message="update_weights_from_distributed must run between "
-                 "begin_weight_update() and end_weight_update()",
-             )
-         with self._observe_weight_load("distributed"):
-+            if self._session is None and (
-+                self.scheduler.enable_overlap or get_parallel().pp_size > 1
-+            ):
-+                self.scheduler.schedule_stream.wait_stream(self.scheduler.forward_stream)
-             # only the target runner joined the update group; drafts load its receive
-             target = self.tp_worker.model_runner.weight_updater
-             try:
-@@ -244,13 +290,16 @@ class SchedulerWeightUpdaterManager:
-                 success, message = False, f"Failed to receive weights: {e}"
-                 logger.error(message)
-             else:
--                success, message = self._load_into_selected_runners(
--                    weights, recv_req.selector
-+                # Legacy senders opt in to draft synchronization with "all".
-+                selector = recv_req.selector or (
-+                    self._session.selector if self._session else "target"
-                 )
-+                success, message = self._load_into_selected_runners(weights, selector)
-             if success:
--                self._session = msgspec.structs.replace(
--                    self._session, loaded_weights=True
--                )
-+                if self._session is not None:
-+                    self._session = msgspec.structs.replace(
-+                        self._session, loaded_weights=True
-+                    )
-                 self.record_weight_version_after_update(recv_req.weight_version)
-                 success, message = self.flush_cache_after_weight_update(
-                     recv_req, success, message
-@@ -263,8 +312,18 @@ class SchedulerWeightUpdaterManager:
-         self, weights: List[Tuple[str, torch.Tensor]], selector: str
-     ) -> Tuple[bool, str]:
-         """Load tensors the target runner received into every selected runner."""
-+        runners = self._select_runners(selector)
-+        if self._session is None:
-+            # Other groups may not have used the Relax preflight. Check all
-+            # selected formats after receiving and before writing any weights.
-+            if not runners:
-+                return False, f"No weight-update runners for selector {selector!r}"
-+            for role, runner in runners:
-+                error = self._legacy_runner_rejection(role, runner)
-+                if error:
-+                    return False, error
-         success, message = True, "Succeeded to update parameter online."
--        for _, runner in self._select_runners(selector):
-+        for _, runner in runners:
-             success, message = runner.weight_updater.load_weights_from_distributed(
-                 weights
-             )
-@@ -492,7 +551,8 @@ class SchedulerWeightUpdaterManager:
-             tags = GPU_MEMORY_ALL_TYPES
-
-         for tag in tags:
--            self.offload_tags.add(tag)
-+            if tag != GPU_MEMORY_TYPE_KV_CACHE:
-+                self.offload_tags.add(tag)
-
-         if GPU_MEMORY_TYPE_KV_CACHE in tags:
-             if scheduler is not None:
-@@ -506,9 +566,13 @@ class SchedulerWeightUpdaterManager:
-                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
-                     if queue is not None:
-                         queue.release_memory_occupation()
--            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-+            # Reset hybrid state mappings while the KV region is still mapped.
-+            # clear() may enqueue device writes; finish them before unmapping.
-             # Cannot be refused: its idle gate is the check at the top.
-             self.flush_cache()
-+            torch.get_device_module().synchronize()
-+            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-+            self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
-
-         if GPU_MEMORY_TYPE_WEIGHTS in tags:
-             self._assert_weight_cache_inactive("release_memory_occupation")
-diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
-index c9f1e07550..8ccec9255c 100644
---- a/python/sglang/srt/managers/tokenizer_control_mixin.py
-+++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
-@@ -331,9 +331,17 @@ class TokenizerControlMixin:
-         self: TokenizerManager, timeout_s: Optional[float] = None
-     ) -> FlushCacheReqOutput:
-         self.auto_create_handle_loop()
--        result = (
--            await self.flush_cache_communicator(FlushCacheReqInput(timeout_s=timeout_s))
--        )[0]
-+        req = FlushCacheReqInput(timeout_s=timeout_s)
-+        if not timeout_s and self.is_pause:
-+            # Serialize the paused flush with resume and weight-update requests.
-+            async with self.is_pause_cond:
-+                req.prepare_weight_update = self.is_pause
-+                results = await self.flush_cache_communicator(req)
-+        else:
-+            results = await self.flush_cache_communicator(req)
-+        # Every Attention-DP cache must be ready before the sender broadcasts.
-+        success, message = FanOutCommunicator.merge_results(results)
-+        result = FlushCacheReqOutput(success=success, message=message)
-         if result.success and self.mm_processor is not None:
-             self.mm_processor.clear_preprocess_cache()
-         return result
-diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
-index e831c37b27..ca011044eb 100644
---- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
-+++ b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
-@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
- _is_npu = is_npu()
-
-
--UNBALANCED_MODEL_LOADING_TIMEOUT_S = 480  # leave more time for post data processing
-+UNBALANCED_MODEL_LOADING_TIMEOUT_S = 1800  # leave more time for post data processing
-
-
- def reserve_rope_cache_for_long_sequences(model, model_config, logger=None):
+diff --git a/python/sglang/srt/utils/auth.py b/python/sglang/srt/utils/auth.py
+index 937b27b662..c7f41e823c 100644
+--- a/python/sglang/srt/utils/auth.py
++++ b/python/sglang/srt/utils/auth.py
+@@ -159,11 +159,11 @@ def decide_request_auth(
+             return False
+         return secrets.compare_digest(parts[1], expected_token)
+ 
+-    # Force-auth endpoints: only admin_api_key can unlock them; if admin_api_key is unset,
+-    # reject them unconditionally (explicitly "not allowed").
++    # Force-auth endpoints: only admin_api_key can unlock them. A server started
++    # without any auth configuration keeps the legacy open behaviour.
+     if auth_level == AuthLevel.ADMIN_FORCE:
+         if not admin_api_key:
+-            return AuthDecision(allowed=False, error_status_code=403)
++            return AuthDecision(allowed=not api_key)
+         if not _check_bearer_token(authorization_header, admin_api_key):
+             return AuthDecision(allowed=False)
+         return AuthDecision(allowed=True)
 diff --git a/python/sglang/srt/utils/torch_memory_saver_adapter.py b/python/sglang/srt/utils/torch_memory_saver_adapter.py
 index 613fd033b8..cabcb01cc1 100644
 --- a/python/sglang/srt/utils/torch_memory_saver_adapter.py
@@ -442,16 +133,16 @@ index 613fd033b8..cabcb01cc1 100644
 @@ -64,7 +64,7 @@ class TorchMemorySaverAdapter(ABC):
      def region(self, tag: str, enable_cpu_backup: bool = False):
          raise NotImplementedError
-
+ 
 -    def cuda_graph(self, **kwargs):
 +    def cuda_graph(self, *args, **kwargs):
          raise NotImplementedError
-
+ 
      def disable(self):
 @@ -100,7 +100,7 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
      def region(self, tag: str, enable_cpu_backup: bool = False):
          return _memory_saver.region(tag=tag, enable_cpu_backup=enable_cpu_backup)
-
+ 
 -    def cuda_graph(self, **kwargs):
 +    def cuda_graph(self, *args, **kwargs):
          if is_xpu():
@@ -463,15 +154,15 @@ index 613fd033b8..cabcb01cc1 100644
              return self._noop_context()
 -        return _memory_saver.cuda_graph(**kwargs)
 +        return _memory_saver.cuda_graph(*args, **kwargs)
-
+ 
      @contextmanager
      def _noop_context(self, **kwargs):
 @@ -146,7 +146,7 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
          yield
-
+ 
      @contextmanager
 -    def cuda_graph(self, **kwargs):
 +    def cuda_graph(self, *args, **kwargs):
          yield
-
+ 
      @contextmanager

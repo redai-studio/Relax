@@ -1,0 +1,121 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
+index bcb3d6cf2ad769e18634504f3edb75e71ac7c054..b0b305df3043ba3ef4cfa5d152f1c4fe40ee4c38 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
+@@ -13,6 +13,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+     HybridLinearAttnBackend,
+     MambaAttnBackendBase,
+ )
++from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
+ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+     ForwardMetadata,
+ )
+@@ -278,7 +279,6 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
+         - index_select kernel launches
+         - nonzero kernel launches
+         """
+-        del req_pool_indices  # accepted for hook parity
+         request_number = last_correct_step_indices.shape[0]
+ 
+         if state_slots is None:
+@@ -350,7 +350,16 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
+                 draft_token_num,
+             )
+ 
+-        return
++        src_indices_raw = None
++        if pp_spec_stable_rows_enabled() and req_pool_indices is not None:
++            src_indices_raw = req_pool_indices[:request_number]
++        self._update_ple_state_after_mtp_verify(
++            state_indices_tensor,
++            last_correct_step_indices,
++            mamba_track_indices,
++            mamba_steps_to_track,
++            src_indices_raw,
++        )
+ 
+     def update_verify_buffers_to_fill_after_draft(
+         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
+diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
+index a947a46d7d..e756668089 100644
+--- a/python/sglang/srt/models/qwen2_moe.py
++++ b/python/sglang/srt/models/qwen2_moe.py
+@@ -375,10 +375,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             routing_method_type=self.experts.routing_method_type,
+         )
+ 
++        self._fp32_router = _is_npu and config.model_type == "qwen4_exp_text"
+         self.gate = ReplicatedLinear(
+             config.hidden_size,
+             config.num_experts,
+             bias=False,
++            params_dtype=torch.float32 if self._fp32_router else None,
+             quant_config=None,
+             prefix=add_prefix("gate", prefix),
+         )
+@@ -618,7 +620,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+         shared_output = None
+         if hidden_states.shape[0] > 0:
+             # router_logits: (num_tokens, n_experts)
+-            router_logits, _ = self.gate(hidden_states)
++            router_logits = self._router_logits(hidden_states)
+             if _is_npu and not trace_e2e and envs.SGLANG_NPU_QWEN_MOE_STAGED.get():
+                 from sglang.srt.hardware_backend.npu.moe.qwen_shared_overlap import (
+                     staged_shared_forward,
+@@ -692,7 +694,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+         topk_ids = None
+         topk_weights = None
+         if num_tokens > 0:
+-            router_logits, _ = self.gate(hidden_states)
++            router_logits = self._router_logits(hidden_states)
+             shared_output = self._forward_shared_experts(hidden_states)
+             topk_output = self.topk(
+                 hidden_states,
+@@ -729,6 +731,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             self.experts.supports_deferred_finalize and self.shared_expert is not None
+         )
+ 
++    def _router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        if self._fp32_router:
++            hidden_states = hidden_states.float()
++        return self.gate(hidden_states)[0]
++
+     def _forward_router_experts(
+         self,
+         hidden_states: torch.Tensor,
+@@ -740,7 +747,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             if topk_output is not None:
+                 return self.experts(hidden_states, topk_output)
+         # router_logits: (num_tokens, n_experts)
+-        router_logits, _ = self.gate(hidden_states)
++        router_logits = self._router_logits(hidden_states)
+         topk_output = self.topk(hidden_states, router_logits)
+         if defer_finalize:
+             if not self.supports_deferred_finalize:
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 5fc2b6da9d..469d0c8473 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -3118,9 +3118,21 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+                 f"{skipped_visual_count} visual weights"
+             )
+ 
+-        for module in self.modules():
++        for name, module in self.named_modules():
+             if isinstance(module, Qwen3_5GatedDeltaNet):
+                 module.finalize_fused_in_proj()
++                if _is_npu and f"{name}.conv1d.weight" in loaded_params:
++                    attn = module.attn
++                    transposed = attn.conv_weights.transpose(0, 1)
++                    cached = getattr(attn, "_conv_weights_t", None)
++                    if cached is None:
++                        # Allocate with the checkpoint weights before graph capture.
++                        attn.register_buffer(
++                            "_conv_weights_t", transposed.contiguous(), persistent=False
++                        )
++                    else:
++                        # Captured convolutions use the existing buffer's address.
++                        cached.copy_(transposed)
+ 
+         return loaded_params
+ 

@@ -1,54 +1,19 @@
-From c06dbe22b2cb57cc2fbf1ce9d0d176bad5696eea Mon Sep 17 00:00:00 2001
+From 4d70b90e53d04e6870382f5c99188f6795f2d550 Mon Sep 17 00:00:00 2001
 From: Relax <relax@example.com>
 Date: Tue, 24 Nov 2026 16:08:42 +0800
-Subject: [PATCH] fix(npu): forward graph arguments and support Ascend910_9392
- in DeepEP
+Subject: [PATCH] fix(torch_memory_saver): forward NPU graph kwargs and release
+ pool memory
 
-Pass extra graph capture arguments through TorchMemorySaver to
-torch.npu.graph. Accept Ascend910_9392 for full and DeepEP builds
-and pass the requested SoC to CMake.
+SGLang's NPU graph backend passes auto_dispatch_capture through
+TorchMemorySaver.cuda_graph. Accept and forward extra kwargs to
+torch.npu.graph so graph capture works, and release the pool's device
+memory with empty_cache() after _npu_releasePool.
 ---
- build.sh                                                 | 7 ++++---
- .../python/torch_memory_saver/entrypoint.py              | 9 ++++++++-
- 2 files changed, 12 insertions(+), 4 deletions(-)
+ .../python/torch_memory_saver/entrypoint.py            | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
 
-diff --git a/build.sh b/build.sh
-index b5e84e3..e4c4a21 100755
---- a/build.sh
-+++ b/build.sh
-@@ -56,7 +56,7 @@ TARGET:
-
- SOC_VERSION:
-     Ascend910B1         A2 chip. Valid for deepep/deepep2/kernels.
--    Ascend910_9382      A3 chip. Valid for all/deepep/kernels.
-+    Ascend910_9382 / Ascend910_9392  A3 chip. Valid for all/deepep/kernels.
-     Ascend950           Ascend 950 family alias. Valid for deepep/kernels.
-     Ascend950PR_9599    Concrete Ascend 950 compiler target. Valid for kernels.
-     (omitted)           all/deepep/kernels: auto-detect via npu-smi,
-@@ -284,11 +284,11 @@ function configure_soc_version()
-                 Ascend910B1 )
-                     DEEPEP_VARIANT="deepep2"
-                     ;;
--                Ascend910_9382 | Ascend950 )
-+                Ascend910_9382 | Ascend910_9392 | Ascend950 )
-                     DEEPEP_VARIANT="deepep"
-                     ;;
-                 * )
--                    die "Target '$BUILD_TARGET' supports only Ascend910B1 (A2), Ascend910_9382 (A3), or Ascend950 (A5)."
-+                    die "Target '$BUILD_TARGET' supports only Ascend910B1 (A2), Ascend910_9382/Ascend910_9392 (A3), or Ascend950 (A5)."
-                     ;;
-             esac
-             ;;
-@@ -302,6 +302,7 @@ function configure_soc_version()
-     case "$BUILD_TARGET" in
-         deepep | deepep2 )
-             CMAKE_SOC_VERSION="Ascend910_9382"
-+            if [[ "$SOC_VERSION" == Ascend910_9392 ]]; then CMAKE_SOC_VERSION="$SOC_VERSION"; fi
-             ;;
-         all )
-             if [[ "$SOC_VERSION" == "Ascend950" ]]; then
 diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
-index b14c561..249d0bb 100644
+index b14c561..4116363 100644
 --- a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 +++ b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 @@ -36,6 +36,7 @@ class TorchMemorySaver:
@@ -66,7 +31,7 @@ index b14c561..249d0bb 100644
 +            **kwargs,
          ):
              yield
-
+ 
 @@ -115,12 +117,17 @@ class _TorchMemorySaverImpl:
          capture_error_mode,
          tag: str,
@@ -86,3 +51,4 @@ index b14c561..249d0bb 100644
          ):
              with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
                  yield
+2.33.0

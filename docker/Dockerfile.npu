@@ -21,6 +21,7 @@ ARG HTTPS_PROXY
 ARG NO_PROXY
 ARG BASE_IMAGE=quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12
 FROM ${BASE_IMAGE} as base
+SHELL ["/bin/bash", "-c"]
 
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
@@ -253,38 +254,40 @@ RUN bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels
 
 FROM train as relax
 # Install the pinned SGLang NPU package with the image and RL patches.
-RUN git clone https://github.com/sgl-project/sglang.git /root/sglang && \
-    cd /root/sglang && git checkout eef42710c4507a506bba4a16d473e10c120e3f7c && \
-    git am /root/Relax/docker/npu_patch/sglang-npu.patch && \
-    mv python/pyproject.toml python/pyproject.toml.backup && \
+ARG SGLANG_COMMIT=9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8
+ARG SGL_KERNEL_NPU_COMMIT=2415c348f5b1dbbd603acc07a42e19c150e2175b
+RUN git clone https://github.com/fishAndShrimp/sglang.git /root/sglang && \
+    cd /root/sglang && git checkout --detach "$SGLANG_COMMIT" && \
+    git apply /root/Relax/docker/npu_patch/sglang-npu.patch && \
+    git apply /root/Relax/docker/npu_patch/sglang-npu-kv-offload.patch && \
+    git apply /root/Relax/docker/npu_patch/sglang-npu-fix-acc-9b4f4d02.patch && \
     mv python/pyproject_npu.toml python/pyproject.toml && \
-    printf '%s\n' 'torch==2.10.0' > /tmp/constraint.txt && \
-    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=0.5.15+eef4271 \
-        pip install -e "python[srt_npu]" --constraint /tmp/constraint.txt && \
+    touch python/sglang/srt/__init__.py && \
+    printf '%s\n' 'torch==2.10.0' 'protobuf==6.33.6' > /tmp/constraint.txt && \
+    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=0.0.0.dev0+g9b4f4d02 \
+        python -m pip install -e 'python[srt_npu]' --config-settings editable_mode=compat --constraint /tmp/constraint.txt && \
     git add . && git commit -m "install info"
 
-# The NPU editable install resolves ``sglang.srt`` through the path finder; a
-# missing package __init__ makes it raise KeyError('sglang') on the first
-# `import sglang.srt.*`. Upstream SGLang does not ship this file.
-RUN touch /root/sglang/python/sglang/srt/__init__.py
-
 # Install SGLang NPU kernels.
-RUN git clone https://github.com/sgl-project/sgl-kernel-npu /root/sgl-kernel-npu && \
-    cd /root/sgl-kernel-npu && git checkout 2026.11.0.post4 && \
+RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
+    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
+    git clone https://github.com/sgl-project/sgl-kernel-npu.git /root/sgl-kernel-npu && \
+    cd /root/sgl-kernel-npu && git fetch --depth 1 origin "${SGL_KERNEL_NPU_COMMIT}" && git checkout --detach "${SGL_KERNEL_NPU_COMMIT}" && \
+    git apply /root/Relax/docker/npu_patch/sgl-kernel-npu.patch && \
+    git apply /root/Relax/docker/npu_patch/sgl-kernel-npu-deepep-9392.patch && \
     git submodule update --init third_party/catlass third_party/pto-isa && \
-    git am /root/Relax/docker/npu_patch/sgl-kernel-npu.patch && \
-    export VERSION=2026.11.0.post4 && \
-    case "${SOC_VERSION_FOR_SGL_BUILD}" in \
-      Ascend910_93*) \
-        dep=csrc/deepep/ops/third_party/catlass && \
-        git clone --no-checkout https://gitcode.com/cann/catlass.git "$dep" && \
-        git -C "$dep" checkout -B catlass-v1-stable 404b4309c4e6366f2019fdba8feac376e0021836 && \
-        BUILD_CATLASS_MODULE=ON PIP_NO_DEPS=1 PIP_NO_BUILD_ISOLATION=1 bash build.sh -a all "${SOC_VERSION_FOR_SGL_BUILD}" ;; \
-      *) \
-        bash build.sh -a kernels "${SOC_VERSION_FOR_SGL_BUILD}" && bash build.sh -a memory-saver && \
-        bash build.sh -a deepep "${SOC_VERSION_FOR_SGL_BUILD}" ;; \
-    esac && \
-    pip install --no-deps --force-reinstall output/*.whl && \
+    dep=csrc/deepep/ops/third_party/catlass && \
+    git clone --no-checkout https://gitcode.com/cann/catlass.git "$dep" && \
+    git -C "$dep" checkout -B catlass-v1-stable 404b4309c4e6366f2019fdba8feac376e0021836 && \
+    export VERSION=2026.11.0.post4 BUILD_CATLASS_MODULE=ON PIP_NO_DEPS=1 PIP_NO_BUILD_ISOLATION=1 && \
+    bash build.sh -a all "${SOC_VERSION_FOR_SGL_BUILD}" && \
+    python setup.py --arch-version 2201 --third-party ops_transformer && \
+    python -m pip install --no-deps --force-reinstall output/deep_ep-*.whl output/attentions-*.whl \
+        output/torch_memory_saver-*.whl output/sgl_kernel_npu-*refactor*2201*all*.whl && \
+    site=/usr/local/python3.12.15/lib/python3.12/site-packages && \
+    test -s "$site"/deep_ep/deep_ep_cpp.*.so && \
+    printf '%s\n' deep_ep > "$site/sgl_deepep.pth" && \
     cd /root && rm -rf /root/sgl-kernel-npu
 
 # Build the validated AscendC FLA revision or fail if it is unavailable.
@@ -324,7 +327,12 @@ RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constr
         boto3==1.28.64 botocore==1.31.64 packaging==25.0 psutil==6.0.0 filelock==3.32.7 \
         virtualenv==20.35.4 ipython==8.39.0 \
         plotly matplotlib expecttest msguard && \
-    python -m pip check
+    python -m pip check && \
+    python -c "from importlib.metadata import version; from importlib.util import find_spec; \
+        assert find_spec('sglang').origin == '/root/sglang/python/sglang/__init__.py'; \
+        assert version('sglang') == '0.0.0.dev0+g9b4f4d02' and version('transformers') == '5.16.1'; \
+        assert version('xgrammar') == '0.2.9' and version('sgl-deepseek-recipe') == '0.2.1'; \
+        assert find_spec('deep_ep_cpp') is not None"
 
 # Clean caches.
 RUN pip cache purge && \
