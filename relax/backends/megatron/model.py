@@ -167,13 +167,12 @@ def _bypass_output_layer(
         yield None
         return
 
-    base_head = getattr(output_layer, "to_wrap", output_layer)
-    if recompute_chunks and getattr(getattr(base_head, "config", None), "defer_embedding_wgrad_compute", False):
+    if recompute_chunks and getattr(getattr(output_layer, "config", None), "defer_embedding_wgrad_compute", False):
         raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off in the model config")
 
     original_forward = output_layer.forward
-    sp_enabled = bool(getattr(base_head, "sequence_parallel", False))
-    tp_group = getattr(base_head, "tp_group", None) or mpu.get_tensor_model_parallel_group()
+    sp_enabled = bool(getattr(output_layer, "sequence_parallel", False))
+    tp_group = getattr(output_layer, "tp_group", None) or mpu.get_tensor_model_parallel_group()
     remaining_mtp_calls = mtp_output_layer_calls
     deferred_weight = None
     main_head_deferred = False
@@ -194,7 +193,7 @@ def _bypass_output_layer(
         if main_head_deferred:
             raise RuntimeError("output_layer was called more than once after all MTP head calls")
         if getattr(output_layer, "_relax_chunked_grad_overlap_safe", False) and weight is not None:
-            if weight is not base_head.weight:
+            if weight is not output_layer.weight:
                 raise ValueError("Chunked gradient overlap does not support an external head weight")
         main_head_deferred = True
         deferred_weight = weight
@@ -261,36 +260,10 @@ def _bypass_output_layer(
         )
         return loss
 
-    if base_head is not output_layer:
-        # Bridge adapters own a second parallel projection. Replay the original
-        # head on sequence-local chunks so both branches keep their TP dgrad
-        # reductions. Reading LoRALinear.weight would merge the full vocabulary.
-        def _adapter_chunk(input_, weight=None, runtime_gather_output=None):
-            call_weight = weight if weight is not None else deferred_weight
-            dtype = (base_head.weight if call_weight is None else call_weight).dtype
-            hidden = input_.to(dtype=dtype)
-            rows = hidden.size(0)
-            if sp_enabled:
-                from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
-
-                padding = -rows % tp_group.size()
-                if padding:
-                    hidden = torch.cat((hidden, hidden.new_zeros((padding, *hidden.shape[1:]))))
-                hidden = scatter_to_sequence_parallel_region(hidden, group=tp_group)
-            logits, bias = original_forward(hidden, weight=call_weight, runtime_gather_output=runtime_gather_output)
-            return logits[:rows], bias
-
-        _chunked_call = _adapter_chunk
-        _chunked_call._relax_supports_fused_head = False
-        # Fused adapter linears need reentrant recomputation to preserve main_grad.
-        unfused_head_wgrad = unfused_head_wgrad and not any(
-            getattr(module, "gradient_accumulation_fusion", False) for module in output_layer.modules()
-        )
-    else:
-        _chunked_call._relax_fused_linear_ce = _fused_ce
+    _chunked_call._relax_fused_linear_ce = _fused_ce
     _chunked_call._relax_unfused_head_wgrad = unfused_head_wgrad
     _chunked_call._relax_chunked_grad_overlap_safe = getattr(output_layer, "_relax_chunked_grad_overlap_safe", False)
-    _chunked_call._relax_supports_selective_rows = supports_selective_head_rows(base_head)
+    _chunked_call._relax_supports_selective_rows = supports_selective_head_rows(output_layer)
     output_layer.forward = _passthrough
     try:
         yield _chunked_call
@@ -561,10 +534,9 @@ def _configure_chunked_head_grad_sync(args: Namespace, model: Sequence[DDP]) -> 
         output_layer = _find_lm_output_layer(model_chunk)
         if output_layer is None:
             continue
-        base_head = getattr(output_layer, "to_wrap", output_layer)
-        if getattr(base_head, "weight", None) is None:
+        if getattr(output_layer, "weight", None) is None:
             raise ValueError("Chunked gradient overlap requires the head's own weight")
-        head_params = [param for param in output_layer.parameters() if param.requires_grad]
+        head_params = [param for param in output_layer.parameters(recurse=False) if param.requires_grad]
         mapping = getattr(model_chunk, "param_to_bucket_group", {})
         if any(param not in mapping for param in head_params):
             raise RuntimeError("Trainable chunked head parameter has no DDP bucket")

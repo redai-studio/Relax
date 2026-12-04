@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Qwen4 language LoRA on 2 x 8 GPUs. Set MODEL_DIR, DATA_DIR and SAVE_DIR as for full SFT.
+# Qwen4 language LoRA on 2 x 8 GPUs. Set MODEL_DIR, DATA_DIR (containing train.jsonl) and SAVE_DIR.
 set -euo pipefail
+
+export HF_CHECKPOINT=${HF_CHECKPOINT:-${MODEL_DIR:?Set MODEL_DIR or HF_CHECKPOINT}}
+export DATA_PATH=${DATA_PATH:-${DATA_DIR:?Set DATA_DIR or DATA_PATH}/train.jsonl}
+if [[ -n "${SAVE_DIR:-}" ]]; then
+    set -- --save "$SAVE_DIR/native" --save-hf "$SAVE_DIR/hf-{rollout_id}" --save-interval "${NUM_STEPS:-50}" "$@"
+fi
 
 export RELAX_LORA_SHARE_EXPERT_ADAPTERS=false
 export RELAX_LORA_EXCLUDE_FROZEN_MODULES=true

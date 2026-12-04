@@ -126,35 +126,3 @@ def test_checkpointed_head_disables_fusion_and_restores_state(monkeypatch, fail)
 
     assert head.gradient_accumulation_fusion
     assert "forward" not in head.__dict__
-
-
-def test_chunked_adapter_head_matches_dense_forward_and_gradients():
-    from copy import deepcopy
-
-    model_module = pytest.importorskip("relax.backends.megatron.model")
-
-    class AdapterHead(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.to_wrap = torch.nn.Linear(3, 7, bias=False).requires_grad_(False)
-            self.to_wrap.tp_group = object()
-            self.adapter = torch.nn.Sequential(torch.nn.Linear(3, 2, bias=False), torch.nn.Linear(2, 7, bias=False))
-
-        def forward(self, hidden, **kwargs):
-            return self.to_wrap(hidden) + self.adapter(hidden), None
-
-    model = torch.nn.Module()
-    model.output_layer = AdapterHead()
-    reference = deepcopy(model.output_layer)
-    hidden = torch.randn(5, 1, 3, requires_grad=True)
-    baseline = hidden.detach().clone().requires_grad_()
-    expected, _ = reference(baseline)
-    with model_module._bypass_output_layer(model) as head:
-        deferred, _ = model.output_layer(hidden)
-        actual = torch.cat([head(chunk)[0] for chunk in deferred.split(2)])
-    torch.testing.assert_close(actual, expected)
-    actual.square().sum().backward()
-    expected.square().sum().backward()
-    torch.testing.assert_close(hidden.grad, baseline.grad)
-    for param, ref in zip(model.output_layer.adapter.parameters(), reference.adapter.parameters(), strict=True):
-        torch.testing.assert_close(param.grad, ref.grad)

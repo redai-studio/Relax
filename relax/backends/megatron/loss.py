@@ -1800,7 +1800,7 @@ def sft_loss_function_chunked(
             coverage.append(((flat == 0) | kept).all())
         torch._assert_async(torch.stack(coverage).all(), "Selective SFT logits omit supervised rows")
 
-    if getattr(args, "_qwen_fused_head", False) and getattr(lm_head_forward, "_relax_supports_fused_head", True):
+    if getattr(args, "_qwen_fused_head", False):
         assert args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == "linear"
         assert args.context_parallel_size == 1 and args.rollout_temperature == 1.0
         assert batch.get("dynamic_cp_size", 1) in (None, 1)
