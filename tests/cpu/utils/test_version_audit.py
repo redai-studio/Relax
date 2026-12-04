@@ -140,6 +140,79 @@ class TestSampleStats:
         assert stats["oldest_lag"] == 6
         assert stats["generation_span"] == 0
 
+    def test_final_mask_reweights_only_the_tokens_the_loss_kept(self):
+        # OPSM zeroed the first span after the input mask was snapshotted: the
+        # input scope still counts all four tokens, the final scope weights
+        # only the tokens the pg-loss term actually trained on.
+        spans = [_span("3", 0, 2), _span("5", 2, 4)]
+        stats = compute_sample_stats(
+            spans,
+            consumed_weight_version="7",
+            effective_ranges=_full_mask(4),
+            final_ranges=[(2, 4)],
+        )
+        # Both scopes stay computed: the final one must not silently replace
+        # the input one.
+        assert stats["token_weighted_lag"] == pytest.approx(3.0)  # (4*2+2*2)/4, input mask
+        assert stats["final_token_weighted_lag"] == 2.0  # (7-5)*2/2, final mask
+        assert stats["final_known_token_count"] == 2
+        assert stats["final_effective_token_count"] == 2
+        assert stats["final_mask_known"] is True
+        assert stats["final_token_missing_rate"] == 0.0
+
+    def test_final_mask_all_zero_is_zero_evidence(self):
+        # OPSM rejected the whole sequence: the final mask is empty, which is
+        # evidence the pg-loss term trained on nothing — not a missing mask.
+        stats = compute_sample_stats(
+            [_span("3", 0, 4)],
+            consumed_weight_version="7",
+            effective_ranges=_full_mask(4),
+            final_ranges=[],
+        )
+        assert stats["final_mask_known"] is True
+        assert stats["final_effective_token_count"] == 0
+        assert stats["final_token_weighted_lag"] is None
+        # The input mask still describes what was captured at training input.
+        assert stats["effective_token_count"] == 4
+
+    def test_missing_final_mask_is_unknown_not_input_fallback(self):
+        # No final-loss evidence (older schema, score-centering, a capture that
+        # degraded to unknown): the final metrics stay unknown — they must not
+        # fall back to the input mask, which overstates the trained tokens
+        # whenever loss-side zeroing applied.
+        stats = compute_sample_stats(
+            [_span("3", 0, 4)],
+            consumed_weight_version="7",
+            effective_ranges=_full_mask(4),
+            final_ranges=None,
+        )
+        assert stats["final_mask_known"] is False
+        assert stats["final_known_token_count"] is None
+        assert stats["final_unknown_token_count"] is None
+        assert stats["final_effective_token_count"] is None
+        assert stats["final_token_weighted_lag"] is None
+        assert stats["final_token_missing_rate"] is None
+        assert stats["final_lag_token_count"] == 0
+        # The input scope is unaffected.
+        assert stats["known_token_count"] == 4
+        assert stats["token_weighted_lag"] == 4.0
+
+    def test_final_mask_excludes_unknown_version_tokens_from_its_lag(self):
+        # The final mask keeps tokens from a known and an unknown span: the
+        # final weighted lag covers the known ones, the unknown ones are its
+        # missing rate.
+        spans = [_span("3", 0, 2), _span(None, 2, 4)]
+        stats = compute_sample_stats(
+            spans,
+            consumed_weight_version="7",
+            effective_ranges=_full_mask(4),
+            final_ranges=_full_mask(4),
+        )
+        assert stats["final_known_token_count"] == 2
+        assert stats["final_unknown_token_count"] == 2
+        assert stats["final_token_weighted_lag"] == 4.0  # (7-3)*2/2
+        assert stats["final_token_missing_rate"] == pytest.approx(0.5)
+
 
 class TestPostGenerationLag:
     def test_wait_starts_at_the_completion_boundary(self):
@@ -352,6 +425,64 @@ class TestRunSummary:
         # the final loss target; the summary must say so in the data, not only
         # in the docs.
         assert compute_run_summary([])["mask_space"] == "training_input"
+
+    def test_summary_names_the_final_mask_scope(self):
+        # The final-objective block covers the pg-loss term only: entropy, KL,
+        # and the OPD losses keep the input-mask reducer, so "final" must never
+        # read as "every loss component".
+        summary = compute_run_summary([])
+        assert summary["final_mask_space"] == "final_pg_loss"
+        assert summary["final_token_weighted_lag_mean"] is None
+        assert summary["final_mask_missing_sample_count"] == 0
+
+    def test_final_block_aggregates_and_counts_missing_apart(self):
+        # One sample carries final-mask evidence, one does not: the mean is
+        # token-weighted over the proven tokens only, and the sample without
+        # evidence is counted, never folded into the input mask.
+        rows = [
+            {
+                "mask_known": True,
+                "final_mask_known": True,
+                "final_lag_token_sum": 8.0,
+                "final_lag_token_count": 4,
+                "final_known_token_count": 4,
+                "final_unknown_token_count": 0,
+                "final_effective_token_count": 4,
+                "spans_count": 1,
+            },
+            {
+                "mask_known": True,
+                "final_mask_known": False,
+                "final_lag_token_sum": None,
+                "final_lag_token_count": 0,
+                "final_known_token_count": None,
+                "final_unknown_token_count": None,
+                "final_effective_token_count": None,
+                "spans_count": 1,
+            },
+        ]
+        summary = compute_run_summary(rows)
+        assert summary["final_token_weighted_lag_mean"] == 2.0  # 8/4
+        assert summary["final_effective_token_count"] == 4
+        assert summary["final_mask_missing_sample_count"] == 1
+        assert summary["final_zero_effective_sample_count"] == 0
+
+    def test_final_zero_effective_samples_are_counted_apart(self):
+        rows = [
+            {
+                "mask_known": True,
+                "final_mask_known": True,
+                "final_lag_token_sum": None,
+                "final_lag_token_count": 0,
+                "final_known_token_count": 0,
+                "final_unknown_token_count": 0,
+                "final_effective_token_count": 0,
+                "spans_count": 1,
+            }
+        ]
+        summary = compute_run_summary(rows)
+        assert summary["final_zero_effective_sample_count"] == 1
+        assert summary["final_token_weighted_lag_mean"] is None
 
     def test_run_level_aggregates_exclude_unknown_from_means(self):
         rows = [
@@ -710,6 +841,54 @@ def test_cli_partial_loss_mask_weights_only_effective_tokens(tmp_path, capsys):
     summary = json.loads(capsys.readouterr().out.split("sample=")[0])
     assert summary["effective_token_count"] == 2
     assert summary["token_weighted_lag_mean"] == 6.0  # (7-1)*2/2, the v3 turn is masked out
+
+
+def test_cli_final_loss_mask_feeds_the_final_objective_block(tmp_path, capsys):
+    # The train record carries the loss-side final mask (e.g. OPSM zeroed the
+    # first turn after the input snapshot): the input block still reads the
+    # input mask, and the final block weights only the tokens the pg-loss term
+    # actually kept. A record without the field stays in the missing count.
+    root = tmp_path / "run-1"
+    with_final = {
+        **TRAIN_ROW,
+        "samples": [
+            {
+                **TRAIN_ROW["samples"][0],
+                "loss_mask": _aligned_mask_ranges(8),
+                "final_loss_mask": {"ranges": [[6, 8, 1]]},
+            }
+        ],
+    }
+    without_final = {
+        **TRAIN_ROW,
+        "samples": [
+            {"sample_export_id": "1002", "consumed_weight_version": "7", "loss_mask": _aligned_mask_ranges(8)}
+        ],
+    }
+    second = json.loads(json.dumps(TRAJECTORY_ROW))
+    second["sample_export_id"] = "1002"
+    _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW, second])
+    _write_jsonl(root / "train" / "step_00000003_dp_000.jsonl", [with_final, without_final])
+    _write_committed_stage(root)
+
+    main([str(root), "--jsonl"])
+    out = capsys.readouterr().out
+    rows = [json.loads(line) for line in out.splitlines() if line.strip()]
+    confirmed = {row["sample_export_id"]: row for row in rows if row["confirmed"]}
+    # The final scope weights only the second turn's tokens; the input scope
+    # still covers the whole response.
+    assert confirmed["1001"]["final_token_weighted_lag"] == 4.0  # (7-3)*2/2
+    assert confirmed["1001"]["final_effective_token_count"] == 2
+    assert confirmed["1001"]["token_weighted_lag"] == 5.0  # (6*2+4*2)/8, input mask
+    # The record without final evidence reports unknown, not an input fallback.
+    assert confirmed["1002"]["final_mask_known"] is False
+    assert confirmed["1002"]["final_token_weighted_lag"] is None
+
+    main([str(root)])
+    summary = json.loads(capsys.readouterr().out.split("sample=")[0])
+    assert summary["final_mask_space"] == "final_pg_loss"
+    assert summary["final_token_weighted_lag_mean"] == 4.0
+    assert summary["final_mask_missing_sample_count"] == 1
 
 
 def test_cli_missing_only_filter_and_jsonl(tmp_path, capsys):

@@ -147,6 +147,7 @@ def compute_sample_stats(
     ordinals: VersionOrdinals | None = None,
     completion_weight_version: str | None = None,
     engine_default_weight_version: str | None = None,
+    final_ranges: list[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     """Per-sample staleness stats over that sample's weight version spans.
 
@@ -192,6 +193,17 @@ def compute_sample_stats(
     mask, so every token metric is ``None`` and ``mask_known`` is False.
     Span-level counts stay structural: a masked-out span is still reported by
     :func:`_span_rows`.
+
+    ``final_ranges`` is the loss-side final objective mask (the pg-loss term's
+    own target after every loss-side zeroing downstream of the training-input
+    snapshot — OPSM's whole-sequence zeroing, a rejection-sampling
+    ``tis_func``; entropy and KL keep the input-mask reducer and are not covered
+    by this scope). When present, the ``final_*`` token metrics restate the
+    token-weighted measures over exactly those tokens; when absent — older
+    schema, score-centering, or a capture that degraded to unknown — every
+    ``final_*`` metric is ``None`` and ``final_mask_known`` is False. The
+    input-mask metrics stay computed either way, so the two scopes can be
+    compared instead of the final one silently replacing the input one.
     """
 
     ordinals = ordinals or VersionOrdinals(None)
@@ -273,6 +285,39 @@ def compute_sample_stats(
         stats["lag_token_sum"] = None
         stats["lag_token_count"] = 0
         stats["token_weighted_lag"] = None
+    # The final-objective scope: the same span/lag arithmetic restricted to the
+    # tokens the pg-loss term actually kept after loss-side zeroing. Absent
+    # mask evidence stays unknown, exactly like the input mask above.
+    final_known = final_ranges is not None
+    final_known_tokens = 0
+    final_unknown_tokens = 0
+    final_known_versions: list[tuple[int, int]] = []  # (ordinal, final tokens)
+    if final_known:
+        for span in spans:
+            tokens = _effective_token_count(span, final_ranges)
+            ordinal = ordinals.ordinal(span.get("version"))
+            if ordinal is None:
+                final_unknown_tokens += tokens
+            else:
+                final_known_tokens += tokens
+                final_known_versions.append((ordinal, tokens))
+    stats["final_mask_known"] = final_known
+    stats["final_known_token_count"] = final_known_tokens if final_known else None
+    stats["final_unknown_token_count"] = final_unknown_tokens if final_known else None
+    stats["final_effective_token_count"] = (final_known_tokens + final_unknown_tokens) if final_known else None
+    stats["final_token_missing_rate"] = (
+        final_unknown_tokens / (final_known_tokens + final_unknown_tokens)
+        if final_known and (final_known_tokens + final_unknown_tokens)
+        else None
+    )
+    if current is not None and final_known_versions and final_known_tokens:
+        stats["final_lag_token_sum"] = sum((current - version) * tokens for version, tokens in final_known_versions)
+        stats["final_lag_token_count"] = final_known_tokens
+        stats["final_token_weighted_lag"] = stats["final_lag_token_sum"] / final_known_tokens
+    else:
+        stats["final_lag_token_sum"] = None
+        stats["final_lag_token_count"] = 0
+        stats["final_token_weighted_lag"] = None
     # The separately-probed engine default at finalize time: an approximation
     # of the boundary when the exact one is unknown, kept apart because it also
     # swallows every release that landed between completion and the probe. It
@@ -320,6 +365,15 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     denominators (``lag_token_sum`` / ``lag_token_count``) rather than averaging
     the per-sample ratios, so it is a token-level mean over the whole run: a
     1-token sample cannot weigh as much as a 99-token one.
+
+    The ``final_*`` block restates the same token-weighted aggregation over the
+    loss-side final objective mask (the pg-loss term's own target after
+    loss-side zeroing; entropy and KL keep the input-mask reducer, so the final
+    scope never covers them). Samples whose train record carries no final mask
+    — older schema, score-centering, or a capture that degraded to unknown —
+    are counted in ``final_mask_missing_sample_count`` and contribute nothing
+    to any ``final_*`` metric: missing evidence stays unknown, never an
+    input-mask fallback.
     """
 
     def values(key: str) -> list[Any]:
@@ -341,6 +395,16 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     zero_effective = [
         row for row in masked if row.get("spans_count", 0) > 0 and row.get("effective_token_count", 0) == 0
     ]
+    final_masked = [row for row in rows if row.get("final_mask_known", False)]
+    final_missing_count = len(rows) - len(final_masked)
+    final_known_tokens = sum(row.get("final_known_token_count", 0) for row in final_masked)
+    final_unknown_tokens = sum(row.get("final_unknown_token_count", 0) for row in final_masked)
+    final_lag_token_sum = sum(row.get("final_lag_token_sum") or 0 for row in final_masked)
+    final_lag_token_count = sum(row.get("final_lag_token_count", 0) for row in final_masked)
+    final_zero_effective = [
+        row for row in final_masked if row.get("spans_count", 0) > 0 and row.get("final_effective_token_count", 0) == 0
+    ]
+    final_tokens_total = final_known_tokens + final_unknown_tokens
     tokens_total = known_tokens + unknown_tokens
     return {
         "sample_count": len(rows),
@@ -364,6 +428,22 @@ def compute_run_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         # more tokens downstream of that point. Named in the output so a
         # consumer cannot read the scope off the field names alone.
         "mask_space": "training_input",
+        # The final-objective scope, where the train record could prove it.
+        # Its token metrics weight by the mask the pg-loss term actually
+        # trained on; the samples without that evidence stay in
+        # final_mask_missing_sample_count rather than falling back to the
+        # input mask, and the input-scope block above remains computed in full.
+        "final_token_weighted_lag_mean": final_lag_token_sum / final_lag_token_count
+        if final_lag_token_count
+        else None,
+        "final_effective_token_count": final_tokens_total if final_masked else None,
+        "final_mask_missing_sample_count": final_missing_count,
+        "final_zero_effective_sample_count": len(final_zero_effective),
+        "final_token_missing_rate": final_unknown_tokens / final_tokens_total if final_tokens_total else None,
+        # The final scope covers the pg-loss term only: entropy, KL, and the
+        # OPD losses keep the input-mask reducer, so "final" never means
+        # "every loss component".
+        "final_mask_space": "final_pg_loss",
     }
 
 
@@ -492,6 +572,11 @@ class ConsumedSample:
     the version was not captured — still a confirmed training sample).
     ``effective_ranges`` is the loss mask as half-open response-coordinate
     intervals, or ``None`` when the record carries no mask (older schema).
+    ``final_ranges`` is the loss-side final objective mask — the pg-loss term's
+    own target after every loss-side zeroing downstream of the training-input
+    snapshot (OPSM, a rejection-sampling ``tis_func``) — or ``None`` when the
+    run could not prove it (older schema, score-centering, or a capture that
+    degraded to unknown), which is missing evidence, not an all-token mask.
     ``update_id`` and ``update_status`` tie the sample to the optimizer attempt
     that consumed it; ``update_status`` is ``"committed"`` only when every DP
     rank finished the optimizer step successfully.
@@ -501,6 +586,7 @@ class ConsumedSample:
     effective_ranges: list[tuple[int, int]] | None
     update_id: str | None = None
     update_status: str | None = None
+    final_ranges: list[tuple[int, int]] | None = None
 
 
 def _mask_ranges(loss_mask: Any) -> list[tuple[int, int]] | None:
@@ -508,8 +594,10 @@ def _mask_ranges(loss_mask: Any) -> list[tuple[int, int]] | None:
 
     The train stream encodes the mask as ``{"ranges": [[start, end, value]]}``
     over response coordinates; ``value`` is kept as-is (a rescaled mask) so the
-    interval set only matters for whether a token trains at all. A missing or
-    malformed mask is unknown evidence, not an all-zero mask.
+    interval set only matters for whether a token trains at all. Used for both
+    the training-input mask (``loss_mask``) and the loss-side final objective
+    mask (``final_loss_mask``). A missing or malformed mask is unknown
+    evidence, not an all-zero mask.
     """
 
     if not isinstance(loss_mask, dict):
@@ -650,6 +738,7 @@ def load_consumed_samples(
                     effective_ranges=_mask_ranges(sample.get("loss_mask")),
                     update_id=update_id,
                     update_status=status,
+                    final_ranges=_mask_ranges(sample.get("final_loss_mask")),
                 )
     return consumed
 
@@ -745,7 +834,9 @@ def _detail_row(
     ``spans`` stays the full detail list (the ``--jsonl`` payload), while
     ``spans_count`` / ``unknown_spans`` come straight from
     :func:`compute_sample_stats` so downstream aggregation needs no re-parse.
-    Token metrics use only the tokens ``consumed.effective_ranges`` keeps.
+    Token metrics use only the tokens ``consumed.effective_ranges`` keeps, and
+    the final-objective block uses ``consumed.final_ranges`` when the train
+    record could prove the loss-side mask.
     """
 
     spans = _span_rows(trajectory)
@@ -756,6 +847,7 @@ def _detail_row(
         ordinals,
         completion_weight_version=_completion_version(trajectory),
         engine_default_weight_version=_engine_default_version(trajectory),
+        final_ranges=consumed.final_ranges,
     )
     return {
         "sample_export_id": trajectory.get("sample_export_id"),

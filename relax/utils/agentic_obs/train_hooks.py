@@ -58,6 +58,22 @@ class _Snapshot:
 
 
 @dataclass
+class _FinalSnapshot:
+    """Loss-side final objective mask of one micro-batch.
+
+    Flat per-sample response-space masks (concatenated in the caller's sample
+    order) with the async-copy bookkeeping :class:`_Snapshot` uses. Paired with
+    the input snapshot of the same micro-batch at write time, which carries the
+    export identities.
+    """
+
+    response_lengths: list[int]
+    values: Any
+    event: Any
+    source: Any
+
+
+@dataclass
 class _Update:
     args: Namespace
     config: AgenticObsConfig
@@ -79,6 +95,9 @@ class _Update:
     reserved: bool = False
     metadata_reserved: bool = False
     consumed_weight_version: str | None = None
+    final_snapshots: list[_FinalSnapshot] = field(default_factory=list)
+    final_mask_ok: bool = True
+    final_captured_mb_ids: set[str] = field(default_factory=set)
 
 
 _CURRENT: ContextVar[_Update | None] = ContextVar("agentic_obs_update", default=None)
@@ -288,6 +307,68 @@ def _capture(state: _Update, batch: Any) -> None:
 
 
 @best_effort
+def record_final_loss_masks(final_loss_masks: Any, response_lengths: Any, micro_batch_index: Any = None) -> None:
+    """Snapshot the loss-side final objective mask inside an active update.
+
+    ``final_loss_masks`` is what ``policy_loss_function`` derived as the mask
+    the policy-gradient term actually trained on after every loss-side zeroing
+    downstream of the training-input snapshot (OPSM's whole-sequence zeroing, a
+    rejection-sampling ``tis_func``); ``response_lengths`` are that
+    micro-batch's per-sample response lengths in the same order. Called from the
+    loss path, it complements :func:`capture_training_input`: the input snapshot
+    holds the mask captured before packing, this one holds the mask after the
+    loss rewrote it.
+
+    Paths where the final pg-loss mask is not provable — score-centering's
+    row-level logit exclusion, custom reducers with unknown mask semantics —
+    must not call this; the train record then carries no ``final_loss_mask``
+    and the audit reports those tokens as unknown rather than guessing.
+
+    Context parallelism zig-zags each sample's response across CP ranks, so
+    this rank's shard cannot be reordered into response coordinates: under
+    ``cp_size > 1`` the whole update degrades to unknown (``final_mask_ok``)
+    instead of recording a wrong mask.
+    """
+
+    state = _CURRENT.get()
+    if state is None or not final_loss_masks or state.final_mask_ok is False:
+        return
+    if state.cp_size > 1:
+        state.final_mask_ok = False
+        state.final_snapshots.clear()
+        return
+    mb_id = "0" if micro_batch_index is None else str(int(micro_batch_index))
+    if mb_id in state.final_captured_mb_ids:
+        return
+    import torch
+
+    lengths = [int(length) for length in response_lengths]
+    if not (len(final_loss_masks) == len(lengths)):
+        state.final_mask_ok = False
+        state.final_snapshots.clear()
+        return
+    flat_masks = []
+    for mask, response in zip(final_loss_masks, lengths, strict=True):
+        mask = mask.detach().float().reshape(-1)
+        if mask.numel() != response:
+            state.final_mask_ok = False
+            state.final_snapshots.clear()
+            return
+        flat_masks.append(mask)
+    source = torch.cat(flat_masks).detach()
+    event = None
+    if source.is_cuda:
+        values = torch.empty_like(source, device="cpu", pin_memory=True)
+        values.copy_(source, non_blocking=True)
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(source.device))
+    else:
+        values = source.clone()
+    state.final_captured_mb_ids.add(mb_id)
+    state.final_snapshots.append(_FinalSnapshot(lengths, values, event, source))
+
+
+@best_effort
 def record_optimizer_result(successful: bool) -> None:
     state = _CURRENT.get()
     if state is None:
@@ -315,9 +396,43 @@ def _loss_mask_ranges(values: list[float]) -> list[tuple[int, int, int]]:
     return ranges
 
 
+def _final_loss_ranges(state: _Update) -> list[list[tuple[int, int, int]] | None]:
+    """Per-sample final-mask ranges aligned with the input snapshot order.
+
+    Input snapshots and final snapshots are both appended once per micro-batch
+    in the same order, so pairing is positional. Any disagreement — CP shards,
+    a length mismatch, a discarded final snapshot — means the evidence is not
+    provable, and every sample carries ``None`` (unknown), never a guess.
+    """
+
+    if not state.final_mask_ok or len(state.final_snapshots) != len(state.snapshots):
+        return []
+    per_sample: list[list[tuple[int, int, int]] | None] = []
+    for snapshot, final in zip(state.snapshots, state.final_snapshots, strict=True):
+        if final.event is not None:
+            final.event.synchronize()
+        final.source = None
+        values = final.values.tolist()
+        cursor = 0
+        for response in snapshot_identities_responses(snapshot):
+            per_sample.append(_loss_mask_ranges(values[cursor : cursor + response]))
+            cursor += response
+        if cursor != len(values):
+            return []
+    return per_sample
+
+
+def snapshot_identities_responses(snapshot: Any) -> list[int]:
+    """Response lengths of one input snapshot's identities, in order."""
+
+    return [int(item[2]) for item in snapshot.identities]
+
+
 def _write_update(state: _Update) -> None:
     try:
         samples = []
+        final_per_sample = _final_loss_ranges(state)
+        sample_cursor = 0
         for snapshot in state.snapshots:
             if snapshot.event is not None:
                 snapshot.event.synchronize()
@@ -328,8 +443,13 @@ def _write_update(state: _Update) -> None:
                 mask_start = cursor
                 cursor += response
                 if export_id < 0:
+                    # The final-mask pairing advances with every input row,
+                    # including unassigned ones, so a skipped identity does not
+                    # shift the alignment for the samples that follow.
+                    sample_cursor += 1
                     continue
                 mask_ranges = _loss_mask_ranges(values[mask_start:cursor])
+                final_ranges = final_per_sample[sample_cursor] if sample_cursor < len(final_per_sample) else None
                 samples.append(
                     {
                         "sample_export_id": export_id,
@@ -343,8 +463,14 @@ def _write_update(state: _Update) -> None:
                         "advantage_absmax": values[3 * index + 1] if snapshot.advantage_available else None,
                         "returns_mean": values[3 * index + 2] if snapshot.returns_available else None,
                         "consumed_weight_version": state.consumed_weight_version,
+                        # The loss-side final objective mask (pg-loss scope);
+                        # None when the run could not prove it, which the audit
+                        # reports as unknown rather than falling back to the
+                        # training-input mask.
+                        "final_loss_mask": {"ranges": final_ranges} if final_ranges is not None else None,
                     }
                 )
+                sample_cursor += 1
         path = state.config.train_scalar_path(state.rollout_id, state.dp_rank)
         if state.metadata_reserved:
             path = path.with_name(f"overflow_{path.name}")
@@ -483,5 +609,6 @@ __all__ = [
     "close_train_appenders",
     "emit_train_scalars",
     "observe_train_step",
+    "record_final_loss_masks",
     "record_optimizer_result",
 ]

@@ -299,7 +299,8 @@ def test_rloo_unequal_lengths_use_global_token_scalar_and_gradient_oracle(monkey
 
 def test_capture_records_opsm_whole_sequence_zeroing_as_final_loss_masks(monkeypatch, tmp_path):
     """OPSM multiplies the whole rejected sequence's mask by zero; the captured
-    final_loss_masks payload must show that, while the input masks stay intact."""
+    final_loss_masks payload must show that, while the input masks stay
+    intact."""
     from relax.utils.replay.capture import (
         CaptureConfig,
         begin_step,
@@ -494,6 +495,99 @@ def test_capture_records_custom_tis_mask_rewrite_as_final_loss_masks(monkeypatch
     )
     torch.testing.assert_close(step.loss_masks_tensor, torch.ones(6), rtol=0, atol=0)
     torch.testing.assert_close(log_probs.grad[2:], torch.zeros(4, dtype=torch.float64), rtol=0, atol=0)
+
+
+def test_final_loss_masks_reach_the_consumption_record(monkeypatch):
+    """The staleness audit's consumption record receives the final mask.
+
+    ``policy_loss_function`` must hand the same mask it captured for replay to
+    ``train_hooks.record_final_loss_masks`` — that call is the only link
+    between the loss side and the train stream the audit reads — and it must
+    stay silent where the final pg-loss mask is not provable.
+    """
+
+    response_lengths = [2, 4]
+    masks = [torch.tensor([1.0, 1.0]), torch.tensor([1.0, 1.0, 1.0, 1.0])]
+    log_probs = torch.tensor([-0.5, -0.5, -0.5, -0.5, -0.5, -0.5], dtype=torch.float64, requires_grad=True)
+    advantages = torch.tensor([1.0, 1.0, -1.0, -1.0, -1.0, -1.0], dtype=torch.float64)
+    old_log_probs = torch.tensor([-1.5, -1.5, 2.5, 2.5, 2.5, 2.5], dtype=torch.float64)
+
+    monkeypatch.setattr(
+        loss_module.mpu, "get_dynamic_data_context_parallel_groups", lambda group_size: None, raising=False
+    )
+    monkeypatch.setattr(loss_module, "all_gather_with_cp", lambda tensor, *args, **kwargs: tensor)
+    monkeypatch.setattr(
+        loss_module,
+        "get_log_probs_and_entropy",
+        lambda *_args, **_kwargs: (
+            None,
+            {"log_probs": list(log_probs.split(response_lengths)), "entropy": [torch.zeros_like(log_probs)]},
+        ),
+    )
+    monkeypatch.setattr(loss_module, "resolve_opd_gather_topk_token_ids", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(loss_module, "compute_policy_opd_loss", lambda **_kwargs: (None, {}))
+
+    def _args(**overrides):
+        base = SimpleNamespace(
+            advantage_estimator="grpo",
+            task_type="causal_lm",
+            true_on_policy_mode=False,
+            use_rollout_logprobs=False,
+            use_opsm=True,
+            opsm_delta=1e-4,
+            get_mismatch_metrics=False,
+            use_tis=False,
+            custom_tis_function_path=None,
+            custom_pg_loss_reducer_function_path=None,
+            calculate_per_token_loss=True,
+            qkv_format="thd",
+            entropy_coef=0.0,
+            use_kl_loss=False,
+            eps_clip=0.2,
+            eps_clip_high=0.28,
+        )
+        for key, value in overrides.items():
+            setattr(base, key, value)
+        return base
+
+    batch = {
+        "advantages": list(advantages.split(response_lengths)),
+        "log_probs": list(old_log_probs.split(response_lengths)),
+        "response_lengths": response_lengths,
+        "total_lengths": [3, 5],
+        "unconcat_tokens": [torch.arange(3), torch.arange(5)],
+        "loss_masks": masks,
+        "dynamic_cp_size": 1,
+        "dynamic_cp_rank": 0,
+    }
+
+    recorded = []
+
+    def _spy(final_loss_masks, response_lengths_arg, micro_batch_index=None):
+        recorded.append(([mask.clone() for mask in final_loss_masks], list(response_lengths_arg), micro_batch_index))
+
+    monkeypatch.setattr("relax.utils.agentic_obs.train_hooks.record_final_loss_masks", _spy, raising=False)
+    loss, _metrics = loss_module.policy_loss_function(
+        args=_args(), batch=batch, logits=torch.empty(1, 1, 1), sum_of_sample_mean=lambda values: values.sum()
+    )
+    # The OPSM-zeroed second sample reaches the consumption record's hook with
+    # the same mask the replay payload carries.
+    assert len(recorded) == 1
+    final_masks, lengths, mb_index = recorded[0]
+    torch.testing.assert_close(torch.cat(final_masks), torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 0.0]), rtol=0, atol=0)
+    assert lengths == response_lengths
+    assert mb_index is None  # the fixture batch carries no micro_batch_index
+
+    # A dummy micro-batch holds no input snapshot to pair with: the hook must
+    # not fire for it.
+    recorded.clear()
+    loss, _metrics = loss_module.policy_loss_function(
+        args=_args(),
+        batch={**batch, "__is_dummy__": True},
+        logits=torch.empty(1, 1, 1),
+        sum_of_sample_mean=lambda values: values.sum(),
+    )
+    assert recorded == []
 
 
 def test_get_responses_cp1_returns_matching_empty_chunks_for_empty_response():

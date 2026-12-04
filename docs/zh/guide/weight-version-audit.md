@@ -57,6 +57,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 | 等待滞后 `post_generation_lag` | `current − completion`，`completion` 是 **完成标记送达发布账本时读取的同一策略已确认发布序号**（`agentic_trace.events.generation_complete_weight_version`；managed LoRA 为 finalize 最开始向发布账本发起的那次读取返回的 `default_version`，与片段标签同一 version_id 空间，只随发布 commit 前进；该读取与发布 commit 在同一 actor 事件循环上排序，不涉及跨进程时钟比较）。无法取得（普通路径没有发布账本、查询失败或超时、观测关闭）时为 `null`。最后一次工具调用返回期间落地的发布已计入完成戳；边界取在标记到达账本的一刻，比 Session 的完成事件晚一次 RPC 往返，**Session 完成到状态读取之间落地的所有发布都会计入完成戳，等待因此少计所有这些发布**——没有「一次发布」的上限。这是明确的近似口径，不会用其它观测顶替；要输出精确等待，仍需能与 Session 完成事件直接排序的证据 |
 | 引擎默认滞后 `engine_default_lag` | `current − engine_default`，`engine_default` 是 finalize 时另行探测的引擎默认版本（`agentic_trace.events.engine_default_weight_version`；普通路径向一个 rollout worker 查询一次，2s 上限，失败/超时为 `null`；managed LoRA 路径不写该字段——其完成戳本身即来自发布账本，无需二次近似）。**独立近似指标，不是等待**：探测发生在完成边界之后，会把终止后才落地的发布一并吞掉。口径边界：colocate/hybrid 每次发布都把 updater 版本打到引擎；DCS 传统 adapter 模式只在每次 adapter 发布成功后打戳，早于该打戳机制的 run 其引擎标签停留在首次底座同步序号，该字段随之失真 |
 | 有效 token 数 `effective_token_count` | 所有 span 落在 loss mask 内的 token 数；无 mask 证据时为 `null`。汇总以 `mask_space: "training_input"` 标明口径 |
+| 最终目标 token 数 `final_effective_token_count` | 按 train 记录的 `final_loss_mask`（**pg_loss 分量**在训练输入快照之后经历全部 loss 侧置零——OPSM 整段置零、拒绝采样 `tis_func` 的 mask 重写——后实际训练的 mask）统计的同一批 span token。**口径只覆盖 pg_loss 分量**：entropy、KL 及 OPD loss 仍使用输入 mask 的 reducer，因此 `final_mask_space: "final_pg_loss"` 不等于"全部 loss 分量"。run 无法证明最终 mask 时（旧 schema、score-centering、上下文并行下降级为未知）样本级为 `null`，计入 `final_mask_missing_sample_count`，绝不回退到输入 mask。配套列 `final_token_weighted_lag` / `final_token_weighted_lag_mean` / `final_token_missing_rate` / `final_zero_effective_sample_count` 按 final token 重述 token 加权口径，与输入 mask 块并列呈现而非相互顶替 |
 | 缺失率（span 级） | 未知版本 span 数 / 总 span 数 |
 | 缺失率（token 加权） | 未知版本有效 token 数 / 有效 token 数 |
 | 缺失率（sample 级） | 全部 span 均未知的样本数 / 总样本数 |
@@ -65,7 +66,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 
 - **未知版本显式呈现**：引擎未上报（`null`）或非数字版本字符串均按未知处理，绝不按版本 0 或最新版本猜测；lag 均值/中位数/最大值**只计入有已知版本的样本**，缺失不进分子分母，由三种缺失率单独量化。
 - **只统计实际参与训练的 token**：`--rollout-sample-filter-path` 可以把样本的 loss mask 清零但样本仍照常进入 GRPO 组处理，训练记录也保留这类行。token 加权滞后与 token 缺失率只按 mask 内的 token 计，否则被清零的样本会用从未训练的 token 稀释滞后；版本级指标（`oldest_lag` / `newest_lag` / `generation_span`）仍覆盖该样本全部已知 span。
-- **mask 是输入 mask，不等于最终训练目标**：train 流快照的是"采集训练输入时"生效的 mask。OPSM 与 TIS 会在该快照之后继续屏蔽 token，因此 token 类指标描述的是输入 mask，可能高估 loss 实际训练到的 token 数；版本级指标不受影响。轨迹重放 bundle 的 `final_loss_masks` payload 就是 loss 侧最终 mask——见[轨迹重放指南](trajectory-replay.md)——审计必须陈述 loss 实际训练到的 token 时以它为准做交叉核对。
+- **mask 是输入 mask，不等于最终训练目标**：train 流快照的是"采集训练输入时"生效的 mask。OPSM 与 TIS 会在该快照之后继续屏蔽 token，因此输入 mask 口径的 token 指标可能高估 loss 实际训练到的 token 数；版本级指标不受影响。loss 侧能证明最终 mask 时，train 记录会带 `final_loss_mask`，审计在自己的 `final_*` 块（口径 `final_pg_loss`——仅 pg_loss 分量，entropy/KL 仍用输入 mask reducer）按该 mask 重述 token 加权指标；不支持的 loss/reducer 组合保持未知，绝不回退到输入 mask 顶替。轨迹重放 bundle 的 `final_loss_masks` payload——见[轨迹重放指南](trajectory-replay.md)——仍是陈述"loss 实际训练到的 token"时的交叉核对证据。
 - **缺失 mask 记为未知，而非按全长统计**：旧记录没有 `loss_mask` 时不参与任何 token 指标——`effective_token_count`、`token_weighted_lag`、`token_missing_rate` 均为 `null`，并在汇总的 `mask_missing_sample_count` 中计数。按 span 全长统计会把训练从未使用的 token 算进去，且缺失 mask 绝不能与全零 mask 混为一谈。
 - **无有效 token 的样本单列**：若某样本有 mask 但其中没有有效 token（全零 mask），其 `token_weighted_lag` 与 `token_missing_rate` 为 `null`，并计入汇总的 `zero_effective_sample_count`，不贡献 `lag_token_count`，因此也不影响 token 加权均值。
 - **读法**：生成期跨度大说明生成过程跨越了多次发布（如工具等待期间被多次 update_weights 超过）；`newest_segment_lag` 大说明样本在最后一段生成之后、被消费之前等待过久。
@@ -95,6 +96,12 @@ Agent 多轮生成，工具等待期间经历两次权重更新（v1 → v3）�
   "token_missing_rate": 0.0,
   "sample_missing_rate": 0.0,
   "mask_space": "training_input",
+  "final_token_weighted_lag_mean": null,
+  "final_effective_token_count": null,
+  "final_mask_missing_sample_count": 1,
+  "final_zero_effective_sample_count": 0,
+  "final_token_missing_rate": null,
+  "final_mask_space": "final_pg_loss",
   "unconfirmed_sample_count": 0,
   "optimizer_filter_applied": true
 }
@@ -105,7 +112,7 @@ sample=1001 session=sess-1 turn=1 attempt=0 tokens=[0,2) version=1 age=4
 sample=1001 session=sess-1 turn=2 attempt=0 tokens=[2,5) version=3 age=2
 ```
 
-生成期跨度 2（v1 → v3），最新片段滞后 2（v3 → v5），token 加权滞后 `(4×2 + 2×3) / 5 = 2.8`。示例的两轮之间没有工具观测 token，因此第 2 轮从 2 起算；若中途有观测，坐标会再后移观测长度。对应测试 `tests/cpu/test_weight_version_scenarios.py`。
+生成期跨度 2（v1 → v3），最新片段滞后 2（v3 → v5），token 加权滞后 `(4×2 + 2×3) / 5 = 2.8`。示例的两轮之间没有工具观测 token，因此第 2 轮从 2 起算；若中途有观测，坐标会再后移观测长度。此处示例 run 没有 loss 侧最终 mask（示例 loss 未做会触发采集的下游置零），因此所有 `final_*` token 指标保持未知，样本计入 `final_mask_missing_sample_count`——绝不用输入 mask 的数字顶替。对应测试 `tests/cpu/test_weight_version_scenarios.py`。
 
 ## 明细行格式
 

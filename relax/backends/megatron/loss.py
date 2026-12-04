@@ -1330,6 +1330,24 @@ def policy_loss_function(
         final_loss_masks=final_loss_masks,
     )
 
+    # The staleness audit's final-objective evidence: pair the pg-loss mask
+    # above with the training-input snapshot this micro-batch was captured
+    # under. Recorded only where the final pg-loss mask is provable —
+    # score-centering excludes rows through its logit context instead of the
+    # mask, so its true trained-token set cannot be encoded in response
+    # coordinates; there the train record carries no final_loss_mask and the
+    # audit keeps those tokens unknown. Dummy micro-batches are skipped for the
+    # same reason the input capture skips them: they hold no input snapshot to
+    # pair with.
+    if not is_score_centering and not batch.get("__is_dummy__", False):
+        from relax.utils.agentic_obs.train_hooks import record_final_loss_masks
+
+        record_final_loss_masks(
+            final_loss_masks,
+            response_lengths,
+            micro_batch_index=batch.get("micro_batch_index"),
+        )
+
     if train_rollout_logprob_abs_diff is not None:
         reported_loss["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diff.clone().detach()
         reported_loss["train_rollout_prob_abs_diff"] = train_rollout_prob_abs_diff.clone().detach()

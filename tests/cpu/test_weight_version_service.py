@@ -209,9 +209,10 @@ async def test_completion_stamp_reads_the_release_ledger_at_the_event(tmp_path):
     consumes at v5. The completion stamp is the ledger value read through the
     real runtime status — v4, not the last attempt's v3 — so the audit reports
     the wait as 1 while the newest segment is 2 releases old. The reply comes
-    from the real ``LoRAVersionRuntime.status`` over a real ``LoRAVersionManager``
-    ledger, not a canned dict: a stamp taken from anywhere else (the attempt
-    label, the engine probe) cannot produce "4" here.
+    from the real ``LoRAVersionRuntime.status`` over a real
+    ``LoRAVersionManager`` ledger, not a canned dict: a stamp taken from
+    anywhere else (the attempt label, the engine probe) cannot produce "4"
+    here.
     """
 
     shard, session = _completion_version_shard()
@@ -264,17 +265,22 @@ async def test_completion_stamp_carries_a_commit_that_races_the_marker(tmp_path)
     host, manager = _runtime_host()
     publish(manager, 4)
     gated = asyncio.Event()
+    # The read gate signals once the status RPC is actually waiting, so the v5
+    # commit below provably lands after the RPC started waiting and before the
+    # ledger is read — not merely before the submission coroutine ran.
+    entered = asyncio.Event()
 
     async def read_after_the_commit():
-        # Gate the actor-side read until the racing commit has landed, the
-        # same interleaving the reviewer produced with controlled clocks:
-        # finalize enters with the ledger at v4, v5 commits, then the read.
+        # Read the ledger only after the racing publication commits: the gate
+        # proves the v5 commit precedes the status read, so the stamp of v5 is
+        # the declared boundary where the marker meets the ledger.
+        entered.set()
         await gated.wait()
         return await host.status()
 
     shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=read_after_the_commit))
     read_task = asyncio.ensure_future(shard._completion_weight_version(session))
-    await asyncio.sleep(0)  # let the RPC submission run into the gate
+    await asyncio.wait_for(entered.wait(), 2.0)  # the status RPC is waiting at the gate
     publish(manager, 5)
     gated.set()
     completion, engine_default = await asyncio.wait_for(read_task, 2.0)

@@ -170,3 +170,39 @@ def test_score_centering_outer_empty_masked_and_dummy_microbatches_have_no_signa
     assert loss == 0 and count == 0
     assert torch.isfinite(gradient).all() and torch.count_nonzero(gradient) == 0
     assert all(value == 0 for value in metrics.values())
+
+
+def test_score_centering_records_no_final_loss_mask(monkeypatch):
+    """SC excludes rows through its logit context, not the mask.
+
+    The trained-token set is decided by ``sc_context["loss_mask"] != 0`` at
+    logit level, which cannot be encoded as a response-coordinate mask, so
+    ``policy_loss_function`` must not call the consumption record's final-mask
+    hook here: the train stream stays without final evidence and the audit
+    reports those tokens as unknown instead of a guess.
+    """
+
+    from relax.utils.agentic_obs import train_hooks
+
+    loss_module, _ = _backend(monkeypatch)
+    monkeypatch.setattr(loss_module, "compute_policy_opd_loss", lambda **kwargs: (None, {}))
+    args = _args(
+        score_centering_vocab_size=3,
+        score_centering_is="mis",
+        calculate_per_token_loss=True,
+        recompute_loss_function=False,
+        global_batch_size=2,
+    )
+    samples, base = _samples_and_logits(args.rollout_temperature)
+    recorded = []
+    monkeypatch.setattr(
+        train_hooks,
+        "record_final_loss_masks",
+        lambda *call_args, **_kw: recorded.append(call_args),
+        raising=False,
+    )
+    logits = base.clone().requires_grad_()
+    batch = _batch(samples, [0, 1])
+    loss, _count, _log = loss_module.loss_function(args, batch, 1, logits)
+    loss.backward()
+    assert recorded == []
