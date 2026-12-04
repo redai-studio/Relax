@@ -13,7 +13,8 @@ source "$ROOT/scripts/models/qwen4-35B-A3B.sh"
 HF_CHECKPOINT=${HF_CHECKPOINT:-${MODEL_DIR:?Set MODEL_DIR or HF_CHECKPOINT}}
 DATA_PATH=${DATA_PATH:-${DATA_DIR:?Set DATA_DIR or DATA_PATH}/train.jsonl}
 if [[ -n "${SAVE_DIR:-}" ]]; then
-    set -- --save "$SAVE_DIR/native" --save-hf "$SAVE_DIR/hf-{rollout_id}" --save-interval "${NUM_STEPS:-50}" "$@"
+    set -- --load "$SAVE_DIR/native" --save "$SAVE_DIR/native" \
+        --save-hf "$SAVE_DIR/hf-{rollout_id}" --save-interval "${NUM_STEPS:-50}" "$@"
 fi
 seq_length=${SEQ_LENGTH:-40960}
 
