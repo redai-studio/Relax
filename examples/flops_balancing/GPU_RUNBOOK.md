@@ -14,11 +14,11 @@ python -m examples.flops_balancing.compare_step_captures A1/capture D1/capture \
   --update-atol 1e-7 --update-rtol 0.05 --update-metric rms
 ```
 
-12 月 2 日四卡 Blackwell 新 MoE 工作负载（512 条公开样本，OLMoE-1B-7B、TP1/PP2/DP2、GBS32）在冻结此协议后重跑。双方只使用原 K128 实验后端时，A/D 仍有 604/2165 个梯度张量、2142/2165 个实际 FP32 更新张量失败；不能仅靠换判据声称通过。双方共同加入固定投影和完整融合 QKV RMSNorm 输入梯度诊断后端后，新的 A/A 逐位相同，A/D 的全部 2165 个梯度和 2165 个更新张量通过同一协议，覆盖 6,919,161,856 个含副本元素。更新的最大误差/容差比为 0.987232，接近阈值。这是共同实验后端上的单步正确性证据；诊断后端尚不属于本 PR 默认训练路径，也没有证明原生 BF16 后端通过。
+四卡 OLMoE 证据以 [PR #559](https://github.com/redai-studio/Relax/pull/559) 为准。原 K128 与共同修正的诊断后端按同一冻结策略比较；后者的单步通过不代表默认 BF16 通过。新采集会记录预期 rank 数；复用旧采集时，须按原始拓扑传入 `--expected-world-size`，不能按剩余文件推定。
 
 [新 MoE 精度证据包](https://github.com/quan-yi-ai/Relax/releases/download/task16-evidence-20261202/task16-moe-rms-fresh-evidence-20261202.tar.gz) SHA256 `40f71db618e4acdc7f9040a83625b658cad024c74918733d6c3ce8d7fb568275`，包含冻结策略、原始日志、逐参数统计、共同诊断后端源码和独立的 `verify_rms.py`；原始全参数 `.pt` 导出在形成报告后删除，无法从导出字节重新计算误差。共同后端依赖的其余源码随同一 release 的既有复现材料提供。
 
-## RTX 6000D 四卡复测（11月12日，当前 PR 提交）
+## RTX 6000D 四卡复测（11 月 12 日，提交 `a7eb426`）
 
 在提交 `a7eb426` 上，使用单机 4×RTX 6000D 84GB、TP1/PP1/CP1/DP4、Qwen/Qwen3-4B 固定版本 `1cfa9a7208912126459214e8b04321603b3df60c`，复测下文已冻结的三档长度公开 SFT 样本场景。GPU 0/1 位于 NUMA 0、GPU 2/3 位于 NUMA 1；组内经 PCIe NODE、组间经 SYS，无 NVLink。双方共同使用已归档的稳定数学配置，因此此结果不宣称默认原生 BF16 后端的数值验收。复现时因源归档缺少 TransferQueue 默认配置文件，补入同机工作区的 `config.yaml`；其实际内容及各次运行的源码摘要均包含在本次证据中，不能将其误称为原始依赖归档的完整恢复。
 
@@ -43,7 +43,7 @@ python -m examples.flops_balancing.compare_step_captures A1/capture D1/capture \
 
 **此前 A800 NVLink 四卡实测：Qwen3-4B 在三档长度混合负载上提升15.61%，在预先固定的一长十五短负载上提升26.84%；每组均为三对独立训练循环。** 两组完整梯度与实际FP32更新比较仅在双方共同的稳定数学配置下通过；默认原生BF16数值未通过。后者的纯长度可变条数控制与FLOPs调度分配相同，不能将26.84%归因于FLOPs平方项。Qwen3.5大模型候选尚未完成多卡验证。
 
-## 最新NVLink四卡复测（11月11日）
+## NVLink 四卡复测（11 月 11 日）
 
 使用固定版本`Qwen/Qwen3-4B`（`1cfa9a7208912126459214e8b04321603b3df60c`）、单机4×A800-SXM4-80GB、TP1/PP1/CP1/DP4、有效batch16和每卡23552 token预算。从固定版本公开OpenMathReasoning-mini样本池按预先声明的长度范围无放回选择，每场景400条、25个完整batch；未截断或复制样本。所有模式使用相同模型权重、样本顺序、随机种子、优化器、数值后端与容量约束。每次训练25步，前5步预热，后20步按原生`train_wait+train`计时；统计窗口内的等待和编译仍计入。每次独立启动，前三对按AC/AC/CA顺序运行。
 

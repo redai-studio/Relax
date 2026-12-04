@@ -38,6 +38,15 @@ def test_rms_criterion_can_accept_a_sparse_difference():
     assert report["tolerance_rms"] == pytest.approx(1e-5)
 
 
+def test_rms_criterion_accepts_boundary_and_rejects_larger_error():
+    reference = torch.full((4,), 4.0)
+    options = dict(atol=0, rtol=0.125, metric="rms")
+    boundary = compare_tensors(reference, torch.full((4,), 4.5), **options)
+    assert boundary["passed"] and boundary["tolerance_rms"] == pytest.approx(0.5)
+    exceeded = compare_tensors(reference, torch.full((4,), 4.75), **options)
+    assert not exceeded["passed"] and exceeded["difference_rms"] == pytest.approx(0.75)
+
+
 def test_capture_comparison_applies_rms_to_complete_gradient_and_update(tmp_path):
     reference = tmp_path / "reference"
     candidate = tmp_path / "candidate"
@@ -45,7 +54,7 @@ def test_capture_comparison_applies_rms_to_complete_gradient_and_update(tmp_path
         rank = directory / "rank-00000"
         rank.mkdir(parents=True)
         (directory / "inputs-rank-00000.json").write_text(
-            '{"topology":{"dp":0},"samples":[0],"normalization":"tokens","global_batch_size":1}'
+            '{"topology":{"dp":0},"samples":[0],"normalization":"token","global_batch_size":1,"world_size":1}'
         )
         (rank / "manifest.json").write_text(
             '{"format":1,"successful":true,"gradient_stage":"unscaled_reduced_before_clipping",'

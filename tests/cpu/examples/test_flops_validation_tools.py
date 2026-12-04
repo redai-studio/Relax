@@ -38,9 +38,9 @@ def _capture(root):
     capture.finish({"loss": 1.0}, True)
 
 
-def _compare(left, right):
+def _compare(left, right, **kwargs):
     return compare_captures(
-        left, right, loss_atol=0, loss_rtol=0, grad_atol=0, grad_rtol=0, update_atol=0, update_rtol=0
+        left, right, loss_atol=0, loss_rtol=0, grad_atol=0, grad_rtol=0, update_atol=0, update_rtol=0, **kwargs
     )
 
 
@@ -86,6 +86,31 @@ def test_complete_capture_comparison_rejects_changed_update_and_initial_state(tm
         changed[field][0] += 0.1
         torch.save(changed, path)
         assert not _compare(left, right)["passed"]
+
+
+def test_capture_comparison_rejects_missing_pipeline_rank_on_both_sides(tmp_path):
+    left, right = tmp_path / "A", tmp_path / "D"
+    for root in (left, right):
+        _capture(root)
+        path = root / "inputs-rank-00000.json"
+        data = json.loads(path.read_text())
+        data["world_size"] = 2
+        path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="every expected rank"):
+        _compare(left, right)
+
+
+def test_legacy_capture_requires_explicit_world_size(tmp_path):
+    left, right = tmp_path / "A", tmp_path / "D"
+    for root in (left, right):
+        _capture(root)
+        path = root / "inputs-rank-00000.json"
+        data = json.loads(path.read_text())
+        del data["world_size"]
+        path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="--expected-world-size"):
+        _compare(left, right)
+    assert _compare(left, right, expected_world_size=1)["passed"]
 
 
 def test_capture_comparison_rejects_different_effective_inputs(tmp_path):

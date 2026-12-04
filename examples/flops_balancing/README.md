@@ -1,25 +1,11 @@
 # FLOPs-aware SFT scheduling
 
-Both training paths are wired locally: `--flops-microbatch-packing` changes
-microbatch construction; `--flops-dp-balancing` changes TransferQueue placement.
-Both default to false. On 4×RTX 6000D PCIe, commit `a7eb426` improved
-Qwen3-4B SFT effective supervised-token throughput by 11.39% on a three-length
-workload and 21.01% on a preselected long/short workload, each over three
-independent paired runs. The long/short case failed the frozen A/C gradient
-and FP32-update tolerance despite identical samples and masks, so its 21.01%
-is a throughput observation, not a validated extra-star result. Length-only
-variable-row placement also gives the same assignment in that case, so it
-does not isolate the quadratic FLOPs term.
-Earlier 4×A800 NVLink results were 15.61% and 26.84%, respectively.
-The first effective batch of the measured three-length workload passed
-same-scene one-step full-gradient and actual FP32-update comparisons with the
-same stabilized mathematics on both sides. A separate frozen one-step Dense
-workload passed as well.
-Default native BF16 did not pass the frozen actual-update tolerance and is
-not claimed as validated.
+`--flops-microbatch-packing` changes microbatch construction.
+`--flops-dp-balancing` changes TransferQueue placement. Both default to off.
 
-See the [reproduction guide](GPU_RUNBOOK.md) for pinned assets, commands and
-reporting rules.
+See the [reproduction guide](GPU_RUNBOOK.md) for pinned assets and commands, and
+[PR #559](https://github.com/redai-studio/Relax/pull/559) for measured results and
+numerical limits by revision.
 
 ## Supported scope
 
@@ -65,15 +51,13 @@ the separate capacity constraint. The implementation follows these rules:
 1. Cache raw integer coefficients and handle `b == 0` without division.
 2. Retain TransferQueue's group, global-batch and replay protocol, placing
    samples across DP before local packing.
-3. Check the final capacity: `ceil(sum(lengths)/budget)` is only a lower bound
-   on the bin count. `[6,6,6]` at budget `10` needs three bins, although the
-   lower bound is two.
+3. Check the final capacity: `ceil(sum(lengths)/budget)` is only a lower bound on the bin count. `[6,6,6]` at budget `10` needs three bins, although the lower bound is two.
 4. Preserve optimizer-step boundaries and actual VPP grouping. Expand validated
    plans by splitting and mark repeated dummy execution slots.
 5. Reject auxiliary-loss modes because masking main loss does not necessarily
    mask independently injected auxiliary gradients.
 
-These rules have CPU regression coverage and the scoped four-GPU evidence above.
+These rules have CPU regression coverage and the scoped four-GPU evidence linked above.
 Untested parallel layouts and the failed native BF16 profile are not claimed as
 numerically accepted.
 

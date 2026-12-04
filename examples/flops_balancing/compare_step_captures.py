@@ -46,10 +46,28 @@ def compare_captures(
     update_rtol: float,
     grad_metric: str = "elementwise",
     update_metric: str = "elementwise",
+    expected_world_size: int | None = None,
 ) -> dict[str, Any]:
     ranks = sorted(path.name for path in reference.glob("rank-*"))
     if not ranks or ranks != sorted(path.name for path in candidate.glob("rank-*")):
         raise ValueError("Captures must contain the same nonempty rank set")
+    declared_sizes = [
+        json.loads((directory / f"inputs-{rank}.json").read_text()).get("world_size")
+        for directory in (reference, candidate)
+        for rank in ranks
+    ]
+    if expected_world_size is None:
+        if any(size is None for size in declared_sizes):
+            raise ValueError("Legacy captures require --expected-world-size from the recorded topology")
+        expected_world_size = declared_sizes[0]
+    if (
+        type(expected_world_size) is not int
+        or expected_world_size < 1
+        or any(size is not None and (type(size) is not int or size != expected_world_size) for size in declared_sizes)
+    ):
+        raise ValueError("Captures disagree on expected world size")
+    if set(ranks) != {f"rank-{rank:05d}" for rank in range(expected_world_size)}:
+        raise ValueError("Captures do not cover every expected rank")
     if input_signature(reference, ranks) != input_signature(candidate, ranks):
         raise ValueError("Effective samples, tokens, masks or normalization changed")
     report: dict[str, Any] = {
@@ -140,6 +158,7 @@ def main() -> None:
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--expected-world-size", type=int, help="Required for captures without recorded world size")
     for metric in ("loss", "grad", "update"):
         for tolerance in ("atol", "rtol"):
             parser.add_argument(f"--{metric}-{tolerance}", type=float, required=True)
@@ -154,7 +173,11 @@ def main() -> None:
             for metric in ("loss", "grad", "update")
             for tol in ("atol", "rtol")
         }
-        | {"grad_metric": args.grad_metric, "update_metric": args.update_metric},
+        | {
+            "grad_metric": args.grad_metric,
+            "update_metric": args.update_metric,
+            "expected_world_size": args.expected_world_size,
+        },
     )
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(

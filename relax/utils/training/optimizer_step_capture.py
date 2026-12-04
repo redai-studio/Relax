@@ -56,7 +56,11 @@ def capture_rollout_inputs(
         path.write_text(
             json.dumps(
                 dict(
-                    samples=rows, topology=topology, normalization=normalization, global_batch_size=global_batch_size
+                    samples=rows,
+                    topology=topology,
+                    normalization=normalization,
+                    global_batch_size=global_batch_size,
+                    world_size=dist.get_world_size(group) if dist.is_initialized() else 1,
                 ),
                 indent=2,
             )
