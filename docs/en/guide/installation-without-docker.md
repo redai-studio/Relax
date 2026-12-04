@@ -10,7 +10,7 @@ Relax's recommended path is the published image. This page is for hosts that can
 
 The Dockerfile stages (`base`, `sglang`, `train`, `hybridep_builder`, `router_builder`, `tree_core_builder`, `transferqueue_builder`, `relax`) build native CUDA extensions, apply the repository patches, and pin the SGLang, Megatron-Bridge and HybridEP commits. On a bare-metal host, work through those stages in order in your own environment. Keep a checkout of this repository next to the host setup so the patch files under `docker/patch/` and the build scripts under `docker/scripts/` stay reachable.
 
-The native SGLang kernels (`sglang-kernel`, flashinfer, humming-kernels, `sgl-deep-gemm`/`sgl-deep-ep`, `tokenspeed_mla`) ship prebuilt in the base image and are not rebuilt by hand on a host. If you can extract the image layers with skopeo and umoci on another machine, that stays closer to a supported environment.
+These stages do not build the native SGLang kernels (`sglang-kernel`, flashinfer, humming-kernels, `sgl-deep-gemm`/`sgl-deep-ep`, `tokenspeed_mla`); they ship prebuilt in the base image and are not reproducible by hand from this repository. **Matching kernels for your torch/CUDA combination are a prerequisite.** Without them the engine stops at `sgl_kernel` import, so this page alone cannot take a clean host to a running Qwen3. Extracting the image layers with skopeo and umoci on another machine is the closest thing to a supported environment, and the practical way to obtain the set.
 
 ## Where a host build differs from the image
 
@@ -27,5 +27,7 @@ These are the points the Dockerfile assumes inside the image but you have to adj
 ## Before a real run
 
 An import sweep is not proof that training works. Bring up the SGLang HTTP engine on the host, then run Qwen3-0.6B for a handful of steps before queueing a real job. Ray startup, SGLang engine bring-up, NCCL and the Megatron loop each fail in their own way.
+
+`docker/scripts/validate_final_runtime.py` is image-only: it reads its manifest from `/etc/relax-fla042-runtime.json` and writes `/etc/relax-final-runtime.json`, which a normal user cannot do on a shared host. Skip it on bare metal and treat the checks above as the host validation.
 
 If a low-cost one-step bare-metal setup (install script or conda environment) emerges later, it can be documented here; until then, the Dockerfile remains the authoritative reference.

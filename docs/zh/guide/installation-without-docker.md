@@ -10,7 +10,7 @@ Relax 训练栈里的每个版本号、commit 和补丁，都以 `docker/Dockerf
 
 Dockerfile 的各个阶段（`base`、`sglang`、`train`、`hybridep_builder`、`router_builder`、`tree_core_builder`、`transferqueue_builder`、`relax`）负责编译原生 CUDA 扩展、应用仓库补丁，并钉住 SGLang、Megatron-Bridge 和 HybridEP 的 commit。在裸机主机上，按这些阶段的顺序在自己的环境里走一遍即可。旁边保留一份本仓库 checkout，这样 `docker/patch/` 下的补丁文件和 `docker/scripts/` 下的构建脚本都能直接引用。
 
-SGLang 的原生内核（`sglang-kernel`、flashinfer、humming-kernels、`sgl-deep-gemm`/`sgl-deep-ep`、`tokenspeed_mla`）在 base 镜像里预编译，裸机主机不会手工重建这些内核。如果能在另一台机器上用 skopeo、umoci 把镜像层解出来，那条路线更接近受支持的环境。
+这些阶段不会构建 SGLang 的原生内核（`sglang-kernel`、flashinfer、humming-kernels、`sgl-deep-gemm`/`sgl-deep-ep`、`tokenspeed_mla`）；它们在 base 镜像里预编译，也无法从本仓库手工复现。**必须先有与本机 torch/CUDA 组合匹配的这套内核。** 缺了它，引擎会在 import `sgl_kernel` 处停下，也就是说单靠本页无法把一台干净主机带到 Qwen3 可运行的状态。在另一台机器上用 skopeo、umoci 解开镜像层是最接近受支持环境的做法，也是取得这套产物的可行途径。
 
 ## 主机搭建与镜像构建的差异点
 
@@ -27,5 +27,7 @@ SGLang 的原生内核（`sglang-kernel`、flashinfer、humming-kernels、`sgl-d
 ## 提交正式任务前
 
 import 全通过不等于能训练。先在主机上把 SGLang HTTP 引擎拉起来，再用 Qwen3-0.6B 跑几个 step，然后再排正式任务。Ray 启动、SGLang 引擎拉起、NCCL 和 Megatron 训练循环各有各的失败方式。
+
+`docker/scripts/validate_final_runtime.py` 仅适用于镜像：它从 `/etc/relax-fla042-runtime.json` 读取清单，并把报告写到 `/etc/relax-final-runtime.json`，共享主机上的普通用户没有这个权限。裸机环境跳过该脚本，以上面的检查作为主机侧验证。
 
 如果以后出现低成本的一步式裸机搭建方式（安装脚本或 conda 环境），可以再补充到这里；在此之前，Dockerfile 仍是权威参考。
