@@ -93,6 +93,7 @@ jobs:
             device_args=(--gpus "\"device=${CI_DEVICES:?Missing device allocation}\"")
           else
             device_args=(
+              --env QWEN4_SOURCE_DIR=/tmp/qwen4-sft-tokenizer
               --env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void
               --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1
             )
@@ -118,6 +119,16 @@ jobs:
 
       - name: Prepare workspace
         run: docker exec "$CI_CONTAINER_NAME" cp -a --no-preserve=ownership /source/. /workspace/Relax/
+
+      - name: Prepare pinned Qwen4 tokenizer and processor for CPU tests
+        if: matrix.suite == 'cpu'
+        run: |
+          docker exec "$CI_CONTAINER_NAME" sh -eu -c '
+            hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920 \
+              --local-dir "$QWEN4_SOURCE_DIR" \
+              config.json tokenizer_config.json processor_config.json preprocessor_config.json \
+              video_preprocessor_config.json tiktoken.model tokenization_qwen4.py encoding_qwen4.py processing_qwen4.py
+          '
 
       - name: Show GPUs
         if: matrix.gpus > 0

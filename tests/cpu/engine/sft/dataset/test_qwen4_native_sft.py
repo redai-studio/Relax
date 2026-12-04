@@ -64,6 +64,24 @@ def test_embedded_reasoning_matches_native_structured_tokens_and_masks(tokenizer
         assert ("private" in learned) == (not mask_reasoning)
 
 
+@pytest.mark.parametrize("multipart", [False, True])
+def test_mask_reasoning_rejects_ambiguous_embedded_boundary(tokenizer, multipart):
+    reasoning, answer = "Quote </think> then keep thinking", "Apple."
+    parts = ["<think>Quote </think>", " then keep thinking</think>Apple."]
+    content = [{"type": "text", "text": part} for part in parts] if multipart else "".join(parts)
+    user = CanonicalMessage("user", "question", False)
+    sample = _sample(user, CanonicalMessage("assistant", content, True))
+    with pytest.raises(ValueError, match="reasoning_content"):
+        render_with_loss_mask(sample, tokenizer=tokenizer, mask_reasoning=True)
+    _, unmasked = render_with_loss_mask(sample, tokenizer=tokenizer, mask_reasoning=False)
+    assert unmasked.any()
+
+    explicit = _sample(user, CanonicalMessage("assistant", answer, True, reasoning_content=reasoning))
+    ids, mask = render_with_loss_mask(explicit, tokenizer=tokenizer, mask_reasoning=True)
+    learned = tokenizer.decode(ids[mask.bool()].tolist())
+    assert answer in learned and "keep thinking" not in learned
+
+
 def test_function_call_learn_mask_keeps_turn_alignment(tokenizer):
     call = [{"type": "function", "function": {"name": "lookup", "arguments": {}}}]
     sample = _sample(

@@ -126,7 +126,7 @@ def _to_chat_messages(
     return out
 
 
-def qwen4_chat_messages(sample: CanonicalSample) -> list[dict]:
+def qwen4_chat_messages(sample: CanonicalSample, *, mask_reasoning: bool = False) -> list[dict]:
     """Adapt canonical response roles and legacy leading thinking blocks."""
     messages = _to_chat_messages(sample)
     for message in messages:
@@ -136,22 +136,24 @@ def qwen4_chat_messages(sample: CanonicalSample) -> list[dict]:
             continue
         content = message["content"]
         if isinstance(content, str):
-            reasoning, answer = split_embedded_thinking(content.lstrip())
-            if reasoning is not None:
-                message.update(reasoning_content=reasoning, content=answer)
+            prefix = content
+        elif isinstance(content, list):
+            # The leading block may span adjacent text parts before the first image.
+            leading = []
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "text":
+                    break
+                leading.append(part.get("text", ""))
+            prefix = "".join(leading)
+        else:
             continue
-        if not isinstance(content, list):
-            continue
-        # Multimodal rows wrap text in parts. Keep media and the remaining
-        # answer parts in place, including when a think block spans text parts.
-        leading = []
-        for part in content:
-            if not isinstance(part, dict) or part.get("type") != "text":
-                break
-            leading.append(part.get("text", ""))
-        prefix = "".join(leading)
         reasoning, answer = split_embedded_thinking(prefix.lstrip())
         if reasoning is None:
+            continue
+        if mask_reasoning and _THINK_CLOSE_TAG in answer:
+            raise ValueError("Ambiguous Qwen4 thinking block; provide separate reasoning_content and content fields")
+        if isinstance(content, str):
+            message.update(reasoning_content=reasoning, content=answer)
             continue
         remaining = len(prefix) - len(answer)
         for i, text in enumerate(leading):
@@ -1206,7 +1208,7 @@ def render_with_loss_mask(
         ]
         ids, mask = encode_qwen4_sft(
             tokenizer,
-            qwen4_chat_messages(sample),
+            qwen4_chat_messages(sample, mask_reasoning=mask_reasoning),
             sample.tools,
             learn,
             kwargs,
