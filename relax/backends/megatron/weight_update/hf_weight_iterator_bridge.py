@@ -22,7 +22,6 @@ except ImportError:  # bridge <= 0.5.x
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
-from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     is_lora_adapter_mode,
@@ -110,9 +109,6 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         # All ranks must initialize Bridge tasks before buffer filtering because
         # task construction contains PP collectives.
         self._bridge_converter.init_tasks()
-        if getattr(self.args, "skip_frozen_parameter_sync", False):
-            # Inspect live global names before choosing expert fast paths.
-            self.param_filter.select_frozen_parameters(get_gloo_group())
         self.lora_merge_mode = is_lora_enabled(self.args) and is_lora_merge_mode(self.args)
         self.lora_adapter_mode = is_lora_enabled(self.args) and is_lora_adapter_mode(self.args)
         collect_adapters = self.lora_merge_mode or self.lora_adapter_mode

@@ -335,7 +335,7 @@ def test_draft_weights_cpu_backup_follows_mtp_and_speculative_config(
     assert _enable_draft_weights_cpu_backup(args, overrides) is expected
 
 
-@pytest.mark.parametrize("kind", ["generic", "qwen38", "frozen", "disabled", "reject_override", "frozen_reject"])
+@pytest.mark.parametrize("kind", ["generic", "qwen38", "disabled", "reject_override"])
 def test_skipped_weights_survive_rollout_offload_configuration(monkeypatch, sglang_engine_module, kind):
     module = sglang_engine_module
     # Offload may be configured only in the training actor's environment.
@@ -359,11 +359,9 @@ def test_skipped_weights_survive_rollout_offload_configuration(monkeypatch, sgla
         fp16=False,
         weight_sync_skip_params=["ngram_embedding"] if kind in ("generic", "reject_override") else [],
         qwen38_skip_frozen_ple_sync=kind == "qwen38",
-        skip_frozen_parameter_sync=kind in ("frozen", "frozen_reject"),
     )
-    reject = kind in ("reject_override", "frozen_reject")
-    overrides = {"enable_weights_cpu_backup": False} if reject else None
-    if reject:
+    overrides = {"enable_weights_cpu_backup": False} if kind == "reject_override" else None
+    if kind == "reject_override":
         with pytest.raises(ValueError, match="requires enable_weights_cpu_backup"):
             module._compute_server_args(
                 args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0, sglang_overrides=overrides
