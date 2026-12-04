@@ -14,7 +14,6 @@ from tensordict import TensorDict, TensorDictBase
 
 from relax.algorithms import get_algorithm
 from relax.algorithms.rewards import REWARD_NORMALIZERS
-from relax.core.optional_roles import is_draft_only
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.producer import PendingSampleWrite
 from relax.utils.agentic_obs import agentic_obs_enabled
@@ -533,30 +532,29 @@ def post_process_env(args, env):
     if "env_vars" not in env or not isinstance(env["env_vars"], dict):
         env["env_vars"] = {}
 
-    if not is_draft_only(args):
-        # Dynamic-batch streaming ends via the producer's is_last signal, not a
-        # pre-allocated partition, so pre-allocate the minimum (1) and let it grow.
-        # The non-dynamic path still pre-allocates the exact count for its .all() check.
-        if args.fully_async and args.use_dynamic_batch_size:
-            env["env_vars"]["TQ_PRE_ALLOC_SAMPLE_NUM"] = str(
-                args.rollout_batch_size * args.n_samples_per_prompt
-            )  ## * args.max_num_agents
-        else:
-            batch_size_for_capacity = (
-                args.over_sampling_batch_size
-                if args.partial_rollout and args.use_dynamic_global_batch_size
-                else args.rollout_batch_size
-            )
-            from relax.engine.sft.runtime import sft_tq_num_shards
+    # Dynamic-batch streaming ends via the producer's is_last signal, not a
+    # pre-allocated partition, so pre-allocate the minimum (1) and let it grow.
+    # The non-dynamic path still pre-allocates the exact count for its .all() check.
+    if args.fully_async and args.use_dynamic_batch_size:
+        env["env_vars"]["TQ_PRE_ALLOC_SAMPLE_NUM"] = str(
+            args.rollout_batch_size * args.n_samples_per_prompt
+        )  ## * args.max_num_agents
+    else:
+        batch_size_for_capacity = (
+            args.over_sampling_batch_size
+            if args.partial_rollout and args.use_dynamic_global_batch_size
+            else args.rollout_batch_size
+        )
+        from relax.engine.sft.runtime import sft_tq_num_shards
 
-            samples_per_partition = batch_size_for_capacity * args.n_samples_per_prompt
-            sft_shards = sft_tq_num_shards(args, runtime_env=env["env_vars"])
-            if sft_shards > 1:
-                # The SFT producer slices the training batch, not the rollout batch.
-                samples_per_partition = max(1, args.global_batch_size // sft_shards)
-            env["env_vars"]["TQ_PRE_ALLOC_SAMPLE_NUM"] = str(samples_per_partition)
-        env["env_vars"]["TQ_ZERO_COPY_SERIALIZATION"] = "true"
-        env["env_vars"]["SLIME_HOST_IP"] = _resolve_to_ip(Envs.MASTER_ADDR)
+        samples_per_partition = batch_size_for_capacity * args.n_samples_per_prompt
+        sft_shards = sft_tq_num_shards(args, runtime_env=env["env_vars"])
+        if sft_shards > 1:
+            # The SFT producer slices the training batch, not the rollout batch.
+            samples_per_partition = max(1, args.global_batch_size // sft_shards)
+        env["env_vars"]["TQ_PRE_ALLOC_SAMPLE_NUM"] = str(samples_per_partition)
+    env["env_vars"]["TQ_ZERO_COPY_SERIALIZATION"] = "true"
+    env["env_vars"]["SLIME_HOST_IP"] = _resolve_to_ip(Envs.MASTER_ADDR)
 
     if Envs.RAY_DEBUG == "1":
         env["env_vars"]["RAY_DEBUG_POST_MORTEM"] = "1"

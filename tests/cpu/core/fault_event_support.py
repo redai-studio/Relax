@@ -25,7 +25,6 @@ from ray import serve
 
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
 from relax.components.recovery import RecoveryGate
-from relax.core.optional_roles import is_draft_only
 from relax.distributed.ray.actor_group import RayTrainGroup
 from relax.utils.async_utils import run as training_run
 from relax.utils.async_utils import shutdown_async_loop
@@ -157,7 +156,6 @@ def cpu_controller_class(ray_adapter, serve_adapter, *, native=False):
     namespace.update(
         checkpoint_saving_enabled=checkpoint_saving_enabled,
         GlobalStartup=recovery.GlobalStartup,
-        is_draft_only=is_draft_only,
         RecoveryEvidence=RecoveryEvidence,
         concurrent=concurrent,
         copy=copy,

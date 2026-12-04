@@ -61,16 +61,15 @@ The CUDA 12.9 Hopper targets retain the `docker-train-cu12` and `docker-dev-cu12
 
 ### DSpark training images
 
-The four `dev` targets install patched SpecForge 0.2.0 against SGLang 0.5.21, PyTorch 2.13.0 and Transformers 5.16.0. CUDA 12.9 Blackwell recompiles SGLang AOT kernels and DeepEP from the pinned sources for SM100/SM103. The published CUDA 12.9 training-wheel cache is for Hopper. Select a matching train image when overriding the default.
-
-For a local H800 build and a two-step, single-GPU FSDP smoke test using synthetic offline features:
+Build the SpecForge example on the Relax dev image matching the target GPU. From the repository root:
 
 ```bash
-make docker-dev-cu12-hopper REGISTRY=localhost DO_PUSH=0 DEV_IMAGE=relax:dspark-h800-cu129
-docker run --rm --gpus device=0 --shm-size=2g relax:dspark-h800-cu129 python /opt/relax/check_dspark_gpu.py
+make docker-dev-cu12-hopper REGISTRY=localhost DO_PUSH=0 DEV_IMAGE=relax:dev-h800-cu129
+docker build -f examples/specforge/docker/Dockerfile --build-arg RELAX_IMAGE=relax:dev-h800-cu129 -t relax:specforge-h800 .
+docker run --rm --gpus device=0 --shm-size=2g relax:specforge-h800 python /opt/relax/check_dspark_gpu.py
 ```
 
-Use the corresponding image on each target GPU. The image build also runs the upstream DSpark-V4 CPU model tests.
+The image installs patched SpecForge 0.2.0 and runs the upstream DSpark model tests and the example's offline CPU tests. Use this image on the Ray nodes and for the QS speculative training stage.
 
 ### Image Tags and Reuse
 

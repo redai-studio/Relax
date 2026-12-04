@@ -20,7 +20,7 @@ def main() -> None:
     parser.add_argument("--profile", choices=("cu12", "cu13"), default="cu13")
     args = parser.parse_args()
     expected = {"ray": "2.56.1", "numpy": "2.2.6", "nvidia-nccl-cu13": "2.30.7", "fla-core": "0.5.2"}
-    expected.update({"sglang": "0.5.21", "specforge": "0.2.0", "transformers": "5.16.0"})
+    expected.update({"sglang": "0.5.21", "transformers": "5.16.0"})
     if args.profile == "cu12":
         expected.pop("numpy")
         expected.pop("nvidia-nccl-cu13")

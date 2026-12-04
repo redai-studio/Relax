@@ -364,7 +364,12 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int | None, reference_publication: bool = False):
+def _launch_server_with_patches(
+    server_args: ServerArgs,
+    parent_pid: int | None,
+    reference_publication: bool = False,
+    scheduler_entrypoint: Callable | None = None,
+):
     """Launch the server with the capture hooks configured by its engine."""
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
@@ -378,6 +383,8 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int | None,
             return
 
     launch_kwargs = {}
+    if scheduler_entrypoint is not None and (reference_publication or Envs.RELAX_OPTIMIZE_ROUTING_REPLAY):
+        raise ValueError("custom scheduler conflicts with reference publication or routing replay")
     if reference_publication:
         from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer, run_reference_scheduler
 
@@ -385,6 +392,8 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int | None,
             "run_scheduler_process_func": run_reference_scheduler,
             "run_detokenizer_process_func": run_reference_detokenizer,
         }
+    elif scheduler_entrypoint is not None:
+        launch_kwargs["run_scheduler_process_func"] = scheduler_entrypoint
     elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
         launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
     if Envs.RELAX_MODEL_LOADING_TIMEOUT_S > 0:
@@ -425,7 +434,11 @@ def _resolve_external_model_arch(package_name):
 
 
 def _launch_server_in_session(
-    server_args: ServerArgs, session_ready: Any, owner_pid: int, reference_publication: bool = False
+    server_args: ServerArgs,
+    session_ready: Any,
+    owner_pid: int,
+    reference_publication: bool = False,
+    scheduler_entrypoint: Callable | None = None,
 ) -> None:
     """Isolate an owned server before it can create scheduler children."""
     os.setsid()
@@ -438,7 +451,7 @@ def _launch_server_in_session(
         os.killpg(os.getpid(), signal.SIGKILL)
 
     threading.Thread(target=watch_owner, daemon=True).start()
-    _launch_server_with_patches(server_args, None, reference_publication)
+    _launch_server_with_patches(server_args, None, reference_publication, scheduler_entrypoint)
 
 
 def stop_server_process(process: multiprocessing.Process, timeout: float = 30.0) -> None:
@@ -522,6 +535,7 @@ def launch_server_process(
     cancel_event: threading.Event | None = None,
     on_started: Callable[[multiprocessing.Process], None] | None = None,
     isolate_process_group: bool = False,
+    scheduler_entrypoint: Callable | None = None,
 ) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
@@ -544,9 +558,9 @@ def launch_server_process(
     session_ready = multiprocessing.RawValue("b", False) if isolate_process_group else None
     target = _launch_server_in_session if isolate_process_group else _launch_server_with_patches
     target_args = (
-        (server_args, session_ready, os.getpid(), reference_publication)
+        (server_args, session_ready, os.getpid(), reference_publication, scheduler_entrypoint)
         if isolate_process_group
-        else (server_args, os.getpid(), reference_publication)
+        else (server_args, os.getpid(), reference_publication, scheduler_entrypoint)
     )
     p = multiprocessing.Process(target=target, args=target_args)
     p._relax_session_ready = session_ready
@@ -660,6 +674,7 @@ class SGLangEngine(RayActor):
         startup_timeout: float | None = None,
         shutdown_timeout: float = 30.0,
         isolate_process_group: bool = False,
+        scheduler_entrypoint: Callable | None = None,
     ):
         self.args = args
         self.is_policy_engine = getattr(args, "_fsdp_turbo_policy_engine", True)
@@ -671,6 +686,7 @@ class SGLangEngine(RayActor):
         self.startup_timeout = startup_timeout
         self.shutdown_timeout = shutdown_timeout
         self.isolate_process_group = isolate_process_group
+        self.scheduler_entrypoint = scheduler_entrypoint
         self._startup_cancel = threading.Event()
         self._process_lock = threading.Lock()
         self.process = None
@@ -919,6 +935,7 @@ class SGLangEngine(RayActor):
             cancel_event=self._startup_cancel,
             on_started=self._set_server_process,
             isolate_process_group=self.isolate_process_group,
+            scheduler_entrypoint=self.scheduler_entrypoint,
         )
 
         bootstrap_port = self._router_bootstrap_port

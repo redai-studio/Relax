@@ -36,7 +36,6 @@ class ServiceState(StrEnum):
         PAUSED: Service is temporarily paused
         STOPPING: Service is in the process of stopping
         STOPPED: Service has been stopped
-        DEGRADED: Service failed but the job continues without it
         ERROR: Service encountered an error
     """
 
@@ -46,14 +45,6 @@ class ServiceState(StrEnum):
     PAUSED = "paused"
     STOPPING = "stopping"
     STOPPED = "stopped"
-    # DEGRADED is for roles whose failure must not fail the job — currently only
-    # the optional `draft` role. It is deliberately distinct from ERROR: a
-    # DEGRADED service reports `healthy=True` to the health system so the
-    # HealthChecker does not restart it (and, after three restarts, escalate to
-    # a global restart), while still surfacing the failure on /health and
-    # /metrics. Nothing in the repo branches exhaustively on ServiceState, so
-    # existing roles are unaffected.
-    DEGRADED = "degraded"
     ERROR = "error"
 
 

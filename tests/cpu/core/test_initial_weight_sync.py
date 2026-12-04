@@ -12,7 +12,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-from relax.core.optional_roles import is_draft_only
 from relax.engine.rewards.async_eval import EvalJudgeError
 from relax.engine.rollout.base_types import DatasetStateMismatchError
 from relax.utils.fault_events.recovery import GlobalStartup
@@ -128,7 +127,6 @@ class InitialWeightSyncTests(unittest.TestCase):
         namespace = {
             "asyncio": asyncio,
             "GlobalStartup": GlobalStartup,
-            "is_draft_only": is_draft_only,
             "GlobalRestartRequired": GlobalRestartRequired,
             "DatasetStateMismatchError": DatasetStateMismatchError,
             "EvalJudgeError": EvalJudgeError,

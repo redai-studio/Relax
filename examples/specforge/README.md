@@ -1,21 +1,53 @@
 # SpecForge 离线训练：DSpark 与 Qwen DFlash
 
 支持 DeepSeek-V4 DSpark，以及 Qwen3.5-4B、Qwen3.5-9B、Qwen3.5-35B-A3B DFlash 的
-离线流程。语料和特征在 `examples/specforge/` 构建，训练通过 Relax 的 `draft` 角色启动。
+离线流程。标准化语料由 `prepare_data` 构建。独立的 SpecForge Ray Job 支持从标准化对话、已渲染数据或已有训练特征开始。
 
-## 目录与入口
+## 从标准化对话启动一个 Ray Job
 
-| 任务             | 位置或命令                                                                                                 |
-| ---------------- | ---------------------------------------------------------------------------------------------------------- |
-| 转换原始语料     | `python -m examples.specforge.prepare_data`                                                                |
-| 重生成目标回复   | `python -m examples.specforge.regen`                                                                       |
-| 采集与预检       | `python -m examples.specforge.capture`，采集服务使用 `python -m examples.specforge.capture.server`         |
-| 训练、续训、导出 | `python -m relax.entrypoints.train`，提交脚本位于 `scripts/training/dspark/` 和 `scripts/training/dflash/` |
-| 工作流配置       | `configs/specforge/*.yaml`，架构 JSON 保存在 `examples/specforge/configs/`                                 |
+在现有 `specforge_workflow` YAML 中加入下面两个片段，保留模型、draft、训练等原有设置。
+`data.hidden_states_path` 指定共享文件系统上的特征输出目录。首次使用时应指定新目录。
+下面以单副本 Qwen DFlash 为例。
 
-训练使用已安装的 SpecForge Python 包。Relax 负责 GPU 放置、torchrun 的 rank 进程、停止与失败传播。
+```yaml
+data_preparation:
+  source: /shared/data/chat_prepared.jsonl
+  target_revision: model-snapshot-v1
+  regen:
+    server: {tp_size: 1}
+    sampling: {max_new_tokens: 512, temperature: 0.0}
+capture:
+  aux_layer_ids: [1, 8, 15, 22, 29]
+  tp_size: 1
+  batch_size: 2
+```
+
+也可以将这两个片段保存为同结构的 JSON，给现有训练脚本追加
+`--specforge-data-plan /shared/data/data-plan.json --hidden-states-path /shared/run/hidden_states`。
+`capture.context_length` 是完整输入的上限，设置为 `null` 时从渲染后的数据推导。
+示例 driver 按实际发布的特征长度设置 `data.max_length`。
+
+- 标准化对话含 `regen` 时，示例先生成回答，再用完整对话采集 hidden states，最后启动 draft 训练。
+- 已有带 `text/loss_spans/tokens` 的预格式化 JSONL 时，省略 `data_preparation.regen` 即可直接采集。
+- 已有特征目录时，省略 `data_preparation`，使用原有训练配置。
+- 中断后用相同的输入、模型版本和输出目录，并设置 `data_preparation.resume: true` 复用生成账本。匹配的完整特征也会复用。恢复训练进度仍使用 `training.resume_from`。
+
+两个数据阶段各自申请、释放 GPU。capture 每个副本使用单节点纯 TP，`capture.num_replicas` 控制副本数量。
+运行目录下的 `regen/regen_state/report.json` 记录生成结果，`features.json` 记录最终样本数与训练长度。
+每个 capture 分片在 Ray 日志中汇总 prefill 耗时、临时分块字节数、分块等待及读取耗时、最终特征写入耗时。prefill 耗时包含服务端写分块的时间。
+
+## 启动入口
+
+从仓库根目录提交一个 Ray Job。先在对应 recipe 中填写各节点可见的目标模型、特征和输出目录。
+
+```bash
+bash examples/specforge/submit.sh --config examples/specforge/configs/recipes/qwen3.5-9b-dflash-offline.yaml
+```
+
+`RAY_JOB_ADDRESS` 指向集群的 Ray Jobs HTTP 地址。`submit.sh` 提交 `python -m examples.specforge.train` 并配置停止宽限期。QS 的 `stage=speculative` 通过适配器将同一入口与生成的配置一起提交。driver 按配置执行数据阶段，通过 Ray 放置每个节点的 torchrun，rank 直接调用已安装的 SpecForge。模型 JSON 位于 `configs/draft_models/`，其中的链接保留老 checkpoint 记录的真实路径。
+
 训练进程日志位于 `control/logs/`，checkpoint 指针为 `<run-id>-latest`，导出位于 `artifacts/`。
-精确续训使用原 draft 配置的绝对路径及原始字节。
+跨版本精确续训时，给 `--draft-config` 传旧实验 `control/relax_input.yaml` 记录的 `draft.config_path`，保留该文件的原始字节。新任务会将 Ray 上传包内的模型 JSON 固定在共享 run 的 `configs/` 下。
 
 ## Qwen DFlash
 
@@ -34,7 +66,7 @@ SGLang **0.5.21**。4B 和 35B-A3B 的 Draft JSON 来自该版本的
 | `qwen3.5-35b-a3b` | `Qwen3.5-35B-A3B` | 8          | 1, 10, 19, 28, 37 | 248070     |
 
 每个模型都有 `configs/<DFLASH_MODEL>-dflash.json` 和对应的
-`configs/specforge/<DFLASH_MODEL>-dflash-offline.yaml`。采集层与 mask 从 JSON 读取；Qwen3.5
+`examples/specforge/configs/recipes/<DFLASH_MODEL>-dflash-offline.yaml`。采集层与 mask 从 JSON 读取；Qwen3.5
 的训练 embedding key 是 `model.language_model.embed_tokens.weight`，
 head 均为 `lm_head.weight`。配置会校验 target 文本
 hidden size、vocab、层数，以及采集层顺序。Draft 深度与采集层数量可以不同。
@@ -50,57 +82,11 @@ Target 元数据参照官方 [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B
 [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B/blob/main/config.json)、
 [Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/main/config.json) 配置。
 
-先按下文「语料与特征」运行 `prepare_data`。以 Qwen3.5-4B 为例，设置模型和数据根目录：
+从原始数据开始时，先运行下文的 `prepare_data`，再按本文开头的示例配置 `data_preparation`。
+每个 target 使用独立的特征目录。Qwen3.5-9B 的辅助特征为 `[1, L, 20480]`，
+最终 hidden state 为 `[1, L, 4096]`；单条 4096-token BF16 记录仅这两项约占 192 MiB。
 
-```bash
-export MODEL_DIR=<共享模型根目录>
-export DATA_DIR=<共享数据根目录>
-export SAVE_DIR=<持久化checkpoint根目录>
-export DFLASH_MODEL=qwen3.5-4b
-MODEL_NAME=Qwen3.5-4B
-DRAFT_CONFIG="examples/specforge/configs/${DFLASH_MODEL}-dflash.json"
-```
-
-使用 9B 时，将 `DFLASH_MODEL` 改为 `qwen3.5-9b`、`MODEL_NAME` 改为 `Qwen3.5-9B`，
-再设置 `DRAFT_CONFIG`。以下采集命令会使用独立的 9B 特征目录；训练时选择对应的
-`run-qwen3.5-9b-dflash-offline.sh`。9B 的辅助特征为 `[1, L, 20480]`，最终 hidden
-state 为 `[1, L, 4096]`；单条 4096-token BF16 记录仅这两项约占 192 MiB。
-
-CPU 渲染检查不加载模型权重；模板使用 target tokenizer 自带的 Jinja。
-`--template-kwargs` 可显式传递模型的 thinking 选项。
-
-```bash
-python -m examples.specforge.capture \
-  --target-model-path "${MODEL_DIR}/${MODEL_NAME}" \
-  --data-path "${DATA_DIR}/canonical.jsonl" --renderer hf-jinja \
-  --validate-only --num-samples 8
-```
-
-先在有 GPU 的节点启动专用采集服务，`TP_SIZE` 按可用 GPU 和模型内存设置；
-采集只支持 pure TP。服务与客户端必须看到同一个 inflight 目录：
-
-```bash
-python -m examples.specforge.capture.server \
-  --model-path "${MODEL_DIR}/${MODEL_NAME}" --draft-model-config "${DRAFT_CONFIG}" \
-  --capture-dir "${DATA_DIR}/${DFLASH_MODEL}/inflight" \
-  --tp-size "${TP_SIZE}" --max-length 4096 --prefill-tokens 4096 \
-  --max-running-requests 1 --host 127.0.0.1 --port 31000
-```
-
-在另一终端采集（以下 URL 对应客户端与服务同节点的情形）：
-
-```bash
-python -m examples.specforge.capture \
-  --target-model-path "${MODEL_DIR}/${MODEL_NAME}" --draft-model-config "${DRAFT_CONFIG}" \
-  --data-path "${DATA_DIR}/canonical.jsonl" --renderer hf-jinja \
-  --output-path "${DATA_DIR}/${DFLASH_MODEL}/data" \
-  --capture-dir "${DATA_DIR}/${DFLASH_MODEL}/inflight" \
-  --server-url http://127.0.0.1:31000 --batch-size 1 --max-length 4096
-```
-
-也支持客户端 `--in-process --tp-size ...`。DFlash 全 attention 保留完整 prompt、
-轮次间隔和原始位置，不使用 DSpark 的 sliding-window 压缩；长上下文会增加磁盘和训练
-显存成本。复用现有四 tensor 记录，DFlash 实际读取 `input_ids/loss_mask/hidden_states`，
+DFlash 全 attention 保留完整 prompt、轮次间隔和原始位置。复用现有四 tensor 记录，DFlash 实际读取 `input_ids/loss_mask/hidden_states`，
 暂时保留 `target_last_hidden_states` 以兼容公共采集代码。训练 `--max-length` 必须覆盖
 完整记录长度。不要将不同模型、采集层或语料的记录混入同一个特征目录。
 切换 target 模型时可以复用 canonical 对话语料，但必须重新 tokenize 并采集
@@ -112,11 +98,10 @@ target 特征，使用新的实验目录；不同 target 的 draft checkpoint �
 ```bash
 python -c 'import specforge.data.preprocessing; import specforge.modeling.auto'
 export RAY_JOB_ADDRESS=<Ray-Jobs-HTTP-地址>
-bash scripts/entrypoint/ray-job.sh scripts/training/dflash/run-qwen3.5-4b-dflash-offline.sh
+bash scripts/training/dflash/run-qwen3.5-4b-dflash-offline.sh
 ```
 
-各模型分别使用独立脚本，按 DSpark 脚本的 `CKPT_ARGS`、`MODEL_ARGS`、`DATA_ARGS`、
-`PERF_ARGS`、`TRAIN_ARGS`、`OPTIMIZER_ARGS`、`MISC_ARGS` 和 `DRAFT_ARGS` 分组编辑参数：
+各模型的便捷脚本复用同一提交器，训练参数集中在对应 YAML。
 
 | 模型            | 启动脚本                                                        |
 | --------------- | --------------------------------------------------------------- |
@@ -124,21 +109,8 @@ bash scripts/entrypoint/ray-job.sh scripts/training/dflash/run-qwen3.5-4b-dflash
 | Qwen3.5-9B      | `scripts/training/dflash/run-qwen3.5-9b-dflash-offline.sh`      |
 | Qwen3.5-35B-A3B | `scripts/training/dflash/run-qwen3.5-35b-a3b-dflash-offline.sh` |
 
-独立脚本直接指定模型，不读取 `DFLASH_MODEL`。原 `run-qwen-dflash-offline.sh` 保留为
-兼容入口，按 `DFLASH_MODEL` 转到对应脚本；未设置时选择 Qwen3.5-4B。
-
-这些脚本将 DFlash 配置交给 `relax.backends.specforge.build_dflash_config`。默认阻塞并跟随日志；
-设置 `RAY_NO_WAIT=1` 可异步提交。`MODEL_DIR`、`DATA_DIR`、`SAVE_DIR` 和 Draft JSON 必须对各训练节点可见。
-两种算法也支持下文的 Relax YAML 入口。
-`RAY_JOB_ADDRESS` 专用于 HTTP 提交；不要把 HTTP URL 写入 Ray Core 使用的 `RAY_ADDRESS`。
-
-`PROJECT_NAME` 默认 `Relax/specforge/dflash-offline`，`EXP_NAME` 默认
-`<模型>-dflash-<卡数>xgpu-offline`。Checkpoint 固定保存到 `${SAVE_DIR}/${EXP_NAME}`，
-每 100 optimizer steps 保存，最多保留 2 个；默认 1 epoch、batch 1、累积 4。
-ClearML task 名和脚本日志含本次时间，checkpoint 路径不含时间。
-具体训练输出另见 `<输出目录>/control/logs/`。
-脚本沿用 Relax 的监控参数，但 draft-only 模式不启动 metrics service，也不会自动把
-SpecForge loss/accuracy 接到 ClearML；训练诊断见 torchrun 训练日志。
+通用脚本 `run-qwen-dflash-offline.sh` 使用 `DFLASH_MODEL` 选择预设，默认 Qwen3.5-4B。
+`MODEL_DIR`、`DATA_DIR`、`SAVE_DIR` 指向共享路径。脚本读取 `$MODEL_DIR/<模型名>` 和 `$DATA_DIR/<预设>/data`，在 `$SAVE_DIR/$EXP_NAME` 保存 checkpoint。设置 `RAY_NO_WAIT=1` 可异步提交，训练日志在 `control/logs/`，QS 可通过配置的 JSONL 跟踪 loss 等指标。
 
 - **首次训练**：`draft.init=random`，跳过 DSpark 的 target-copy initializer；
   冻结 target embedding/head，训练 DFlash drafter。默认 `flex_attention`，可选 `sdpa/eager`，
@@ -159,29 +131,20 @@ SpecForge loss/accuracy 接到 ClearML；训练诊断见 torchrun 训练日志�
   `export --to sglang`。这只是 Draft artifact，不包含 target 权重或 rollout 接线。
   SGLang 实际加载和解码效果仍须 GPU 验收。
 
-CPU 回归覆盖各模型的真实 SpecForge 配置和算法解析、分块采集与完整上下文、配置冲突、
-4B 共享权重和 9B 独立权重加载、续训参数传递，以及小型 DFlash 的更新、optimizer 恢复后继续更新、
-真实 HF 导出和重载。
-它不替代完整模型采集、FSDP 多卡训练、断点续训或多节点 Ray 验证。
-
-```bash
-python -m pytest -q tests/cpu/examples/test_specforge_dflash.py
-```
-
 ## DeepSeek-V4 DSpark 运行入口
 
-Hopper（SM90）和 Blackwell（SM100/SM103）分别提供 CUDA 12.9 和 CUDA 13.0 的 `dev` 镜像构建目标，均包含训练所需的 SpecForge 补丁。构建命令和单卡验收步骤见 [Docker 构建指南](../../docker/README.md#dspark-training-images)。
+选择与训练节点匹配的 Relax 基础镜像，再构建带固定版 SpecForge 的示例镜像。[构建与 GPU 验证](../../docker/README.md#dspark-training-images)
 
-推荐通过 Relax 的独立 `draft` 角色提交：
+使用模型脚本提交 DSpark 训练。
 
 ```bash
 MODEL_DIR=/shared/models HIDDEN_STATES_PATH=/shared/features \
 EXP_DIR=/shared/experiments/dspark RESUME_FROM="" DRAFT_INIT=from_target \
-bash scripts/entrypoint/ray-job.sh scripts/training/dspark/run-deepseek-v4-dspark-offline.sh
+bash scripts/training/dspark/run-deepseek-v4-dspark-offline.sh
 ```
 
 示例从 `$MODEL_DIR/DeepSeek-V4-Flash-0731` 加载目标模型，从 `$HIDDEN_STATES_PATH/data` 读取特征。
-先按照实际数据与硬件修改启动脚本中分组的参数。`DRAFT_GPUS` 决定总 GPU 数，
+可在命令末尾覆盖 recipe 参数。`DRAFT_GPUS` 决定总 GPU 数，
 `DSPARK_GPUS_PER_NODE` 决定每个节点的进程数；默认均为 8。
 已有同名 latest 时自动续训，显式设置 `RESUME_FROM=""` 可开始新训练。
 `from_official` 从官方已训练 drafter 开始，适合基线验证；训练新模型请选择
@@ -192,33 +155,18 @@ bash scripts/entrypoint/ray-job.sh scripts/training/dspark/run-deepseek-v4-dspar
 
 ```bash
 DSPARK_CONFIG=<修改后的offline.yaml> \
-bash scripts/entrypoint/ray-job.sh scripts/training/dspark/run-deepseek-v4-dspark-offline.sh
+bash scripts/training/dspark/run-deepseek-v4-dspark-offline.sh
 ```
 
-模型、特征和输出目录必须由提交端、
-Ray driver 和各训练节点共同访问。Ray backend 在放置后从实际节点 0 分配
-rendezvous 地址与端口，无需填写集群 IP。资源放置使用 Relax 的 `PACK` 策略；
-backend 检查实际布局是否等于 `nnodes × nproc_per_node`，碎片化布局会明确报错。
-
-使用自定义 YAML 时，在已连接 Ray 的训练环境中从仓库根目录启动（示例为 1 节点、8 张 GPU）：
-
-```bash
-python -m relax.entrypoints.train \
-  --resource '{"draft": [1, 8]}' \
-  --draft-backend-factory-path relax.backends.specforge.offline_backend.create_backend \
-  --custom-config-path <已填写共享绝对路径的工作流.yaml>
-```
-
-资源总数应等于 YAML 中的 `nnodes × nproc_per_node`。一次提交覆盖所有节点，节点 0 完成初始化和最终导出。
-原先传给 `examples.specforge.train --config` 的 YAML 可直接作为 `--custom-config-path`。
+训练阶段按 `topology.nnodes × nproc_per_node` 申请 GPU，Ray 为每个节点放置一个独占所需 GPU 的 launcher。主节点负责 rendezvous 和初始化，所有节点完成训练后仅导出一次。
 
 ## 语料与特征
 
-`prepare_data/` 复用 Relax SFT 的行转换入口，将 Alpaca、ShareGPT、OpenAI-chat
+`prepare_data` 复用 Relax SFT 的行转换入口，将 Alpaca、ShareGPT、OpenAI-chat
 转换为 `CanonicalSample` 的 JSONL 表示（`messages`、`tools`、`metadata`，另保留样本 `id`）。
 字段以 `relax/engine/sft/dataset/sample.py` 为准，包含工具调用、关联 ID、reasoning 和
 逐消息 `learn`；元数据沿用 SFT 的 `source_dataset`、`row_index` 规则。
-准备阶段不加载模型 tokenizer；`capture/client.py` 使用模型 Jinja 或 DSv4 encoding 渲染。
+准备阶段不加载模型 tokenizer。重生成阶段使用目标模型对应的 Jinja 模板或 DSv4 编码器。
 
 ```bash
 python -m examples.specforge.prepare_data \
@@ -266,147 +214,20 @@ prepare 保留原始调用 ID、参数的字符串/对象形式、文本块列�
 重复执行会重新生成输出；转换失败时保留已有文件。
 不再提供 `--dataset`、预设下载器或按数据集名称分流，所有数据都经过同一个转换入口。
 
-`prepare_data` 是唯一的原始格式转换入口。capture 只接受它生成的规范数据（含样本 id、
-metadata 和逐消息显式 learn），不猜测 Alpaca/ShareGPT/OpenAI-chat 格式，不重复执行
-`normalize_row`。未准备的原始数据会提示先运行 prepare_data。
-qsflowadaptor 也调用该入口：prepare → CPU capture 渲染 → GPU capture --preformatted。
-CPU 和 GPU 分别渲染与采集；GPU 阶段读取已有文本，不再次渲染。
-
-先用 CPU 验证少量样本，无需 draft 配置或采集服务器：
-
-```bash
-python -m examples.specforge.capture \
-  --target-model-path <target模型目录> --data-path <规范化.jsonl> \
-  --renderer deepseek-v4-encoding --validate-only --num-samples 8 \
-  --rendered-output <审计语料.jsonl>
-```
-
-`deepseek-v4-encoding` 默认读取模型目录的 `encoding/encoding_dsv4.py`，可用
-`--encoding-path` 覆盖。默认 `--thinking-mode thinking`、`--reasoning-effort low`，
-保留历史 reasoning；`--drop-thinking` 仅允许删除不参与监督的历史 reasoning。
-内嵌 `<think>…</think>` 被适配为 `reasoning_content`；冲突或会丢弃待监督 reasoning 的
-设置报错。适配器逐字符对照 reference `encode_messages`，以完整对话的输出片段计算
-监督区间，排除角色头和前置 thinking scaffold，监督 reasoning 正文、关闭标签、答案、
-工具调用及 EOS。
-
-`--renderer hf-jinja`（默认）使用模型 tokenizer 的模板及 Relax SFT 补丁，不再使用
-SpecForge 的简化模板注册表。`--template-kwargs '{"preserve_thinking":true}'` 可传递
-模型模板选项。有 `{% generation %}` 的模板按源消息关联 `learn`，并校验追踪区间后
-文本不变；无法唯一关联源消息的生成块会报错。依赖文本标记识别监督位置的 Jinja
-模板会拒绝源数据中的字面控制 token，
-避免把 user 内容误标为 assistant；DSv4 此类数据可使用 encoding 后端。
-
-两个后端均先在 CPU 上流式渲染到临时 JSONL，再复用已有批量分词与采集流程。
-`--rendered-output` 可保留 `text/loss_spans/tokens/supervised_tokens` 供检查；
-`loss_spans` 是字符区间。无连续监督 token 的样本会计数并跳过，全部无效时报错。
-默认按实际渲染结果推导最大长度；显式 `--max-length` 小于样本长度时报错，不隐式截断。
-正常采集会在特征目录保存 `render_manifest.json`，记录后端、源码或模板哈希、选项和统计。
-
-```bash
-python -m examples.specforge.capture \
-  --target-model-path <target模型目录> --data-path <规范化.jsonl> \
-  --renderer deepseek-v4-encoding \
-  --output-path <特征目录> --draft-model-config <draft.json> \
-  --server-url <采集服务器URL> --batch-size 8
-```
-
-已有预格式化语料仍用 `--preformatted` 读取。`scripts/prepare_dsv4_corpus.py` 现在是
-OpenAI-chat 规范化别名；新输出使用普通 capture 输入模式。旧脚本的 tokenizer、长度和
-进程渲染参数会提示迁移，防止将新 messages 输出误当成旧的预格式化文本。
-
-先通过采集服务器入口的 `--help` 设置模型和资源并启动服务器。特征层必须与
-Draft JSON 的 `dflash_config.target_layer_ids` 一致。训练的 `data.max_length`
-需要覆盖实际特征记录的长度；它与采集请求的 context length 含义不同。
-
-## 在采集前重生成目标回复
-
-`python -m examples.specforge.regen` 接收 `prepare_data` 的 canonical JSONL，支持
-`--profile qwen-dflash` 与 `--profile deepseek-v4-dspark`。每个原本 `learn=true` 的
-assistant 独立使用原始历史生成当前轮，历史全部设为 `learn=false`。由薄 `RegenManager` 复用
-`MultiEngineManager` / `SGLangEngine` 自动启动目标，跳过 Router/DCS，并调用原生
-`/generate`；本地构造模型前缀，并验证完整生成与采集模板一致。
-
-```bash
-CUDA_VISIBLE_DEVICES=0 \
-python -m examples.specforge.regen \
-  --sglang-tp-size 1 \
-  --profile qwen-dflash \
-  --target-model-path "$TARGET_MODEL" --model-revision "$TARGET_REVISION" \
-  --data-path "$DATA_DIR/canonical.jsonl" --output-dir "$DATA_DIR/regen-train" \
-  --reasoning save \
-  --max-new-tokens 4096 --max-length 32768
-
-python -m examples.specforge.capture \
-  --target-model-path "$TARGET_MODEL" \
-  --data-path "$DATA_DIR/regen-train/canonical_regen.jsonl" --preformatted \
-  --output-path "$FEATURE_DIR" --draft-model-config "$DRAFT_CONFIG" \
-  --server-url "$CAPTURE_SERVER"
-```
-
-变量分别指向目标模型快照、不可变 checkpoint 版本、数据目录、特征目录、draft 配置和专用
-capture 服务。重生成不再接受 `--server-url` 或 `--served-model-path`。默认启动独立本地 Ray；
-连接已有集群使用 `--ray-address`。DSv4 将 profile 改为 `deepseek-v4-dspark`，按资源设置 TP、
-可见 GPU 和 MoE 后端；默认读取模型目录的 `encoding/encoding_dsv4.py`，reasoning effort 为 `high`。
-`--sglang-nnodes` 可指定单个目标引擎的节点数，必须能整除总 TP，多节点须连接已有 Ray 集群。
-
-续跑在原命令上加 `--resume`；需要重试请求错误时再加 `--retry-errors`。状态按源数据集、
-样本 ID、目标轮次及配置指纹保存，输入行重排不会重复生成成功样本；修改源内容或配置须新建
-输出目录。先在 prepare 阶段划分 train/eval，再分别重生成。
-服务故障会停止本次运行并回收资源，未完成事件可直接 `--resume`；已完成的续跑不会启动目标模型。
-
-主输出 `<输入名>_regen.jsonl` 保存精确生成区间的监督掩码，独立 CLI 和 adaptor 使用同一规则。
-省略 `--output-dir` 时，主输出和 `regen_state/` 都放在输入目录；显式设置时，两者都放在指定目录。
-上述命令的主输出为 `$DATA_DIR/regen-train/canonical_regen.jsonl`，状态位于
-`$DATA_DIR/regen-train/regen_state/`，其中 `dataset.jsonl` 保留 canonical 审计数据。
-旧根目录或 `state/` 账本通过 `--resume` 自动迁入 `regen_state/`，成功事件不重复生成。
-采集使用主输出 `*_regen.jsonl` 的 `--preformatted` 模式，以排除 prompt 内已填充的 thinking 前缀和 EOS 后的
-模板换行。截断、空回复、工具调用目标及新生成的工具调用单独记录；支持保留工具历史并生成
-工具结果后的文本回答。完整参数、结果文件和恢复说明见
-[中文指南](../../docs/zh/guide/specforge-regeneration.md) / [English guide](../../docs/en/guide/specforge-regeneration.md)。
+QS raw 任务先执行 `prepare_data`，再把规范 JSONL 交给同一个示例 driver。重生成后按字符区间 `loss_spans` 对齐监督 token，并校验 token 数、上下文长度和连续监督区间。详见[中文指南](../../docs/zh/guide/specforge-regeneration.md)和[英文指南](../../docs/en/guide/specforge-regeneration.md)。
 
 ## 模块与职责
 
-| 层             | 文件                                                       | 职责                                                                                |
-| -------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Relax 框架     | `relax/core/draft_backend.py`、`relax/components/draft.py` | 后端协议、factory 注入、服务状态与清理                                              |
-| 离线适配       | `relax/backends/specforge/offline_backend.py`              | 节点放置、阶段调度和清理                                                            |
-| 节点工作流     | `relax/backends/specforge/workflow.py`                     | 初始化、配置解析、训练和导出                                                        |
-| 训练进程       | `relax/backends/specforge/runner.py`、`worker.py`          | torchrun 启动和停止，每个 rank 调用 SpecForge 的 `build_application_run(...).run()` |
-| 配置及模型转换 | `relax/backends/specforge/`                                | 配置 factory、模型兼容检查、DSpark 权重初始化和打包                                 |
+| 示例文件                               | 职责                                                                                   |
+| -------------------------------------- | -------------------------------------------------------------------------------------- |
+| `train.py`、`config.py`、`workflow.py` | 解析配置、连接 Ray、选择阶段并管理运行目录锁及停止信号                                 |
+| `prepare_data.py`、`data/`             | 标准化语料、重生成回答、采集 hidden states，校验并原子发布训练特征                     |
+| `relax_adapter/`                       | 对接 Relax SFT 与 SGLang 引擎，管理各阶段的 Ray 放置和回收                             |
+| `training/`                            | 初始化 draft，生成各节点的训练配置，通过 torchrun 启动 SpecForge rank，导出 checkpoint |
+| `training/export/`                     | DeepSeek-V4 官方权重初始化、格式转换和 bundle                                          |
 
-`SpecForgeWorkflow.prepare()` 在各节点调用 SpecForge 的配置校验和算法解析。
-只有 prepare 成功才能训练；错误通过异常返回。`SpecForgeOfflineBackend` 汇总
-阶段、错误和失败节点，`Draft` 管理服务状态。backend 的 `stop()` 必须幂等，
-prepare 失败、训练失败、正常完成和外部停止都会进入清理。
-
-续训与 warm start 互斥：`training.resume_from` 恢复完整训练状态，
-`draft.checkpoint_path` 只提供初始权重。自定义 Draft 深度或 MoE 宽度需要
-`draft.init=random`、`export.format=hf`，并使用独立的 run/output 目录；
-`from_target` 和官方 bundle 要求与 Target 的对应结构兼容。
-
-HF 导出保留训练后的 Draft；`export.format=official_bundle` 还会将其转换到
-官方量化布局并组成服务模型目录。量化导出的精度与 SGLang 加载效果仍需单独验证。
-
-## 后续算法与 online 扩展
-
-通用扩展点保留在 Relax 核心：`DraftTrainerBackend` 协议定义
-`prepare/train_forever/stop/get_metrics`，`draft_backend_factory_path` 注入实现。
-执行方式由 `--resource` 决定：只有 `draft` 时等待有限任务完成并传播错误；与其他角色
-并存时在后台运行，失败时清理资源并记录 DEGRADED。`/metrics` 中的 `profile` 保留为
-由资源配置推导的 `standalone` / `auxiliary`。新算法可以提供独立的 schema、配置适配器和 backend
-factory，复用角色、资源、生命周期与指标接口，核心层不读取 DSpark 的工作流配置。
-
-内置 SpecForge backend 支持预采集离线特征。
-
-## 验证
-
-CPU 测试覆盖配置、阶段失败与清理、启动脚本和采集数据契约。涉及 SpecForge
-真实 Config/resolve_run 的测试需要实际训练版本；未安装时会显式跳过。
-完整训练、FSDP 多节点和 SGLang 加载需要 GPU 环境，CPU 测试不能替代这些验证。
-
-可选的真实 DSv4 CPU 回归测试（不加载模型权重）：
+在示例镜像中，从仓库根目录运行离线训练的 CPU 测试。
 
 ```bash
-SPECFORGE_TEST_MODEL_PATH=<DSv4模型目录> python -m pytest -q \
-  tests/cpu/examples/test_specforge_corpus.py tests/cpu/examples/test_specforge_encoding.py
+python -m pytest -q tests/cpu/examples/specforge
 ```

@@ -548,14 +548,6 @@ RUN . /etc/relax_build.env && \
     HADAMARD_SO="$(python -c 'import torch, fast_hadamard_transform_cuda as m; print(m.__file__)')" && \
     /usr/local/cuda/bin/cuobjdump --list-elf "$HADAMARD_SO" | grep -q "sm_${RELAX_EXPECT_SM}"
 
-ARG PATCH_VERSION=latest
-ARG SPECFORGE_COMMIT
-RUN --mount=type=bind,source=docker/scripts/install_specforge.sh,target=/tmp/install_specforge.sh \
-    --mount=type=bind,source=docker/scripts/check_dspark_gpu.py,target=/tmp/check_dspark_gpu.py \
-    --mount=type=bind,source=docker/patch/${PATCH_VERSION}/specforge.patch,target=/tmp/specforge.patch \
-    bash /tmp/install_specforge.sh /tmp/specforge.patch /opt/relax && \
-    install -m 644 /tmp/check_dspark_gpu.py /opt/relax/check_dspark_gpu.py
-
 # Restore the unified image runtime after all dependency resolution.
 # Its DeepEP binaries require NCCL 2.30.7; Torch metadata still pins 2.29.7.
 # pip check above validates every other dependency before this explicit override.

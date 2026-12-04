@@ -383,14 +383,8 @@ RUN python -c 'import importlib.metadata as m; print("\n".join("{}=={}".format(d
         "$CUDNN_SITE/cudnn/deepseek_sparse_attention/sparse_attention_backward/dsa_bwd_sm90.py" && \
     rm /tmp/cudnn-dsa-sm90-signature-cache.patch
 
-ARG SPECFORGE_COMMIT
 RUN --mount=type=bind,source=docker/scripts/ensure_sgl_kernel_sm103.py,target=/tmp/check_cubins.py \
-    --mount=type=bind,source=docker/scripts/install_specforge.sh,target=/tmp/install_specforge.sh \
-    --mount=type=bind,source=docker/scripts/check_dspark_gpu.py,target=/tmp/check_dspark_gpu.py \
-    --mount=type=bind,source=docker/patch/${PATCH_VERSION}/specforge.patch,target=/tmp/specforge.patch \
-    if [ "$GPU_ARCH" = blackwell ]; then python /tmp/check_cubins.py --check-cu129-blackwell; fi && \
-    bash /tmp/install_specforge.sh /tmp/specforge.patch /opt/relax && \
-    install -m 644 /tmp/check_dspark_gpu.py /opt/relax/check_dspark_gpu.py
+    if [ "$GPU_ARCH" = blackwell ]; then python /tmp/check_cubins.py --check-cu129-blackwell; fi
 
 # Match the Blackwell Muon wheel while keeping the CUDA 12 runtime stack pinned.
 RUN printf '%s\n' 'emerging-optimizers==0.3.0 --hash=sha256:e993682a8b93b6953b3056b0d4e2714e3a3182b0c85f456bcc78d76cd7b47429' | \

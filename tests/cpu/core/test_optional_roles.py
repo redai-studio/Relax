@@ -2,45 +2,9 @@
 
 """Optional role registration helpers."""
 
-import sys
 from argparse import Namespace
-from types import ModuleType
 
 import pytest
-
-from relax.core.optional_roles import is_draft_only, register_draft
-
-
-@pytest.mark.parametrize(
-    ("resource", "expected"),
-    [
-        (None, False),
-        ({}, False),
-        (["draft"], False),
-        ({"actor": [1, 8]}, False),
-        ({"draft": [1, 8]}, True),
-        ({"actor": [1, 8], "draft": [1, 8]}, False),
-    ],
-)
-def test_is_draft_only_uses_resource_keys(resource, expected):
-    assert is_draft_only(Namespace(resource=resource)) is expected
-
-
-def test_register_draft_skips_duplicate_registration():
-    algo = {"draft": object()}
-    config = Namespace(resource={"draft": [1, 8]}, draft_backend_factory_path="backend.create")
-    assert register_draft(config, algo) == []
-    assert list(algo) == ["draft"]
-
-
-def test_register_draft_adds_auxiliary_role(monkeypatch):
-    component = ModuleType("relax.components.draft")
-    component.Draft = object()
-    monkeypatch.setitem(sys.modules, component.__name__, component)
-    config = Namespace(resource={"actor": [1, 8], "draft": [1, 8]}, draft_backend_factory_path="backend.create")
-    algo = {}
-    assert register_draft(config, algo) == ["draft"]
-    assert algo == {"draft": component.Draft}
 
 
 def test_register_sft_rollout_adds_rollout_when_enabled():

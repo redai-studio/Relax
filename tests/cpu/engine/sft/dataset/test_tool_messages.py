@@ -42,7 +42,7 @@ def test_streaming_flattened_tool_calls_with_multimodal_messages():
         "images": ["image.jpg"],
     }
     original = json.dumps(row)
-    sample = streaming_module._build_canonical_sample_from_row(
+    sample = streaming_module.build_canonical_sample_from_row(
         row,
         row_index=0,
         prompt_key="messages",

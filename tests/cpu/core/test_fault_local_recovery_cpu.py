@@ -20,7 +20,6 @@ from unittest.mock import Mock
 import pytest
 
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
-from relax.core.optional_roles import is_draft_only
 from relax.utils.fault_events import recovery
 from relax.utils.fault_events.models import FaultContext, RecoveryEvidence, new_id
 from relax.utils.fault_events.recovery import GlobalStartup, expected_evidence, observe_recovery
@@ -59,7 +58,6 @@ def load_classes(path, names, namespace):
         "RecoveryEvidence": RecoveryEvidence,
         "expected_evidence": expected_evidence,
         "GlobalStartup": GlobalStartup,
-        "is_draft_only": is_draft_only,
         **namespace,
     }
     exec(compile(ast.fix_missing_locations(module), str(ROOT / path), "exec"), namespace)

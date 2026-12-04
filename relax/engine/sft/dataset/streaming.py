@@ -412,7 +412,7 @@ def _canonicalize_messages(raw_messages: list[dict], *, require_response: bool) 
     return messages
 
 
-def _build_canonical_sample_from_row(
+def build_canonical_sample_from_row(
     row: dict[str, Any],
     *,
     row_index: int,
@@ -428,6 +428,8 @@ def _build_canonical_sample_from_row(
     conversation_key_map: dict[str, str] | None = None,
     assistant_media_tags_as_text: bool = False,
 ) -> CanonicalSample:
+    """Convert one prompt/label or chat row using the SFT dataset's message
+    semantics."""
     prompt = row.get(prompt_key)
     if prompt is None:
         raise ValueError(f"SFT row missing prompt key {prompt_key!r}: available keys={list(row.keys())}")
@@ -884,7 +886,7 @@ class SFTStreamingDataset:
             row = self.reader[idx]
         if self.training_mode == "cpt" and self.cpt_template != "multimodal":
             return build_cpt_sample(row, prompt_key=self.prompt_key, source_name=self.source_name, row_index=idx)
-        return _build_canonical_sample_from_row(
+        return build_canonical_sample_from_row(
             row,
             row_index=idx,
             prompt_key=self.prompt_key,

@@ -5,6 +5,7 @@
 import multiprocessing
 import os
 import signal
+import sys
 import threading
 import time
 from pathlib import Path
@@ -14,6 +15,27 @@ from unittest.mock import Mock
 import pytest
 
 from relax.backends.sglang import sglang_engine as module
+
+
+def test_custom_scheduler_uses_the_loading_timeout_and_rejects_conflicting_hooks(monkeypatch):
+    scheduler = Mock(return_value="ready")
+    server = Mock()
+    monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints.http_server", SimpleNamespace(launch_server=server))
+    monkeypatch.setenv("RELAX_OPTIMIZE_ROUTING_REPLAY", "0")
+    monkeypatch.setenv("RELAX_MODEL_LOADING_TIMEOUT_S", "17")
+    module._launch_server_with_patches(SimpleNamespace(), None, scheduler_entrypoint=scheduler)
+    wrapped = server.call_args.kwargs["run_scheduler_process_func"]
+    from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+    monkeypatch.setattr(load_model_utils, "UNBALANCED_MODEL_LOADING_TIMEOUT_S", 1)
+    assert wrapped("request") == "ready"
+    scheduler.assert_called_once_with("request")
+    assert load_model_utils.UNBALANCED_MODEL_LOADING_TIMEOUT_S == 17
+    with pytest.raises(ValueError, match="conflicts"):
+        module._launch_server_with_patches(SimpleNamespace(), None, True, scheduler)
+    monkeypatch.setenv("RELAX_OPTIMIZE_ROUTING_REPLAY", "1")
+    with pytest.raises(ValueError, match="conflicts"):
+        module._launch_server_with_patches(SimpleNamespace(), None, scheduler_entrypoint=scheduler)
 
 
 @pytest.mark.parametrize("startup_timeout", [None, 900.0, 1200.0])
@@ -338,7 +360,7 @@ def test_concurrent_cleanup_is_idempotent_and_waits_for_process():
         process.join(timeout=2)
 
 
-def _fake_http_server(connection, parent_pid, reference_publication) -> None:
+def _fake_http_server(connection, parent_pid, reference_publication, scheduler_entrypoint=None) -> None:
     child = os.fork()
     if child == 0:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
