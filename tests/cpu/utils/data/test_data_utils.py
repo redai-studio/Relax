@@ -141,6 +141,59 @@ def tokenize_characters(text, **kwargs):
     return {"input_ids": list(range(len(text)))}
 
 
+def test_dataset_loads_preencoded_text_with_multimodal_processor(tmp_path):
+    row = {"prompt": "rendered native prompt", "label": "42", "metadata": {"prompt_token_ids": [21, 22, 23]}}
+    path = tmp_path / "native.jsonl"
+    path.write_text(json.dumps(row) + "\n")
+    dataset = Dataset(str(path), object(), object(), max_length=3, prompt_key="prompt", label_key="label")
+
+    assert len(dataset) == 1
+    sample = dataset[0]
+    assert sample.prompt == row["prompt"]
+    assert sample.label == "42"
+    assert sample.metadata == row["metadata"]
+    assert sample.multimodal_inputs is None
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"apply_chat_template": True},
+        {"system_prompt": "changed system"},
+        {"custom_prompt_func": lambda prompt, row: "changed prompt"},
+        {"multimodal_keys": {"image": "images"}},
+    ],
+)
+def test_process_raw_sample_rejects_preencoded_prompt_transforms(kwargs):
+    row = {"text": "native text", "images": ["image.png"], "metadata": {"prompt_token_ids": [21]}}
+    with pytest.raises(ValueError, match="preencoded prompts"):
+        data_utils.process_raw_sample(row, object(), object(), **kwargs)
+
+
+def test_filter_long_prompts_uses_preencoded_ids_and_accepts_nullable_metadata():
+    short_ids = Sample(prompt="a much longer text prompt", metadata={"prompt_token_ids": [21, 22, 23]})
+    long_ids = Sample(prompt="a", metadata={"prompt_token_ids": [21, 22, 23, 24]})
+    plain = Sample(prompt="yes", metadata={"prompt_token_ids": None})
+
+    def tokenizer(text, **kwargs):
+        if isinstance(text, list):
+            return {"input_ids": [tokenize_characters(prompt)["input_ids"] for prompt in text]}
+        return tokenize_characters(text)
+
+    assert data_utils.filter_long_prompts([short_ids, long_ids, plain], tokenizer, None, 3) == [short_ids, plain]
+
+
+@pytest.mark.parametrize(
+    "token_ids,media",
+    [([], None), ([-1], None), ([True], None), ([21], {"images": [object()]})],
+)
+def test_check_sample_length_rejects_invalid_preencoded_prompts(token_ids, media):
+    sample = Sample(prompt="text", metadata={"prompt_token_ids": token_ids}, multimodal_inputs=media)
+
+    with pytest.raises(ValueError, match="metadata.prompt_token_ids"):
+        data_utils.check_sample_length(sample, tokenize_characters, None, max_length=10)
+
+
 @pytest.mark.parametrize("max_length", [1, 20])
 def test_filter_long_prompts_preserves_input_order(complete_prompt_first, max_length):
     samples = [Sample(prompt=prompt) for prompt in ["a", "too long", "c"]]
