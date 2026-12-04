@@ -85,6 +85,7 @@ def _main_args(**overrides):
         use_health_check=False,
         fault_events_port=0,
         rollout_external=False,
+        dump_agentic_obs=None,
         megatron_to_hf_mode="raw",
     )
     vars(args).update(overrides)
