@@ -22,6 +22,8 @@ def _acquisition(monkeypatch, *, size=8, constant=False, invalid=()):
             "art": {"train_step_indices": [0, 2], "max_cache_bytes": 10**8, "max_replay_bytes": 10**8},
         },
         reward_component_weights={"ocr": 2.0, "lpips": -0.5},
+        reward_required_components=None,
+        reward_runtime="cpu",
         generative_advantage_std_mode="group",  # Must NOT normalize ART rewards.
         micro_batch_size=1,
         n_samples_per_prompt=size,
