@@ -32,7 +32,7 @@ def test_activation_offload_requires_opt_in_and_replaces_outer_replay(monkeypatc
     configure_provider(SimpleNamespace(loss_type="sft"), provider)
     # MCore rejects selective recomputation if full-replay chunk size survives.
     assert provider.recompute_granularity == "selective"
-    assert provider.recompute_modules == ["moe"]
+    assert provider.recompute_modules == ["moe", "gdn"]
     assert provider.recompute_num_layers is None
     assert provider.recompute_method is None
 

@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Experimental decoder activation offload using Transformer Engine 2.18.
+"""Experimental QSA-layer activation offload using Transformer Engine 2.18.
 
 The last two decoder layers stay resident to give TE a copy/compute overlap
-window. MTP and heads remain resident. MoE uses MCore's native checkpoint;
-there is no second transfer scheduler here. Only sequential PP=1 training is
-supported, with each microbatch's backward completed before the next forward.
+window. GDN layers, MTP and heads remain resident. GDN and MoE use MCore's
+native checkpoints; there is no second transfer scheduler here. Only sequential
+PP=1 training is supported, with each microbatch's backward completed before
+the next forward.
 """
 
 from functools import wraps
@@ -22,7 +23,7 @@ logger = get_logger(__name__)
 
 
 def configure_provider(args: Any, provider: Any) -> None:
-    """Select native MoE-only replay before modules derive recompute flags."""
+    """Select native GDN/MoE replay before modules derive recompute flags."""
     if not Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD:
         return
     if getattr(args, "loss_type", None) != "sft":
@@ -56,10 +57,10 @@ def configure_provider(args: Any, provider: Any) -> None:
     if getattr(provider, "linear_cp_mode", None) == "all_gather":
         raise ValueError("Qwen3.8 activation offload requires native GDN context parallelism")
     provider.recompute_granularity = "selective"
-    provider.recompute_modules = ["moe"]
+    provider.recompute_modules = ["moe", "gdn"]
     provider.recompute_method = None
     provider.recompute_num_layers = None
-    logger.info("Qwen3.8 activation offload: replacing outer recompute with selective MoE recompute")
+    logger.info("Qwen3.8 activation offload: selective GDN/MoE recompute with QSA-layer transfers")
 
 
 def _is_parameter_storage(tensor: torch.Tensor, layer: torch.nn.Module) -> bool:
@@ -79,7 +80,7 @@ def _is_parameter_storage(tensor: torch.Tensor, layer: torch.nn.Module) -> bool:
 class _DecoderOffload:
     """Adapt TE's saved tensor hooks without transferring FSDP weight views."""
 
-    def __init__(self, layers: list[torch.nn.Module]) -> None:
+    def __init__(self, layers: list[torch.nn.Module], offload_layers: set[int] | None = None) -> None:
         from transformer_engine.pytorch import cpu_offload
 
         if version("transformer-engine").split(".")[:2] != ["2", "18"] or cpu_offload.NVTE_CPU_OFFLOAD_V1:
@@ -94,6 +95,7 @@ class _DecoderOffload:
         # TE 2.18 exposes this on its context. Keep the version guard above:
         # this adapter relies on the synchronizer's push/pop implementation.
         self.synchronizer = self.context.offload_synchronizer
+        self.offload_layers = frozenset(range(len(layers)) if offload_layers is None else offload_layers)
         self.next_layer = 0
         self.pending_backward = False
         for index, layer in enumerate(layers):
@@ -107,7 +109,7 @@ class _DecoderOffload:
         native_forward = layer.forward
 
         def pack(tensor: torch.Tensor) -> Any:
-            if _is_parameter_storage(tensor, layer):
+            if index not in self.offload_layers or _is_parameter_storage(tensor, layer):
                 # Parameter storage remains under the distributed wrapper's
                 # ownership; the transfer engine must not copy these views.
                 return tensor
@@ -145,7 +147,9 @@ def install(chunks: list[torch.nn.Module]) -> None:
         return
     from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
     from megatron.core.models.hybrid.hybrid_block import HybridStack
+    from megatron.core.ssm.gated_delta_net import GatedDeltaNet
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
+    from megatron.core.transformer.experimental_attention_variant.qsa import QwenSparseSelfAttention
     from megatron.core.transformer.moe.moe_layer import MoELayer
     from megatron.core.transformer.transformer_block import TransformerBlock
 
@@ -161,9 +165,19 @@ def install(chunks: list[torch.nn.Module]) -> None:
     if len(stacks) != 1 or hasattr(stacks[0], "_relax_activation_offload"):
         raise ValueError("Qwen3.8 activation offload requires one unwrapped decoder stack")
     stack = stacks[0]
-    if stack.config.recompute_granularity != "selective" or stack.config.recompute_modules != ["moe"]:
+    if stack.config.recompute_granularity != "selective" or stack.config.recompute_modules != ["moe", "gdn"]:
         raise ValueError("Activation offload must configure the Bridge provider before model construction")
     layers = list(stack.layers)
+    offload_layers = {
+        index for index, layer in enumerate(layers) if isinstance(layer.self_attention, QwenSparseSelfAttention)
+    }
+    if not any(index < len(layers) - 2 for index in offload_layers):
+        raise ValueError("Activation offload requires a QSA layer before the two resident tail layers")
+    for index, layer in enumerate(layers):
+        if index not in offload_layers and not (
+            isinstance(layer.self_attention, GatedDeltaNet) and layer.self_attention.recompute_gdn
+        ):
+            raise ValueError("Activation offload requires native GDN recomputation in non-QSA layers")
     for layer in layers:
         moes = [module for module in layer.modules() if isinstance(module, MoELayer)]
         if not moes or any(not module.moe_layer_recompute for module in moes):
@@ -183,10 +197,10 @@ def install(chunks: list[torch.nn.Module]) -> None:
                 parameter.requires_grad for parameter in module.indexer.parameters()
             ):
                 raise ValueError("Activation offload requires frozen QSA indexer parameters")
-    stack._relax_activation_offload = _DecoderOffload(layers)
+    stack._relax_activation_offload = _DecoderOffload(layers, offload_layers)
     logger.info(
-        "Qwen3.8 activation offload enabled for %d/%d decoder layers; last two layers, MTP and heads stay resident. "
-        "TE retains small/noncontiguous saves; parameter storage stays under FSDP ownership.",
-        len(layers) - 2,
-        len(layers),
+        "Qwen3.8 activation offload enabled for %d/%d QSA layers; GDN layers, last two layers, MTP and heads "
+        "stay resident. TE retains small/noncontiguous saves; parameter storage stays under FSDP ownership.",
+        sum(index < len(layers) - 2 for index in offload_layers),
+        len(offload_layers),
     )

@@ -45,14 +45,15 @@ class _Layer(torch.nn.Module):
         return hidden, None
 
 
-def test_activation_offload_transfers_and_preserves_gradients_across_microbatches():
+@pytest.mark.parametrize("offload_layers", [None, {1, 3}])
+def test_activation_offload_transfers_and_preserves_gradients_across_microbatches(offload_layers):
     te = pytest.importorskip("transformer_engine.pytorch.cpu_offload")
     if version("transformer-engine").split(".")[:2] != ["2", "18"] or te.NVTE_CPU_OFFLOAD_V1:
         pytest.skip("Adapter requires the TE 2.18 v2 offload engine")
     torch.manual_seed(812)
     reference = torch.nn.ModuleList([_Layer() for _ in range(4)])
     actual = deepcopy(reference)
-    adapter = _DecoderOffload(list(actual))
+    adapter = _DecoderOffload(list(actual), offload_layers)
     for iteration, rows in enumerate((1024, 1280), start=1):
         x = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         y = x.detach().clone().requires_grad_()
@@ -62,9 +63,11 @@ def test_activation_offload_transfers_and_preserves_gradients_across_microbatche
         for layer in actual:
             result = layer(result)[0]
         assert adapter.synchronizer.get_offloaded_total_size_mb() > 0
-        # Two layers are offloaded; weight views must not become CPU saves.
-        for state in adapter.synchronizer.layer_states.values():
+        # Unselected/resident groups stay empty; weight views never become CPU saves.
+        for index, state in adapter.synchronizer.layer_states.items():
             assert all(tensor.shape != (512, 512) for tensor in state.cpu_tensor_group.tensor_list)
+            if offload_layers is not None and index not in offload_layers:
+                assert not state.cpu_tensor_group.tensor_list
         with pytest.raises(RuntimeError, match="completed backward"):
             actual[0](y)
         torch.testing.assert_close(result, expected)
