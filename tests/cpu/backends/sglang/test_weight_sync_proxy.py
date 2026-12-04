@@ -209,6 +209,9 @@ def test_receiver_prewarm_precedes_server_and_rolls_back_only_new_children(
         sglang_router_port=None,
         sglang_router_ip=None,
         rollout_num_gpus_per_engine=1,
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
         train_env_vars={"NCCL_CUMEM_ENABLE": "1"} if outcome == "register_failure" else {},
     )
     engine = module.SGLangEngine(args, rank=0)
