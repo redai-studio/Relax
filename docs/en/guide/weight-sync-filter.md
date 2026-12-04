@@ -26,10 +26,12 @@ For Megatron Qwen3.8 PLE tables, prefer the dedicated option:
 # Configure the training workers' environment, not only the submission shell.
 export QWEN38_PLE_CPU_OFFLOAD=1
 
-# Add to the existing training argument array.
---freeze-params-name-list '(^|\.)per_layer_embedding\.' \
+# Merge into the existing freeze list, preserving its rules; Qwen3.8 indexer shown here.
+--freeze-params-name-list 'self_attention\.indexer\.' '(^|\.)per_layer_embedding\.' \
 --qwen38-skip-frozen-ple-sync
 ```
+
+Do not append a second `--freeze-params-name-list`: repeated declarations replace earlier rules with the last list.
 
 `--qwen38-skip-frozen-ple-sync` does not freeze or offload weights. It inspects the actual model and creates a PLE omission rule only when it finds the target tables and those tables are on CPU with `requires_grad=False` across training ranks. This includes tables stored as persistent buffers. If eligibility fails, the automatic rule is not enabled; passing the option alone does not establish the required freeze and device state.
 
@@ -56,7 +58,8 @@ export RAY_DASHBOARD_ADDRESS='http://<ray-head-ip>:8265'
 
 export EXP_NAME=qwen38-8l-grpo-ple-skip
 export QWEN38_SKIP_FROZEN_PLE_SYNC=1
-bash scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
+unset RAY_NO_WAIT
+bash scripts/entrypoint/ray-job.sh scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
 ```
 
 `MODEL_DIR` points directly to the actual eight-layer HF checkpoint, including complete PLE tables. `DATA_DIR` must contain `dapo-math-17k/dapo-math-17k.jsonl`. The script configures PLE freezing, CPU offload, and worker environment propagation, and adds `--qwen38-skip-frozen-ple-sync` when the toggle is `1`.
@@ -68,10 +71,11 @@ The script defaults `QWEN38_SKIP_FROZEN_PLE_SYNC` to `1`, whereas the dedicated 
 ```bash
 export EXP_NAME=qwen38-8l-grpo-full-sync
 export QWEN38_SKIP_FROZEN_PLE_SYNC=0
-bash scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
+unset RAY_NO_WAIT
+bash scripts/entrypoint/ray-job.sh scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
 ```
 
-Use separate `EXP_NAME` values for independent comparisons to avoid loading another run's checkpoint. The script saves and resumes from `$SAVE_DIR/$EXP_NAME`. Ray submission blocks by default; set `RAY_NO_WAIT=1` explicitly for asynchronous submission.
+Use separate `EXP_NAME` values for independent comparisons to avoid loading another run's checkpoint. The script saves and resumes from `$SAVE_DIR/$EXP_NAME`. Unset `RAY_NO_WAIT` or set it to an empty value to block until the Ray Job finishes. Any nonempty value, including `0`, submits asynchronously.
 
 ## Rollout weight offload
 
