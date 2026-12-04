@@ -57,6 +57,7 @@ def test_single_pair_is_rejected_by_builtin_infonce():
         train_backend="megatron",
         sft_training_mode="sft",
         mtp_only_training=False,
+        qkv_format="thd",
     )
     with pytest.raises(ValueError, match="at least two pairs"):
         embedding.validate_embedding_args(args)

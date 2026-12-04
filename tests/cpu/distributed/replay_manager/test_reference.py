@@ -148,6 +148,7 @@ def test_debug_dump_uses_full_routes_and_rejects_explicit_references(monkeypatch
         colocate=True,
         use_rollout_routing_replay=True,
         load_debug_rollout_data="dump.pt",
+        fully_async=False,
         megatron_to_hf_mode="raw",
     )
     monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "0")
@@ -169,6 +170,7 @@ def test_reference_training_rejects_unwired_consumers_before_startup(monkeypatch
         use_rollout_routing_replay=True,
         use_rollout_indexer_replay=False,
         load_debug_rollout_data=None,
+        qkv_format="thd",
     )
     if mode in {"colocate", "hybrid", "fully_async"}:
         validate_reference_training(args)
@@ -191,6 +193,8 @@ def test_reference_r3_rejects_unsupported_router_layout(monkeypatch, field, reas
         fully_async=True,
         use_rollout_routing_replay=True,
         load_debug_rollout_data=None,
+        hybrid=False,
+        qkv_format="thd",
         megatron_to_hf_mode="raw",
     )
     setattr(args, field, True)
@@ -335,6 +339,7 @@ def native_write(published, monkeypatch):
         save_debug_rollout_data=None,
         train_backend="megatron",
         advantage_estimator="grpo",
+        custom_generate_function_path=None,
     )
     return args, sample, manager.register_producer({"moe"})
 
@@ -644,7 +649,7 @@ async def test_late_route_after_custom_failure_is_reclaimed(published, native_wr
     async def fail(args, row, params):
         candidate = copy(row)
         work = (
-            receive(SimpleNamespace(), candidate, params)
+            receive(SimpleNamespace(custom_generate_function_path=None), candidate, params)
             if late == "native-response"
             else run_custom(receive, candidate)
         )

@@ -91,6 +91,12 @@ def _main_args(**overrides):
         load_debug_rollout_data=None,
         n_samples_per_prompt=1,
         rollout_batch_size=None,
+        fully_async=False,
+        hybrid=False,
+        qkv_format="thd",
+        rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
+        custom_generate_function_path=None,
+        custom_convert_samples_to_train_data_path=None,
         dump_agentic_obs=None,
         megatron_to_hf_mode="raw",
     )

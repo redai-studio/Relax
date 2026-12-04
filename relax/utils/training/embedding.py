@@ -71,7 +71,7 @@ def validate_embedding_args(args: Namespace) -> None:
     enabled.extend(name for name in ("eval_size", "num_labels") if getattr(args, name, None) is not None)
     if enabled:
         raise ValueError(f"embedding does not support these options yet: {', '.join(enabled)}")
-    if getattr(args, "qkv_format", "thd") != "thd":
+    if args.qkv_format != "thd":
         raise ValueError("embedding requires --qkv-format thd")
     if args.sft_oversize_strategy != "keep":
         raise ValueError("embedding requires --sft-oversize-strategy keep; pairs cannot be truncated or dropped")

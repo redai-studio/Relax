@@ -540,7 +540,7 @@ def test_merge_idempotent_success_skip_and_legacy():
 
 
 def test_dropping_protected_group_progress_and_release_wake_cleanup():
-    from relax.agentic.pipeline.runtime import RuntimeDomain
+    from relax.agentic.pipeline.runtime import RuntimeDomain, RuntimeGroupStream, _SessionShardBinding
 
     async def scenario():
         runtime = object.__new__(RuntimeDomain)
@@ -548,9 +548,14 @@ def test_dropping_protected_group_progress_and_release_wake_cleanup():
         runtime._state_changed = asyncio.Event()
         runtime._resident_group_permits = asyncio.Semaphore(0)
         runtime._start_shard_observers = lambda: None
+        runtime._reserved_group_shards = {}
+        runtime._session_capacity = None
+        runtime._require_resource_release = False
+        runtime._group_cleanup_tasks = {}
+        runtime._pending_capacity_cleanup = {}
         observer = asyncio.create_task(asyncio.sleep(10))
-        shard = NS(group_streams={}, revision_changed=asyncio.Event(), observer_task=observer)
-        stream = NS(
+        shard = _SessionShardBinding("shard", None, observer_task=observer)
+        stream = RuntimeGroupStream(
             group_id="g",
             shard=shard,
             protected=True,
