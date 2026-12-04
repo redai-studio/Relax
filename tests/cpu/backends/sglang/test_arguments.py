@@ -158,3 +158,18 @@ def test_routing_replay_does_not_gate_unused_local_router(sglang_arguments_modul
     monkeypatch.setitem(sys.modules, "sglang_router", None)
     args = _args(**{"use_rollout_routing_replay": True, **overrides})
     sglang_arguments_module.validate_args(args)
+
+
+@pytest.mark.parametrize("agentic,lifecycle", [(False, False), (False, True), (True, False), (True, True)])
+def test_session_least_load_requires_owned_agentic_lifecycle(sglang_arguments_module, agentic, lifecycle):
+    args = _args(
+        router_decode_policy="session_least_load",
+        use_agentic_rollout=agentic,
+        agentic_session_lifecycle=lifecycle,
+    )
+    if agentic and lifecycle:
+        sglang_arguments_module.validate_args(args)
+        assert args.sglang_tp_size == 1
+    else:
+        with pytest.raises(ValueError, match="Session lifecycle"):
+            sglang_arguments_module.validate_args(args)

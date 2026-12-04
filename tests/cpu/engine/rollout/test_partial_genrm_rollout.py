@@ -50,6 +50,7 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         defer_reward_to_post_process=False,
         reward_max_concurrency=64,
         reward_num_workers=4,
+        custom_generate_function_path=None,
     )
     state = SimpleNamespace(abort_event=asyncio.Event(), custom_rm_path=None)
     state.partial_genrm = PartialGenRM.from_args(args, state)

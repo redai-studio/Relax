@@ -133,7 +133,7 @@ def validate_preference_args(args: Namespace) -> None:
         raise ValueError(f"preference objectives v1 require TP=CP=PP=1, got {invalid}")
     if getattr(args, "dynamic_context_parallel", False):
         raise ValueError("preference objectives v1 do not support dynamic context parallelism")
-    if getattr(args, "qkv_format", "thd") != "thd":
+    if args.qkv_format != "thd":
         raise ValueError("preference objectives v1 require --qkv-format thd")
     if args.fully_async or args.hybrid:
         raise ValueError("preference objectives v1 support synchronous offline training only")
