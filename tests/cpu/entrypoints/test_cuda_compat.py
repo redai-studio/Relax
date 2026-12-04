@@ -37,6 +37,11 @@ def test_driver_selection(tmp_path: Path, host: str, image: str, use_compat: boo
     expected_with_empty_entry = inherited_with_empty_entry if use_compat else "torch::nvshmem"
     assert select_library_path(inherited_with_empty_entry, cuda, version) == expected_with_empty_entry
 
+    expected_with_current_directory = f"{compat}:" if use_compat else "."
+    for inherited in (f"{compat}:", f";{compat}"):
+        assert select_library_path(inherited, cuda, version) == expected_with_current_directory
+    assert select_library_path(str(compat), cuda, version) == (str(compat) if use_compat else "")
+
 
 def test_missing_driver_metadata_preserves_existing_path(tmp_path: Path) -> None:
     compat = tmp_path / "compat"

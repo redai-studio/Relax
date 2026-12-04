@@ -34,6 +34,10 @@ def select_library_path(library_path: str, cuda_home: Path, driver_version: Path
         paths.insert(0, str(compat))
     if paths == entries:
         return library_path
+    # A single empty entry still means the current directory. glibc ignores an
+    # entirely empty LD_LIBRARY_PATH instead of searching that directory.
+    if paths == [""]:
+        return "."
     return os.pathsep.join(paths)
 
 
