@@ -1,14 +1,14 @@
 #!/bin/bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Qwen4 text RL compatibility smoke: 2x8 H800, frozen PLE, BF16 KV.
-# Uses a Qwen4-Exp compatibility view, not Miles' FP4 KV reproduction.
+# Qwen4 text RL smoke: native checkpoint, 2x8 H800, frozen PLE, BF16 KV.
+# Requires the native Qwen4 runtime patches; not Miles' FP4 KV reproduction.
 # See ../README.md for preparation, launch, and acceptance checks.
 set -eo pipefail
 set +x
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 RELAX_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
-: "${MODEL_DIR:?Set MODEL_DIR to the prepared checkpoint view}"
+: "${MODEL_DIR:?Set MODEL_DIR to the original Qwen4-35B-A3B HF checkpoint}"
 : "${DATA_DIR:?Set DATA_DIR to the prepared native-token dataset directory}"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent output root}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/rl/qwen4-dapo}"
@@ -141,6 +141,7 @@ SGLANG_ARGS=(
     --sglang-router-policy round_robin
     --sglang-mem-fraction-static 0.65
     --sglang-context-length 6144
+    --sglang-kv-cache-dtype bfloat16
     # Size KV from the memory budget instead of limiting 64 requests to 64K tokens.
     --sglang-moe-runner-backend triton
     # Qwen4 supports full decode graphs; prefill remains eager with colocate offload.

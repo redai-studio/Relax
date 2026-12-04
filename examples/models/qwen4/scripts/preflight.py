@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Check the BF16 compatibility recipe's model/data imports without allocating
-model weights."""
+"""Check the native BF16 recipe's model/data imports without allocating model
+weights."""
 
 import argparse
 import contextlib
@@ -21,6 +21,9 @@ def main() -> None:
     parser.add_argument("train_args", nargs=argparse.REMAINDER, help="Optional exact training argv after --")
     args = parser.parse_args()
 
+    from prepare_qwen4_smoke import inspect_checkpoint
+
+    checkpoint = inspect_checkpoint(args.model)
     from megatron.bridge import AutoBridge
     from transformers import AutoConfig, AutoTokenizer
 
@@ -46,12 +49,23 @@ def main() -> None:
             sys.argv = original_argv
 
     config = AutoConfig.from_pretrained(args.model, trust_remote_code=True)
-    if config.model_type != "qwen4_exp" or config.text_config.num_hidden_layers != 40:
-        raise ValueError("this BF16 compatibility recipe requires the prepared 40-layer Qwen4-Exp config view")
+    if config.model_type != "qwen4_moe" or config.text_config.num_hidden_layers != 40:
+        raise ValueError("this recipe requires the original 40-layer qwen4_moe checkpoint and native runtime patches")
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     processor = load_processor(str(args.model), trust_remote_code=True)
     bridge = AutoBridge.from_hf_pretrained(str(args.model), trust_remote_code=True)
     provider = bridge.to_megatron_provider(load_weights=False)
+    # Exercise the SGLang parser too, before reserving model or KV memory.
+    from sglang.srt.utils.hf_transformers.config import get_config
+
+    rollout_config = get_config(str(args.model), trust_remote_code=True)
+    if (
+        getattr(rollout_config, "source_model_type", None) != "qwen4_moe"
+        or rollout_config.model_type != "qwen4_exp"
+        or rollout_config.text_config.hidden_size != provider.hidden_size
+        or rollout_config.text_config.num_hidden_layers != provider.num_layers
+    ):
+        raise ValueError("SGLang native Qwen4 config dispatch does not match the training provider")
     # Inspect the actual registered provider, without building a CUDA model.
     for key, expected in {"num_layers": 40, "hidden_size": 2048, "num_attention_heads": 16}.items():
         if getattr(provider, key, None) != expected:
@@ -94,7 +108,7 @@ def main() -> None:
     print(
         json.dumps(
             {
-                "mode": "bf16_kv_compatibility_smoke_not_fp4_reproduction",
+                "mode": "native_qwen4_bf16_not_fp4_reproduction",
                 "relax_root": str(root),
                 "relax_sha": git.stdout.strip() if git.returncode == 0 else "archive: record source SHA separately",
                 "versions": versions,
@@ -104,6 +118,9 @@ def main() -> None:
                 "tokenizer": type(tokenizer).__name__,
                 "processor": type(processor).__name__,
                 "provider": type(provider).__name__,
+                "source_model_type": config.model_type,
+                "rollout_runtime_model_type": rollout_config.model_type,
+                "checkpoint_validation": checkpoint,
                 "training_mode": training_mode,
                 "data": str(args.data.resolve()),
                 "prompts": count,

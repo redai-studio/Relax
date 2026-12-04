@@ -2,7 +2,9 @@
 
 基于 GitHub `redai-studio/Relax` 的文本 RL recipe，先在 16 卡上验收，再做效果对照。参考 [Miles #5141](https://github.com/radixark/miles/pull/5141)，固定参考 head `f17b4cfec4f9a33e3dd4f8a362a8cefb71e815c9`。本目录不包含 SFT 或多模态效果验收。
 
-当前脚本是 **BF16 KV 兼容性验证候选**。它不等价于 Miles 默认的 FP4 KV 训练，不能把 smoke 成功报告为已经复现其 95 步效果。
+当前脚本直接加载官方 `qwen4_moe` checkpoint，训练与 rollout 均使用 **BF16 KV**。它不等价于 Miles 默认的 FP4 KV 训练，不能把 smoke 成功报告为已经复现其 95 步效果。原生接入沿用 [Relax #894](https://github.com/redai-studio/Relax/pull/894) 的模型注册和 tokenizer 适配思路，保留本实验的 BF16 数值路径。
+
+需要用本 PR 的依赖补丁构建训练镜像，或使用已包含这些补丁的镜像；只更新 Relax Python 代码不足以让旧镜像识别原生模型。Megatron 注册位于主补丁的 `common` 段，CUDA 12 / CUDA 13 均会应用；SGLang 适配位于固定的 `v0.5.21.patch`。无需修改源 checkpoint 的 `config.json`。
 
 ## 配置与对照
 
@@ -27,12 +29,11 @@ Rollout 当前配置开启 full decode CUDA Graph，捕获 batch 上限为 64；
 
 ## 准备
 
-三个根目录通过 `MODEL_DIR`、`DATA_DIR`、`SAVE_DIR` 指定。`MODEL_DIR` 指向新建的配置视图，`DATA_DIR` 指向处理后的 JSONL 目录，`SAVE_DIR` 使用持久化共享盘。下面命令从仓库根目录执行，输出目标必须尚不存在。
+三个根目录通过 `MODEL_DIR`、`DATA_DIR`、`SAVE_DIR` 指定。`MODEL_DIR` 直接指向官方原始模型目录，`DATA_DIR` 指向处理后的 JSONL 目录，`SAVE_DIR` 使用持久化共享盘。下面命令从仓库根目录执行；数据输出目标必须尚不存在。
 
 ```bash
 python3 examples/models/qwen4/scripts/prepare_qwen4_smoke.py \
-    --source /path/to/Qwen4-35B-A3B \
-    --output /path/to/qwen4-dapo/model-bf16-compat
+    --source /path/to/Qwen4-35B-A3B
 
 python3 examples/models/qwen4/scripts/prepare_dapo_smoke.py \
     --model /path/to/Qwen4-35B-A3B \
@@ -41,7 +42,7 @@ python3 examples/models/qwen4/scripts/prepare_dapo_smoke.py \
     --limit 0
 ```
 
-配置视图只替换 `qwen4_moe` 的注册名称；所有数值架构字段、tokenizer、processor 和 33 个权重分片保留，原始 checkpoint 不修改。不要把视图作为正式 `qwen4_moe` 支持发布。
+第一条命令只检查官方模型名称、架构尺寸、BF16 配置、PLE 分片键和文件完整性，并输出 hash。可选 `--output` 只创建原样软链接，连 `config.json` 也不改写；训练不需要这个目录。旧版改写为 `qwen4_exp` 的配置视图不再作为本 recipe 的输入。
 
 验证使用的 parquet 有 1,791,700 行。数据工具完整扫描，按原始 prompt 去重，排除同题不同标签的冲突，再筛选长度，直接保存原生 `apply_chat_template(tokenize=True, enable_thinking=True)` 的 ID。排除冲突数量会写入准备结果。显示文本不能经过 encode 后替代这些 ID。遇到不同的 Answer 包装格式会报错，避免误改题意。
 
@@ -51,16 +52,16 @@ python3 examples/models/qwen4/scripts/prepare_dapo_smoke.py \
 
 ## 启动与恢复
 
-在已有 Ray 集群的 head 提交。所有 GPU 节点必须访问同一个代码目录、模型视图和数据目录；提交前确认 16 张 GPU 可供此共卡任务使用。
+在已有 Ray 集群的 head 提交。所有 GPU 节点必须访问同一个代码目录、原始模型和数据目录；提交前确认 16 张 GPU 可供此共卡任务使用。
 
 ```bash
-export MODEL_DIR=/path/to/qwen4-dapo/model-bf16-compat
+export MODEL_DIR=/path/to/Qwen4-35B-A3B
 export DATA_DIR=/path/to/qwen4-dapo/data/boxed-clean
 export SAVE_DIR=/path/to/qwen4-dapo/output
 bash examples/models/qwen4/scripts/run-qwen4-dapo-smoke-16xh800.sh
 ```
 
-脚本建立 `ray-job.sh` 环境，用真实解析器校验完整训练参数，并检查 Config / Bridge / tokenizer / processor、R3 router，再通过实际 rollout 数据加载器读取处理后的数据，最后提交。默认阻塞跟随日志。`DRY_RUN=1 MEGATRON=<镜像中的路径>` 只打印训练命令，不能证明 GPU 可运行。
+脚本建立 `ray-job.sh` 环境，用真实解析器校验完整训练参数，并检查原生 HF Config / Bridge、SGLang config parser、tokenizer / processor、R3 router，再通过实际 rollout 数据加载器读取处理后的数据，最后提交。预检会在分配模型内存前拒绝缺少原生适配的旧镜像。默认阻塞跟随日志。`DRY_RUN=1 MEGATRON=<镜像中的路径>` 只打印训练命令，不能证明 GPU 可运行。
 
 默认 ClearML project 为 `Relax/rl/qwen4-dapo`，experiment 为 `qwen4-dapo-bf16kv-smoke-16h800-t2p2c1e8`；两者都可覆盖。日志和预检记录在 `${SAVE_DIR}/logs`。Checkpoint 使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，每 2 个 rollout 保存、保留 1 份。恢复保持 `SAVE_DIR` 和 `EXP_NAME` 不变；更换完整数据或精度模式时使用新的 `EXP_NAME`。`NUM_ROLLOUT=95` 是总目标步数，不能视为无条件追加 95 步。
 
@@ -93,9 +94,11 @@ Miles 正式 FP4 + R3 实验报告 reward 从约 0.48 升至 0.7–0.8（5 步�
 ## Relax 支持与剩余工作
 
 - 已补 `metadata.prompt_token_ids`：eager / streaming 长度检查和 SGLang 请求保留原生 ID，actor `Sample.tokens` 与 rollout 一致；普通文本路径保持原有行为。
-- 现有 Bridge 已能读官方尺寸及 PLE 分片键。原生 `qwen4_moe` 注册、相关模型类型分支和导出路径仍未完整接入；当前通过任务独立的配置视图做 BF16 smoke。
+- Megatron 注册 `qwen4_moe` / `qwen4_moe_text` / `qwen4_moe_vision` 配置，保留原生名称及嵌套尺寸；Bridge 复用既有文本 / VL 权重映射，支持官方 architecture 名称。SGLang 在内存中映射到现有 Qwen4-Exp 执行器，保留来源标记，不改源文件。
+- FLOPs 注册两个原生模型名称，复用按实际尺寸读取 GDN / QSA / MoE / HC / PLE 的公式。BF16 / FP8 导出与 FP8 导入精度保护均识别新名称；这不表示本 recipe 启用了 FP8，也不表示 FLOPs 估算可替代 profiler 或支持 LoRA 的所有冻结策略。
+- SGLang 的 Qwen4 tokenizer / processor 保留原生 token IDs，避免显示文本往返编码丢失信息。多模态 processor 路径的代码接入不等于多模态 RL 已完成实机验收。
 - Miles 的 FP4 KV 要同时接入训练侧 STE 往返量化与 rollout 侧对应实现，并验证 qk-norm / RoPE 后的位置、scale、rounding、重算和梯度。只开启单侧或只改 `kv_cache_dtype` 都不等价。当前镜像没有被证明具备这套联合实现。
 - 冻结 PLE 不等于免同步。现有共卡 Bridge 会在 PP ranks 上临时物化约 19.1 GiB 的 TP 本地表，再逐分片导出；先测发布峰值。跳过后续冻结表同步需要额外覆盖首次导入、engine 重建和恢复，不能全局过滤所有 `requires_grad=False` 参数。
-- CPU / streamed PLE、MM replay 和多模态 OpenR1MM 不在本次文本 smoke 的通过范围。现有 MM replay 的 Qwen4-Exp 校验还固定 H2560，不能直接套到 H2048。
+- CPU / streamed PLE、FSDP、MM replay 和多模态 OpenR1MM 不在本次文本 recipe 的实机验收范围。现有 MM replay 的 Qwen4-Exp 校验还固定 H2560，不能直接套到 H2048。新模型名没有据此放开该校验。
 
-本轮没有修改 Controller、Service、Launcher、参数解析或镜像依赖。
+本轮修改现有 Megatron / SGLang 依赖补丁，不升级依赖版本，不修改 Controller、Service、Launcher 或参数解析。此前 3 步结果属于兼容配置路径；本 PR 原生接入后的 16 卡训练、数值和权重同步仍需用新镜像重新验收。

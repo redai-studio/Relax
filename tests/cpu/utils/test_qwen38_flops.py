@@ -122,6 +122,17 @@ def test_flops_counter_qwen38_frozen_vision_forward_cost(qwen38_config):
     assert with_image - baseline == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("text_only", [False, True])
+def test_flops_counter_native_qwen4_uses_sparse_hybrid_formula(qwen38_config, text_only):
+    qwen38_config.model_type = "qwen4_moe"
+    qwen38_config.text_config.model_type = "qwen4_moe_text"
+    config = qwen38_config.text_config if text_only else qwen38_config
+    result, _ = FlopsCounter(config).estimate([512, 1024, 4096], 2.0, **_QWEN38_POLICY)
+    # Same audited dimensions as the existing oracle; only the published model
+    # names differ. A dense fallback drops the GDN/QSA/PLE/HC accounting.
+    assert result == pytest.approx(233.897266774016 / 2)
+
+
 @pytest.mark.parametrize("policy", [{"lora_rank": 8}, {"only_train_params_name_list": ["output_layer"]}])
 def test_qwen38_flops_rejects_unvalidated_trainable_subset(qwen38_config, policy):
     result, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, **{**_QWEN38_POLICY, **policy})

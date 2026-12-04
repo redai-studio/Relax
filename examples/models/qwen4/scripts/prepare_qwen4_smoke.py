@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Prepare a private checkpoint view for a BF16 Qwen4 compatibility smoke."""
+"""Validate a native BF16 Qwen4 checkpoint without rewriting its config."""
 
 import argparse
 import hashlib
@@ -26,13 +26,8 @@ _EXPECTED_TEXT_SHAPE = {
 }
 
 
-def prepare(source: Path, output: Path) -> dict[str, Any]:
+def inspect_checkpoint(source: Path) -> dict[str, Any]:
     source = source.resolve(strict=True)
-    if output.is_symlink():
-        raise ValueError("checkpoint view cannot be a symlink")
-    output = output.resolve()
-    if source == output or source in output.parents:
-        raise ValueError("checkpoint view must be outside the shared source directory")
 
     config_bytes = (source / "config.json").read_bytes()
     config = json.loads(config_bytes)
@@ -73,24 +68,10 @@ def prepare(source: Path, output: Path) -> dict[str, Any]:
     tokenizer_bytes = (source / "tokenizer_config.json").read_bytes()
     processor_bytes = (source / "processor_config.json").read_bytes()
 
-    # The stock image registers Qwen4-Exp names. Preserve the official numeric
-    # configuration, tokenizer, processor, and all checkpoint weights.
-    config["model_type"] = "qwen4_exp"
-    config["architectures"] = ["Qwen4ExpForConditionalGeneration"]
-    text_config["model_type"] = "qwen4_exp_text"
-    vision_config["model_type"] = "qwen4_exp"
-    view_config = (json.dumps(config, indent=2) + "\n").encode()
-
-    output.mkdir(parents=True, exist_ok=False)
-    for entry in entries:
-        (output / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
-    (output / "config.json").write_bytes(view_config)
     return {
-        "mode": "qwen4_exp_alias_bf16_compatibility_smoke",
+        "mode": "native_qwen4_bf16",
         "source": str(source),
-        "checkpoint_view": str(output),
         "source_config_sha256": hashlib.sha256(config_bytes).hexdigest(),
-        "view_config_sha256": hashlib.sha256(view_config).hexdigest(),
         "source_weight_index_sha256": hashlib.sha256(index_bytes).hexdigest(),
         "source_tokenizer_config_sha256": hashlib.sha256(tokenizer_bytes).hexdigest(),
         "source_processor_config_sha256": hashlib.sha256(processor_bytes).hexdigest(),
@@ -99,13 +80,31 @@ def prepare(source: Path, output: Path) -> dict[str, Any]:
     }
 
 
+def prepare(source: Path, output: Path) -> dict[str, Any]:
+    """Optionally create an unchanged symlink view; direct loading needs
+    none."""
+    report = inspect_checkpoint(source)
+    source = source.resolve(strict=True)
+    if output.is_symlink():
+        raise ValueError("checkpoint view cannot be a symlink")
+    output = output.resolve()
+    if source == output or source in output.parents:
+        raise ValueError("checkpoint view must be outside the shared source directory")
+    output.mkdir(parents=True, exist_ok=False)
+    for entry in sorted(source.iterdir()):
+        if not entry.name.startswith("."):
+            (output / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+    return {**report, "checkpoint_view": str(output)}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path, help="Unmodified shared HF checkpoint directory")
-    parser.add_argument("--output", required=True, type=Path, help="New private checkpoint view directory")
+    parser.add_argument("--output", type=Path, help="Optional new symlink view; config is never rewritten")
     args = parser.parse_args()
     try:
-        print(json.dumps(prepare(args.source, args.output), sort_keys=True))
+        report = inspect_checkpoint(args.source) if args.output is None else prepare(args.source, args.output)
+        print(json.dumps(report, sort_keys=True))
     except (OSError, ValueError, KeyError) as exc:
         parser.exit(1, f"Qwen4 smoke checkpoint preparation failed: {exc}\n")
 
