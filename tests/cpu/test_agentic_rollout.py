@@ -113,6 +113,7 @@ def _runtime_args(**overrides):
         "colocate": True,
         "global_batch_size": 2,
         "num_iters_per_train_update": 1,
+        "train_backend": "megatron",
     }
     base.update(overrides)
     if base["over_sampling_batch_size"] is None:

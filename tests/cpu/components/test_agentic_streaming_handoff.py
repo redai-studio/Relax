@@ -39,6 +39,7 @@ def _args(**overrides):
         true_on_policy_mode=True,
         kl_coef=0,
         use_kl_loss=False,
+        train_backend="megatron",
     )
     values.update(overrides)
     return Namespace(**values)
