@@ -1252,6 +1252,7 @@ def post_process_rollout_data(args, rollout_data):
             getattr(args, "is_vl_model", False)
             or "multimodal_train_inputs" in rollout_data
             or getattr(args, "uses_unsplit_forward", False),
+            args=args,
         )
         if uses_megatron_cp
         else None

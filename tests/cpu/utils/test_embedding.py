@@ -55,6 +55,7 @@ def test_single_pair_is_rejected_by_builtin_infonce():
         use_gloo_process_groups=True,
         n_samples_per_prompt=1,
         train_backend="megatron",
+        sft_training_mode="sft",
         mtp_only_training=False,
     )
     with pytest.raises(ValueError, match="at least two pairs"):

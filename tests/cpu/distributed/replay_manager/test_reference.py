@@ -325,6 +325,7 @@ def native_write(published, monkeypatch):
         megatron_to_hf_mode="raw",
         use_rollout_indexer_replay=False,
         custom_reward_post_process_path=None,
+        agentic_custom_advantage_path=None,
         reward_key=None,
         rewards_normalization=False,
         use_rollout_routing_replay=True,

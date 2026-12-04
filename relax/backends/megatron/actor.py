@@ -1259,7 +1259,10 @@ class MegatronTrainRayActor(TrainRayActor):
                 padded_total_lengths = maybe_padded_total_lengths(
                     [t.shape[0] for t in tokens],
                     self.args.qkv_format,
-                    getattr(self.args, "is_vl_model", False),
+                    getattr(self.args, "is_vl_model", False)
+                    or "multimodal_train_inputs" in rollout_data
+                    or getattr(self.args, "uses_unsplit_forward", False),
+                    args=self.args,
                 )
                 if padded_total_lengths is not None:
                     per_sample_topk = [
@@ -3905,6 +3908,7 @@ class MegatronTrainRayActor(TrainRayActor):
             getattr(self.args, "is_vl_model", False)
             or "multimodal_train_inputs" in rollout_data
             or getattr(self.args, "uses_unsplit_forward", False),
+            args=self.args,
         )
         if padded_total_lengths is None:
             padded_total_lengths = [None] * len(total_lengths)

@@ -40,6 +40,7 @@ from relax.engine.sft.dataset.qwen_chat_template_patch import (
 from relax.engine.sft.dataset.raw_text import _render_raw_text_concat, raw_text_concat_enabled
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 from relax.utils.data.kimi_k3 import encode_kimi_k3_sft, is_kimi_k3_tokenizer, make_kimi_k3_sft_request
+from relax.utils.data.qwen4 import encode_qwen4_sft, qwen4_chat_encoder
 from relax.utils.logging_utils import get_logger
 
 
@@ -123,6 +124,45 @@ def _to_chat_messages(
             d["name"] = m.name
         out.append(d)
     return out
+
+
+def qwen4_chat_messages(sample: CanonicalSample, *, mask_reasoning: bool = False) -> list[dict]:
+    """Adapt canonical response roles and legacy leading thinking blocks."""
+    messages = _to_chat_messages(sample)
+    for message in messages:
+        if message["role"] == "function_call":
+            message["role"] = "assistant"
+        if message["role"] != "assistant" or message.get("reasoning_content"):
+            continue
+        content = message["content"]
+        if isinstance(content, str):
+            prefix = content
+        elif isinstance(content, list):
+            # The leading block may span adjacent text parts before the first image.
+            leading = []
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "text":
+                    break
+                leading.append(part.get("text", ""))
+            prefix = "".join(leading)
+        else:
+            continue
+        reasoning, answer = split_embedded_thinking(prefix.lstrip())
+        if reasoning is None:
+            continue
+        if mask_reasoning and _THINK_CLOSE_TAG in answer:
+            raise ValueError("Ambiguous Qwen4 thinking block; provide separate reasoning_content and content fields")
+        if isinstance(content, str):
+            message.update(reasoning_content=reasoning, content=answer)
+            continue
+        remaining = len(prefix) - len(answer)
+        for i, text in enumerate(leading):
+            if remaining <= len(text):
+                tail = [{**content[i], "text": text[remaining:]}, *content[i + 1 :]]
+                message.update(reasoning_content=reasoning, content=tail)
+                break
+            remaining -= len(text)
+    return messages
 
 
 def _last_round_learn_indices(sample: CanonicalSample) -> set[int]:
@@ -1156,6 +1196,26 @@ def render_with_loss_mask(
         if mask_reasoning:
             raise ValueError("Reasoning masking is unsupported with raw-text concatenation")
         return _render_raw_text_concat(sample, tokenizer=tokenizer)
+    if qwen4_chat_encoder(tokenizer) is not None:
+        kwargs = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
+        if kwargs.pop("add_generation_prompt", False):
+            raise ValueError("Qwen4 SFT expects complete messages, without a generation prompt")
+        last_round = _last_round_learn_indices(sample) if last_turn_only else None
+        learn = [
+            msg.learn and (last_round is None or i in last_round)
+            for i, msg in enumerate(sample.messages)
+            if msg.role in _ASSISTANT_MASKED_ROLES
+        ]
+        ids, mask = encode_qwen4_sft(
+            tokenizer,
+            qwen4_chat_messages(sample, mask_reasoning=mask_reasoning),
+            sample.tools,
+            learn,
+            kwargs,
+            mask_reasoning=mask_reasoning,
+            ignore_empty_think=ignore_empty_think,
+        )
+        return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long)
     if is_kimi_k3_tokenizer(tokenizer):
         if mask_reasoning:
             raise ValueError("Reasoning masking is not implemented for the Kimi K3 encoder")

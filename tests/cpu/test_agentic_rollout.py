@@ -417,6 +417,7 @@ def _transfer_args(**overrides: Any) -> Namespace:
         "global_batch_size": 16,
         "num_iters_per_train_update": 4,
         "n_samples_per_prompt": 2,
+        "agentic_custom_advantage_path": None,
     }
     args.update(overrides)
     return Namespace(**args)
@@ -3136,6 +3137,7 @@ async def test_agentic_reference_r3_resumes_and_transfers_original_routes(monkey
                 use_rollout_indexer_replay=False,
                 custom_convert_samples_to_train_data_path=None,
                 custom_reward_post_process_path=None,
+                agentic_custom_advantage_path=None,
                 reward_key=None,
                 rewards_normalization=False,
                 multimodal_keys=None,

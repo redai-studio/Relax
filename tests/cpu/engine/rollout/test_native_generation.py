@@ -136,6 +136,7 @@ def test_convert_samples_to_train_data_numeric_row_only():
     args = SimpleNamespace(
         debug_train_only=True,
         custom_reward_post_process_path=None,
+        agentic_custom_advantage_path=None,
         reward_key=None,
         advantage_estimator="grpo",
         rewards_normalization=False,
@@ -175,6 +176,7 @@ def test_convert_samples_to_train_data_uses_normalized_advantages():
     args = SimpleNamespace(
         debug_train_only=True,
         custom_reward_post_process_path=None,
+        agentic_custom_advantage_path=None,
         reward_key=None,
         advantage_estimator="grpo",
         rewards_normalization=True,
