@@ -4,31 +4,17 @@
 quantized."""
 
 import json
-import struct
 from pathlib import Path
-from typing import Any
 
 from relax.utils.model_assets import load_model_assets
 
 
 assets = load_model_assets("deepseekv41")
-_V41_MODEL_TYPES = {"deepseek_v41", "deepseek_v41_text"}
 _BF16_REQUIRED = (
     "DeepSeek V4.1 requires a BF16 train/rollout checkpoint: dequantize trainable FP8/FP4 weights, "
     "remove quantization_config and obsolete weight scales, and retain frozen Engram embed weights/scales. "
     "Online synchronization into the original quantized checkpoint is not supported."
 )
-
-
-def _read_header(path: Path) -> dict[str, Any]:
-    with path.open("rb") as source:
-        prefix = source.read(8)
-        if len(prefix) != 8:
-            raise ValueError(f"Invalid safetensors header in {path}.")
-        size = struct.unpack("<Q", prefix)[0]
-        if size > path.stat().st_size - 8:
-            raise ValueError(f"Truncated safetensors header in {path}.")
-        return json.loads(source.read(size))
 
 
 def validate_bf16_checkpoint(checkpoint: str | None, *, require_v41: bool = False) -> bool:
@@ -50,7 +36,7 @@ def validate_bf16_checkpoint(checkpoint: str | None, *, require_v41: bool = Fals
     with config_path.open() as source:
         config = json.load(source)
     text = config.get("text_config") or config
-    if config.get("model_type") not in _V41_MODEL_TYPES and text.get("model_type") not in _V41_MODEL_TYPES:
+    if config.get("model_type") not in assets.MODEL_TYPES and text.get("model_type") not in assets.MODEL_TYPES:
         if require_v41:
             raise ValueError("DeepSeek V4.1 rollout must use a DeepSeek V4.1 BF16 checkpoint directory.")
         return False
@@ -107,7 +93,7 @@ def validate_bf16_checkpoint(checkpoint: str | None, *, require_v41: bool = Fals
     if not by_shard:
         raise ValueError("DeepSeek V4.1 checkpoint index contains no text model weights.")
     for shard, names in by_shard.items():
-        header = _read_header(root / shard)
+        header, _ = assets.read_safetensors_header(root / shard)
         for name in names:
             if name not in header:
                 raise ValueError(f"DeepSeek V4.1 tensor {name!r} is missing from indexed shard {shard!r}.")

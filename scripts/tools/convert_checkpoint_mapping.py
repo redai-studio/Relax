@@ -15,7 +15,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from relax.utils.model_assets import get_model_assets, iter_model_assets, load_model_assets
+from relax.utils.model_assets import checkpoint_base_requirements, get_model_assets, load_model_assets
 
 
 @dataclass(frozen=True)
@@ -79,12 +79,9 @@ def get_checkpoint_exporter(config: dict[str, Any], checkpoint: Path | None = No
     """Resolve the model's exporter, honoring any base requirement recorded in the DCP."""
     selected = get_model_assets(config.get("model_type"))
     if checkpoint is not None:
-        for assets in iter_model_assets():
-            if assets is selected:
-                continue
-            for marker, requirement in getattr(assets, "CHECKPOINT_BASE_REQUIREMENTS", {}).items():
-                if (checkpoint / marker).is_file():
-                    raise ValueError(f"This DCP requires {requirement}.")
+        for marker, requirement in checkpoint_base_requirements(exclude=selected).items():
+            if (checkpoint / marker).is_file():
+                raise ValueError(f"This DCP requires {requirement}.")
     exporter = getattr(selected, "CHECKPOINT_EXPORTER", None)
     return load_model_assets(*exporter) if exporter else None
 

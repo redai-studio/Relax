@@ -17,18 +17,8 @@ fi
 HF_CKPT="${HF_CKPT:-${MODEL_DIR}/DeepSeek-V4.1-Flash-1017-bf16-vision}"
 PROMPT_DATA="${PROMPT_DATA:-${DATA_DIR}/train.jsonl}"
 VAL_DATA="${VAL_DATA-$(dirname -- "${PROMPT_DATA}")/val.jsonl}"
-python3 - "${HF_CKPT}/config.json" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1]) as config:
-    model = json.load(config)
-if model.get("model_type") != "deepseek_v41" or not model.get("vision_config") or model.get("quantization_config"):
-    raise SystemExit("Expected a composite DeepSeek V4.1 BF16 checkpoint with its original vision tower")
-if model.get("text_config", {}).get("num_hidden_layers") != 40:
-    raise SystemExit("The 128-H800 SFT recipe requires 40 decoder layers")
-PY
 source "${RELAX_ROOT}/scripts/models/deepseek-v4.1-flash.sh"
+validate_deepseek_v41_1017_base "${HF_CKPT}"
 EXP_NAME="${EXP_NAME:-deepseek-v4.1-flash-1017-vision-sft-128xh800}"
 EVAL_ARGS=()
 if [[ -f "${VAL_DATA}" ]]; then

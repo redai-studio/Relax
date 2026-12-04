@@ -24,6 +24,13 @@ from numbers import Integral, Real
 from typing import Any
 
 
+UNSUPPORTED_WARNING = (
+    "DeepSeek V4.1 FLOPs/MFU omitted for unsupported inputs, architecture or training policy. "
+    "Image batches require the frozen vision configuration and a patch grid per image. "
+    "Check the compression schedule, candidate budget, LoRA, parameter masks and MTP settings."
+)
+
+
 def _get(config: Any, name: str, default: Any = None) -> Any:
     return config.get(name, default) if isinstance(config, Mapping) else getattr(config, name, default)
 
@@ -170,7 +177,7 @@ def _vision_forward_flops(config: Any, grids: Sequence[Sequence[int]], images_se
     return patch_embed + layers * (projections + attention) + aligner
 
 
-def estimate_deepseek_v41_flops(
+def estimate_flops(
     config: Any,
     tokens_sum: int,
     batch_seqlens: Sequence[int],

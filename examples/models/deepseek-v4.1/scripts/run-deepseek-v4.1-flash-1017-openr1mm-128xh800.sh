@@ -20,25 +20,8 @@ RUN_DIR="${SAVE_DIR}/${EXP_NAME}"
 MAX_TOKENS_PER_GPU=${MAX_TOKENS_PER_GPU:-1024}
 SAVE_INTERVAL=${SAVE_INTERVAL:-100}
 
-python3 - "${HF_CKPT}/config.json" <<'CHECKPOINT'
-import json
-import sys
-
-with open(sys.argv[1]) as source:
-    cfg = json.load(source)
-text = cfg.get("text_config") or {}
-model = {**text, **cfg}
-if (
-    cfg.get("model_type") != "deepseek_v41"
-    or not cfg.get("vision_config")
-    or (model.get("dtype") or model.get("torch_dtype")) != "bfloat16"
-    or cfg.get("quantization_config")
-    or text.get("quantization_config")
-    or text.get("num_hidden_layers") != 40
-):
-    raise SystemExit("Expected the 40-layer 1017 composite BF16 checkpoint with its vision tower")
-CHECKPOINT
 source "${ROOT}/scripts/models/deepseek-v4.1-flash.sh"
+validate_deepseek_v41_1017_base "${HF_CKPT}"
 
 CKPT_ARGS=(
     --hf-checkpoint "${HF_CKPT}"

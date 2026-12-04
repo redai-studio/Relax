@@ -359,6 +359,13 @@ def test_score_centering_native_generation_appends_resume_without_rescoring(monk
     if with_image:
         sample.multimodal_inputs = {"images": [object()]}
         sample._pre_encoded_mm = {"image_data": ["encoded"]}
+        args.use_slime_router = True
+        args.slime_router_middleware_paths = [
+            "relax.engine.router.middleware.radix_tree_middleware.RadixTreeMiddleware"
+        ]
+        with pytest.raises(ValueError, match="token-preserving routing"):
+            asyncio.run(namespace["generate"](args, sample, {"max_new_tokens": 8, "temperature": 0.7}))
+        args.use_slime_router = False
     asyncio.run(namespace["generate"](args, sample, {"max_new_tokens": 8, "temperature": 0.7}))
     if with_image:
         assert calls[0]["image_data"] == ["encoded"]

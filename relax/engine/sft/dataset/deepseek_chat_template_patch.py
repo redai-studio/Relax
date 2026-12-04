@@ -92,6 +92,16 @@ def split_embedded_thinking(content: str | list[dict]) -> tuple[str | None, str 
     return content[len("<think>") : close_pos], content[close_pos + len("</think>") :]
 
 
+def resolve_v41_thinking_mode(options: Mapping[str, Any]) -> str:
+    """Resolve mode with the same precedence as the native 1017 HF template."""
+    if "thinking_mode" in options:
+        return options["thinking_mode"]
+    for alias in ("thinking", "enable_thinking"):
+        if options.get(alias) is not None:
+            return "thinking" if options[alias] else "chat"
+    return "chat" if options.get("reasoning_effort") == "none" else "thinking"
+
+
 def _assistant_indices_with_think(sample: CanonicalSample) -> tuple[int, ...]:
     """Indices of all assistant turns carrying structured or embedded
     thinking."""
@@ -241,8 +251,7 @@ def try_patch_deepseek_chat_template(
         # V4.1 natively renders reasoning_content; only normalize embedded
         # <think> blocks, without applying V4's scaffold string replacements.
         if suppress_indices:
-            thinking_mode = resolved_kwargs.get("thinking_mode")
-            if thinking_mode == "chat" or (thinking_mode is None and resolved_kwargs.get("enable_thinking") is False):
+            if resolve_v41_thinking_mode(resolved_kwargs) == "chat":
                 raise ValueError("DeepSeek V4.1 SFT reasoning requires thinking_mode='thinking'.")
             resolved_kwargs[_EMBEDDED_THINK_INDICES_KEY] = suppress_indices
         if resolved_kwargs.get("preserve_thinking") is not None:

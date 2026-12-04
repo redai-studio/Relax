@@ -123,7 +123,7 @@ def warmup_static_cp_forward_neighbor_p2p() -> None:
 
 def needs_unsplit_forward(args: Namespace, has_mm_inputs: bool = False) -> bool:
     """Whether the model packs its own VL inputs and splits them across CP ranks."""
-    return not getattr(args, "uses_packed_multimodal_inputs", False) and (
+    return not getattr(args, "multimodal_input_packer_path", None) and (
         has_mm_inputs or getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
     )
 
@@ -506,10 +506,11 @@ def slice_bshd_contiguous_cp(
         raise ValueError(f"Invalid contiguous CP rank/size: {cp_rank}/{cp_size}.")
     if max_seq_len < tensor.size(0) or max_seq_len % cp_size:
         raise ValueError("BSHD contiguous CP requires a padded length covering the sample and divisible by CP size.")
-    padding = (0, 0) * (tensor.dim() - 1) + (0, max_seq_len - tensor.size(0))
-    padded = F.pad(tensor, padding, value=pad_value)
+    if tensor.size(0) < max_seq_len:
+        padding = (0, 0) * (tensor.dim() - 1) + (0, max_seq_len - tensor.size(0))
+        tensor = F.pad(tensor, padding, value=pad_value)
     local_length = max_seq_len // cp_size
-    return padded.narrow(0, cp_rank * local_length, local_length)
+    return tensor.narrow(0, cp_rank * local_length, local_length)
 
 
 def slice_with_cp(

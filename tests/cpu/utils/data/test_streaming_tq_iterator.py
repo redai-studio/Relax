@@ -262,12 +262,12 @@ def test_prefetched_raw_payload_skips_second_tq_rpc(monkeypatch):
 )
 def test_per_rank_fetch_preserves_model_owned_media_fields(monkeypatch, rank, first_stage_fields, keep_pixels):
     stream = _load_stream_module(monkeypatch)
-    monkeypatch.setattr(stream.mpu, "get_pipeline_model_parallel_rank", lambda: rank, raising=False)
+    monkeypatch.setattr(stream.mpu, "is_pipeline_first_stage", lambda: rank == 0, raising=False)
     monkeypatch.setitem(sys.modules, "tensordict.tensorclass", types.SimpleNamespace(NonTensorData=Namespace))
     fields = {"pixels": torch.zeros(2), "grid": torch.ones(2)}
     payload = {"multimodal_train_inputs": [Namespace(data=fields), Namespace(data=None)]}
     batch, _ = stream.get_data_from_transfer_queue(
-        args=Namespace(uses_packed_multimodal_inputs=True, first_stage_only_mm_fields=first_stage_fields),
+        args=Namespace(first_stage_only_mm_fields=first_stage_fields),
         tq_client=None,
         data_fields=["multimodal_train_inputs"],
         batch_size=2,

@@ -20,7 +20,7 @@ import torch
 from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerBase, ProcessorMixin
 
 from relax.utils.logging_utils import get_logger
-from relax.utils.model_assets import get_model_assets
+from relax.utils.model_assets import get_local_model_assets
 
 
 logger = get_logger(__name__)
@@ -123,12 +123,8 @@ DEFAULT_PATCH_SIZE = 14
 
 
 def _model_data_adapter(name_or_path: str) -> tuple[ModuleType | None, dict]:
-    config_path = os.path.join(name_or_path, "config.json")
-    if not os.path.isfile(config_path):
-        return None, {}
-    with open(config_path) as config_file:
-        config = json.load(config_file)
-    module = getattr(get_model_assets(config.get("model_type")), "DATA_ADAPTER_MODULE", None)
+    assets, config = get_local_model_assets(name_or_path)
+    module = getattr(assets, "DATA_ADAPTER_MODULE", None)
     return (import_module(module) if module else None), config
 
 

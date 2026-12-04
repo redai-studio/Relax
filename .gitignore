@@ -57,6 +57,3 @@ env.sh
 
 # Machine-local multimodal acceptance artifacts (hundreds of MB, never commit)
 tests/fixtures/
-/deepseek_v41_*/
-/model-evaluation-*.standard.jsonl
-backup

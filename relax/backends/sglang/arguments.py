@@ -4,7 +4,7 @@ import argparse
 
 from sglang.srt.server_args import ServerArgs
 
-from relax.backends.sglang import MODEL_LAUNCH_ADAPTERS
+from relax.backends.sglang import model_launch_adapters
 from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
 
@@ -263,7 +263,7 @@ def add_sglang_arguments(parser):
     ServerArgs.add_cli_args(parser)
     parser.add_argument = old_add_argument
 
-    for adapter in MODEL_LAUNCH_ADAPTERS:
+    for adapter in model_launch_adapters():
         adapter.add_cli_arguments(parser)
 
     # PD disaggregation / multi-group config

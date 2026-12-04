@@ -1,14 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from collections.abc import Callable
+from importlib import import_module
 from typing import Any
 
-from relax.models.deepseekv41 import assets as deepseekv41_assets
+from relax.utils.model_assets import checkpoint_base_requirements, get_model_assets
 
 
 # Recognize saved model requirements even when a different provider is active.
-CHECKPOINT_BASE_REQUIREMENTS = {**deepseekv41_assets.CHECKPOINT_BASE_REQUIREMENTS}
-_TRAINING_HF_CONFIG_LOADERS: dict[str, Callable[[str], Any]] = {}
+CHECKPOINT_BASE_REQUIREMENTS = checkpoint_base_requirements()
 _OMNI_NAMES = ("Qwen3OmniMoEBridge", "Qwen3OmniMoeModel", "Qwen3OmniModelProvider")
 # Set when the Qwen3-Omni symbols could not be bound, so __getattr__ can name the
 # real cause instead of a bare "cannot import name" far from it.
@@ -80,10 +79,8 @@ except Exception as _e:
 # Register V4.1's configuration and text-weight conversion before AutoBridge dispatch.
 try:
     from relax.models.deepseekv41 import register_hf_config
-    from relax.models.deepseekv41.configuration import TRAINING_HF_CONFIG_LOADERS
 
     register_hf_config()
-    _TRAINING_HF_CONFIG_LOADERS.update(TRAINING_HF_CONFIG_LOADERS)
     from relax.models.deepseekv41 import DeepSeekV41Bridge  # noqa: F401
 except Exception as _e:
     from relax.utils.logging_utils import get_logger
@@ -101,8 +98,8 @@ def load_training_hf_config(checkpoint: str) -> Any:
     from transformers import AutoConfig
 
     config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
-    load = _TRAINING_HF_CONFIG_LOADERS.get(config.model_type)
-    return load(checkpoint) if load is not None else config
+    module = getattr(get_model_assets(config.model_type), "TRAINING_CONFIG_MODULE", None)
+    return import_module(module).training_hf_config(checkpoint, config) if module else config
 
 
 def __getattr__(name: str):

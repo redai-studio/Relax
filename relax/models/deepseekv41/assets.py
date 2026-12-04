@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+import struct
 import uuid
 from functools import lru_cache
 from pathlib import Path
@@ -12,6 +13,9 @@ from typing import Any
 
 MODEL_TYPES = ("deepseek_v41", "deepseek_v41_text")
 DATA_ADAPTER_MODULE = "relax.models.deepseekv41.sft"
+TRAINING_CONFIG_MODULE = "relax.models.deepseekv41.configuration"
+SGLANG_LAUNCH_ADAPTER = "relax.backends.sglang.deepseekv41.launch"
+FLOPS_ESTIMATOR = ("deepseekv41", "flops")
 CHECKPOINT_EXPORTER = ("deepseekv41", "checkpoint_export")
 CHECKPOINT_FALLBACK_GROUPS = ("engram",)
 NATIVE_VISION_FILES = ("encoding/encoding.py", "inference/image_processor.py", "inference/vision.py")
@@ -37,6 +41,20 @@ V41_REPLICATED_LAYER_WEIGHTS = {
     "v41_engram.q_weight": "engram.q_weight",
     "v41_engram.k_weight": "engram.k_weight",
 }
+
+
+def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
+    """Return tensor records and the byte offset of shard data without loading weights."""
+    with path.open("rb") as source:
+        prefix = source.read(8)
+        if len(prefix) != 8:
+            raise ValueError(f"Invalid safetensors header: {path}")
+        size = struct.unpack("<Q", prefix)[0]
+        if size > min(path.stat().st_size - 8, 100 * 1024**2):
+            raise ValueError(f"Invalid safetensors header size: {path}")
+        header = json.loads(source.read(size))
+    header.pop("__metadata__", None)
+    return header, size + 8
 
 
 def vision_tensor_shapes(config: dict[str, Any]) -> dict[str, tuple[int, ...]]:

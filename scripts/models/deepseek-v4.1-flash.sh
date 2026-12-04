@@ -1,8 +1,28 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 #
-# Full DeepSeek-V4.1-Flash text decoder, using a BF16 checkpoint.
+# Decoder arguments for the composite 1017 model with a frozen vision tower.
 # The Bridge reads compression, retrieval, mHC and Engram topology from HF config.
-# Vision, MTP and DSpark are not part of this text-training recipe.
+
+validate_deepseek_v41_1017_base() {
+    python3 - "${1}/config.json" <<'CHECKPOINT'
+import json
+import sys
+
+with open(sys.argv[1]) as source:
+    cfg = json.load(source)
+text = cfg.get("text_config") or {}
+model = {**text, **cfg}
+if (
+    cfg.get("model_type") != "deepseek_v41"
+    or not cfg.get("vision_config")
+    or (model.get("dtype") or model.get("torch_dtype")) != "bfloat16"
+    or cfg.get("quantization_config")
+    or text.get("quantization_config")
+    or text.get("num_hidden_layers") != 40
+):
+    raise SystemExit("Expected the 40-layer 1017 composite BF16 checkpoint with its vision tower")
+CHECKPOINT
+}
 
 MODEL_ARGS=(
     --num-layers 40

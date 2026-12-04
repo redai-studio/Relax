@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from relax.utils.logging_utils import get_logger
-from scripts.tools import load_model_assets
+from relax.utils.model_assets import load_model_assets
 
 
 if TYPE_CHECKING:
@@ -30,23 +30,11 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 v41_assets = load_model_assets("deepseekv41")
+read_header = v41_assets.read_safetensors_header
 COPY_BYTES = 64 * 1024**2
 RAW_SUFFIXES = (".engram.embed.weight", ".engram.embed.scale")
 DROP_PREFIXES = ("mtp.", "vision.", "aligner.", "image_")
 DTYPE_BYTES = {"BF16": 2, "F32": 4, "F8_E4M3": 1, "F8_E8M0": 1, "I8": 1, "U8": 1}
-
-
-def read_header(path: Path) -> tuple[dict[str, Any], int]:
-    with path.open("rb") as source:
-        prefix = source.read(8)
-        if len(prefix) != 8:
-            raise ValueError(f"Invalid safetensors header: {path}")
-        size = struct.unpack("<Q", prefix)[0]
-        if size > min(path.stat().st_size - 8, 100 * 1024**2):
-            raise ValueError(f"Invalid safetensors header size: {path}")
-        header = json.loads(source.read(size))
-    header.pop("__metadata__", None)
-    return header, size + 8
 
 
 def convert_config(

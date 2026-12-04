@@ -32,7 +32,7 @@ except ImportError:
     # imports working, but fail closed if S3 streaming is requested.
     _SGLANG_LOAD_FORMAT_CHOICES = None
 
-from relax.backends.sglang import MODEL_LAUNCH_ADAPTERS
+from relax.backends.sglang import model_launch_adapters
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
@@ -1884,7 +1884,7 @@ class GenRMEngine(SGLangEngine):
             "RELAX_OPD_PER_POS_TOKEN_IDS",
             "RELAX_FORCE_LOGPROBS_BASE64",
             "SGLANG_MAMBA_CONV_DTYPE",
-            *(name for adapter in MODEL_LAUNCH_ADAPTERS for name in adapter.POLICY_ENV_VARS),
+            *(name for adapter in model_launch_adapters() for name in adapter.POLICY_ENV_VARS),
         ):
             if name not in explicit_env:
                 os.environ.pop(name, None)
@@ -2116,11 +2116,12 @@ def _compute_genrm_server_args(
     # not recognized by the installed SGLang ServerArgs are dropped with a
     # warning rather than causing a TypeError at ServerArgs(**kwargs).
     server_arg_fields = set(_server_arg_field_names())
+    adapters = [adapter for adapter in model_launch_adapters() if adapter.GENRM_OPTIONS & engine_config.keys()]
     for key, value in engine_config.items():
         if key in ("env_vars", "inherit_rollout_config"):
             continue
         if key not in server_arg_fields:
-            if any(key in adapter.GENRM_OPTIONS for adapter in MODEL_LAUNCH_ADAPTERS):
+            if any(key in adapter.GENRM_OPTIONS for adapter in adapters):
                 continue
             logger.info(
                 f"Warning: --genrm-engine-config key {key!r} is not a ServerArgs field in the "
@@ -2132,7 +2133,7 @@ def _compute_genrm_server_args(
         kwargs[key] = value
         unused_keys.discard(key)
 
-    for adapter in MODEL_LAUNCH_ADAPTERS:
+    for adapter in adapters:
         adapter.configure_genrm(
             engine_config, kwargs, server_arg_fields, external_engine_need_check_fields, engine_env
         )
@@ -2317,7 +2318,7 @@ def _compute_server_args(
         for key in unused_keys:
             kwargs.pop(key)
 
-    for adapter in MODEL_LAUNCH_ADAPTERS:
+    for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"]):
         adapter.configure_policy(args, kwargs, server_arg_field_names, external_engine_need_check_fields, engine_env)
 
     return kwargs, external_engine_need_check_fields

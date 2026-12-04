@@ -68,10 +68,17 @@ def render_conversation(
     ignore_empty_think: bool = False,
 ) -> tuple[str, list[tuple[int, int]], list[int]]:
     """Use the reference's message boundaries and return supervised spans and image order."""
-    from relax.engine.sft.dataset.deepseek_chat_template_patch import split_embedded_thinking
+    from relax.engine.sft.dataset.deepseek_chat_template_patch import (
+        resolve_v41_thinking_mode,
+        split_embedded_thinking,
+    )
 
     enc = _reference(model_dir, "encoding/encoding.py")
-    mode = options.get("thinking_mode", "thinking" if options.get("enable_thinking", True) else "chat")
+    mode = resolve_v41_thinking_mode(options)
+    effort = options.get("reasoning_effort")
+    if isinstance(effort, str):
+        # The checkpoint's Jinja accepts OpenAI effort names, while its Python encoder accepts low/high/max.
+        effort = {"none": "high", "minimal": "low", "medium": "high", "xhigh": "high"}.get(effort, effort)
     drop = options.get("drop_thinking", not options.get("preserve_thinking", True)) and not tools
     normalized = []
     image_count = 0
@@ -123,9 +130,7 @@ def render_conversation(
     offset = len(enc.bos_token)
     spans = []
     for i, msg in enumerate(processed):
-        part = enc.render_message(
-            i, processed, thinking_mode=mode, drop_thinking=drop, reasoning_effort=options.get("reasoning_effort")
-        )
+        part = enc.render_message(i, processed, thinking_mode=mode, drop_thinking=drop, reasoning_effort=effort)
         if msg["role"] == "assistant" and msg.get("learn"):
             start = offset
             if ignore_empty_think and not msg.get("reasoning_content") and part.startswith(enc.thinking_end_token):

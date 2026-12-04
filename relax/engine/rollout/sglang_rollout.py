@@ -403,12 +403,12 @@ async def generate(
     native_image_opd = opd_enabled and _has_media
     if native_image_opd:
         image_inputs(sample.multimodal_inputs)
-    if (
-        opd_enabled
-        and args.use_slime_router
-        and "RadixTreeMiddleware" in args.slime_router_middleware_paths
-        and (_has_media or image_inputs(sample.teacher_multimodal_inputs))
-    ):
+    middleware_paths = getattr(args, "slime_router_middleware_paths", ()) or ()
+    uses_radix_tree = args.use_slime_router and (
+        "relax.engine.router.middleware.radix_tree_middleware.RadixTreeMiddleware" in middleware_paths
+        or "RadixTreeMiddleware" in middleware_paths
+    )
+    if opd_enabled and uses_radix_tree and (_has_media or image_inputs(sample.teacher_multimodal_inputs)):
         raise ValueError("Native image OPD requires token-preserving routing; RadixTreeMiddleware uses text lookup.")
     from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
 
@@ -449,13 +449,10 @@ async def generate(
     if opd_enabled:
         state.opd_manager.before_rollout(payload)
     sc_sampling_mode = configure_score_centering_request(args, payload) if not evaluation else None
-    if (
-        sc_sampling_mode
-        and _has_media
-        and args.use_slime_router
-        and "RadixTreeMiddleware" in args.slime_router_middleware_paths
-    ):
-        raise ValueError("Image Score Centering requires token-preserving routing; RadixTreeMiddleware uses text lookup.")
+    if sc_sampling_mode and _has_media and uses_radix_tree:
+        raise ValueError(
+            "Image Score Centering requires token-preserving routing; RadixTreeMiddleware uses text lookup."
+        )
     # LoRA adapter mode: route generation through the trained adapter registered on the engine
     # (see UpdateWeightFromTensor._push_lora_adapter). Without lora_path the engine serves the
     # base model only and rollouts would not reflect the trained policy.
@@ -531,7 +528,7 @@ async def generate(
         validate_prompt_token_ids(output, sample.tokens)
 
     _t_post_generate_start = monotonic()
-    if args.use_slime_router and "RadixTreeMiddleware" in args.slime_router_middleware_paths:
+    if uses_radix_tree:
         from relax.engine.router.middleware.radix_tree_middleware import postprocess_sample_with_radix_tree
 
         sample = await postprocess_sample_with_radix_tree(args, sample, output)

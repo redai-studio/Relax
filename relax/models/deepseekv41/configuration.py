@@ -124,15 +124,14 @@ def register_hf_config(*, for_training: bool = False) -> None:
             AutoConfig.register(model_type, config_class, exist_ok=True)
 
 
-def _load_training_hf_config(checkpoint: str) -> Any:
+def training_hf_config(checkpoint: str, config: Any) -> Any:
     """Restore the composite checkpoint after SGLang registers its flattened inference config."""
     from transformers import AutoConfig
 
     register_hf_config(for_training=True)
+    if type(config) is globals()[_HF_CONFIG_NAMES[config.model_type]]:
+        return config
     return AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
-
-
-TRAINING_HF_CONFIG_LOADERS = dict.fromkeys(_HF_CONFIG_NAMES, _load_training_hf_config)
 
 
 def configure_runtime(provider: Any, args: Namespace) -> None:

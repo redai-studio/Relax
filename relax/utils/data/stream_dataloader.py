@@ -1160,7 +1160,7 @@ def get_data_from_transfer_queue(
     if (
         first_stage_only
         and rollout_data.get("multimodal_train_inputs") is not None
-        and mpu.get_pipeline_model_parallel_rank() != 0
+        and not mpu.is_pipeline_first_stage()
     ):
         rollout_data["multimodal_train_inputs"] = [
             {key: value for key, value in sample.items() if key not in first_stage_only} if sample else None
