@@ -15,35 +15,17 @@ from functools import wraps
 from typing import Any, Callable
 
 from relax.utils.agentic_obs.writers import best_effort
-from relax.utils.rl_sample_trace import admit_sample, sample_attributes
+from relax.utils.rl_sample_trace import admit_sample
 from relax.utils.rl_tracing import (
-    Stage,
     current_stage,
     enabled,
     inference_context,
     iteration_context,
-    model_name,
     stages,
 )
 
 
 _GENERATION_BATCH: ContextVar[GenerationBatch | None] = ContextVar("rl_generation_batch", default=None)
-
-
-def _rollout_stage_options(attributes: dict[str, Any], parent: Stage | None = None) -> dict[str, Any]:
-    """Use the active caller and its operation attributes."""
-    parent = current_stage() if parent is None else parent
-    if parent is None:
-        return {"attributes": attributes}
-    ownership = parent.child_attributes()
-    return {
-        "parent": parent,
-        "attributes": {
-            **attributes,
-            **{key: ownership[key] for key in ("rl.purpose", "rl.step.id") if key in ownership},
-            "rl.execution.side": "rollout",
-        },
-    }
 
 
 def trace_iteration(function: Callable) -> Callable:
@@ -80,14 +62,6 @@ def _iter_samples(value: Any) -> Iterator[Any]:
             yield from _iter_samples(item)
     else:
         yield value
-
-
-def _sources(samples: list[Any]) -> list[dict[str, Any]]:
-    return [
-        s.metadata["_rl_source"]
-        for s in samples
-        if isinstance(getattr(s, "metadata", None), dict) and s.metadata.get("_rl_source")
-    ]
 
 
 @best_effort
@@ -254,66 +228,25 @@ def _main_rank() -> bool:
     return is_megatron_main_rank()
 
 
-@best_effort
-def _record_forward_members(observation: Stage, data: Any) -> None:
-    from relax.utils.rl_train_trace import _cpu_list
+def trace_log_probs(*, prefix_arg: str) -> Callable[[Callable], Callable]:
+    def decorate(function: Callable) -> Callable:
+        signature = inspect.signature(function)
 
-    key = "export_id" if data.get("sample_export_ids") is not None else "sample_index"
-    values = data.get("sample_export_ids") if key == "export_id" else data.get("sample_indices")
-    if values is not None:
-        rows = [{key: str(value), "status": "valid"} for value in _cpu_list(values) if value >= 0]
-        observation.set("rl.batch.size", len(rows))
-        observation.data("rl.forward.results", rows)
+        @wraps(function)
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if not enabled():
+                return function(*args, **kwargs)
+            bound = signature.bind_partial(*args, **kwargs)
+            bound.apply_defaults()
+            role = {"ref_": "reference", "teacher_": "teacher"}.get(bound.arguments.get(prefix_arg), "actor")
+            from relax.utils.rl_train_trace import _native_parent
 
+            with stages.log_probs(role) as span, _native_parent(span):
+                return function(*args, **kwargs)
 
-def trace_forward(function: Callable) -> Callable:
-    @wraps(function)
-    def call(
-        owner: Any, data_iterator: Any, num_microbatches: Any, store_prefix: str = "", collect_topk: bool = False
-    ) -> Any:
-        role = {"ref_": "reference", "teacher_": "teacher"}.get(store_prefix, "actor")
-        attrs = {"rl.model.name": model_name(owner.args, role), "rl.backend.name": "megatron"}
-        if role == "actor":
-            attrs["rl.forward.purpose"] = "distillation" if getattr(owner.args, "use_opd", False) else "old_policy"
-        elif role == "teacher":
-            attrs["rl.forward.output"] = "topk_distribution" if collect_topk else "sampled_token_logprob"
-        from relax.utils.rl_tracing import iteration_attributes
-        from relax.utils.rl_train_trace import _owner, current_rank_span, window
+        return call
 
-        data = getattr(data_iterator[0], "rollout_data", {})
-        name = f"rl.{role}.forward"
-        if current_rank_span() is not None:
-            with window(
-                owner.args,
-                role,
-                iteration_attributes().get("rl.step.id"),
-                data=data,
-                name=name,
-                attributes=attrs,
-            ):
-                return function(
-                    owner, data_iterator, num_microbatches, store_prefix=store_prefix, collect_topk=collect_topk
-                )
-        from megatron.core import mpu
-
-        active = _owner() and mpu.get_context_parallel_rank() == 0
-        attrs.update(
-            {
-                "rl.batch.id": uuid.uuid4().hex,
-                "rl.partition.dp_rank": mpu.get_data_parallel_rank(with_context_parallel=False),
-                "rl.execution.side": "training",
-            }
-        )
-        with stages.forward(role, parent=None, attributes=attrs, active=active) as observation:
-            result = function(
-                owner, data_iterator, num_microbatches, store_prefix=store_prefix, collect_topk=collect_topk
-            )
-            observation.freeze_end()
-            if active:
-                _record_forward_members(observation, data)
-            return result
-
-    return call
+    return decorate
 
 
 def trace_train(function: Callable) -> Callable:
@@ -342,40 +275,3 @@ def optimizer_result(rollout_id: int, step_id: int, successful: bool, reason: st
     from relax.utils.rl_train_trace import optimizer_result as record
 
     record(successful, reason)
-
-
-def trace_opd_forward(role: str) -> Callable:
-    def decorate(function: Callable) -> Callable:
-        @wraps(function)
-        async def call(owner: Any, sample: Any, *args: Any, **kwargs: Any) -> Any:
-            if not enabled(owner.args) or not sample.response_length:
-                return await function(owner, sample, *args, **kwargs)
-            attrs = {
-                "rl.model.name": model_name(owner.args, role),
-                "rl.backend.name": "sglang",
-                "rl.execution.side": "rollout",
-                "rl.batch.id": uuid.uuid4().hex,
-                "rl.batch.size": 1,
-                **sample_attributes(sample),
-                "rl.export.id": export_id(sample),
-            }
-            if role == "teacher":
-                attrs["rl.forward.output"] = (
-                    "topk_distribution" if owner.topk_worker is not None else "sampled_token_logprob"
-                )
-            else:
-                attrs["rl.forward.purpose"] = "distillation"
-            with stages.forward(
-                role, level=3, links=_sources([sample]), **_rollout_stage_options(attrs)
-            ) as observation:
-                result = await function(owner, sample, *args, **kwargs)
-                observation.freeze_end()
-                row = {"export_id": export_id(sample), "status": "invalid" if result is False else "valid"}
-                observation.data("rl.forward.results", [row])
-                if result is False:
-                    observation.end(RuntimeError("forward returned no usable scoring result"))
-                return result
-
-        return call
-
-    return decorate

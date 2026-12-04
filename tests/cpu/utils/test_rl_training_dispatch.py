@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from relax.utils import rl_train_trace as train
-from relax.utils.rl_trace_hooks import trace_forward, trace_iteration
+from relax.utils.rl_trace_hooks import trace_iteration, trace_log_probs
 from relax.utils.rl_tracing import initialize_run, set_process_attribute, set_process_role
 from scripts.tools.validate_rl_traces import attributes, validate
 
@@ -40,8 +40,8 @@ class _CPUWorker:
         )
         sys.modules["megatron.core"] = SimpleNamespace(mpu=mpu)
 
-        @trace_forward
-        def log_probs(owner, data_iterator, num_microbatches, **kwargs):
+        @trace_log_probs(prefix_arg="store_prefix")
+        def log_probs(owner, data_iterator, num_microbatches, store_prefix=""):
             pass
 
         data = [SimpleNamespace(rollout_data={"sample_indices": [7]})]
@@ -126,10 +126,16 @@ def test_ray_dispatch_exports_one_child_per_worker_process(tmp_path, monkeypatch
             stages = [
                 (s, r)
                 for s, r in rows
-                if s["name"] in ("rl.actor.train", "rl.advantage.compute", "rl.actor.forward", "rl.reference.forward")
+                if s["name"]
+                in (
+                    "rl.actor.train",
+                    "rl.advantage.compute",
+                    "rl.actor.log_probs",
+                    "rl.reference.log_probs",
+                )
             ]
             assert sorted(s["name"] for s, _ in stages) == sorted(
-                ["rl.actor.train", "rl.actor.forward", "rl.reference.forward"] * 2 + ["rl.advantage.compute"]
+                ["rl.actor.train", "rl.actor.log_probs", "rl.reference.log_probs"] * 2 + ["rl.advantage.compute"]
             )
             for s, r in stages:
                 rank_span, rank_res = workers[s["parentSpanId"]]

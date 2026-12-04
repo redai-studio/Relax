@@ -90,9 +90,9 @@ from relax.utils.opd.opd_utils import (
 )
 from relax.utils.reloadable_process_group import destroy_process_groups, monkey_patch_torch_dist, reload_process_groups
 from relax.utils.replay import capture_hooks
-from relax.utils.rl_trace_hooks import trace_forward, trace_iteration
-from relax.utils.rl_tracing import enabled, model_name
-from relax.utils.rl_train_trace import set_megatron_process_attributes, training_rpc, window
+from relax.utils.rl_trace_hooks import trace_iteration, trace_log_probs
+from relax.utils.rl_tracing import enabled
+from relax.utils.rl_train_trace import set_megatron_process_attributes, training_rpc
 from relax.utils.rl_weights_trace import trace_weight_sync
 from relax.utils.rotate_ckpt import rotate_ckpt
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
@@ -1354,7 +1354,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         del rollout_data["rollout_indexer_topk"]
 
-    @trace_forward
+    @trace_log_probs(prefix_arg="store_prefix")
     def compute_log_prob(
         self,
         data_iterator: list[DataIterator],
@@ -2056,23 +2056,15 @@ class MegatronTrainRayActor(TrainRayActor):
     def train_critic(self, rollout_id: int, rollout_data: RolloutBatch) -> None:
         # Create data iterator for log_probs and train.
         data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
-        with window(
-            self.args,
-            "critic",
-            rollout_id,
-            name="rl.critic.forward",
-            data=rollout_data,
-            attributes={"rl.model.name": model_name(self.args, "critic"), "rl.backend.name": "megatron"},
-        ):
-            rollout_data.update(
-                forward_only(
-                    get_values,
-                    self.args,
-                    self.model,
-                    data_iterator,
-                    num_microbatches,
-                )
+        rollout_data.update(
+            forward_only(
+                get_values,
+                self.args,
+                self.model,
+                data_iterator,
+                num_microbatches,
             )
+        )
         # Ship values to TransferQueue before we sleep — CP all-gather needs
         # live NCCL groups and .cpu() needs live GPU memory.
         self._put_critic_values_to_transfer_queue(rollout_data)

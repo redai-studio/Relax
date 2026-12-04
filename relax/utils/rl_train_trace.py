@@ -70,10 +70,12 @@ def _cpu_list(value: Any) -> list:
 
 @best_effort
 def set_megatron_process_attributes(rank: int, world_size: int) -> None:
-    """Register fixed topology after Megatron model parallel initialization."""
+    """Register backend and fixed topology after Megatron model parallel
+    initialization."""
     from megatron.core import mpu
 
-    coordinates = {
+    attributes = {
+        "rl.backend.name": "megatron",
         "rl.parallel.global.rank": rank,
         "rl.parallel.global.world_size": world_size,
         "rl.parallel.dp.rank": mpu.get_data_parallel_rank(with_context_parallel=False),
@@ -87,7 +89,7 @@ def set_megatron_process_attributes(rank: int, world_size: int) -> None:
         "rl.parallel.ep.rank": mpu.get_expert_model_parallel_rank(),
         "rl.parallel.ep.world_size": mpu.get_expert_model_parallel_world_size(),
     }
-    for key, value in coordinates.items():
+    for key, value in attributes.items():
         set_process_attribute(key, value)
 
 
@@ -173,7 +175,6 @@ def training_rpc(function: Callable) -> Callable:
             owner.role,
             step=rollout_id,
             execution_side="training",
-            backend_name="megatron",
             parent_headers=trace_headers,
         ) as rank:
             request = _RankRequest(rank)
@@ -219,7 +220,6 @@ def window(
         **(attributes or {}),
         "rl.timing.scope": "rank_local",
         "rl.execution.side": "training",
-        "rl.backend.name": "megatron",
         "rl.batch.id": uuid.uuid4().hex,
     }
     if role == "advantage":
@@ -446,14 +446,6 @@ def _record_local_results(operation: Stage, local: dict, deadline: float, failur
         )
         return
     name = local["name"]
-    if name.endswith(".forward"):
-        if members is not None:
-            rows = []
-            for member in sorted(members):
-                kind, identity = member.split(":", 1)
-                rows.append({"export_id" if kind == "export" else "sample_index": identity, "status": "valid"})
-            operation.data("rl.forward.results", rows)
-        return
     # Multiple local microbatches can consume the same sample during an update.
     fragments = defaultdict(list)
     for record in records:

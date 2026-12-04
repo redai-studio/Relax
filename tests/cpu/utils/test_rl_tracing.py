@@ -887,8 +887,13 @@ def test_megatron_process_topology_reaches_rank_phase_and_direct_spans(run, monk
         pass
     train.set_megatron_process_attributes(5, 32)
 
+    @hooks.trace_log_probs(prefix_arg="store_prefix")
+    def forward(owner, data_iterator, num_microbatches, store_prefix=""):
+        return None
+
     @train.training_rpc
     def execute(owner, rollout_id):
+        forward(owner, [], 1, store_prefix="ref_")
         with tracing.stages.advantage_compute():
             pass
         with train.window(args, "actor", rollout_id):
@@ -899,6 +904,7 @@ def test_megatron_process_topology_reaches_rank_phase_and_direct_spans(run, monk
         execute(worker, 7, trace_headers=dispatch.headers())
     records = spans(root)
     coordinates = {
+        "rl.backend.name": "megatron",
         "rl.parallel.global.rank": "5",
         "rl.parallel.global.world_size": "32",
         "rl.parallel.dp.rank": "1",
@@ -914,7 +920,7 @@ def test_megatron_process_topology_reaches_rank_phase_and_direct_spans(run, monk
     }
     early = next(record for record in records if record["name"] == "before_process_topology")
     assert coordinates.keys().isdisjoint(attrs(early))
-    for name in ("rl.actor.train_rank", "rl.actor.train", "rl.advantage.compute"):
+    for name in ("rl.actor.train_rank", "rl.actor.train", "rl.advantage.compute", "rl.reference.log_probs"):
         (record,) = [record for record in records if record["name"] == name]
         assert coordinates.items() <= attrs(record).items()
 
@@ -1233,34 +1239,6 @@ def test_custom_batch_reward_keeps_final_values_without_inner_spans(run, mutable
         assert all(row["scalar_key"] == "score" for row in artifact(batch, "rl.reward.results"))
     assert not spans(root, "rl.reward.batch")
     assert all("_rl_source" not in value.metadata for value in values)
-
-
-@pytest.mark.parametrize("role", ["actor", "teacher"])
-@pytest.mark.parametrize("success", [True, False])
-def test_opd_forward_uses_one_request_span_and_reports_result(run, role, success):
-    args, root = run
-    value = sample()
-    value.response_length = 2
-    owner = SimpleNamespace(args=args, topk_worker=None)
-    source = tracing.Stage("rl.rollout.generate", attributes={"rl.batch.id": "source"})
-    value.metadata["_rl_source"] = source.context()
-    source.end()
-
-    @hooks.trace_opd_forward(role)
-    async def forward(owner, value):
-        return success
-
-    assert asyncio.run(forward(owner, value)) is success
-    (record,) = spans(root, f"rl.{role}.forward")
-    assert not spans(root, f"rl.{role}.forward.sample")
-    assert attrs(record)["rl.execution.side"] == "rollout"
-    assert attrs(record)["rl.level"] == "3"
-    assert not record.get("parentSpanId")
-    assert attrs(record)["rl.batch.size"] == "1"
-    assert attrs(record)["rl.export.id"] == hooks.export_id(value)
-    assert record["links"][0]["spanId"] == source.context()["span_id"]
-    assert artifact(record, "rl.forward.results")[0]["status"] == ("valid" if success else "invalid")
-    assert record.get("status", {}).get("code", 0) == (0 if success else 2)
 
 
 def test_validator_rejects_synthetic_result_spans_in_new_scope(run):
@@ -1964,7 +1942,6 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
     args.use_agentic_rollout = agentic
     value = sample()
     value.response_length, value.custom_advantage, value.loss_mask = 1, 1.0, [1]
-    owner = SimpleNamespace(args=args, custom_advantage_func=sum, topk_worker=None)
     group = GroupExport("g", (SessionExport((SampleExport("answer", value),)),))
     args.group_rm = False
     args.agentic_custom_advantage_path = None
@@ -1973,9 +1950,6 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
 
     @decorators.trace_filter_function
     def accept(args, values):
-        return True
-
-    async def prefill(owner, sample):
         return True
 
     @decorators.trace_transfer(samples_arg="samples", partition_arg="partition")
@@ -1989,18 +1963,12 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
     async def execute():
         started, resume = asyncio.Event(), asyncio.Event()
 
-        @hooks.trace_opd_forward("teacher")
-        async def teacher(owner, sample):
+        async def work():
             started.set()
             await resume.wait()
-            return True
-
-        async def work():
-            await teacher(owner, value)
             assert call_dynamic_filter(accept, args, [value]).keep
             if agentic:
                 assert await reward.apply_custom_advantage(group)
-            assert await hooks.trace_opd_forward("actor")(prefill)(owner, value)
             if agentic:
                 assert await agentic_put(args=args, batch_samples=[[value]], partition_id=0) == "ack"
             else:
@@ -2024,7 +1992,7 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
             call_rollout_fn(lambda *a, **kw: asyncio.run(execute()), args, 1, evaluation=False)
     roots = {attrs(s)["rl.step.id"]: s for s in spans(root, "rl.rollout.generate")}
     operations = [s for s in spans(root) if s["name"] != "rl.rollout.generate"]
-    expected = {"rl.data.filter", "rl.data.transfer", "rl.actor.forward", "rl.teacher.forward"}
+    expected = {"rl.data.filter", "rl.data.transfer"}
     if agentic:
         expected.add("rl.advantage.compute")
     assert sorted(s["name"] for s in operations) == sorted(expected)
@@ -2035,9 +2003,7 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
         assert attrs(record)["rl.step.id"] == step
         if name not in ("rl.data.filter", "rl.data.transfer"):
             assert attrs(record)["rl.execution.side"] == "rollout"
-        if name in ("rl.actor.forward", "rl.teacher.forward"):
-            assert attrs(record)["rl.batch.id"] != attrs(roots[step])["rl.batch.id"]
-        elif name == "rl.advantage.compute":
+        if name == "rl.advantage.compute":
             assert "rl.batch.id" not in attrs(record)
         if name == "rl.data.transfer":
             assert attrs(record)["rl.transfer.target.step_id"] == "0"
@@ -2047,39 +2013,55 @@ def test_rollout_operations_keep_their_task_call_context(run, agentic):
     validate(root)
 
 
-def test_megatron_and_sglang_student_forward_keep_distinct_origins(run, monkeypatch):
+@pytest.mark.parametrize(
+    ("store_prefix", "tp_rank", "last_pp", "cp_rank"),
+    [
+        ("", 0, True, 0),
+        ("ref_", 0, True, 0),
+        ("teacher_", 0, True, 0),
+        ("", 1, True, 0),
+        ("", 0, False, 0),
+        ("", 0, True, 1),
+    ],
+    ids=["actor", "reference", "teacher", "other-tp", "other-pp", "other-cp"],
+)
+def test_megatron_log_probs_records_each_executing_rank(run, monkeypatch, store_prefix, tp_rank, last_pp, cp_rank):
     from scripts.tools.validate_rl_traces import validate
 
     args, root = run
-    args.use_opd = True
     owner = SimpleNamespace(args=args)
     mpu = SimpleNamespace(
-        is_pipeline_last_stage=lambda **kwargs: True,
-        get_tensor_model_parallel_rank=lambda: 0,
-        get_context_parallel_rank=lambda: 0,
+        is_pipeline_last_stage=lambda **kwargs: last_pp,
+        get_tensor_model_parallel_rank=lambda: tp_rank,
+        get_context_parallel_rank=lambda: cp_rank,
         get_data_parallel_rank=lambda **kwargs: 0,
     )
     monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
-    value = sample()
-    value.response_length = 1
 
-    @hooks.trace_forward
-    def megatron_forward(owner, data_iterator, num_microbatches, **kwargs):
+    @hooks.trace_log_probs(prefix_arg="prefix")
+    def megatron_forward(owner, data_iterator, num_microbatches, prefix=""):
+        assert prefix == store_prefix
         return True
 
-    @hooks.trace_opd_forward("actor")
-    async def sglang_prefill(owner, sample):
-        return True
-
-    with rollout_scope(args, 0):
-        assert megatron_forward(owner, [SimpleNamespace(rollout_data={"sample_indices": [0]})], 1)
-        assert asyncio.run(sglang_prefill(owner, value))
-    (rollout,) = spans(root, "rl.rollout.generate")
-    training, prefill = spans(root, "rl.actor.forward")
-    assert attrs(training)["rl.forward.purpose"] == attrs(prefill)["rl.forward.purpose"] == "distillation"
-    assert attrs(training)["rl.execution.side"] == "training" and not training.get("parentSpanId")
-    assert attrs(prefill)["rl.execution.side"] == "rollout"
-    assert (prefill["traceId"], prefill["parentSpanId"]) == (rollout["traceId"], rollout["spanId"])
+    with tracing.stage(args, "forward.caller") as caller:
+        positional = (store_prefix,) if store_prefix == "ref_" else ()
+        keywords = {"prefix": store_prefix} if store_prefix == "teacher_" else {}
+        assert megatron_forward(
+            owner, [SimpleNamespace(rollout_data={"sample_indices": [0]})], 1, *positional, **keywords
+        )
+    role = {"ref_": "reference", "teacher_": "teacher"}.get(store_prefix, "actor")
+    (training,) = spans(root, f"rl.{role}.log_probs")
+    assert "rl.forward.purpose" not in attrs(training)
+    assert "rl.forward.output" not in attrs(training)
+    assert "rl.model.name" not in attrs(training)
+    assert training["parentSpanId"] == caller.context()["span_id"]
+    assert training["traceId"] == caller.context()["trace_id"]
+    assert attrs(training)["rl.timing.scope"] == "operation"
+    assert "rl.execution.side" not in attrs(training)
+    assert "rl.batch.id" not in attrs(training)
+    assert "rl.partition.dp_rank" not in attrs(training)
+    assert "rl.batch.size" not in attrs(training)
+    assert "rl.forward.results" not in attrs(training)
     tracing.flush()
     validate(root)
 
@@ -2394,11 +2376,14 @@ def test_native_megatron_step_inherits_rank_local_training_window(run, monkeypat
     monkeypatch.setattr(telemetry, "flush", lambda: None)
     previous = trace.get_current_span()
 
+    @hooks.trace_log_probs(prefix_arg="store_prefix")
+    def forward(owner, data_iterator, num_microbatches, store_prefix=""):
+        with tracer.start_as_current_span("megatron.microbatch.forward"):
+            pass
+
     @train.training_rpc
     def execute(owner, rollout_id):
-        with train.window(args, "reference", rollout_id, name="rl.reference.forward"):
-            with tracer.start_as_current_span("megatron.microbatch.forward"):
-                pass
+        forward(owner, [SimpleNamespace(rollout_data={"sample_indices": [23]})], 1, store_prefix="ref_")
         with tracer.start_as_current_span("between_phases"):
             pass
         with train.window(args, "actor", rollout_id):
@@ -2421,8 +2406,14 @@ def test_native_megatron_step_inherits_rank_local_training_window(run, monkeypat
     assert operation["traceId"] == f"{step.context.trace_id:032x}"
     assert operation["spanId"] == f"{step.parent.span_id:016x}"
     assert native["megatron.microbatch.backward"].parent == step.context
-    (reference,) = spans(root, "rl.reference.forward")
+    (reference,) = spans(root, "rl.reference.log_probs")
     assert attrs(reference)["rl.level"] == "1"
+    assert attrs(reference)["rl.timing.scope"] == "operation"
+    assert "rl.execution.side" not in attrs(reference)
+    assert "rl.batch.id" not in attrs(reference)
+    assert "rl.partition.dp_rank" not in attrs(reference)
+    assert "rl.batch.size" not in attrs(reference)
+    assert "rl.forward.results" not in attrs(reference)
     for child, parent in ((native["megatron.microbatch.forward"], reference), (native["between_phases"], rank)):
         assert child.parent is not None
         assert f"{child.context.trace_id:032x}" == parent["traceId"]

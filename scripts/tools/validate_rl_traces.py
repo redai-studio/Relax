@@ -210,10 +210,9 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
             "rl.actor.train",
             "rl.critic.train",
             "rl.advantage.compute",
-            "rl.actor.forward",
-            "rl.teacher.forward",
-            "rl.reference.forward",
-            "rl.critic.forward",
+            "rl.actor.log_probs",
+            "rl.teacher.log_probs",
+            "rl.reference.log_probs",
         ):
             side = attrs.get("rl.execution.side")
             parent = records.get((trace_id, span.get("parentSpanId")))
@@ -226,9 +225,13 @@ def validate(root: Path, min_train_steps: int = 0) -> dict:
                     if attrs.get(key) != parent[1].get(key):
                         raise ValueError(f"Rollout child {name} disagrees with its parent on {key}")
             if attrs.get("rl.timing.scope") == "representative_rank" or attrs.get("rl.backend.name") == "megatron":
-                if side != "training":
+                training_sides = (None, "training") if name.endswith(".log_probs") else ("training",)
+                if side not in training_sides:
                     raise ValueError(f"Missing training execution side for {name}")
-            if attrs.get("rl.backend.name") == "sglang" and name in ("rl.actor.forward", "rl.teacher.forward"):
+            if attrs.get("rl.backend.name") == "sglang" and name in (
+                "rl.actor.log_probs",
+                "rl.teacher.log_probs",
+            ):
                 if side != "rollout":
                     raise ValueError(f"Missing rollout execution side for {name}")
         if name == "rl.reward.batch" and minor >= 15 and span.get("parentSpanId"):
