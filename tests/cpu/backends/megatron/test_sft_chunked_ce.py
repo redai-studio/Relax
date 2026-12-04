@@ -296,13 +296,13 @@ def test_selective_only_retains_native_projection_when_deferral_unsafe(
         model.output_layer.weight.copy_(torch.tensor([[1.5], [0.0]]))
     hidden = torch.full((16, 1), 1.5, dtype=torch.bfloat16)
 
-    with _bypass_output_layer(model, recompute_chunks=True, selective_only=True) as deferred_head:
+    with _bypass_output_layer(model, selective_only=True) as deferred_head:
         logits, _ = model.output_layer(hidden)
         scaled_logits = logits * mup_multiplier
 
-    assert deferred_head is None
     expected = torch.tensor([[2.25 * mup_multiplier, 0.0]], dtype=torch.bfloat16).expand(16, -1)
     torch.testing.assert_close(scaled_logits, expected, atol=0, rtol=0)
+    assert deferred_head is None
 
 
 def test_bypass_chunked_call_handles_fp32_input_against_bf16_weight():

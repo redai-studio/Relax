@@ -168,21 +168,20 @@ def _bypass_output_layer(
         yield None
         return
 
-    deferred_wgrad_recompute = recompute_chunks and getattr(
-        getattr(output_layer, "config", None), "defer_embedding_wgrad_compute", False
-    )
+    deferred_embedding_wgrad = getattr(getattr(output_layer, "config", None), "defer_embedding_wgrad_compute", False)
     supports_selective_rows = supports_selective_head_rows(output_layer)
     if selective_only:
         config = get_model_config(model)
-        # Loss checkpointing must not replay a head that buffers embedding wgrad.
+        # The wgrad drain pairs original forward activations with buffered dY.
+        # It expects local rows when sequence parallelism is enabled.
         # GPT applies MuP scaling to projected logits. The deferred head would
         # move that scaling before projection, changing the reduced-precision result.
         scales_mup_logits = getattr(config, "use_mup", False) and getattr(config, "mup_output_mult", 1.0) != 1.0
-        if scales_mup_logits or deferred_wgrad_recompute or not supports_selective_rows:
+        if scales_mup_logits or deferred_embedding_wgrad or not supports_selective_rows:
             yield None
             return
 
-    if deferred_wgrad_recompute:
+    if recompute_chunks and deferred_embedding_wgrad:
         raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off in the model config")
 
     original_forward = output_layer.forward
