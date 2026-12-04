@@ -56,9 +56,6 @@ esac
 source "${RELAX}/scripts/models/qwen38-flash-next.sh"
 ENV_ARGS=(
     RELAX_SKIP_NONFINITE_GRAD=0
-    RELAX_SFT_SELECTIVE_LOGITS=1
-    RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS=1
-    RELAX_SFT_FUSED_LINEAR_CE=1
     MCORE_QSA_SPARSE_BACKEND=id_sparse
     TORCHINDUCTOR_COMPILE_THREADS=1
     "TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-${TMPDIR:-/tmp}/relax-qwen38-sft/inductor}"
@@ -186,6 +183,9 @@ TRAIN_ARGS=(
     --moe-grouped-gemm
     --colocate
     --no-rope-fusion
+    --cross-entropy-backend fused_linear_ce
+    --sft-selective-logits
+    --sft-selective-multimodal-logits
     --sft-chunked-logits
     --sft-logits-chunk-size 2048
     --recompute-granularity full
