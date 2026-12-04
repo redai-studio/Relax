@@ -21,9 +21,9 @@ import pytest
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
-    RuntimeGroupError,
     SampleExport,
     SessionExport,
+    SessionSpec,
 )
 from relax.agentic.pipeline import runtime as runtime_mod
 from relax.agentic.pipeline.prepare import PrepareDomain
@@ -83,6 +83,7 @@ def _runtime_args(**overrides):
         "agent_command": "python -c 'pass'",
         "agent_cwd": None,
         "agent_env": [],
+        "agent_max_restarts": 0,
         "agentic_custom_advantage_path": None,
         "hf_checkpoint": "/tmp/relax-test-model",
         "mm_processor_pool_size": 0,
@@ -458,24 +459,6 @@ def _runtime_result_stream(*session_ids: str):
     barrier = loop.create_future()
     stream = runtime_mod.RuntimeGroupStream("group", shard, barrier, results)
     return stream, results, take_session_results
-
-
-@pytest.mark.parametrize("drop_first", [False, True])
-async def test_take_session_results_prioritizes_error_over_controlled_drop(drop_first) -> None:
-    stream, results, take_session_results = _runtime_result_stream("session-0", "session-1")
-    group_error = RuntimeGroupError("prepare failed")
-    take_session_results.return_value = (None, group_error) if drop_first else (group_error, None)
-
-    await runtime_mod._take_session_results(stream, results)
-
-    with pytest.raises(RuntimeGroupError, match="prepare failed"):
-        stream.first_request_barrier.result()
-    for result, outcome in zip(results, take_session_results.return_value, strict=True):
-        if outcome is None:
-            assert result.completion.result() is None
-        else:
-            with pytest.raises(RuntimeGroupError, match="prepare failed"):
-                result.completion.result()
 
 
 def test_session_forest_build_sample_and_session_spec() -> None:
@@ -1341,7 +1324,7 @@ async def test_terminal_session_closes_lifecycle_once() -> None:
     shard._lifecycle_close_failure_count = 0
     shard._notify_state_change = lambda group=None: None
 
-    result_cell = _SessionResultCell()
+    result_cell = _SessionResultCell(SessionSpec(session_id="session-1"))
     group = ResidentGroup(
         rollout_mode="train",
         group_id="group-1",
@@ -1357,8 +1340,8 @@ async def test_terminal_session_closes_lifecycle_once() -> None:
     group.sessions.append(session)
     shard._session_records = {session.session_id: session}
 
-    assert await shard_cls._finish_session(shard, session, None) is None
-    assert await shard_cls._finish_session(shard, session, None) is None
+    await shard_cls.drop_session(shard, session.session_id)
+    await shard_cls.drop_session(shard, session.session_id)
     await asyncio.gather(*tuple(shard._agent_cleanup_tasks))
     shard._generation_backend.close_session.assert_awaited_once()
     assert shard._lifecycle_close_count == 1
@@ -1367,7 +1350,9 @@ async def test_terminal_session_closes_lifecycle_once() -> None:
 
 def _lease_group_fixture():
     shard = object.__new__(AgenticSessionShard.__ray_metadata__.modified_class)
-    result_cells = {f"session-{index}": _SessionResultCell() for index in range(2)}
+    result_cells = {
+        f"session-{index}": _SessionResultCell(SessionSpec(session_id=f"session-{index}")) for index in range(2)
+    }
     group = ResidentGroup(rollout_mode="train", group_id="group-1", result_cells=result_cells, sessions=[])
     for session_id, result_cell in result_cells.items():
         session = _SessionRecord(
@@ -1415,20 +1400,6 @@ async def test_lease_group_tolerates_controlled_prepare_drop(drop_state: str) ->
         await group.drop_task
     assert group.ownership is GroupOwnership.PREPARE
     assert [session.rollout_id for session in group.sessions] == [0, 0]
-    shard._set_group_timeout_active.assert_not_awaited()
-    shard._open_group.assert_not_awaited()
-
-
-async def test_lease_group_preserves_prepare_error_priority_over_drop() -> None:
-    shard, group = _lease_group_fixture()
-    group.result_cells["session-0"].publish(RuntimeGroupError("prepare failed"))
-    group.drop_task = asyncio.create_task(asyncio.sleep(0))
-
-    with pytest.raises(RuntimeGroupError, match="prepare failed"):
-        await shard.lease_group(group.group_id, 7)
-
-    await group.drop_task
-    assert group.ownership is GroupOwnership.PREPARE
     shard._set_group_timeout_active.assert_not_awaited()
     shard._open_group.assert_not_awaited()
 
@@ -1842,6 +1813,7 @@ def _shard_new():
     shard = object.__new__(AgenticSessionShard.__ray_metadata__.modified_class)
     shard.args = SimpleNamespace(fully_async=True, partial_rollout=False)
     shard._pending_backend_cleanups = {}
+    shard._pending_group_replay_cleanups = {}
     return shard
 
 
@@ -1879,7 +1851,10 @@ def _router_recovery_shard():
     group = ResidentGroup(rollout_mode="train", group_id="g1", result_cells={}, sessions=[])
     group.ownership = GroupOwnership.RUNTIME
     session = _SessionRecord(
-        group=group, session_id="s1", session_sampling_params={}, result_cell=_SessionResultCell()
+        group=group,
+        session_id="s1",
+        session_sampling_params={},
+        result_cell=_SessionResultCell(SessionSpec(session_id="s1")),
     )
     session.forest = SessionForest
     group.sessions.append(session)
@@ -2151,15 +2126,15 @@ async def test_agentic_eval_abort_fails_instead_of_requeueing():
 
     assert list(session.queued_irs) == []
     assert ir not in session.live_irs
-    with pytest.raises(RuntimeGroupError, match="evaluation request"):
+    with pytest.raises(service_mod.AgenticChatRequestError, match="evaluation request"):
         await ir.waiter
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lifecycle_enabled", [False, True])
-async def test_agentic_persistent_router_503_fails_after_one_wait(monkeypatch, lifecycle_enabled):
+async def test_agentic_persistent_router_503_fails_request_after_one_wait(monkeypatch, lifecycle_enabled):
     shard, _group, session, ir = _router_recovery_shard()
-    calls, failures = [], []
+    calls = []
     adapter = _backend_adapter(lifecycle_enabled=lifecycle_enabled)
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
 
@@ -2169,14 +2144,10 @@ async def test_agentic_persistent_router_503_fails_after_one_wait(monkeypatch, l
         calls.append(payload["rid"])
         raise _router_503()
 
-    async def handle_failure(_session, error):
-        failures.append(error)
-
     async def sleep(_seconds):
         pass
 
     shard._generation_backend = adapter
-    shard._handle_infra_failure = handle_failure
     monkeypatch.setattr(runtime_mod, "post", rejected)
     monkeypatch.setattr(asyncio, "sleep", sleep)
     task = asyncio.create_task(shard._run_ir(session, ir))
@@ -2184,7 +2155,8 @@ async def test_agentic_persistent_router_503_fails_after_one_wait(monkeypatch, l
     await task
 
     assert len(calls) == 2
-    assert len(failures) == 1 and isinstance(failures[0], RuntimeGroupError)
+    with pytest.raises(RuntimeError, match="no available workers"):
+        await ir.waiter
     assert not ir.backend_started
     assert await adapter.close_session(session.session_id, timeout_s=1)
     assert not adapter._requests
@@ -2291,7 +2263,7 @@ async def test_shard_response_loss_aborts_original_wire_id_and_retains_failed_cl
         await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True), 2)
     assert len(generated) == 1
     assert aborted
-    assert isinstance(session.result_cell.payload, RuntimeGroupError)
+    assert session.result_cell.dropped
     assert session.live_irs == ({ir} if abort_failures else set())
     assert await adapter.close_session(session.session_id, timeout_s=1)
     if abort_failures:
@@ -2341,7 +2313,7 @@ async def test_shard_failed_request_cleanup_survives_finish_and_cancellation(mon
     assert shard._pending_backend_cleanups
     finishing = None
     if finish_mode == "concurrent-finish":
-        finishing = asyncio.create_task(shard._finish_session(session, None))
+        finishing = asyncio.create_task(shard.drop_session(session.session_id))
         await asyncio.wait_for(asyncio.shield(finishing), 2)
     acknowledge.set()
     await asyncio.wait_for(asyncio.gather(runner, return_exceptions=True), 2)
@@ -2430,7 +2402,7 @@ async def test_terminal_cleanup_aborts_generation_registered_after_first_ack(mon
         monkeypatch.setattr(service_mod, "_SESSION_CLOSE_TIMEOUT_S", 0.05)
     ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
     await asyncio.wait_for(sent.wait(), 2)
-    await shard._finish_session(session, None)
+    await shard.drop_session(session.session_id)
     await asyncio.wait_for(first_abort.wait(), 2)
     assert session.result_cell.terminal and ir.backend_started
     if timeout_before_registration:
@@ -2684,7 +2656,7 @@ async def test_managed_session_finish_publishes_before_pending_bind_cleanup():
     task = asyncio.create_task(shard._run_ir(session, ir))
     ir.runner_task = task
     await entered.wait()
-    closing = asyncio.create_task(shard._finish_session(session, None))
+    closing = asyncio.create_task(shard.drop_session(session.session_id))
     assert await asyncio.wait_for(closing, 2) is None
     assert session.result_cell.terminal and session not in group.sessions
     assert manager.publication(0).session_count == 1
@@ -2707,7 +2679,7 @@ async def test_managed_cleanup_failure_keeps_result_and_retries_release(failure_
     )
     if failure_stage == "release":
         shard._lora_runtime.release = remote(AsyncMock(side_effect=TimeoutError("release unavailable")))
-    await shard._finish_session(session, None)
+    await shard.drop_session(session.session_id)
     while shard._agent_cleanup_tasks:
         await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True), 2)
     assert session.result_cell.dropped and not group.sessions
@@ -2811,7 +2783,7 @@ async def test_managed_generation_transport_error_aborts_and_ends_session():
     ir.runner_task = task
     await asyncio.wait_for(task, 2)
     backend.generate.assert_awaited_once()
-    assert isinstance(session.result_cell.payload, RuntimeGroupError)
+    assert session.result_cell.dropped
     assert session.session_id not in shard._session_records
     while shard._agent_cleanup_tasks:
         await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks)), 2)
@@ -2903,7 +2875,7 @@ async def test_managed_transport_failure_and_concurrent_finish_do_not_wait_on_ea
     runner = asyncio.create_task(shard._run_ir(session, ir))
     ir.runner_task = runner
     await entered.wait()
-    finishing = asyncio.create_task(shard._finish_session(session, None))
+    finishing = asyncio.create_task(shard.drop_session(session.session_id))
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     resume.set()
@@ -2948,7 +2920,7 @@ async def test_managed_prepare_gate_does_not_bind_and_failed_fleet_injection_clo
         handle.shutdown.remote.assert_awaited_once()
 
 
-async def test_pause_abort_propagates_ordinary_error_after_finalization() -> None:
+async def test_pause_abort_ignores_error_after_finalization() -> None:
     shard, _group, session, ir = _router_recovery_shard()
     runner_done = asyncio.Event()
 
@@ -2962,8 +2934,7 @@ async def test_pause_abort_propagates_ordinary_error_after_finalization() -> Non
     ir.backend_started = True
     ir.runner_task = asyncio.create_task(runner_done.wait())
 
-    with pytest.raises(RuntimeError, match="abort failed"):
-        await shard._interrupt_running_requests()
+    await shard._interrupt_running_requests()
 
 
 @pytest.mark.asyncio
@@ -3095,7 +3066,7 @@ async def test_agentic_reference_r3_resumes_and_transfers_original_routes(monkey
         sample.reward = 1.0
         transport = service_mod.SessionExportTransport(exports=({"sample_payload": sample.to_dict()},))
         shard._schedule_agent_cleanup = lambda *_: None
-        await shard._finish_session_once(session, transport)
+        shard._complete_session_locked(session, transport)
         assert not session.replay.refs and set(group.replay.refs.values()) == {first, second}
         if cp_size == 0:
             shard._trajectory_recorder = SimpleNamespace(record_export_failure=MagicMock())
@@ -3112,16 +3083,17 @@ async def test_agentic_reference_r3_resumes_and_transfers_original_routes(monkey
                 dropping = asyncio.create_task(shard.drop_group(group.group_id))
                 try:
                     await asyncio.wait_for(discard_started.wait(), 2)
-                    with pytest.raises(RuntimeGroupError, match="group being discarded"):
-                        await shard.take_session_results(group.group_id, (session.session_id,))
-                    with pytest.raises(RuntimeGroupError, match="group being discarded"):
-                        await shard.release_group(group.group_id)
+                    assert await shard.take_session_results(group.group_id, (session.session_id,)) == (None,)
+                    await shard.release_group(group.group_id)
                 finally:
                     fail_discard.set()
-                    with pytest.raises(TimeoutError, match="discard acknowledgement lost"):
-                        await dropping
+                    await dropping
+                    while shard._agent_cleanup_tasks:
+                        await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
             assert set(group.replay.refs.values()) == {first, second} and body.blocks
             await shard.drop_group(group.group_id)
+            while shard._agent_cleanup_tasks:
+                await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
             assert not body.blocks and not inventory.state["objects"]
             return
         await shard.release_group(group.group_id)
@@ -3286,7 +3258,7 @@ async def test_agentic_media_holds_follow_selected_lineage_and_retired_responses
         assert prior.rollout_replay_refs["mm_embedding"]["media"] == [first]
         assert sample.rollout_replay_refs["mm_embedding"]["media"] == second
         shard._schedule_agent_cleanup = lambda *_: None
-        await shard._finish_session_once(
+        shard._complete_session_locked(
             session, service_mod.SessionExportTransport(exports=({"sample_payload": sample.to_dict()},))
         )
         assert set(group.replay.media) == {entry["lease"] for entry in second}

@@ -110,11 +110,9 @@ class PrepareDomain:
         # A completed Prepare task owns a registered stream even when it was
         # never leased. Cancelling that already-done task cannot release it.
         streams = {outcome[0].group_id: outcome[0] for outcome in outcomes if isinstance(outcome, tuple)}
-        drops = await asyncio.gather(
-            *(self.runtime_domain.drop_group(stream) for stream in streams.values()), return_exceptions=True
-        )
-        for outcome in (*outcomes, *drops):
-            if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
+        await asyncio.gather(*(self.runtime_domain.drop_group(stream) for stream in streams.values()))
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException) and not isinstance(outcome, (Exception, asyncio.CancelledError)):
                 raise outcome
 
     async def discard_step(self) -> None:

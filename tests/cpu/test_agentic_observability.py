@@ -30,7 +30,7 @@ from relax.agentic.observability import (
     resolve_shard_ordinal,
     sample_reward_fields,
 )
-from relax.agentic.pipeline import GroupExport, SampleExport, SessionExport, TrainingFieldArtifact
+from relax.agentic.pipeline import GroupExport, SampleExport, SessionExport, SessionSpec, TrainingFieldArtifact
 from relax.agentic.pipeline.transfer import TransferDomain
 from relax.agentic.session.state import SessionForest, check_messages
 from relax.agentic.stage_recorder import (
@@ -85,6 +85,7 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "agentic_obs_train_generation_id": "generation",
         "dump_agentic_obs_media": False,
         "agentic_prelaunch": False,
+        "agent_max_restarts": 0,
         "num_rollout": 10,
         "reward_key": None,
         "use_rollout_routing_replay": False,
@@ -660,7 +661,10 @@ def _obs_pipeline(module, args):
     pipeline._record_rollout = AsyncMock()  # These fixtures exercise trajectory ownership, not rollout membership.
     pipeline.prepare_domain = SimpleNamespace(close_step=lambda: None, discard_step=AsyncMock(), shutdown=AsyncMock())
     pipeline.runtime_domain = SimpleNamespace(
-        pause_generation=AsyncMock(), trim_memory=AsyncMock(), shutdown=AsyncMock()
+        pause_generation=AsyncMock(),
+        trim_memory=AsyncMock(),
+        shutdown=AsyncMock(),
+        schedule_replay_cleanup=lambda *_: None,
     )
     pipeline.transfer_domain = SimpleNamespace(
         flush_batches=lambda: (),
@@ -844,12 +848,10 @@ def test_step_close_records_groups_completed_during_barriers(tmp_path, rollout_m
 
 
 @pytest.mark.asyncio
-async def test_shutdown_releases_batch_cancelled_before_transfer(tmp_path, rollout_module, monkeypatch):
+async def test_shutdown_releases_batch_cancelled_before_transfer(tmp_path, rollout_module):
     pipeline = _obs_pipeline(rollout_module, _obs_args(tmp_path))
     pipeline._changed = asyncio.Event()
     group = _group("cancelled", export_ids=[42])
-    discard = AsyncMock()
-    monkeypatch.setattr(rollout_module.replay_data_manager, "discard_async", discard)
     pipeline._submit_tq_batch(pipeline._active_step, (7, (group,), True))
     (task,) = pipeline._active_step.tq_put_tasks
     task.cancel()
@@ -857,11 +859,10 @@ async def test_shutdown_releases_batch_cancelled_before_transfer(tmp_path, rollo
     await pipeline.shutdown()
 
     assert task.cancelled()
-    discard.assert_awaited_once_with(group.samples)
     assert not pipeline._finalized_groups
 
 
-def test_shutdown_records_all_completed_owners_before_propagating_error(tmp_path, rollout_module):
+def test_shutdown_records_all_completed_owners_without_propagating_group_error(tmp_path, rollout_module):
     args = _obs_args(tmp_path, use_dynamic_global_batch_size=False, fully_async=False, rollout_batch_size=4)
 
     async def scenario():
@@ -882,8 +883,7 @@ def test_shutdown_records_all_completed_owners_before_propagating_error(tmp_path
 
         pipeline._active_group_tasks = [asyncio.create_task(completed()), asyncio.create_task(failed())]
         await asyncio.gather(*pipeline._active_group_tasks, return_exceptions=True)
-        with pytest.raises(RuntimeError, match="group failure"):
-            await pipeline._shutdown()
+        await pipeline._shutdown()
         pipeline.runtime_domain.shutdown.assert_awaited_once()
         assert not pipeline.transfer_domain.pending_groups()
         assert not pipeline._stage_recorder._appenders
@@ -1341,7 +1341,11 @@ def test_controlled_sibling_failure_retires_existing_exports(tmp_path, rollout_m
         stream = SimpleNamespace(
             group_id="g", session_results=(SimpleNamespace(session_id="s", completion=completed),)
         )
-        runtime = SimpleNamespace(collect_group=AsyncMock(return_value=None), drop_group=AsyncMock())
+        runtime = SimpleNamespace(
+            collect_group=AsyncMock(return_value=None),
+            drop_group=AsyncMock(),
+            schedule_replay_cleanup=lambda *_: None,
+        )
         recorder = StageRecorder(args)
         result = await rollout_module._run_group(
             runtime, RewardDomain(args, "train", None), stream, stage_recorder=recorder, rollout_id=7
@@ -1437,9 +1441,9 @@ def test_shard_drop_retires_only_exports_still_owned_by_shard(tmp_path, rollout_
     args = _obs_args(tmp_path)
     shard = object.__new__(service.AgenticSessionShard.__ray_metadata__.modified_class)
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=3)
-    unclaimed = service._SessionResultCell()
+    unclaimed = service._SessionResultCell(SessionSpec(session_id="unclaimed"))
     unclaimed.publish(SessionExportTransport(exports=({"sample_payload": {"sample_export_id": 7}},)))
-    delivered = service._SessionResultCell()
+    delivered = service._SessionResultCell(SessionSpec(session_id="delivered"))
     delivered.publish(SessionExportTransport(exports=({"sample_payload": {"sample_export_id": 8}},)))
     delivered.take()
     group = service.ResidentGroup("train", "g", {"unclaimed": unclaimed, "delivered": delivered}, [])
@@ -1583,7 +1587,8 @@ def test_cleanup_failure_preserves_published_export(tmp_path, rollout_module, mo
     shard._notify_state_change = lambda group=None: None
     shard._agent_cleanup_tasks = set()
     shard._pending_backend_cleanups = {}
-    cell = service._SessionResultCell()
+    shard._pending_group_replay_cleanups = {}
+    cell = service._SessionResultCell(SessionSpec(session_id="s"))
     group = service.ResidentGroup("train", "g", {"s": cell}, [])
     session = service._SessionRecord(group=group, session_id="s", session_sampling_params={}, result_cell=cell)
     group.sessions.append(session)
@@ -1600,7 +1605,8 @@ def test_cleanup_failure_preserves_published_export(tmp_path, rollout_module, mo
         session.live_irs.add(ir)
         session.phase = service.SessionPhase.FINALIZING
         outcome = SessionExportTransport(exports=({"sample_payload": {"sample_export_id": 7}},))
-        await shard._finish_session_once(session, outcome)
+        session.result_cell.publish(outcome)
+        await shard.drop_session(session.session_id)
         assert cell.payload is outcome and not group.sessions and not shard._session_records
         if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
@@ -1789,8 +1795,12 @@ def test_runtime_inventory_covers_prepare_failure_before_any_export(
                 "_build_session_specs",
                 lambda *a, **kw: (_ for _ in ()).throw(ValueError("invalid input")),
             )
-        with pytest.raises((RuntimeError, ValueError)):
-            await runtime.prepare_group(GroupInput("g", [Sample(prompt="q") for _ in range(3)]))
+        prepare = runtime.prepare_group(GroupInput("g", [Sample(prompt="q") for _ in range(3)]))
+        if remote_unknown:
+            with pytest.raises(RuntimeError, match="prepare broke"):
+                await prepare
+        else:
+            assert await prepare is None
         await runtime._inventory.aclose()
         assert runtime._resident_group_permits._value == 1
 
@@ -1853,13 +1863,48 @@ def _session_observation_fixture(tmp_path):
     shard._generation_gate_lock = asyncio.Lock()
     shard._agent_cleanup_tasks = set()
     shard._pending_backend_cleanups = {}
-    cell = service._SessionResultCell()
+    shard._pending_group_replay_cleanups = {}
+    cell = service._SessionResultCell(SessionSpec(session_id="s"))
     group = service.ResidentGroup("train", "g", {"s": cell}, [], ownership=service.GroupOwnership.RUNTIME)
     session = service._SessionRecord(group, "s", {}, cell, observation=SessionObservation())
     group.sessions.append(session)
     shard._session_records = {"s": session}
     shard._groups = {"g": group}
     return shard, session
+
+
+def test_restart_observation_uses_last_attempt(tmp_path):
+    from relax.agentic.pipeline import SessionExportTransport
+    from relax.agentic.runner import AgentExecutionError
+
+    async def scenario():
+        shard, session = _session_observation_fixture(tmp_path)
+        shard.args.agent_max_restarts = 1
+        shard._start_session = lambda replacement, _session_input: None
+        session.forest = SessionForest.create_empty(session_id="s", group_index=0, index=0, metadata={})
+        session.observation.begin_attempt("old-request", 0)
+        session.observation.generated_tokens = 936
+        session.observation.diagnostics.append({"reason_code": "old-attempt-error"})
+        error = AgentExecutionError("agent failed", reason_code="agent_exit_nonzero", return_code=1)
+        await shard._fail_session(session, error, allow_restart=True)
+        replacement = session.group.sessions[0]
+        assert replacement is not session
+        replacement.observation.begin_attempt("new-request", 0)
+        replacement.observation.generated_tokens += 7
+        replacement.observation.finish_call("new-request", "completed")
+        replacement.result_cell.publish(SessionExportTransport(exports=()))
+        await shard.drop_session(replacement.session_id)
+        while shard._agent_cleanup_tasks:
+            await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
+        await shard._trajectory_recorder.aclose()
+
+    asyncio.run(scenario())
+    (event,) = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
+    assert event["session_id"] == "s" and event["status"] == "completed" and event["is_terminal"]
+    assert event["request_count"] == event["attempt_count"] == 1
+    assert event["generated_tokens"] == 7
+    assert [call["request_id"] for call in event["llm_calls"]] == ["new-request"]
+    assert event.get("diagnostics") is None
 
 
 @pytest.mark.parametrize("failure_code", ["agent_timeout", "agent_exit_nonzero", "agent_output_invalid"])
@@ -1873,8 +1918,8 @@ def test_session_failure_has_single_terminal_without_export(tmp_path, rollout_mo
         session.observation.generated_tokens = 936
         error = AgentExecutionError("agent failed", reason_code=failure_code)
         await asyncio.gather(
-            shard._handle_controlled_agent_failure(session, error),
-            shard._handle_controlled_agent_failure(session, error),
+            shard._fail_session(session, error),
+            shard._fail_session(session, error),
         )
         shard._observe_session(session, "rollout", "running")
         if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
@@ -1939,8 +1984,8 @@ def test_session_attempt_tokens_include_abort_and_cleanup_result(
 
         async def generate(**kw):
             if late_result:
-                cleanup.append(asyncio.create_task(shard._finish_session(session, None)))
-                while session.finish_task is None:
+                cleanup.append(asyncio.create_task(shard.drop_session(session.session_id)))
+                while not session.result_cell.terminal:
                     await asyncio.sleep(0)
                 return BackendGenerateResult([3, 4, 5], [-1.0] * 3, "stop", {"queue_time": 0.03}, 0.1)
             shard._train_generation_open = False
@@ -1961,7 +2006,7 @@ def test_session_attempt_tokens_include_abort_and_cleanup_result(
             )
             shard._dispatch_queued_irs_locked(session)
             await ir.runner_task
-            await shard._finish_session(session, None)
+            await shard.drop_session(session.session_id)
         if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
         await shard._trajectory_recorder.aclose()
@@ -2054,6 +2099,7 @@ def test_managed_agent_logs_and_structured_failure_survive_temp_cleanup(tmp_path
                     mode
                 ]
             )
+            assert caught.value.return_code == (1 if mode == "nonzero" else 0 if mode == "timeout" else None)
         assert process.observation_log_ref == "logs/s.log"
         assert process.active_ms >= 0 and all(path.exists() for path in workdirs)
         # The daemon owns these directories until descendant cleanup finishes.
@@ -2172,7 +2218,8 @@ def test_session_cleanup_diagnostics_do_not_change_success(tmp_path, rollout_mod
         shard._generation_backend.close_session = AsyncMock(return_value=False)
         session.observation.export_ids = [(3 << 56) + 1]
         outcome = SessionExportTransport(exports=({"sample_payload": {"sample_export_id": (3 << 56) + 1}},))
-        await shard._finish_session(session, outcome)
+        session.result_cell.publish(outcome)
+        await shard.drop_session(session.session_id)
         assert session.result_cell.payload is outcome
         if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
@@ -2206,14 +2253,12 @@ def test_shutdown_records_terminal_session_before_closing_writer(tmp_path, rollo
         shard._generation_backend.close_session = close
         shard._generation_backend.shutdown = AsyncMock()
         outcome = SessionExportTransport(exports=())
-        await shard._finish_session(session, outcome)
+        session.result_cell.publish(outcome)
+        await shard.drop_session(session.session_id)
         await entered.wait()
         assert session.result_cell.payload is outcome
-        with pytest.raises(service.RuntimeGroupError, match="Backend cleanup is unconfirmed"):
-            await asyncio.wait_for(shard.shutdown(), 1)
-        shard._generation_backend.shutdown.assert_not_awaited()
-        acknowledge.set()
         await asyncio.wait_for(shard.shutdown(), 1)
+        acknowledge.set()
 
     asyncio.run(scenario())
     rows = _read_jsonl(tmp_path / "run_test/stages/shard_00.jsonl")
@@ -2246,7 +2291,8 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
             output_records=(),
             finalize_events={},
         )
-        await shard._finish_session(session, transport)
+        session.result_cell.publish(transport)
+        await shard.drop_session(session.session_id)
         sample = TrainingFieldArtifact(sample_payload=transport.exports[0]["sample_payload"]).to_sample()
         group = GroupExport("g", (SessionExport(exports=(SampleExport(name=None, sample=sample),)),))
         completion = asyncio.get_running_loop().create_future()
@@ -2374,7 +2420,8 @@ def test_admitted_calls_rejected_before_generation_remain_in_session_timeline(tm
                 )
         assert not session.live_irs
         # An agent can recover from failed calls and finish without exporting them.
-        await shard._finish_session(session, SessionExportTransport(exports=()))
+        session.result_cell.publish(SessionExportTransport(exports=()))
+        await shard.drop_session(session.session_id)
         if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
         await shard._trajectory_recorder.aclose()
@@ -2392,11 +2439,9 @@ def test_admitted_calls_rejected_before_generation_remain_in_session_timeline(tm
     assert "progress" not in event and "phase" not in event
 
 
-@pytest.mark.parametrize("before_backend", [True, False])
-def test_request_infra_failure_closes_call_as_failed(tmp_path, rollout_module, before_backend):
+def test_request_infra_failure_closes_call_as_failed(tmp_path, rollout_module):
     from contextlib import asynccontextmanager
 
-    from relax.agentic.pipeline import RuntimeGroupError
     from relax.agentic.session.state import InflightRequest, RequestKind
 
     async def scenario():
@@ -2404,13 +2449,12 @@ def test_request_infra_failure_closes_call_as_failed(tmp_path, rollout_module, b
         session.observation.begin_call("req")
 
         @asynccontextmanager
-        async def permit(*args):
-            if before_backend:
-                raise RuntimeGroupError("admission failed")
+        async def permit(*_args):
             yield
 
         shard._admission_lease = shard._sglang_request_permit = permit
-        shard._generation_backend.generate = AsyncMock(side_effect=RuntimeGroupError("backend failed"))
+
+        shard._generation_backend.generate = AsyncMock(side_effect=RuntimeError("backend failed"))
         ir = InflightRequest(
             "req",
             "root",
@@ -2433,10 +2477,8 @@ def test_request_infra_failure_closes_call_as_failed(tmp_path, rollout_module, b
     (call,) = event["llm_calls"]
     assert event["status"] == call["status"] == "failed"
     assert event["llm_calls_complete"] and call["reason_code"] == "request_infra_failed"
-    assert len(call["attempts"]) == (0 if before_backend else 1)
-    if not before_backend:
-        assert call["attempts"][0]["status"] == "failed"
-        assert event["generated_tokens"] is None and not event["token_count_complete"]
+    assert call["attempts"][0]["status"] == "failed"
+    assert event["generated_tokens"] is None and not event["token_count_complete"]
 
 
 @pytest.mark.parametrize("stage", ["reward", "filter"])
@@ -2504,8 +2546,7 @@ def test_registration_error_after_shard_execution_has_only_one_session_end(tmp_p
             _obs_args(tmp_path, rollout_global_dataset=False), "train", [binding], 1
         )
         runtime._start_shard_observers = lambda: None
-        with pytest.raises(RuntimeError, match="launch failed"):
-            await runtime.prepare_group(GroupInput("g", [Sample(prompt="q"), Sample(prompt="q")]))
+        assert await runtime.prepare_group(GroupInput("g", [Sample(prompt="q"), Sample(prompt="q")])) is None
         assert not shard._groups and not shard._session_records
         await runtime._inventory.aclose()
         if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
@@ -2515,14 +2556,19 @@ def test_registration_error_after_shard_execution_has_only_one_session_end(tmp_p
     asyncio.run(scenario())
     events = [row for path in (tmp_path / "run_test/stages").glob("*.jsonl") for row in _read_jsonl(path)]
     assert len(events) == 4
+    terminals = []
     for session_id in {row["session_id"] for row in events}:
         pair = sorted((row for row in events if row["session_id"] == session_id), key=lambda row: row["event_seq"])
-        assert [row["status"] for row in pair] == ["start", "failed"]
         assert pair[0]["stage_id"] == pair[1]["stage_id"]
         assert pair[1]["llm_calls"] == [] and pair[1]["llm_calls_complete"]
         terminal = pair[1]
-        assert terminal["is_terminal"] and terminal["reason_code"] == "session_prepare_failed"
+        assert terminal["is_terminal"]
         assert terminal["request_count"] == terminal["attempt_count"] == terminal["generated_tokens"] == 0
+        terminals.append(terminal)
+    assert {(row["status"], row["reason_code"]) for row in terminals} == {
+        ("failed", "session_prepare_failed"),
+        ("cancelled", "group_member_failed"),
+    }
 
 
 @pytest.mark.parametrize("reason_code", ["oversampling", "shutdown", "group_member_failed"])
@@ -2574,7 +2620,7 @@ def test_call_cancelled_during_compilation_keeps_its_actual_end(tmp_path, rollou
         assert call["status"] == "cancelled" and call["attempts"] == []
         call_end = call["finished_at"]
         assert call_end is not None
-        await shard._finish_session(session, None)
+        await shard.drop_session(session.session_id)
         assert call["finished_at"] == call_end
         if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
@@ -2686,7 +2732,7 @@ def test_first_request_group_boundaries_preserve_gating_and_cleanup(tmp_path, ro
         else:
             assert not events
         session.live_irs.clear()
-        await shard._finish_session(session, None)
+        await shard.drop_session(session.session_id)
         if hasattr(shard, "_agent_cleanup_tasks") and shard._agent_cleanup_tasks:
             await asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True)
         await shard._trajectory_recorder.aclose()

@@ -105,6 +105,31 @@ and propagates it to every Ray worker via `--runtime-env-json`. Set
 `APPTAINER_IMAGE_PATH` explicitly to override (e.g. shared NFS path for
 multi-node).
 
+The training scripts allow one replacement attempt after an eligible agent
+failure. Set `AGENT_MAX_RESTARTS=0` to disable it; the framework flag
+`--agent-max-restarts` defaults to zero. The final successful attempt supplies
+the Session dump fields. SIGTERM lets the agent close its sandbox, and the
+per-attempt supervisor reaps remaining descendants in the background. Sandbox
+files stay under `RELAX_SESSION_IO_DIR` until the process tree exits.
+
+### Apptainer configuration
+
+When using a custom `SANDBOX_CONFIG_PATH`, keep the sandbox isolation settings aligned with the packaged config:
+
+```yaml
+cleanenv: true
+pid_isolation: true
+home_dir: null
+```
+
+The backend rejects other values because the sandbox process, environment, and home directory must remain isolated.
+
+### Agent logs
+
+The training scripts write one persistent log per agent run under `log/agent/<timestamp>/`. These logs are outside
+`RELAX_SESSION_IO_DIR`, so Relax does not delete them. Remove expired timestamp directories according to the storage
+policy of the machine running the recipe.
+
 ## Text search
 
 Text search defaults to a deterministic, offline mock. No search service, network

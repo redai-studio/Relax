@@ -16,7 +16,7 @@ import time
 import uuid
 from argparse import Namespace
 from collections import deque
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from typing import Any, Deque, List, Optional, Tuple, cast
 
@@ -26,7 +26,6 @@ from relax.agentic import format_agentic_event
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
-    RuntimeGroupError,
 )
 from relax.agentic.pipeline.prepare import PrepareDomain
 from relax.agentic.pipeline.reward import RewardDomain
@@ -238,7 +237,10 @@ async def _run_group(
     except BaseException as error:
         reward_domain.discard_group_progress(stream)
         await runtime_domain.drop_group(stream)
-        if stage_recorder is not None and not isinstance(error, asyncio.CancelledError):
+        if not isinstance(error, Exception):
+            raise
+        logger.warning("Dropping failed agentic group group_id=%s: %s", stream.group_id, error)
+        if stage_recorder is not None:
             if observation is not None:
                 observation.terminal_drop_recorded = True
             await stage_recorder.record_stream_dropped(
@@ -247,13 +249,13 @@ async def _run_group(
                 stage="execution",
                 reason=f"{type(error).__name__}: {error}",
                 reason_code="group_execution_failed",
-                category="infra" if isinstance(error, RuntimeGroupError) else "execution",
+                category="infra",
             )
-        raise
+        return None
     finally:
         if not handed_off and collect.done() and not collect.cancelled() and collect.exception() is None:
             if (group := collect.result()) is not None:
-                await replay_data_manager.discard_async(group.samples)
+                runtime_domain.schedule_replay_cleanup(group.samples, stream.group_id)
 
 
 class AgenticResidentPipeline:
@@ -814,14 +816,14 @@ class AgenticResidentPipeline:
         # Preserve accepted but not yet detached groups until their producers
         # have stopped; the cancellation helper records all successful results.
         self._finalized_groups.extend(self.transfer_domain.pending_groups())
-        first_error: Optional[BaseException] = None
+        durability_error: Optional[BaseException] = None
         tq_put_tasks = self._active_step.tq_put_tasks if self._active_step is not None else {}
         tasks = tuple(tq_put_tasks)
         for task in tasks:
             task.cancel()
         for outcome in await asyncio.gather(*tasks, return_exceptions=True):
             if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
-                first_error = outcome
+                durability_error = outcome
                 break
         for task in tasks:
             self._finalized_groups.extend(tq_put_tasks.pop(task, []))
@@ -832,14 +834,12 @@ class AgenticResidentPipeline:
             self._cancel_active_group_tasks,
             self.runtime_domain.shutdown,
         ):
-            try:
+            with suppress(Exception):
                 await cleanup()
-            except BaseException as error:
-                if first_error is None:
-                    first_error = error
-        await self._stage_recorder.aclose()
-        if first_error is not None:
-            raise first_error
+        with suppress(Exception):
+            await self._stage_recorder.aclose()
+        if durability_error is not None:
+            raise durability_error
 
     async def _cancel_active_group_tasks(
         self,
@@ -865,9 +865,12 @@ class AgenticResidentPipeline:
         self._finalized_groups.extend(outcome for outcome in outcomes if isinstance(outcome, GroupExport))
         groups = tuple(self._finalized_groups)
         self._finalized_groups.clear()
-        await replay_data_manager.discard_async([sample for group in groups for sample in group.samples])
         if rollout_id is None:
             rollout_id = self._active_step.rollout_id if self._active_step is not None else -1
+        self.runtime_domain.schedule_replay_cleanup(
+            [sample for group in groups for sample in group.samples],
+            f"rollout:{rollout_id}",
+        )
         if self._stage_recorder.enabled:
             await self._stage_recorder.record_groups_dropped(groups, rollout_id=rollout_id, stage=stage, reason=reason)
             for outcome, observation in zip(outcomes, observations, strict=True):
@@ -880,7 +883,7 @@ class AgenticResidentPipeline:
                         observation.stream, rollout_id=rollout_id, stage=stage, reason=reason
                     )
         for outcome in outcomes:
-            if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
+            if isinstance(outcome, BaseException) and not isinstance(outcome, (Exception, asyncio.CancelledError)):
                 raise outcome
 
 
@@ -1292,7 +1295,8 @@ async def eval_rollout(args, rollout_id: int) -> RolloutFnEvalOutput:
         )
         return result
     finally:
-        await recorder.aclose()
+        with suppress(Exception):
+            await recorder.aclose()
 
 
 async def _eval_rollout(
