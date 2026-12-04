@@ -132,7 +132,8 @@ class Handler(BaseHTTPRequestHandler):
 def router(tmp_path, request):
     regular = getattr(request, "param", None) == "regular"
     session_policy = getattr(request, "param", None) == "session"
-    pd_retry = getattr(request, "param", None) in ("pd-retry", "session")
+    empty_prefill = getattr(request, "param", None) == "pd-empty-prefill"
+    pd_retry = getattr(request, "param", None) in ("pd-retry", "session", "pd-empty-prefill")
     tokenizer = tmp_path / "tokenizer"
     tokenizer.mkdir()
     (tokenizer / "tokenizer.json").write_text(
@@ -192,6 +193,10 @@ def router(tmp_path, request):
     elif pd_retry:
         worker_args.remove("--disable-retries")
         worker_args.extend(["--dp-aware", "--retry-max-retries", "5"])
+    if empty_prefill:
+        position = worker_args.index("--prefill")
+        del worker_args[position : position + 2]
+        worker_args.append("--disable-retries")
     if session_policy:
         worker_args.extend(["--decode-policy", "session_least_load"])
     command = [
@@ -233,7 +238,7 @@ def router(tmp_path, request):
                 try:
                     with urlopen(url + "/workers", timeout=0.2) as request:
                         state = json.load(request)
-                    if len(state.get("workers", [])) == (4 if pd_retry else 2) and all(
+                    if len(state.get("workers", [])) == (2 if empty_prefill else 4 if pd_retry else 2) and all(
                         w["is_healthy"] for w in state["workers"]
                     ):
                         break
@@ -430,3 +435,70 @@ def test_pd_prefill_failure_is_not_hidden_by_decode_error(router, stream, prefil
     body = outcome["body"].lower()
     assert "prefill" in body
     assert len(prefill.received) == len(worker.received) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router", ["pd-empty-prefill"], indirect=True)
+async def test_pd_worker_recovery_uses_the_native_predispatch_receipt(router, monkeypatch):
+    import asyncio
+    from argparse import Namespace
+    from types import SimpleNamespace
+
+    import httpx
+
+    from relax.engine.rollout.sglang_rollout import _post_generation
+    from relax.utils import http_utils
+
+    url, (p, d) = router
+    first_failure = asyncio.Event()
+    errors = []
+
+    async def observe(response):
+        if response.status_code == 503:
+            await response.aread()
+            errors.append(response.json())
+            first_failure.set()
+
+    def register_prefill():
+        with urlopen(
+            Request(
+                url + "/workers",
+                data=json.dumps({"url": p.url, "worker_type": "prefill", "bootstrap_port": 1}).encode(),
+                headers={"Content-Type": "application/json"},
+            ),
+            timeout=5,
+        ) as response:
+            assert response.status == 202
+        deadline = time.monotonic() + 6
+        while True:
+            with urlopen(url + "/workers", timeout=2) as response:
+                workers = json.load(response)["workers"]
+            if len(workers) == 4 and all(worker["is_healthy"] for worker in workers):
+                return
+            assert time.monotonic() < deadline, workers
+            time.sleep(0.01)
+
+    async with httpx.AsyncClient(event_hooks={"response": [observe]}) as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+        task = asyncio.create_task(
+            _post_generation(
+                Namespace(fully_async=True, router_cb_timeout_duration_secs=0),
+                SimpleNamespace(abort_event=asyncio.Event()),
+                url + "/generate",
+                {"input_ids": [1, 2, 3], "sampling_params": {"max_new_tokens": 1}},
+                None,
+                False,
+            )
+        )
+        try:
+            await asyncio.wait_for(first_failure.wait(), timeout=5)
+            assert errors[0]["error"]["code"] == "no_available_workers"
+            assert not p.received and not d.received
+            await asyncio.to_thread(register_prefill)
+            result = await asyncio.wait_for(task, timeout=10)
+            assert result["text"] == "中文"
+            assert len(p.received) == len(d.received) == 1
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

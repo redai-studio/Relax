@@ -186,7 +186,7 @@ async def test_resident_teacher_tracks_original_session(monkeypatch, cancel) -> 
         prefix = f"mopd/by_teacher/{teacher}/"
         return metrics[prefix + "responses"], metrics[prefix + "awaiting_submission"]
 
-    async def start_group(mode, teacher, session_specs):
+    async def start_group(mode, teacher, session_specs, *, startup_metrics_scope: str):
         assert all(spec.metadata["teacher_id"] == teacher for spec in session_specs)
         specs[teacher] = session_specs[0]
         shard.group_streams[teacher].first_request_barrier.set_result(True)
@@ -582,7 +582,7 @@ async def test_prepare_gate_defers_unstarted_groups_and_adhoc_refills_current_ga
     shard = SimpleNamespace(actor_name="shard", handle=handle, group_streams={}, next_session_number=0)
     runtime = RuntimeDomain(Namespace(rollout_global_dataset=False), "train", [shard], concurrency=2)
 
-    async def exit_before_first_ir(_mode: str, group_id: str, _requests: Any) -> None:
+    async def exit_before_first_ir(_mode: str, group_id: str, _requests: Any, *, startup_metrics_scope: str) -> None:
         stream = shard.group_streams[group_id]
         stream.first_request_barrier.set_result(False)
         for result in stream.session_results:

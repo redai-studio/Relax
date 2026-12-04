@@ -773,7 +773,7 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
     assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {secret}"}
 
 
-@pytest.mark.parametrize("suffix", [".json", ".yaml", ".toml"])
+@pytest.mark.parametrize("suffix", [".json", ".yaml", ".toml", ".yaml-date"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_file_hicache_config_enables_versioned_weight_control(
     monkeypatch, sglang_engine_module, tmp_path, suffix, enabled
@@ -781,11 +781,12 @@ def test_file_hicache_config_enables_versioned_weight_control(
     import json
 
     module = sglang_engine_module
-    config = tmp_path / ("cache" + suffix)
+    config = tmp_path / ("cache" + (".yaml" if suffix == ".yaml-date" else suffix))
     contents = {
         ".json": json.dumps({"relax_weight_versioned_cache": enabled, "extra_backend_tag": "run-layout"}),
         ".yaml": f"relax_weight_versioned_cache: {str(enabled).lower()}\nextra_backend_tag: run-layout\n",
         ".toml": f'relax_weight_versioned_cache = {str(enabled).lower()}\nextra_backend_tag = "run-layout"\n',
+        ".yaml-date": f"relax_weight_versioned_cache: {str(enabled).lower()}\nextra_backend_tag: 2026-12-04\n",
     }
     config.write_text(contents[suffix])
     key = tmp_path / "admin.key"
@@ -810,10 +811,13 @@ def test_file_hicache_config_enables_versioned_weight_control(
     assert engine._weight_versioned_hicache is enabled
     effective = engine._init_external.call_args.args[0]
     assert effective.get("admin_api_key") == ("shared-test-admin" if enabled else None)
-    assert json.loads(effective["hicache_storage_backend_extra_config"]) == {
-        "relax_weight_versioned_cache": enabled,
-        "extra_backend_tag": "run-layout",
-    }
+    if enabled:
+        assert json.loads(effective["hicache_storage_backend_extra_config"]) == {
+            "relax_weight_versioned_cache": True,
+            "extra_backend_tag": "2026-12-04" if suffix == ".yaml-date" else "run-layout",
+        }
+    else:
+        assert effective["hicache_storage_backend_extra_config"] == f"@{config}"
     response = Mock(status_code=200)
     monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
     engine.flush_cache(timeout_s=2)

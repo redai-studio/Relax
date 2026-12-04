@@ -1441,6 +1441,7 @@ class ResidentGroup:
     closing: bool = False
     eager_failure: RuntimeGroupError | None = None
     eager_controlled_drop: bool = False
+    startup_metrics_scope: str | None = None
 
     @property
     def all_first_ir_arrived(self) -> bool:
@@ -1604,7 +1605,7 @@ class AgenticSessionShard:
             self._first_request_metrics = FirstRequestMetrics()
         observer = self._first_request_metrics
         if event == "start":
-            observer.start(session.session_id, session.group.rollout_mode)
+            observer.start(session.session_id, session.group.startup_metrics_scope or session.group.rollout_mode)
         else:
             getattr(observer, event)(session.session_id)
 
@@ -1613,6 +1614,17 @@ class AgenticSessionShard:
         if observer is None:
             observer = FirstRequestMetrics()
         return observer.snapshot(rollout_mode, reset=reset)
+
+    async def read_first_request_metrics(self, scope: str, *, after: dict[str, Any] | None = None) -> dict[str, Any]:
+        observer = getattr(self, "_first_request_metrics", None)
+        if observer is None:
+            self._first_request_metrics = observer = FirstRequestMetrics()
+        return observer.read(scope, after)
+
+    async def retire_first_request_metrics(self, scope: str) -> None:
+        observer = getattr(self, "_first_request_metrics", None)
+        if observer is not None:
+            observer.retire(scope)
 
     async def set_router_address(self, router_ip: str, router_port: int) -> None:
         """Bind the ready managed router before any Session is launched."""
@@ -1763,6 +1775,7 @@ class AgenticSessionShard:
         *,
         start_session_ids: Optional[Tuple[str, ...]] = None,
         standalone_eager_session_generation: bool = False,
+        startup_metrics_scope: str | None = None,
     ) -> None:
         """Register every logical member; start only identities with granted
         credits."""
@@ -1808,6 +1821,7 @@ class AgenticSessionShard:
             requires_resource_release=any(spec.require_resource_release for spec in session_specs),
             pending_session_specs={spec.session_id: spec for spec in session_specs},
             eager_session_generation=standalone_eager_session_generation,
+            startup_metrics_scope=startup_metrics_scope,
         )
         for sample_position, session_spec in enumerate(session_specs):
             session_id = session_spec.session_id
@@ -2491,11 +2505,22 @@ class AgenticSessionShard:
                 self._eager_shutdown = True
                 for group in self._groups.values():
                     group.closing = True
-        for group in tuple(self._groups.values()):
-            try:
-                await self.drop_group(group.group_id, reason=("shutdown", "selection", "shard shut down"))
-            except Exception as error:
-                logger.warning("Group cleanup failed during shutdown group_id=%s: %s", group.group_id, error)
+        group_drops = {
+            asyncio.create_task(
+                self.drop_group(group.group_id, reason=("shutdown", "selection", "shard shut down")),
+                name=f"shutdown-group:{group.group_id}",
+            )
+            for group in tuple(self._groups.values())
+        }
+        for task in group_drops:
+            self._agent_cleanup_tasks.add(task)
+            task.add_done_callback(self._agent_cleanup_done)
+        if group_drops:
+            # Group replay/resource waits share this window instead of adding
+            # one independent timeout per Group ahead of recorder finalization.
+            _, pending_groups = await asyncio.wait(group_drops, timeout=_RESOURCE_CLEANUP_TIMEOUT_S)
+            if pending_groups:
+                logger.warning("Shard shutdown left %s Group cleanups pending", len(pending_groups))
         for session in tuple(self._pending_backend_cleanups.values()):
             self._schedule_agent_cleanup(session)
         tasks = self._agent_cleanup_tasks | self._permit_cleanup_tasks
@@ -2510,7 +2535,7 @@ class AgenticSessionShard:
                 logger.warning("Shard shutdown leaving %s unfinished cleanup tasks", len(pending))
                 # Session cleanup finally publishes its terminal observation.
                 await asyncio.sleep(0)
-        unconfirmed_cleanup = bool(self._pending_backend_cleanups)
+        unconfirmed_cleanup = bool(self._pending_backend_cleanups or self._groups)
 
         async def close_native_replay() -> None:
             recorder = getattr(self._generation_backend, "_native_replay", None)
@@ -4428,7 +4453,7 @@ def _shutdown_agentic_session_shards(shards: Tuple[Any, ...]) -> None:
 
     if not shards:
         return
-    deadline = time.monotonic() + _RESOURCE_CLEANUP_TIMEOUT_S + 2 * _SHUTDOWN_CLEANUP_GRACE_S
+    deadline = time.monotonic() + _RESOURCE_CLEANUP_TIMEOUT_S + 3 * _SHUTDOWN_CLEANUP_GRACE_S
     pending = []
     try:
         for shard in shards:

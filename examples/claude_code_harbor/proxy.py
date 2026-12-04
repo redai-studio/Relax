@@ -166,6 +166,7 @@ class ContextCapture:
 
     def __init__(self) -> None:
         self._segments: list[_CapturedSegment] = []
+        self._latest_segment: _CapturedSegment | None = None
         self._last_request: dict[str, Any] | None = None
         self._last_response: dict[str, Any] | None = None
         self._lock = threading.Lock()
@@ -187,7 +188,8 @@ class ContextCapture:
                 raise RuntimeError("Context capture is closed")
             if source_request == self._last_request and self._last_response is not None:
                 return source_context, source_message_count, source_request, None, self._last_response
-            for segment in reversed(self._segments):
+            candidates = sorted(self._segments, key=lambda item: item.source_message_count)
+            for segment in reversed(candidates):
                 boundary = segment.source_message_count
                 if boundary >= len(raw_messages) or raw_messages[boundary]["role"] != "assistant":
                     continue
@@ -237,6 +239,7 @@ class ContextCapture:
             else:
                 # Another continuation may already have advanced the same head.
                 self._segments.append(captured)
+            self._latest_segment = captured
             self._last_request = {**request, **source_context}
             self._last_response = response
 
@@ -246,7 +249,7 @@ class ContextCapture:
 
     def export(self, outcome: float) -> list[dict[str, Any]]:
         with self._lock:
-            return [
+            records = [
                 {
                     "name": f"context_{index}",
                     **segment.context,
@@ -254,6 +257,12 @@ class ContextCapture:
                 }
                 for index, segment in enumerate(self._segments)
             ]
+            # Eval and verifier reward consume the last record. Keep stable
+            # capture names while ordering the latest completed branch last.
+            if self._latest_segment is not None:
+                latest = next(index for index, segment in enumerate(self._segments) if segment is self._latest_segment)
+                records.append(records.pop(latest))
+            return records
 
 
 def _terminal_sse(response: dict[str, Any]) -> bytes:

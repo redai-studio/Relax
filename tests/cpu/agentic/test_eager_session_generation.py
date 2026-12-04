@@ -466,4 +466,64 @@ async def test_drop_before_first_ir_does_not_publish_again_on_late_event():
             session.first_ir_ready.set()
         await asyncio.gather(*watchers, return_exceptions=True)
         assert all(session.result_cell.dropped for session in sessions)
-        assert h.shard._first_request_metrics.snapshot("train")["waiting_count"] == 0
+        assert (await h.runtime.collect_first_request_metrics())["agentic/startup/first_ir_waiting_count"] == 0
+
+
+async def test_lost_startup_rpc_reply_does_not_advance_runtime_cursor():
+    async with harness(agentic_session_lifecycle=False, agentic_program_admission=False) as h:
+        stream = await h.prepare()
+        sessions = tuple(h.shard._groups[stream.group_id].sessions)
+        await h.runtime.resume_generation(0)
+        await h.runtime.lease_group(stream, 0)
+        await h.chat(sessions[0])
+        binding = h.runtime._shards[0]
+        original = binding.handle
+        dropped = False
+
+        class LostReply:
+            def __getattr__(self, name):
+                async def invoke(*args, **kwargs):
+                    nonlocal dropped
+                    result = await getattr(original, name).remote(*args, **kwargs)
+                    if name.endswith("first_request_metrics") and not dropped:
+                        dropped = True
+                        raise TimeoutError("controlled loss after remote metrics execution")
+                    return result
+
+                return SimpleNamespace(remote=lambda *a, **kw: asyncio.create_task(invoke(*a, **kw)))
+
+        binding.handle = LostReply()
+        prefix = "agentic/startup/"
+        missing = await h.runtime.collect_first_request_metrics()
+        assert dropped and missing[prefix + "missing_shard_count"] == 1
+        recovered = await h.runtime.collect_first_request_metrics()
+        assert recovered[prefix + "first_ir_ready_count"] == 1
+        assert recovered[prefix + "first_ir_waiting_count"] == 1
+        assert (await h.runtime.collect_first_request_metrics())[prefix + "first_ir_ready_count"] == 0
+
+
+async def test_eval_runtimes_share_shards_without_sharing_late_startup_observations():
+    async with harness(mode="eval") as h:
+        binding = _SessionShardBinding("same-owner", h.runtime._shards[0].handle)
+        other = RuntimeDomain(h.runtime.args, "eval", [binding], concurrency=1)
+        try:
+            a = await h.prepare("eval-a")
+            b = await other.prepare_group(GroupInput("eval-b", [Sample(prompt="p", index=i) for i in range(2)]))
+            sessions_a = tuple(h.shard._groups[a.group_id].sessions)
+            sessions_b = tuple(h.shard._groups[b.group_id].sessions)
+            await h.runtime.lease_group(a, 0)
+            await other.lease_group(b, 0)
+            await h.chat(sessions_a[0])
+            prefix = "agentic/startup/"
+            assert (await h.runtime.collect_first_request_metrics())[prefix + "first_ir_ready_count"] == 1
+            # Dataset A's second Session arrives only after A's reporting boundary.
+            await h.chat(sessions_a[1])
+            await h.chat(sessions_b[0])
+            second = await other.collect_first_request_metrics()
+            assert second[prefix + "first_ir_ready_count"] == 1
+            assert second[prefix + "first_ir_waiting_count"] == 1
+            await h.runtime.shutdown()
+            assert h.shard._first_request_metrics.read(h.runtime._startup_metrics_scope)["ready_count"] == 0
+            assert (await other.collect_first_request_metrics())[prefix + "first_ir_waiting_count"] == 1
+        finally:
+            await other.shutdown()

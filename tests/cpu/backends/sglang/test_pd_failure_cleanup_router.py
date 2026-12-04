@@ -409,16 +409,26 @@ def test_pd_incomplete_error_body_keeps_cleanup_unconfirmed(router, side, stream
     assert_uncertain_session_stays_owned(router)
 
 
-def test_pd_sse_eof_without_done_does_not_confirm_decode_cleanup(router):
+@pytest.mark.parametrize(
+    "ending,confirmed",
+    [
+        (b"", False),
+        (b"data: [DONE]", False),
+        (b"data: [DONE]\n", False),
+        (b"data: [DONE]\r\n", False),
+        (b"data: [DONE]\n\n", True),
+        (b"data: [DONE]\r\n\r\n", True),
+    ],
+)
+def test_pd_sse_terminal_receipt_requires_a_complete_event(router, ending, confirmed):
     _, (p, d) = router
     failed = Fault(p, status=503)
-    # A complete HTTP body can still be an incomplete generation stream.
-    d.result = [b'data: {"text":"partial"}\n\n']
+    d.result = [b'data: {"text":"partial"}\n\n' + ending]
     failed.wait_for = d.response_finished
     code, body, headers = request_outcome(router, stream=True)
     assert code == 503, body
-    assert headers.get("x-sglang-pd-cleanup") == "unconfirmed"
-    # Normal worker records controls separately in its requests list.
-    assert any(path == "/abort_request" for path, _ in d.controls)
+    assert headers.get("x-sglang-pd-cleanup") == (None if confirmed else "unconfirmed")
     assert_single_pair((p, d))
-    assert_uncertain_session_stays_owned(router)
+    if not confirmed:
+        assert any(path == "/abort_request" for path, _ in d.controls)
+        assert_uncertain_session_stays_owned(router)

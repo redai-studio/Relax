@@ -84,3 +84,29 @@ def test_startup_sample_storage_is_bounded_and_empty_windows_do_not_claim_zero_l
     empty = aggregate_first_request_metrics([observer.snapshot("train")])
     assert empty["agentic/startup/first_ir_ready_count"] == 0
     assert not any("latency_s_" in key for key in empty)
+
+
+def test_cursor_read_survives_lost_delivery_and_handles_retirement_and_observer_restart():
+    now = 0.0
+    observer = FirstRequestMetrics(clock=lambda: now, capacity=2)
+    observer.start("a", "eval-a")
+    now = 1.0
+    observer.arrive("a")
+    observer.read("eval-a")  # RPC computed a reply, but the consumer never received it.
+    observer.start("b", "eval-a")
+    now = 3.0
+    observer.arrive("b")
+    delivered = observer.read("eval-a")
+    assert delivered["ready_count"] == 2 and delivered["latencies_s"] == [1.0, 2.0]
+    assert observer.read("eval-a", delivered["cursor"])["ready_count"] == 0
+    observer.start("waiting", "eval-a")
+    observer.retire("eval-a")
+    observer.start("late", "eval-a")
+    observer.arrive("late")
+    retired = observer.read("eval-a", delivered["cursor"])
+    assert retired["ready_count"] == retired["waiting_count"] == 0
+    replacement = FirstRequestMetrics(clock=lambda: now)
+    replacement.start("new", "eval-a")
+    now = 4.0
+    replacement.arrive("new")
+    assert replacement.read("eval-a", delivered["cursor"])["ready_count"] == 1

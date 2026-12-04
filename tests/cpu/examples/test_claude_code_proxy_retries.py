@@ -122,11 +122,17 @@ def test_continuation_extends_the_branch_the_client_selected(proxy, selected):
     assert calls[-1]["messages"] == continuation["messages"]
     exports = proxy.capture.export(1.0)
     assert len(exports) == 2
-    assert exports[selected - 1]["messages"] == [
+    by_name = {record["name"]: record for record in exports}
+    assert by_name[f"context_{selected - 1}"]["messages"] == [
         *continuation["messages"],
         {"role": "assistant", "content": "reply-3"},
     ]
-    assert exports[2 - selected]["messages"] == [prompt, {"role": "assistant", "content": f"reply-{3 - selected}"}]
+    assert by_name[f"context_{2 - selected}"]["messages"] == [
+        prompt,
+        {"role": "assistant", "content": f"reply-{3 - selected}"},
+    ]
+    # Agent Eval and final verifier reward consume the last exported record.
+    assert exports[-1]["name"] == f"context_{selected - 1}"
 
 
 def test_unknown_assistant_starts_a_branch_with_the_actual_client_history(proxy):
@@ -200,8 +206,11 @@ def test_tool_continuation_matches_call_identity_and_canonical_arguments(proxy, 
     ]
     assert calls[-1]["messages"] == expected[:-1]
     exports = proxy.capture.export(1.0)
-    assert len(exports) == 2 and exports[selected - 1]["messages"] == expected
-    assert exports[2 - selected]["messages"] == [prompt, replies[2 - selected]]
+    assert len(exports) == 2
+    by_name = {record["name"]: record for record in exports}
+    assert by_name[f"context_{selected - 1}"]["messages"] == expected
+    assert by_name[f"context_{2 - selected}"]["messages"] == [prompt, replies[2 - selected]]
+    assert exports[-1]["name"] == f"context_{selected - 1}"
 
 
 @pytest.mark.parametrize("mismatch", ["id", "arguments"])
@@ -260,3 +269,26 @@ def test_continuation_preserves_all_intermediate_client_turns(proxy):
     exports = proxy.capture.export(1.0)
     assert len(exports) == 1
     assert exports[0]["messages"] == [*continuation["messages"], {"role": "assistant", "content": "reply-2"}]
+
+
+def test_deepest_matching_history_wins_over_a_later_short_branch(proxy, model_replies):
+    proxy, calls = proxy
+    prompt = {"role": "user", "content": "hello"}
+    model_replies.extend({"role": "assistant", "content": text} for text in ("A", "B", "A", "C"))
+    assert send(proxy, {"messages": [prompt], "max_tokens": 8}) == "A"
+    first_turn = [prompt, {"role": "assistant", "content": "A"}, {"role": "user", "content": "next"}]
+    assert send(proxy, {"messages": first_turn, "max_tokens": 8}) == "B"
+    assert send(proxy, {"messages": [prompt], "max_tokens": 16}) == "A"
+    final_turn = [*first_turn, {"role": "assistant", "content": "B"}, {"role": "user", "content": "last"}]
+    assert send(proxy, {"messages": final_turn, "max_tokens": 16}) == "C"
+    assert calls[-1]["messages"] == final_turn
+    exports = proxy.capture.export(1.0)
+    assert len(exports) == 2
+    by_name = {record["name"]: record for record in exports}
+    assert by_name["context_0"]["messages"] == [*final_turn, {"role": "assistant", "content": "C"}]
+    assert by_name["context_1"]["messages"] == [prompt, {"role": "assistant", "content": "A"}]
+    assert (
+        sum(message == {"role": "assistant", "content": "B"} for record in exports for message in record["messages"])
+        == 1
+    )
+    assert exports[-1]["name"] == "context_0"

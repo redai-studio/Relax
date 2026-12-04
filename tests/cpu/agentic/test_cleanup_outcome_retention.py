@@ -136,3 +136,76 @@ async def test_unconfirmed_shutdown_finalizes_recorders_and_keeps_backend_owners
     native.close.assert_called_once()
     backend.shutdown.assert_not_awaited()
     assert SID in shard._pending_backend_cleanups
+
+
+class _ObservedReceipt(asyncio.Future):
+    """External resource proof that signals when cleanup starts waiting for
+    it."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered = asyncio.Event()
+
+    def add_done_callback(self, callback, *, context=None):
+        self.entered.set()
+        return super().add_done_callback(callback, context=context)
+
+
+def _shard_with_resource_receipts(count):
+    native = SimpleNamespace(close=Mock())
+    backend = SimpleNamespace(shutdown=AsyncMock(), _native_replay=native)
+    shard, _, _ = shard_session(backend)
+    shard._groups.clear()
+    shard._session_records.clear()
+    shard._resource_release_receipts = {}
+    receipts = []
+    for index in range(count):
+        proof = _ObservedReceipt()
+        group = ResidentGroup("train", f"g{index}", {}, [], requires_resource_release=True)
+        group.resource_cleanup_tasks.add(proof)
+        shard._groups[group.group_id] = group
+        receipts.append(proof)
+    return shard, backend, native, receipts
+
+
+@pytest.mark.asyncio
+async def test_shutdown_starts_all_group_cleanup_before_waiting_for_resource_receipts():
+    shard, backend, _, receipts = _shard_with_resource_receipts(3)
+    groups = tuple(shard._groups.values())
+    shutdown = asyncio.create_task(shard._shutdown())
+    try:
+        await asyncio.wait_for(asyncio.gather(*(proof.entered.wait() for proof in receipts)), timeout=3)
+        assert not shutdown.done()
+        for proof in receipts:
+            proof.set_result(None)
+        await asyncio.wait_for(shutdown, timeout=3)
+        assert not shard._groups
+        backend.shutdown.assert_awaited_once()
+        shard._trajectory_recorder.aclose.assert_awaited_once()
+    finally:
+        for proof in receipts:
+            if not proof.done():
+                proof.set_result(None)
+        await asyncio.gather(
+            shutdown, *(g.drop_task for g in groups if g.drop_task is not None), return_exceptions=True
+        )
+
+
+@pytest.mark.asyncio
+async def test_shutdown_deadline_finalizes_recorders_without_releasing_unconfirmed_group_owners(monkeypatch):
+    monkeypatch.setattr(service, "_RESOURCE_CLEANUP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(service, "_SHUTDOWN_CLEANUP_GRACE_S", 0.05)
+    shard, backend, native, receipts = _shard_with_resource_receipts(3)
+    groups = tuple(shard._groups.values())
+    try:
+        with pytest.raises(service.RuntimeGroupError, match="retain request and version ownership"):
+            await asyncio.wait_for(shard._shutdown(), timeout=2)
+        assert shard._groups
+        shard._trajectory_recorder.aclose.assert_awaited_once()
+        native.close.assert_called_once()
+        backend.shutdown.assert_not_awaited()
+    finally:
+        for proof in receipts:
+            if not proof.done():
+                proof.set_result(None)
+        await asyncio.gather(*(g.drop_task for g in groups if g.drop_task is not None), return_exceptions=True)

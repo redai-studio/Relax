@@ -3471,3 +3471,41 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              } else {
                  (response, aborted, settled)
              }
+diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
+--- a/src/routers/http/pd_router.rs
++++ b/src/routers/http/pd_router.rs
+@@ -232,7 +232,7 @@
+     fn handle_server_selection_error(error: String) -> Response {
+         error!("Failed to select PD pair error={}", error);
+         error::service_unavailable(
+-            "server_selection_failed",
++            "no_available_workers",
+             format!("No available servers: {}", error),
+         )
+     }
+@@ -717,12 +717,19 @@
+             Ok(body) => body,
+             Err(error) => return (Err(error), aborted, false),
+         };
+-        let terminal = !is_stream
+-            || !status.is_success()
+-            || body.split(|byte| *byte == b'\n').any(|line| {
+-                line.strip_prefix(b"data:")
+-                    .is_some_and(|data| data.trim_ascii() == b"[DONE]")
+-            });
++        let mut terminal = !is_stream || !status.is_success();
++        if !terminal {
++            let mut events = pd_routing::SseBuffer::default();
++            events.push(&body);
++            while let Some(event) = events.next_event() {
++                if pd_routing::merge_routing_event(None, event, None)
++                    .is_ok_and(|(_, _, done)| done)
++                {
++                    terminal = true;
++                    break;
++                }
++            }
++        }
+         let mut response = http::Response::new(body);
+         *response.status_mut() = status;
+         *response.headers_mut() = headers;

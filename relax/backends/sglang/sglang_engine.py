@@ -614,6 +614,7 @@ class SGLangEngine(RayActor):
             num_gpus_per_engine=self.num_gpus_per_engine,
         )
         extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
+        extra_cache_file = isinstance(extra_cache_config, str) and extra_cache_config.startswith("@")
         if isinstance(extra_cache_config, str):
             if extra_cache_config.startswith("@"):
                 filename = extra_cache_config[1:]
@@ -631,8 +632,8 @@ class SGLangEngine(RayActor):
                         extra_cache_config = tomllib.load(config_file)
                     else:
                         raise ValueError(f"Unsupported HiCache config format: {suffix}")
-                # Pass the same parsed configuration to SGLang and DCS detection.
-                server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(extra_cache_config)
+                # Inspect the same file as native SGLang without narrowing its
+                # YAML/TOML value types (for example, unquoted date tags).
             elif extra_cache_config.lstrip().startswith("{"):
                 extra_cache_config = json.loads(extra_cache_config)
         self._weight_versioned_hicache = (
@@ -644,6 +645,12 @@ class SGLangEngine(RayActor):
             or not self.args.fully_async
         ):
             raise ValueError("Versioned Mooncake HiCache requires a fully-async prefill engine")
+        if self._weight_versioned_hicache and extra_cache_file:
+            normalized_cache_config = dict(extra_cache_config)
+            if "extra_backend_tag" in normalized_cache_config:
+                # Mooncake converts this field with str(), including YAML/TOML dates.
+                normalized_cache_config["extra_backend_tag"] = str(normalized_cache_config["extra_backend_tag"])
+            server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
         self._admin_request_kwargs = {}
         if self._weight_versioned_hicache:
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key

@@ -1209,6 +1209,7 @@ class _SessionShardBinding:
     revision_changed: asyncio.Event = field(default_factory=asyncio.Event)
     observer_task: Optional["asyncio.Task[None]"] = None
     state_change_ref: Optional[Any] = None
+    first_request_cursor: dict[str, Any] | None = None
 
 
 @dataclass(eq=False)
@@ -1287,6 +1288,8 @@ class RuntimeDomain:
                 release_intent = value
         self._require_resource_release = release_intent == "1"
         self.rollout_mode = rollout_mode
+        self._startup_metrics_scope = f"{rollout_mode}:{uuid.uuid4().hex}"
+        self._startup_metrics_read_lock = asyncio.Lock()
         self.teacher_routing_enabled = rollout_mode == "train" and opd.is_teacher_routing_enabled(args)
         self._shards = shards
         self.concurrency = concurrency
@@ -1507,7 +1510,7 @@ class RuntimeDomain:
         if reservation.session_capacity is not None:
             reservation.session_capacity.submitted = True
         try:
-            start_options = {}
+            start_options = {"startup_metrics_scope": self._startup_metrics_scope}
             if stream.eager_session_generation:
                 start_options["standalone_eager_session_generation"] = True
             if self._session_capacity is not None and self._session_capacity.incremental:
@@ -2047,20 +2050,42 @@ class RuntimeDomain:
         }
 
     async def collect_first_request_metrics(self) -> dict[str, float]:
+        lock = getattr(self, "_startup_metrics_read_lock", None)
+        if lock is None:
+            self._startup_metrics_read_lock = lock = asyncio.Lock()
+        scope = getattr(self, "_startup_metrics_scope", self.rollout_mode)
+
         async def read(shard: _SessionShardBinding) -> dict[str, Any]:
             return await asyncio.wait_for(
-                shard.handle.first_request_metrics.remote(self.rollout_mode, reset=True), timeout=2.0
+                shard.handle.read_first_request_metrics.remote(
+                    scope, after=getattr(shard, "first_request_cursor", None)
+                ),
+                timeout=2.0,
             )
 
-        snapshots = await asyncio.gather(
-            *(read(shard) for shard in self._shards),
-            return_exceptions=True,
-        )
-        available = [snapshot for snapshot in snapshots if isinstance(snapshot, dict)]
-        metrics = aggregate_first_request_metrics(available)
-        metrics["agentic/startup/reporting_shard_count"] = float(len(available))
-        metrics["agentic/startup/missing_shard_count"] = float(len(snapshots) - len(available))
-        return metrics
+        async with lock:
+            snapshots = await asyncio.gather(*(read(shard) for shard in self._shards), return_exceptions=True)
+            available = [snapshot for snapshot in snapshots if isinstance(snapshot, dict)]
+            metrics = aggregate_first_request_metrics(available)
+            # A lost/timed-out response never advances that Shard's cursor.
+            for shard, snapshot in zip(self._shards, snapshots, strict=True):
+                if isinstance(snapshot, dict):
+                    shard.first_request_cursor = snapshot["cursor"]
+            metrics["agentic/startup/reporting_shard_count"] = float(len(available))
+            metrics["agentic/startup/missing_shard_count"] = float(len(snapshots) - len(available))
+            return metrics
+
+    async def _retire_first_request_metrics(self, shards: tuple[_SessionShardBinding, ...]) -> None:
+        scope = getattr(self, "_startup_metrics_scope", None)
+        if scope is None:
+            return
+
+        async def retire(shard: _SessionShardBinding) -> None:
+            await asyncio.wait_for(shard.handle.retire_first_request_metrics.remote(scope), timeout=2.0)
+
+        outcomes = await asyncio.gather(*(retire(shard) for shard in shards), return_exceptions=True)
+        if any(isinstance(outcome, BaseException) for outcome in outcomes):
+            logger.warning("Some Shards did not acknowledge startup metrics scope retirement")
 
     async def collect_agentic_kv_metrics(self) -> dict[str, float]:
         if not getattr(self.args, "agentic_program_admission", False) and not getattr(
@@ -2090,10 +2115,14 @@ class RuntimeDomain:
     async def shutdown(self) -> None:
         """Release local ownership and give remote cleanup a bounded grace."""
 
+        metric_shards = tuple(self._shards)
         try:
             await self._shutdown_runtime()
         finally:
-            await finish_before_cancellation(self._inventory.aclose(), "agentic-inventory-close")
+            try:
+                await self._retire_first_request_metrics(metric_shards)
+            finally:
+                await finish_before_cancellation(self._inventory.aclose(), "agentic-inventory-close")
 
     async def _shutdown_runtime(self) -> None:
         self._eager_closing = True
