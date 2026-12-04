@@ -68,6 +68,11 @@ class BridgeShardSource:
                     raise ValueError(f"Duplicate native FULL slot {name}: {schema[name]} followed by {signature}")
                 schema[name] = signature
             yield chunk
+        self.adopt_schema(schema)
+
+    def adopt_schema(self, schema: dict) -> None:
+        """Register the directory from an already completed native FULL
+        stream."""
         if self.schema != schema:
             self.index = None
             self.native_only_reason = None

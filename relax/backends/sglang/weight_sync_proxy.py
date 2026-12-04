@@ -863,6 +863,19 @@ class WeightSyncProxy:
         self._publication_failed = False
         return dict(success=True, full_required=required)
 
+    def adopt_schema(self, version: str, *, schema: dict, preserve_names: list[str], timeout: float) -> dict:
+        """Deliver only metadata for weights installed by the native DCS
+        loader."""
+        if self._publication_failed or version != self.version or self.batch:
+            raise RuntimeError("Native FULL schema does not match an active empty publication")
+        data = json_bytes(dict(version=version, schema=schema, preserve_names=preserve_names))
+        if len(data) > MAX_DOCUMENT_BYTES:
+            raise ValueError("Native FULL schema exceeds its bounded metadata capacity")
+        self._publication_failed = True
+        self._send_frame_directory(data, hashlib.sha256(data).hexdigest(), deadline=time.monotonic() + timeout)
+        self._publication_failed = False
+        return dict(success=True)
+
     def finalize(self, update: str, *, timeout: float, final_schema: dict | None = None) -> dict:
         if self._publication_failed:
             raise RuntimeError("Receiver publication has an ambiguous outcome")

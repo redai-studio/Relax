@@ -232,7 +232,7 @@ def test_delta_publication_gathers_raw_weights_only_for_consumers(rollout_backen
     backend.args.update_weight_buffer_size = 1024
     backend._delta_rollout_recipients = lambda: (True, [backend.rollout_engines[0]], [1])
     backend.delta_exporter = SimpleNamespace(
-        config=SimpleNamespace(receive_overlap=False),
+        config=SimpleNamespace(receive_overlap=False, auto_select=False),
         synchronize=lambda *args, **kwargs: events.append("delta"),
         finish_delivery=lambda: events.append("finish_delta"),
     )
