@@ -11,12 +11,14 @@ from typing import Any, Callable
 
 import pytest
 
+from relax.agentic.pipeline.runtime import SGLangMessageCompiler
 from relax.agentic.session.service import (
     _normalized_anthropic_request,
     _normalized_chat_request,
     _normalized_responses_request,
 )
 from relax.agentic.session.state import check_messages, normalize_template_kwargs, normalize_tools
+from relax.utils.data.minimax import IMAGE_TOKEN
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -52,6 +54,59 @@ def test_chat_string_image_url_matches_canonical_image_fixture() -> None:
     request = _load_json(FIXTURES / "chat_completions" / "image_url_string.request.json")
     expected = _load_json(FIXTURES / "image_url.canonical.json")
     assert _canonical_fields(_normalized_chat_request(request)) == expected
+
+
+@pytest.mark.asyncio
+async def test_minimax_tool_observation_compiles_with_committed_assistant_context() -> None:
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE(vocab={char: i for i, char in enumerate(alphabet)}, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+    tokenizer.add_special_tokens(
+        {"additional_special_tokens": [IMAGE_TOKEN, "]<]start of image[>[", "]<]end of image[>["]}
+    )
+    tokenizer.chat_template = (
+        "{% macro content_of(content) -%}"
+        "{% if content is string %}{{ content }}{% else -%}"
+        "{% for part in content -%}"
+        "{% if part.type == 'image' %}{{ ']<]image[>[' }}{% else %}{{ part.text }}{% endif -%}"
+        "{% endfor -%}{% endif -%}{% endmacro -%}"
+        "{% set state = namespace(tool=none) -%}"
+        "{% for message in messages -%}"
+        "{% if message.role == 'assistant' and message.tool_calls -%}"
+        "{% set state.tool = message.tool_calls[0].function.name -%}"
+        "{{ 'calling ' ~ state.tool ~ '\\n' -}}"
+        "{% elif message.role == 'tool' -%}"
+        "{% if not state.tool %}{{ raise_exception('tool call missing') }}{% endif -%}"
+        "{{ state.tool ~ ': ' ~ content_of(message.content) ~ '\\n' -}}"
+        "{% else %}{{ content_of(message.content) ~ '\\n' }}{% endif -%}"
+        "{% endfor -%}"
+        "{% if add_generation_prompt %}assistant>{% endif %}"
+    )
+    compiler = SGLangMessageCompiler(tokenizer=tokenizer, processor=None, cpu_executor=None)
+    call = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "call_0", "function": {"name": "search", "arguments": '{"term":"cup"}'}}],
+    }
+    image = {"type": "image_url", "image_url": {"url": "https://example.com/result.png"}}
+    result = {
+        "role": "tool",
+        "tool_call_id": "call_0",
+        "content": [{"type": "text", "text": "Found one result. "}, image],
+    }
+
+    initial = await compiler.encode_messages([{"role": "user", "content": [image]}], tools=[])
+    assert initial.backend_prompt_ids == tokenizer.encode(f"{IMAGE_TOKEN}\nassistant>", add_special_tokens=False)
+
+    encoded = await compiler.encode_observation_delta([result], tools=[], previous_message=call)
+
+    expected = tokenizer.encode(f"\nsearch: Found one result. {IMAGE_TOKEN}\nassistant>", add_special_tokens=False)
+    assert encoded.backend_prompt_ids == encoded.train_prompt_ids == expected
+    assert image["type"] == "image_url"
 
 
 def test_legal_images_unify_to_canonical_image_url_shape() -> None:

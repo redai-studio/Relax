@@ -39,6 +39,7 @@ from relax.agentic.profile import mark_sample_agentic_event
 from relax.agentic.session.state import check_messages
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.utils.agentic_obs.records import utc_now
+from relax.utils.data.minimax import minimax_image_token_id
 from relax.utils.http_utils import get, init_http_client, is_expected_sglang_499, post, router_worker_base_urls
 from relax.utils.logging_utils import get_logger
 from relax.utils.multimodal.config import MultimodalConfig
@@ -68,7 +69,9 @@ _DUMMY_MESSAGES = [
 # OpenAI stores historical function.arguments as JSON text, while current
 # Hugging Face tool-use templates such as Qwen3.5 expect a mapping. Match
 # SGLang serving_chat by decoding arguments only in this rendering copy.
-def _messages_for_chat_template(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _messages_for_chat_template(
+    messages: list[dict[str, Any]], *, minimax_images: bool = False
+) -> list[dict[str, Any]]:
     rendered_messages = list(messages)
     for message_index, message in enumerate(messages):
         tool_calls = message.get("tool_calls") or ()
@@ -94,6 +97,13 @@ def _messages_for_chat_template(messages: list[dict[str, Any]]) -> list[dict[str
             rendered_message = dict(message)
             rendered_message["tool_calls"] = rendered_tool_calls
             rendered_messages[message_index] = rendered_message
+        content = message.get("content")
+        if minimax_images and isinstance(content, list) and any(part.get("type") == "image_url" for part in content):
+            # The MiniMax template renders image slots only for type=image.
+            rendered_messages[message_index] = {
+                **rendered_messages[message_index],
+                "content": [{"type": "image"} if part.get("type") == "image_url" else part for part in content],
+            }
     return rendered_messages
 
 
@@ -214,6 +224,7 @@ class SGLangMessageCompiler:
     ) -> None:
         self.tokenizer = tokenizer
         self.processor = processor
+        self._is_minimax = minimax_image_token_id(tokenizer) is not None
         self.processor_pool = processor_pool
         self.apply_chat_template_kwargs = apply_chat_template_kwargs or {}
         self.use_audio_in_video = use_audio_in_video
@@ -228,7 +239,7 @@ class SGLangMessageCompiler:
     ) -> tuple[str, list[int], int, dict[str, float]]:
         template_started_at = time.monotonic()
         prompt_text = self.tokenizer.apply_chat_template(
-            _messages_for_chat_template(messages),
+            _messages_for_chat_template(messages, minimax_images=self._is_minimax),
             tools=tools,
             tokenize=False,
             add_generation_prompt=True,
@@ -254,19 +265,26 @@ class SGLangMessageCompiler:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None,
+        *,
+        previous_message: dict[str, Any] | None = None,
     ) -> tuple[str, list[int], int, dict[str, float]]:
         template_kwargs = chat_template_kwargs or {}
-        rendered_messages = _messages_for_chat_template(messages)
+        rendered_messages = _messages_for_chat_template(messages, minimax_images=self._is_minimax)
+        prefix_messages = _DUMMY_MESSAGES
+        if previous_message is not None:
+            prefix_messages = _DUMMY_MESSAGES + _messages_for_chat_template(
+                [previous_message], minimax_images=self._is_minimax
+            )
         template_started_at = time.monotonic()
         dummy_prompt = self.tokenizer.apply_chat_template(
-            _DUMMY_MESSAGES,
+            prefix_messages,
             tools=tools,
             tokenize=False,
             add_generation_prompt=False,
             **template_kwargs,
         ).rstrip("\n")
         formatted_prompt = self.tokenizer.apply_chat_template(
-            _DUMMY_MESSAGES + rendered_messages,
+            prefix_messages + rendered_messages,
             tools=tools,
             tokenize=False,
             add_generation_prompt=True,
@@ -275,7 +293,15 @@ class SGLangMessageCompiler:
         template_elapsed_s = time.monotonic() - template_started_at
 
         tokenize_started_at = time.monotonic()
-        trim_length = len(self.tokenizer.encode(dummy_prompt, add_special_tokens=False))
+        if previous_message is not None:
+            # MiniMax's tool template needs the assistant call to render its
+            # results. Only the suffix is new; the response tokens are committed.
+            if not formatted_prompt.startswith(dummy_prompt):
+                raise ValueError("MiniMax tool results changed the rendered assistant prefix.")
+            formatted_prompt = formatted_prompt[len(dummy_prompt) :]
+            trim_length = 0
+        else:
+            trim_length = len(self.tokenizer.encode(dummy_prompt, add_special_tokens=False))
         backend_prompt_ids = list(self.tokenizer.encode(formatted_prompt, add_special_tokens=False))
         tokenize_elapsed_s = time.monotonic() - tokenize_started_at
         if trim_length:
@@ -507,13 +533,23 @@ class SGLangMessageCompiler:
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None = None,
         multimodal_inputs: dict[str, Any] | None = None,
+        previous_message: dict[str, Any] | None = None,
     ) -> EncodedMessages:
+        prompt_builder = self._build_observation_prompt_sync
+        if self._is_minimax and messages_delta and messages_delta[0]["role"] == "tool":
+            if (
+                previous_message is None
+                or previous_message["role"] != "assistant"
+                or not previous_message.get("tool_calls")
+            ):
+                raise ValueError("MiniMax tool results must follow an assistant tool call.")
+            prompt_builder = partial(prompt_builder, previous_message=previous_message)
         return await self._encode_with_prompt_builder(
             messages_delta,
             tools=tools,
             chat_template_kwargs=chat_template_kwargs,
             multimodal_inputs=multimodal_inputs,
-            prompt_builder=self._build_observation_prompt_sync,
+            prompt_builder=prompt_builder,
         )
 
 

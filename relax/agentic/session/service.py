@@ -2453,6 +2453,7 @@ class AgenticSessionShard:
                 tools=tools,
                 chat_template_kwargs=chat_template_kwargs,
                 multimodal_inputs=_multimodal_inputs_from_messages(messages_delta),
+                previous_message=parent.messages_delta[-1] if parent.messages_delta else None,
             )
             abort_count = parent.abort_count
             node_tools = None
