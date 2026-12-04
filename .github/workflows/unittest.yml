@@ -130,15 +130,14 @@ jobs:
           PYTEST_ARGS: ${{ matrix.pytest-args }}
         run: |
           read -r -a pytest_args <<< "$PYTEST_ARGS"
-          docker exec "$CI_CONTAINER_NAME" bash -euo pipefail -c '
-            if [[ $1 == 0 ]]; then
+          docker exec -e GPU_COUNT="$GPU_COUNT" "$CI_CONTAINER_NAME" bash -euo pipefail -c '
+            if [[ $GPU_COUNT == 0 ]]; then
               # CUDA-linked extensions still need libcuda at import time.
               export LD_LIBRARY_PATH="${CUDA_HOME}/compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             fi
-            shift
             python -m pytest "$@" -v -ra --tb=short --durations=50 --junitxml=/artifacts/junit.xml \
               2>&1 | tee /artifacts/pytest.log
-          ' bash "$GPU_COUNT" "${pytest_args[@]}"
+          ' bash "${pytest_args[@]}"
 
       - name: Stop test container
         if: always()
