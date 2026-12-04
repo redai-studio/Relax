@@ -432,3 +432,75 @@ def test_expert_eligibility_uses_full_buffer_instead_of_per_owner_quota(monkeypa
     monkeypatch.setattr(bridge.dist, "get_process_group_ranks", lambda group: list(range(16)))
     iterator = HfWeightIteratorBridge(SimpleNamespace(update_weight_buffer_size=512 * 1024**2), [], "any-model", None)
     assert (iterator._bf16_expert_buckets is not None) is enabled
+
+
+def test_auto_frozen_experts_are_selected_before_export_plan(monkeypatch):
+    from relax.backends.megatron.weight_update import common
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+
+    model = torch.nn.Module()
+    model.config = SimpleNamespace()
+    node = model
+    for name in ("mlp", "experts", "linear_fc1"):
+        node.add_module(name, torch.nn.Module())
+        node = getattr(node, name)
+    node.register_parameter(
+        "weight0", torch.nn.Parameter(torch.full((2, 2), 3.0, dtype=torch.bfloat16), requires_grad=False)
+    )
+    node.register_parameter("weight1", torch.nn.Parameter(torch.full((2, 2), 7.0, dtype=torch.bfloat16)))
+    converter = SimpleNamespace(
+        init_tasks=Mock(),
+        can_convert=lambda name: True,
+        broadcast_and_apply_configs=Mock(),
+        convert=lambda name, tensor: [(name, tensor.detach().clone())],
+    )
+    monkeypatch.setattr(bridge, "BridgeConverter", lambda **kwargs: converter)
+    monkeypatch.setattr(common, "get_transformer_layer_offset", lambda config, vp_stage: 0)
+    for name, value in (
+        ("get_pipeline_model_parallel_world_size", 1),
+        ("get_virtual_pipeline_model_parallel_world_size", None),
+        ("get_expert_tensor_parallel_world_size", 1),
+        ("get_expert_model_parallel_world_size", 2),
+        ("get_expert_model_parallel_rank", 0),
+        ("get_tensor_model_parallel_world_size", 1),
+        ("get_expert_model_parallel_group", "ep"),
+    ):
+        monkeypatch.setattr(bridge.mpu, name, lambda value=value: value)
+    monkeypatch.setattr(bridge, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(bridge.dist, "get_world_size", lambda **kwargs: 2)
+    monkeypatch.setattr(bridge.dist, "get_rank", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(bridge.dist, "get_process_group_ranks", lambda group: [0, 1])
+
+    def metadata(states=None, local=None, *, object_list=None, obj=None, group):
+        if object_list is not None:
+            object_list[:] = [obj, (1, {})]
+        else:
+            states[:] = [local, {}]
+
+    monkeypatch.setattr(bridge.dist, "all_gather_object", metadata)
+    monkeypatch.setattr(bridge.dist, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bridge.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(bridge.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(bridge.device_module, "synchronize", lambda: None)
+    # Isolate the transport and HF mapping, retaining the actual constructor,
+    # metadata builder, loaders, export plans, and filtering in both plans.
+    monkeypatch.setattr(bridge, "Bf16ExpertGather", lambda: lambda weights, **kwargs: weights)
+    monkeypatch.setattr(
+        bridge,
+        "_broadcast_converted_bucket",
+        lambda infos, converted, device, **kwargs: [entry for group in converted for entry in group],
+    )
+    args = SimpleNamespace(skip_frozen_parameter_sync=True, num_experts=4, update_weight_buffer_size=64)
+    iterator = HfWeightIteratorBridge(args, [model], "any-model", None)
+    weights = dict(common.named_params_and_buffers(args, [model], convert_to_global_name=False))
+    frozen = "module.mlp.experts.linear_fc1.weight0"
+    trained = "module.mlp.experts.linear_fc1.weight1"
+    for expected in ({frozen: 3.0, trained: 7.0}, {trained: 8.0}):
+        iterator.param_filter.begin(("rollout",), "gloo")
+        emitted = dict(entry for chunk in iterator.get_hf_weight_chunks(weights) for entry in chunk)
+        assert emitted.keys() == expected.keys()
+        for name, value in expected.items():
+            torch.testing.assert_close(emitted[name], torch.full((2, 2), value, dtype=torch.bfloat16))
+        iterator.param_filter.complete(("rollout",))
+        with torch.no_grad():
+            node.weight1.add_(1)
