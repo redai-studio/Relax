@@ -5,7 +5,8 @@ oracle."""
 import pytest
 import torch
 import torch.nn.functional as F
-from test_score_centering_loss import _args, _backend, _score_inputs
+
+from tests.cpu.backends.megatron.test_score_centering_loss import _args, _backend, _score_inputs
 
 
 @pytest.mark.parametrize(
@@ -70,7 +71,12 @@ def test_response_head_policy_loss_keeps_host_batch_and_current_metrics(monkeypa
     loss, _ = _backend(monkeypatch)
     monkeypatch.setattr(loss, "compute_policy_opd_loss", lambda **kwargs: (None, {}))
     _, tokens, ids = _score_inputs()
-    args = _args(entropy_coef=entropy_coef, log_probs_chunk_size=2, recompute_loss_function=True)
+    args = _args(
+        entropy_coef=entropy_coef,
+        log_probs_chunk_size=2,
+        recompute_loss_function=True,
+        recompute_loss_function_use_reentrant=False,
+    )
     batch = {
         "advantages": [torch.tensor([1.0, -1.0, 2.0, 1.0, -0.5, 0.5])],
         "log_probs": [torch.full((6,), -2.0)],

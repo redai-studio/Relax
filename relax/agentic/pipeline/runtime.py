@@ -673,7 +673,8 @@ class SGLangBackendAdapter:
                 self._session_endpoints.setdefault(session_id, set()).add(engine_url)
         headers = None
         if session_id and any(
-            policy in ("consistent_hashing", "manual", "session_least_load") for policy in router_routing_policies(self._args)
+            policy in ("consistent_hashing", "manual", "session_least_load")
+            for policy in router_routing_policies(self._args)
         ):
             headers = {"X-SMG-Routing-Key": session_id}
         recorder = getattr(self, "_native_replay", None)

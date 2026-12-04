@@ -1007,6 +1007,8 @@ def _backend_adapter(*, lifecycle_enabled: bool) -> SGLangBackendAdapter:
         use_rollout_routing_replay=False,
         sglang_router_policy="cache_aware",
         prefill_num_servers=None,
+        rollout_external=False,
+        sglang_config=None,
     )
     adapter._session_lifecycle = lifecycle_enabled
     adapter._managed_http = MagicMock(spec=httpx.AsyncClient)
