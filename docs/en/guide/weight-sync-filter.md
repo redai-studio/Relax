@@ -6,6 +6,18 @@ This feature is disabled by default. The first synchronization always sends comp
 
 ## Generic configuration
 
+When freezing is already configured, add `--skip-frozen-parameter-sync` to select parameters with an actual `requires_grad=False` state automatically, without writing omission patterns. For example:
+
+```bash
+# Merge into the existing freeze list, preserving its other rules.
+--freeze-params-name-list '(^|\.)vision_model\.' \
+--skip-frozen-parameter-sync
+```
+
+Automatic selection supports the integrated Megatron and FSDP-Turbo synchronization paths. It inspects the actual model before the first synchronization; a trainable copy of the same parameter on any rank vetoes omission. Selected parameters must remain unchanged throughout training; unfreezing them later is unsupported. Ordinary buffers can change without gradients and are not selected automatically. Frozen CPU Qwen3.8 PLE tables reuse the dedicated checks below, including tables represented as persistent buffers.
+
+LoRA-wrapped base weights may contain a changing merged delta, and known multi-input fused exports require complete input groups. Automatic mode conservatively keeps synchronizing these weights. LoRA adapter mode retains its existing base-once, complete-adapter publication protocol. Selecting frozen experts uses standard expert export so that packed or routed paths requiring complete expert projections do not bypass filtering.
+
 Add `--weight-sync-skip-params` to an existing training command, followed by one or more regular expressions. Patterns use `re.search` against training-side parameter or persistent-buffer names. Megatron Bridge uses global Megatron names, rather than converted HF names.
 
 For example, a Megatron multimodal model with `vision_model` and `vision_projection` modules can freeze and omit both modules:
@@ -32,6 +44,8 @@ export QWEN38_PLE_CPU_OFFLOAD=1
 ```
 
 Do not append a second `--freeze-params-name-list`: repeated declarations replace earlier rules with the last list.
+
+To omit other frozen parameters automatically as well, replace the dedicated option above with `--skip-frozen-parameter-sync`, retaining CPU offload and freezing. The dedicated option remains available for omitting only PLE tables.
 
 `--qwen38-skip-frozen-ple-sync` does not freeze or offload weights. It inspects the actual model and creates a PLE omission rule only when it finds the target tables and those tables are on CPU with `requires_grad=False` across training ranks. This includes tables stored as persistent buffers. If eligibility fails, the automatic rule is not enabled; passing the option alone does not establish the required freeze and device state.
 
