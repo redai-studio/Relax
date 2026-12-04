@@ -2460,7 +2460,7 @@ def _apply_fp8_quantization_config(config_path, strategy, block_size, modules_to
     with open(config_path) as f:
         cfg = json.load(f)
     cfg["quantization_config"] = build_quantization_config(strategy, block_size, modules_to_not_convert)
-    if cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text"):
+    if cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
         # The Qwen export policy retains the trainable PLE table in BF16.
         cfg.get("text_config", cfg)["ple_embedding_dtype"] = "bfloat16"
     with open(config_path, "w") as f:
