@@ -28,7 +28,7 @@ PY
 ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOBS_ADDRESS:-http://127.0.0.1:8265}" \
     --submission-id "${SUBMISSION_ID:-qwen4-vl-sft-$(date +%Y%m%d-%H%M%S)}" \
     --runtime-env-json="$RUNTIME_ENV_JSON" -- python3 -m relax.entrypoints.train \
-    "${MODEL_ARGS[@]}" --hf-checkpoint "$HF_CHECKPOINT" --megatron-to-hf-mode bridge \
+    "${MODEL_ARGS[@]}" --hf-checkpoint "$HF_CHECKPOINT" --trust-remote-code --megatron-to-hf-mode bridge \
     --resource '{"sft":[1,0],"actor":[1,16]}' --actor-num-nodes 2 --actor-num-gpus-per-node 8 \
     --loss-type sft --prompt-data "$DATA_PATH" --input-key messages --tool-key tools \
     --apply-chat-template --apply-chat-template-kwargs '{"preserve_thinking":true}' \
