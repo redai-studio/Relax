@@ -34,9 +34,8 @@ Why this is a tensor-level merge and not ``peft.merge_and_unload()``:
       architecture, so the merged model cannot be loaded back for training.
     * Grouped MoE experts are stored as 3-D ``nn.Parameter`` tensors
       (``Qwen3_5MoeExperts.gate_up_proj`` / ``.down_proj``), not ``nn.Linear``
-      submodules. PEFT matches *modules* by name, so it cannot see them and would
-      silently ignore every routed-expert LoRA tensor -- the bulk of the trained
-      capacity on an A3B MoE.
+      submodules. Older Relax exports store their raw 3-D LoRA factors. Newer
+      exports pack them into 2-D PEFT parameter adapters.
 
     Merging at the tensor level avoids both: unrelated tensors (vision tower, MTP
     head) pass through byte-for-byte, ``config.json`` and every auxiliary file are
@@ -267,6 +266,11 @@ def _merge_shard(shard_tensors, targets, adapter, pairs, scaling, device):
         lora_a = adapter.get_tensor(pairs[prefix]["A"]).to(device=device, dtype=torch.float32)
         lora_b = adapter.get_tensor(pairs[prefix]["B"]).to(device=device, dtype=torch.float32)
 
+        if base.ndim == 3 and lora_a.ndim == lora_b.ndim == 2:
+            experts, out_features, in_features = base.shape
+            lora_a = lora_a.reshape(experts, -1, in_features)
+            lora_b = lora_b.reshape(out_features, -1, experts).permute(2, 0, 1)
+
         # `@` covers both cases: 2-D (out,r)@(r,in) for nn.Linear weights, and batched
         # (E,out,r)@(E,r,in) for grouped MoE experts stored as one 3-D parameter.
         delta = scaling * (lora_b @ lora_a)
@@ -327,6 +331,13 @@ def main() -> None:
 
     with safe_open(str(adapter_file), framework="pt") as adapter:
         pairs = _pair_adapter_keys(adapter.keys())
+        with (adapter_dir / "adapter_config.json").open() as f:
+            target_parameters = json.load(f).get("target_parameters", [])
+        if target_parameters:
+            from relax.utils.megatron_peft_utils import grouped_expert_peft_paths
+
+            for parameter, wrapper in grouped_expert_peft_paths(target_parameters).items():
+                pairs[parameter] = pairs.pop(wrapper)
         targets_by_key = _resolve_base_keys(pairs, set(weight_map))
         print(f"[merge-lora] adapter: {len(pairs)} LoRA pair(s), all resolved against the base model")
 
