@@ -614,8 +614,14 @@ class SGLangEngine(RayActor):
             num_gpus_per_engine=self.num_gpus_per_engine,
         )
         extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
-        if isinstance(extra_cache_config, str) and extra_cache_config.lstrip().startswith("{"):
-            extra_cache_config = json.loads(extra_cache_config)
+        if isinstance(extra_cache_config, str):
+            if extra_cache_config.startswith("@"):
+                with open(extra_cache_config[1:]) as config_file:
+                    extra_cache_config = json.load(config_file)
+                # Pass the same parsed configuration to SGLang and DCS detection.
+                server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(extra_cache_config)
+            elif extra_cache_config.lstrip().startswith("{"):
+                extra_cache_config = json.loads(extra_cache_config)
         self._weight_versioned_hicache = (
             isinstance(extra_cache_config, dict) and extra_cache_config.get("relax_weight_versioned_cache") is True
         )
@@ -694,10 +700,15 @@ class SGLangEngine(RayActor):
             )
 
     def _init_external(self, expect_server_args, external_engine_need_check_fields, timeout: float = 300):
-        logger.info(f"Use external SGLang engine (rank={self.rank}, expect_server_args={expect_server_args})")
+        logger.info(f"Use external SGLang engine (rank={self.rank})")
+
+        api_key = expect_server_args.get("admin_api_key") or expect_server_args.get("api_key")
+        request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
 
         def _get_actual_server_args():
-            response = requests.get(f"http://{self.server_host}:{self.server_port}/get_server_info", timeout=10)
+            response = requests.get(
+                f"http://{self.server_host}:{self.server_port}/get_server_info", timeout=10, **request_kwargs
+            )
             response.raise_for_status()
             return response.json()
 
@@ -705,13 +716,11 @@ class SGLangEngine(RayActor):
             for name in external_engine_need_check_fields:
                 expect_value = expect_server_args.get(name)
                 actual_value = actual_server_args.get(name)
-                assert actual_value == expect_value, (
-                    f"{name=} {expect_value=} {actual_value=} {expect_server_args=} {actual_server_args=}"
-                )
+                assert actual_value == expect_value, f"External SGLang engine argument differs: {name}"
 
         _wait_server_healthy(
             base_url=f"http://{self.server_host}:{self.server_port}",
-            api_key=expect_server_args.get("admin_api_key") or expect_server_args.get("api_key"),
+            api_key=api_key,
             is_process_alive=lambda: True,
             timeout=timeout,
         )

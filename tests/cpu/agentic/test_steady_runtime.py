@@ -493,3 +493,29 @@ async def test_steady_final_drain_caps_runtime_when_two_partitions_have_debt(mon
         h.assert_unique_batches(2)
     finally:
         await h.close()
+
+
+async def test_steady_offload_boundary_waits_for_generation_pause(monkeypatch):
+    h = Harness(monkeypatch)
+    h.args.offload_rollout = True
+    requested, acknowledged = asyncio.Event(), asyncio.Event()
+
+    async def pause():
+        requested.set()
+        await acknowledged.wait()
+        h.runtime.pauses += 1
+
+    h.runtime.pause_generation = pause
+    try:
+        task, _ = h.begin(0)
+        await until(lambda: h.runtime.runtime_group_count == 80)
+        h.runtime.complete(h.runtime.running()[:64])
+        await asyncio.wait_for(requested.wait(), 8)
+        assert not task.done()
+        acknowledged.set()
+        output = await asyncio.wait_for(task, 8)
+        assert len(output.samples) == 64
+        assert h.runtime.pauses == 1
+    finally:
+        acknowledged.set()
+        await h.close()

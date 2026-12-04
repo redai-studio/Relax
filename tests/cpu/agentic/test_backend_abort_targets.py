@@ -24,6 +24,7 @@ def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
     attempt.send_done.set()  # The generate response was lost before cleanup began.
     backend._requests = {"request": attempt}
     backend._session_endpoints = {}
+    backend._session_route_seals = set()
     backend._session_lifecycle = lifecycle
 
     backend._managed_http = client

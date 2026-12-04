@@ -907,7 +907,9 @@ class AgenticResidentPipeline:
         fence."""
         if self._runtime_target is None:
             return False
-        if self._final_generation_step(context):
+        if self.args.offload_rollout:
+            self._boundary_pause_reason = "offload"
+        elif self._final_generation_step(context):
             self._boundary_pause_reason = "final_drain"
         elif get_local_rollout_manager().training_weight_updating or self.transfer_domain.total_debt:
             self._boundary_pause_reason = "weight_update"

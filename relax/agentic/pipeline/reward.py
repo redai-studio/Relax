@@ -9,6 +9,7 @@ import copy
 import time
 from argparse import Namespace
 from contextlib import nullcontext
+from numbers import Real
 from typing import Any, AsyncContextManager, Callable, Iterable, Literal
 
 from relax.agentic import format_agentic_status
@@ -133,9 +134,18 @@ class RewardDomain:
                 mark_sample_agentic_event(sample, "reward_end_at", reward_end_at)
 
     def observe_pre_filter_raw_reward(self, group: GroupExport) -> None:
+        if self._evaluation:
+            return
         for sample in group.samples:
-            if sample.reward is not None:
-                self._pre_filter_raw_reward_sum += sample.get_reward_value(self.args)
+            if sample.reward is None:
+                continue
+            try:
+                value = sample.get_reward_value(self.args)
+            except (KeyError, TypeError):
+                # Custom filters can consume rewards outside the scalar RM contract.
+                continue
+            if isinstance(value, Real):
+                self._pre_filter_raw_reward_sum += float(value)
                 self._pre_filter_raw_reward_count += 1
 
     async def apply_custom_advantage(self, group: GroupExport) -> bool:

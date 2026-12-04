@@ -990,7 +990,7 @@ async def _supervise_launcher_process(
             try:
                 request = await request_task
                 # A terminate sent just as root exit arrived may still be queued.
-                if request.get("op") == "terminate":
+                while request.get("op") == "terminate":
                     request = await _read_launcher_message(reader)
             except asyncio.IncompleteReadError:
                 return False

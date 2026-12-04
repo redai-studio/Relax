@@ -31,7 +31,7 @@ def _process_identity(pid: int) -> str | None:
 
 def _released(owner: dict[str, Any]) -> bool:
     try:
-        return json.loads(Path(owner["resource_path"]).read_text()) == {
+        return json.loads(Path(owner.get("release_proof_path", owner["resource_path"])).read_text()) == {
             "schema": 1,
             "session_id": owner["session_id"],
             "nonce": owner["resource_nonce"],
@@ -61,11 +61,13 @@ class SessionLease:
             "RELAX_REQUIRE_RESOURCE_RELEASE": "1",
             "RELAX_RESOURCE_RELEASE_PATH": self.owner["resource_path"],
             "RELAX_RESOURCE_RELEASE_NONCE": self.owner["resource_nonce"],
+            "HARBOR_SESSION_POOL_RELEASE_PATH": self.owner["release_proof_path"],
         }
 
     def release(self) -> None:
         if self.fd < 0:
             return
+        cleared = False
         try:
             with self.pool._locked_state() as state:
                 owner = state["slots"].get(str(self.index))
@@ -73,6 +75,7 @@ class SessionLease:
                     raise RuntimeError("Harbor Session slot ownership changed")
                 if not owner["armed"] or _released(owner):
                     del state["slots"][str(self.index)]
+                    cleared = True
                 else:
                     # An exited agent or expired timeout is not container-release proof.
                     # Keep this debit after unlocking; later claims also check the receipt.
@@ -82,6 +85,8 @@ class SessionLease:
                         self.index,
                         owner["resource_path"],
                     )
+            if cleared:
+                self.pool._remove_release_proof(self.owner)
         except (OSError, ValueError, RuntimeError):
             # Cleanup failure must not invalidate an already published agent result.
             logger.warning("Harbor Session slot cleanup remains unconfirmed", exc_info=True)
@@ -187,6 +192,9 @@ class SessionPool:
             "starttime": _process_identity(os.getpid()),
             "resource_path": str(resource_path),
             "resource_nonce": resource_nonce,
+            # Launcher GC owns session_dir. Recovery proof must outlive it until
+            # the persistent pool debit has been cleared.
+            "release_proof_path": str(self.directory / f"release-{token}.json"),
             "armed": False,
         }
         with self._locked_state() as state:
@@ -200,6 +208,7 @@ class SessionPool:
 
     def _try_grant(self, ticket: str, owner: dict[str, Any]) -> SessionLease | None:
         lease = None
+        old = None
         try:
             with self._locked_state() as state:
                 while state["pending"]:
@@ -230,12 +239,22 @@ class SessionPool:
                     del state["pending"][ticket]
                     lease = SessionLease(self, index, fd, owner)
                     break
+            if lease is not None and old is not None:
+                self._remove_release_proof(old)
             return lease
         except BaseException:
             if lease is not None:
                 os.close(lease.fd)
                 lease.fd = -1
             raise
+
+    def _remove_release_proof(self, owner: dict[str, Any]) -> None:
+        path = owner.get("release_proof_path")
+        if path is not None:
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Harbor Session pool receipt GC failed", exc_info=True)
 
     def _cancel_waiter(self, ticket: str, owner: dict[str, Any]) -> None:
         with self._locked_state() as state:

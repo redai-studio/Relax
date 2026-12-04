@@ -37,6 +37,7 @@ def make_backend(module, client, targets=None):
     backend = module.SGLangBackendAdapter.__new__(module.SGLangBackendAdapter)
     backend._session_lifecycle = True
     backend._session_endpoints = {} if targets is None else {SID: set(targets)}
+    backend._session_route_seals = set()
     backend._managed_http = client
     backend._args = Namespace(sglang_router_ip="router", sglang_router_port=80)
     backend._requests = {"keep": object()}
@@ -347,3 +348,31 @@ def test_session_policy_requires_lifecycle_before_loading_resources(runtime, mon
     args = Namespace(agentic_session_lifecycle=False, router_decode_policy="session_least_load")
     with pytest.raises(ValueError, match="agentic_session_lifecycle"):
         module.SGLangBackendAdapter(args)
+
+
+@pytest.mark.parametrize("failed_control", ["seal", "worker"])
+def test_cross_call_retry_preserves_independent_control_acks(runtime, failed_control):
+    module, _ = runtime
+
+    async def run():
+        calls = Counter()
+        recovered = False
+
+        async def transport(request):
+            control = "seal" if request.url.path == "/session_routes/close" else "worker"
+            assert request.method == "POST", "acknowledged workers must not be rediscovered"
+            calls[control] += 1
+            if control == failed_control and not recovered:
+                return httpx.Response(503)
+            return httpx.Response(202, json={"sealed": True}) if control == "seal" else httpx.Response(200)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            backend = make_backend(module, client, ["http://a:8000"])
+            backend._args.router_decode_policy = "session_least_load"
+            assert not await backend.close_session(SID, timeout_s=0.1)
+            recovered = True
+            assert await backend.close_session(SID, timeout_s=0.1)
+            assert calls[failed_control] == 4
+            assert calls["worker" if failed_control == "seal" else "seal"] == 1
+
+    asyncio.run(run())

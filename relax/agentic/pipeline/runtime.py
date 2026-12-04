@@ -605,6 +605,7 @@ class SGLangBackendAdapter:
             resolve_score_centering_vocab_size(args)
         self._requests: dict[str, _BackendAttempt] = {}
         self._session_endpoints: dict[str, set[str]] = {}
+        self._session_route_seals: set[str] = set()
         # Worker discovery and cleanup must not queue behind routed generation.
         # Managed generation also uses this client and is already bounded by request permits.
         self._managed_http = httpx.AsyncClient(timeout=None, limits=httpx.Limits(max_connections=None))
@@ -924,11 +925,16 @@ class SGLangBackendAdapter:
         """
         if not self._session_lifecycle:
             self._session_endpoints.pop(session_id, None)
+            self._session_route_seals.discard(session_id)
             return True
 
-        pending = set(self._session_endpoints.get(session_id) or ()) or None
+        targets = self._session_endpoints.get(session_id)
+        pending = set(targets) if targets is not None else None
         outcomes: dict[str, dict[str, Any]] = {}
-        seal_pending = getattr(self._args, "router_decode_policy", None) == "session_least_load"
+        seal_pending = (
+            getattr(self._args, "router_decode_policy", None) == "session_least_load"
+            and session_id not in self._session_route_seals
+        )
 
         def endpoint(url: str) -> str:
             try:
@@ -975,6 +981,7 @@ class SGLangBackendAdapter:
             else:
                 # 202 is only a seal ACK: uncertain requests stay owned by Router.
                 seal_pending = False
+                self._session_route_seals.add(session_id)
                 outcomes["router_seal"] = {"control_ack": "sealed"}
 
         async def close_workers() -> None:
@@ -1037,6 +1044,7 @@ class SGLangBackendAdapter:
                             outcomes,
                         )
                     self._session_endpoints.pop(session_id, None)
+                    self._session_route_seals.discard(session_id)
                     return True
                 logger.warning(
                     "Backend session close control unconfirmed session_id=%s attempt=%d/3 stage=%s "

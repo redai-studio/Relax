@@ -58,10 +58,11 @@ def _worker(cache: str, session_root: str, session_id: str, capacity: int, conne
                 if proof == "wrong_nonce":
                     import json
 
-                    path = Path(os.environ["RELAX_RESOURCE_RELEASE_PATH"])
-                    receipt = json.loads(path.read_text())
-                    receipt["nonce"] = "another-attempt"
-                    path.write_text(json.dumps(receipt))
+                    for key in ("RELAX_RESOURCE_RELEASE_PATH", "HARBOR_SESSION_POOL_RELEASE_PATH"):
+                        path = Path(os.environ[key])
+                        receipt = json.loads(path.read_text())
+                        receipt["nonce"] = "another-attempt"
+                        path.write_text(json.dumps(receipt))
         except asyncio.CancelledError:
             connection.send(("cancelled", session_id))
         finally:
@@ -353,3 +354,24 @@ def test_wrapper_sigterm_while_queued_cancels_without_starting_trial(workers):
     replacement = workers("replacement")
     _until(replacement[1], "acquired")
     _release(replacement)
+
+
+def test_environment_and_entrypoint_finish_publish_once(tmp_path, monkeypatch):
+    from examples.claude_code_harbor.resource_release import session_resource_release
+
+    path = tmp_path / "receipt.json"
+    monkeypatch.setenv("RELAX_REQUIRE_RESOURCE_RELEASE", "1")
+    monkeypatch.setenv("RELAX_RESOURCE_RELEASE_PATH", str(path))
+    monkeypatch.setenv("RELAX_RESOURCE_RELEASE_NONCE", "owned")
+    monkeypatch.setenv("RELAX_SESSION_ID", "owned")
+    with session_resource_release():
+        guard = ResourceReleaseGuard.for_environment()
+        guard.finish()
+        receipt = path.read_bytes()
+
+        def fail_republication(_status):
+            raise OSError("a second publication must not invalidate valid output")
+
+        monkeypatch.setattr(guard, "_publish", fail_republication)
+    assert path.read_bytes() == receipt
+    assert json.loads(receipt)["status"] == "released"

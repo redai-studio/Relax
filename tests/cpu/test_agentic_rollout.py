@@ -108,6 +108,7 @@ def _runtime_args(**overrides):
         "defer_reward_to_post_process": False,
         "partial_rollout": False,
         "fully_async": False,
+        "offload_rollout": False,
         "max_staleness": 0,
         "colocate": True,
         "global_batch_size": 2,
@@ -784,6 +785,7 @@ def test_transfer_batch_waterline_follows_fully_async_mode() -> None:
 @pytest.mark.parametrize("fully_async,dynamic", [(True, True), (True, False), (False, True)])
 def test_streaming_transfer_releases_first_complete_group_without_closing_gbs(fully_async, dynamic) -> None:
     args = _transfer_args(
+        offload_rollout=False,
         fully_async=fully_async,
         use_dynamic_batch_size=dynamic,
         global_batch_size=512,
@@ -1014,6 +1016,7 @@ def _backend_adapter(*, lifecycle_enabled: bool) -> SGLangBackendAdapter:
     adapter._managed_http = MagicMock(spec=httpx.AsyncClient)
     adapter._requests = {}
     adapter._session_endpoints = {}
+    adapter._session_route_seals = set()
     adapter.tokenizer = _FakeTokenizer()
     adapter.compiler = SimpleNamespace(processor=None)
     return adapter
@@ -3875,3 +3878,35 @@ async def test_output_ids_contract_rejects_incomplete_probabilities(monkeypatch,
         meta.pop("output_token_logprobs_val_b64")
     with pytest.raises(ValueError):
         await _generate_output_ids_contract(monkeypatch, response, "none")
+
+
+def _center_batch_rewards(_args, samples):
+    rewards = [sample.reward for sample in samples]
+    mean = sum(rewards) / len(rewards)
+    return [reward - mean for reward in rewards]
+
+
+def test_streaming_transfer_preserves_batch_wide_custom_reward_processing():
+    from relax.utils.utils import post_process_rewards
+
+    args = _transfer_args(
+        fully_async=True,
+        use_dynamic_batch_size=True,
+        global_batch_size=4,
+        n_samples_per_prompt=2,
+        num_iters_per_train_update=1,
+        custom_reward_post_process_path="tests.cpu.test_agentic_rollout._center_batch_rewards",
+    )
+    transfer = TransferDomain(args=args)
+    transfer.open_partition(0, target_groups=2)
+    groups = tuple(
+        GroupExport(str(index), (SessionExport(tuple(SampleExport(None, Sample(reward=reward)) for _ in range(2))),))
+        for index, reward in enumerate((0.0, 1.0))
+    )
+    transfer.accept(groups[0])
+    assert transfer.detach_ready_batches() == ()
+    transfer.accept(groups[1])
+    ((partition, batch, is_last),) = transfer.detach_ready_batches()
+    assert partition == 0 and batch == groups and is_last
+    samples = [sample for group in batch for sample in group.samples]
+    assert post_process_rewards(args, samples) == [-0.5, -0.5, 0.5, 0.5]

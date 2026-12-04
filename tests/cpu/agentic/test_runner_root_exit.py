@@ -180,7 +180,8 @@ async def test_owner_ack_controls_receipt_gc_after_root_exit(tmp_path, acknowled
         assert await asyncio.wait_for(process.wait_closed(), 10)
         if acknowledge:
             # A termination control can race root exit and precede the ACK.
-            await ipc._write_launcher_message(process._writer, {"op": "terminate"})
+            for _ in range(3):
+                await ipc._write_launcher_message(process._writer, {"op": "terminate"})
             await process.acknowledge_resource_release()
         await process.close()
         await eventually(lambda: not handlers)
@@ -192,3 +193,84 @@ async def test_owner_ack_controls_receipt_gc_after_root_exit(tmp_path, acknowled
         await server.wait_closed()
         if handlers:
             await asyncio.wait(tuple(handlers), timeout=10)
+
+
+@pytest.mark.parametrize("proof", ["released", "unknown", "wrong_nonce"])
+async def test_pool_recovers_release_after_launcher_gc_and_owner_crash(tmp_path, proof):
+    from examples.claude_code_harbor.session_pool import SessionPool
+
+    cache, location = tmp_path / "cache", tmp_path / "session-location"
+    root_code = f"""
+import asyncio, json, os
+from pathlib import Path
+from examples.claude_code_harbor.session_pool import SessionPool
+from examples.claude_code_harbor.resource_release import ResourceReleaseGuard
+
+async def run():
+    directory = Path(os.environ["RELAX_SESSION_IO_DIR"])
+    Path({str(location)!r}).write_text(str(directory))
+    pool = SessionPool(Path({str(cache)!r}), "launcher-crash", 1)
+    async with pool.acquire(os.environ["RELAX_SESSION_ID"], directory, asyncio.Event()) as lease:
+        os.environ.update(lease.arm())
+        guard = ResourceReleaseGuard()
+        if {proof!r} == "unknown":
+            guard.before_start()
+        guard.finish()
+        if {proof!r} == "wrong_nonce":
+            for key in ("RELAX_RESOURCE_RELEASE_PATH", "HARBOR_SESSION_POOL_RELEASE_PATH"):
+                path = Path(os.environ[key])
+                data = json.loads(path.read_text())
+                data["nonce"] = "different-owner"
+                path.write_text(json.dumps(data))
+        Path(os.environ["RELAX_OUTPUT_JSON"]).write_text(json.dumps({{"reward": 1}}))
+        # Crash after publishing proof, before the pool persists removal of its debit.
+        os._exit(0)
+asyncio.run(run())
+"""
+    handlers = set()
+
+    async def handle(reader, writer):
+        task = asyncio.current_task()
+        handlers.add(task)
+        try:
+            await ipc._handle_launcher_client(reader, writer)
+        finally:
+            handlers.discard(task)
+
+    socket_path = str(tmp_path / "pool.sock")
+    server = await asyncio.start_unix_server(handle, path=socket_path)
+    process = ipc.ManagedAgentProcess(
+        ipc.LauncherClient(socket_path),
+        ipc.ManagedCommandAppSpec(
+            command=f"{shlex.quote(sys.executable)} -c {shlex.quote(root_code)}", cwd=str(tmp_path)
+        ),
+        ipc.SessionInput(session_id="crashed-owner", group_id="g", rollout_mode="train"),
+        require_resource_release=True,
+    )
+    session_dir = None
+    try:
+        await asyncio.wait_for(process.wait(), 15)
+        await asyncio.wait_for(process.wait_resource_release(), 10)
+        await eventually(lambda: not handlers)
+        session_dir = Path(location.read_text())
+        assert process.resource_released is (proof == "released")
+        assert session_dir.exists() is (proof != "released")
+        pool = SessionPool(cache, "launcher-crash", 1)
+        if proof == "released":
+            async with asyncio.timeout(2):
+                async with pool.acquire("replacement", tmp_path, asyncio.Event()):
+                    pass
+            assert not list(pool.directory.glob("release-*.json"))
+        else:
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.5):
+                    async with pool.acquire("replacement", tmp_path, asyncio.Event()):
+                        pytest.fail("unknown or mismatched proof released physical capacity")
+    finally:
+        await asyncio.wait_for(process.terminate_and_join(), 10)
+        server.close()
+        await server.wait_closed()
+        if handlers:
+            await asyncio.wait(tuple(handlers), timeout=10)
+        if session_dir is not None:
+            shutil.rmtree(session_dir, ignore_errors=True)

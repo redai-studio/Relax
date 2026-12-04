@@ -243,7 +243,10 @@ def _project_score_centering_blocks(
     if not values:
         # An empty CP shard still participates in decoder backward collectives.
         empty = hidden_states.reshape(-1, hidden_states.size(-1))[:0].sum(dim=-1, dtype=torch.float32)
-        return empty[:, None].expand(0, ids.size(1)), empty.detach() if with_entropy else None
+        if torch.is_grad_enabled() and not empty.requires_grad:
+            empty = empty.detach().requires_grad_()
+        entropy = empty if getattr(args, "entropy_coef", 0.0) != 0 else empty.detach()
+        return empty[:, None].expand(0, ids.size(1)), entropy if with_entropy else None
     return torch.cat(values), torch.cat(entropies) if with_entropy else None
 
 

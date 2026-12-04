@@ -26,7 +26,7 @@ def endpoint():
             }
         ),
     }
-    state = SimpleNamespace(workers=[deepcopy(initial), deepcopy(initial)], mode=None, mutations=[])
+    state = SimpleNamespace(workers=[deepcopy(initial), deepcopy(initial)], mode=None, mutations=[], flush_ok=True)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -43,7 +43,9 @@ def endpoint():
             assert self.headers["Authorization"] == "Bearer unit-test-admin"
             if self.path == "/flush_cache":
                 state.mutations.append("flush")
-                self.reply("Cache flushed.\n")
+                self.reply(
+                    "Cache flushed.\n" if state.flush_ok else "A DP rank is busy.", 200 if state.flush_ok else 400
+                )
                 return
             assert self.path == "/server_info"
             self.reply({"dp_size": 2, "internal_states": state.workers})
@@ -234,3 +236,21 @@ def test_existing_proxy_cannot_roll_back_a_newer_live_namespace(endpoint):
     with pytest.raises(ValueError, match="older"):
         client.prepare("2")
     assert state.mutations == ["detach", "attach", "detach", "attach"]
+
+
+def test_dcs_flush_failure_never_rotates_hicache_namespace(endpoint, tmp_path, monkeypatch):
+    from relax.distributed.checkpoint_service.backends.device_direct import RolloutEngine
+
+    client, state = endpoint
+    state.flush_ok = False
+    key = tmp_path / "admin.key"
+    key.write_text("unit-test-admin")
+    key.chmod(0o600)
+    monkeypatch.setenv("RELAX_HICACHE_ADMIN_KEY_FILE", str(key))
+    host, port = client.base_url.removeprefix("http://").split(":")
+    engine = RolloutEngine.__ray_metadata__.modified_class(
+        0, {"ip": host, "port": int(port), "metadata": {"weight_versioned_hicache": True}}
+    )
+    with pytest.raises(TimeoutError, match="flushing cache"):
+        engine.flush_cache(weight_version="1")
+    assert state.mutations and set(state.mutations) == {"flush"}

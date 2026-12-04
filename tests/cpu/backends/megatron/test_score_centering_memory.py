@@ -153,14 +153,16 @@ def _response_head_distributed_worker(rank, rendezvous):
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=90)
     )
     try:
-        for kind in ("tp", "cp", "cp_empty"):
+        for kind in ("tp", "cp", "cp_empty", "cp_contiguous_empty", "cp_contiguous_empty_frozen"):
             with pytest.MonkeyPatch.context() as patch:
                 loss, _ = _backend(
                     patch, rank=rank, tp_size=2 if kind == "tp" else 1, cp_size=1 if kind == "tp" else 2
                 )
-                args = _args(log_probs_chunk_size=2, entropy_coef=0.1)
+                contiguous = kind.startswith("cp_contiguous_empty")
+                frozen = kind.endswith("_frozen")
+                args = _args(log_probs_chunk_size=2, entropy_coef=0.1, allgather_cp=contiguous)
                 _, tokens, ids = _score_inputs()
-                total_response = 1 if kind == "cp_empty" else 6
+                total_response = 1 if kind == "cp_empty" else (2 if contiguous else 6)
                 ids = ids[-total_response:]
                 full_hidden = torch.randn(1, 8, 4, generator=torch.Generator().manual_seed(19))
                 full_weight = torch.randn(8, 4, generator=torch.Generator().manual_seed(20))
@@ -180,10 +182,11 @@ def _response_head_distributed_worker(rank, rendezvous):
                     score_rows = list(range(total_response))
                     weight = full_weight[rank * 4 : (rank + 1) * 4].clone().requires_grad_()
                 else:
-                    owned = [rank * 2, rank * 2 + 1, 6 - rank * 2, 7 - rank * 2]
-                    score_rows = [i for i in range(total_response) if first + i in owned]
+                    zigzag = [rank * 2, rank * 2 + 1, 6 - rank * 2, 7 - rank * 2]
+                    owned = list(range(rank * 4, (rank + 1) * 4)) if contiguous else zigzag
+                    score_rows = [i for i in range(total_response) if first + i in zigzag]
                     weight = full_weight.clone().requires_grad_()
-                hidden = full_hidden[:, owned].clone().requires_grad_()
+                hidden = full_hidden[:, owned].clone().requires_grad_(not frozen)
 
                 def head(block):
                     return F.linear(block, weight), None
@@ -196,7 +199,7 @@ def _response_head_distributed_worker(rank, rendezvous):
                     response_lengths=[total_response],
                     gather_topk_token_ids=[ids[score_rows]],
                     with_entropy=True,
-                    cp_output_is_zigzag=kind != "tp",
+                    cp_output_is_zigzag=kind != "tp" and not contiguous,
                     lm_head_forward=head,
                 )
                 actual = tuple(result[k][0] for k in ("log_probs", "topk_log_probs", "entropy"))
@@ -214,7 +217,10 @@ def _response_head_distributed_worker(rank, rendezvous):
                         weight.grad = torch.zeros_like(weight)
                     dist.all_reduce(weight.grad)
                     expected_w = oracle_weight.grad
-                torch.testing.assert_close(hidden.grad, oracle_hidden.grad[:, owned], rtol=3e-5, atol=3e-6)
+                if frozen:
+                    assert hidden.grad is None
+                else:
+                    torch.testing.assert_close(hidden.grad, oracle_hidden.grad[:, owned], rtol=3e-5, atol=3e-6)
                 torch.testing.assert_close(weight.grad, expected_w, rtol=3e-5, atol=3e-6)
     finally:
         dist.destroy_process_group()

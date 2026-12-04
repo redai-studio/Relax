@@ -745,3 +745,61 @@ def _check_native_transport_validation(monkeypatch, actual, expected):
     else:
         validate_transport(cfg)
         assert cfg.mm_feature_transport == (expected or native_default)
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sglang_engine_module, caplog, mismatch):
+    module = sglang_engine_module
+    secret, actual_secret = "expected-private-admin-key", "actual-private-api-key"
+    engine = module.SGLangEngine(SimpleNamespace(), 0)
+    engine.server_host, engine.server_port = "worker", 8000
+    engine._skip_router_registration = True
+    expected = {"admin_api_key": secret, "model_path": "expected"}
+    actual = {"api_key": actual_secret, "model_path": "different" if mismatch else "expected"}
+    response = Mock()
+    response.json.return_value = actual
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
+    health = Mock()
+    monkeypatch.setattr(module, "_wait_server_healthy", health)
+    with caplog.at_level("INFO"):
+        if mismatch:
+            with pytest.raises(AssertionError, match="model_path") as caught:
+                engine._init_external(expected, ["model_path"])
+            assert secret not in str(caught.value) and actual_secret not in str(caught.value)
+        else:
+            engine._init_external(expected, ["model_path"])
+    assert secret not in caplog.text and actual_secret not in caplog.text
+    assert health.call_args.kwargs["api_key"] == secret
+    assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {secret}"}
+
+
+def test_file_hicache_config_enables_versioned_weight_control(monkeypatch, sglang_engine_module, tmp_path):
+    import json
+
+    module = sglang_engine_module
+    config = tmp_path / "cache.json"
+    config.write_text(json.dumps({"relax_weight_versioned_cache": True, "extra_backend_tag": "run-layout"}))
+    key = tmp_path / "admin.key"
+    key.write_text("shared-test-admin")
+    key.chmod(0o600)
+    monkeypatch.setenv("RELAX_HICACHE_ADMIN_KEY_FILE", str(key))
+    server_args = {
+        "hicache_storage_backend": "mooncake",
+        "hicache_storage_backend_extra_config": "@" + str(config),
+        "node_rank": 0,
+        "host": "worker",
+        "port": 8000,
+    }
+    monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
+    args = SimpleNamespace(
+        fully_async=True, rollout_external=True, sglang_router_ip="router", sglang_router_port=30000
+    )
+    engine = module.SGLangEngine(args, 0, worker_type="prefill")
+    engine._init_external = Mock()
+    engine.get_pid_and_node_id = lambda: {}
+    engine.init("worker:8001", 8000, 8002, host="worker", skip_dcs_registration=True)
+    assert engine._weight_versioned_hicache
+    assert engine._admin_request_kwargs == {"headers": {"Authorization": "Bearer shared-test-admin"}}
+    effective = engine._init_external.call_args.args[0]
+    assert effective["admin_api_key"] == "shared-test-admin"
+    assert json.loads(effective["hicache_storage_backend_extra_config"])["relax_weight_versioned_cache"] is True

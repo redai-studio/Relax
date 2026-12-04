@@ -1489,6 +1489,11 @@ def test_runtime_drop_joins_inflight_export_delivery(tmp_path, cancelled):
         runtime._resident_group_permits = asyncio.Semaphore(0)
         runtime._state_changed = asyncio.Event()
         runtime._cleanup_tasks = set()
+        runtime._reserved_group_shards = {}
+        runtime._session_capacity = None
+        runtime._require_resource_release = False
+        runtime._group_cleanup_tasks = {}
+        runtime._pending_capacity_cleanup = {}
 
         async def take():
             take_started.set()
@@ -2507,7 +2512,7 @@ def test_registration_error_after_shard_execution_has_only_one_session_end(tmp_p
         shard, _ = _session_observation_fixture(tmp_path)
         shard._groups.clear()
         shard._session_records.clear()
-        shard._start_session = lambda *a: (_ for _ in ()).throw(RuntimeError("launch failed"))
+        shard._start_session = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("launch failed"))
         binding = runtime_module._SessionShardBinding(
             "shard", SimpleNamespace(start_group=SimpleNamespace(remote=shard.start_group))
         )

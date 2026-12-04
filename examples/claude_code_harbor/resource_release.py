@@ -132,6 +132,7 @@ class ResourceReleaseGuard:
         self.supervisor_cleanup: dict | None = None
         self.attempt_nonce: str | None = None
         self.finished = False
+        self._finish_published = False
         self._environment_claimed = False
         if self.required:
             # One permanent owner only: a second environment must never replace
@@ -262,12 +263,13 @@ class ResourceReleaseGuard:
             pass  # Diagnostics cannot turn an unknown release into success.
 
     def finish(self) -> None:
-        if self.required:
+        if self.required and not self._finish_published:
             # Called only from permanent Environment.stop, never between retries.
             self.finished = True
             if not self.attempt_closed:
                 self._record_unknown(self.supervisor_exit_confirmed)
             self._publish("released" if self.attempt_closed else "unknown")
+            self._finish_published = True
 
     def _publish(self, status: str) -> None:
         path = Path(os.environ["RELAX_RESOURCE_RELEASE_PATH"])
@@ -277,11 +279,15 @@ class ResourceReleaseGuard:
             "nonce": os.environ["RELAX_RESOURCE_RELEASE_NONCE"],
             "status": status,
         }
-        temporary = path.with_suffix(".tmp")
-        with temporary.open("w") as target:
-            os.chmod(temporary, 0o600)
-            json.dump(data, target)
-        temporary.replace(path)
+        pool_proof = os.environ.get("HARBOR_SESSION_POOL_RELEASE_PATH")
+        # Persist the pool's independent copy before Launcher may acknowledge
+        # the Session receipt and remove its directory.
+        for target_path in (*((Path(pool_proof),) if pool_proof else ()), path):
+            temporary = target_path.with_suffix(".tmp")
+            with temporary.open("w") as target:
+                os.chmod(temporary, 0o600)
+                json.dump(data, target)
+            temporary.replace(target_path)
 
 
 _session_resource_guard: ContextVar[ResourceReleaseGuard | None] = ContextVar("harbor-resource-guard", default=None)
