@@ -11082,6 +11082,200 @@ diff --git a/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py b/megatron/cor
  
          if has_config_logger_enabled(config):
              log_config_to_disk(config, locals(), prefix=type(self).__name__)
+diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/transformer/hyper_connection.py
+--- a/megatron/core/transformer/hyper_connection.py
++++ b/megatron/core/transformer/hyper_connection.py
+@@ -909,6 +909,30 @@
+ # ============================================================================
+ 
+ 
++def _checkpoint_gated_residual_head(module, hidden_states):
++    """Opt-in native head recomputation; replay preserves FSDP module hooks."""
++    from relax.utils.env import Envs
++
++    if (
++        not Envs.RELAX_QWEN38_HC_HEAD_RECOMPUTE
++        or not module.training
++        or not torch.is_grad_enabled()
++        or not hidden_states.requires_grad
++    ):
++        return None
++    from megatron.core.tensor_parallel import checkpoint
++    from megatron.core.tensor_parallel.random import is_checkpointing
++    from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
++
++    if is_checkpointing() or is_graph_warmup() or is_graph_capturing():
++        return None
++    if not module.config.bf16 or module.config.fp8 or module.config.fp4:
++        raise ValueError("HC head recomputation requires BF16")
++    # Re-enter __call__ on replay: invoking forward directly would bypass
++    # the pre-forward parameter-gather hooks on non-unit FSDP modules.
++    return checkpoint(module, False, hidden_states)
++
++
+ def gated_residual_group_rmsnorm(x: Tensor, weight: Tensor, n: int, eps: float) -> Tensor:
+     """Zero-centered RMSNorm applied independently to each of the ``n`` residual streams.
+ 
+@@ -956,6 +980,9 @@
+     """Normalize flattened MTP hidden streams, matching the SGLang draft model."""
+ 
+     def forward(self, hidden_states: Tensor) -> Tensor:
++        checkpointed = _checkpoint_gated_residual_head(self, hidden_states)
++        if checkpointed is not None:
++            return checkpointed
+         shape = hidden_states.shape
+         assert shape[-2:] == (self.num_streams, self.hidden_size)
+         # MTP normalizes n*H jointly; backbone HC keeps independent stream norms.
+@@ -1160,6 +1187,9 @@
+ 
+     def forward(self, hidden_states: Tensor) -> Tensor:  # type: ignore[override]
+         """[s, b, n*C] streams -> [s, b, C] mixed output."""
++        checkpointed = _checkpoint_gated_residual_head(self, hidden_states)
++        if checkpointed is not None:
++            return checkpointed
+         block_input, _ = self._mix(hidden_states)
+         return block_input
+ 
+
+diff --git a/megatron/core/transformer/ple_input_halo_cp.py b/megatron/core/transformer/ple_input_halo_cp.py
+--- a/megatron/core/transformer/ple_input_halo_cp.py
++++ b/megatron/core/transformer/ple_input_halo_cp.py
+@@ -99,16 +99,20 @@
+     else:
+         raise ValueError("PLE transport must be halo or full")
+     embeddings = layer.ple_embedding(layer._ngram_ids.index_select(1, indices)).to(x.dtype)
+-    key = norm(layer.key_proj(embeddings), layer.norm_key.weight, layer.n, layer.norm_eps)
++    from relax.utils.env import Envs
++
++    chunk_rows = Envs.RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS
++    if chunk_rows < 0:
++        raise ValueError("PLE pointwise chunk rows must be nonnegative")
++    raw_key = layer.key_proj(embeddings)
+     value = layer.value_proj(embeddings)
+-    query = norm(x, layer.norm_query.weight, layer.n, layer.norm_eps)
+-    shape = (*x.shape[:2], layer.n, layer.hidden_size)
+-    gate = (key.float().view(shape) * query.float().view(shape)).sum(-1, keepdim=True) / math.sqrt(
+-        layer.hidden_size
+-    )
+-    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+-    gated = (torch.sigmoid(gate) * value.float().unsqueeze(-2)).to(x.dtype).reshape_as(x)
+-    normalized = norm(gated, layer.norm_conv.weight, layer.n, layer.norm_eps)
++    if chunk_rows > 0:
++        gated, normalized = _chunked_pointwise(layer, x, raw_key, value, chunk_rows)
++    else:
++        gated, normalized = _pointwise(
++            x, raw_key, value, layer.norm_key.weight, layer.norm_query.weight,
++            layer.norm_conv.weight, layer.n, layer.hidden_size, layer.norm_eps,
++        )
+     # Invalid prefix outputs are discarded; each retained output has its complete
+     # document-bounded halo in the same interval. Document starts retain zero padding.
+     position_tensor = torch.tensor(positions, device=x.device, dtype=torch.long).view(-1, 1)
+@@ -211,3 +215,38 @@
+     # when a later microbatch is prepared before an earlier one recomputes.
+     layer._cp_packed_seq_params.ple_input_halo_lengths = lengths
+     layer._cp_packed_seq_params.ple_input_halo_packed = packed
++
++
++def _chunked_pointwise(layer, x, raw_key, value, rows):
++    """Checkpoint independent rows; convolution and its adjoint stay unpartitioned."""
++    from torch.utils.checkpoint import checkpoint
++
++    # Frozen FSDP views may be released after forward; retain only small owned copies.
++    key_weight = layer.norm_key.weight.detach().clone()
++    query_weight = layer.norm_query.weight.detach().clone()
++    conv_weight = layer.norm_conv.weight.detach().clone()
++    n, channels, eps = layer.n, layer.hidden_size, layer.norm_eps
++
++    def pointwise(hidden, key_raw, values):
++        return _pointwise(hidden, key_raw, values, key_weight, query_weight, conv_weight, n, channels, eps)
++
++    pieces = []
++    # One SplitBackward joins all input gradients instead of zero-filling a
++    # full-sized input gradient for every independent SliceBackward.
++    for inputs in zip(x.split(rows, dim=0), raw_key.split(rows, dim=0), value.split(rows, dim=0)):
++        if torch.is_grad_enabled() and any(t.requires_grad for t in inputs):
++            pieces.append(checkpoint(pointwise, *inputs, use_reentrant=False, preserve_rng_state=False))
++        else:
++            pieces.append(pointwise(*inputs))
++    return tuple(torch.cat([piece[i] for piece in pieces], dim=0) for i in range(2))
++
++
++def _pointwise(hidden, key_raw, values, key_weight, query_weight, conv_weight, n, channels, eps):
++    key = norm(key_raw, key_weight, n, eps)
++    query = norm(hidden, query_weight, n, eps)
++    shape = (*hidden.shape[:2], n, channels)
++    gate = (key.float().view(shape) * query.float().view(shape)).sum(-1, keepdim=True) / math.sqrt(channels)
++    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
++    gated = (torch.sigmoid(gate) * values.float().unsqueeze(-2)).to(hidden.dtype).reshape_as(hidden)
++    normalized = norm(gated, conv_weight, n, eps)
++    return gated, normalized
+
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+@@ -521,6 +521,8 @@
+     ):
+         from relax.utils.env import Envs
+         if any(getattr(layer, "_relax_qsa_attention_retained", False) for layer in self.layers):
++            if Envs.RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD:
++                raise ValueError("Checkpoint CPU offload requires native full-layer recomputation")
+             from relax.models.qwen3_8.qsa_bridge_recompute import qsa_bridge_checkpointed_forward
+ 
+             return qsa_bridge_checkpointed_forward(self, hidden_states, attention_mask, context, context_mask, rotary_pos_emb, attention_bias, packed_seq_params, padding_mask, use_inner_fp8_context, visual_pos_masks, deepstack_visual_embeds)
+@@ -609,7 +611,7 @@
+ 
+         deepstack_visual_embeds_tuple = tuple(deepstack_visual_embeds) if deepstack_visual_embeds else ()
+ 
+-        def checkpoint_handler(forward_func):
++        def native_checkpoint_handler(forward_func):
+             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
+             if self.config.fp8:
+                 return te_checkpoint(
+@@ -639,6 +641,17 @@
+                     visual_pos_masks,
+                     *deepstack_visual_embeds_tuple,
+                 )
++
++        from relax.models.qwen3_8.checkpoint_offload import CheckpointPrefetchState, checkpoint_offload_context
++
++        prefetch_state = CheckpointPrefetchState()
++
++        def checkpoint_handler(forward_func):
++            with checkpoint_offload_context(
++                self, hidden_states, prefetch_state,
++                has_visual_inputs=visual_pos_masks is not None or bool(deepstack_visual_embeds),
++            ):
++                return native_checkpoint_handler(forward_func)
+ 
+         if self.config.recompute_method == "uniform":
+             # Uniformly divide the total number of Transformer layers and checkpoint
+
+diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/transformer/transformer_block.py
+--- a/megatron/core/transformer/transformer_block.py
++++ b/megatron/core/transformer/transformer_block.py
+@@ -639,12 +639,20 @@
+                 return (hidden_states, context)
+             return custom_forward
+ 
+-        def checkpoint_handler(forward_func):
++        def native_checkpoint_handler(forward_func):
+             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
+             if self.config.fp8 or self.config.fp4:
+                 return te_checkpoint(forward_func, self.config.distribute_saved_activations, tensor_parallel.random.get_cuda_rng_tracker, self.pg_collection.tp, hidden_states, attention_mask, context, context_mask, *rotary_pos_emb, padding_mask)
+             else:
+                 return tensor_parallel.checkpoint(forward_func, self.config.distribute_saved_activations, hidden_states, attention_mask, context, context_mask, *rotary_pos_emb, padding_mask)
++        from relax.models.qwen3_8.checkpoint_offload import CheckpointPrefetchState, checkpoint_offload_context
++
++        prefetch_state = CheckpointPrefetchState()
++
++        def checkpoint_handler(forward_func):
++            with checkpoint_offload_context(self, hidden_states, prefetch_state):
++                return native_checkpoint_handler(forward_func)
++
+         if self.config.recompute_method == 'uniform':
+             layer_idx = 0
+             while layer_idx < self.num_layers_per_pipeline_rank:
+
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py
