@@ -4,11 +4,19 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+
+def raise_on_oversize(*, tokens: Tensor, loss_mask: Tensor, capacity: int, idx: int) -> NoReturn:
+    """Stop training when a complete sample exceeds the configured token
+    budget."""
+    raise ValueError(
+        f"SFT row {idx} has {len(tokens)} tokens after media expansion, exceeding the limit of {capacity}"
+    )
 
 
 def keep_within_sequence_limit(

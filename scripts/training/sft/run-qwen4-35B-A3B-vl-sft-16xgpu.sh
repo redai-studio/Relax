@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # BF16 Qwen4 language SFT with frozen vision tower, projection, QSA indexer and PLE table.
 # HF_CHECKPOINT and DATA_PATH (messages/images/tools JSONL) must be visible on both nodes.
+# The default run consumes 6,400 samples at GBS 128. Pass --save and --save-hf for checkpoint output.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
@@ -11,7 +12,7 @@ fi
 source "$ROOT/scripts/models/qwen4-35B-A3B.sh"
 : "${HF_CHECKPOINT:?Set HF_CHECKPOINT to Qwen4-35B-A3B}"
 : "${DATA_PATH:?Set DATA_PATH to the training JSONL}"
-seq_length=${SEQ_LENGTH:-4096}
+seq_length=${SEQ_LENGTH:-40960}
 
 # These settings must also reach the Megatron Ray actors, including the worker node.
 train_env=$(python3 - <<'PY'
@@ -33,17 +34,20 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOBS_ADDRESS:-http://1
     --loss-type sft --prompt-data "$DATA_PATH" --input-key messages --tool-key tools \
     --apply-chat-template --apply-chat-template-kwargs '{"preserve_thinking":true}' \
     --multimodal-keys '{"image":"images"}' --sft-invalid-multimodal-strategy error \
-    --image-max-token-num "${IMAGE_MAX_TOKEN_NUM:-256}" --sft-oversize-strategy skip \
+    --image-max-token-num "${IMAGE_MAX_TOKEN_NUM:-1024}" --sft-oversize-strategy custom \
+    --sft-oversize-custom-function-path relax.engine.sft.dataset.oversize.raise_on_oversize \
     --seq-length "$seq_length" --rollout-max-context-len "$seq_length" --max-tokens-per-gpu "$seq_length" \
-    --num-rollout "${NUM_STEPS:-2}" --global-batch-size "${GLOBAL_BATCH_SIZE:-8}" --micro-batch-size 1 \
+    --num-rollout "${NUM_STEPS:-50}" --global-batch-size "${GLOBAL_BATCH_SIZE:-128}" --micro-batch-size 1 \
     --use-dynamic-batch-size --calculate-per-token-loss --per-rank-fetch --sft-prefetch-num-workers 2 \
     --sft-max-in-flight-steps 1 --num-data-storage-units 2 --colocate --no-offload-train \
     --freeze-vision-model --freeze-vision-projection \
     --freeze-params-name-list 'self_attention\.indexer\.' 'per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$' \
-    --tensor-model-parallel-size 1 --pipeline-model-parallel-size 2 --expert-model-parallel-size 8 \
+    --tensor-model-parallel-size 4 --sequence-parallel --pipeline-model-parallel-size 2 --expert-model-parallel-size 8 \
     --expert-tensor-parallel-size 1 --context-parallel-size 1 --moe-token-dispatcher-type alltoall \
-    --moe-grouped-gemm --no-rope-fusion --attention-backend flash --bf16 \
+    --moe-grouped-gemm --no-rope-fusion --attention-backend flash --qkv-format thd --bf16 \
     --attention-dropout 0 --hidden-dropout 0 --recompute-granularity full --recompute-method uniform \
-    --recompute-num-layers 1 --sft-chunked-logits --sft-logits-chunk-size 1024 \
+    --recompute-num-layers 1 --recompute-loss-function --sft-chunked-logits --sft-logits-chunk-size 1024 \
+    --sft-tq-timeout-minutes 90 --seed 1234 --weight-decay 0.01 --adam-beta1 0.9 --adam-beta2 0.999 \
+    --optimizer-cpu-offload --optimizer-offload-fraction 1.0 --use-precision-aware-optimizer \
     --use-distributed-optimizer --optimizer adam --lr "${LR:-1e-5}" --lr-decay-style constant \
     --clip-grad 1 --train-env-vars "$train_env" "$@"

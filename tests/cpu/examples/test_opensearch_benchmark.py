@@ -38,6 +38,7 @@ def vstar(monkeypatch):
     "input_tokens,finish_reason,error,chat_kwargs",
     [
         (32760, "stop", None, {"enable_thinking": True, "preserve_thinking": True}),
+        (32760, "stop", None, {"reasoning_effort": "high", "preserve_thinking": True}),
         (32760, "stop", None, {}),
         (32768, "stop", "context_limit", {}),
         (32760, "length", "context_limit", {}),
@@ -61,15 +62,22 @@ def test_http_runner_keeps_history_within_32k(monkeypatch, benchmark, input_toke
         )
 
     runner = benchmark.HTTPRunner.__new__(benchmark.HTTPRunner)
-    runner.processor = SimpleNamespace(
-        apply_chat_template=lambda *_args, **_kwargs: {"input_ids": SimpleNamespace(shape=(1, input_tokens))}
-    )
+    runner.qwen4_native = "reasoning_effort" in chat_kwargs
+    local_messages = []
+
+    def tokenize(messages, **kwargs):
+        local_messages.extend(messages)
+        return {"input_ids": SimpleNamespace(shape=(1, input_tokens))}
+
+    runner.processor = SimpleNamespace(apply_chat_template=tokenize)
     runner.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     runner.model, runner.requests, runner.error = "baseline", [], None
     runner.chat_template_kwargs = chat_kwargs
+    tool_call = "<tool_call>earlier call</tool_call>"
+    previous = "<think>inspect the image</think>" + tool_call
     history = [
         {"role": "user", "parts": [{"text": "original question"}]},
-        {"role": "model", "parts": [{"text": "<tool_call>earlier call</tool_call>"}]},
+        {"role": "model", "parts": [{"text": previous}]},
         {"role": "user", "parts": [{"text": "entire earlier observation"}]},
     ]
     if error:
@@ -86,10 +94,14 @@ def test_http_runner_keeps_history_within_32k(monkeypatch, benchmark, input_toke
         assert captured[0]["extra_body"]["chat_template_kwargs"] == chat_kwargs
         assert len(captured[0]["messages"]) == 4
         assert captured[0]["messages"][1]["content"][0]["text"] == "original question"
-        assert captured[0]["messages"][2] == {
-            "role": "assistant",
-            "content": [{"type": "text", "text": "<tool_call>earlier call</tool_call>"}],
-        }
+        expected = {"role": "assistant", "content": [{"type": "text", "text": previous}]}
+        if runner.qwen4_native:
+            expected = {
+                "role": "assistant",
+                "reasoning_content": "inspect the image",
+                "content": [{"type": "text", "text": tool_call}],
+            }
+        assert captured[0]["messages"][2] == local_messages[2] == expected
         assert captured[0]["messages"][-1]["content"][0]["text"] == "entire earlier observation"
     else:
         assert not captured
