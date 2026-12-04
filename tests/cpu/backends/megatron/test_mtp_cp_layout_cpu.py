@@ -10,6 +10,7 @@ They do not emulate distributed MTP boundary communication.
 import __future__
 
 import ast
+import os
 import sys
 from argparse import Namespace
 from collections.abc import Callable, Sequence
@@ -38,10 +39,14 @@ def load_functions(path, names, namespace):
 
 def production_namespace(cp_size, rank, tp_size=2):
     from relax.engine.sft.runtime import is_preference_mode, is_sft_mode
+    from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
     from relax.utils.env import Envs
 
     namespace = {
         "Envs": Envs,
+        "vl_cp_document_alignment": vl_cp_document_alignment,
+        "padded_document_length": padded_document_length,
+        "os": os,
         "torch": torch,
         "F": F,
         "Namespace": Namespace,
@@ -77,6 +82,26 @@ def make_batch(namespace, lengths):
     return namespace["get_batch"](
         iter([(raw, None)]), tuple(raw), pad_multiplier=1024, is_vl_model=True, pack_device=torch.device("cpu")
     )
+
+
+def test_static_cp_producer_prebuilds_both_physical_routes(monkeypatch):
+    from megatron.core.context_parallel_layout.routes import build_thd_cp_partition_route
+
+    namespace = production_namespace(2, 0)
+    load_functions(ROOT / "relax/backends/megatron/data.py", ["_prebuild_cp_route"], namespace)
+    monkeypatch.setenv("RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE", "1")
+    batch = make_batch(namespace, [17, 25])
+    for key in ("packed_seq_params", "vlm_packed_seq_params"):
+        packed = batch[key]
+        expected = build_thd_cp_partition_route(torch.tensor(packed.qsa_select_offsets_cpu), 2, 0)
+        actual = packed.cp_partition_route
+        assert actual.zigzag_split_sizes == expected.zigzag_split_sizes
+        assert actual.contiguous_split_sizes == expected.contiguous_split_sizes
+        torch.testing.assert_close(actual.zigzag_index, expected.zigzag_index)
+        torch.testing.assert_close(actual.contiguous_index, expected.contiguous_index)
+        assert getattr(packed, "local_cp_size", None) is None
+        assert getattr(packed, "cp_group", None) is None
+    assert batch["packed_seq_params"].qsa_select_offsets_cpu != batch["vlm_packed_seq_params"].qsa_select_offsets_cpu
 
 
 def legacy_kwargs(batch):
@@ -249,7 +274,7 @@ def test_mtp_process_rejects_mismatch_before_distributed_roll():
         pytest.fail("Invalid mask reached a distributed roll")
 
     namespace["_roll_mtp_labels_and_mask"] = forbidden_roll
-    config = Namespace(cross_entropy_loss_fusion=False, mtp_num_layers=1)
+    config = Namespace(cross_entropy_loss_fusion=False, mtp_num_layers=1, megatron_to_hf_mode="raw")
     with pytest.raises(ValueError, match="same CP-local layout before rolling"):
         namespace["process_mtp_loss"](
             torch.zeros(2216, 1, 3),
@@ -292,7 +317,9 @@ def test_zero_supervision_singleton_keeps_local_mask_and_zero_gradient(rank):
 def test_mtp_metrics_preserve_objective_and_recover_raw_ce(per_token, microbatches, values):
     namespace = {}
     load_functions(ROOT / "relax/backends/megatron/model.py", ["_mtp_metric_scales"], namespace)
-    args = Namespace(calculate_per_token_loss=per_token, mtp_num_layers=2, mtp_loss_scaling_factor=0.2)
+    args = Namespace(
+        calculate_per_token_loss=per_token, mtp_num_layers=2, mtp_loss_scaling_factor=0.2, megatron_to_hf_mode="raw"
+    )
     objective, raw = namespace["_mtp_metric_scales"](args, microbatches, token_tracker=True)
     torch.testing.assert_close(torch.tensor(values) * objective, torch.tensor([0.2, 0.4]))
     torch.testing.assert_close(torch.tensor(values) * raw, torch.tensor([2.0, 4.0]))
@@ -301,7 +328,9 @@ def test_mtp_metrics_preserve_objective_and_recover_raw_ce(per_token, microbatch
 def test_mtp_metrics_keep_legacy_normalization_and_handle_zero_scale():
     namespace = {}
     load_functions(ROOT / "relax/backends/megatron/model.py", ["_mtp_metric_scales"], namespace)
-    args = Namespace(calculate_per_token_loss=True, mtp_num_layers=2, mtp_loss_scaling_factor=0.2)
+    args = Namespace(
+        calculate_per_token_loss=True, mtp_num_layers=2, mtp_loss_scaling_factor=0.2, megatron_to_hf_mode="raw"
+    )
     assert namespace["_mtp_metric_scales"](args, 4, token_tracker=False) == (0.25, None)
     args.mtp_loss_scaling_factor = 0
     assert namespace["_mtp_metric_scales"](args, 4, token_tracker=True) == (1.0, None)

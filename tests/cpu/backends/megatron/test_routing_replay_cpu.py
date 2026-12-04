@@ -1,34 +1,16 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Keep CPU int32 rollout replay identical to the previous int64 layout.
+"""Exercise the actor’s dense MoE row packing on CPU."""
 
-Execute the real actor method and CP helpers without importing Megatron, Ray,
-or a model. CUDA transfer and pinned-memory behavior have separate tests.
-"""
-
-import ast
-import sys
-from collections.abc import Callable
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 
-_ROOT = Path(__file__).resolve().parents[4]
 _NUM_LAYERS = 8
 _TOPK = 2
 _TOKEN_LENGTHS = [1, 6, 11, 17]
 _MICROBATCHES = [[2, 0], [3, 1]]
-
-
-def _load_function(relative_path: str, name: str, namespace: dict) -> Callable:
-    source = _ROOT / relative_path
-    tree = ast.parse(source.read_text())
-    functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name]
-    assert len(functions) == 1
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
-    return namespace[name]
 
 
 class _ReplayIterator:
@@ -60,27 +42,23 @@ class _RecordedLayer:
 
 @pytest.fixture
 def replay_method(monkeypatch):
-    registry = SimpleNamespace(all_routing_replays=[])
-    block_module = ModuleType("megatron.core.transformer.transformer_block")
-    block_module.get_num_layers_to_build = lambda config, vp_stage: (
-        config.layer_spans[vp_stage][1] - config.layer_spans[vp_stage][0]
-    )
-    layer_module = ModuleType("megatron.core.transformer.transformer_layer")
-    layer_module.get_transformer_layer_offset = lambda config, vp_stage: config.layer_spans[vp_stage][0]
-    replay_module = ModuleType("relax.utils.training.routing_replay")
-    replay_module.RoutingReplay = registry
-    for module in (block_module, layer_module, replay_module):
-        monkeypatch.setitem(sys.modules, module.__name__, module)
+    from megatron.core import mpu
 
     parallel = SimpleNamespace()
-    namespace = {"torch": torch, "mpu": parallel, "Callable": Callable, "F": torch.nn.functional}
-    from relax.backends.megatron.cp_utils import needs_unsplit_forward
+    for name in (
+        "get_context_parallel_world_size",
+        "get_context_parallel_rank",
+        "get_tensor_model_parallel_world_size",
+        "get_tensor_model_parallel_rank",
+    ):
+        monkeypatch.setattr(mpu, name, lambda name=name: getattr(parallel, name)())
 
-    namespace["needs_unsplit_forward"] = needs_unsplit_forward
-    for name in ("slice_with_cp", "maybe_padded_total_lengths"):
-        _load_function("relax/backends/megatron/cp_utils.py", name, namespace)
-    fill = _load_function("relax/backends/megatron/actor.py", "fill_routing_replay", namespace)
-    return fill, parallel, registry
+    from relax.backends.megatron.actor import MegatronTrainRayActor
+    from relax.distributed.replay_manager.backend.megatron import RoutingReplay
+
+    monkeypatch.setattr(RoutingReplay, "all_routing_replays", [])
+    fill = MegatronTrainRayActor.fill_routing_replay
+    return fill, parallel, RoutingReplay
 
 
 def _run_fill(
@@ -116,7 +94,14 @@ def _run_fill(
         if (layer_id % moe_layer_freq == 0 if isinstance(moe_layer_freq, int) else bool(moe_layer_freq[layer_id]))
     ]
     records = [_RecordedLayer(layer_id) for layer_id in local_moe_layers]
-    registry.all_routing_replays = records
+    for model, (start, end) in zip(models, spans, strict=True):
+        modules = [
+            SimpleNamespace(layer_number=r.layer_id + 1, routing_replay=r)
+            for r in records
+            if start <= r.layer_id < end
+        ]
+        model.modules = lambda modules=modules: iter(modules)
+    registry.all_routing_replays = list(reversed(records))
     data = {
         "tokens": [torch.arange(length) for length in _TOKEN_LENGTHS],
         "rollout_routed_experts": [
@@ -200,16 +185,23 @@ def test_fill_routing_replay_cpu_int32_matches_legacy_int64_layout(
                         assert torch.equal(actual.to(torch.int64), expected)
 
 
-def test_bshd_routing_replay_interleaves_samples_in_local_sequence_order():
-    from relax.backends.megatron.actor import _pack_bshd_routing_replay
+def test_bshd_routing_replay_interleaves_samples_in_local_sequence_order(replay_method):
+    from relax.backends.megatron.data import DataIterator
 
-    routes = [torch.tensor(ids).view(-1, 1, 1) for ids in ([10, 11, 12, 13, 14], [20, 21])]
-    packed = _pack_bshd_routing_replay(
-        routes,
-        [8, 8],
-        allgather_cp=True,
-        cp_size=2,
-        cp_rank=0,
-        pad_func=lambda values, count: torch.nn.functional.pad(values, (0, 0, 0, 0, 0, count)),
+    fill, parallel, _ = replay_method
+    parallel.get_context_parallel_world_size = lambda: 2
+    parallel.get_context_parallel_rank = lambda: 0
+    parallel.get_tensor_model_parallel_world_size = lambda: 1
+    layer = _RecordedLayer(0)
+    router = SimpleNamespace(layer_number=1, routing_replay=layer)
+    args = SimpleNamespace(
+        qkv_format="bshd", allgather_cp=True, sequence_parallel=False, num_layers=1, num_experts=32, moe_router_topk=1
     )
-    assert packed[:, 0, 0].tolist() == [10, 20, 11, 21, 12, 0, 13, 0]
+    actor = SimpleNamespace(args=args, model=[SimpleNamespace(modules=lambda: iter([router]))])
+    batch = {
+        "tokens": [torch.arange(6), torch.arange(3)],
+        "rollout_routed_experts": [torch.tensor(ids).view(-1, 1) for ids in ([10, 11, 12, 13, 14], [20, 21])],
+        "max_seq_lens": [8, 8],
+    }
+    fill(actor, [DataIterator(batch, micro_batch_size=2)], [1], batch)
+    assert layer.entries[0][:, 0].tolist() == [10, 20, 11, 21, 12, 0, 13, 1]

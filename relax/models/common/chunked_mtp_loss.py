@@ -13,6 +13,7 @@ from megatron.core.transformer.multi_token_prediction import (
     roll_tensor,
 )
 
+from relax.backends.megatron.selective_logits import supports_selective_head_rows
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
@@ -30,7 +31,7 @@ def _normalization_counts(num_tokens, original_num_tokens, cp_group):
     if helper is not None:
         return helper(num_tokens, original_num_tokens, cp_group)
     if cp_group is not None and cp_group.size() > 1:
-        raise RuntimeError("MTP with CP requires docker/patch/megatron/mtp-cp-normalization.patch")
+        raise RuntimeError("MTP with CP requires the current docker/patch/latest/megatron.patch")
     return num_tokens, original_num_tokens, 1
 
 
@@ -97,6 +98,9 @@ def _chunked_head_ce(
     effect.
     """
     head_forward = type(output_layer).forward  # bypass _passthrough (instance-level)
+    apply_logit_scaling = scale_logits_fn is not None
+    collect_acceptance = _COMPUTE_MTP_ACCEPTANCE_COUNTS is not None and loss_mask is not None
+
     sp_enabled = bool(getattr(output_layer, "sequence_parallel", False))
     with torch._dynamo.config.patch(disable=True):
         # Gather SP-scattered hidden to full sequence once; head runs with SP
@@ -139,74 +143,55 @@ def _chunked_head_ce(
             else:
                 # Keep the original head/collective path for all-zero masks.
                 selected_rows = None
-            for start in range(0, seq_len, chunk_size):
-                end = min(start + chunk_size, seq_len)
-                chunk_acceptance = None
-                weight = output_weight if output_weight is not None else output_layer.weight
+
+            def loss_for_chunk(rows: slice):
                 from relax.backends.megatron.fused_linear_ce import linear_cross_entropy, supported
 
-                fused = scale_logits_fn is None and supported(
-                    output_layer, mtp_hidden[start:end], weight, runtime_gather_output
-                )
-                if fused:
-                    needs_metrics = _COMPUTE_MTP_ACCEPTANCE_COUNTS is not None and loss_mask is not None
-                    loss_sb, logits_slice = linear_cross_entropy(
-                        mtp_hidden[start:end],
+                hidden = mtp_hidden[rows]
+                labels = mtp_labels[:, rows]
+
+                def acceptance(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+                    if not collect_acceptance:
+                        return None
+                    return _COMPUTE_MTP_ACCEPTANCE_COUNTS(
+                        logits, labels, loss_mask[:, rows], output_layer, runtime_gather_output, tp_group
+                    )
+
+                weight = output_weight if output_weight is not None else output_layer.weight
+                if not apply_logit_scaling and supported(output_layer, hidden, weight, runtime_gather_output):
+                    loss, logits = linear_cross_entropy(
+                        hidden,
                         weight,
-                        mtp_labels[:, start:end].T.contiguous(),
+                        labels.T.contiguous(),
                         tp_group or output_layer.tp_group,
                         accumulate=output_layer.gradient_accumulation_fusion,
-                        return_logits=needs_metrics,
+                        return_logits=collect_acceptance,
                     )
-                    loss_slice = loss_sb.T.contiguous()
-                    if logits_slice is not None:
-                        logits_slice = logits_slice.view(end - start, mtp_hidden.shape[1], -1)
-                else:
-                    logits_slice, _ = head_forward(
-                        output_layer,
-                        mtp_hidden[start:end],  # [chunk, b, H]
-                        weight=output_weight,
-                        runtime_gather_output=runtime_gather_output,
-                    )  # [chunk, b, V/TP] (no re-gather: SP disabled)
-                    if scale_logits_fn is not None:
-                        logits_slice = scale_logits_fn(logits_slice)
-                    # compute_language_model_loss(labels[b,s], logits[s,b,V]) -> [b, s];
-                    # slice labels on the seq axis (dim=1) to match the logits slice.
-                    if ce_implementation("MTP") == "te":
-                        # TE CE overwrites logits with dlogits in forward. Read
-                        # predictions before that write, without cloning vocab tensors.
-                        if _COMPUTE_MTP_ACCEPTANCE_COUNTS is not None and loss_mask is not None:
-                            chunk_acceptance = _COMPUTE_MTP_ACCEPTANCE_COUNTS(
-                                logits_slice,
-                                mtp_labels[:, start:end],
-                                loss_mask[:, start:end],
-                                output_layer,
-                                runtime_gather_output,
-                                tp_group,
-                            )
-                        group = tp_group if tp_group is not None else parallel_state.get_tensor_model_parallel_group()
-                        loss_slice = (
-                            te_cross_entropy(logits_slice, mtp_labels[:, start:end].transpose(0, 1), group)
-                            .transpose(0, 1)
-                            .contiguous()
-                        )
-                    else:
-                        loss_slice = compute_language_model_loss(mtp_labels[:, start:end], logits_slice)
-                per_chunk_losses.append(loss_slice)
-                if _COMPUTE_MTP_ACCEPTANCE_COUNTS is not None and loss_mask is not None:
-                    if chunk_acceptance is None:
-                        chunk_acceptance = _COMPUTE_MTP_ACCEPTANCE_COUNTS(
-                            logits_slice,
-                            mtp_labels[:, start:end],
-                            loss_mask[:, start:end],
-                            output_layer,
-                            runtime_gather_output,
-                            tp_group,
-                        )
-                    chunk_correct, chunk_total = chunk_acceptance
+                    loss = loss.T.contiguous()
+                    counts = acceptance(logits.view(*hidden.shape[:2], -1)) if collect_acceptance else None
+                    return loss, counts
+
+                logits, _ = head_forward(
+                    output_layer, hidden, weight=output_weight, runtime_gather_output=runtime_gather_output
+                )
+                if apply_logit_scaling:
+                    logits = scale_logits_fn(logits)
+                if ce_implementation("MTP") == "te":
+                    # TE overwrites logits, so read the predictions before computing the loss.
+                    counts = acceptance(logits)
+                    group = tp_group if tp_group is not None else parallel_state.get_tensor_model_parallel_group()
+                    return te_cross_entropy(logits, labels.T, group).T.contiguous(), counts
+
+                loss = compute_language_model_loss(labels, logits)
+                return loss, acceptance(logits)
+
+            for start in range(0, seq_len, chunk_size):
+                loss, counts = loss_for_chunk(slice(start, start + chunk_size))
+                per_chunk_losses.append(loss)
+                if collect_acceptance:
+                    chunk_correct, chunk_total = counts
                     correct = chunk_correct if correct is None else correct + chunk_correct
                     total = chunk_total if total is None else total + chunk_total
-                del logits_slice
         finally:
             if sp_enabled:
                 output_layer.sequence_parallel = True
@@ -306,7 +291,7 @@ def _main_update_token_normalization_enabled() -> bool:
         raise ValueError(f"Unsupported mtp_loss_normalization: {mode!r}")
     if (
         getattr(args, "loss_type", None) != "sft"
-        or not getattr(args, "enable_mtp_training", False)
+        or not args.enable_mtp_training
         or not getattr(args, "sft_chunked_logits", False)
         or not getattr(args, "calculate_per_token_loss", False)
         or getattr(args, "mtp_num_layers", None) != 1
@@ -370,9 +355,15 @@ def process_mtp_loss(
             "must share the same CP-local layout before rolling"
         )
 
-    # Relax controls each detach path separately from upstream mtp_detach_heads.
+    # Chunked projections bypass Module.__call__. Gather once before any
+    # detach or projection: unsharding can rebind the raw parameter's storage.
+    head_weight = output_weight if output_weight is not None else output_layer.weight
+    for param in (head_weight, getattr(output_layer, "bias", None)):
+        owner = getattr(param, "_megatron_fsdp_model", None)
+        if owner is not None:
+            owner.all_gather_and_wait_parameters_ready([param], prefetch=False)
     if getattr(config, "mtp_detach_lm_head", True):
-        output_weight = (output_weight if output_weight is not None else output_layer.weight).detach()
+        output_weight = head_weight.detach()
 
     # per-token count BEFORE rolling (used by the per-token-loss normalization).
     original_num_tokens = loss_mask.sum()
@@ -404,7 +395,8 @@ def process_mtp_loss(
         and labels.shape[0] == 1
         and packed_seq_params is not None
         and getattr(packed_seq_params, "qkv_format", None) == "thd"
-        and (cp_group.size() if cp_group is not None else parallel_state.get_context_parallel_world_size()) in (0, 1)
+        and getattr(packed_seq_params, "relax_sft_selective_mtp_cp_size", 1)
+        == (cp_group.size() if cp_group is not None else 1)
     ):
         rows = getattr(packed_seq_params, "relax_sft_selective_mtp_rows", None)
         full_rows = getattr(packed_seq_params, "relax_sft_selective_full_rows", None)
@@ -421,6 +413,7 @@ def process_mtp_loss(
                 and row.numel() <= full_rows
                 for row in rows
             )
+            and supports_selective_head_rows(output_layer)
         ):
             selected_rows_by_depth = rows
             if not getattr(process_mtp_loss, "_selective_logged", False):

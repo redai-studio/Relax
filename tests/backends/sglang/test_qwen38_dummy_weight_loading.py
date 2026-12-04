@@ -65,7 +65,7 @@ def dummy_lifecycle():
             self.ple = PLE(device)
             self.hc = HC()
 
-    config = SimpleNamespace(load_format="dummy")
+    config = SimpleNamespace(load_format="dummy", megatron_to_hf_mode="raw")
     namespace = {
         "torch": torch,
         "nn": torch.nn,

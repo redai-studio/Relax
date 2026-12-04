@@ -75,7 +75,28 @@ def test_sft_invalid_multimodal_strategy_option(arguments_module, argv, expected
 
 def _opd_args() -> SimpleNamespace:
     return SimpleNamespace(
+        dump_agentic_obs=None,
+        mtp_detach_paths=("embedding", "backbone", "lm-head"),
+        sft_training_mode="sft",
+        genrm_instances=None,
+        autoscaler_config=None,
+        s3_model_shm_root="/dev/shm",
+        selective_offload=False,
+        agentic_custom_advantage_path=None,
+        generation_task=None,
+        mtp_only_training=False,
+        custom_rm_path=None,
+        preference_max_length=1024,
+        preference_max_completion_length=512,
+        ref_update_interval=None,
         loss_type="grpo",
+        lora_rank=0,
+        lora_target_modules=None,
+        lora_scope="all",
+        lora_merge_mode=False,
+        lora_adapter_mode=False,
+        task_type="causal_lm",
+        num_labels=None,
         eval_config=None,
         eval_prompt_data=None,
         disable_thinking=False,
@@ -89,6 +110,7 @@ def _opd_args() -> SimpleNamespace:
         kl_coef=0.0,
         kl_loss_coef=0.0,
         use_kl_loss=False,
+        dpo_beta=0.1,
         ref_load="/student",
         opd_teacher_timeout_s=600,
         opd_log_prob_top_k=0,
@@ -119,7 +141,20 @@ def _opd_args() -> SimpleNamespace:
         eval_interval=None,
         eval_size=None,
         custom_dataset_class_path=None,
+        sampling_config=None,
+        dump_agentic_obs_media=False,
+        apply_chat_template_kwargs={},
+        conversation_key_map=None,
+        custom_reward_post_process_path=None,
+        sft_cpt_template="raw",
+        sft_ignore_empty_think=False,
+        sft_loss_last_turn_only=False,
+        sft_mask_reasoning=False,
+        system_prompt=None,
+        train_env_vars={},
+        use_unbiased_kl=False,
         save_interval=None,
+        save_lora_only=False,
         save=None,
         sft_predict_interval=None,
         advantage_estimator="grpo",
@@ -138,6 +173,7 @@ def _opd_args() -> SimpleNamespace:
         eps_clip=0.2,
         eval_reward_key=None,
         reward_key="reward",
+        rm_type_fallback=None,
         dump_details=None,
         load_debug_rollout_data=None,
         critic_num_gpus_per_node=None,
@@ -146,6 +182,7 @@ def _opd_args() -> SimpleNamespace:
         critic_lr=None,
         lr=1e-6,
         offload=False,
+        train_memory_margin_bytes=0,
         debug_rollout_only=False,
         debug_train_only=False,
         balance_data=False,
@@ -158,6 +195,7 @@ def _opd_args() -> SimpleNamespace:
         rollout_function_path="relax.engine.rollout.generate_rollout",
         eval_function_path=None,
         num_steps_per_rollout=None,
+        data_pad_size_multiplier=128,
         over_sampling_batch_size=None,
         num_epoch=None,
         num_rollout=1,
@@ -178,8 +216,17 @@ def _opd_args() -> SimpleNamespace:
         genrm_engine_config=None,
         genrm_sampling_config=None,
         colocate=False,
+        colocate_expert_weight_routing=False,
         hybrid=False,
         fully_async=False,
+        sft_chunked_logits=False,
+        save_hf=None,
+        save_hf_dtype="bf16",
+        save_hf_fp8_quant_mode="block",
+        save_hf_fp8_block_size=None,
+        save_hf_post_hook_path=None,
+        use_rollout_indexer_replay=False,
+        use_rollout_mm_embedding_replay=False,
     )
 
 
@@ -191,16 +238,45 @@ def test_opd_sampled_token_loss_is_accepted(arguments_module):
 
     # student_sampled + loss mode is supported via the 1D reverse-KL path
     # (see compute_policy_opd_loss); validation must not reject it.
-    arguments_module.slime_validate_args(args)
+    arguments_module.relax_validate_args(args)
 
 
 def test_managed_opd_teacher_colocate_preserves_rollout_resource_split(arguments_module):
     args = _opd_args()
     args.colocate = True
 
-    arguments_module.slime_validate_args(args)
+    arguments_module.relax_validate_args(args)
 
     assert args.rollout_num_gpus == 4
+
+
+@pytest.mark.parametrize("rollout_gpus", [None, 4])
+def test_rollout_only_preserves_multi_teacher_gpu_split(arguments_module, rollout_gpus: int | None) -> None:
+    args = _opd_args()
+    args.debug_rollout_only = args.colocate = True
+    args.teacher_hf_checkpoint = None
+    args.opd_teacher_routes = '{"math": "/math", "code": "/code"}'
+    args.rollout_num_gpus = rollout_gpus
+
+    arguments_module.relax_validate_args(args)
+
+    assert args.colocate
+    assert args.rollout_num_gpus == 4
+    assert args.actor_num_gpus_per_node * args.actor_num_nodes == 8
+    assert args.offload_rollout is False
+
+
+def test_rollout_only_with_external_teacher_uses_student_gpus(arguments_module) -> None:
+    args = _opd_args()
+    args.debug_rollout_only = args.colocate = True
+    args.teacher_hf_checkpoint = None
+    args.opd_teacher_url = "http://teacher/generate"
+    del args.resource["teacher"]
+
+    arguments_module.relax_validate_args(args)
+
+    assert not args.colocate
+    assert args.actor_num_gpus_per_node * args.actor_num_nodes == args.rollout_num_gpus == 4
 
 
 def test_sequence_classification_accepts_multimodal_keys(arguments_module):
@@ -220,7 +296,7 @@ def test_sequence_classification_accepts_multimodal_keys(arguments_module):
     args.custom_dataset_class_path = None
     args.save_hf = None
 
-    arguments_module.slime_validate_args(args)
+    arguments_module.relax_validate_args(args)
 
     assert args.multimodal_keys == {"image": "images"}
 
@@ -238,7 +314,7 @@ def test_arguments_dynamic_context_parallel_allows_sft_eval(arguments_module):
     args.max_tokens_per_gpu = 4096
     args.rollout_max_context_len = 4096
 
-    arguments_module.slime_validate_args(args)
+    arguments_module.relax_validate_args(args)
 
     assert args.dynamic_context_parallel is True
     assert args.eval_interval == 10

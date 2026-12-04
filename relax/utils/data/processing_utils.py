@@ -396,6 +396,10 @@ def load_processor(name_or_path: str, **kwargs):
         processor = adapter.load_processor(name_or_path, config, **kwargs)
         if processor is not None:
             return processor
+
+    # Register local HF configurations in fresh preprocessing workers.
+    import relax.models  # noqa: F401
+
     try:
         proc = AutoProcessor.from_pretrained(name_or_path, **kwargs)
     except (OSError, ValueError) as e:

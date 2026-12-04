@@ -18,6 +18,7 @@ def test_train_profiler_honors_rank_selection(monkeypatch, rank, selected):
         record_memory_history=True,
         profile_target=["train_overall", "train_actor", "train_log_probs"],
         tb_experiment_name="rank-selection",
+        profile_output_dir="traces",
         memory_snapshot_dir=None,
         memory_snapshot_num_steps=1,
     )
@@ -77,6 +78,11 @@ def test_train_profiler_exports_python_operator_call_stacks(monkeypatch, tmp_pat
         profile_with_flops=False,
     )
     tensor = torch.randn(16)
+    # Initialize Torch's annotation machinery before collecting Python stacks.
+    # A cold ProfilerStep annotation can import _cupti_monitor inside the trace
+    # and produce invalid UTF-8 stack labels. Keep strict trace decoding below.
+    with torch.profiler.record_function("initialize-profiler-annotations"):
+        pass
     with profile_utils._create_torch_profiler(args, "stack-test") as profiler:
         _python_stack_probe_leaf(tensor)
         profiler.step()
