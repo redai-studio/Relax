@@ -139,3 +139,15 @@ def test_flops_counter_qwen38_frozen_vision_forward_cost(qwen38_config):
 def test_qwen38_flops_rejects_unvalidated_trainable_subset(qwen38_config, policy):
     result, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, **{**_QWEN38_POLICY, **policy})
     assert result == 0.0
+
+
+def test_qwen38_selective_heads_change_only_projection_flops(qwen38_config):
+    counter = FlopsCounter(qwen38_config)
+    policy = {**_QWEN38_POLICY, **_QWEN38_MTP}
+    full, _ = counter.estimate([512, 1024], delta_time=1.0, **policy)
+    selected, _ = counter.estimate([512, 1024], delta_time=1.0, lm_head_tokens=500, mtp_head_tokens=400, **policy)
+    # Three GEMMs (forward, input gradient, weight gradient), two FLOPs per MAC.
+    expected_saved = 6 * 2560 * 248320 * ((1536 - 500) + (1536 - 400)) / 1e12
+    assert full - selected == pytest.approx(expected_saved)
+    zero, _ = counter.estimate([512, 1024], delta_time=1.0, lm_head_tokens=0, mtp_head_tokens=0, **policy)
+    assert full - zero == pytest.approx(6 * 2560 * 248320 * 1536 * 2 / 1e12)

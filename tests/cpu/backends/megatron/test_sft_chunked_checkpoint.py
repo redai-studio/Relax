@@ -256,23 +256,28 @@ def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enable
         calls.append(values.shape[0])
         return _MainGradLinear.apply(values, weight), None
 
-    _, result = loss_module.get_log_probs_and_entropy(
-        hidden.unsqueeze(0),
-        args=args,
-        unconcat_tokens=[labels],
-        total_lengths=[23],
-        response_lengths=[23],
-        with_entropy=False,
-        lm_head_forward=head,
-        selective_logit_rows=[(23, indices)],
-    )
-    actual = -result["log_probs"][0]
-    torch.testing.assert_close(actual * mask, expected * mask)
-    forward_rows = sum(calls)
-    wanted_rows = indices.numel() if enabled and indices.numel() else 23
-    assert forward_rows == wanted_rows
-    (actual * mask).sum().backward()
-    assert sum(calls) == 2 * wanted_rows  # checkpoint recomputes exactly the selected head rows
+    from relax.utils.training.packing_metrics import PackingMetrics
+
+    metrics = PackingMetrics()
+    with metrics.collect_head_rows():
+        _, result = loss_module.get_log_probs_and_entropy(
+            hidden.unsqueeze(0),
+            args=args,
+            unconcat_tokens=[labels],
+            total_lengths=[23],
+            response_lengths=[23],
+            with_entropy=False,
+            lm_head_forward=head,
+            selective_logit_rows=[(23, indices)],
+        )
+        actual = -result["log_probs"][0]
+        torch.testing.assert_close(actual * mask, expected * mask)
+        forward_rows = sum(calls)
+        wanted_rows = indices.numel() if enabled and indices.numel() else 23
+        assert forward_rows == wanted_rows
+        (actual * mask).sum().backward()
+        assert sum(calls) == 2 * wanted_rows  # checkpoint recomputes exactly the selected head rows
+    assert metrics.head_rows == {"lm": wanted_rows}
     torch.testing.assert_close(weight.main_grad, expected_grads[-1], atol=3e-6, rtol=3e-5)
     if not frozen_hidden:
         torch.testing.assert_close(hidden.grad, expected_grads[0], atol=3e-6, rtol=3e-5)

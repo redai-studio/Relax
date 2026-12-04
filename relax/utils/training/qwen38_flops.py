@@ -45,10 +45,12 @@ def _estimate_qwen38_flops(
     recomputation, padding, communication, duplicated CP work and small
     elementwise/top-k operations. Document boundaries remain independent. MTP
     supports the one-QSA-layer recipe with optional detachment: its MoE/QSA/HC
-    block, stream-wise input projections and full-token LM head are included.
-    Embedding lookups are not dense vocabulary matmuls; their backward scatter-
-    adds are excluded alongside other elementwise operations. Unvalidated
-    training policies return zero rather than a misleading MFU.
+    block, stream-wise input projections and observed output-head rows are
+    included. Head rows default to full sequences when the runtime has no
+    projection counts. Embedding lookups are not dense vocabulary matmuls;
+    their backward scatter- adds are excluded alongside other elementwise
+    operations. Unvalidated training policies return zero rather than a
+    misleading MFU.
     """
     if kwargs.get("lora_rank", 0) or kwargs.get("only_train_params_name_list"):
         logger.warning("Qwen3.8 MFU does not support LoRA or selective trainable-parameter policies.")
@@ -176,11 +178,10 @@ def _estimate_qwen38_flops(
     linear += projection_factor * ple_layers * text.ple_embed_dim * hidden * (channels + 1)
     linear += conv_factor * ple_layers * channels * hidden * text.ple_conv_kernel_size
     head_tokens = kwargs.get("lm_head_tokens", tokens_sum)
-    # MTP shifts with zero fill without shortening packed sequences, and its
-    # output projection runs before loss masking, even with chunked main logits.
-    total = linear * tokens_sum + hidden * text.vocab_size * (
-        6 * head_tokens + mtp_head_factor * mtp_layers * tokens_sum
-    )
+    # Observed MTP projection rows sum all prediction depths. The decoder still
+    # processes complete sequences even when the loss heads select fewer rows.
+    mtp_head_tokens = kwargs.get("mtp_head_tokens", mtp_layers * tokens_sum)
+    total = linear * tokens_sum + hidden * text.vocab_size * (6 * head_tokens + mtp_head_factor * mtp_head_tokens)
     total += (
         12
         * qsa_layers
