@@ -19,9 +19,9 @@ def test_sglang_v41_hook_does_not_import_training_extensions():
     source = """
 import sys
 from argparse import Namespace
-from relax.backends.sglang import MODEL_LAUNCH_ADAPTERS
+from relax.backends.sglang import model_launch_adapters
 
-for adapter in MODEL_LAUNCH_ADAPTERS:
+for adapter in model_launch_adapters():
     adapter.configure_policy(Namespace(hf_checkpoint=None), {"model_path": None}, (), [], {})
 
 assert "sglang.srt.models.deepseek_v4" not in sys.modules

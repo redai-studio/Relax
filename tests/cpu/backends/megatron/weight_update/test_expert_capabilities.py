@@ -104,7 +104,7 @@ def test_v41_bf16_bridge_chunks_preserve_gate_up_and_standalone_engram():
         )
         payload.extend(converter.convert("module.module." + name, tensor))
 
-    chunks = list(_chunk_with_mla_pairing(payload, chunk_size=engram.nbytes + 1))
+    chunks = list(_chunk_with_mla_pairing(payload, chunk_size=engram.nbytes + 1, extra_fused_groups=()))
     assert [name for name, _ in chunks[0]] == ["layers.1.engram.wkv.weight"]
     values = dict(item for chunk in chunks for item in chunk)
     expected = {

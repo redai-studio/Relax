@@ -688,6 +688,8 @@ class MegatronTrainStateOffloader:
         sender."""
         if not self.enabled or self.uses_tms:
             raise RuntimeError("Source weight sync requires selective train-state offload")
+        for release in self._release_hooks:
+            release()
         return self._strategy.begin_weight_sync(weights, overlap=overlap)
 
     def validate_actor_weight_retention(self) -> str | None:

@@ -66,6 +66,7 @@ def render_conversation(
     options: dict,
     *,
     ignore_empty_think: bool = False,
+    mask_reasoning: bool = False,
 ) -> tuple[str, list[tuple[int, int]], list[int]]:
     """Use the reference's message boundaries and return supervised spans and image order."""
     from relax.engine.sft.dataset.deepseek_chat_template_patch import (
@@ -126,6 +127,7 @@ def render_conversation(
     drop = drop and not any(msg.get("tools") for msg in processed)
     if mode == "thinking" and drop:
         processed = enc._drop_thinking_messages(processed)
+    last_user_with_dropped_history = enc.find_last_user_index(processed) if mask_reasoning and drop else -1
     text_parts = [enc.bos_token]
     offset = len(enc.bos_token)
     spans = []
@@ -133,7 +135,19 @@ def render_conversation(
         part = enc.render_message(i, processed, thinking_mode=mode, drop_thinking=drop, reasoning_effort=effort)
         if msg["role"] == "assistant" and msg.get("learn"):
             start = offset
-            if ignore_empty_think and not msg.get("reasoning_content") and part.startswith(enc.thinking_end_token):
+            if (
+                mask_reasoning
+                and mode == "thinking"
+                and i > last_user_with_dropped_history
+                and (i == 0 or processed[i - 1].get("task") is None)
+            ):
+                # The opener belongs to the previous turn. The encoder keeps the reasoning and closer in this turn.
+                prefix = (
+                    enc.thinking_template.format(reasoning_content=msg.get("reasoning_content") or "")
+                    + enc.thinking_end_token
+                )
+                start += part.index(prefix) + len(prefix)
+            elif ignore_empty_think and not msg.get("reasoning_content") and part.startswith(enc.thinking_end_token):
                 start += len(enc.thinking_end_token)
             spans.append((start, offset + len(part)))
         offset += len(part)
@@ -171,6 +185,7 @@ class DeepSeekV41SFTAdapter:
         apply_chat_template_kwargs: dict | None,
         last_turn_only: bool,
         ignore_empty_think: bool,
+        mask_reasoning: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, str | None]:
         from relax.engine.sft.dataset.raw_text import raw_text_concat_enabled
 
@@ -184,6 +199,7 @@ class DeepSeekV41SFTAdapter:
                 apply_chat_template_kwargs=apply_chat_template_kwargs,
                 last_turn_only=last_turn_only,
                 ignore_empty_think=ignore_empty_think,
+                mask_reasoning=mask_reasoning,
             )
         else:
             options = {
@@ -196,7 +212,12 @@ class DeepSeekV41SFTAdapter:
                 for i, msg in enumerate(sample.messages)
             ]
             text, spans, order = render_conversation(
-                self.model_dir, messages, sample.tools, options, ignore_empty_think=ignore_empty_think
+                self.model_dir,
+                messages,
+                sample.tools,
+                options,
+                ignore_empty_think=ignore_empty_think,
+                mask_reasoning=mask_reasoning,
             )
             short_ids, short_mask = compact_ids_and_mask(tokenizer, text, spans)
             images = sample.images or []

@@ -181,10 +181,10 @@ def test_static_bshd_sft_requires_bounded_samples(arguments_module):
         sft_oversize_custom_function_path=None,
         n_samples_per_prompt=1,
     )
-    arguments_module.slime_validate_args(args)
+    arguments_module.relax_validate_args(args)
     args.sft_oversize_strategy = "keep"
     with pytest.raises(ValueError, match="requires --use-dynamic-batch-size"):
-        arguments_module.slime_validate_args(args)
+        arguments_module.relax_validate_args(args)
 
 
 @pytest.mark.parametrize("mode", ["bridge", "raw"])

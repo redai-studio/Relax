@@ -87,7 +87,7 @@ def test_sc_rejects_incompatible_effective_config(arguments_module, overrides, m
 
 def test_sc_image_tis_config(arguments_module):
     args = _sc_args(multimodal_keys={"image": "image"}, score_centering_is="tis")
-    arguments_module.slime_validate_args(args)
+    arguments_module.relax_validate_args(args)
     assert args.score_centering_is == "tis"
 
 

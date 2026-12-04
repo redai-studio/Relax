@@ -225,14 +225,16 @@ def test_consecutive_hybrid_steps_sync_after_offload_and_checkpoint(
         assert state.awake and state.tp_group is not None and state.updating
         state.events.append("push")
 
-    def query(**_kw):
+    def query(group=None, **_kw):
         assert state.awake and state.tp_group is not None
+        assert group is None or group is state.tp_group
         return 2  # TP=2, DP=2; the full training world would contain four ranks.
 
     actor.save_model = checkpoint
     actor.update_weights_fully_async = push
     monkeypatch.setattr(actor_module.mpu, "get_data_parallel_world_size", query)
     monkeypatch.setattr(actor_module.mpu, "get_data_parallel_group", lambda **_kw: state.tp_group)
+    monkeypatch.setattr(actor_module.dist, "get_world_size", query)
     monkeypatch.setattr(
         actor_module.dist,
         "all_gather_object",
