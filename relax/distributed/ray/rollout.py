@@ -5168,10 +5168,8 @@ def _allocate_rollout_engine_addr_and_ports_normal(
 
     genrm_instances = getattr(args, "_genrm_instances_resolved", None)
     if genrm_instances is None:
-        genrm_instances = getattr(args, "genrm_instances", None)
-    genrm_count = (
-        len(genrm_instances) if genrm_instances is not None else int(bool(getattr(args, "genrm_model_path", None)))
-    )
+        genrm_instances = args.genrm_instances
+    genrm_count = len(genrm_instances) if genrm_instances is not None else int(bool(args.genrm_model_path))
     genrm_ports = None
     if genrm_count:
         from .genrm import _GENRM_PORT_BASE, _GENRM_PORT_WINDOW_SIZE
@@ -5688,13 +5686,13 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
 
 def _resolve_sglang_config(args) -> SglangConfig:
     """Build a SglangConfig from args, choosing the right source."""
-    if getattr(args, "sglang_config", None) is not None:
+    if args.sglang_config is not None:
         config = SglangConfig.from_yaml(args.sglang_config)
         # Validate total GPUs match.
         expected = args.rollout_num_gpus
         actual = config.total_num_gpus
         assert actual == expected, f"sglang_config total GPUs ({actual}) != rollout_num_gpus ({expected})"
-    elif getattr(args, "prefill_num_servers", None) is not None:
+    elif args.prefill_num_servers is not None:
         config = SglangConfig.from_prefill_num_servers(args)
     else:
         # Default: single regular group.

@@ -75,6 +75,14 @@ def test_sft_invalid_multimodal_strategy_option(arguments_module, argv, expected
 
 def _opd_args() -> SimpleNamespace:
     return SimpleNamespace(
+        dump_agentic_obs=None,
+        mtp_detach_paths=("embedding", "backbone", "lm-head"),
+        sft_training_mode="sft",
+        genrm_instances=None,
+        autoscaler_config=None,
+        s3_model_shm_root="/dev/shm",
+        selective_offload=False,
+        agentic_custom_advantage_path=None,
         generation_task=None,
         mtp_only_training=False,
         custom_rm_path=None,
@@ -187,6 +195,7 @@ def _opd_args() -> SimpleNamespace:
         rollout_function_path="relax.engine.rollout.generate_rollout",
         eval_function_path=None,
         num_steps_per_rollout=None,
+        data_pad_size_multiplier=128,
         over_sampling_batch_size=None,
         num_epoch=None,
         num_rollout=1,
@@ -216,6 +225,8 @@ def _opd_args() -> SimpleNamespace:
         save_hf_fp8_quant_mode="block",
         save_hf_fp8_block_size=None,
         save_hf_post_hook_path=None,
+        use_rollout_indexer_replay=False,
+        use_rollout_mm_embedding_replay=False,
     )
 
 

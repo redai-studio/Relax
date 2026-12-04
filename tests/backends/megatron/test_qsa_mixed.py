@@ -229,6 +229,52 @@ def test_qsa_mixed_in_isolated_process() -> None:
     assert " skipped" not in result.stdout, output
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CuTe QSA requires a Blackwell GPU")
+def test_qsa_cute_small_gqa_in_isolated_process() -> None:
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("CuTe QSA requires a Blackwell GPU")
+    environment = os.environ.copy()
+    environment.update(
+        RELAX_QWEN38_QSA_COMMUNITY_BACKEND="mixed",
+        MCORE_QSA_SPARSE_BACKEND="id_sparse",
+        RELAX_QWEN38_QSA_FUSED_ATTENTION="0",
+        RELAX_QWEN38_QSA_MIXED_LONG_BACKEND="cute",
+        RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN="0",
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+    )
+    environment.pop("PYTEST_ADDOPTS", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(Path(__file__).resolve()),
+            "-o",
+            "python_functions=check_qsa_cute_*",
+            "-v",
+            "--tb=short",
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert " skipped" not in result.stdout, output
+
+
+@pytest.mark.parametrize(
+    "geometry,lengths,budget",
+    [
+        *((geometry, (7, 65), 8) for geometry in ((1, 1), (2, 1), (3, 1), (4, 1), (6, 2), (12, 1))),
+        ((3, 1), (2052,), 512),
+    ],
+)
+def check_qsa_cute_small_gqa_output_and_gradients(geometry, lengths, budget):
+    _run_case(lengths, budget, geometry)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--layout-binding":
         _check_layout_binding()

@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Validate installed HybridEP and the actual intranode expert group."""
 
+from relax.utils.memory_saver import unmanaged_tms_allocations
+
 
 def validate_hybridep_worker_group() -> None:
     import importlib
@@ -33,7 +35,7 @@ def validate_hybridep_worker_group() -> None:
     }
     expected_size = actual["etp"] * actual["ep"]
     # Dense TP/PP and total world size do not define physical expert peers.
-    # Retain the separately audited CP4 layout until other CP paths are validated.
+    # Keep the multirank CP allowlist separate from physical peer validation.
     from relax.utils.env import Envs
 
     qsa_cp = (
@@ -47,7 +49,17 @@ def validate_hybridep_worker_group() -> None:
         and actual["ep"] == 8
         and actual["world"] == 32
     )
-    cp_supported = actual["cp"] == 1 or actual == {"tp": 1, "pp": 2, "cp": 4, "ep": 4, "etp": 1, "world": 16} or qsa_cp
+    cp_supported = (
+        actual["cp"] == 1
+        or actual
+        in (
+            {"tp": 1, "pp": 2, "cp": 4, "ep": 4, "etp": 1, "world": 16},
+            {"tp": 1, "pp": 2, "cp": 16, "ep": 8, "etp": 1, "world": 32},
+            {"tp": 1, "pp": 4, "cp": 8, "ep": 8, "etp": 1, "world": 32},
+            {"tp": 1, "pp": 1, "cp": 8, "ep": 8, "etp": 1, "world": 8},
+        )
+        or qsa_cp
+    )
     topology_supported = (
         all(value > 0 for value in actual.values())
         and actual["etp"] == 1
@@ -89,7 +101,12 @@ def validate_hybridep_worker_group() -> None:
     ):
         raise RuntimeError(f"HybridEP intranode preflight rejected group: {members}")
     # This detects actual accessible peers; never replace detection with a forced domain size.
-    detected = hybrid_cpp.ExtendedMemoryAllocator().detect_accessible_ranks(group)
+    with unmanaged_tms_allocations():
+        allocator = hybrid_cpp.ExtendedMemoryAllocator()
+        try:
+            detected = allocator.detect_accessible_ranks(group)
+        finally:
+            del allocator
     detections = [None] * size
     dist.all_gather_object(detections, int(detected), group=group)
     if any(value != expected_size for value in detections):

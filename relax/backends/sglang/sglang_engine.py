@@ -716,7 +716,7 @@ class SGLangEngine(RayActor):
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
             if (
                 getattr(self.args, "train_backend", None) == "fsdp_turbo"
-                and not getattr(self.args, "debug_rollout_only", False)
+                and not self.args.debug_rollout_only
                 and self.is_policy_engine
             ):
                 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override
@@ -729,7 +729,7 @@ class SGLangEngine(RayActor):
                 )
 
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
-        if getattr(self.args, "optimize_routing_replay", False):
+        if self.args.optimize_routing_replay:
             os.environ["RELAX_OPTIMIZE_ROUTING_REPLAY"] = "1"
 
         if Envs.RELAX_OPD_PER_POS_TOKEN_IDS:
@@ -744,7 +744,7 @@ class SGLangEngine(RayActor):
         # Must be set before launch_server_process() spawns child process
         # (multiprocessing start_method='spawn'), because the child inherits
         # the parent's os.environ at spawn time.
-        external_pkg = getattr(self.args, "sglang_external_model_package", None)
+        external_pkg = self.args.sglang_external_model_package
         if external_pkg:
             os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = external_pkg
             os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = external_pkg
@@ -757,7 +757,7 @@ class SGLangEngine(RayActor):
         # subprocess mmaps the safetensors. Applies uniformly to rollout / genrm /
         # teacher because they all take this path; the shared marker keyed by
         # abs_path collapses repeated calls on the same node to a single read.
-        if getattr(self.args, "warm_hf_checkpoint_page_cache", False):
+        if self.args.warm_hf_checkpoint_page_cache:
             from relax.utils.hf_page_cache import warm_hf_checkpoint_page_cache
 
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
@@ -926,7 +926,19 @@ class SGLangEngine(RayActor):
             and layout.get("device") == "cuda"
             and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
         )
-        config = get_hf_config(layout["model_path"])
+        model_overrides = json.loads(layout.get("json_model_override_args") or "{}")
+        revision = info.get("revision")
+        if model_overrides or revision:
+            from sglang.srt.utils.hf_transformers_utils import get_config as get_sglang_config
+
+            config = get_sglang_config(
+                layout["model_path"],
+                trust_remote_code=info.get("trust_remote_code", True),
+                revision=revision,
+                model_override_args=model_overrides,
+            )
+        else:
+            config = get_hf_config(layout["model_path"])
         text_config = (
             getattr(config, "text_config", None)
             or getattr(getattr(config, "thinker_config", None), "text_config", None)
@@ -954,8 +966,17 @@ class SGLangEngine(RayActor):
             or getattr(text_config, "num_shared_experts", None)
             or int(bool(getattr(text_config, "shared_expert_intermediate_size", 0)))
         )
-        for key in ("hidden_size", "moe_intermediate_size", "quantization_config"):
+        for key in ("hidden_size", "moe_intermediate_size"):
             layout[key] = getattr(text_config, key, None)
+        # Match SGLang's checkpoint metadata precedence, including multimodal wrappers.
+        quantization = getattr(config, "quantization_config", None)
+        if quantization is None:
+            quantization = getattr(text_config, "quantization_config", None)
+        if quantization is None:
+            quantization = getattr(config, "compression_config", None)
+        layout["quantization_config"] = (
+            quantization.to_dict() if quantization is not None and not isinstance(quantization, dict) else quantization
+        )
         return layout
 
     def load_lora_adapter_from_tensors(
@@ -1998,7 +2019,7 @@ def _uses_target_checkpoint_for_draft(server_args: dict) -> bool:
 
 
 def _enable_draft_weights_cpu_backup(args, sglang_overrides: dict | None = None) -> bool:
-    if getattr(args, "enable_mtp_training", False):
+    if args.enable_mtp_training:
         return False
 
     speculative_algorithm = getattr(args, "sglang_speculative_algorithm", None)
@@ -2254,7 +2275,7 @@ def _compute_server_args(
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
-    if getattr(args, "use_rollout_indexer_replay", False):
+    if args.use_rollout_indexer_replay:
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"
@@ -2301,13 +2322,15 @@ def _compute_server_args(
         kwargs["disable_shared_experts_fusion"] = True
 
     if "custom_weight_loader" in server_arg_field_names:
-        from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER
+        from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 
         # Register alongside user loaders. The sender negotiates this exact
         # capability from server_info before emitting partial native tensors.
         loaders = list(kwargs.get("custom_weight_loader") or [])
         if EXPERT_SLICE_LOADER not in loaders:
             loaders.append(EXPERT_SLICE_LOADER)
+        if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
+            loaders.append(NATIVE_SYNC_FENCE_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names

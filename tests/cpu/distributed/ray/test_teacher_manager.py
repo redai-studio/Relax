@@ -53,9 +53,12 @@ def _make_teacher_manager(monkeypatch, *, num_replicas=1, gpus_per_replica=16, s
     monkeypatch.setattr(teacher_manager_module.MultiEngineManager, "__init__", skip_engine_init)
     args = SimpleNamespace(
         num_gpus_per_node=8,
+        megatron_to_hf_mode="raw",
         rollout_num_gpus=80,
         teacher_hf_checkpoint="/tmp/teacher",
         teacher_sglang_dp_size=8,
+        genrm_instances=None,
+        genrm_model_path=None,
     )
     pg = ("shared-pg", list(range(160)), [i % 8 for i in range(160)]) if shared_pg else None
     manager_cls = teacher_manager_module.TeacherManager.__ray_metadata__.modified_class
@@ -72,7 +75,7 @@ def _make_teacher_manager(monkeypatch, *, num_replicas=1, gpus_per_replica=16, s
 
 def test_teacher_gpu_index_uses_rollout_offset_for_shared_pg(monkeypatch):
     teacher_manager = _import_teacher_manager(monkeypatch)
-    args = SimpleNamespace(rollout_num_gpus=4)
+    args = SimpleNamespace(rollout_num_gpus=4, megatron_to_hf_mode="raw")
 
     assert (
         teacher_manager._resolve_teacher_gpu_index(
@@ -87,7 +90,7 @@ def test_teacher_gpu_index_uses_rollout_offset_for_shared_pg(monkeypatch):
 
 def test_teacher_gpu_index_starts_at_zero_for_dedicated_pg(monkeypatch):
     teacher_manager = _import_teacher_manager(monkeypatch)
-    args = SimpleNamespace(rollout_num_gpus=4)
+    args = SimpleNamespace(rollout_num_gpus=4, megatron_to_hf_mode="raw")
 
     assert (
         teacher_manager._resolve_teacher_gpu_index(
@@ -102,7 +105,7 @@ def test_teacher_gpu_index_starts_at_zero_for_dedicated_pg(monkeypatch):
 
 def test_teacher_gpu_index_uses_teacher_relative_bundle_offset(monkeypatch):
     teacher_manager = _import_teacher_manager(monkeypatch)
-    args = SimpleNamespace(rollout_num_gpus=8)
+    args = SimpleNamespace(rollout_num_gpus=8, megatron_to_hf_mode="raw")
 
     assert (
         teacher_manager._resolve_teacher_gpu_index(
@@ -119,7 +122,7 @@ def test_teacher_gpu_index_uses_teacher_relative_bundle_offset(monkeypatch):
 def test_teacher_env_matches_rollout_genrm_stability_envs(monkeypatch):
     teacher_manager = _import_teacher_manager(monkeypatch)
     monkeypatch.setenv("SGLANG_MM_AVOID_RETOKENIZE", "false")
-    args = SimpleNamespace(fp16=True)
+    args = SimpleNamespace(fp16=True, megatron_to_hf_mode="raw")
 
     env = teacher_manager._build_teacher_engine_env(args)
 

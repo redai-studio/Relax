@@ -670,6 +670,9 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
     exist = state["exists"]
 
     if state["megatron"]:
+        from relax.backends.megatron.fsdp_pp_patch import check_fsdp_pp_checkpoint_support
+
+        check_fsdp_pp_checkpoint_support(args)
         current_is_rm = is_rm_mode(args) and getattr(ddp_model[0], "role", "actor") == "actor"
         iter_dir = state["iteration_dir"]
         # A Megatron release checkpoint is explicitly a weights-only source.
@@ -797,7 +800,7 @@ def _format_opt_param_scheduler_error(args, original: AssertionError) -> str:
         f"by changing one of the args that feed into `lr_decay_steps` / `wd_incr_steps`:\n"
         f"    lr_decay_steps = num_rollout * rollout_batch_size * n_samples_per_prompt\n"
         f"Current values:\n"
-        f"    --num-rollout            {getattr(args, 'num_rollout', None)}\n"
+        f"    --num-rollout            {args.num_rollout}\n"
         f"    --rollout-batch-size     {getattr(args, 'rollout_batch_size', None)}\n"
         f"    --n-samples-per-prompt   {getattr(args, 'n_samples_per_prompt', None)}\n"
         f"    --global-batch-size      {getattr(args, 'global_batch_size', None)}\n"
@@ -888,7 +891,7 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
         f"Load checkpoint from HuggingFace model into Megatron (requested_path={load_path}, source_path={source_path})"
     )
 
-    if getattr(args, "warm_hf_checkpoint_page_cache", False):
+    if args.warm_hf_checkpoint_page_cache:
         warm_hf_checkpoint_page_cache(source_path)
 
     with use_critic_lm_head_for_hf_load(ddp_model):

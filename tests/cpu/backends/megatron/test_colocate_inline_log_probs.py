@@ -12,6 +12,8 @@ from relax.utils.training.inline_log_probs import can_reuse_colocate_log_probs
 @pytest.fixture
 def actor():
     args = SimpleNamespace(
+        num_steps_per_rollout=None,
+        data_pad_size_multiplier=128,
         colocate=True,
         true_on_policy_mode=True,
         fully_async=False,
@@ -162,12 +164,13 @@ def test_zero_kl_uses_sampling_shape_without_sampling_values(monkeypatch):
     from relax.backends.megatron import loss
 
     monkeypatch.setattr(loss.mpu, "is_pipeline_last_stage", lambda: True)
-    monkeypatch.setattr(loss, "maybe_padded_total_lengths", lambda *args: None)
+    monkeypatch.setattr(loss, "maybe_padded_total_lengths", lambda *args, **kwargs: None)
     monkeypatch.setattr(loss, "compute_advantages_and_returns_impl", compute_impl)
     compute = loss.compute_advantages_and_returns
     args = SimpleNamespace(
         advantage_estimator="grpo",
         kl_coef=0,
+        num_steps_per_rollout=None,
         use_rollout_logprobs=False,
         qkv_format="thd",
         use_opd=False,

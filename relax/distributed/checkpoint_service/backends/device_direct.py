@@ -63,7 +63,11 @@ def _load_megatron_dependencies() -> SimpleNamespace:
         from megatron.core import mpu
 
         from relax.backends.megatron.weight_conversion import convert_to_hf
-        from relax.backends.megatron.weight_update.common import all_gather_param, named_params_and_buffers
+        from relax.backends.megatron.weight_update.common import (
+            all_gather_param,
+            fsdp_gather_local_param,
+            named_params_and_buffers,
+        )
         from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
             _adapter_base_prefix,
             _base_param_prefix,
@@ -83,6 +87,7 @@ def _load_megatron_dependencies() -> SimpleNamespace:
         mpu=mpu,
         convert_to_hf=convert_to_hf,
         all_gather_param=all_gather_param,
+        fsdp_gather_local_param=fsdp_gather_local_param,
         named_params_and_buffers=named_params_and_buffers,
         adapter_base_prefix=_adapter_base_prefix,
         base_param_prefix=_base_param_prefix,
@@ -204,7 +209,7 @@ class DeviceDirectBackend(CommBackend):
         device_module.set_device(self.device)
 
         # Bridge-based HF weight converter (lazy-initialized on first use)
-        self._use_bridge = getattr(args, "megatron_to_hf_mode", None) == "bridge"
+        self._use_bridge = args.megatron_to_hf_mode == "bridge"
         self._rollout_bucket_splitter = self._megatron.get_dcs_bucket_splitter(
             model_name, use_bridge=self._use_bridge, has_model=bool(model)
         )
@@ -1147,6 +1152,11 @@ class DeviceDirectBackend(CommBackend):
 
         send_from_source(flush_previous_weights)
 
+        export_hf = not actor_fwd_only and not self._lora_skip_rollout_base
+        if export_hf and getattr(self.args, "use_megatron_fsdp", False):
+            # Bridge streams TP-local rows. Undo only DP sharding, once for both consumers.
+            local_rows = self._megatron.fsdp_gather_local_param(local_rows, name)
+
         if not rollout_only:
             # actor_fwd/ref still consume full Megatron weights. Do not retain
             # that separate payload while streaming the HF shards to rollout.
@@ -1162,7 +1172,7 @@ class DeviceDirectBackend(CommBackend):
             converted_named_tensors.append(converted)
             flush_rollout_bucket()
 
-        if not actor_fwd_only and not self._lora_skip_rollout_base:
+        if export_hf:
             # PLE mappings expect TP-local rows and perform an all-reduce per
             # HF shard. Neither gather the full table nor filter non-src ranks.
             with closing(self._bridge_converter.iter_ple_shards(name, local_rows)) as shards:

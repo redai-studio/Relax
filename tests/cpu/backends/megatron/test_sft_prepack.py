@@ -192,7 +192,13 @@ def test_sft_prepack_fetch_concatenates_ready_tq_shards(monkeypatch, mixed_dtype
     monkeypatch.setattr(actor_module.mpu, "get_data_parallel_world_size", lambda **_kwargs: 2)
     monkeypatch.setattr(actor_module, "run", asyncio.run)
     actor = object.__new__(actor_module.MegatronTrainRayActor)
-    actor.args = Namespace(global_batch_size=8, loss_type="sft", sft_async_prepack=True, generation_task=None)
+    actor.args = Namespace(
+        global_batch_size=8,
+        loss_type="sft",
+        sft_async_prepack=True,
+        use_rollout_indexer_replay=False,
+        generation_task=None,
+    )
     actor.data_system_client = MagicMock()
     client = actor.data_system_client
     client.async_get_partition_list = AsyncMock(return_value=partition_ids)
@@ -253,7 +259,13 @@ def test_sft_prepack_fetch_waits_until_all_tq_shards_are_ready(monkeypatch):
     monkeypatch.setattr(actor_module, "get_data_from_transfer_queue", fetch)
 
     actor = object.__new__(actor_module.MegatronTrainRayActor)
-    actor.args = Namespace(global_batch_size=8, loss_type="sft", sft_async_prepack=True, generation_task=None)
+    actor.args = Namespace(
+        global_batch_size=8,
+        loss_type="sft",
+        sft_async_prepack=True,
+        use_rollout_indexer_replay=False,
+        generation_task=None,
+    )
     actor.data_system_client = MagicMock()
     actor.data_system_client.async_get_partition_list.return_value = ["sft_3_shard_0_of_2"]
 
