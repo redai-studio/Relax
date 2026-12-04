@@ -19,7 +19,6 @@ import torch
 import torch.distributed as dist
 from torch.autograd.function import once_differentiable
 
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
@@ -102,10 +101,10 @@ def _is_native_head(layer: Any) -> bool:
     return type(layer) is LinearCrossEntropyModule
 
 
-def configure_mfsdp_persistent_head(layer: torch.nn.Module | None) -> None:
+def configure_mfsdp_persistent_head(layer: torch.nn.Module | None, *, backend: str) -> None:
     """Let MFSDP accumulate the ordinary dW returned by the fused output
     head."""
-    if not _mfsdp_persistent_head_enabled or not Envs.RELAX_SFT_FUSED_LINEAR_CE or layer is None:
+    if not _mfsdp_persistent_head_enabled or backend != "fused_linear_ce" or layer is None:
         return
     if not _is_native_head(layer) or layer.gather_output:
         return
@@ -124,7 +123,7 @@ def configure_mfsdp_persistent_head(layer: torch.nn.Module | None) -> None:
 def supported(
     layer: Any, hidden: torch.Tensor, weight: torch.Tensor | None, gather_output: bool | None = None
 ) -> bool:
-    if not Envs.RELAX_SFT_FUSED_LINEAR_CE or not hidden.is_cuda or weight is None:
+    if not hidden.is_cuda or weight is None:
         return False
     if not _is_native_head(layer) or (gather_output if gather_output is not None else layer.gather_output):
         return False
@@ -301,8 +300,8 @@ def linear_cross_entropy(
     _ensure_mfsdp_weight_ready(weight, accumulate)
     # The backport uses Blackwell TCGEN05/TMEM instructions. Hopper instead
     # reuses the Quack epilogues below, which have an SM90 GEMM backend.
-    hopper = hidden.is_cuda and torch.cuda.get_device_capability(hidden.device)[0] == 9
-    if Envs.RELAX_SFT_FUSED_LINEAR_CE and temperature == 1.0 and not hopper:
+    blackwell = hidden.is_cuda and torch.cuda.get_device_capability(hidden.device)[0] == 10
+    if temperature == 1.0 and blackwell:
         from .kernels.linear_cross_entropy import linear_cross_entropy as backport_linear_cross_entropy
 
         result = backport_linear_cross_entropy(

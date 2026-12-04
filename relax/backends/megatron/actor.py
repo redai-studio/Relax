@@ -105,6 +105,7 @@ from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
 from relax.utils.tracking_utils import init_tracking
 from relax.utils.training import train_dump_utils
 from relax.utils.training.data_fields import base_rollout_fields, build_async_train_data_fields, build_data_fields
+from relax.utils.training.fused_ce import resolve_cross_entropy_backend
 from relax.utils.training.inline_log_probs import can_reuse_colocate_log_probs
 from relax.utils.training.intervals import should_save_checkpoint
 from relax.utils.types import RolloutBatch
@@ -456,6 +457,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # Materialize an S3 checkpoint on this node before Megatron init(args)
         # reads model metadata or weights.
         # Leaf actor with private args, safe to remap in place.
+        args.cross_entropy_backend = resolve_cross_entropy_backend(getattr(args, "cross_entropy_backend", None))
         prepare_model_maybe_update_args(args)
 
         self.genrm_manager = None

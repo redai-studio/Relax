@@ -65,7 +65,7 @@ def production_namespace(cp_size, rank, tp_size=2):
         ),
         "pad_sequence": pad_sequence,
         "move_tensors_to_device": lambda batch, device: batch,
-        "ce_implementation": lambda _: "native",
+        "_training_args": lambda: Namespace(enable_mtp_training=True),
         "_COMPUTE_MTP_ACCEPTANCE_COUNTS": None,
     }
     load_functions(ROOT / "relax/backends/megatron/cp_utils.py", ["slice_with_cp"], namespace)
@@ -176,7 +176,7 @@ def test_legacy_packing_mask_tokens_ce_and_gradients(cp_size, lengths):
             reference = token_ce(labels, head(hidden)[0]) * mask
             expected_grad = torch.autograd.grad(reference.sum(), (hidden, head.weight), retain_graph=True)
             chunked, _, _ = namespace["_chunked_head_ce"](
-                hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask
+                hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask, ce_backend="native"
             )
             actual = chunked * mask
             actual_grad = torch.autograd.grad(actual.sum(), (hidden, head.weight))
@@ -226,7 +226,9 @@ def test_chunked_head_rejects_global_cp_supervision_before_head_calls(bad_tensor
     labels = torch.zeros(1, 4432 if bad_tensor == "labels" else 1108, dtype=torch.long)
     mask = torch.ones(1, 4432 if bad_tensor == "mask" else 1108)
     with pytest.raises(ValueError, match="CP-local head layout"):
-        namespace["_chunked_head_ce"](hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask)
+        namespace["_chunked_head_ce"](
+            hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask, ce_backend="native"
+        )
 
 
 @pytest.mark.parametrize("mismatch", [False, True])
@@ -249,10 +251,12 @@ def test_tp2_sequence_parallel_gather_and_flag_restore(monkeypatch, mismatch):
     mask = torch.ones_like(labels)
     if mismatch:
         with pytest.raises(ValueError, match="CP-local head layout"):
-            namespace["_chunked_head_ce"](hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask)
+            namespace["_chunked_head_ce"](
+                hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask, ce_backend="native"
+            )
     else:
         loss, _, _ = namespace["_chunked_head_ce"](
-            hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask
+            hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask, ce_backend="native"
         )
         assert loss.shape == labels.shape
         loss.sum().backward()
@@ -307,7 +311,9 @@ def test_zero_supervision_singleton_keeps_local_mask_and_zero_gradient(rank):
     assert labels.shape == mask.shape == (1, 1108)
     head = CPUHead()
     hidden = torch.zeros(1108, 1, 3, dtype=torch.float64, requires_grad=True)
-    loss, _, _ = namespace["_chunked_head_ce"](hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask)
+    loss, _, _ = namespace["_chunked_head_ce"](
+        hidden, labels, head, None, None, token_ce, None, 1024, loss_mask=mask, ce_backend="native"
+    )
     (loss * mask).sum().backward()
     assert not hidden.grad.any()
     assert not head.weight.grad.any()

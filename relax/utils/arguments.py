@@ -605,6 +605,34 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--log-probs-chunk-size", type=int, default=-1, help="Chunk size to compute log probs to save memory"
             )
             parser.add_argument(
+                "--cross-entropy-backend",
+                choices=("te", "native", "fused_linear_ce"),
+                default=None,
+                help="Megatron target-token CE backend for SFT, RL log probabilities and MTP. "
+                "NVIDIA workers default to Transformer Engine (te); other devices default to native CE. "
+                "fused_linear_ce fuses eligible deferred output heads and uses TE for materialized logits.",
+            )
+            parser.add_argument(
+                "--batched-log-probs",
+                action=argparse.BooleanOptionalAction,
+                default=False,
+                help="Score response tokens across samples within each microbatch before restoring sample order. "
+                "Disabled by default.",
+            )
+            parser.add_argument(
+                "--sft-selective-logits",
+                action=argparse.BooleanOptionalAction,
+                default=False,
+                help="Restrict eligible packed SFT output heads to supervised rows (THD). "
+                "Supports eligible zigzag context-parallel layouts on the chunked text path. Disabled by default.",
+            )
+            parser.add_argument(
+                "--sft-selective-multimodal-logits",
+                action=argparse.BooleanOptionalAction,
+                default=False,
+                help="Allow selective SFT projection for multimodal batches when --sft-selective-logits is enabled.",
+            )
+            parser.add_argument(
                 "--sft-logits-chunk-size",
                 type=int,
                 default=1024,

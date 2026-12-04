@@ -162,7 +162,6 @@ def _worker(rank, store):
 
 
 def test_native_and_chunked_cp2_match_unsharded_loss_and_gradients(tmp_path, monkeypatch):
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "0")
     monkeypatch.setenv("RELAX_SFT_MTP_ACCEPTANCE_METRICS", "0")
     mp.spawn(_worker, args=(str(tmp_path / "gloo"),), nprocs=2, join=True)
 

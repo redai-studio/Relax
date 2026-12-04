@@ -2,16 +2,13 @@
 
 """CPU loss/gradient regression for the unit-to-native-loss boundary.
 
-Load the production loss functions unchanged, without their GPU-only import
-graph. Only metadata containers, process-group queries and the vocab-parallel
-CE kernel are CPU stand-ins; slicing, SFT dispatch and reduction are real code.
+The production loss and response slicer run on CPU with single-rank Megatron
+metadata and process-group stand-ins.
 """
 
 from __future__ import annotations
 
-import ast
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -22,10 +19,7 @@ from examples.chunkflow.arguments import validate_args
 from examples.chunkflow.scheduler import build_chunks
 from examples.chunkflow.unit_batch import _rows_for_unit, slice_parent_batch
 from examples.chunkflow.units import build_micro_batches
-from relax.engine.sft.runtime import is_embedding_sft_mode
-
-
-ROOT = Path(__file__).resolve().parents[4]
+from tests.cpu.backends.megatron.test_score_centering_loss import _backend
 
 
 @pytest.mark.parametrize(
@@ -76,65 +70,14 @@ def test_validation_rejects_unsupported_loss_and_streaming_contracts(options, er
             validate_args(args)
 
 
-def _load_functions(path, names, namespace):
-    tree = ast.parse((ROOT / path).read_text())
-    definitions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-    assert set(names) <= definitions.keys()
-    # Include native helpers extracted by upstream refactors as well as the
-    # entry points, without importing the module's GPU-only dependencies.
-    selected = set(names)
-    pending = list(names)
-    while pending:
-        node = definitions[pending.pop()]
-        dependencies = {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
-        new = (dependencies & definitions.keys()) - selected
-        selected.update(new)
-        pending.extend(new)
-    functions = [node for name, node in definitions.items() if name in selected]
-    future = ast.parse("from __future__ import annotations").body
-    exec(compile(ast.Module(body=future + functions, type_ignores=[]), path, "exec"), namespace)
-
-
-def _cpu_log_probs(logits, targets, group, **kwargs):
-    assert group is None
-    return -F.cross_entropy(logits, targets, reduction="none").unsqueeze(-1), None
-
-
 @pytest.fixture
 def native_loss(monkeypatch):
-    # No device probing, CUDA tensors or distributed initialization in this test.
     monkeypatch.setitem(
-        sys.modules,
-        "megatron.core.packed_seq_params",
-        SimpleNamespace(PackedSeqParams=SimpleNamespace, mtp_only_training=False),
+        sys.modules, "megatron.core.packed_seq_params", SimpleNamespace(PackedSeqParams=SimpleNamespace)
     )
-    monkeypatch.setitem(
-        sys.modules, "relax.backends.megatron.data", SimpleNamespace(PrepackedBatch=dict, mtp_only_training=False)
-    )
-    namespace = {
-        "torch": torch,
-        "mpu": SimpleNamespace(
-            get_context_parallel_world_size=lambda: 1,
-            get_tensor_model_parallel_group=lambda: None,
-            mtp_only_training=False,
-        ),
-        "is_sft_mode": lambda args: args.loss_type == "sft",
-        "is_embedding_sft_mode": is_embedding_sft_mode,
-        "calculate_log_probs_and_entropy": _cpu_log_probs,
-        "validate_opd_topk_gather": lambda *args: None,
-        "ALGORITHM_SPECS": {},
-    }
-    _load_functions(
-        "relax/backends/megatron/cp_utils.py",
-        ["get_cp_local_mask_sums", "get_cp_local_num_tokens", "get_sum_of_sample_mean"],
-        namespace,
-    )
-    _load_functions(
-        "relax/backends/megatron/loss.py",
-        ["get_responses", "get_log_probs_and_entropy", "sft_loss_function", "loss_function"],
-        namespace,
-    )
-    return SimpleNamespace(**namespace, mtp_only_training=False)
+    monkeypatch.setitem(sys.modules, "relax.backends.megatron.data", SimpleNamespace(PrepackedBatch=dict))
+    loss, _ = _backend(monkeypatch)
+    return loss
 
 
 def _parent(mode):
@@ -173,6 +116,20 @@ def _parent(mode):
     return parent
 
 
+def _dense_reference(logits, mode):
+    # The parent's supervised predictor positions and target IDs, including
+    # the explicit shifted targets that differ from the next input token.
+    positions, targets = {
+        "sft": ([1, 2, 4, 5, 7], [3, 4, 6, 7, 9]),
+        "pre_shifted": ([1, 2, 4, 5, 6, 7], [12, 13, 14, 15, 16, 17]),
+        "rl": ([2, 4, 5, 7], [4, 6, 7, 9]),
+    }[mode]
+    losses = F.cross_entropy(logits[0, positions], torch.tensor(targets), reduction="none")
+    if mode == "rl":
+        losses = losses * logits.new_tensor([2, 4, -5, 6])
+    return losses.sum(), len(positions)
+
+
 @pytest.mark.parametrize("mode", ["sft", "pre_shifted", "rl"])
 @pytest.mark.parametrize("chunk_size", [2, 64])
 def test_unit_loss_and_gradients_match_unchunked_native_slicing(native_loss, mode, chunk_size):
@@ -184,6 +141,7 @@ def test_unit_loss_and_gradients_match_unchunked_native_slicing(native_loss, mod
         qkv_format="thd",
         rollout_temperature=1.0,
         log_probs_chunk_size=-1,
+        cross_entropy_backend="native",
         calculate_per_token_loss=True,
         recompute_loss_function=False,
         allgather_cp=False,
@@ -198,20 +156,20 @@ def test_unit_loss_and_gradients_match_unchunked_native_slicing(native_loss, mod
         if mode != "rl":
             result, count, _ = native_loss.loss_function(args, batch, 1, logits)
             return result, count
-        # Weighted token NLL exercises the native RL response slicer and the
-        # advantages alignment without depending on a particular RL algorithm.
-        pairs = native_loss.get_responses(
-            logits, args=args, **{key: batch[key] for key in ("unconcat_tokens", "total_lengths", "response_lengths")}
-        )
+        # Use RL response scoring with fixed advantages to isolate token alignment.
+        _, output = native_loss.get_log_probs_and_entropy(logits, args=args, **batch)
         result = logits.sum() * 0
-        for (predictions, targets), advantages, mask in zip(
-            pairs, batch["advantages"], batch["loss_masks"], strict=True
+        for log_probs, advantages, mask in zip(
+            output["log_probs"], batch["advantages"], batch["loss_masks"], strict=True
         ):
-            assert predictions.size(0) == targets.numel() == mask.numel()
-            result = result + (F.cross_entropy(predictions, targets, reduction="none") * advantages * mask).sum()
+            assert log_probs.numel() == advantages.numel() == mask.numel()
+            result = result - (log_probs * advantages * mask).sum()
         return result, sum(mask.sum() for mask in batch["loss_masks"])
 
-    expected, expected_count = loss(parent, full_logits)
+    expected, expected_count = _dense_reference(full_logits, mode)
+    unchunked, unchunked_count = loss(parent, full_logits)
+    assert unchunked_count == expected_count
+    torch.testing.assert_close(unchunked, expected)
     units = build_micro_batches(build_chunks(parent["total_lengths"], chunk_size=chunk_size), "staggered")
     actual, actual_count = chunk_logits.sum() * 0, 0
     for unit in units:
@@ -225,7 +183,7 @@ def test_unit_loss_and_gradients_match_unchunked_native_slicing(native_loss, mod
             expected_aux = torch.tensor([0, 0, 2, -3, 4, -5, 0, 6, 0, 0, 0], dtype=torch.float32)
             for key in ("advantages", "log_probs", "ref_log_probs", "rollout_log_probs", "values", "returns"):
                 torch.testing.assert_close(batch[key][0], torch.cat([expected_aux[start:end] for start, end in rows]))
-    torch.testing.assert_close(actual_count, expected_count)
+    assert actual_count == expected_count
     torch.testing.assert_close(actual / actual_count, expected / expected_count)
     (actual / actual_count).backward()
     (expected / expected_count).backward()

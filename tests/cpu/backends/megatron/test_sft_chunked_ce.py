@@ -10,6 +10,7 @@ and sequence-parallel gather behavior.
 from __future__ import annotations
 
 from argparse import Namespace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -262,6 +263,46 @@ def test_bypass_noop_when_no_output_layer():
 
     with _bypass_output_layer(M()) as lm_head_forward:
         assert lm_head_forward is None
+
+
+@pytest.mark.parametrize(
+    "defer_wgrad,mup_multiplier,aligned_head",
+    [
+        pytest.param(True, 1.0, False, id="deferred-wgrad"),
+        pytest.param(False, 0.3, False, id="mup-output-scaling"),
+        pytest.param(False, 1.0, True, id="mxfp8-head-alignment"),
+    ],
+)
+def test_selective_only_retains_native_projection_when_deferral_unsafe(
+    monkeypatch, defer_wgrad, mup_multiplier, aligned_head
+):
+    head_type = _FakeLmHead
+    if aligned_head:
+        from megatron.core.extensions import transformer_engine
+
+        class AlignedLmHead(_FakeLmHead):
+            def forward(self, input_, weight=None, runtime_gather_output=None):
+                assert input_.size(0) % 16 == 0
+                return super().forward(input_, weight, runtime_gather_output)
+
+        monkeypatch.setattr(transformer_engine, "TELMHeadColumnParallelLinear", AlignedLmHead, raising=False)
+        head_type = AlignedLmHead
+
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(use_mup=mup_multiplier != 1.0, mup_output_mult=mup_multiplier)
+    model.output_layer = head_type(in_features=1, out_features=2).to(torch.bfloat16)
+    model.output_layer.config = SimpleNamespace(defer_embedding_wgrad_compute=defer_wgrad)
+    with torch.no_grad():
+        model.output_layer.weight.copy_(torch.tensor([[1.5], [0.0]]))
+    hidden = torch.full((16, 1), 1.5, dtype=torch.bfloat16)
+
+    with _bypass_output_layer(model, recompute_chunks=True, selective_only=True) as deferred_head:
+        logits, _ = model.output_layer(hidden)
+        scaled_logits = logits * mup_multiplier
+
+    assert deferred_head is None
+    expected = torch.tensor([[2.25 * mup_multiplier, 0.0]], dtype=torch.bfloat16).expand(16, -1)
+    torch.testing.assert_close(scaled_logits, expected, atol=0, rtol=0)
 
 
 def test_bypass_chunked_call_handles_fp32_input_against_bf16_weight():
