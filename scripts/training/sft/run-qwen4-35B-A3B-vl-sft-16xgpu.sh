@@ -34,8 +34,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOBS_ADDRESS:-http://1
     --loss-type sft --prompt-data "$DATA_PATH" --input-key messages --tool-key tools \
     --apply-chat-template --apply-chat-template-kwargs '{"preserve_thinking":true}' \
     --multimodal-keys '{"image":"images"}' --sft-invalid-multimodal-strategy error \
-    --image-max-token-num "${IMAGE_MAX_TOKEN_NUM:-1024}" --sft-oversize-strategy custom \
-    --sft-oversize-custom-function-path relax.engine.sft.dataset.oversize.raise_on_oversize \
+    --image-max-token-num "${IMAGE_MAX_TOKEN_NUM:-1024}" \
     --seq-length "$seq_length" --rollout-max-context-len "$seq_length" --max-tokens-per-gpu "$seq_length" \
     --num-rollout "${NUM_STEPS:-50}" --global-batch-size "${GLOBAL_BATCH_SIZE:-128}" --micro-batch-size 1 \
     --use-dynamic-batch-size --calculate-per-token-loss --per-rank-fetch --sft-prefetch-num-workers 2 \
