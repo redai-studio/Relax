@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -137,15 +138,34 @@ def _chat_request(payload: dict[str, Any], raw_messages: list[dict[str, Any]] | 
     return request
 
 
+def _assistant_identity(message: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        message.get("content") or "",
+        message.get("reasoning_content") or "",
+        tuple(
+            (
+                call["id"],
+                call["function"]["name"],
+                _tool_arguments(json.loads(call["function"]["arguments"])),
+            )
+            for call in message.get("tool_calls") or []
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class _CapturedSegment:
+    source_context: dict[str, Any]
+    source_message_count: int
+    context: dict[str, Any]
+
+
 class ContextCapture:
     """Keep the final complete context of each sequential CC history
     segment."""
 
     def __init__(self) -> None:
-        self._segments: list[dict[str, Any]] = []
-        self._committed_messages: list[dict[str, Any]] | None = None
-        self._source_message_count: int | None = None
-        self._source_context: dict[str, Any] | None = None
+        self._segments: list[_CapturedSegment] = []
         self._last_request: dict[str, Any] | None = None
         self._last_response: dict[str, Any] | None = None
         self._lock = threading.Lock()
@@ -153,8 +173,9 @@ class ContextCapture:
 
     def prepare(
         self, payload: dict[str, Any]
-    ) -> tuple[dict[str, Any], int, dict[str, Any], str, dict[str, Any] | None]:
-        source_message_count = len(payload["messages"])
+    ) -> tuple[dict[str, Any], int, dict[str, Any], _CapturedSegment | None, dict[str, Any] | None]:
+        raw_messages = payload["messages"]
+        source_message_count = len(raw_messages)
         source_request = _chat_request(payload)
         source_context = {
             "messages": source_request["messages"],
@@ -165,35 +186,31 @@ class ContextCapture:
             if self._sealed:
                 raise RuntimeError("Context capture is closed")
             if source_request == self._last_request and self._last_response is not None:
-                return source_context, source_message_count, source_request, "replay", self._last_response
-            if self._committed_messages is None or self._source_message_count is None or self._source_context is None:
-                return source_context, source_message_count, source_request, "new", None
-
-            raw_messages = payload["messages"]
-            prefix_request = _chat_request(payload, raw_messages[: self._source_message_count])
-            prefix_context = {
-                "messages": prefix_request["messages"],
-                "tools": prefix_request["tools"],
-                "chat_template_kwargs": prefix_request["chat_template_kwargs"],
-            }
-            if prefix_context != self._source_context:
-                return source_context, source_message_count, source_request, "new", None
-            last_assistant = max(
-                (
-                    index
-                    for index in range(self._source_message_count, len(raw_messages))
-                    if raw_messages[index]["role"] == "assistant"
-                ),
-                default=None,
-            )
-            if last_assistant is None:
-                # A changed request without a new assistant turn is a new branch.
-                return source_context, source_message_count, source_request, "new", None
-            source_request["messages"] = [
-                *self._committed_messages,
-                *_chat_messages(raw_messages[last_assistant + 1 :]),
-            ]
-            return source_context, source_message_count, source_request, "normal", None
+                return source_context, source_message_count, source_request, None, self._last_response
+            for segment in reversed(self._segments):
+                boundary = segment.source_message_count
+                if boundary >= len(raw_messages) or raw_messages[boundary]["role"] != "assistant":
+                    continue
+                prefix_request = _chat_request(payload, raw_messages[:boundary])
+                prefix_context = {
+                    "messages": prefix_request["messages"],
+                    "tools": prefix_request["tools"],
+                    "chat_template_kwargs": prefix_request["chat_template_kwargs"],
+                }
+                if prefix_context != segment.source_context:
+                    continue
+                client_assistant = _chat_messages([raw_messages[boundary]])[0]
+                committed_messages = segment.context["messages"]
+                if _assistant_identity(client_assistant) != _assistant_identity(committed_messages[-1]):
+                    continue
+                # Continue the selected reply, including every later client turn.
+                source_request["messages"] = [
+                    *committed_messages,
+                    *_chat_messages(raw_messages[boundary + 1 :]),
+                ]
+                return source_context, source_message_count, source_request, segment, None
+            # Compacted, edited or unknown histories retain the actual client branch.
+            return source_context, source_message_count, source_request, None, None
 
     def record(
         self,
@@ -201,25 +218,25 @@ class ContextCapture:
         source_message_count: int,
         request: dict[str, Any],
         response: dict[str, Any],
-        mode: str,
+        selected: _CapturedSegment | None,
     ) -> None:
         assistant = response["choices"][0]["message"]
-        messages = [*request["messages"], assistant]
         context = {
-            "messages": messages,
+            "messages": [*request["messages"], assistant],
             "tools": request["tools"],
             "chat_template_kwargs": request["chat_template_kwargs"],
         }
+        captured = _CapturedSegment(source_context, source_message_count, context)
         with self._lock:
             if self._sealed:
                 raise RuntimeError("Context capture is closed")
-            if mode == "normal":
-                self._segments[-1] = context
+            for index, segment in enumerate(self._segments):
+                if segment is selected:
+                    self._segments[index] = captured
+                    break
             else:
-                self._segments.append(context)
-            self._committed_messages = messages
-            self._source_message_count = source_message_count
-            self._source_context = source_context
+                # Another continuation may already have advanced the same head.
+                self._segments.append(captured)
             self._last_request = {**request, **source_context}
             self._last_response = response
 
@@ -232,10 +249,10 @@ class ContextCapture:
             return [
                 {
                     "name": f"context_{index}",
-                    **context,
+                    **segment.context,
                     "metadata": {"outcome_reward": outcome},
                 }
-                for index, context in enumerate(self._segments)
+                for index, segment in enumerate(self._segments)
             ]
 
 
@@ -498,7 +515,7 @@ class LocalModelProxy:
 
     def _complete(self, payload: dict[str, Any], task: _ModelRequest) -> tuple[int, dict[str, Any]]:
         upstream = self._upstream
-        source_context, source_message_count, request, mode, replay = self.capture.prepare(payload)
+        source_context, source_message_count, request, selected, replay = self.capture.prepare(payload)
         if replay is not None:
             return 200, replay
         connection = http.client.HTTPConnection(upstream.hostname, upstream.port, timeout=10)
@@ -519,7 +536,7 @@ class LocalModelProxy:
             if result.status == 200:
                 if task.cancelled.is_set():
                     raise RuntimeError("Model request cancelled")
-                self.capture.record(source_context, source_message_count, request, response, mode)
+                self.capture.record(source_context, source_message_count, request, response, selected)
             return result.status, response
         finally:
             if active_socket is not None:

@@ -13,7 +13,12 @@ from examples.claude_code_harbor.proxy import LocalModelProxy
 
 
 @pytest.fixture
-def proxy():
+def model_replies():
+    return []
+
+
+@pytest.fixture
+def proxy(model_replies):
     calls = []
 
     class Model(BaseHTTPRequestHandler):
@@ -22,9 +27,12 @@ def proxy():
 
         def do_POST(self):
             calls.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            message = (
+                model_replies.pop(0) if model_replies else {"role": "assistant", "content": f"reply-{len(calls)}"}
+            )
             payload = {
                 "choices": [
-                    {"message": {"role": "assistant", "content": f"reply-{len(calls)}"}, "finish_reason": "stop"}
+                    {"message": message, "finish_reason": "tool_calls" if message.get("tool_calls") else "stop"}
                 ],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1},
             }
@@ -100,3 +108,155 @@ def test_changed_generation_options_are_not_replayed_as_an_identical_request(pro
     assert len(calls) == 2
     assert [call["max_tokens"] for call in calls] == [8, 16]
     assert len(proxy.capture.export(1.0)) == 2
+
+
+@pytest.mark.parametrize("selected", [1, 2])
+def test_continuation_extends_the_branch_the_client_selected(proxy, selected):
+    proxy, calls = proxy
+    prompt = {"role": "user", "content": "hello"}
+    assert send(proxy, {"messages": [prompt], "max_tokens": 8}) == "reply-1"
+    assert send(proxy, {"messages": [prompt], "max_tokens": 16}) == "reply-2"
+    selected_reply = {"role": "assistant", "content": f"reply-{selected}"}
+    continuation = {"messages": [prompt, selected_reply, {"role": "user", "content": "next"}], "max_tokens": 16}
+    assert send(proxy, continuation) == "reply-3"
+    assert calls[-1]["messages"] == continuation["messages"]
+    exports = proxy.capture.export(1.0)
+    assert len(exports) == 2
+    assert exports[selected - 1]["messages"] == [
+        *continuation["messages"],
+        {"role": "assistant", "content": "reply-3"},
+    ]
+    assert exports[2 - selected]["messages"] == [prompt, {"role": "assistant", "content": f"reply-{3 - selected}"}]
+
+
+def test_unknown_assistant_starts_a_branch_with_the_actual_client_history(proxy):
+    proxy, calls = proxy
+    prompt = {"role": "user", "content": "hello"}
+    assert send(proxy, {"messages": [prompt], "max_tokens": 8}) == "reply-1"
+    continuation = {
+        "messages": [prompt, {"role": "assistant", "content": "external reply"}, {"role": "user", "content": "next"}],
+        "max_tokens": 16,
+    }
+    assert send(proxy, continuation) == "reply-2"
+    assert calls[-1]["messages"] == continuation["messages"]
+    exports = proxy.capture.export(1.0)
+    assert len(exports) == 2
+    assert exports[0]["messages"] == [prompt, {"role": "assistant", "content": "reply-1"}]
+    assert exports[1]["messages"] == [*continuation["messages"], {"role": "assistant", "content": "reply-2"}]
+
+
+@pytest.mark.parametrize("selected", [1, 2])
+def test_tool_continuation_matches_call_identity_and_canonical_arguments(proxy, model_replies, selected):
+    proxy, calls = proxy
+    prompt = {"role": "user", "content": "run a tool"}
+    replies = [
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": f"thinking-{index}",
+            "tool_calls": [
+                {
+                    "id": f"call-{index}",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": '{"right": 2.0, "left": 1}'},
+                }
+            ],
+        }
+        for index in (1, 2)
+    ]
+    model_replies.extend(replies)
+    assert send(proxy, {"messages": [prompt], "max_tokens": 8}) == ""
+    assert send(proxy, {"messages": [prompt], "max_tokens": 16}) == ""
+    continuation = {
+        "messages": [
+            prompt,
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": f"thinking-{selected}"},
+                    {
+                        "type": "tool_use",
+                        "id": f"call-{selected}",
+                        "name": "lookup",
+                        "input": {"left": 1.0, "right": 2},
+                    },
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": f"call-{selected}", "content": "result"},
+                ],
+            },
+        ],
+        "max_tokens": 16,
+    }
+    assert send(proxy, continuation) == "reply-3"
+    expected = [
+        prompt,
+        replies[selected - 1],
+        {"role": "tool", "tool_call_id": f"call-{selected}", "content": "result"},
+        {"role": "assistant", "content": "reply-3"},
+    ]
+    assert calls[-1]["messages"] == expected[:-1]
+    exports = proxy.capture.export(1.0)
+    assert len(exports) == 2 and exports[selected - 1]["messages"] == expected
+    assert exports[2 - selected]["messages"] == [prompt, replies[2 - selected]]
+
+
+@pytest.mark.parametrize("mismatch", ["id", "arguments"])
+def test_unmatched_tool_call_preserves_client_history_as_a_new_branch(proxy, model_replies, mismatch):
+    proxy, calls = proxy
+    prompt = {"role": "user", "content": "run a tool"}
+    model_replies.append(
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "stored-call", "type": "function", "function": {"name": "lookup", "arguments": '{"x":1}'}}
+            ],
+        }
+    )
+    assert send(proxy, {"messages": [prompt], "max_tokens": 8}) == ""
+    call_id = "different-call" if mismatch == "id" else "stored-call"
+    value = 2 if mismatch == "arguments" else 1
+    continuation = {
+        "messages": [
+            prompt,
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": call_id, "name": "lookup", "input": {"x": value}}],
+            },
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "result"}]},
+        ],
+        "max_tokens": 16,
+    }
+    assert send(proxy, continuation) == "reply-2"
+    actual = calls[-1]["messages"]
+    assert actual[1]["tool_calls"][0]["id"] == call_id
+    assert json.loads(actual[1]["tool_calls"][0]["function"]["arguments"]) == {"x": value}
+    assert actual[2] == {"role": "tool", "tool_call_id": call_id, "content": "result"}
+    exports = proxy.capture.export(1.0)
+    assert len(exports) == 2
+    assert exports[-1]["messages"] == [*actual, {"role": "assistant", "content": "reply-2"}]
+
+
+def test_continuation_preserves_all_intermediate_client_turns(proxy):
+    proxy, calls = proxy
+    prompt = {"role": "user", "content": "hello"}
+    assert send(proxy, {"messages": [prompt], "max_tokens": 8}) == "reply-1"
+    continuation = {
+        "messages": [
+            prompt,
+            {"role": "assistant", "content": "reply-1"},
+            {"role": "user", "content": "another question"},
+            {"role": "assistant", "content": "client supplied reply"},
+            {"role": "user", "content": "next"},
+        ],
+        "max_tokens": 16,
+    }
+    assert send(proxy, continuation) == "reply-2"
+    assert calls[-1]["messages"] == continuation["messages"]
+    exports = proxy.capture.export(1.0)
+    assert len(exports) == 1
+    assert exports[0]["messages"] == [*continuation["messages"], {"role": "assistant", "content": "reply-2"}]
