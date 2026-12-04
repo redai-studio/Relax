@@ -77,11 +77,11 @@ def test_drop_prefetched_branch_and_forward_exception_release_payloads(monkeypat
     stream, state = torch.cuda.Stream(), CheckpointPrefetchState()
     refs, hosts = [], []
     x = torch.randn(65536, device="cuda", requires_grad=True)
-    first = branch(x, 0, stream, state, refs, hosts, monkeypatch)
-    abandoned = branch(x, 1, stream, state, refs, hosts, monkeypatch)
-    first.sum().backward()  # Stages abandoned, whose graph is still live.
-    assert refs[1]() is not None and refs[1]().restored is not None
-    gpu_prefetched = weakref.ref(refs[1]().restored)
+    abandoned = branch(x, 0, stream, state, refs, hosts, monkeypatch)
+    first = branch(x, 1, stream, state, refs, hosts, monkeypatch)
+    first.sum().backward()  # Stages its preceding boundary, whose graph is still live.
+    assert refs[0]() is not None and refs[0]().restored is not None
+    gpu_prefetched = weakref.ref(refs[0]().restored)
     del first, abandoned
     gc.collect()
     torch.cuda.synchronize()
@@ -139,3 +139,104 @@ def test_offload_preserves_real_megatron_checkpoint_gradients():
         results.append([hidden.detach().clone(), inputs.grad.clone(), *(p.grad.clone() for p in layers.parameters())])
     for actual, expected in zip(results[1], results[0], strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_prefetch_stays_with_the_backward_microbatch(monkeypatch):
+    stream = torch.cuda.Stream()
+    x = torch.randn(65536, device="cuda", requires_grad=True)
+    states = [CheckpointPrefetchState(), CheckpointPrefetchState()]
+    refs, hosts, outputs = [[], []], [[], []], [[], []]
+    for batch in range(2):
+        for boundary in range(3):
+            outputs[batch].append(branch(x, boundary, stream, states[batch], refs[batch], hosts[batch], monkeypatch))
+    # 1F1B: B's forward finishes before A's backward starts.
+    for batch in range(2):
+        for boundary in reversed(range(3)):
+            outputs[batch][boundary].sum().backward()
+            if boundary:
+                assert refs[batch][boundary - 1]().restored is not None
+            if batch == 0:
+                assert all(ref().restored is None for ref in refs[1])
+    torch.testing.assert_close(x.grad, 48 * (x.detach() + 1), rtol=1e-6, atol=1e-5)
+
+
+@pytest.mark.parametrize("entry", ["core_gpt", "vl_block"])
+def test_model_checkpoint_entry_offloads_per_forward(tmp_path, monkeypatch, entry):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from megatron.core import parallel_state
+    from megatron.core.models.gpt import GPTModel
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    torch.cuda.set_device(0)
+    dist.init_process_group(
+        "nccl", init_method=(tmp_path / "core-offload").as_uri(), rank=0, world_size=1, timeout=timedelta(minutes=3)
+    )
+    parallel_state.initialize_model_parallel()
+    model_parallel_cuda_manual_seed(771)
+    try:
+        config = TransformerConfig(
+            num_layers=4,
+            hidden_size=128,
+            num_attention_heads=4,
+            ffn_hidden_size=256,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            gradient_accumulation_fusion=False,
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=2,
+        )
+        spec = get_gpt_layer_with_transformer_engine_spec()
+        if entry == "core_gpt":
+            model = GPTModel(
+                config, spec, vocab_size=128, max_sequence_length=32, position_embedding_type="rope"
+            ).cuda()
+        else:
+            from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
+
+            model = Qwen3VLTransformerBlock(config, spec).cuda()
+        hidden = torch.randn(32, 1, 128, device="cuda", dtype=torch.bfloat16)
+        tokens = torch.arange(32, device="cuda").view(1, -1)
+        positions = torch.arange(32, device="cuda").view(1, -1)
+        from relax.models.qwen3_8 import checkpoint_offload as offload
+
+        original_context = offload.checkpoint_input_offload
+        states = []
+
+        def observed_context(hidden, stream, state, **kwargs):
+            states.append(state)
+            return original_context(hidden, stream, state, **kwargs)
+
+        monkeypatch.setattr(offload, "checkpoint_input_offload", observed_context)
+        monkeypatch.setenv("RELAX_QWEN38_CHECKPOINT_ASYNC_D2H", "1")
+        monkeypatch.setenv("RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH", "1")
+        results = []
+        for enabled in (False, True):
+            monkeypatch.setenv("RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD", str(int(enabled)))
+            model.zero_grad(set_to_none=True)
+            if entry == "core_gpt":
+                first = model(tokens, positions, attention_mask=None)
+                second = model((tokens + 1) % 128, positions, attention_mask=None)
+            else:
+                first = model(hidden.clone().requires_grad_(), attention_mask=None)
+                second = model((hidden + 1).requires_grad_(), attention_mask=None)
+            if enabled:
+                assert len(states) == 4
+                assert states[0] is states[1] and states[2] is states[3] and states[0] is not states[2]
+                assert all(len(state.pending) == 2 for state in (states[0], states[2]))
+            first.float().square().mean().backward()
+            if enabled:
+                assert all(ref().restored is None for ref in states[2].pending)
+            second.float().square().mean().backward()
+            results.append([first.detach(), second.detach(), *(p.grad.clone() for p in model.parameters())])
+        for actual, expected in zip(results[1], results[0], strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()

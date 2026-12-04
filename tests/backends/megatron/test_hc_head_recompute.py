@@ -28,7 +28,7 @@ def graph_phase(phase):
         end()
 
 
-def _check_heads(rendezvous):
+def _check_heads(rendezvous, fused, monkeypatch):
     flag, case = "RELAX_QWEN38_HC_HEAD_RECOMPUTE", "all"
     from megatron.core import parallel_state, tensor_parallel
     from megatron.core.tensor_parallel import random as tp_random
@@ -39,7 +39,18 @@ def _check_heads(rendezvous):
     dist.init_process_group("nccl", init_method=rendezvous, rank=0, world_size=1, timeout=timedelta(minutes=3))
     parallel_state.initialize_model_parallel()
     tensor_parallel.model_parallel_cuda_manual_seed(771)
-    os.environ["RELAX_QWEN38_HC_FUSED_MIX"] = "0"
+    os.environ["RELAX_QWEN38_HC_FUSED_MIX"] = str(int(fused))
+    monkeypatch.setenv("RELAX_QWEN38_HC_RECOMPUTE", "1" if fused else "0")
+    from torch.utils import checkpoint as torch_checkpoint
+
+    inner_calls = []
+    original_checkpoint = torch_checkpoint.checkpoint
+
+    def observed_checkpoint(*args, **kwargs):
+        inner_calls.append(1)
+        return original_checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(torch_checkpoint, "checkpoint", observed_checkpoint)
     os.environ["RELAX_QWEN38_QSA_RECOMPUTE_REPLAY"] = "0"
     results = []
     try:
@@ -76,6 +87,7 @@ def _check_heads(rendezvous):
                     model.zero_grad(set_to_none=True)
                     x = base.detach().clone().requires_grad_(current != "detached")
                     events = []
+                    inner_calls.clear()
                     handle = model.register_forward_pre_hook(lambda *unused: events.append(torch.is_grad_enabled()))
                     try:
                         with graph_phase(current), torch.set_grad_enabled(current != "no_grad"):
@@ -84,6 +96,8 @@ def _check_heads(rendezvous):
                             # Deterministic nonuniform upstream; do not reduce to all-ones gradient.
                             dy = torch.linspace(-0.2, 0.3, y.numel(), device=y.device).reshape(y.shape).to(y.dtype)
                             y.backward(dy)
+                        if fused and kind == "output_mixer" and current == "ordinary":
+                            assert len(inner_calls) == (0 if enabled else 1)
                         observations.append(
                             (
                                 y.detach().clone(),
@@ -127,7 +141,8 @@ def _check_heads(rendezvous):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device for native MCore checkpoint")
-def test_hc_head_recompute_preserves_gradients_and_module_hooks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fused", [False, True])
+def test_hc_head_recompute_preserves_gradients_and_module_hooks(tmp_path, monkeypatch, fused):
     for key in ("RELAX_QWEN38_HC_HEAD_RECOMPUTE", "RELAX_QWEN38_HC_FUSED_MIX", "RELAX_QWEN38_QSA_RECOMPUTE_REPLAY"):
         monkeypatch.setenv(key, "0")
-    _check_heads((tmp_path / "hc-head").as_uri())
+    _check_heads((tmp_path / "hc-head").as_uri(), fused, monkeypatch)

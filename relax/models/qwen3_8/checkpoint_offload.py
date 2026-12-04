@@ -17,6 +17,7 @@ class _PackedBoundary:
             tuple(tensor.shape),
             tensor.dtype,
         )
+        self.previous: weakref.ReferenceType[_PackedBoundary] | None = None
         self.chunks, self.done = chunks, done
         self.restored: torch.Tensor | None = None
         self.ready: torch.cuda.Event | None = None
@@ -43,7 +44,7 @@ def checkpoint_input_offload(
     copy_stream: torch.cuda.Stream | None = None,
     prefetch_state: CheckpointPrefetchState | None = None,
     *,
-    chunk_bytes: int = 1 << 30,
+    chunk_bytes: int,
 ) -> Iterator[None]:
     """Transfer only this boundary; retain unrelated saved tensors normally."""
     if boundary.device.type != "cuda" or not boundary.is_contiguous():
@@ -78,6 +79,8 @@ def checkpoint_input_offload(
         if prefetch_state is not None:
             with lock:
                 prefetch_state.prune()
+                if prefetch_state.pending:
+                    packed.previous = prefetch_state.pending[-1]
                 prefetch_state.pending.append(weakref.ref(packed))
         return packed
 
@@ -115,12 +118,54 @@ def checkpoint_input_offload(
                 ]
                 if prefetch_state.prefetched is not None and prefetch_state.prefetched() is packed:
                     prefetch_state.prefetched = None
-                if prefetch_state.pending and prefetch_state.prefetched is None:
-                    following = prefetch_state.pending[-1]()
+                if packed.previous is not None and prefetch_state.prefetched is None:
+                    following = packed.previous()
                     if following is not None:
                         restore(following, stream)
                         prefetch_state.prefetched = weakref.ref(following)
             return output
 
     with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+        yield
+
+
+@contextmanager
+def checkpoint_offload_context(
+    block: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    prefetch_state: CheckpointPrefetchState,
+    *,
+    has_visual_inputs: bool = False,
+) -> Iterator[None]:
+    """Wrap native Core/Bridge checkpoint calls; one state belongs to one
+    forward."""
+    from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
+
+    from relax.utils.env import Envs
+
+    if not Envs.RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD or is_graph_warmup() or is_graph_capturing():
+        yield
+        return
+    config = block.config
+    if (
+        not config.bf16
+        or config.fp8
+        or config.fp4
+        or config.distribute_saved_activations
+        or has_visual_inputs
+        or config.recompute_method != "uniform"
+        or config.recompute_num_layers != 2
+    ):
+        raise ValueError("Checkpoint offload requires text-only BF16 uniform2 without distributed saved activations")
+    copy_stream = None
+    if Envs.RELAX_QWEN38_CHECKPOINT_ASYNC_D2H:
+        if not hasattr(block, "_checkpoint_offload_stream"):
+            block._checkpoint_offload_stream = torch.cuda.Stream(device=hidden_states.device)
+        copy_stream = block._checkpoint_offload_stream
+    with checkpoint_input_offload(
+        hidden_states,
+        copy_stream,
+        prefetch_state if Envs.RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH else None,
+        chunk_bytes=Envs.RELAX_QWEN38_CHECKPOINT_CHUNK_BYTES,
+    ):
         yield

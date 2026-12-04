@@ -199,7 +199,8 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
             and is_checkpointing()
             and hidden_states.shape[0] <= max_local_rows
         )
-        if not outer_covers_mix:
+        head_covers_mix = inject is None and Envs.RELAX_QWEN38_HC_HEAD_RECOMPUTE and is_checkpointing()
+        if not outer_covers_mix and not head_covers_mix:
             return checkpoint(fn, hidden_states, *weights[:3], inject, self.n, self.norm_eps, use_reentrant=False)
     return fn(hidden_states, *weights[:3], inject, self.n, self.norm_eps)
 
