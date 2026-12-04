@@ -372,6 +372,7 @@ def _group_args(*, group_rm: bool) -> SimpleNamespace:
         partial_rollout=False,
         mask_offpolicy_in_partial_rollout=False,
         sglang_enable_deterministic_inference=False,
+        custom_generate_function_path=None,
     )
 
 
@@ -442,6 +443,7 @@ def _rollout_args(**overrides):
         "rm_type_fallback": None,
         "disable_eval_async_judge": False,
         "defer_reward_to_post_process": False,
+        "custom_generate_function_path": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)

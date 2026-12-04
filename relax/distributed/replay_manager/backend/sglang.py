@@ -69,9 +69,7 @@ def track_custom_replay_outputs(generate: Callable) -> Callable:
 
         from .. import replay_data_manager as manager
 
-        custom = getattr(sample, "generate_function_path", None) or getattr(
-            args, "custom_generate_function_path", None
-        )
+        custom = getattr(sample, "generate_function_path", None) or args.custom_generate_function_path
         parent = _custom_routes.get()
         if evaluation or not custom or not manager.uses_references:
             return await generate(args, sample, sampling_params, evaluation=evaluation)
@@ -334,9 +332,7 @@ class SGLangProducer(Producer):
 
     async def adopt_native_response(self, sample: Any, args: Any, meta: dict) -> None:
         # Custom generators may fan one response out to independently queued samples.
-        custom = getattr(sample, "generate_function_path", None) or getattr(
-            args, "custom_generate_function_path", None
-        )
+        custom = getattr(sample, "generate_function_path", None) or args.custom_generate_function_path
         refs = self.response_refs(meta)
         owner = uuid4().hex
         await self.adopt_response(refs, owner)
