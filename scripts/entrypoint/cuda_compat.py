@@ -3,6 +3,7 @@
 
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -11,7 +12,12 @@ def select_library_path(library_path: str, cuda_home: Path, driver_version: Path
     """Enable CUDA forward compatibility only on older drivers."""
     compat = cuda_home / "compat"
     libcuda = compat / "libcuda.so.1"
-    if not libcuda.is_file() or not driver_version.is_file():
+    if not driver_version.is_file():
+        return library_path
+    try:
+        if not stat.S_ISREG(libcuda.stat().st_mode):
+            return library_path
+    except (FileNotFoundError, NotADirectoryError):
         return library_path
 
     # Compare driver branches, not toolkit versions or patch levels. CUDA 13.0

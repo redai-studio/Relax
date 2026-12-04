@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """CUDA driver selection with versioned library symlinks."""
 
+from errno import ELOOP
 from pathlib import Path
 
 import pytest
@@ -43,3 +44,21 @@ def test_missing_driver_metadata_preserves_existing_path(tmp_path: Path) -> None
     (compat / "libcuda.so.1").touch()
     inherited = f"torch:{compat}"
     assert select_library_path(inherited, tmp_path, tmp_path / "version") == inherited
+
+
+def test_unresolvable_compat_symlink_reports_link_error(tmp_path: Path) -> None:
+    compat = tmp_path / "compat"
+    compat.mkdir()
+    libcuda = compat / "libcuda.so.1"
+    version = tmp_path / "version"
+    version.write_text("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  550.163.01\n")
+
+    libcuda.symlink_to("missing")
+    assert select_library_path("torch", tmp_path, version) == "torch"
+    libcuda.unlink()
+    libcuda.symlink_to(libcuda.name)
+    with pytest.raises(OSError) as exc_info:
+        select_library_path("torch", tmp_path, version)
+
+    assert exc_info.value.errno == ELOOP
+    assert exc_info.value.filename == str(libcuda)
