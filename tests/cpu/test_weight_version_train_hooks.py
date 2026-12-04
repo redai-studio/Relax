@@ -231,6 +231,80 @@ def test_final_loss_mask_ignores_a_replayed_micro_batch(tmp_path, fake_mpu):
     assert samples[1]["final_loss_mask"] == {"ranges": [[0, 4, 1]]}
 
 
+def test_final_loss_mask_skipped_when_the_update_is_metadata_only(tmp_path, fake_mpu, monkeypatch):
+    # Four tensor writes already in flight exhaust the reservation semaphore:
+    # the update degrades to metadata-only and `_capture` keeps identities only.
+    # The final-mask hook must follow the same admission rule — no cat, no
+    # pinned copy, nothing retained — and the train record carries no final
+    # mask, exactly the degraded mode the input capture produces.
+    import threading
+
+    fake_mpu()
+    exhausted = threading.BoundedSemaphore(4)
+    for _ in range(4):
+        exhausted.acquire()
+    monkeypatch.setattr(train_hooks, "_PENDING", exhausted)
+    args = _train_args(tmp_path)
+    data = _rollout_data([1, 2])
+    with train_hooks.observe_train_step(args, 3, 0, consumed_weight_version="7"):
+        assert not train_hooks._CURRENT.get().reserved
+        train_hooks.capture_training_input(data)  # identities only, no snapshot
+        train_hooks.record_final_loss_masks(
+            [torch.ones(4), torch.ones(4)], data["response_lengths"], micro_batch_index=0
+        )
+        # Nothing retained for the un-admitted update.
+        assert train_hooks._CURRENT.get().final_snapshots == []
+        train_hooks.record_optimizer_result(successful=True)
+    train_hooks.close_train_appenders()
+    close_observation_writers()
+    # A metadata-only update lands in the overflow shard, with null final masks.
+    config = resolve_agentic_obs_config(args)
+    overflow_path = config.train_scalar_path(3, 0).with_name(f"overflow_{config.train_scalar_path(3, 0).name}")
+    samples = _read_train_samples(overflow_path)
+    assert all(s["final_loss_mask"] is None for s in samples)
+
+
+def test_final_loss_mask_bytes_count_toward_the_update_budget(tmp_path, fake_mpu, monkeypatch):
+    # A retained final snapshot is a float32 flat copy, so its bytes join
+    # state.size_bytes — the same counter `_capture` charges and the executor
+    # bills — and a capture that would push the update past the byte cap
+    # degrades to unknown instead of growing unbounded.
+    fake_mpu()
+    args = _train_args(tmp_path)
+    data = _rollout_data([1, 2])
+    with train_hooks.observe_train_step(args, 3, 0, consumed_weight_version="7"):
+        state = train_hooks._CURRENT.get()
+        train_hooks.capture_training_input(data)
+        before = state.size_bytes
+        train_hooks.record_final_loss_masks(
+            [torch.ones(4), torch.ones(4)], data["response_lengths"], micro_batch_index=0
+        )
+        assert state.size_bytes == before + 8 * 4  # two flat float32 masks of 4 tokens
+    train_hooks.close_train_appenders()
+    close_observation_writers()
+
+    # A budget-exceeding capture degrades the whole update's final evidence to
+    # unknown instead of retaining the oversized tensors. The cap is sized so
+    # the input capture passes (7 scalars-and-mask values * 4 bytes) while the
+    # final mask (4 float32 tokens) pushes past it; the executor's own cap is
+    # 8x this value, so the write still lands.
+    fake_mpu()
+    monkeypatch.setattr(train_hooks, "_MAX_UPDATE_BYTES", 40)
+    args = _train_args(tmp_path)
+    data = _rollout_data([1])
+    with train_hooks.observe_train_step(args, 5, 0, consumed_weight_version="7"):
+        state = train_hooks._CURRENT.get()
+        train_hooks.capture_training_input(data)
+        train_hooks.record_final_loss_masks([torch.ones(4)], data["response_lengths"], micro_batch_index=0)
+        assert state.final_mask_ok is False
+        assert state.final_snapshots == []
+        train_hooks.record_optimizer_result(successful=True)
+    train_hooks.close_train_appenders()
+    close_observation_writers()
+    samples = _read_train_samples(resolve_agentic_obs_config(args).train_scalar_path(5, 0))
+    assert samples[0]["final_loss_mask"] is None
+
+
 def test_train_record_omits_version_when_not_provided(tmp_path, fake_mpu):
     # When omitted (default None) the field writes null explicitly: the offline
     # tool treats such samples as a known consumption with an unknown version.

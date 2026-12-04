@@ -336,6 +336,11 @@ def record_final_loss_masks(final_loss_masks: Any, response_lengths: Any, micro_
     must not call this; the train record then carries no ``final_loss_mask``
     and the audit reports those tokens as unknown rather than guessing.
 
+    Admission mirrors :func:`capture_training_input`: without a reserved
+    tensor slot the update degrades to metadata-only, so no final mask is
+    copied at all, and a retained final snapshot's bytes join
+    ``state.size_bytes`` so the update and worker byte caps see them.
+
     Context parallelism zig-zags each sample's response across CP ranks, so
     this rank's shard cannot be reordered into response coordinates: under
     ``cp_size > 1`` the whole update degrades to unknown (``final_mask_ok``)
@@ -344,6 +349,13 @@ def record_final_loss_masks(final_loss_masks: Any, response_lengths: Any, micro_
 
     state = _CURRENT.get()
     if state is None or not final_loss_masks or state.final_mask_ok is False:
+        return
+    # Admission first, exactly like `_capture`: when the update's tensor slot
+    # was not reserved, the input snapshot kept identities only, so there is
+    # no input mask to pair the final mask with and no report could use one.
+    # Copying tensors here would hold quota-gated memory on the metadata-only
+    # path — keep the degraded mode tensor-free instead.
+    if not state.reserved:
         return
     if state.cp_size > 1:
         state.final_mask_ok = False
@@ -367,6 +379,16 @@ def record_final_loss_masks(final_loss_masks: Any, response_lengths: Any, micro_
             state.final_snapshots.clear()
             return
         flat_masks.append(mask)
+    # The retained tensor shares the input capture's byte budget: `_capture`
+    # counts `(mask.numel() + 3 * len(ids)) * 4`, the final mask adds its own
+    # flat float32 copy, and the executor charges `2 * state.size_bytes`, so
+    # accounting here is what keeps the update and worker byte caps honest.
+    final_bytes = sum(mask.numel() for mask in flat_masks) * 4
+    if state.size_bytes + final_bytes > _MAX_UPDATE_BYTES:
+        state.final_mask_ok = False
+        state.final_snapshots.clear()
+        return
+    state.size_bytes += final_bytes
     source = torch.cat(flat_masks).detach()
     event = None
     if source.is_cuda:

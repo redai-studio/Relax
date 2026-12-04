@@ -63,18 +63,6 @@ from .score_centering import (
 )
 
 
-def _final_mask_observation_active() -> bool:
-    """Whether an active agentic-obs update will consume the audit mask.
-
-    A lazy import keeps this module importable without megatron and keeps the
-    observability stack off the loss hot path when it is not running.
-    """
-
-    from relax.utils.agentic_obs.train_hooks import final_mask_observation_active
-
-    return final_mask_observation_active()
-
-
 def _micro_batch_cp_size(batch: dict[str, Any]) -> int:
     """The CP degree of this micro-batch.
 
@@ -1244,29 +1232,48 @@ def policy_loss_function(
 
     # The mask the loss actually trains on, after every loss-side zeroing
     # downstream of the training-input snapshot: OPSM zeroes a whole rejected
-    # sequence, a rejection-sampling tis_func rewrites its masks, and the
-    # input mask gates both. Recorded only for the replay bundle (detached, no
-    # CPU sync) and the staleness audit's train stream; the ordinary loss math
-    # never consumes this list. When neither side effect applies the input
-    # masks are the final ones, so no per-token product is materialized and
-    # the payload carries no second copy.
+    # sequence, the vanilla tis_func clamps weights without dropping tokens,
+    # and the input mask gates both. Recorded only for the replay bundle
+    # (detached, no CPU sync) and the staleness audit's train stream; the
+    # ordinary loss math never consumes this list. When neither side effect
+    # applies the input masks are the final ones, so no per-token product is
+    # materialized and the payload carries no second copy.
     #
     # The derivation runs only for a consumer — an active replay-capture step
-    # or an active agentic-obs update — and only where the mask is provable in
-    # response coordinates. Under context parallelism the OPSM mask is
-    # CP-local (aligned with this rank's advantages and per-token pg-loss,
-    # exactly what the `pg_loss * opsm_mask` product above needs), while the
-    # input masks and response_lengths are full-response; splitting the local
-    # mask by full lengths crashes there. This rank's zig-zag shard cannot be
-    # reordered back into response coordinates, so CP > 1 cannot prove the
-    # final mask at all: no derivation, no replay payload, and the train
-    # record keeps those tokens unknown instead of a scrambled mask.
+    # or an active agentic-obs update — and only where the final pg-loss
+    # membership is provable in response coordinates. Provable means the loss
+    # path is one of the built-in combinations whose mask semantics this
+    # module owns:
+    # - score-centering excludes rows through its logit context instead of
+    #   the mask, so its trained-token set cannot be encoded here;
+    # - a custom tis function may drop tokens (ICEPOP zeroes out-of-band
+    #   weights yet returns the input mask) or otherwise redefine membership;
+    # - GSPO derives its sequence ratio from the pre-gate masks, so a
+    #   token-dropping gate couples excluded log-probs into the retained
+    #   gradient — provable only when the gate keeps every token (the vanilla
+    #   tis path, which is why custom tis functions are excluded wholesale);
+    # - a custom pg-loss reducer owns its own mask contract.
+    # Under context parallelism the OPSM mask is CP-local (aligned with this
+    # rank's advantages and per-token pg-loss, exactly what the
+    # `pg_loss * opsm_mask` product above needs), while the input masks and
+    # response_lengths are full-response; splitting the local mask by full
+    # lengths crashes there. This rank's zig-zag shard cannot be reordered
+    # back into response coordinates, so CP > 1 cannot prove the final mask
+    # at all. Every unprovable path derives nothing: no replay payload, and
+    # the train record keeps those tokens unknown instead of guessing.
     final_loss_masks = None
+    capture_active = capture_hooks.capture.current_step() is not None
+    if not capture_active:
+        from relax.utils.agentic_obs.train_hooks import final_mask_observation_active
+
+        capture_active = final_mask_observation_active()
     if (
-        (capture_hooks.capture.current_step() is not None or _final_mask_observation_active())
+        capture_active
         and not is_score_centering
         and not batch.get("__is_dummy__", False)
         and _micro_batch_cp_size(batch) == 1
+        and getattr(args, "custom_tis_function_path", None) is None
+        and getattr(args, "custom_pg_loss_reducer_function_path", None) is None
     ):
         final_loss_masks = batch["loss_masks"]
         if args.use_opsm:

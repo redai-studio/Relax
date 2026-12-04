@@ -399,9 +399,18 @@ def test_capture_records_opsm_whole_sequence_zeroing_as_final_loss_masks(monkeyp
     torch.testing.assert_close(step.tensors["advantages"], advantages, rtol=0, atol=0)
 
 
-def test_capture_records_custom_tis_mask_rewrite_as_final_loss_masks(monkeypatch, tmp_path):
-    """A rejection-sampling tis_func rewrites the masks the reducer consumes;
-    the captured final_loss_masks payload must carry the rewritten mask."""
+def test_custom_tis_mask_rewrite_keeps_the_final_mask_unknown(monkeypatch, tmp_path):
+    """A custom tis function owns its own mask contract, so no final evidence.
+
+    A rejection-sampling tis_func rewrote the masks the reducer consumes — but
+    the audit's final mask may only be derived for combinations whose
+    membership semantics this module proves: the vanilla tis path keeps every
+    token, while a custom tis function may drop them (ICEPOP zeroes out-of-band
+    weights yet returns the input mask). A custom tis path therefore derives
+    nothing: the bundle writes no final_loss_masks payload and the ordinary
+    loss math still applies the rewritten masks.
+    """
+
     from relax.utils.replay.capture import (
         CaptureConfig,
         begin_step,
@@ -489,11 +498,9 @@ def test_capture_records_custom_tis_mask_rewrite_as_final_loss_masks(monkeypatch
         disable()
 
     assert step is not None
-    assert "final_loss_masks" in step.tensors
-    # Input masks are all ones; the RS tis_func zeroed sample 2 entirely.
-    torch.testing.assert_close(
-        step.tensors["final_loss_masks"], torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 0.0]), rtol=0, atol=0
-    )
+    assert "final_loss_masks" not in step.tensors
+    # The input masks are still captured, and the custom tis rewrite still
+    # drives the training objective: the rejected sample's gradient is zero.
     torch.testing.assert_close(step.loss_masks_tensor, torch.ones(6), rtol=0, atol=0)
     torch.testing.assert_close(log_probs.grad[2:], torch.zeros(4, dtype=torch.float64), rtol=0, atol=0)
 
@@ -637,25 +644,36 @@ def _opsm_args():
 
 
 def _cp2_fixtures(monkeypatch):
-    """Wire the OPSM path for CP=2: full-response all-gather, CP-local inputs.
+    """Wire the OPSM path for CP=2 with distinct gather results.
 
-    A 4-token response split across two ranks leaves this rank with two local
-    tokens whose log-probs drifted up (mean seq_kl 3 > opsm_delta), so the
-    whole local shard is OPSM-rejected. Reproduces the reviewer's crash shape:
-    splitting the CP-local opsm_mask by the full response length used to raise
-    ``split_sizes=[4] vs local length 2``.
+    The rank holds two local tokens of a 4-token response. The gathered
+    sequence KL is 0.1 (old 0.1 above new per token), above ``opsm_delta`` and
+    with a negative advantage, so OPSM masks the whole local shard; the local
+    ratio ``exp(-0.1)`` stays inside the PPO clip band, where the gradient
+    would be nonzero without OPSM — the zero-gradient assertion below is
+    therefore attributable to the OPSM rejection, not to clipping. The two
+    gathers must differ, or ``compute_opsm_mask`` would see ``seq_kl = 0`` and
+    keep an all-one mask. The coordinate contract under test: local length 2,
+    full length 4, and the local mask must never be split by full lengths.
     """
 
     local_log_probs = torch.tensor([-0.5, -0.5], dtype=torch.float64, requires_grad=True)
     advantages = torch.tensor([-1.0, -1.0], dtype=torch.float64)
-    old_local = torch.tensor([2.5, 2.5], dtype=torch.float64)
-    full_old = torch.tensor([2.5, 2.5, 2.5, 2.5], dtype=torch.float64)
+    old_local = torch.tensor([-0.4, -0.4], dtype=torch.float64)
+    full_new = torch.tensor([-0.5, -0.5, -0.5, -0.5], dtype=torch.float64)
+    full_old = torch.tensor([-0.4, -0.4, -0.4, -0.4], dtype=torch.float64)
 
     monkeypatch.setattr(
         loss_module.mpu, "get_dynamic_data_context_parallel_groups", lambda group_size: None, raising=False
     )
     monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
-    monkeypatch.setattr(loss_module, "all_gather_with_cp", lambda tensor, *args, **kwargs: full_old)
+
+    def _gather(tensor, *args, **kwargs):
+        # New log-probs gather to full_new; old log-probs gather to full_old so
+        # the gathered sequence KL is the real 0.1, not 0.
+        return full_old if tensor is old_local else full_new
+
+    monkeypatch.setattr(loss_module, "all_gather_with_cp", _gather)
     monkeypatch.setattr(
         loss_module,
         "get_log_probs_and_entropy",
@@ -670,12 +688,14 @@ def _cp2_fixtures(monkeypatch):
 
 
 def test_cp2_without_capture_survives_opsm_loss_and_backward(monkeypatch):
-    """OPSOM + CP=2 with every capture off must train as before.
+    """OPSM + CP=2 with every capture off must train as before.
 
     The audit-mask derivation sits behind its consumer gate, so a plain OPSM+CP
     step — replay capture off, agentic-obs update off — neither derives the
     unprovable mask nor touches the record hook: the loss and backward run
-    exactly as the pre-audit baseline did.
+    exactly as the pre-audit baseline did. The fixture puts the local ratio
+    inside the PPO clip band, so the zero gradient here is the OPSM rejection
+    at work (without OPSM the same inputs backprop nonzero), not clipping.
     """
 
     from relax.utils.agentic_obs import train_hooks
@@ -725,14 +745,15 @@ def test_cp2_with_capture_writes_no_final_loss_mask_payload(monkeypatch, tmp_pat
 
     A CP-local final mask cannot be reordered into response coordinates offline
     either, so the bundle omits the tensor entirely instead of writing a shard
-    the reader would misread as full-response; the input masks and scalar
-    metrics are still captured for the step.
+    the reader would misread as full-response. Verified against the on-disk
+    bundle: no final_loss_masks payload, the input masks retained, and pg_loss
+    still in the expected stage output.
     """
 
+    from relax.utils.replay.bundle import BundleReader
     from relax.utils.replay.capture import (
         CaptureConfig,
         begin_step,
-        current_step,
         disable,
         enable,
         end_step,
@@ -752,15 +773,17 @@ def test_cp2_with_capture_writes_no_final_loss_mask_payload(monkeypatch, tmp_pat
         )
         loss.backward()
     finally:
-        step = current_step()
         end_step()
         disable()
 
-    assert step is not None
-    assert "final_loss_masks" not in step.tensors
-    # The rest of the loss.policy stage is captured normally.
-    assert step.loss_masks_tensor is not None
-    assert "pg_loss" in step.expected[StageId.LOSS_POLICY.value]
+    loaded = BundleReader(tmp_path / "b-cp2").load()
+    assert "final_loss_masks" not in loaded.tensors
+    assert "final_loss_masks" not in loaded.manifest.payloads
+    # The rest of the loss.policy stage is captured normally: the input mask
+    # travels in the index samples and pg_loss stays in the expected stage
+    # output.
+    assert all(sample.loss_mask == [1, 1, 1, 1] for sample in loaded.index.samples)
+    assert "pg_loss" in loaded.expected[StageId.LOSS_POLICY.value]
 
 
 def test_get_responses_cp1_returns_matching_empty_chunks_for_empty_response():
