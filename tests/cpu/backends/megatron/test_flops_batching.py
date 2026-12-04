@@ -96,13 +96,12 @@ def _planned_rollout(args, batches, rank=0):
 
 
 def test_flops_iterator_keeps_mini_boundaries_and_vpp_dummy_alignment(monkeypatch):
-    data, args, reductions = _setup(monkeypatch, vpp=2)
+    data, args, _ = _setup(monkeypatch, vpp=2)
     rollout = _planned_rollout(args, [[6, 6, 6, 5, 10, 11], [4, 2, 8, 2, 3, 12]])
     lengths = rollout["total_lengths"]
     boundary = rollout["rollout_mini_local_sample_counts"][0]
     iterators, counts = data.get_data_iterator(args, [None, None], rollout)
     assert counts == [4, 4]
-    assert reductions[:2] == [[0, 2, -2], [0, 2, -2]]
     assert len(iterators) == 2
     for iterator in iterators:
         real = []

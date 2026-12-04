@@ -1386,18 +1386,36 @@ def get_data_iterator(
     if is_preference_mode(args):
         return _get_preference_data_iterator(args, rollout_data, max_tokens_per_gpu)
 
-    if getattr(args, "balance_by_flops", False) and max_tokens_per_gpu is None:
-        indices, counts, dummy = _get_synchronised_flops_schedule(args, model, rollout_data)
-        iterators = [
+    def _generate_data_iterator(
+        rollout_data,
+        micro_batch_size,
+        micro_batch_indices=None,
+        *,
+        vpp_size: int,
+        max_tokens_per_gpu=None,
+        dummy_micro_batch_offsets=None,
+    ):
+        return [
             DataIterator(
                 rollout_data,
-                None,
-                indices,
-                max_tokens_per_gpu=args.max_tokens_per_gpu,
-                dummy_micro_batch_offsets=dummy,
+                micro_batch_size,
+                micro_batch_indices,
+                max_tokens_per_gpu=max_tokens_per_gpu,
+                dummy_micro_batch_offsets=dummy_micro_batch_offsets,
             )
-            for _ in range(mpu.get_virtual_pipeline_model_parallel_world_size() or 1)
+            for _ in range(vpp_size)
         ]
+
+    if getattr(args, "balance_by_flops", False) and max_tokens_per_gpu is None:
+        indices, counts, dummy = _get_synchronised_flops_schedule(args, model, rollout_data)
+        iterators = _generate_data_iterator(
+            rollout_data,
+            None,
+            indices,
+            vpp_size=mpu.get_virtual_pipeline_model_parallel_world_size() or 1,
+            max_tokens_per_gpu=args.max_tokens_per_gpu,
+            dummy_micro_batch_offsets=dummy,
+        )
         return iterators, counts
 
     dp_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
@@ -1485,26 +1503,6 @@ def get_data_iterator(
             f"num_local_samples={num_local_samples}, num_steps_per_rollout={num_steps_per_rollout}"
         )
 
-    def _generate_data_iterator(
-        rollout_data,
-        micro_batch_size,
-        micro_batch_indices=None,
-        max_tokens_per_gpu=None,
-        dummy_micro_batch_offsets=None,
-    ):
-        data_iterator = []
-        for _ in range(vpp_size):
-            data_iterator.append(
-                DataIterator(
-                    rollout_data,
-                    micro_batch_size,
-                    micro_batch_indices,
-                    max_tokens_per_gpu=max_tokens_per_gpu,
-                    dummy_micro_batch_offsets=dummy_micro_batch_offsets,
-                )
-            )
-        return data_iterator
-
     wholepack_plan = rollout_data.pop("_sft_wholepack_v1", None)
     if wholepack_plan is not None:
         from relax.utils.data.wholepack import enabled
@@ -1515,6 +1513,7 @@ def get_data_iterator(
             rollout_data,
             None,
             wholepack_plan["indices"],
+            vpp_size=vpp_size,
             max_tokens_per_gpu=args.max_tokens_per_gpu,
             dummy_micro_batch_offsets=set(wholepack_plan["dummy"]),
         ), [int(wholepack_plan["K"])]
@@ -1527,7 +1526,7 @@ def get_data_iterator(
                 f"got invalid_counts={invalid_counts}, micro_batch_size={args.micro_batch_size}"
             )
         num_microbatches = [count // args.micro_batch_size for count in step_local_sample_counts]
-        data_iterator = _generate_data_iterator(rollout_data, args.micro_batch_size)
+        data_iterator = _generate_data_iterator(rollout_data, args.micro_batch_size, vpp_size=vpp_size)
     else:
         _max_tokens = max_tokens_per_gpu if max_tokens_per_gpu is not None else args.max_tokens_per_gpu
         assert _max_tokens is not None
@@ -1628,6 +1627,7 @@ def get_data_iterator(
             rollout_data,
             None,
             micro_batch_indices,
+            vpp_size=vpp_size,
             max_tokens_per_gpu=_max_tokens,
             dummy_micro_batch_offsets=dummy_micro_batch_offsets,
         )

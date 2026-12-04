@@ -102,7 +102,7 @@ class FlopsWorkload:
 def load_flops_workload(args: Namespace) -> FlopsWorkload:
     """Read configuration only, including before S3 weights are staged
     locally."""
-    source = getattr(args, "model_source", None)
+    source = args.model_source
     if source is not None and source.uri.startswith("s3://"):
         from transformers import AutoConfig
 
