@@ -266,7 +266,7 @@ def validate_fsdp_turbo_args(args) -> None:
                 problems.append(f"--{name.replace('_', '-')} is not implemented for fsdp_turbo RL")
         if args.entropy_coef != 0:
             problems.append("--entropy-coef must be 0 (entropy regularization is not implemented)")
-        if float(getattr(args, "rollout_temperature", 1.0)) <= 0:
+        if float(args.rollout_temperature) <= 0:
             problems.append("--rollout-temperature must be positive for RL log-probabilities")
     if not getattr(args, "turbo_config", None):
         problems.append("--turbo-config is required (path to a FSDPTurbo YAML, see configs/turbo_config/)")

@@ -357,7 +357,7 @@ def grpo_microbatch_loss(
 
     input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
     token_log_probs = _forward_token_log_probs(
-        model, input_ids, attention_mask, temperature=float(getattr(args, "rollout_temperature", 1.0))
+        model, input_ids, attention_mask, temperature=float(args.rollout_temperature)
     )
 
     ratio_clipped_frac = 0.0

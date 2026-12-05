@@ -167,7 +167,7 @@ def validate_preference_args(args: Namespace) -> None:
         beta = float(args.dpo_beta)
         if not math.isfinite(beta) or beta <= 0:
             raise ValueError(f"--dpo-beta must be finite and positive, got {beta}")
-        likelihood_temperature = float(getattr(args, "rollout_temperature", 1.0))
+        likelihood_temperature = float(args.rollout_temperature)
         if not math.isfinite(likelihood_temperature) or likelihood_temperature != 1.0:
             raise ValueError(
                 "DPO requires --rollout-temperature 1.0 so sampling temperature does not scale "
