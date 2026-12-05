@@ -187,6 +187,7 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
         use_opd=False,
         train_backend="megatron",
         use_rollout_indexer_replay=False,
+        opd_fkl_entropy_gate=False,
     )
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 1)

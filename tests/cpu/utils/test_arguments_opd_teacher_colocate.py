@@ -117,6 +117,7 @@ def _opd_args() -> SimpleNamespace:
         opd_token_selection="student_sampled",
         opd_kl_type="reverse_kl",
         use_opd=True,
+        opd_fkl_entropy_gate=False,
         opd_kl_coef=1.0,
         opd_loss_coef=0.0,
         opd_teacher_prompt_key=None,

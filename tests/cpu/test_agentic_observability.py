@@ -80,6 +80,7 @@ def _read_stage_ends(path: Path) -> list[dict]:
 
 def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
     args = {
+        "use_opd": False,
         "dump_agentic_obs": str(tmp_path),
         "agentic_obs_run_id": "run_test",
         "agentic_obs_train_generation_id": "generation",
@@ -481,6 +482,7 @@ def _rollout_data(export_ids: list[int], **overrides: Any) -> dict[str, Any]:
 
 def _train_args(tmp_path: Path, **overrides: Any) -> Namespace:
     args = {
+        "use_opd": False,
         "dump_agentic_obs": str(tmp_path),
         "agentic_obs_run_id": "run_test",
         "agentic_obs_train_generation_id": "generation",

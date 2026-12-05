@@ -396,6 +396,7 @@ def test_advantages_advances_after_actor_retires_final_batch(tq_factory, streami
             service = cls.__new__(cls)
             Base.__init__(service)
             service.config = Namespace(
+                use_opd=False,
                 num_rollout=2,
                 global_batch_size=8,
                 num_iters_per_train_update=1,

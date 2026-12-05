@@ -67,7 +67,12 @@ def test_resume_rejects_missing_committed_directory(tmp_path):
 def test_fsdp_recovery_keeps_backend_specific_checkpoint_layout(tmp_path):
     (tmp_path / "latest_checkpointed_iteration.txt").write_text("199")
     (tmp_path / "image_sft" / "iter_0000199").mkdir(parents=True)
-    args = Namespace(save=str(tmp_path), no_save_optim=False, no_save_rng=False, train_backend="fsdp")
+    args = Namespace(
+        save=str(tmp_path),
+        no_save_optim=False,
+        no_save_rng=False,
+        train_backend="fsdp",
+    )
 
     recovery_load_path(args)
 

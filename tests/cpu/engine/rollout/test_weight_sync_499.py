@@ -24,6 +24,7 @@ _post_generation = sglang_rollout._post_generation
 @pytest.mark.parametrize("finish_reason", ["abort", "stop"])
 async def test_routing_replay_abort_does_not_cache_logprob_placeholder(monkeypatch, finish_reason):
     args = SimpleNamespace(
+        use_opd=False,
         ci_test=False,
         sglang_router_ip="localhost",
         sglang_router_port=80,
@@ -92,6 +93,7 @@ async def test_reference_abort_preserves_prefix_and_releases_response(monkeypatc
     from tests.cpu.distributed.replay_manager.test_reference import MemoryBody
 
     args = SimpleNamespace(
+        use_opd=False,
         ci_test=False,
         sglang_router_ip="localhost",
         sglang_router_port=80,
@@ -242,7 +244,12 @@ async def test_standard_post_keeps_unrelated_499_visible(monkeypatch):
 
 
 def _router_args(**overrides):
-    values = {"fully_async": True, "router_cb_timeout_duration_secs": -1.99, "prefill_num_servers": None}
+    values = {
+        "fully_async": True,
+        "router_cb_timeout_duration_secs": -1.99,
+        "prefill_num_servers": None,
+        "use_opd": False,
+    }
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -370,6 +377,7 @@ class _GroupState:
 
 def _group_args(*, group_rm: bool) -> SimpleNamespace:
     return SimpleNamespace(
+        use_opd=False,
         group_rm=group_rm,
         partial_rollout=False,
         mask_offpolicy_in_partial_rollout=False,
@@ -445,6 +453,7 @@ def _rollout_args(**overrides):
         "rm_type_fallback": None,
         "disable_eval_async_judge": False,
         "defer_reward_to_post_process": False,
+        "use_opd": False,
         "custom_generate_function_path": None,
     }
     values.update(overrides)
@@ -540,6 +549,7 @@ async def test_old_partition_is_paid_before_current(monkeypatch, max_staleness, 
 @pytest.mark.asyncio
 async def test_eval_excludes_aborted_scored_and_unscored_samples(monkeypatch, group_rm):
     args = SimpleNamespace(
+        use_opd=False,
         group_rm=group_rm,
         hf_checkpoint="audit",
         apply_chat_template=False,
@@ -841,6 +851,7 @@ def test_sync_reward_worker_preserves_custom_reward_fallback(nested_eval_reward)
 @pytest.mark.asyncio
 async def test_eval_discards_whole_aborted_reward_group(monkeypatch):
     args = SimpleNamespace(
+        use_opd=False,
         group_rm=True,
         hf_checkpoint="audit",
         apply_chat_template=False,
@@ -894,6 +905,7 @@ async def test_eval_keeps_original_complete_prompt_groups(monkeypatch, group_rm,
     from relax.utils.metrics.metric_utils import compute_pass_rate
 
     args = SimpleNamespace(
+        use_opd=False,
         group_rm=group_rm,
         hf_checkpoint="audit",
         apply_chat_template=False,
