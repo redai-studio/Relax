@@ -49,7 +49,11 @@ Enable `--genrm-elastic` in colocate, full-async, or hybrid-async training. The 
 
 `num_replicas` on `POST /genrm/scale_out` and `POST /genrm/scale_in` is the target total for the model, including the initial replicas. Use `model_name` to select an instance. Pass `wait: false` to get a request ID and poll the corresponding status endpoint. Duplicate requests return the existing operation or report `NOOP` after reaching the target. A conflicting operation returns HTTP 409. Scale-in stops routing new requests to the selected extra replicas, drains their in-flight work, and releases their GPU resources after confirming engine exit. The initial replicas set the capacity floor.
 
-With elasticity enabled, `POST /genrm/generate` returns HTTP 503 when no replica can admit a request or when a generation is interrupted during a phase change. Clients can retry after the delay in `Retry-After`.
+Use `GET /genrm/scale_out` or `GET /genrm/scale_in` to list requests with optional `model_name` and `status` filters. Cancel one scale-out request through `POST /genrm/scale_out/{request_id}/cancel` or cancel a batch through `POST /genrm/scale_out_cancel` with optional `model_name` and `status_filter`. Use `dry_run: true` to preview a batch cancellation. A request is `REMOVING` during cleanup and `CANCELLED` once its resources have been released.
+
+To remove specific extra replicas, pass the `url` values from `/genrm/engines` as `engine_urls`. A positive `num_replicas` takes precedence. Use `dry_run: true` to see `selected_engines` before scaling in. `force: true` stops admitting new work on the selected replicas and interrupts in-flight scoring before shutdown. Then GenRM releases their GPUs after confirming engine exit. Interrupted ordinary requests receive HTTP 503 and `Retry-After`. Partial scoring can resume from the last received checkpoint. Ordinary requests can also retry after a phase transition or when all replicas are unavailable.
+
+GenRM shares Rollout's `--scale-out-partial-success-policy`. The default `rollback_all` cleans up the entire candidate batch if an engine fails to start. With `keep_partial`, healthy new replicas can accept requests. If only part of the batch succeeds, the operation reports `PARTIAL`, the actual replica count, and the failure details.
 
 Set independent GenRM policies in the YAML passed to `--autoscaler-config`. The top-level `enabled` setting controls the Rollout policy in this example.
 

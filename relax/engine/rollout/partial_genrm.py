@@ -15,7 +15,7 @@ import httpx
 import ray
 
 from relax.core.node_group_affinity import genrm_elastic_enabled
-from relax.utils.genrm_client import GenRMLease, genrm_request_lease
+from relax.utils.genrm_client import GenRMInterrupted, GenRMLease, genrm_request_lease
 from relax.utils.http_utils import _post, is_expected_sglang_499
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
@@ -178,8 +178,11 @@ class PartialGenRM:
 
     async def _score(self, key: str, payload: dict) -> dict:
         if self._elastic:
-            async with genrm_request_lease(self._get_manager(key)) as lease:
-                return await self._send(lease.url, lease.request_id, payload, lease)
+            try:
+                async with genrm_request_lease(self._get_manager(key)) as lease:
+                    return await self._send(lease.url, lease.request_id, payload, lease)
+            except GenRMInterrupted as error:
+                raise PartialGenRMAborted from error
         urls = await self._get_engine_urls(key)
         engine_index = self.next_engine.get(key, 0) % len(urls)
         self.next_engine[key] = engine_index + 1

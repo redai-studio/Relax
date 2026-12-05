@@ -46,6 +46,25 @@ def _chunk(text, ids, reason):
     return {"text": text, "output_ids": ids, "meta_info": {"finish_reason": {"type": reason}}}
 
 
+@pytest.mark.asyncio
+async def test_forced_replica_disconnect_keeps_the_last_partial_checkpoint(judge, monkeypatch):
+    judge._elastic = True
+    judge.managers["__default__"] = SimpleNamespace(
+        admit_genrm_request=SimpleNamespace(remote=AsyncMock(return_value=("judge", 8000))),
+        finish_genrm_request=SimpleNamespace(remote=AsyncMock(side_effect=[False, True, False])),
+    )
+    post = AsyncMock(
+        side_effect=[_chunk("pre", [2, 3], "abort"), httpx.ReadError("Replica removed"), _chunk("fix", [4], "stop")]
+    )
+    monkeypatch.setattr(partial_genrm, "_post", post)
+    sample = Sample(status=Sample.Status.COMPLETED)
+    for _ in range(2):
+        with pytest.raises(PartialGenRMAborted):
+            await judge.bind(sample)(MESSAGES, None)
+    assert await judge.bind(sample)(MESSAGES, None) == "prefix"
+    assert [call.args[2]["input_ids"] for call in post.await_args_list] == [[10, 11], [10, 11, 2, 3], [10, 11, 2, 3]]
+
+
 @pytest.fixture
 def byte_tokenizer():
     backend = Tokenizer(

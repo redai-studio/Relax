@@ -93,7 +93,6 @@ for _name in ["torch", "numpy"]:
 
 # -- relax heavy sub-packages (shimmed to avoid importing training backends) --
 for _name in [
-    "relax.distributed.ray",
     "relax.distributed.ray.inference_sync",
     "relax.distributed.ray.placement_group",
     "relax.engine.sft.runtime",

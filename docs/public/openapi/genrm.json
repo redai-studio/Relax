@@ -101,14 +101,14 @@
         "summary": "Scale Out",
         "operationId": "scale_out_scale_out_post",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/GenRMScaleRequest"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -132,6 +132,68 @@
             }
           }
         }
+      },
+      "get": {
+        "summary": "List Scale Out Requests",
+        "operationId": "list_scale_out_requests_scale_out_get",
+        "parameters": [
+          {
+            "name": "model_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Model Name"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Scale Out Requests Scale Out Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/scale_in": {
@@ -139,14 +201,14 @@
         "summary": "Scale In",
         "operationId": "scale_in_scale_in_post",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/GenRMScaleRequest"
+                "$ref": "#/components/schemas/GenRMScaleInRequest"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -155,6 +217,68 @@
               "application/json": {
                 "schema": {
                   "title": "Response Scale In Scale In Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List Scale In Requests",
+        "operationId": "list_scale_in_requests_scale_in_get",
+        "parameters": [
+          {
+            "name": "model_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Model Name"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Scale In Requests Scale In Get"
                 }
               }
             }
@@ -286,6 +410,99 @@
         }
       }
     },
+    "/scale_out/{request_id}/cancel": {
+      "post": {
+        "summary": "Cancel Scale Out",
+        "operationId": "cancel_scale_out_scale_out__request_id__cancel_post",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Request Id"
+            }
+          },
+          {
+            "name": "model_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Model Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/scale_out_cancel": {
+      "post": {
+        "summary": "Cancel All Scale Out Requests",
+        "operationId": "cancel_all_scale_out_requests_scale_out_cancel_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelAllScaleOutRequestsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelAllScaleOutRequestsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/health": {
       "get": {
         "summary": "Health",
@@ -331,6 +548,159 @@
   },
   "components": {
     "schemas": {
+      "CancelAllScaleOutRequestsRequest": {
+        "properties": {
+          "model_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Name",
+            "description": "Filter: only cancel requests for this model"
+          },
+          "status_filter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Filter",
+            "description": "Filter: only cancel requests with this status"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "description": "If true, preview what would be cancelled without actually cancelling",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "CancelAllScaleOutRequestsRequest",
+        "description": "Request model for cancel all scale-out requests."
+      },
+      "CancelAllScaleOutRequestsResponse": {
+        "properties": {
+          "succeeded": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Succeeded",
+            "description": "List of cancelled request IDs"
+          },
+          "skipped": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Skipped",
+            "description": "List of requests that couldn't be cancelled, with reasons"
+          },
+          "total_count": {
+            "type": "integer",
+            "title": "Total Count",
+            "description": "Total requests matching filters"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "description": "Whether this was a dry-run"
+          },
+          "filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Filters",
+            "description": "Filters that were applied"
+          }
+        },
+        "type": "object",
+        "required": ["succeeded", "skipped", "total_count", "dry_run", "filters"],
+        "title": "CancelAllScaleOutRequestsResponse",
+        "description": "Response model for cancel all scale-out requests."
+      },
+      "CancelResponse": {
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "title": "Request Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": ["request_id", "status", "message"],
+        "title": "CancelResponse",
+        "description": "Response model for cancel operation."
+      },
+      "GenRMScaleInRequest": {
+        "properties": {
+          "model_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Name"
+          },
+          "num_replicas": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Num Replicas",
+            "default": 0
+          },
+          "engine_urls": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Engine Urls",
+            "description": "Engine URLs to remove (e.g., ['http://localhost:30000', 'http://localhost:30001'])"
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "description": "Force removal without waiting for drain",
+            "default": false
+          },
+          "timeout_secs": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "title": "Timeout Secs",
+            "default": 300
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "description": "Preview which engines would be removed without removing them",
+            "default": false
+          },
+          "wait": {
+            "type": "boolean",
+            "title": "Wait",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "GenRMScaleInRequest",
+        "description": "Scale in by target count or by elastic engine URL."
+      },
       "GenRMScaleRequest": {
         "properties": {
           "model_name": {

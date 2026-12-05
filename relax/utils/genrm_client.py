@@ -32,7 +32,11 @@ _genrm_client: Optional["GenRMClient"] = None
 
 
 class GenRMUnavailable(RuntimeError):
-    """The model has no replica currently admitting requests."""
+    """The model is temporarily unable to complete a request."""
+
+
+class GenRMInterrupted(GenRMUnavailable):
+    """Forced replica retirement interrupted an admitted request."""
 
 
 @dataclass
@@ -42,6 +46,7 @@ class GenRMLease:
     request_id: str
     dispatched: bool = False
     terminal: bool = False
+    interrupted: bool = False
 
     @property
     def url(self) -> str:
@@ -70,17 +75,26 @@ async def genrm_request_lease(manager: Any) -> AsyncIterator[GenRMLease]:
     async def release() -> None:
         if await admission is not None:
             uncertain = lease is not None and lease.dispatched and not lease.terminal
-            await manager.finish_genrm_request.remote(request_id, uncertain)
+            interrupted = await manager.finish_genrm_request.remote(request_id, uncertain)
+            if lease is not None:
+                lease.interrupted = bool(interrupted)
 
     try:
-        endpoint = await asyncio.shield(admission)
-        if endpoint is None:
-            raise GenRMUnavailable("GenRM has no ready replica")
-        lease = GenRMLease(*endpoint, request_id)
-        yield lease
-    finally:
-        # Even cancellation before the actor's response must undo a late admission.
-        await asyncio.shield(release())
+        try:
+            endpoint = await asyncio.shield(admission)
+            if endpoint is None:
+                raise GenRMUnavailable("GenRM has no ready replica")
+            lease = GenRMLease(*endpoint, request_id)
+            yield lease
+        finally:
+            # Even cancellation before the actor's response must undo a late admission.
+            await asyncio.shield(release())
+    except httpx.HTTPError as error:
+        if lease is not None and lease.interrupted and not lease.terminal:
+            raise GenRMInterrupted("GenRM replica was forcibly removed") from error
+        raise
+    if lease.interrupted and not lease.terminal:
+        raise GenRMInterrupted("GenRM replica was forcibly removed")
 
 
 class GenRMClient:

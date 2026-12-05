@@ -27,8 +27,16 @@ from ray import serve
 from ray.serve.schema import LoggingConfig
 
 from relax.components.base import Base
+from relax.components.scale_api import (
+    CancelAllScaleOutRequestsRequest,
+    CancelAllScaleOutRequestsResponse,
+    CancelResponse,
+    ScaleInAPIRequest,
+)
 from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.distributed.ray.placement_group import create_genrm_managers
+from relax.distributed.ray.rollout_scale_types import ScaleInStatus, ScaleOutStatus
+from relax.utils.autoscaler.scaling_decision import is_scale_request_terminal
 from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.env import Envs
 from relax.utils.genrm_client import GenRMUnavailable, genrm_request_lease
@@ -118,6 +126,20 @@ class GenRMScaleRequest(BaseModel):
         ):
             raise ValueError("num_replicas and target_replicas must agree")
         return data
+
+
+class GenRMScaleInRequest(GenRMScaleRequest, ScaleInAPIRequest):
+    """Scale in by target count or by elastic engine URL."""
+
+    num_replicas: int = Field(
+        default=0, ge=0, strict=True, validation_alias=AliasChoices("num_replicas", "target_replicas")
+    )
+
+    @model_validator(mode="after")
+    def require_target(self) -> "GenRMScaleInRequest":
+        if not self.num_replicas and not self.engine_urls:
+            raise ValueError("Specify a positive num_replicas or engine_urls")
+        return self
 
 
 class _EngineCacheState:
@@ -410,9 +432,15 @@ class GenRM(Base):
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return key, self.genrm_managers[key]
 
+    def _scale_managers(self, model_name: str | None) -> dict[str, Any]:
+        if model_name is None:
+            return self.genrm_managers
+        key, manager = self._scale_manager(model_name)
+        return {key: manager}
+
     @app.get("/engines")
     async def engines(self, model_name: str | None = None) -> dict:
-        managers = {model_name: self._scale_manager(model_name)[1]} if model_name is not None else self.genrm_managers
+        managers = self._scale_managers(model_name)
         refs = [manager.describe_genrm.remote() for manager in managers.values()]
         results = await asyncio.gather(*refs, return_exceptions=True)
         models = {}
@@ -427,7 +455,10 @@ class GenRM(Base):
 
     async def _scale(self, direction: str, request: GenRMScaleRequest) -> Any:
         key, manager = self._scale_manager(request.model_name)
-        result = await manager.request_scale.remote(direction, request.num_replicas, request.timeout_secs)
+        options = {}
+        if isinstance(request, GenRMScaleInRequest):
+            options = {"engine_urls": tuple(request.engine_urls), "force": request.force, "dry_run": request.dry_run}
+        result = await manager.request_scale.remote(direction, request.num_replicas, request.timeout_secs, **options)
         if result["status"] == "INVALID":
             raise HTTPException(status_code=400, detail=result["error_message"])
         if result["status"] == "CONFLICT":
@@ -435,11 +466,13 @@ class GenRM(Base):
         if request.wait and result["status"] != "NOOP":
             request_id = result["request_id"]
             deadline = time.monotonic() + request.timeout_secs
-            while result["status"] not in {"ACTIVE", "COMPLETED", "PARTIAL", "FAILED"}:
+            while not is_scale_request_terminal(f"scale_{direction}", result["status"]):
                 if time.monotonic() >= deadline:
                     raise HTTPException(status_code=504, detail={"request_id": request_id, "model_name": key})
                 await asyncio.sleep(0.25)
                 result = await manager.get_scale_status.remote(direction, request_id)
+                if result is None:
+                    raise HTTPException(status_code=404, detail=f"Unknown GenRM operation {request_id}")
         result["model_name"] = key
         if result["status"] == "FAILED":
             return JSONResponse(result, status_code=503)
@@ -450,16 +483,40 @@ class GenRM(Base):
         return await self._scale("out", request)
 
     @app.post("/scale_in")
-    async def scale_in(self, request: GenRMScaleRequest) -> Any:
+    async def scale_in(self, request: GenRMScaleInRequest) -> Any:
         return await self._scale("in", request)
 
+    @staticmethod
+    def _validate_scale_filter(direction: str, status: str | None) -> None:
+        statuses = ScaleOutStatus if direction == "out" else ScaleInStatus
+        if status is not None and status not in {state.value for state in statuses}:
+            raise HTTPException(status_code=400, detail=f"Invalid scale-{direction} status: {status!r}")
+
+    async def _list_scale_requests(self, direction: str, model_name: str | None, status: str | None) -> dict:
+        self._validate_scale_filter(direction, status)
+        managers = self._scale_managers(model_name)
+        replies = await asyncio.gather(
+            *(manager.list_genrm_scale_requests.remote(direction, status) for manager in managers.values())
+        )
+        operations = [{**row, "model_name": key} for key, rows in zip(managers, replies, strict=True) for row in rows]
+        operations.sort(key=lambda row: row["created_at"], reverse=True)
+        return {
+            "requests": operations,
+            "total_count": len(operations),
+            "model_name": model_name,
+            "status_filter": status,
+        }
+
+    @app.get("/scale_out")
+    async def list_scale_out_requests(self, model_name: str | None = None, status: str | None = None) -> dict:
+        return await self._list_scale_requests("out", model_name, status)
+
+    @app.get("/scale_in")
+    async def list_scale_in_requests(self, model_name: str | None = None, status: str | None = None) -> dict:
+        return await self._list_scale_requests("in", model_name, status)
+
     async def _scale_status(self, direction: str, request_id: str, model_name: str | None) -> dict:
-        if model_name is None:
-            managers = self.genrm_managers
-        else:
-            key, manager = self._scale_manager(model_name)
-            managers = {key: manager}
-        for key, manager in managers.items():
+        for key, manager in self._scale_managers(model_name).items():
             result = await manager.get_scale_status.remote(direction, request_id)
             if result is not None:
                 return {**result, "model_name": key}
@@ -472,6 +529,38 @@ class GenRM(Base):
     @app.get("/scale_in/{request_id}")
     async def scale_in_status(self, request_id: str, model_name: str | None = None) -> dict:
         return await self._scale_status("in", request_id, model_name)
+
+    @app.post("/scale_out/{request_id}/cancel")
+    async def cancel_scale_out(self, request_id: str, model_name: str | None = None) -> CancelResponse:
+        for manager in self._scale_managers(model_name).values():
+            result = await manager.cancel_genrm_scale_out.remote(request_id)
+            if result is not None:
+                if "error" in result:
+                    raise HTTPException(status_code=400, detail=result["error"])
+                return CancelResponse(request_id=request_id, status=result["status"], message="Cancellation accepted")
+        raise HTTPException(status_code=404, detail=f"Unknown GenRM operation {request_id}")
+
+    @app.post("/scale_out_cancel")
+    async def cancel_all_scale_out_requests(
+        self, request: CancelAllScaleOutRequestsRequest
+    ) -> CancelAllScaleOutRequestsResponse:
+        self._validate_scale_filter("out", request.status_filter)
+        managers = self._scale_managers(request.model_name)
+        replies = await asyncio.gather(
+            *(
+                manager.cancel_genrm_scale_out_requests.remote(request.status_filter, request.dry_run)
+                for manager in managers.values()
+            )
+        )
+        succeeded = [request_id for result in replies for request_id in result["succeeded"]]
+        skipped = [row for result in replies for row in result["skipped"]]
+        return CancelAllScaleOutRequestsResponse(
+            succeeded=succeeded,
+            skipped=skipped,
+            total_count=len(succeeded) + len(skipped),
+            dry_run=request.dry_run,
+            filters={"model_name": request.model_name, "status_filter": request.status_filter},
+        )
 
     @app.get("/health")
     async def health(self) -> dict:

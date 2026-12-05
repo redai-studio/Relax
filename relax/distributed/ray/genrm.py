@@ -184,10 +184,18 @@ class _GenRMEnginePool(MultiEngineManager):
                 logger.debug("Timed out querying the GenRM eviction intent")
         return False
 
-    def retire_elastic(self, deadline: float, *, drain: bool, fence: bool) -> None:
-        if drain and not self._elastic_drained:
+    def retire_elastic(self, deadline: float, *, drain: bool, fence: bool, force: bool = False) -> None:
+        if (force or drain) and not self._elastic_drained:
             head = self.engines[0]
-            if head is not None:
+            if head is not None and force:
+                # Let SGLang report an abort/prefix when possible, then stop even
+                # if a stalled backend cannot acknowledge the pause.
+                timeout = min(2.0, remaining(deadline) / 2)
+                try:
+                    ray.get(head.pause_generation.remote(timeout=timeout), timeout=timeout)
+                except Exception:
+                    logger.warning("Could not pause GenRM before forced retirement", exc_info=True)
+            elif head is not None:
                 try:
                     ray.get(
                         head.drain_elastic.remote(fence=fence, timeout=remaining(deadline)),
@@ -237,7 +245,13 @@ class GenRMManager(_GenRMEnginePool):
             **with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})
         ).remote()
         self._elastic = (
-            GenRMElasticPool(len(self.engines), self._baseline_endpoints()) if genrm_elastic_enabled(args) else None
+            GenRMElasticPool(
+                len(self.engines),
+                self._baseline_endpoints(),
+                keep_partial=getattr(args, "scale_out_partial_success_policy", "rollback_all") == "keep_partial",
+            )
+            if genrm_elastic_enabled(args)
+            else None
         )
         self._maintenance_stop = Event()
         self._maintenance: Thread | None = None
@@ -260,9 +274,8 @@ class GenRMManager(_GenRMEnginePool):
         return self._elastic.admit(request_id) if self._elastic is not None else None
 
     @ray.method(concurrency_group="genrm_routing")
-    def finish_genrm_request(self, request_id: str, uncertain: bool = False) -> None:
-        if self._elastic is not None:
-            self._elastic.finish(request_id, uncertain=uncertain)
+    def finish_genrm_request(self, request_id: str, uncertain: bool = False) -> bool:
+        return self._elastic is not None and self._elastic.finish(request_id, uncertain=uncertain)
 
     @ray.method(concurrency_group="genrm_routing")
     def describe_genrm(self) -> dict:
@@ -285,10 +298,35 @@ class GenRMManager(_GenRMEnginePool):
         return self._elastic.status(direction, request_id) if self._elastic is not None else None
 
     @ray.method(concurrency_group="genrm_routing")
-    def request_scale(self, direction: str, target: int, timeout: float) -> dict:
+    def list_genrm_scale_requests(self, direction: str, status: str | None = None) -> list[dict]:
+        return self._elastic.list_requests(direction, status) if self._elastic is not None else []
+
+    @ray.method(concurrency_group="genrm_routing")
+    def cancel_genrm_scale_out(self, request_id: str) -> dict | None:
+        return self._elastic.cancel_scale_out(request_id) if self._elastic is not None else None
+
+    @ray.method(concurrency_group="genrm_routing")
+    def cancel_genrm_scale_out_requests(self, status: str | None, dry_run: bool) -> dict:
+        if self._elastic is None:
+            return {"succeeded": [], "skipped": []}
+        return self._elastic.cancel_scale_out_requests(status, dry_run)
+
+    @ray.method(concurrency_group="genrm_routing")
+    def request_scale(
+        self,
+        direction: str,
+        target: int,
+        timeout: float,
+        *,
+        engine_urls: tuple[str, ...] = (),
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict:
         if self._elastic is None or self.args.rollout_external:
             return {"status": "INVALID", "error_message": "Use --genrm-elastic with local GenRM engines"}
-        receipt, launch = self._elastic.reserve(direction, target, timeout)
+        receipt, launch = self._elastic.reserve(
+            direction, target, timeout, engine_urls=engine_urls, force=force, dry_run=dry_run
+        )
         if launch is not None:
             manager = ray.get_runtime_context().current_actor
             manager.execute_genrm_scale.remote(launch)
@@ -333,6 +371,8 @@ class GenRMManager(_GenRMEnginePool):
             deadline,
             self._elastic.stopping,
         )
+        if self._elastic.stopping():
+            raise RuntimeError("GenRM scale-out stopped")
         config = copy.copy(self.args)
         config.genrm_num_gpus = width
         config._genrm_colocate_with_rollout = False
