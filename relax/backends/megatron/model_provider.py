@@ -997,7 +997,7 @@ def get_bridge_distributed_model(
     if (
         ddp_config is not None
         and getattr(args, "loss_type", None) == "sft"
-        and getattr(args, "sft_chunked_logits", False)
+        and args.sft_chunked_logits
         and getattr(args, "recompute_loss_function", False)
         and (
             ddp_config.overlap_grad_reduce
