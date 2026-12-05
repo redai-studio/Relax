@@ -5634,7 +5634,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             if decode_count < 2 or any(group.worker_type == "regular" for group in model_cfg.engine_groups):
                 raise ValueError("Managed power-of-two startup requires at least two D engines and only PD groups")
             if any(
-                group.overrides.get("dp_size", getattr(args, "sglang_dp_size", 1)) != 1
+                group.overrides.get("dp_size", args.sglang_dp_size) != 1
                 for group in model_cfg.engine_groups
                 if group.worker_type != "placeholder"
             ):
