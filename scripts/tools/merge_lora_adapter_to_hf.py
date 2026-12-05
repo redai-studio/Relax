@@ -344,6 +344,15 @@ def main() -> None:
         for prefix, base_key in targets_by_key.items():
             per_shard.setdefault(weight_map[base_key], {})[prefix] = base_key
 
+        # Raw FP8 values require their saved scales. Check only tensors we
+        # merge: a mixed-precision base can still have ordinary BF16 targets.
+        for shard, targets in per_shard.items():
+            with safe_open(str(base_dir / shard), framework="pt") as source:
+                for key in targets.values():
+                    dtype = source.get_slice(key).get_dtype()
+                    if dtype not in {"BF16", "F16", "F32", "F64"}:
+                        raise ValueError(f"LoRA merge needs an unquantized base tensor for {key}, got {dtype}")
+
         if args.dry_run:
             for shard in shard_names:
                 print(f"[merge-lora]   {shard}: {len(per_shard.get(shard, {}))} tensor(s) to merge")
