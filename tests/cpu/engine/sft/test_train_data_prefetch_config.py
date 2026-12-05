@@ -25,6 +25,7 @@ def make_args(**overrides):
         per_rank_fetch=False,
         sft_async_prepack=False,
         sft_train_data_prefetch=False,
+        sft_wholepack=False,
         distributed_backend="nccl",
         qkv_format="thd",
         use_routing_replay=False,
@@ -113,6 +114,7 @@ def test_pipeline_i2i_fsdp_does_not_require_megatron_arguments():
         train_backend="fsdp",
         max_staleness=1,
         multimodal_keys=None,
+        sft_wholepack=False,
     )
     configure_sft_data_pipeline(args)
     assert not args.per_rank_fetch
