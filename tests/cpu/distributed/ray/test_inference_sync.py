@@ -268,7 +268,11 @@ def test_managed_health_check_never_enters_legacy_rollout_pause(monkeypatch, act
 @pytest.mark.parametrize("mode", ["sft", "dpo", "rm", "debug", "unbound"])
 def test_offline_and_no_peer_training_never_enter_rl_sync(monkeypatch, mode):
     args = SimpleNamespace(
-        loss_type=mode, debug_train_only=mode == "debug", debug_rollout_only=False, true_on_policy_mode=False
+        loss_type=mode,
+        train_backend="megatron",
+        debug_train_only=mode == "debug",
+        debug_rollout_only=False,
+        true_on_policy_mode=False,
     )
     methods = []
     group = SimpleNamespace(async_inference_call=lambda method, step: methods.append((method, step)) or [])

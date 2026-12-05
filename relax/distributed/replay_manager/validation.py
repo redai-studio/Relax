@@ -24,7 +24,7 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
     ):
         unsupported.append("requires the model visual width and R4 embeddings without DeepStack")
     asynchronous = args.fully_async or args.hybrid
-    if is_offline or getattr(args, "train_backend", None) != "megatron" or not (args.colocate or asynchronous):
+    if is_offline or args.train_backend != "megatron" or not (args.colocate or asynchronous):
         unsupported.append("requires online Megatron training")
     if asynchronous and (
         getattr(args, "pipeline_model_parallel_size", 1) != 1
@@ -35,8 +35,7 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
         if not args.use_dynamic_batch_size:
             unsupported.append("fully-async MM replay requires dynamic token batching")
         inline_forward = args.true_on_policy_mode or (
-            getattr(args, "rollout_batch_size", 0) * getattr(args, "n_samples_per_prompt", 1)
-            == getattr(args, "global_batch_size", -1)
+            args.rollout_batch_size * args.n_samples_per_prompt == getattr(args, "global_batch_size", -1)
         )
         if not inline_forward:
             unsupported.append("fully-async MM replay requires inline actor log-probabilities")

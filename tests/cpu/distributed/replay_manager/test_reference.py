@@ -169,6 +169,7 @@ def test_reference_training_rejects_unwired_consumers_before_startup(monkeypatch
         fully_async=mode == "fully_async",
         use_rollout_routing_replay=True,
         use_rollout_indexer_replay=False,
+        load_debug_rollout_data=None,
         qkv_format="thd",
     )
     if mode in {"colocate", "hybrid", "fully_async"}:
@@ -191,6 +192,7 @@ def test_reference_r3_rejects_unsupported_router_layout(monkeypatch, field, reas
         train_backend="megatron",
         fully_async=True,
         use_rollout_routing_replay=True,
+        load_debug_rollout_data=None,
         hybrid=False,
         qkv_format="thd",
         megatron_to_hf_mode="raw",
@@ -335,6 +337,8 @@ def native_write(published, monkeypatch):
         use_opd=False,
         debug_train_only=False,
         save_debug_rollout_data=None,
+        train_backend="megatron",
+        advantage_estimator="grpo",
         custom_generate_function_path=None,
     )
     return args, sample, manager.register_producer({"moe"})

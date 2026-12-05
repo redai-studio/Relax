@@ -49,6 +49,6 @@ def config_contract(args) -> tuple[int, int]:
     if args.global_batch_size <= 0:
         raise ValueError("wholepack requires positive GBS")
     sampler_padding(args.n_samples_per_prompt, EXPERT_PARALLEL_SIZE // tp, capacity, pad_size, tp)
-    if getattr(args, "rollout_batch_size", args.global_batch_size) != args.global_batch_size:
+    if args.rollout_batch_size != args.global_batch_size:
         raise ValueError("wholepack requires one optimizer step per rollout")
     return capacity, pad_size

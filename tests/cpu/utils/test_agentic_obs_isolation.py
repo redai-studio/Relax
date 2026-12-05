@@ -684,7 +684,14 @@ def test_custom_converter_identity_failure_keeps_business_rows(ids, monkeypatch)
     monkeypatch.setattr(utils, "load_function", lambda path: lambda args, samples: converted)
     samples = [NS(sample_export_id=7, agentic_group_id="a"), NS(sample_export_id=8, agentic_group_id="b")]
     result = utils.convert_samples_to_train_data(
-        Namespace(custom_convert_samples_to_train_data_path="custom", dump_agentic_obs="observations"), samples
+        Namespace(
+            custom_convert_samples_to_train_data_path="custom",
+            dump_agentic_obs="observations",
+            advantage_estimator="grpo",
+            debug_train_only=False,
+            train_backend="megatron",
+        ),
+        samples,
     )
     assert result is converted and result["total_lengths"] == [2, 3] and result["sample_indices"] == [5, 6]
     assert result["sample_export_ids"] == ([8, 7] if ids == [8, 7] else [-1, -1])

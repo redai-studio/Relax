@@ -374,6 +374,7 @@ def native_generate(monkeypatch):
         ci_test=False,
         use_opd=True,
         opd_type="sglang",
+        advantage_estimator="grpo",
         sglang_router_ip="unused",
         sglang_router_port=1,
         use_rollout_routing_replay=False,

@@ -85,6 +85,12 @@ def _main_args(**overrides):
         use_health_check=False,
         fault_events_port=0,
         rollout_external=False,
+        train_backend="megatron",
+        advantage_estimator="grpo",
+        debug_train_only=False,
+        load_debug_rollout_data=None,
+        n_samples_per_prompt=1,
+        rollout_batch_size=None,
         fully_async=False,
         hybrid=False,
         qkv_format="thd",
@@ -703,7 +709,7 @@ def test_controller_partial_startup_cleans_teacher_and_routers(monkeypatch, mode
     exec(compile(module, "controller.py", "exec"), ns)
     partial_controller = ns["Controller"].__new__(ns["Controller"])
     with pytest.raises(ValueError, match="startup failed"):
-        partial_controller.__init__(SimpleNamespace())
+        partial_controller.__init__(SimpleNamespace(debug_train_only=False))
     teacher = object()
     partial_controller._teacher_manager = teacher
     partial_controller._shutdown_agentic_rollout_services = Mock()

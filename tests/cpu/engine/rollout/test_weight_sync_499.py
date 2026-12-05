@@ -34,6 +34,7 @@ async def test_routing_replay_abort_does_not_cache_logprob_placeholder(monkeypat
         lora_adapter_mode=False,
         sglang_router_policy="round_robin",
         sglang_speculative_algorithm="NEXTN",
+        advantage_estimator="grpo",
         custom_generate_function_path=None,
         num_layers=46,
         moe_router_topk=8,
@@ -102,6 +103,7 @@ async def test_reference_abort_preserves_prefix_and_releases_response(monkeypatc
         sglang_router_policy="round_robin",
         custom_generate_function_path=None,
         num_layers=1,
+        advantage_estimator="grpo",
         moe_router_topk=1,
     )
     state = SimpleNamespace(

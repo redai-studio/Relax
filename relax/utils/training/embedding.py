@@ -12,7 +12,7 @@ import torch
 
 def validate_embedding_args(args: Namespace) -> None:
     """Validate the shared SFT embedding path before job creation."""
-    if args.loss_type != "sft" or getattr(args, "train_backend", "megatron") != "megatron":
+    if args.loss_type != "sft" or args.train_backend != "megatron":
         raise ValueError("embedding requires --loss-type sft --train-backend megatron")
     if args.megatron_to_hf_mode != "bridge":
         raise ValueError("embedding requires --megatron-to-hf-mode bridge")
@@ -26,7 +26,7 @@ def validate_embedding_args(args: Namespace) -> None:
         raise ValueError("embedding global_batch_size counts positive query/positive pairs")
     if global_pairs == 1 and not args.custom_loss_function_path:
         raise ValueError("embedding InfoNCE requires at least two pairs per global batch")
-    if int(getattr(args, "n_samples_per_prompt", 1)) != 1:
+    if int(args.n_samples_per_prompt) != 1:
         raise ValueError("embedding requires n_samples_per_prompt=1: each TQ row is already a complete pair")
     if not args.use_dynamic_batch_size or int(getattr(args, "max_tokens_per_gpu", 0) or 0) <= 0:
         raise ValueError("embedding requires dynamic batching with a positive --max-tokens-per-gpu")

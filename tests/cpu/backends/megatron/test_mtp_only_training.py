@@ -83,6 +83,7 @@ def test_mtp_only_freeze_exposes_only_mtp_parameters(arguments_module, monkeypat
     _install_megatron_mtp_backend(monkeypatch, supports_repeated_layer=True)
     model = _MtpOnlyModel()
     args = Namespace(
+        train_backend="megatron",
         use_rollout_indexer_replay=False,
         mtp_only_training=True,
         megatron_to_hf_mode="raw",

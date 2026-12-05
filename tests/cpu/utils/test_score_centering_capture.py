@@ -34,6 +34,8 @@ def _args(**overrides):
         lora_adapter_mode=False,
         custom_convert_samples_to_train_data_path=None,
         rollout_external=False,
+        debug_train_only=False,
+        train_backend="megatron",
         sglang_config=None,
         prefill_num_servers=None,
     )

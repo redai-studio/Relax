@@ -18,6 +18,7 @@ def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
         sglang_router_port=80,
         use_rollout_routing_replay=False,
         sglang_router_policy="cache_aware",
+        advantage_estimator="grpo",
         prefill_num_servers=None,
     )
     attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
@@ -172,6 +173,7 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
             agentic_session_lifecycle=False,
             apply_chat_template_kwargs={},
             use_audio_in_video=False,
+            advantage_estimator="grpo",
         )
         backend = runtime.SGLangBackendAdapter(args)
         task = asyncio.create_task(
