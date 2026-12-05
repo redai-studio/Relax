@@ -185,6 +185,29 @@ def test_genrm_child_waits_for_ownership_after_isolating_session(monkeypatch, sg
 
 
 @pytest.mark.parametrize(
+    ("nnodes", "configured_ip", "expected_ip"),
+    [(2, "", "198.51.100.2"), (2, "203.0.113.3", "203.0.113.3"), (1, "", "")],
+)
+def test_multinode_server_uses_local_network_address(
+    monkeypatch, sglang_engine_module, nnodes, configured_ip, expected_ip
+):
+    monkeypatch.setenv("HOST_IP", "192.0.2.10")
+    monkeypatch.setenv("SGLANG_HOST_IP", configured_ip)
+    module = sglang_engine_module
+    monkeypatch.setattr(module, "get_host_info", lambda: ("worker", "198.51.100.2"))
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
+    http_server = ModuleType("sglang.srt.entrypoints.http_server")
+    host_ips = []
+    http_server.launch_server = lambda *args, **kwargs: host_ips.append(os.environ["SGLANG_HOST_IP"])
+    monkeypatch.setitem(sys.modules, http_server.__name__, http_server)
+
+    module._launch_server_with_patches(SimpleNamespace(nnodes=nnodes), os.getppid())
+
+    assert host_ips == [expected_ip]
+
+
+@pytest.mark.parametrize(
     ("routing_replay", "parent_alive", "references", "reference_publication", "disaggregation_mode"),
     [
         (False, True, False, False, "null"),
