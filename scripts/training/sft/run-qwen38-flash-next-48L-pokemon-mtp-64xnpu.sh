@@ -222,6 +222,12 @@ PROMPT_DATA="${PROMPT_DATA:-${DEFAULT_PROMPT_DATA}}"
 INPUT_KEY="${INPUT_KEY:-conversations}"
 SAVE_DIR="${SAVE_DIR:-${EXP_DIR}/qwen38-flash-next-48L-sft}"
 
+# Save and load modes must match: a weights-only checkpoint has no optimizer
+# state, so resuming it requires --no-load-optim. Keep both opt-in and default
+# to the reference's weights-only behavior.
+SAVE_OPTIM="${SAVE_OPTIM:-0}"
+LOAD_OPTIM="${LOAD_OPTIM:-${SAVE_OPTIM}}"
+
 CKPT_ARGS=(
    --hf-checkpoint ${MODEL_DIR}/${CKPT_NAME}
    --ref-load ${MODEL_DIR}/${CKPT_NAME}
@@ -235,14 +241,19 @@ CKPT_ARGS=(
    --num-rollout ${NUM_ROLLOUT:-1000}
    # Model weights only: the full checkpoint (with the Adam moments) is huge for
    # this model, and the shared volume ${EXP_DIR} sits on runs at 100% -- the run
-   # saves the weights and exports them to HF instead. Drop this flag to get a
-   # resumable checkpoint back.
-   --no-save-optim
+   # saves the weights and exports them to HF instead. Set SAVE_OPTIM=1 to get a
+   # fully resumable checkpoint back.
 )
+if [ "${SAVE_OPTIM}" != "1" ]; then
+   CKPT_ARGS+=(--no-save-optim)
+fi
 # The reference resumes from a previous run unconditionally; keep that
 # capability opt-in so a fresh 64-die run does not fail on a missing directory.
 if [ -n "${LOAD_FROM:-}" ]; then
    CKPT_ARGS+=(--load "${LOAD_FROM}")
+   if [ "${LOAD_OPTIM}" != "1" ]; then
+      CKPT_ARGS+=(--no-load-optim)
+   fi
 fi
 # The HF export rewrites the whole 336 GB checkpoint, ~102 GB of which is the
 # hashed n-gram table, so the baseline run skips it. SAVE_HF=1 turns it back on
@@ -644,7 +655,8 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} \
    --runtime-env-json="${RUNTIME_ENV_JSON:-"{}"}" \
    -- python3 -m relax.entrypoints.train \
    --train-env-vars "${TRAIN_ENV_JSON}" \
-   --resource "{\"sft\": [1, 0], \"actor\": [${NODE_COUNT}, ${ACTOR_DIES}]}" \
+   --resource "{\"sft\": [1, 0], \"actor\": [1, ${ACTOR_DIES}]}" \
+   --num-gpus-per-node "${NPU_COUNT}" \
    --sft-max-in-flight-steps ${SFT_MAX_IN_FLIGHT_STEPS:-6} \
    --num-data-storage-units "${ACTOR_DIES}" \
    "${MODEL_ARGS[@]}" \
