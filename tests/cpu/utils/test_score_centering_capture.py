@@ -450,14 +450,14 @@ def test_score_centering_capture_reports_specific_backend_probability_gaps(args,
         configure_score_centering_request(args, {"sampling_params": sampling})
 
 
-def test_score_centering_capture_rejects_actual_multimodal_sample():
+def test_score_centering_requires_matching_raw_images_and_training_features():
     sample = _sample()
     sample.multimodal_inputs = {"images": [object()]}
-    with pytest.raises(ValueError, match="text-only"):
+    with pytest.raises(ValueError, match="pixel_values"):
         validate_score_centering_sample(sample, 2, vocab_size=8)
     sample.multimodal_inputs = {"images": []}
     sample.multimodal_train_inputs = {"pixel_values": np.zeros((1, 3, 2, 2))}
-    with pytest.raises(ValueError, match="text-only"):
+    with pytest.raises(ValueError, match="matching rollout images"):
         validate_score_centering_sample(sample, 2, vocab_size=8)
 
 

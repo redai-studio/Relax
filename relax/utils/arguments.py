@@ -19,6 +19,7 @@ from relax.backends.sglang.arguments import validate_args as sglang_validate_arg
 from relax.engine.sft.data_pipeline_config import configure_sft_data_pipeline
 from relax.engine.sft.runtime import is_dpo_mode, is_offline_mode, is_sft_mode
 from relax.utils import device as device_utils
+from relax.utils.data.image_capture import validate_image_capture_args
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.model_source import is_model_source_alias, is_model_uri
@@ -3903,8 +3904,7 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         return
     if args.loss_type != "policy_loss":
         raise ValueError("score_centering requires --loss-type policy_loss.")
-    if getattr(args, "multimodal_keys", None):
-        raise ValueError("score_centering currently accepts text-only training inputs.")
+    validate_image_capture_args(args)
     if args.train_backend == "fsdp":
         raise ValueError(
             "score_centering requires a text token policy-loss backend; the current FSDP backend trains diffusion."
