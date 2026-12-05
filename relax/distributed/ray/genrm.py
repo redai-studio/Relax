@@ -206,7 +206,8 @@ class _GenRMEnginePool(MultiEngineManager):
             if engine is None:
                 continue
             try:
-                ray.get(engine.shutdown_elastic.remote(), timeout=remaining(deadline))
+                timeout = remaining(deadline)
+                ray.get(engine.shutdown_elastic.remote(timeout=timeout), timeout=timeout)
             except ray.exceptions.RayActorError:
                 if not self._confirmed_gone(rank, deadline):
                     raise

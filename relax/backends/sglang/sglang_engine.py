@@ -2045,11 +2045,12 @@ class GenRMEngine(SGLangEngine):
             "pid_namespace": os.stat("/proc/self/ns/pid").st_ino,
         }
 
-    def shutdown_elastic(self) -> None:
+    def shutdown_elastic(self, *, timeout: float) -> None:
         import psutil
 
         from relax.utils.process_utils import process_is_live, server_session_exited
 
+        deadline = time.monotonic() + timeout
         process = getattr(self, "process", None)
         if process is None or getattr(self, "_elastic_exit_confirmed", False):
             return
@@ -2083,10 +2084,17 @@ class GenRMEngine(SGLangEngine):
                 current.kill()
             except psutil.NoSuchProcess:
                 pass
-        _, alive = psutil.wait_procs(processes, timeout=25)
-        if any(process_is_live(child) for child in alive) or not server_session_exited(process.pid):
-            raise RuntimeError("Cannot confirm the GenRM server session exited")
-        self._elastic_exit_confirmed = True
+        # CUDA process teardown can take longer than the control-plane poll
+        # interval. Keep ownership until exit is verified or the operation expires.
+        while (remaining := deadline - time.monotonic()) > 0:
+            process.join(timeout=0)
+            if not any(process_is_live(child) for child in processes):
+                if server_session_exited(process.pid, timeout=remaining):
+                    self._elastic_exit_confirmed = True
+                    return
+                break
+            time.sleep(min(0.2, remaining))
+        raise TimeoutError("Cannot confirm the GenRM server session exited before the scale deadline")
 
     def _isolate_policy_config(self) -> None:
         """Keep policy launch hooks and model settings out of an independently
