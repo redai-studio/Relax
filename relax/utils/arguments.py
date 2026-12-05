@@ -1696,6 +1696,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--streaming-tq-stall-timeout-s",
+                type=int,
+                default=7200,
+                help=(
+                    "Positive wall-clock timeout in seconds for consecutive empty TransferQueue polls. "
+                    "Applies to streaming training and log-prob consumers; does not change batch or window sizes."
+                ),
+            )
+            parser.add_argument(
                 "--log-probs-max-tokens-per-gpu",
                 type=int,
                 default=None,
@@ -1783,6 +1792,21 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--agentic-runtime-groups",
+                type=int,
+                default=None,
+                help=(
+                    "Opt-in steady Runtime group target for fully asynchronous agentic rollout. "
+                    "Prepare and completed groups do not count toward this target."
+                ),
+            )
+            parser.add_argument(
+                "--agentic-prepare-groups",
+                type=int,
+                default=16,
+                help="Maximum Prepare groups with --agentic-runtime-groups (default: 16).",
+            )
+            parser.add_argument(
                 "--agentic-eval-concurrency",
                 type=int,
                 default=None,
@@ -1793,6 +1817,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 action="store_true",
                 default=False,
                 help="Prelaunch agent processes for the next rollout step.",
+            )
+            parser.add_argument(
+                "--agentic-native-replay-dir",
+                type=str,
+                default=None,
+                help=(
+                    "Opt-in shared directory for exact native Agentic generation request/response streams. "
+                    "Uses bounded asynchronous recording with prefix deltas; incomplete streams are marked explicitly."
+                ),
             )
             parser.add_argument(
                 "--agentic-session-lifecycle",
@@ -3411,10 +3444,10 @@ def _normalize_mtp_detach_paths(args) -> None:
     args.mtp_detach_paths = tuple(path for path in _MTP_DETACH_PATHS if path in requested_paths)
 
 
-def _supports_mtp_repeated_layer(args=None) -> bool:
+def _supports_mtp_repeated_layer(args) -> bool:
     """Return whether the active training backend supports shared-weight
     repeated MTP layers."""
-    if getattr(args, "train_backend", "megatron") != "megatron":
+    if args.train_backend != "megatron":
         return False
     try:
         from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionBlock
@@ -3480,7 +3513,7 @@ def _validate_sft_epoch_eval_args(args) -> None:
         return
     from relax.engine.sft.runtime import is_i2i_sft
 
-    if not is_sft_mode(args) or is_i2i_sft(args) or getattr(args, "train_backend", "megatron") != "megatron":
+    if not is_sft_mode(args) or is_i2i_sft(args) or args.train_backend != "megatron":
         raise ValueError("Epoch intervals require native Megatron SFT.")
     if getattr(args, "custom_dataset_class_path", None):
         raise ValueError("Epoch intervals require the native dataset.")
@@ -3488,13 +3521,13 @@ def _validate_sft_epoch_eval_args(args) -> None:
         raise ValueError("Epoch intervals cannot be combined with --rotate-ckpt.")
     if epoch_interval and getattr(args, "save_retain_interval", None):
         raise ValueError("Epoch intervals cannot be combined with --save-retain-interval.")
-    if epoch_interval and getattr(args, "global_batch_size", None) != getattr(args, "rollout_batch_size", None):
+    if epoch_interval and getattr(args, "global_batch_size", None) != args.rollout_batch_size:
         raise ValueError("Epoch intervals require rollout_batch_size == global_batch_size for SFT.")
     if (
         args.sft_predict_interval
-        or getattr(args, "debug_train_only", False)
+        or args.debug_train_only
         or args.debug_rollout_only
-        or getattr(args, "load_debug_rollout_data", None) is not None
+        or args.load_debug_rollout_data is not None
     ):
         raise ValueError("Epoch intervals require offline training without prediction/debug data.")
 
@@ -3652,6 +3685,17 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError(f"--agent-env entry must include a non-empty key, got {item!r}.")
         if key.startswith("RELAX_"):
             raise ValueError(f"--agent-env does not allow reserved key {key!r}.")
+    runtime_groups = getattr(args, "agentic_runtime_groups", None)
+    if runtime_groups is not None:
+        prepare_groups = getattr(args, "agentic_prepare_groups", 16)
+        if runtime_groups <= 0 or prepare_groups <= 0:
+            raise ValueError("--agentic-runtime-groups and --agentic-prepare-groups must be > 0.")
+        if not args.fully_async or args.use_dynamic_global_batch_size:
+            raise ValueError("--agentic-runtime-groups requires fully async rollout with fixed global batch size.")
+        if args.agentic_concurrency is None:
+            args.agentic_concurrency = runtime_groups + prepare_groups
+        if runtime_groups + prepare_groups > args.agentic_concurrency:
+            raise ValueError("Runtime target plus Prepare allowance must fit --agentic-concurrency.")
     if args.agentic_concurrency is not None and args.agentic_concurrency <= 0:
         raise ValueError("--agentic-concurrency must be > 0.")
     if args.agentic_eval_concurrency is not None and args.agentic_eval_concurrency <= 0:
@@ -3717,7 +3761,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
             )
         return
 
-    if getattr(args, "n_samples_per_prompt", 1) <= 1:
+    if args.n_samples_per_prompt <= 1:
         raise ValueError("reinforce_plus_plus_baseline requires --n-samples-per-prompt > 1.")
     if args.custom_reward_post_process_path is not None:
         raise ValueError(
@@ -3861,11 +3905,11 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         raise ValueError("score_centering requires --loss-type policy_loss.")
     if set(getattr(args, "multimodal_keys", None) or {}) - {"image"}:
         raise ValueError("score_centering supports text and image prompts only.")
-    if getattr(args, "train_backend", None) == "fsdp":
+    if args.train_backend == "fsdp":
         raise ValueError(
             "score_centering requires a text token policy-loss backend; the current FSDP backend trains diffusion."
         )
-    if getattr(args, "use_opd", False) or getattr(args, "opd_fkl_entropy_gate", False):
+    if args.use_opd or args.opd_fkl_entropy_gate:
         raise ValueError(
             "score_centering and OPD cannot be enabled together: centering the advantage-injected distillation "
             "signal can cancel its update. This release also excludes standalone OPD loss and EOPD."
@@ -4652,7 +4696,7 @@ def relax_validate_args(args):
         # Image SFT uses its own batching; other offline layouts stay dynamic.
         static_bshd_sft = (
             is_sft_mode(args)
-            and getattr(args, "train_backend", "megatron") == "megatron"
+            and args.train_backend == "megatron"
             and args.qkv_format == "bshd"
             and args.micro_batch_size == 1
             and args.max_tokens_per_gpu is not None
@@ -4660,7 +4704,7 @@ def relax_validate_args(args):
             and args.sft_oversize_strategy == "skip"
         )
         # fsdp_turbo micro-batches internally using --max-tokens-per-gpu; Megatron's dynamic-batch flag does not apply.
-        if getattr(args, "train_backend", "megatron") == "fsdp_turbo":
+        if args.train_backend == "fsdp_turbo":
             if args.max_tokens_per_gpu is None:
                 raise ValueError(
                     "--loss-type sft on fsdp_turbo requires --max-tokens-per-gpu "

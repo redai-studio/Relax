@@ -6,7 +6,7 @@ import asyncio
 import json
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterable, Optional
 import torch
 
 from relax.engine.sft.dataset.chat_template import (
+    qwen4_chat_messages,
     render_text_chat_batch,
     render_to_text,
     render_with_loss_mask,
@@ -41,6 +42,7 @@ from relax.utils.data.kimi_k3 import (
     is_kimi_k3_tokenizer,
     make_kimi_k3_sft_request,
 )
+from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -1186,10 +1188,22 @@ class SFTStreamingDataset:
             return None
         rendered_text = None
         processor_kwargs = None
-        image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
         if has_multimodal_content(sample):
             if sft_processor_text is not None:
                 rendered_text = sft_processor_text
+            elif self.training_mode != "cpt" and (encoder_cls := qwen4_chat_encoder(self.tokenizer)) is not None:
+                if any(m.role == "tool" and m.tool_call_id is not None for m in sample.messages):
+                    # Native encoding reorders correlated tool results into call order.
+                    messages = encoder_cls(self.tokenizer).normalize_messages(qwen4_chat_messages(sample))
+                    media = collect_message_multimodal_data(messages)
+                    sample = replace(sample, images=media["image"], videos=media["video"], audios=media["audio"])
+                # The reference processor expands media pads in token space.
+                # Re-tokenizing rendered text promotes literal control strings.
+                processor_kwargs = {
+                    "input_ids": short_ids.tolist(),
+                    "return_mm_token_type_ids": False,
+                    "return_tensors": "pt",
+                }
             elif is_kimi_k3_tokenizer(self.tokenizer):
                 # Image dimensions are only known inside the processor worker.
                 # K3 must encode its original segments after those prompts are
@@ -1218,6 +1232,7 @@ class SFTStreamingDataset:
                         "return_tensors": "pt",
                         "add_special_tokens": False,
                     }
+        image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
         return _RenderedSample(
             idx=idx,
             sample=sample,

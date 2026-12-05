@@ -285,6 +285,7 @@ def test_log_rollout_data_creates_collective_stats_on_training_device(monkeypatc
         ci_test=False,
         log_multi_turn=False,
         log_correct_samples=False,
+        opd_fkl_entropy_gate=False,
     )
     rollout_data = {
         "total_lengths": [4, 6],
@@ -414,6 +415,7 @@ def test_sft_multimodal_metrics_include_text_samples(monkeypatch, cp_size, text_
         n_samples_per_prompt=1,
         ci_test=False,
         log_multi_turn=False,
+        opd_fkl_entropy_gate=False,
     )
     batch = {
         "total_lengths": [10, 100, 80],
@@ -537,7 +539,9 @@ def test_bshd_allgather_ingestion_and_batch_share_physical_cp_length(monkeypatch
     from relax.utils.data import stream_dataloader
 
     data = _load_data_module(monkeypatch)
-    args = Namespace(qkv_format="bshd", data_pad_size_multiplier=1, allgather_cp=True, use_opd=False)
+    args = Namespace(
+        train_backend="megatron", qkv_format="bshd", data_pad_size_multiplier=1, allgather_cp=True, use_opd=False
+    )
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
     monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 1, raising=False)

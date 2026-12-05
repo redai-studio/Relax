@@ -28,6 +28,7 @@ def _args(**overrides) -> Namespace:
         opd_teacher_key="data_source",
         opd_teacher_routes_map={"A": ["http://a/generate"], "B": ["http://b/generate"]},
         sglang_enable_deterministic_inference=False,
+        opd_fkl_entropy_gate=False,
     )
     vars(args).update(overrides)
     return args

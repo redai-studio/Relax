@@ -93,7 +93,11 @@ def test_rl_preserves_explicit_per_rank_fetch(per_rank):
 
 
 def test_pipeline_accepts_partial_non_sft_arguments():
-    args = SimpleNamespace(train_backend="megatron", per_rank_fetch=True, loss_type="grpo")
+    args = SimpleNamespace(
+        train_backend="megatron",
+        per_rank_fetch=True,
+        loss_type="grpo",
+    )
     configure_sft_data_pipeline(args)
     assert args.per_rank_fetch is True
     assert args.sft_train_data_prefetch is False
@@ -104,7 +108,11 @@ def test_pipeline_accepts_partial_non_sft_arguments():
 
 def test_pipeline_i2i_fsdp_does_not_require_megatron_arguments():
     args = SimpleNamespace(
-        loss_type="sft", generation_task="i2i", train_backend="fsdp", max_staleness=1, multimodal_keys=None
+        loss_type="sft",
+        generation_task="i2i",
+        train_backend="fsdp",
+        max_staleness=1,
+        multimodal_keys=None,
     )
     configure_sft_data_pipeline(args)
     assert not args.per_rank_fetch
@@ -208,6 +216,7 @@ def test_wholepack_recipe_keeps_raw_prefetch_and_valid_geometry(tp, capacity):
         sft_wholepack=True,
         tensor_model_parallel_size=tp,
         global_batch_size=1600,
+        rollout_batch_size=1600,
         n_samples_per_prompt=1,
         expert_model_parallel_size=8,
         expert_tensor_parallel_size=1,

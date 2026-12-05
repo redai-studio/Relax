@@ -162,6 +162,7 @@ def make_mock_args(**overrides):
         rollout_external=False,
         ci_test=False,
         train_backend="megatron",
+        load_debug_rollout_data=None,
         genrm_instances=None,
         genrm_model_path=None,
         offload_train=False,

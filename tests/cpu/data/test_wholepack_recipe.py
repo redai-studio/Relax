@@ -306,7 +306,9 @@ def test_optimization_contract_preserves_topology_with_wholepack_disabled(wholep
         use_precision_aware_optimizer=True,
         optimizer_cpu_offload=True,
         optimizer_offload_fraction=0.0,
+        rollout_batch_size=gbs,
         use_rollout_indexer_replay=False,
+        use_opd=False,
     )
     from relax.engine.sft.data_pipeline_config import configure_sft_data_pipeline
 

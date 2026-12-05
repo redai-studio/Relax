@@ -88,6 +88,14 @@ except Exception as _e:
     get_logger(__name__).warning("Failed to import relax.models.deepseekv41: %s", _e)
 
 
+try:
+    from relax.models.qwen4 import bridge as qwen4_bridge  # noqa: F401
+except ImportError as _e:
+    from relax.utils.logging_utils import get_logger
+
+    get_logger(__name__).debug("Qwen4 Megatron bridge unavailable: %s", _e)
+
+
 # Only advertise what actually got bound: exporting an unbound name here makes
 # `from relax.models import *` die with an unrelated AttributeError.
 __all__ = [_name for _name in _OMNI_NAMES if _name in globals()]

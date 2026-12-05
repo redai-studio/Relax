@@ -454,7 +454,7 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
 
     _wait_server_healthy(
         base_url=server_args.url(),
-        api_key=server_args.api_key,
+        api_key=getattr(server_args, "admin_api_key", None) or server_args.api_key,
         is_process_alive=lambda: p.is_alive(),
     )
 
@@ -622,6 +622,53 @@ class SGLangEngine(RayActor):
             num_gpus_per_engine=self.num_gpus_per_engine,
             engine_env=engine_env,
         )
+        extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
+        extra_cache_file = isinstance(extra_cache_config, str) and extra_cache_config.startswith("@")
+        if isinstance(extra_cache_config, str):
+            if extra_cache_config.startswith("@"):
+                filename = extra_cache_config[1:]
+                suffix = os.path.splitext(filename)[1].lower()
+                with open(filename, "rb" if suffix == ".toml" else "r") as config_file:
+                    if suffix == ".json":
+                        extra_cache_config = json.load(config_file)
+                    elif suffix in (".yaml", ".yml"):
+                        import yaml
+
+                        extra_cache_config = yaml.safe_load(config_file)
+                    elif suffix == ".toml":
+                        import tomllib
+
+                        extra_cache_config = tomllib.load(config_file)
+                    else:
+                        raise ValueError(f"Unsupported HiCache config format: {suffix}")
+                # Inspect the same file as native SGLang without narrowing its
+                # YAML/TOML value types (for example, unquoted date tags).
+            elif extra_cache_config.lstrip().startswith("{"):
+                extra_cache_config = json.loads(extra_cache_config)
+        self._weight_versioned_hicache = (
+            isinstance(extra_cache_config, dict) and extra_cache_config.get("relax_weight_versioned_cache") is True
+        )
+        if self._weight_versioned_hicache and (
+            server_args_dict.get("hicache_storage_backend") != "mooncake"
+            or self.worker_type != "prefill"
+            or not self.args.fully_async
+        ):
+            raise ValueError("Versioned Mooncake HiCache requires a fully-async prefill engine")
+        if self._weight_versioned_hicache and extra_cache_file:
+            normalized_cache_config = dict(extra_cache_config)
+            if "extra_backend_tag" in normalized_cache_config:
+                # Mooncake converts this field with str(), including YAML/TOML dates.
+                normalized_cache_config["extra_backend_tag"] = str(normalized_cache_config["extra_backend_tag"])
+            server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
+        self._admin_request_kwargs = {}
+        if self._weight_versioned_hicache:
+            from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
+
+            admin_key = load_hicache_admin_key()
+            if server_args_dict.get("admin_api_key") not in (None, admin_key):
+                raise ValueError("Versioned HiCache requires a shared admin API key")
+            server_args_dict["admin_api_key"] = admin_key
+            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
@@ -684,15 +731,21 @@ class SGLangEngine(RayActor):
                         "num_gpus_per_engine": effective_num_gpus,
                         "actor_id": ray.get_runtime_context().get_actor_id(),
                         "sync_nextn_draft": self._sync_nextn_draft,
+                        "weight_versioned_hicache": getattr(self, "_weight_versioned_hicache", False),
                     },
                 )
             )
 
     def _init_external(self, expect_server_args, external_engine_need_check_fields, timeout: float = 300):
-        logger.info(f"Use external SGLang engine (rank={self.rank}, expect_server_args={expect_server_args})")
+        logger.info(f"Use external SGLang engine (rank={self.rank})")
+
+        api_key = expect_server_args.get("admin_api_key") or expect_server_args.get("api_key")
+        request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
 
         def _get_actual_server_args():
-            response = requests.get(f"http://{self.server_host}:{self.server_port}/get_server_info", timeout=10)
+            response = requests.get(
+                f"http://{self.server_host}:{self.server_port}/get_server_info", timeout=10, **request_kwargs
+            )
             response.raise_for_status()
             return response.json()
 
@@ -700,13 +753,11 @@ class SGLangEngine(RayActor):
             for name in external_engine_need_check_fields:
                 expect_value = expect_server_args.get(name)
                 actual_value = actual_server_args.get(name)
-                assert actual_value == expect_value, (
-                    f"{name=} {expect_value=} {actual_value=} {expect_server_args=} {actual_server_args=}"
-                )
+                assert actual_value == expect_value, f"External SGLang engine argument differs: {name}"
 
         _wait_server_healthy(
             base_url=f"http://{self.server_host}:{self.server_port}",
-            api_key=None,
+            api_key=api_key,
             is_process_alive=lambda: True,
             timeout=timeout,
         )
@@ -731,11 +782,7 @@ class SGLangEngine(RayActor):
             if self._is_scaled_out:
                 server_args_dict = _materialize_scaled_out_s3_model(server_args_dict, self.args)
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
-            if (
-                getattr(self.args, "train_backend", None) == "fsdp_turbo"
-                and not self.args.debug_rollout_only
-                and self.is_policy_engine
-            ):
+            if self.args.train_backend == "fsdp_turbo" and not self.args.debug_rollout_only and self.is_policy_engine:
                 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override
 
                 config_path = resolve_s3_model_metadata_to_shm(server_args_dict["model_path"], self.args)
@@ -813,7 +860,9 @@ class SGLangEngine(RayActor):
         if self.node_rank != 0:
             return
         url = f"http://{self.server_host}:{self.server_port}/{endpoint}"
-        response = requests.post(url, json=payload or {}, timeout=timeout)
+        response = requests.post(
+            url, json=payload or {}, timeout=timeout, **getattr(self, "_admin_request_kwargs", {})
+        )
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -1127,6 +1176,7 @@ class SGLangEngine(RayActor):
                 f"http://{self.server_host}:{self.server_port}/abort_request",
                 json={"abort_all": True},
                 timeout=timeout,
+                **getattr(self, "_admin_request_kwargs", {}),
             )
         except Exception as e:  # noqa: BLE001 — best-effort, keep offloading
             logger.info(f"abort_requests failed (continuing to flush): {e}")
@@ -1143,6 +1193,7 @@ class SGLangEngine(RayActor):
                 response = requests.get(
                     f"http://{self.server_host}:{self.server_port}/flush_cache",
                     timeout=_SGLANG_HTTP_ATTEMPT_TIMEOUT_S,
+                    **getattr(self, "_admin_request_kwargs", {}),
                 )
                 if response.status_code == 200:
                     break
@@ -1846,14 +1897,20 @@ class SGLangEngine(RayActor):
 
     def pause_generation(self, timeout: float | None = None):
         response = requests.post(
-            f"http://{self.server_host}:{self.server_port}/pause_generation", json={}, timeout=timeout
+            f"http://{self.server_host}:{self.server_port}/pause_generation",
+            json={},
+            timeout=timeout,
+            **getattr(self, "_admin_request_kwargs", {}),
         )
         response.raise_for_status()
         return response
 
     def continue_generation(self, timeout: float | None = None):
         response = requests.post(
-            f"http://{self.server_host}:{self.server_port}/continue_generation", json={}, timeout=timeout
+            f"http://{self.server_host}:{self.server_port}/continue_generation",
+            json={},
+            timeout=timeout,
+            **getattr(self, "_admin_request_kwargs", {}),
         )
         response.raise_for_status()
         return response
