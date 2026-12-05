@@ -49,6 +49,8 @@ Enable `--genrm-elastic` in colocate, full-async, or hybrid-async training. The 
 
 `num_replicas` on `POST /genrm/scale_out` and `POST /genrm/scale_in` is the target total for the model, including the initial replicas. Use `model_name` to select an instance. Pass `wait: false` to get a request ID and poll the corresponding status endpoint. Duplicate requests return the existing operation or report `NOOP` after reaching the target. A conflicting operation returns HTTP 409. Scale-in stops routing new requests to the selected extra replicas, drains their in-flight work, and releases their GPU resources after confirming engine exit. The initial replicas set the capacity floor.
 
+With elasticity enabled, `POST /genrm/generate` returns HTTP 503 when no replica can admit a request or when a generation is interrupted during a phase change. Clients can retry after the delay in `Retry-After`.
+
 Set independent GenRM policies in the YAML passed to `--autoscaler-config`. The top-level `enabled` setting controls the Rollout policy in this example.
 
 ```yaml

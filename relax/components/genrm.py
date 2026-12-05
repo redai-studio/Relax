@@ -267,7 +267,7 @@ class GenRM(Base):
         """
         return None
 
-    @app.post("/generate", response_model_exclude_none=True)
+    @app.post("/generate", response_model_exclude_none=True, responses={503: {"description": "GenRM is temporarily unavailable. Retry the request."}})
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         """Generate response for given chat messages.
 
@@ -304,6 +304,8 @@ class GenRM(Base):
             text = await self._call_engine(request.route_key, messages, request.sampling_params)
             return GenerateResponse(response=text.strip())
 
+        except HTTPException:
+            raise
         except Exception as e:
             self._logger.error(f"GenRM generation failed (route_key={request.route_key}): {e}")
             raise
@@ -422,10 +424,15 @@ class GenRM(Base):
                             )
                             resp.raise_for_status()
                         except httpx.HTTPStatusError as error:
-                            lease.observe_error(error)
-                            raise
-                        output = resp.json()
-                        lease.observe_response(output)
+                            if not lease.observe_error(error):
+                                raise
+                        else:
+                            output = resp.json()
+                            if lease.observe_response(output) != "abort":
+                                break
+                    raise HTTPException(
+                        status_code=503, detail="GenRM generation was interrupted", headers={"Retry-After": "1"}
+                    )
                 else:
                     _, _, host, port = self._pick_engine(route_key)
                     resp = await self._http_client.post(f"http://{host}:{port}{path}", json=payload)
@@ -433,7 +440,7 @@ class GenRM(Base):
                 break
             except GenRMUnavailable as e:
                 raise HTTPException(status_code=503, detail=str(e), headers={"Retry-After": "1"}) from e
-            except asyncio.CancelledError:
+            except (HTTPException, asyncio.CancelledError):
                 raise
             except Exception as e:
                 status = int(getattr(getattr(e, "response", None), "status_code", 0) or 0)
