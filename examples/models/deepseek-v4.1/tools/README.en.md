@@ -2,7 +2,9 @@
 
 [中文](./README.md)
 
-Both 128-GPU recipes use a BF16 base with the full vision tower. Vision SFT uses it for training, and OpenR1 GRPO uses it for training and rollout. To serve the official 1017 model as a GenRM judge, point the judge's `model_path` directly at the original mixed-precision HF snapshot. [Vision SFT](../scripts/run-deepseek-v4.1-flash-1017-vision-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
+Both 128-GPU recipes target Hopper with CUDA 13 and use the 40-layer BF16 language model with the full vision tower frozen. Vision SFT trains in BF16. OpenR1 GRPO uses BF16 for both training and rollout. To serve the official 1017 model separately as a GenRM judge, point the judge's `model_path` at the original mixed-precision HF snapshot. [Hopper images](../../../../docker/README.md) · [Vision SFT](../scripts/run-deepseek-v4.1-flash-1017-vision-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
+
+For SFT, set `PROMPT_DATA` and optionally `VAL_DATA` to multimodal JSONL files with `messages`, `images`, and optional `tools` fields. For OpenR1, convert the source data to Parquet with `prompt`, `image`, and `label` columns. Split it into disjoint training and validation sets and pass them as `PROMPT_DATA` and `EVAL_DATA`. [OpenSearch-VL data preparation](../../../opensearch_vl/data-preparation.md) · [OpenR1 converter](../../../../scripts/tools/process_openr1.py)
 
 ## Prepare the BF16 training base
 
@@ -23,9 +25,25 @@ convert=(python "$TOOLS/convert_to_bf16.py" --model-dir "$SOURCE_1017" --save-di
 
 To resume an interrupted conversion, append `--resume` to the same command. The converter sets `complete` to `true` in `conversion.json` when it finishes. Both training scripts default to `BASE_1017` as set above. For a custom directory, set `export HF_CKPT="$BASE_1017"`.
 
-## Export a training checkpoint to HF
+## Launch on a 128-GPU Ray cluster
+
+Run the appropriate command from the repository root on the head node with `MODEL_DIR` set as above. SFT reads `DATA_DIR/train.jsonl` by default and enables validation when `val.jsonl` is present.
+
+```bash
+SCRIPTS=examples/models/deepseek-v4.1/scripts
+DATA_DIR=/path/to/sft-jsonl SAVE_DIR=/path/to/sft-runs \
+  bash scripts/entrypoint/ray-job.sh "$SCRIPTS/run-deepseek-v4.1-flash-1017-vision-sft-128xh800.sh"
+
+DATA_DIR=/path/to/openr1 SAVE_DIR=/path/to/rl-runs \
+  PROMPT_DATA=/path/to/openr1/train.parquet EVAL_DATA=/path/to/openr1/eval.parquet \
+  bash scripts/entrypoint/ray-job.sh "$SCRIPTS/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh"
+```
+
+## Export a full-parameter DCP to BF16 HF
 
 Select a DCP iteration directory. The CPU exporter restores the trained weights from DCP and fills in the frozen vision assets and Engram tables from the exact BF16 base used for training. Keep that base and preserve shard modification times when moving it so the checkpoint's base identity check succeeds. [HF exporter](../../../../scripts/tools/convert_checkpoint_to_hf_cpu.py)
+
+The exporter preserves the dtypes of the trained tensors in the DCP. Some normalization weights and Engram projections may be FP32. The `dtype_changes` field in the `--dry-run` output lists differences from the BF16 base.
 
 ```bash
 DCP_ITER=/path/to/checkpoints/iter_0000100
@@ -35,6 +53,20 @@ export_hf=(python scripts/tools/convert_checkpoint_to_hf_cpu.py
   --allow-base-fallback vision --allow-base-fallback engram)
 "${export_hf[@]}" --dry-run
 "${export_hf[@]}"
+```
+
+## Merge a LoRA-only DCP into a complete BF16 HF model
+
+For a 1017 checkpoint saved with `--save-lora-only`, point `--adapter-dir` at the training iteration directory and `--base-hf-dir` at the BF16 base used for training. The tool merges the trained attention and MoE adapters and preserves the vision tower, Engram tables and image processor files. Load the output directly as a standalone HF model. [LoRA merge tool](../../../../scripts/tools/merge_lora_adapter_to_hf.py)
+
+```bash
+LORA_ITER=/path/to/lora-checkpoints/iter_0000100
+HF_EXPORT="$MODEL_DIR/DeepSeek-V4.1-Flash-1017-lora-merged-bf16"
+merge=(python scripts/tools/merge_lora_adapter_to_hf.py
+  --base-hf-dir "$BASE_1017" --adapter-dir "$LORA_ITER"
+  --output-dir "$HF_EXPORT")
+"${merge[@]}" --dry-run
+"${merge[@]}"
 ```
 
 ## Requantize trained weights to native HF format (optional)

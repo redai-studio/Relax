@@ -4666,7 +4666,23 @@ def relax_validate_args(args):
                     "--loss-type sft on fsdp_turbo requires --max-tokens-per-gpu "
                     "(the actor packs micro-batches under this token budget)."
                 )
-        elif not args.use_dynamic_batch_size and not static_bshd_sft and not is_i2i_sft(args):
+        elif not args.use_dynamic_batch_size and static_bshd_sft:
+            if args.data_pad_size_multiplier <= 0:
+                raise ValueError("--data-pad-size-multiplier must be positive.")
+            cp_size = getattr(args, "context_parallel_size", 1)
+            alignment = getattr(args, "tensor_model_parallel_size", 1) * args.data_pad_size_multiplier
+            # Ingestion pads the full sequence. Zigzag CP then gives each rank two equal chunks.
+            if getattr(args, "allgather_cp", False):
+                alignment *= 2 * cp_size
+            elif cp_size > 1:
+                alignment = math.lcm(alignment, 2 * cp_size)
+            if args.max_tokens_per_gpu * cp_size % alignment:
+                raise ValueError(
+                    f"Static BSHD SFT requires --max-tokens-per-gpu ({args.max_tokens_per_gpu}) "
+                    f"times context parallel size ({cp_size}) to be divisible by {alignment} "
+                    "so padded samples fit the per-GPU token budget."
+                )
+        elif not args.use_dynamic_batch_size and not is_i2i_sft(args):
             raise ValueError(
                 f"--loss-type {args.loss_type} requires --use-dynamic-batch-size (with --max-tokens-per-gpu). "
                 "Static BSHD SFT instead requires --micro-batch-size 1, a positive --max-tokens-per-gpu "
