@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from __future__ import annotations
+
 import dataclasses
 import functools
 import ipaddress
@@ -13,7 +15,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import quote, urlsplit
 
 import ray
@@ -22,40 +24,27 @@ import sglang_router
 from packaging.version import parse
 from requests.exceptions import ConnectTimeout
 
-
-# Importing the NPU stack can initialize multiprocessing with a forkserver
-# context. SGLang's scheduler/tokenizer children require spawn semantics, so
-# pin the method before sglang imports torch_npu in this process.
-multiprocessing.set_start_method("spawn", force=True)
-
-from sglang.srt.server_args import ServerArgs  # noqa: E402
-from sglang.srt.utils import kill_process_tree  # noqa: E402
-
-
-try:
-    from sglang.srt.server_args import LOAD_FORMAT_CHOICES as _SGLANG_LOAD_FORMAT_CHOICES
-except ImportError:
-    # Older SGLang releases do not expose the supported load formats. Keep
-    # imports working, but fail closed if S3 streaming is requested.
-    _SGLANG_LOAD_FORMAT_CHOICES = None
-
-from relax.distributed.checkpoint_service.client.engine import create_client  # noqa: E402
-from relax.distributed.ray.ray_actor import RayActor  # noqa: E402
-from relax.utils import device as device_utils  # noqa: E402
-from relax.utils import scale_utils  # noqa: E402
-from relax.utils.async_utils import run  # noqa: E402
-from relax.utils.env import Envs  # noqa: E402
-from relax.utils.http_utils import get_host_info, router_worker_base_url  # noqa: E402
-from relax.utils.logging_utils import get_logger  # noqa: E402
-from relax.utils.megatron_peft_utils import convert_megatron_to_sglang_target_modules, is_lora_enabled  # noqa: E402
-from relax.utils.model_source import ModelSource, SGLangLoadPlan  # noqa: E402
-from relax.utils.s3_model_loader import (  # noqa: E402
+from relax.distributed.checkpoint_service.client.engine import create_client
+from relax.distributed.ray.ray_actor import RayActor
+from relax.utils import device as device_utils
+from relax.utils import scale_utils
+from relax.utils.async_utils import run
+from relax.utils.env import Envs
+from relax.utils.http_utils import get_host_info, router_worker_base_url
+from relax.utils.logging_utils import get_logger
+from relax.utils.megatron_peft_utils import convert_megatron_to_sglang_target_modules, is_lora_enabled
+from relax.utils.model_source import ModelSource, SGLangLoadPlan
+from relax.utils.s3_model_loader import (
     get_s3_model_cached_path,
     is_s3_uri,
     maybe_resolve_s3_model_to_shm,
     resolve_s3_model_metadata_to_shm,
 )
-from relax.utils.scale_utils import PrecheckProbeCategory  # noqa: E402
+from relax.utils.scale_utils import PrecheckProbeCategory
+
+
+if TYPE_CHECKING:
+    from sglang.srt.server_args import ServerArgs
 
 
 logger = get_logger(__name__)
@@ -192,9 +181,12 @@ _MIN_HTTP_TIMEOUT_S = 1.0
 
 
 def _preferred_s3_stream_load_format() -> str:
-    if _SGLANG_LOAD_FORMAT_CHOICES is None:
-        raise RuntimeError("The installed SGLang cannot report whether runai_streamer is supported")
-    if "runai_streamer" in _SGLANG_LOAD_FORMAT_CHOICES:
+    try:
+        from sglang.srt.server_args import LOAD_FORMAT_CHOICES
+    except ImportError:
+        # Older SGLang releases do not expose the supported load formats.
+        raise RuntimeError("The installed SGLang cannot report whether runai_streamer is supported") from None
+    if "runai_streamer" in LOAD_FORMAT_CHOICES:
         return "runai_streamer"
     raise RuntimeError("The installed SGLang does not support runai_streamer")
 
@@ -783,6 +775,8 @@ class SGLangEngine(RayActor):
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
+        from sglang.srt.server_args import ServerArgs
+
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
@@ -1157,6 +1151,8 @@ class SGLangEngine(RayActor):
         finally:
             process = getattr(self, "process", None)
             if process is not None:
+                from sglang.srt.utils import kill_process_tree
+
                 kill_process_tree(process.pid)
 
     def shutdown_for_recovery(self, timeout: float = 15.0) -> None:
@@ -1185,6 +1181,8 @@ class SGLangEngine(RayActor):
         process = getattr(self, "process", None)
         if process is not None and process.is_alive():
             try:
+                from sglang.srt.utils import kill_process_tree
+
                 kill_process_tree(process.pid)
             except Exception:
                 pass
@@ -2044,6 +2042,8 @@ def _sglang_has_weight_update_session() -> bool:
 def _server_arg_field_names() -> tuple[str, ...]:
     """Return ServerArgs field names; newer SGLang defines it as a msgspec
     Struct instead of a dataclass."""
+    from sglang.srt.server_args import ServerArgs
+
     # SGLang < 0.5.20 defines ServerArgs as a dataclass; 0.5.20 switched it to
     # a msgspec.Struct (sgl-project/sglang#38753).
     if dataclasses.is_dataclass(ServerArgs):

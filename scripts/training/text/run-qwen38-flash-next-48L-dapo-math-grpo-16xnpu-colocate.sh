@@ -266,7 +266,9 @@ mkdir -p "${SCRIPT_DIR}/log"
 
 # Propagate the Qwen4/NPU knobs to Ray workers. They are intentionally not
 # inherited from the submitting shell when an external Ray cluster is used.
+# Never trace credential-bearing runtime env construction.
 export RUNTIME_ENV_JSON
+{ set +x; } 2>/dev/null
 RUNTIME_ENV_JSON=$(python3 - <<'PY'
 import json
 import os
@@ -288,6 +290,7 @@ env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 print(json.dumps(runtime))
 PY
 )
+{ set -x; } 2>/dev/null
 
 NPU_COUNT="$(awk -F, '{print NF}' <<< "${ASCEND_RT_VISIBLE_DEVICES}")"
 
@@ -313,6 +316,7 @@ print(json.dumps(train_env))
 PY
 )"
 
+{ set +x; } 2>/dev/null
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --address="http://${MASTER_ADDR:-127.0.0.1}:${RAY_DASHBOARD_PORT:-8265}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
