@@ -8,7 +8,9 @@ Subject: [PATCH] fix(npu): keep Relax runtime compatibility on Qwen3.8 SGLang
  .../npu/quantization/moe_methods.py                |  5 ++++-
  python/sglang/srt/utils/auth.py                    |  6 +++---
  .../sglang/srt/utils/torch_memory_saver_adapter.py |  8 ++++----
- 4 files changed, 12 insertions(+), 9 deletions(-)
+ python/sglang/srt/managers/io_struct.py            | 12 ++++++++++++
+ python/pyproject_npu.toml                          |  2 +-
+ 6 files changed, 25 insertions(+), 10 deletions(-)
 
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
 index 4ab7804517..856ac451d1 100644
@@ -98,3 +100,53 @@ index 613fd033b8..cabcb01cc1 100644
          yield
  
      @contextmanager
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -25,7 +25,8 @@
+ import copy
+ import logging
+ import pickle
+ import uuid
++import warnings
+ from array import array
+ from collections import Counter
+ from dataclasses import dataclass, field
+@@ -348,6 +349,8 @@ class GenerateReqInput:
+ 
+     # For DP routing — external router assigns a specific DP worker
+     routed_dp_rank: Optional[int] = None
++    # Deprecated alias still emitted by older DP-aware routers.
++    data_parallel_rank: Optional[int] = None
+     # For PD disagg — hint telling decode which prefill DP worker has the KV cache
+     disagg_prefill_dp_rank: Optional[int] = None
+     # Routing key for routing-key schedule policy
+@@ -477,7 +480,16 @@ class GenerateReqInput:
+         Raises:
+             ValueError: If inputs are not properly specified (e.g., none or all of
+                        text, input_ids, input_embeds are provided)
+         """
++        if self.data_parallel_rank is not None:
++            warnings.warn(
++                "'data_parallel_rank' is deprecated, use 'routed_dp_rank' instead.",
++                DeprecationWarning,
++                stacklevel=2,
++            )
++            if self.routed_dp_rank is None:
++                self.routed_dp_rank = self.data_parallel_rank
++            self.data_parallel_rank = None
+         self._validate_inputs()
+         self._determine_batch_size()
+         if self.session_id is not None and self.session_params is not None:
+diff --git a/python/pyproject_npu.toml b/python/pyproject_npu.toml
+--- a/python/pyproject_npu.toml
++++ b/python/pyproject_npu.toml
+@@ -68,7 +68,7 @@ dependencies = [
+   "tiktoken",
+   "timm==1.0.25",
+   "tqdm",
+-  "transformers==5.19.0",
++  "transformers==5.16.1",
+   "uvicorn",
+   "uvloop",
+   "xxhash",
