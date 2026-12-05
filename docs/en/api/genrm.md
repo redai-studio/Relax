@@ -16,7 +16,7 @@ The GenRM (Generative Reward Model) service provides LLM-based response evaluati
 
 ### Architecture
 
-Unlike Actor and Rollout, GenRM is a **passive HTTP service** — it does not run a background loop. It only responds to incoming `/generate` requests.
+GenRM serves scoring requests and exposes engine discovery and scaling endpoints.
 
 The service uses SGLang engines to perform preference evaluation:
 
@@ -42,6 +42,25 @@ See [GenRM example](/en/examples/generative-reward-model) for full configuration
 ### Multiple Instances (`route_key`)
 
 A single GenRM deployment can host several independent judge models at once (configured via `--genrm-instances`), selected per request via the `route_key` field in the request body. Omitting `route_key` (or running the legacy single-instance `--genrm-model-path` config) routes to the sole `"__default__"` instance. For the config format, per-instance `/health` / `/metrics` detail, and an agentic module-routing example, see [GenRM Example · Multi-Instance GenRM](/en/examples/generative-reward-model#multi-instance-genrm-multiple-judge-models-behind-one-service).
+
+### Elastic Replicas
+
+Enable `--genrm-elastic` in colocate, full-async, or hybrid-async training. The training layout places the initial replicas. Each additional replica loads the same frozen checkpoint in a dedicated Ray placement group. Set `RELAX_ELASTIC_NODE_GROUP` to select the extra QS worker group. For spare GPUs on fixed Ray nodes, use `--no-enable-affinity`.
+
+`num_replicas` on `POST /genrm/scale_out` and `POST /genrm/scale_in` is the target total for the model, including the initial replicas. Use `model_name` to select an instance. Pass `wait: false` to get a request ID and poll the corresponding status endpoint. Duplicate requests return the existing operation or report `NOOP` after reaching the target. A conflicting operation returns HTTP 409. Scale-in stops routing new requests to the selected extra replicas, drains their in-flight work, and releases their GPU resources after confirming engine exit. The initial replicas set the capacity floor.
+
+Set independent GenRM policies in the YAML passed to `--autoscaler-config`. The top-level `enabled` setting controls the Rollout policy in this example.
+
+```yaml
+enabled: false
+genrm_autoscalers:
+  reward:
+    genrm_model: __default__
+    min_engines: 1
+    max_engines: 2
+```
+
+The example publishes status, conditions, and scale history at `/autoscaler-genrm-reward`. Open the terminal monitor with `python -m relax.utils.autoscaler.monitor --url http://localhost:8000/autoscaler-genrm-reward`.
 
 ## HTTP Endpoints
 

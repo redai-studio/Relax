@@ -140,8 +140,17 @@ class ScalingDecisionEngine:
         self.scale_in_conditions: Dict[str, Callable[[AggregatedMetrics], bool]] = {
             "token_usage_low": lambda m: m.avg_token_usage < config.scale_in_policy.token_usage_threshold,
             "no_queue": lambda m: m.total_queue_reqs <= config.scale_in_policy.queue_depth_threshold,
+            # Health probes can leave a sub-token/s rate after scoring stops.
+            # Treat that background rate as stable in empty GenRM snapshots.
             "throughput_stable": lambda m: (
-                m.throughput_variance < config.scale_in_policy.throughput_variance_threshold
+                (
+                    0.0
+                    if config.genrm_model is not None
+                    and m.total_queue_reqs == m.total_running_reqs == 0
+                    and 0.0 <= m.total_throughput < 1.0
+                    else m.throughput_variance
+                )
+                < config.scale_in_policy.throughput_variance_threshold
             ),
         }
 
@@ -478,7 +487,8 @@ class ScalingDecisionEngine:
         # Each engine can handle ~queue_depth_per_engine requests efficiently
         expected_queue = current * policy.queue_depth_per_engine
         if queue_depth > expected_queue:
-            queue_delta = max(1, (queue_depth - expected_queue) // (policy.queue_depth_per_engine * 2))
+            requests_per_increment = max(1, policy.queue_depth_per_engine * 2)
+            queue_delta = max(1, (queue_depth - expected_queue) // requests_per_increment)
         else:
             queue_delta = 0
 

@@ -10,6 +10,8 @@ import pytest
 
 from relax.core.node_group_affinity import (
     _get_elastic_node_group,
+    elastic_rollout_enabled,
+    get_genrm_scale_out_node_group,
     maybe_pin_baseline_to_stable,
     require_control_plane_resource,
     require_control_plane_resource_on_node,
@@ -47,6 +49,19 @@ def test_disabled_autoscaler_does_not_set_env(clean_env, tmp_path):
     maybe_pin_baseline_to_stable(args)
 
     assert not os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip()
+
+
+def test_genrm_only_policy_places_baseline_and_extra_workers(clean_env, tmp_path):
+    clean_env.setenv("RELAX_ELASTIC_NODE_GROUP", "borrowed")
+    path = tmp_path / "autoscaler.yaml"
+    path.write_text("enabled: false\ngenrm_autoscalers:\n  reward:\n    genrm_model: __default__\n")
+    args = Namespace(autoscaler_config=str(path), enable_affinity=True)
+
+    maybe_pin_baseline_to_stable(args)
+
+    assert with_control_plane_affinity(args)["resources"] == {"stable_cpu": 1}
+    assert get_genrm_scale_out_node_group(args) == "borrowed"
+    assert not elastic_rollout_enabled(args)
 
 
 def test_enable_affinity_false_no_longer_affects_env(clean_env, tmp_path):

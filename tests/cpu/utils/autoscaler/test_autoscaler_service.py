@@ -341,6 +341,34 @@ def test_fetch_engines_all_dead_returns_empty():
     assert engines == []
 
 
+def test_genrm_counts_allocated_baseline_while_it_is_offloaded():
+    capacity = {
+        "min_replicas": 1,
+        "current_replicas": 2,
+        "draining_replicas": 0,
+        "offloaded_replicas": 1,
+        "engine_groups": [{"engines": [{"rank": 1, "url": "http://judge-b", "status": "active"}]}],
+    }
+    session = _FakeSession(
+        get_payload={
+            "role": "genrm",
+            "models": {"judge": capacity},
+            "observation": {"complete": True, "issues": []},
+        }
+    )
+    service = _service(session)
+    service.config = AutoscalerConfig(rollout_service_url="http://serve/rollout", genrm_model="judge")
+
+    engines, observation = asyncio.run(service._fetch_engines())
+
+    assert session.get_urls == ["http://serve/genrm/engines?model_name=judge"]
+    assert [engine["url"] for engine in engines] == ["http://judge-b"]
+    assert observation["complete"] and observation["allocated_replicas"] == 2
+    capacity["offloaded_replicas"] = 0
+    engines, observation = asyncio.run(service._fetch_engines())
+    assert not engines and not observation["complete"]
+
+
 def test_fetch_engines_skips_active_without_url():
     """An 'active' slot without a URL cannot be scraped -> excluded."""
     payload = _engines_payload(

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "GenRM Service",
-    "description": "Generative Reward Model (GenRM) service for LLM-based response evaluation.\n\nUses SGLang engines to perform preference evaluation by comparing model responses against ground truth or quality standards.  The service accepts OpenAI-style chat messages and returns raw model judgements.\n\nGenRM is a passive HTTP service — unlike Actor or Rollout it does not run a background loop.  It only responds to incoming ``/generate`` requests.",
+    "description": "Generative Reward Model (GenRM) service for LLM-based response evaluation.\n\nUses SGLang engines to perform preference evaluation by comparing model responses against ground truth or quality standards.  The service accepts OpenAI-style chat messages and returns raw model judgements.\n\nElastic deployments expose engine discovery and scale operations for each model.",
     "version": "1.0.0"
   },
   "paths": {
@@ -28,6 +28,244 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GenerateResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/engines": {
+      "get": {
+        "summary": "Engines",
+        "operationId": "engines_engines_get",
+        "parameters": [
+          {
+            "name": "model_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Model Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Engines Engines Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/scale_out": {
+      "post": {
+        "summary": "Scale Out",
+        "operationId": "scale_out_scale_out_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenRMScaleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Scale Out Scale Out Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/scale_in": {
+      "post": {
+        "summary": "Scale In",
+        "operationId": "scale_in_scale_in_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenRMScaleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Scale In Scale In Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/scale_out/{request_id}": {
+      "get": {
+        "summary": "Scale Out Status",
+        "operationId": "scale_out_status_scale_out__request_id__get",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Request Id"
+            }
+          },
+          {
+            "name": "model_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Model Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Scale Out Status Scale Out  Request Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/scale_in/{request_id}": {
+      "get": {
+        "summary": "Scale In Status",
+        "operationId": "scale_in_status_scale_in__request_id__get",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Request Id"
+            }
+          },
+          {
+            "name": "model_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Model Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Scale In Status Scale In  Request Id  Get"
                 }
               }
             }
@@ -90,6 +328,40 @@
   },
   "components": {
     "schemas": {
+      "GenRMScaleRequest": {
+        "properties": {
+          "model_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Name"
+          },
+          "num_replicas": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Num Replicas"
+          },
+          "timeout_secs": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "title": "Timeout Secs",
+            "default": 300
+          },
+          "wait": {
+            "type": "boolean",
+            "title": "Wait",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": ["num_replicas"],
+        "title": "GenRMScaleRequest"
+      },
       "GenerateRequest": {
         "properties": {
           "messages": {
