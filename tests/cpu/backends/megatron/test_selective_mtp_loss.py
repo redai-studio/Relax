@@ -152,22 +152,27 @@ def test_selective_mtp_masked_loss_and_gradients(rows, chunk_size, teacher_mask,
         return ((logits[:, 0].argmax(-1) == labels[0]) & mask[0].bool()).sum(), mask.bool().sum()
 
     monkeypatch.setattr(patch, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", acceptance)
+    from relax.utils.training.packing_metrics import PackingMetrics
+
     outputs = []
     for indices in (None, torch.tensor(rows, dtype=torch.long)):
         head.rows.clear()
-        loss, correct, total = patch._chunked_head_ce(
-            hidden,
-            labels,
-            head,
-            None,
-            None,
-            ce,
-            lambda logits: logits * 0.7,
-            chunk_size,
-            loss_mask=mask,
-            selected_rows=indices,
-        )
-        grads = torch.autograd.grad((loss * mask).sum(), (hidden, head.weight))
+        metrics = PackingMetrics()
+        with metrics.collect_head_rows():
+            loss, correct, total = patch._chunked_head_ce(
+                hidden,
+                labels,
+                head,
+                None,
+                None,
+                ce,
+                lambda logits: logits * 0.7,
+                chunk_size,
+                loss_mask=mask,
+                selected_rows=indices,
+            )
+            grads = torch.autograd.grad((loss * mask).sum(), (hidden, head.weight))
+        assert metrics.head_rows == {"mtp": len(rows) if indices is not None and rows else 10}
         outputs.append(((loss * mask).detach(), correct, total, grads, sum(head.rows)))
     ref, got = outputs
     for actual, expected in zip(got[:3], ref[:3]):
