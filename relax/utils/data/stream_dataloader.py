@@ -1330,15 +1330,13 @@ def post_process_rollout_data(args, rollout_data):
 
         # pad to reduce memory fragmentation and maybe make the computation faster
         pad_size = (
-            mpu.get_tensor_model_parallel_world_size()
-            if getattr(args, "train_backend", "megatron") == "megatron"
-            else 1
+            mpu.get_tensor_model_parallel_world_size() if args.train_backend == "megatron" else 1
         ) * args.data_pad_size_multiplier
         max_seq_len = (max_seq_len + pad_size - 1) // pad_size * pad_size
 
         rollout_data["max_seq_lens"] = [max_seq_len] * len(rollout_data["tokens"])
 
-    uses_megatron_cp = getattr(args, "train_backend", "megatron") == "megatron"
+    uses_megatron_cp = args.train_backend == "megatron"
     padded_total_lengths = (
         maybe_padded_total_lengths(
             rollout_data["total_lengths"],

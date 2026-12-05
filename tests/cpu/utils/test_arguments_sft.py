@@ -214,9 +214,11 @@ def test_sft_epoch_interval_overrides_native_megatron_parser_type(arguments_modu
     arguments_module.get_slime_extra_args_provider()(parser)
     args = parser.parse_args(["--loss-type", "sft", "--save-interval", "epoch", "--eval-interval", "epoch"])
     assert args.save_interval == args.eval_interval == "epoch"
-    # `_parse_args_impl` merges the pre-parsed mode fields before validation;
-    # this case only needs the mode switch that the regular parser omits.
-    args.debug_rollout_only = False
+    # `_parse_args_impl` merges the pre-parsed mode fields into the namespace
+    # before validation; mirror that merge so this test sees the production shape.
+    for key, value in vars(arguments_module._pre_parse_mode()).items():
+        if key not in ("loss_type", "generation_task"):
+            setattr(args, key, value)
     arguments_module._validate_sft_epoch_eval_args(args)
 
 

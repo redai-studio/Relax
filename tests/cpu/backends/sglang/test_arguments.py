@@ -41,6 +41,8 @@ def _args(**overrides):
         "prefill_num_servers": None,
         "sglang_config": None,
         "rollout_external": False,
+        "debug_train_only": False,
+        "load_debug_rollout_data": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)

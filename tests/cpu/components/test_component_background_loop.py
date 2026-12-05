@@ -112,6 +112,7 @@ async def test_sft_partition_cleanup_overlaps_the_next_step_and_drains_on_exit(c
     component.config = Namespace(
         loss_type="sft",
         train_backend="megatron",
+        debug_train_only=False,
         sft_async_prepack=True,
         fully_async=False,
         hybrid=False,

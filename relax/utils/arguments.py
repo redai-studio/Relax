@@ -3444,10 +3444,10 @@ def _normalize_mtp_detach_paths(args) -> None:
     args.mtp_detach_paths = tuple(path for path in _MTP_DETACH_PATHS if path in requested_paths)
 
 
-def _supports_mtp_repeated_layer(args=None) -> bool:
+def _supports_mtp_repeated_layer(args) -> bool:
     """Return whether the active training backend supports shared-weight
     repeated MTP layers."""
-    if getattr(args, "train_backend", "megatron") != "megatron":
+    if args.train_backend != "megatron":
         return False
     try:
         from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionBlock
@@ -3513,7 +3513,7 @@ def _validate_sft_epoch_eval_args(args) -> None:
         return
     from relax.engine.sft.runtime import is_i2i_sft
 
-    if not is_sft_mode(args) or is_i2i_sft(args) or getattr(args, "train_backend", "megatron") != "megatron":
+    if not is_sft_mode(args) or is_i2i_sft(args) or args.train_backend != "megatron":
         raise ValueError("Epoch intervals require native Megatron SFT.")
     if getattr(args, "custom_dataset_class_path", None):
         raise ValueError("Epoch intervals require the native dataset.")
@@ -3521,13 +3521,13 @@ def _validate_sft_epoch_eval_args(args) -> None:
         raise ValueError("Epoch intervals cannot be combined with --rotate-ckpt.")
     if epoch_interval and getattr(args, "save_retain_interval", None):
         raise ValueError("Epoch intervals cannot be combined with --save-retain-interval.")
-    if epoch_interval and getattr(args, "global_batch_size", None) != getattr(args, "rollout_batch_size", None):
+    if epoch_interval and getattr(args, "global_batch_size", None) != args.rollout_batch_size:
         raise ValueError("Epoch intervals require rollout_batch_size == global_batch_size for SFT.")
     if (
         args.sft_predict_interval
-        or getattr(args, "debug_train_only", False)
+        or args.debug_train_only
         or args.debug_rollout_only
-        or getattr(args, "load_debug_rollout_data", None) is not None
+        or args.load_debug_rollout_data is not None
     ):
         raise ValueError("Epoch intervals require offline training without prediction/debug data.")
 
@@ -3761,7 +3761,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
             )
         return
 
-    if getattr(args, "n_samples_per_prompt", 1) <= 1:
+    if args.n_samples_per_prompt <= 1:
         raise ValueError("reinforce_plus_plus_baseline requires --n-samples-per-prompt > 1.")
     if args.custom_reward_post_process_path is not None:
         raise ValueError(
@@ -3905,7 +3905,7 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         raise ValueError("score_centering requires --loss-type policy_loss.")
     if getattr(args, "multimodal_keys", None):
         raise ValueError("score_centering currently accepts text-only training inputs.")
-    if getattr(args, "train_backend", None) == "fsdp":
+    if args.train_backend == "fsdp":
         raise ValueError(
             "score_centering requires a text token policy-loss backend; the current FSDP backend trains diffusion."
         )
@@ -4696,7 +4696,7 @@ def relax_validate_args(args):
         # balanced micro-batches. Static --micro-batch-size cannot do either,
         # so we require --use-dynamic-batch-size.
         # fsdp_turbo micro-batches internally using --max-tokens-per-gpu; Megatron's dynamic-batch flag does not apply.
-        if getattr(args, "train_backend", "megatron") == "fsdp_turbo":
+        if args.train_backend == "fsdp_turbo":
             if args.max_tokens_per_gpu is None:
                 raise ValueError(
                     "--loss-type sft on fsdp_turbo requires --max-tokens-per-gpu "

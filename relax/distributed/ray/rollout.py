@@ -5255,7 +5255,7 @@ def _start_router(
     if (
         getattr(args, "use_rollout_routing_replay", False)
         and not args.debug_train_only
-        and not getattr(args, "load_debug_rollout_data", None)
+        and not args.load_debug_rollout_data
     ):
         # The Ray worker can have a different installation from the driver.
         from relax.backends.sglang.arguments import validate_router_replay_support
@@ -5596,7 +5596,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
     for model_idx, model_cfg in enumerate(config.models):
         model_cfg.resolve(args)
 
-        if model_idx == 0 and getattr(args, "train_backend", None) == "fsdp_turbo":
+        if model_idx == 0 and args.train_backend == "fsdp_turbo":
             for group in model_cfg.engine_groups:
                 if group.worker_type == "placeholder":
                     continue

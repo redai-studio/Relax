@@ -121,7 +121,7 @@ def validate_preference_args(args: Namespace) -> None:
         raise ValueError("preference objectives do not support --custom-dataset-class")
     if getattr(args, "multimodal_keys", None) is not None:
         raise ValueError("preference objectives v1 support pure text only")
-    if int(getattr(args, "n_samples_per_prompt", 1)) != 1:
+    if int(args.n_samples_per_prompt) != 1:
         raise ValueError("preference objectives require --n-samples-per-prompt 1")
     topology = {
         "tensor_model_parallel_size": int(getattr(args, "tensor_model_parallel_size", 1) or 1),
@@ -274,12 +274,12 @@ def overlaps_sft_step_tail(args: Namespace) -> bool:
     readers."""
     return (
         is_sft_mode(args)
-        and getattr(args, "train_backend", None) == "megatron"
+        and args.train_backend == "megatron"
         and getattr(args, "sft_async_prepack", False)
         and not args.fully_async
         and not args.hybrid
         and not getattr(args, "inference_recovery", False)
-        and not getattr(args, "debug_train_only", False)
+        and not args.debug_train_only
         and not args.eval_prompt_data
         and args.eval_size is None
         and not args.sft_predict_interval

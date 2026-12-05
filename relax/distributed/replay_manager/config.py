@@ -75,7 +75,7 @@ def rollout_kinds(args: Any) -> frozenset[str]:
 
 
 def _supports_reference_training(args: Any, kinds: frozenset[str]) -> bool:
-    if getattr(args, "train_backend", None) != "megatron":
+    if args.train_backend != "megatron":
         return False
     if args.fully_async or args.hybrid:
         return kinds.issubset({"moe", "mm_embedding"})
@@ -103,7 +103,7 @@ def default_reference_r3(args: Any) -> bool:
         and _supports_reference_training(args, rollout_kinds(args))
         and _r3_unsupported_layout(args) is None
         and not is_offline_mode(args)
-        and not getattr(args, "debug_train_only", False)
+        and not args.debug_train_only
         and not getattr(args, "load_forge_rollout_data", None)
         and args.rollout_function_path
         in {"relax.engine.rollout.sglang_rollout.generate_rollout", "relax.agentic.rollout.generate_rollout"}
@@ -123,7 +123,7 @@ def validate_reference_training(args: Any) -> None:
         return
     if not kinds:
         return
-    if getattr(args, "load_debug_rollout_data", None) is not None:
+    if args.load_debug_rollout_data is not None:
         raise ValueError(
             "--load-debug-rollout-data cannot restore live replay references. "
             "For a dump containing full routes, set RELAX_REPLAY_REFERENCES=0 "

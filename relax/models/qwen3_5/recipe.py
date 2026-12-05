@@ -45,7 +45,7 @@ def _check_args(args: Any) -> None:
     assert not getattr(args, "sft_async_prepack", False)
     assert not getattr(args, "dynamic_context_parallel", False)
     assert args.global_batch_size > 0
-    assert getattr(args, "rollout_batch_size", args.global_batch_size) == args.global_batch_size
+    assert args.rollout_batch_size == args.global_batch_size
     padding = args.tensor_model_parallel_size * args.data_pad_size_multiplier
     assert padding > 0 and args.max_tokens_per_gpu > 0 and args.max_tokens_per_gpu % padding == 0
     assert args.tensor_model_parallel_size == 4

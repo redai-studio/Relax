@@ -190,6 +190,8 @@ def test_mm_validation_rejects_unsupported_training_and_capture(monkeypatch, fie
         freeze_vision_projection=True,
         multimodal_keys={"image": "images"},
         use_kl_loss=False,
+        n_samples_per_prompt=1,
+        rollout_batch_size=None,
         custom_generate_function_path=None,
         fully_async=False,
         hybrid=False,
