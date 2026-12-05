@@ -51,7 +51,7 @@ ______________________________________________________________________
 
 ## 快速开启
 
-**版本依赖**：基于 Relax [d548769b](https://github.com/redai-studio/Relax/commit/d548769b77f12e445e464f99d4332290a3e5bd3d) 及其配套训练镜像，固定版本见 [relax.version](relax.version)。
+**版本依赖**：当前接入基线固定在 [relax.version](relax.version)，需使用配套训练镜像。上面的实验数据来自 Relax [d548769b](https://github.com/redai-studio/Relax/commit/d548769b77f12e445e464f99d4332290a3e5bd3d)。
 
 ```bash
 export MODEL_DIR=/path/to/model
@@ -69,6 +69,16 @@ bash examples/chunkflow/scripts/run-qwen3-4B-sft-8xgpu.sh
 ```bash
 KEEP_LAST_K=0 bash examples/chunkflow/scripts/run-qwen36-35B-A3B-sft-8xgpu.sh
 ```
+
+### Qwen3.8 · 1M 实验脚本
+
+[run-qwen38-1m-chunkflow-mok-muon.sh](../models/qwen3.8-flash-next/scripts/run-qwen38-1m-chunkflow-mok-muon.sh) 默认 32 张 Blackwell、TP1/PP2/CP1/EP8、chunk32768、K0、MOK、Muon 和 MXFP8，PP 两级各放 24 层。K0 保留全部 chunk 激活，关闭 ChunkFlow 重计算。可通过 `PP_SIZE=1` 或 `4` 切换布局，实验和 checkpoint 名称随 PP 隔离。需配置脚本头部列出的模型、数据、保存目录及已有 Ray 集群；EP peers 必须使用相同的 chunk 调度，起步数据使用定长 1M 样本。
+
+QSA 保留原生 FP32 评分和 `torch.topk`，直接输出 IDs，复用 mixed 路径的 CuTe attention，不启用 DoSA 粗选或另一套 packed/radix selector。CuTe 只计算当前 chunk 的 query，保留完整 prefix K/V 及历史梯度。以 1M、4-token block、Top-K=512 为例，selector 输出由约 32 GiB bitset 降到 2 GiB IDs；CuTe 的 query metadata 只覆盖当前 chunk。
+
+此估算不是整模型峰值或测速结果：selector 仍恢复父 pack 几何，QSA/PLE 仍重放完整前缀，原生评分和 `topk` 的工作区与同步也仍存在，PP1 下不能据此保证 1M 能放入显存。IDs 输出格式可能改变原生 GEMM 分块，不承诺与 bits 路径逐位一致。
+
+当前尚未验证该组合的 GPU 数值、1M 显存或 32 卡吞吐。单卡 Blackwell 定向回归入口为 `pytest examples/chunkflow/test/gpu/test_qsa_ids.py`，覆盖原生选集、padding、重算和历史梯度。MoE 加速收益需对相同数据、GBS、并行配置做 warmup 后的 step time 与峰值显存对照；上面的旧 MoE 测量不能代表此配置。
 
 ### 接入现有训练脚本
 
