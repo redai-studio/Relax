@@ -23,6 +23,10 @@ class Backend:
         self.retired = False
         self.fenced = False
         self.forced = False
+        self.evicted = False
+
+    def eviction_requested(self, *, require_response: bool = False) -> bool:
+        return self.evicted
 
     def retire_elastic(self, deadline: float, *, drain: bool, fence: bool, force: bool) -> None:
         self.retired = True
@@ -88,6 +92,39 @@ def test_pending_replica_is_hidden_and_shrink_waits_for_admitted_request():
         assert pool.reserve("in", 1, 10)[0]["status"] == "NOOP"
 
 
+@pytest.mark.parametrize("evicted,monitor_polled", [(False, False), (True, False), (True, True)])
+def test_shrink_timeout_only_restores_healthy_routes(monkeypatch, evicted, monitor_polled):
+    pool = GenRMElasticPool(1, {0: BASELINE})
+    backend = Backend()
+
+    def bring_up(replica, _deadline):
+        replica.pool = backend
+        replica.endpoint = EXTRA
+
+    _, expand_id = pool.reserve("out", 2, 10)
+    pool.execute(expand_id, bring_up)
+    assert pool.admit("first") == BASELINE
+    pool.finish("first")
+    assert pool.admit("in-flight") == EXTRA
+
+    def expire_before_drain(drained, *, timeout):
+        assert not drained()
+        backend.evicted = evicted
+        if monitor_polled:
+            pool.fence_evicted_replicas()
+        return False
+
+    monkeypatch.setattr(pool._condition, "wait_for", expire_before_drain)
+    _, shrink_id = pool.reserve("in", 1, 10)
+    pool.execute(shrink_id, bring_up)
+    assert pool.status("in", shrink_id)["status"] == "FAILED"
+    assert {pool.admit("next"), pool.admit("other")} == ({BASELINE} if evicted else {BASELINE, EXTRA})
+    assert not pool.needs_cleanup()
+    pool.finish("in-flight")
+    pool.retry_cleanup()
+    assert backend.retired == evicted
+
+
 @pytest.mark.parametrize("keep_partial", [False, True])
 def test_scale_out_failure_applies_the_rollout_partial_success_policy(keep_partial):
     pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=keep_partial)
@@ -111,6 +148,26 @@ def test_scale_out_failure_applies_the_rollout_partial_success_policy(keep_parti
     assert pool.admit("new") == BASELINE
     assert pool.admit("another") == (EXTRA if keep_partial else BASELINE)
     assert pool.describe()["draining_replicas"] == 0
+
+
+@pytest.mark.parametrize("keep_partial", [False, True])
+def test_scale_out_does_not_publish_a_staged_replica_evicted_during_batch_startup(keep_partial):
+    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=keep_partial)
+    backends = [Backend(), Backend()]
+
+    def bring_up(replica, _deadline):
+        replica.pool = backends[replica.rank - 1]
+        replica.endpoint = ("judge-b", 16500 + replica.rank)
+        if replica.rank == 2:
+            backends[0].evicted = True
+
+    _, expand_id = pool.reserve("out", 3, 10)
+    pool.execute(expand_id, bring_up)
+    receipt = pool.status("out", expand_id)
+    assert receipt["status"] == ("PARTIAL" if keep_partial else "FAILED")
+    assert receipt["failed_engines"] == ["engine_1"]
+    assert receipt["engine_ids"] == (["engine_2"] if keep_partial else [])
+    assert [backend.retired for backend in backends] == [True, not keep_partial]
 
 
 def test_scale_out_cancel_during_startup_waits_for_candidate_cleanup():
@@ -230,6 +287,37 @@ def test_lost_scoring_response_removes_route_and_fences_the_backend_before_retir
 
     assert backend.retired and backend.fenced
     assert pool.describe()["draining_replicas"] == 0
+
+
+def test_force_scale_in_can_release_an_already_fenced_replica():
+    pool = GenRMElasticPool(1, {0: BASELINE})
+
+    class StalledBackend(Backend):
+        def retire_elastic(self, deadline: float, *, drain: bool, fence: bool, force: bool) -> None:
+            if not force:
+                raise TimeoutError("server stopped responding")
+            super().retire_elastic(deadline, drain=drain, fence=fence, force=force)
+
+    backend = StalledBackend()
+
+    def bring_up(replica, _deadline):
+        replica.pool = backend
+        replica.endpoint = EXTRA
+
+    _, expand_id = pool.reserve("out", 2, 10)
+    pool.execute(expand_id, bring_up)
+    assert pool.admit("baseline") == BASELINE
+    assert pool.admit("lost-response") == EXTRA
+    pool.finish("lost-response", uncertain=True)
+    pool.retry_cleanup()
+    assert pool.needs_cleanup()
+
+    receipt, shrink_id = pool.reserve("in", 0, 10, engine_urls=("http://judge-b:16500",), force=True)
+    assert receipt["status"] == "PENDING"
+    assert receipt["target_replicas"] == 1
+    pool.execute(shrink_id, bring_up)
+    assert pool.status("in", shrink_id)["removed_engines"] == ["engine_1"]
+    assert backend.forced and pool.describe()["draining_replicas"] == 0
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ express this via ``_resolve_placement``.
 """
 
 import time
+from collections.abc import Callable
 from typing import Any
 
 import ray
@@ -166,7 +167,13 @@ class MultiEngineManager:
     # ------------------------------------------------------------------
 
     def _init_engines(
-        self, ranks: list[int], *, timeout_s: float = _ENGINE_REBUILD_TIMEOUT_S, deadline: float | None = None, cleanup_on_failure: bool = True
+        self,
+        ranks: list[int],
+        *,
+        timeout_s: float = _ENGINE_REBUILD_TIMEOUT_S,
+        deadline: float | None = None,
+        cleanup_on_failure: bool = True,
+        wait_for_init: Callable | None = None,
     ) -> int:
         """Create actors for uninitialized or retired slot ranks, fire
         init.remote() for all of them, then await everything in one ray.get so
@@ -222,7 +229,7 @@ class MultiEngineManager:
             # Bounded: a bundle on a dead node never schedules, and an unbounded
             # ray.get would block the training step forever.
             timeout = timeout_s if deadline is None else max(0.0, deadline - time.monotonic())
-            ray.get(init_handles, timeout=timeout)
+            (wait_for_init or ray.get)(init_handles, timeout=timeout)
         except Exception:
             if cleanup_on_failure:
                 self._retire_engines(ranks)
