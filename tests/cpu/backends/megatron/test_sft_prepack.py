@@ -7,11 +7,30 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import torch
 
+from relax.utils.training.flops_counter import SequenceFlopsEstimator
+
 
 try:
     from relax.backends.megatron import actor as actor_module
 except (ImportError, AssertionError) as exc:
     pytest.skip(f"relax.backends.megatron.actor unavailable: {exc}", allow_module_level=True)
+
+
+def test_sft_prepack_flops_planner_uses_tp_alignment_and_rejects_media(monkeypatch):
+    monkeypatch.setattr(actor_module.mpu, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(actor_module.mpu, "get_context_parallel_world_size", lambda: 1)
+    actor = object.__new__(actor_module.MegatronTrainRayActor)
+    actor.args = Namespace(
+        max_tokens_per_gpu=9,
+        data_pad_size_multiplier=1,
+        flops_microbatch_packing=True,
+        _flops_workload_estimator=SequenceFlopsEstimator(1, 1),
+    )
+    plan = actor._plan_sft_flops_microbatches({"total_lengths": [5, 4]})
+    assert sorted(plan.partitions) == [[0], [1]]
+    assert not plan.dummy_offsets
+    with pytest.raises(ValueError, match="multimodal"):
+        actor._plan_sft_flops_microbatches({"total_lengths": [5, 4], "multimodal_train_inputs": {"image": object()}})
 
 
 def test_sft_prepacked_iterator_close_releases_device_batch_and_event():
