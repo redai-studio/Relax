@@ -137,6 +137,7 @@ def test_compute_metrics_from_samples_reports_agentic_metrics():
     ]
 
     args = SimpleNamespace(
+        opd_teacher_key=None,
         log_reward_category=None,
         reward_key=None,
         log_passrate=False,

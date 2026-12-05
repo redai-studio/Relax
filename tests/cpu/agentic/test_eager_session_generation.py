@@ -36,6 +36,12 @@ async def eventually(predicate):
 @asynccontextmanager
 async def harness(*, mode="train", **overrides):
     args = Namespace(
+        opd_teacher_delta_dir=None,
+        opd_teacher_eos_token_id=None,
+        opd_teacher_response_prefix_token_ids=None,
+        opd_student_eos_token_id=None,
+        opd_teacher_prompt_key=None,
+        opd_teacher_image_key=None,
         use_opd=False,
         fully_async=False,
         partial_rollout=False,

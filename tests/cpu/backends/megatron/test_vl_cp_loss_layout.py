@@ -65,6 +65,12 @@ def test_vl_cp_sft_loss_gradients_and_eval_match_unpartitioned(monkeypatch, cp_s
     )
     expected_grads = torch.autograd.grad(ref, (hidden, weight), retain_graph=True)
     args = Namespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
         opd_log_prob_top_k=0,
         recompute_loss_function_use_reentrant=True,
         qkv_format="thd",
@@ -159,6 +165,12 @@ def test_cp_chunked_sft_projects_only_supported_row_shapes(monkeypatch, mxfp8):
     model = torch.nn.Module()
     model.output_layer = head = Head()
     args = Namespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
         opd_log_prob_top_k=0,
         qkv_format="thd",
         loss_type="sft",
@@ -198,6 +210,12 @@ def test_contiguous_allgather_layout_is_preserved_without_bridge_metadata(monkey
     monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 2)
     monkeypatch.setattr(loss_module.mpu, "get_context_parallel_rank", lambda: 1)
     args = Namespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
         opd_log_prob_top_k=0,
         recompute_loss_function_use_reentrant=True,
         qkv_format="thd",

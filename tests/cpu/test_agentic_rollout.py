@@ -82,6 +82,9 @@ def _runtime_args(**overrides):
     base = {
         "use_opd": False,
         "opd_student_eos_token_id": None,
+        "opd_teacher_delta_dir": None,
+        "opd_teacher_eos_token_id": None,
+        "opd_teacher_response_prefix_token_ids": None,
         "agent_command": "python -c 'pass'",
         "agent_cwd": None,
         "agent_env": [],
@@ -168,6 +171,12 @@ async def test_resident_teacher_tracks_original_session(monkeypatch, cancel) -> 
         use_dynamic_global_batch_size=False,
         debug_rollout_only=False,
         save_debug_rollout_data=None,
+        opd_student_eos_token_id=None,
+        opd_teacher_delta_dir=None,
+        opd_teacher_eos_token_id=None,
+        opd_teacher_response_prefix_token_ids=None,
+        opd_teacher_prompt_key=None,
+        opd_teacher_image_key=None,
     )
     args.sglang_profile = False
     shard = runtime_mod._SessionShardBinding("shard", MagicMock())
@@ -3544,6 +3553,12 @@ async def test_agentic_reference_r3_resumes_and_transfers_original_routes(monkey
 
         await transfer_mod._transfer_batch_to_data_system(
             args=Namespace(
+                opd_teacher_delta_dir=None,
+                opd_teacher_eos_token_id=None,
+                opd_teacher_response_prefix_token_ids=None,
+                opd_student_eos_token_id=None,
+                opd_teacher_prompt_key=None,
+                opd_teacher_image_key=None,
                 train_backend="megatron",
                 advantage_estimator="grpo",
                 use_rollout_routing_replay=True,
