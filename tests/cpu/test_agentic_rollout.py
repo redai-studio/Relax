@@ -584,7 +584,7 @@ async def test_prepare_gate_defers_unstarted_groups_and_adhoc_refills_current_ga
         drop_group=SimpleNamespace(remote=AsyncMock()),
     )
     shard = SimpleNamespace(actor_name="shard", handle=handle, group_streams={}, next_session_number=0)
-    runtime = RuntimeDomain(Namespace(rollout_global_dataset=False), "train", [shard], concurrency=2)
+    runtime = RuntimeDomain(Namespace(use_opd=False, rollout_global_dataset=False), "train", [shard], concurrency=2)
 
     async def exit_before_first_ir(_mode: str, group_id: str, _requests: Any, *, startup_metrics_scope: str) -> None:
         stream = shard.group_streams[group_id]
@@ -630,7 +630,7 @@ async def test_prepare_gate_defers_unstarted_groups_and_adhoc_refills_current_ga
 async def test_cancelled_group_export_releases_shard_ownership(monkeypatch):
     handle = SimpleNamespace(drop_group=SimpleNamespace(remote=AsyncMock()))
     shard = SimpleNamespace(actor_name="shard", handle=handle, group_streams={})
-    runtime = RuntimeDomain(Namespace(rollout_global_dataset=False), "train", [shard], concurrency=1)
+    runtime = RuntimeDomain(Namespace(use_opd=False, rollout_global_dataset=False), "train", [shard], concurrency=1)
     loop = asyncio.get_running_loop()
     barrier = loop.create_future()
     barrier.set_result(True)
@@ -2219,6 +2219,7 @@ def _router_503() -> httpx.HTTPStatusError:
 def _router_recovery_shard():
     shard = _shard_new()
     shard.args = SimpleNamespace(
+        use_opd=False,
         fully_async=True,
         partial_rollout=False,
         partial_rollout_max_aborted_count=None,
@@ -3354,7 +3355,7 @@ async def test_managed_prepare_gate_does_not_bind_and_failed_fleet_injection_clo
     handles = [SimpleNamespace(set_lora_runtime=remote(AsyncMock()), shutdown=remote(AsyncMock())) for _ in range(2)]
     handles[1].set_lora_runtime.remote.side_effect = RuntimeError("failed injection")
     bindings = [SimpleNamespace(actor_name=f"shard-{i}", handle=handle) for i, handle in enumerate(handles)]
-    domain = RuntimeDomain(Namespace(), "train", bindings, concurrency=1)
+    domain = RuntimeDomain(Namespace(use_opd=False), "train", bindings, concurrency=1)
     with pytest.raises(RuntimeError, match="failed to configure"):
         await domain.bind_lora_runtime(object())
     for handle in handles:

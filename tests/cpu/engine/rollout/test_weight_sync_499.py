@@ -24,6 +24,7 @@ _post_generation = sglang_rollout._post_generation
 @pytest.mark.parametrize("finish_reason", ["abort", "stop"])
 async def test_routing_replay_abort_does_not_cache_logprob_placeholder(monkeypatch, finish_reason):
     args = SimpleNamespace(
+        use_opd=False,
         ci_test=False,
         sglang_router_ip="localhost",
         sglang_router_port=80,
