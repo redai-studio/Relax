@@ -111,7 +111,7 @@ def _make_engine():
 @pytest.mark.parametrize("timeout", [5, 60])
 def test_elastic_shutdown_uses_the_scale_deadline(monkeypatch, timeout):
     engine = _make_engine()
-    engine.process = SimpleNamespace(pid=100, exitcode=None, join=Mock())
+    engine.process = SimpleNamespace(pid=100, exitcode=None, join=Mock(), is_alive=Mock(return_value=False))
     process = Mock()
     process.children.return_value = []
     clock = _FakeClock()
