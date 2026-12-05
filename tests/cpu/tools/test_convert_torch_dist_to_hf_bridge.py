@@ -97,6 +97,14 @@ def test_build_lora_checkpoint_spec_rejects_half_pair():
         converter._build_lora_checkpoint_spec(metadata)
 
 
+@pytest.mark.parametrize("out_shape", [(3, 8, 2), (2, 8, 3)])
+def test_build_lora_checkpoint_spec_rejects_incompatible_expert_factors(out_shape):
+    prefix = "decoder.layers.0.mlp.experts.experts.linear_fc1.adapter."
+    metadata = _metadata({prefix + "linear_in.weight": (2, 2, 4), prefix + "linear_out.weight": out_shape})
+    with pytest.raises(ValueError, match="Incompatible LoRA factor shapes"):
+        converter._build_lora_checkpoint_spec(metadata)
+
+
 def test_assert_adapter_coverage_rejects_silent_adapter_drop():
     expected = {
         "decoder.layers.0.in_proj.adapter.linear_in.weight",
@@ -114,7 +122,59 @@ def test_adapter_coverage_uses_persistent_sharded_tensor_key():
             "decoder.layers.0.mlp.experts.linear_fc1.to_wrap.weight": SimpleNamespace(key="ignored"),
         }
     )
-    assert converter._adapter_checkpoint_keys_from_model([chunk]) == {persistent_key}
+    assert set(converter._adapter_checkpoint_paths([chunk]).values()) == {persistent_key}
+
+
+@pytest.mark.parametrize("source_tp", [4, 1])
+def test_checkpoint_load_restores_gdn_lora_rows_for_single_rank_export(monkeypatch, source_tp):
+    # Give every row a unique value in the HF projection order.
+    sizes = (4, 4, 12, 12, 4, 4)
+    expected = torch.arange(sum(sizes) * 2, dtype=torch.float32).reshape(-1, 2)
+    partitions = [section.chunk(source_tp) for section in expected.split(sizes)]
+    stored = torch.cat([part for rank in zip(*partitions, strict=True) for part in rank])
+    key = "language_model.decoder.layers.0.self_attention.in_proj"
+    inputs = {f"{key}.adapter.linear_in.weight": (2, 3), f"{key}.adapter.linear_out.weight": stored.shape}
+    fields = ("query", "key", "value", "z", "beta", "alpha")
+    spec = converter._build_lora_checkpoint_spec(
+        _metadata(inputs | {f"{key}.weight.{field}": (size, 3) for field, size in zip(fields, sizes, strict=True)})
+    )
+    # The model-local name can differ from the persistent DCP key.
+    chunk = torch.nn.Module()
+    chunk.proj = torch.nn.Module()
+    chunk.proj.linear_in = torch.nn.Linear(3, 2, bias=False)
+    chunk.proj.linear_out = torch.nn.Linear(2, sum(sizes), bias=False)
+    chunk.sharded_state_dict = lambda: {
+        name: SimpleNamespace(key=name.replace("proj.", f"{key}.adapter.")) for name in chunk.state_dict()
+    }
+    hooks = []
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.bridge.peft.utils",
+        SimpleNamespace(create_peft=lambda cfg: lambda chunks, training: chunks),
+    )
+    args = SimpleNamespace(lora_rank=2, lora_alpha=4, tensor_model_parallel_size=source_tp)
+    converter._register_lora_hook(SimpleNamespace(register_pre_wrap_hook=hooks.append), args, spec)
+    hooks[0]([chunk])
+    a = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+
+    def load(*args, **kwargs):
+        chunk.load_state_dict({"proj.linear_in.weight": a, "proj.linear_out.weight": stored})
+        # Bridge can retry with a state dict that aliases the live parameters.
+        chunk.load_state_dict(chunk.state_dict())
+        return [chunk]
+
+    def save(chunks, *args, **kwargs):
+        torch.testing.assert_close(chunks[0].proj.linear_out.weight, expected)
+        torch.testing.assert_close(chunks[0].proj.linear_in.weight, a)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.bridge.training.model_load_save",
+        SimpleNamespace(temporary_distributed_context=lambda backend: nullcontext()),
+    )
+    monkeypatch.setitem(sys.modules, "megatron.core.utils", SimpleNamespace(unwrap_model=lambda chunks: chunks))
+    bridge = SimpleNamespace(load_megatron_model=load, save_hf_pretrained=save)
+    converter._export_checkpoint(bridge, "checkpoint", "output", strict=True, lora_spec=spec)
 
 
 def test_checkpoint_precision_overrides_fp32_provider_default():
