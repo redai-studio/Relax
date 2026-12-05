@@ -152,7 +152,7 @@ def bind_teacher(args, sample: Sample) -> None:
 
 
 def _pick_teacher_url(args, sample: Sample) -> str:
-    routes_map = getattr(args, "opd_teacher_routes_map", None)
+    routes_map = args.opd_teacher_routes_map
     if routes_map:
         teacher_id = sample.metadata["teacher_id"]
         return _pick_replica(routes_map[teacher_id], sample, teacher_id)
