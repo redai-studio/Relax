@@ -19,6 +19,9 @@ def test_managed_teacher_colocate_uses_full_shared_pg(monkeypatch):
     monkeypatch.setattr(opd_utils, "create_managed_opd_teacher_manager", create_teacher)
 
     config = Namespace(
+        opd_teacher_delta_dir=None,
+        opd_teacher_routes=None,
+        opd_teacher_key=None,
         use_opd=True,
         opd_type="sglang",
         colocate=True,
