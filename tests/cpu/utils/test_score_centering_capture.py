@@ -24,6 +24,7 @@ from relax.utils.types import Sample
 
 def _args(**overrides):
     values = dict(
+        use_opd=False,
         advantage_estimator="score_centering",
         rollout_temperature=0.7,
         rollout_top_logprobs_num=2,

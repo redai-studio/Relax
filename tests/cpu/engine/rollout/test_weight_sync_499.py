@@ -242,7 +242,12 @@ async def test_standard_post_keeps_unrelated_499_visible(monkeypatch):
 
 
 def _router_args(**overrides):
-    values = {"fully_async": True, "router_cb_timeout_duration_secs": -1.99, "prefill_num_servers": None}
+    values = {
+        "fully_async": True,
+        "router_cb_timeout_duration_secs": -1.99,
+        "prefill_num_servers": None,
+        "use_opd": False,
+    }
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -370,6 +375,7 @@ class _GroupState:
 
 def _group_args(*, group_rm: bool) -> SimpleNamespace:
     return SimpleNamespace(
+        use_opd=False,
         group_rm=group_rm,
         partial_rollout=False,
         mask_offpolicy_in_partial_rollout=False,

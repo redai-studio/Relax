@@ -80,6 +80,7 @@ finally:
 
 def _runtime_args(**overrides):
     base = {
+        "use_opd": False,
         "agent_command": "python -c 'pass'",
         "agent_cwd": None,
         "agent_env": [],
@@ -410,6 +411,7 @@ def _group_export(group_id: str, *, row_count: int = 2) -> GroupExport:
 
 def _transfer_args(**overrides: Any) -> Namespace:
     args = {
+        "use_opd": False,
         "fully_async": False,
         "partial_rollout": False,
         "use_dynamic_global_batch_size": False,
