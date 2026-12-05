@@ -9,7 +9,7 @@ Target versions and commit pins are the `ARG *_COMMIT` values in `Dockerfile.npu
 | `megatron-adaptor.patch`                  | MegatronAdaptor 26.2.0_core_r0.18.0                | profile argparse duplicate-registration guard                                                                                                                                                                                                                                                                                                                                                                    |
 | `transformer-engine-npu.patch`            | TransformerEngineNPU 26.2.0_release_v2.17          | ring-attention write-back fast path and THD Ulysses a2a shape/order handling                                                                                                                                                                                                                                                                                                                                     |
 | `mindspeed-ops.patch`                     | MindSpeed-Ops 26.2.0                               | GDN chunk-index cache and NT de-specialization                                                                                                                                                                                                                                                                                                                                                                   |
-| `sglang-npu.patch`                        | sglang `eef42710c4507a506b`                        | Relax runtime compatibility: admin-auth legacy behavior, `torch_memory_saver` `cuda_graph` API compatibility, health-check sampling parameters, and NPU unquant MoE weights kept ND-contiguous instead of FRACTAL_NZ                                                                                                                                                                                              |
+| `sglang-npu.patch`                        | sglang `eef42710c4507a506b`                        | Relax runtime compatibility: admin-auth legacy behavior, `torch_memory_saver` `cuda_graph` API compatibility, health-check sampling parameters, NPU unquant MoE weights kept ND-contiguous instead of FRACTAL_NZ, legacy `data_parallel_rank` DP routing alias, and the transformers 5.16.1 pin                                                                                                                                 |
 | `sgl-kernel-npu.patch`                    | sgl-kernel-npu 2026.11.0.post4                     | unchanged from the 920 image                                                                                                                                                                                                                                                                                                                                                                                     |
 | `hyper-multicore-ready-init.patch`        | hyper-multicore 530be72 (`moonep` branch snapshot) | ready-state initialization race fix                                                                                                                                                                                                                                                                                                                                                                              |
 
@@ -32,8 +32,12 @@ before building the image) and `Dockerfile.npu` pins the branch head through
 `mindspeed-bridge-qwen3-vl-gdn-backend.patch` selects the Qwen3-VL GDN backend from
 `MINDSPEED_BRIDGE_GDN_BACKEND` when set, and otherwise uses the Bridge configuration.
 
-`mindspeed-bridge.patch`, `mindspeed-bridge-qwen4-exp.patch`, `mindspeed.patch` and
-`torch-memory-saver.patch` are intentionally not present in this NPU stack.
+The `turbo/` subdirectory holds the legacy patch set used by
+`docker/Dockerfile.npu_turbo_cann92` (Megatron Core v0.16.1, Megatron-Bridge
+v0.3.1, MindSpeed-Ops `7ccec744`): `megatron.patch`, `megatron-bridge.patch`,
+`mindspeed-ops.patch` and `mindspeed.patch`. It must not be used by the 26.2
+image. `mindspeed-bridge.patch`, `mindspeed-bridge-qwen4-exp.patch` and
+`torch-memory-saver.patch` are intentionally not present in the 26.2 NPU stack.
 
 Qwen4 custom operators are built from `ops-transformer feature/qwen4_exp`
 (`380a837b`): QSA (`qwen38_qsa`) and mHC (`mhc_tgr`) are separate vendor run

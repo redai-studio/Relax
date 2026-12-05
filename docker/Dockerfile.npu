@@ -100,7 +100,8 @@ RUN : "${OPS_TRANSFORMER_REPO:?OPS_TRANSFORMER_REPO must not be empty}" \
 FROM base as train
 
 # Ascend chip target, defaulting to 910C.
-ENV SOC_VERSION=ascend910_9391
+ARG SOC_VERSION=ascend910_9391
+ENV SOC_VERSION=${SOC_VERSION}
 
 # Megatron's TP/CP validation asserts this, and Ray workers inherit it from the
 # image unless the job's runtime_env overrides it. Set it here so a bare
@@ -316,7 +317,8 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
 
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constraint.txt && \
-    pip install ray==2.55.1 protobuf==6.33.6 fastokens==0.3.1 transformers==5.16.1 tokenizers==0.23.3
+    pip install ray==2.55.1 protobuf==6.33.6 fastokens==0.3.1 transformers==5.16.1 tokenizers==0.23.3 && \
+    python -m pip check
 
 # Clean caches.
 RUN pip cache purge && \
