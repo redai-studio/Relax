@@ -1252,18 +1252,23 @@ def policy_loss_function(
     #
     # The derivation runs only for a consumer — an active replay-capture step
     # or an active agentic-obs update — and only where the final pg-loss
-    # membership is provable in response coordinates. Provable means the loss
-    # path is one of the built-in combinations whose mask semantics this
+    # membership is provable in response coordinates. "Membership" here is the
+    # full PG dependency set — every log-prob whose gradient this update
+    # carries — not merely which per-token gates are zero. Provable means the
+    # loss path is one of the built-in combinations whose mask semantics this
     # module owns:
     # - score-centering excludes rows through its logit context instead of
     #   the mask, so its trained-token set cannot be encoded here;
     # - a custom tis function may drop tokens (ICEPOP zeroes out-of-band
     #   weights yet returns the input mask) or otherwise redefine membership;
-    # - GSPO derives its sequence ratio from the pre-gate masks, so a
-    #   token-dropping gate couples excluded log-probs into the retained
-    #   gradient — provable only when the gate keeps every token (the vanilla
-    #   tis path, which is why custom tis functions are excluded wholesale);
-    # - a custom pg-loss reducer owns its own mask contract.
+    # - a custom pg-loss reducer owns its own mask contract, and a top-level
+    #   custom loss may nest a built-in policy loss behind its own
+    #   token-filtering reducer with both custom-path fields left empty;
+    # - GSPO derives one sequence ratio from the pre-gate masks, so any
+    #   token-dropping gate (OPSM) couples the excluded log-probs into the
+    #   retained gradient: with a per-token OPD advantage, an OPSM-rejected
+    #   token still shapes the update through the shared ratio. A gate that
+    #   provably keeps every token (the vanilla tis path) stays derivable.
     # Under context parallelism the OPSM mask is CP-local (aligned with this
     # rank's advantages and per-token pg-loss, exactly what the
     # `pg_loss * opsm_mask` product above needs), while the input masks and
@@ -1285,6 +1290,8 @@ def policy_loss_function(
         and _micro_batch_cp_size(batch) == 1
         and getattr(args, "custom_tis_function_path", None) is None
         and getattr(args, "custom_pg_loss_reducer_function_path", None) is None
+        and getattr(args, "loss_type", "policy_loss") != "custom_loss"
+        and not (algorithm.kl_level == "sequence" and args.use_opsm)
     ):
         final_loss_masks = batch["loss_masks"]
         if args.use_opsm:

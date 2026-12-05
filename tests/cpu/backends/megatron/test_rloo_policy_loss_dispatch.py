@@ -417,7 +417,6 @@ def test_custom_tis_mask_rewrite_keeps_the_final_mask_unknown(monkeypatch, tmp_p
     from relax.utils.replay.capture import (
         CaptureConfig,
         begin_step,
-        current_step,
         disable,
         enable,
         end_step,
@@ -496,15 +495,20 @@ def test_custom_tis_mask_rewrite_keeps_the_final_mask_unknown(monkeypatch, tmp_p
         )
         loss.backward()
     finally:
-        step = current_step()
         end_step()
         disable()
 
-    assert step is not None
-    assert "final_loss_masks" not in step.tensors
-    # The input masks are still captured, and the custom tis rewrite still
-    # drives the training objective: the rejected sample's gradient is zero.
-    torch.testing.assert_close(step.loss_masks_tensor, torch.ones(6), rtol=0, atol=0)
+    # Verified against the written bundle, not the in-memory accumulator: no
+    # final_loss_masks payload may exist in either the tensors or the manifest.
+    from relax.utils.replay.bundle import BundleReader
+
+    loaded = BundleReader(tmp_path / "b-tis").load()
+    assert "final_loss_masks" not in loaded.tensors
+    assert "final_loss_masks" not in loaded.manifest.payloads
+    # The input masks travel in the index samples (all ones here), and the
+    # custom tis rewrite still drives the training objective: the rejected
+    # sample's gradient is zero.
+    assert all(value == 1 for sample in loaded.index.samples for value in sample.loss_mask)
     torch.testing.assert_close(log_probs.grad[2:], torch.zeros(4, dtype=torch.float64), rtol=0, atol=0)
 
 
@@ -603,6 +607,33 @@ def test_final_loss_masks_reach_the_consumption_record(monkeypatch):
     loss, _metrics = loss_module.policy_loss_function(
         args=_args(),
         batch={**batch, "__is_dummy__": True},
+        logits=torch.empty(1, 1, 1),
+        sum_of_sample_mean=lambda values: values.sum(),
+    )
+    assert recorded == []
+
+    # GSPO derives one sequence ratio from the pre-gate masks, so an OPSM gate
+    # that drops a token couples the excluded log-prob into the retained
+    # gradient (with a per-token OPD advantage the rejected token still shapes
+    # the update through the shared ratio): the membership set cannot be
+    # encoded as a response mask, so the hook must stay silent even though
+    # every other gate condition passes.
+    recorded.clear()
+    loss, _metrics = loss_module.policy_loss_function(
+        args=_args(advantage_estimator="gspo"),
+        batch=batch,
+        logits=torch.empty(1, 1, 1),
+        sum_of_sample_mean=lambda values: values.sum(),
+    )
+    assert recorded == []
+
+    # A top-level custom loss may nest a built-in policy loss behind its own
+    # token-filtering reducer with both custom-path fields empty, so its
+    # membership contract is unknown too.
+    recorded.clear()
+    loss, _metrics = loss_module.policy_loss_function(
+        args=_args(loss_type="custom_loss"),
+        batch=batch,
         logits=torch.empty(1, 1, 1),
         sum_of_sample_mean=lambda values: values.sum(),
     )

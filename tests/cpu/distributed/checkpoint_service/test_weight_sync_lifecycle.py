@@ -197,7 +197,15 @@ def _wire_adapter_publish(backend, monkeypatch, *, adapter_loaded, fail_receipt=
     backend.lock = Mock()
     backend.lock.acquire.remote.return_value = "lock_acquired"
     backend.lock.release.remote.return_value = "lock_released"
-    backend.rollout_engines[0].flush_cache.remote.side_effect = lambda: "flush_cache"
+
+    def flush_cache(**kwargs):
+        # The versioned-hicache topology makes the producer stamp every flush
+        # with the version it flushed for; the adapter-publish path flushes
+        # before the stamp advances, so this stays the pre-publish version.
+        assert kwargs == {"weight_version": str(backend.weight_version)}
+        return "flush_cache"
+
+    backend.rollout_engines[0].flush_cache.remote.side_effect = flush_cache
     timeline = []
     requests = {}
 
@@ -273,8 +281,8 @@ def test_adapter_stamp_receipt_failure_keeps_generation_paused(rollout_backend, 
 
     The stamp is what lets generation labels follow each adapter publish, so a
     stamp the engines never confirmed must not look published: the push error
-    is shared to every rank, the lock is still released, and generation is never
-    resumed. This test covers the failed receipt and lock release.
+    is shared to every rank, the lock is still released, and generation is
+    never resumed. This test covers the failed receipt and lock release.
     """
     backend, _, _ = rollout_backend
     backend.weight_version = 3

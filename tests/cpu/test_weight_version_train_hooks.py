@@ -287,7 +287,9 @@ def test_final_loss_mask_bytes_count_toward_the_update_budget(tmp_path, fake_mpu
     # unknown instead of retaining the oversized tensors. The cap is sized so
     # the input capture passes (7 scalars-and-mask values * 4 bytes) while the
     # final mask (4 float32 tokens) pushes past it; the executor's own cap is
-    # 8x this value, so the write still lands.
+    # 8x this value, so the write still lands. The degradation is asserted by
+    # its observable resources — nothing retained, null on disk — not by the
+    # private flag's representation.
     fake_mpu()
     monkeypatch.setattr(train_hooks, "_MAX_UPDATE_BYTES", 40)
     args = _train_args(tmp_path)
@@ -296,7 +298,6 @@ def test_final_loss_mask_bytes_count_toward_the_update_budget(tmp_path, fake_mpu
         state = train_hooks._CURRENT.get()
         train_hooks.capture_training_input(data)
         train_hooks.record_final_loss_masks([torch.ones(4)], data["response_lengths"], micro_batch_index=0)
-        assert state.final_mask_ok is False
         assert state.final_snapshots == []
         train_hooks.record_optimizer_result(successful=True)
     train_hooks.close_train_appenders()
