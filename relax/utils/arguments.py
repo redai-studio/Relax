@@ -1672,6 +1672,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
 
             parser.add_argument(
+                "--balance-by-flops",
+                action="store_true",
+                default=False,
+                help=(
+                    "Pack global microbatches by model-estimated FLOPs, then assign whole microbatches to DP ranks. "
+                    "Retains token limits; requires dynamic batching and enables --balance-data. "
+                    "Supports text SFT and synchronous RL."
+                ),
+            )
+            parser.add_argument(
                 "--use-dynamic-batch-size",
                 action="store_true",
                 default=False,
@@ -5003,6 +5013,10 @@ def relax_validate_args(args):
 
     if args.enable_mtp_training:
         assert args.mtp_num_layers, "mtp_num_layers must be set when enable_mtp_training is set"
+
+    from relax.utils.data.flops_balancing import validate_flops_balancing
+
+    validate_flops_balancing(args)
 
     if args.eval_max_context_len is None:
         logger.info(
