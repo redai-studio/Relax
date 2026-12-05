@@ -364,8 +364,42 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
+def _run_scheduler_with_qwen4_patch(
+    *args: Any, scheduler_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
+) -> Any:
+    """Apply the Qwen4 hot-patch inside scheduler subprocesses."""
+    from relax.backends.sglang.qwen4_patch import apply_patch
+
+    apply_patch()
+    if scheduler_entrypoint is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        scheduler_entrypoint = run_scheduler_process
+    return scheduler_entrypoint(*args, **kwargs)
+
+
+def _run_detokenizer_with_qwen4_patch(
+    *args: Any, detokenizer_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
+) -> Any:
+    """Apply the Qwen4 hot-patch inside detokenizer subprocesses."""
+    from relax.backends.sglang.qwen4_patch import apply_patch
+
+    apply_patch()
+    if detokenizer_entrypoint is None:
+        from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
+
+        detokenizer_entrypoint = run_detokenizer_process
+    return detokenizer_entrypoint(*args, **kwargs)
+
+
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
     """Launch the server with the capture hooks configured by its engine."""
+    from relax.backends.sglang.qwen4_patch import apply_patch, is_qwen4_moe_model
+
+    qwen4_moe = is_qwen4_moe_model(getattr(server_args, "model_path", None))
+    if qwen4_moe:
+        apply_patch()
+
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
 
@@ -389,6 +423,15 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
         launch_kwargs["run_scheduler_process_func"] = functools.partial(
             _run_scheduler_with_model_loading_timeout,
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
+    if qwen4_moe:
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            _run_scheduler_with_qwen4_patch,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
+        launch_kwargs["run_detokenizer_process_func"] = functools.partial(
+            _run_detokenizer_with_qwen4_patch,
+            detokenizer_entrypoint=launch_kwargs.get("run_detokenizer_process_func"),
         )
     launch_server(server_args, **launch_kwargs)
 
@@ -810,6 +853,10 @@ class SGLangEngine(RayActor):
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
+        from relax.backends.sglang.qwen4_patch import apply_patch, is_qwen4_moe_model
+
+        if is_qwen4_moe_model(server_args_dict.get("model_path")):
+            apply_patch()
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
