@@ -3,7 +3,8 @@
 基线：Relax `ea3f0cee94b9400cfe1591beb4f2dbfe712d362c`。测试日期：2026-10-30。
 对应 [official task 14](https://github.com/redai-studio/community/blob/main/contributor-program/2026-cohort-2/official-task.md#task-14)。
 
-原始矩阵、profile 和 reference 文件保留 2026-10-30 的历史测量。分支现已同步主分支 `809b27cd`；
+原始矩阵、profile 和 reference 文件保留 2026-10-30 的历史测量。分支于 2026-11-30 同步 `809b27cd`，
+并于 2026-12-05 再次同步主分支 `49957879`；
 主分支新增轨迹记录、回放校验及“先发布结果、再异步物理清理”的生命周期。兼容性验证使用当前代码，
 原始文件不改写；同步后的回归和重放结果单独记录。
 
@@ -23,7 +24,8 @@
   已接受的终态导出会完成，再转发取消；取消 asyncio Future 不会提前释放仍在执行的线程槽位。
 - 保留主分支的单次逻辑发布和后台物理清理所有权：结果发布后，清理任务仍由 Shard 跟踪。
   shutdown 收尾 Group 并等待后台清理，再关闭导出 worker，最后关闭后端和记录器；
-  executor 仅在已无运行作业时 join，后端清理未确认时保留其所有权并允许重试关闭。
+  executor 仅在已无运行作业时 join。后端或 Group 清理未确认时，先关闭轨迹/native 诊断记录器，
+  保留后端及 LoRA 所有权，再抛错并允许重试关闭；正常路径仍由后端统一关闭 native recorder。
 - 保留原有训练字段组装、拷贝隔离、错误映射、API 和 Ray 资源配置。
 
 采用持锁的终态所有权边界，是因为仅检查 `FINALIZING` 不足以冻结状态：
@@ -305,3 +307,27 @@ payload 与重建 Sample 内容散列匹配，导出 ID 均合法且唯一。三
 第一条后台运行的导出超过最短窗口，工具按既有规则延长窗口并完整排空探针。每次均完成 16 条完整轨迹，
 没有截断导出或丢弃短请求。测量仍来自共享 CPU 开发机，不代表 GPU 训练吞吐。
 本轮 JSON 写入临时目录，2026-10-30 的四份原始证据文件保持不变。
+
+## 主分支同步验证（2026-12-05）
+
+同步 `49957879` 时，关闭流程中的冲突保留主分支的并行 Group 清理、外部资源回执、完整控制请求重试窗口，
+以及未确认清理时先关闭诊断记录器再报错的行为。导出 worker 在计算未确认状态、关闭任何记录器之前排空。
+benchmark fixture 初始化新增回执和 eager 状态；上游清理回归 fixture 使用真实 `SessionExportWorker`。
+
+- 导出 worker、eager Session、清理结果保留、fleet shutdown 及后端关闭重试：**60 passed**。
+- 实际轨迹记录器关闭与 managed LoRA shutdown 幂等性：**2 passed**。
+- 真实 HTTP/Ray 烟测：**1 passed in 72.86s**。每个变体完成全部 4 条 128K 导出、40 次 chat 和 40 次 health；
+  训练内容相同，取消及 gate 交错检查通过，所有清理计数与残留自有 Ray 进程数均为零。
+- 兼容性重放覆盖 8K、128K / 并发 8 / rich，每个变体导出 4 条轨迹、运行一对进程，训练及重建内容相同。
+  8K 每个变体完成 200 个短请求；128K 同步/后台分别完成 223、225 个，全部计划探针均已排空。
+
+本次重放使用以下命令；它是兼容性检查，不替代 2026-11-30 的三对重复性能测量：
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+python -m scripts.benchmarks.benchmark_session_export \
+  --lengths 8192 131072 --concurrencies 8 --exports 4 --repeats 1 \
+  --min-window 1 --rich --json-out /tmp/session-export-compatibility.json
+```
+
+本轮未重跑较大回归套件、完整性能矩阵或 GPU 训练；上述历史结果仍按原测试日期保留，不作为新主分支的运行结果。

@@ -151,9 +151,11 @@ async def test_native_image_opd_manager_completes_real_rollout_and_teacher_prefi
     endpoint = urlparse(os.environ["OPD_GPU_ENDPOINT"])
     args = SimpleNamespace(
         opd_token_selection=selection,
+        opd_student_eos_token_id=None,
         opd_log_prob_top_k=4,
         opd_kl_coef=1.0,
         opd_loss_coef=0.0,
+        opd_fkl_entropy_gate=False,
         opd_teacher_url=os.environ["OPD_GPU_ENDPOINT"].rstrip("/") + "/generate",
         opd_teacher_routes_map=None,
         opd_teacher_timeout_s=300,

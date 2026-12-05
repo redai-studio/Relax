@@ -241,6 +241,8 @@ def _worker(rank: int, root: str, compact_muon: bool) -> None:
         hf_checkpoint=str(Path(root) / "hf"),
         ref_load=None,
         load_main_params_from_ckpt=False,
+        mtp_only_training=False,
+        warm_hf_checkpoint_page_cache=False,
     )
 
     class TinyModel(MegatronModule):
@@ -335,7 +337,7 @@ def _worker(rank: int, root: str, compact_muon: bool) -> None:
             [ddp],
         )
         assert len(optimizer.chained_optimizers) == 2
-        return [ddp], optimizer, SimpleNamespace(step=lambda **_: None)
+        return [ddp], optimizer, SimpleNamespace(step=lambda **_: None, mtp_only_training=False)
 
     def tiny_mapping_registry(bridge):
         return MegatronMappingRegistry(

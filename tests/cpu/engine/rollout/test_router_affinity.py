@@ -57,6 +57,7 @@ async def test_generate_routes_prompt_groups_and_sessions(monkeypatch, router_ar
     """Exercise request construction; only tokenizer loading and HTTP transport
     are isolated."""
     args = SimpleNamespace(
+        use_opd=False,
         ci_test=False,
         fully_async=False,
         sglang_router_ip="localhost",
@@ -64,10 +65,12 @@ async def test_generate_routes_prompt_groups_and_sessions(monkeypatch, router_ar
         sglang_router_policy=None,
         router_policy="cache_aware",
         sglang_speculative_algorithm=None,
+        advantage_estimator="grpo",
         use_rollout_routing_replay=False,
         use_rollout_indexer_replay=False,
         lora_rank=0,
         lora_adapter_mode=False,
+        prefill_num_servers=None,
     )
     vars(args).update(router_args)
     await _assert_generation_routing(monkeypatch, args, expected_keys)
@@ -83,6 +86,7 @@ async def test_generate_uses_primary_yaml_model_topology(monkeypatch, tmp_path, 
     config = tmp_path / "engines.yaml"
     config.write_text(yaml.safe_dump({"sglang": [{"name": str(i), "engine_groups": g} for i, g in enumerate(groups)]}))
     args = SimpleNamespace(
+        use_opd=False,
         ci_test=False,
         fully_async=False,
         sglang_config=str(config),
@@ -93,10 +97,12 @@ async def test_generate_uses_primary_yaml_model_topology(monkeypatch, tmp_path, 
         router_prefill_policy="cache_aware",
         router_decode_policy="consistent_hashing",
         sglang_speculative_algorithm=None,
+        advantage_estimator="grpo",
         use_rollout_routing_replay=False,
         use_rollout_indexer_replay=False,
         lora_rank=0,
         lora_adapter_mode=False,
+        prefill_num_servers=None,
     )
     _resolve_sglang_config(args)
     expected_keys = ["first", "second", "third", "ungrouped"] if first_model_pd else ["0", "0", "1", "ungrouped"]

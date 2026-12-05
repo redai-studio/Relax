@@ -28,6 +28,7 @@ def _args(**overrides) -> Namespace:
         "use_gloo_process_groups": True,
         "sft_chunked_logits": False,
         "enable_mtp_training": False,
+        "mtp_only_training": False,
         "calculate_per_token_loss": False,
         "lora_rank": 0,
         "hidden_dropout": 0.0,
@@ -46,6 +47,7 @@ def _args(**overrides) -> Namespace:
         "seq_length": 2048,
     }
     values.update(overrides)
+    values.setdefault("enable_mtp_training", False)
     return Namespace(**values)
 
 

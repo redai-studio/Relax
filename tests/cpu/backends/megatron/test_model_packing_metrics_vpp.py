@@ -52,6 +52,7 @@ def test_train_one_step_counts_each_logical_microbatch_once(
     model_module = pytest.importorskip("relax.backends.megatron.model")
 
     args = Namespace(
+        recompute_loss_function=False,
         advantage_estimator="score_centering" if score_centering else None,
         loss_type="policy_loss" if score_centering else "sft",
         allgather_cp=False,
@@ -75,6 +76,8 @@ def test_train_one_step_counts_each_logical_microbatch_once(
         use_opd=False,
         use_rollout_indexer_replay=replay,
         uses_unsplit_forward=False,
+        use_dynamic_batch_size=False,
+        opd_fkl_entropy_gate=False,
     )
     batch = {
         "full_loss_masks": None,
@@ -89,7 +92,11 @@ def test_train_one_step_counts_each_logical_microbatch_once(
     monkeypatch.setattr(model_module, "get_batch", lambda *_args, **_kwargs: dict(batch))
     monkeypatch.setattr(model_module, "should_bypass_main_output_layer", lambda _args: chunked)
     monkeypatch.setattr(model_module, "_bypass_output_layer", lambda *a, **k: nullcontext(None))
-    monkeypatch.setattr(model_module, "get_model_config", lambda _: SimpleNamespace(cross_entropy_loss_fusion=False))
+    monkeypatch.setattr(
+        model_module,
+        "get_model_config",
+        lambda _: SimpleNamespace(cross_entropy_loss_fusion=False, mtp_only_training=False),
+    )
     monkeypatch.setattr(IndexerReplay, "forward_stage", lambda: nullcontext())
     monkeypatch.setattr(model_module.capture_hooks, "begin_step_for", lambda *_args: None)
     monkeypatch.setattr(model_module.capture_hooks, "end_step_for", lambda: None)

@@ -75,15 +75,15 @@ def rollout_kinds(args: Any) -> frozenset[str]:
 
 
 def _supports_reference_training(args: Any, kinds: frozenset[str]) -> bool:
-    if getattr(args, "train_backend", None) != "megatron":
+    if args.train_backend != "megatron":
         return False
-    if getattr(args, "fully_async", False) or getattr(args, "hybrid", False):
+    if args.fully_async or args.hybrid:
         return kinds.issubset({"moe", "mm_embedding"})
     return args.colocate
 
 
 def _r3_unsupported_layout(args: Any) -> str | None:
-    if getattr(args, "qkv_format", "thd") != "thd":
+    if args.qkv_format != "thd":
         return "QKV layouts other than packed THD"
     if getattr(args, "dynamic_context_parallel", False):
         return "dynamic context parallelism"
@@ -103,12 +103,12 @@ def default_reference_r3(args: Any) -> bool:
         and _supports_reference_training(args, rollout_kinds(args))
         and _r3_unsupported_layout(args) is None
         and not is_offline_mode(args)
-        and not getattr(args, "debug_train_only", False)
+        and not args.debug_train_only
         and not getattr(args, "load_forge_rollout_data", None)
-        and getattr(args, "rollout_function_path", "relax.engine.rollout.sglang_rollout.generate_rollout")
+        and args.rollout_function_path
         in {"relax.engine.rollout.sglang_rollout.generate_rollout", "relax.agentic.rollout.generate_rollout"}
-        and not getattr(args, "custom_generate_function_path", None)
-        and not getattr(args, "custom_convert_samples_to_train_data_path", None)
+        and not args.custom_generate_function_path
+        and not args.custom_convert_samples_to_train_data_path
         and (args.rollout_external or getattr(args, "sglang_pp_size", 1) == 1)
     )
 
@@ -117,13 +117,13 @@ def validate_reference_training(args: Any) -> None:
     """Reject deployment paths whose reference consumers are not wired."""
     kinds = rollout_kinds(args)
     if not references_enabled():
-        if "moe" in kinds and getattr(args, "fully_async", False) and not getattr(args, "hybrid", False):
+        if "moe" in kinds and args.fully_async and not args.hybrid:
             if (layout := _r3_unsupported_layout(args)) is not None:
                 raise ValueError(f"Fully async R3 does not support {layout}")
         return
     if not kinds:
         return
-    if getattr(args, "load_debug_rollout_data", None) is not None:
+    if args.load_debug_rollout_data is not None:
         raise ValueError(
             "--load-debug-rollout-data cannot restore live replay references. "
             "For a dump containing full routes, set RELAX_REPLAY_REFERENCES=0 "

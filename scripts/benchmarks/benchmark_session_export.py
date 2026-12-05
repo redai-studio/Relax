@@ -99,10 +99,14 @@ def make_shard(mode: str = "thread") -> Any:
         agentic_session_lifecycle=True, use_rollout_routing_replay=False, num_layers=2, moe_router_topk=2
     )
     shard._groups = {}
+    shard._resource_release_receipts = {}
     shard._session_records = {}
     shard._closed = False
     shard._train_generation_open = False
     shard._generation_gate_lock = asyncio.Lock()
+    shard._standalone_eager_scope = False
+    shard._eager_shutdown = False
+    shard._eager_gate_lock = asyncio.Lock()
     shard._agent_cleanup_tasks = set()
     shard._pending_backend_cleanups = {}
     shard._state_revision = 0

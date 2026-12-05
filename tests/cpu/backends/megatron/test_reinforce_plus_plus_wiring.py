@@ -50,6 +50,7 @@ def test_compute_advantages_and_returns_wires_baseline_contract(monkeypatch, tmp
             use_opd=False,
             normalize_advantages=True,
             dynamic_context_parallel=False,
+            opd_fkl_entropy_gate=False,
         )
         rollout_data = {
             "log_probs": [torch.zeros(2), torch.zeros(2)],

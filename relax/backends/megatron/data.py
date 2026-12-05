@@ -20,7 +20,7 @@ from relax.engine.sft.runtime import is_embedding_sft_mode, is_preference_mode, 
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
 from relax.utils.data.data import get_minimum_num_micro_batch_size
-from relax.utils.data.packing import get_binpack_partitions
+from relax.utils.data.packing import get_binpack_partitions, padded_document_length, vl_cp_document_alignment
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -567,7 +567,7 @@ def get_batch(
         # bridge Qwen3VLModel.forward (used for Qwen3-VL and text-only
         # Qwen3.5 / Qwen3.6 sharing the same architecture) expects per-sample
         # BSHD-padded input_ids + attention_mask, and re-derives the THD
-        # packing internally with align_size = tp*cp*2.  Provide unsplit
+        # packing internally with document-aligned lengths.  Provide unsplit
         # inputs and a matching packed_seq_params so the caller-side cu_seqlens
         # agrees with what the bridge derives from attention_mask.
         # Mirrors verl's build_vlm_attn_mask_thd + preprocess_thd_engine.
@@ -578,11 +578,12 @@ def get_batch(
         needs_unsplit_input = is_vl_model or has_mm_inputs or getattr(get_args(), "uses_unsplit_forward", False)
         if needs_unsplit_input and cp_size > 1:
             tp_size = mpu.get_tensor_model_parallel_world_size()
-            align_size = tp_size * cp_size * 2
+            args = get_args()
+            align_size = vl_cp_document_alignment(args, tp_size, cp_size)
             device = batch_device
 
             seqlens = [t.size(0) for t in tokens]
-            seqlens_padded = [(s + align_size - 1) // align_size * align_size for s in seqlens]
+            seqlens_padded = [padded_document_length(s, align_size) for s in seqlens]
             cu_seqlens_padded = torch.zeros(len(tokens) + 1, dtype=torch.int32, device=device)
             cu_seqlens_padded[1:] = torch.cumsum(torch.tensor(seqlens_padded, dtype=torch.int32, device=device), dim=0)
             max_seqlen_padded = max(seqlens_padded)
@@ -606,6 +607,8 @@ def get_batch(
                 cu_seqlens_q_padded=cu_seqlens_padded,
                 cu_seqlens_kv_padded=cu_seqlens_padded,
             )
+            if getattr(args, "qwen38_sft_mok_packing", False):
+                vlm_packed_seq_params.qwen38_sft_document_alignment = align_size
             # Preserve producer-owned physical boundaries for QSA without device synchronization.
             select_offsets = [0]
             for length in seqlens_padded:
@@ -633,7 +636,7 @@ def get_batch(
             # Bridge returns per-document zigzag CP outputs even when attention
             # uses allgather CP. Loss slicing must follow the output layout.
             batch["cp_output_is_zigzag"] = True
-            # Per-sample tp*cp*2-aligned lengths consumed by loss helpers so
+            # Per-sample physical lengths consumed by loss helpers so
             # their per-sample chunking matches bridge's preprocess_packed_seqs.
             batch["padded_total_lengths"] = seqlens_padded
 
@@ -804,7 +807,7 @@ def get_batch(
     # Bridge-aligned MTP labels/loss_mask for the VL+THD+CP unsplit path.
     # Legacy `batch["tokens"]` / `batch["full_loss_masks"]` use per-sample
     # align=2*cp_size + global pad, but the bridge's preprocess_packed_seqs
-    # repacks hidden_states with per-sample align=tp*cp*2 (matching
+    # repacks hidden_states with per-document alignment (matching
     # vlm_packed_seq_params). The two per-rank lengths diverge, so MTP labels
     # must mirror the bridge layout: per-sample pad to seqlens_padded[i],
     # then CP-slice with the standard 2-chunk pattern, then concat.
@@ -924,20 +927,37 @@ def get_batch(
 
     if (
         Envs.RELAX_SFT_SELECTIVE_LOGITS
-        and cp_size == 1
         and qkv_format == "thd"
-        and (not has_mm_inputs or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
-        and "unsplit_tokens" not in batch
-        and "vlm_packed_seq_params" not in batch
         and getattr(get_args(), "loss_type", None) == "sft"
         and getattr(get_args(), "sft_chunked_logits", False)
     ):
-        from .selective_logits import prepare_selective_logits, prepare_selective_logits_from_cpu_masks
+        from .selective_logits import (
+            prepare_selective_logits,
+            prepare_selective_logits_from_cpu_masks,
+            prepare_selective_logits_zigzag,
+        )
 
-        if batch_device.type == "cpu":
-            prepare_selective_logits(batch, get_args())
-        elif batch.get("selective_loss_masks_cpu") is not None:
-            prepare_selective_logits_from_cpu_masks(batch, get_args())
+        cpu_batch = batch_device.type == "cpu"
+        cpu_masks = batch.get("selective_loss_masks_cpu") is not None
+        if cp_size == 1:
+            if (
+                (not has_mm_inputs or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
+                and "unsplit_tokens" not in batch
+                and "vlm_packed_seq_params" not in batch
+            ):
+                if cpu_batch:
+                    prepare_selective_logits(batch, get_args())
+                elif cpu_masks:
+                    prepare_selective_logits_from_cpu_masks(batch, get_args())
+        elif (
+            (cpu_batch or cpu_masks)
+            # Text-only SFT samples can carry empty multimodal slots.
+            and not any(multimodal_train_inputs or ())
+            and not replay_mm
+            and not allgather_cp
+            and getattr(packed_seq_params, "cp_partition_mode", None) != "contiguous"
+        ):
+            prepare_selective_logits_zigzag(batch, get_args(), cp_size, cp_rank, masks_aligned=cpu_batch)
 
     if (
         batch.get("selective_logit_rows") is not None
@@ -948,7 +968,12 @@ def get_batch(
         logger.info(
             "Selective logits first microbatch: main selected/full=%s, MTP selected=%s",
             [(rows.numel(), full) for full, rows in batch["selective_logit_rows"]],
-            [rows.numel() for rows in getattr(packed_seq_params, "relax_sft_selective_mtp_rows", ())],
+            [
+                rows.numel()
+                for rows in getattr(
+                    batch.get("vlm_packed_seq_params", packed_seq_params), "relax_sft_selective_mtp_rows", ()
+                )
+            ],
         )
     batch.pop("selective_loss_masks_cpu", None)
     for packed_key in ("packed_seq_params", "vlm_packed_seq_params"):
@@ -960,7 +985,10 @@ def get_batch(
                     total - response
                     for total, response in zip(batch["total_lengths"], batch["response_lengths"], strict=True)
                 ]
+    # SC candidate tables stay on the host until the loss stage consumes them.
+    host_topk = {key: batch.pop(key) for key in ("rollout_topk_token_ids", "rollout_topk_log_probs") if key in batch}
     batch = move_tensors_to_device(batch, batch["tokens"].device)
+    batch.update(host_topk)
     if pack_device is not None:
         batch = PrepackedBatch(batch)
     if getattr(get_args(), "_relax_qwen35_optimized", False):
@@ -1439,8 +1467,8 @@ def get_data_iterator(
             or rollout_data.get("multimodal_train_inputs") is not None
         )
         if args.qkv_format == "thd" and cp_size > 1 and needs_unsplit_input:
-            alignment = mpu.get_tensor_model_parallel_world_size() * cp_size * 2
-            samples = [(length + alignment - 1) // alignment * alignment for length in samples]
+            alignment = vl_cp_document_alignment(args, mpu.get_tensor_model_parallel_world_size(), cp_size)
+            samples = [padded_document_length(length, alignment) for length in samples]
         num_microbatches = []
         step_offsets = np.cumsum([0, *step_local_sample_counts]).tolist()
         for i in range(num_steps_per_rollout):
@@ -1574,6 +1602,7 @@ def log_rollout_data(
             getattr(args, "is_vl_model", False)
             or rollout_data.get("multimodal_train_inputs") is not None
             or getattr(args, "uses_unsplit_forward", False),
+            args=args,
         )
 
         for key, val in rollout_data.items():

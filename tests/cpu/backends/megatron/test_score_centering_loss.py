@@ -76,6 +76,7 @@ def _args(**overrides):
     values = dict(
         advantage_estimator="score_centering",
         loss_type="policy_loss",
+        opd_log_prob_top_k=0,
         task_type="causal_lm",
         score_centering_vocab_size=5,
         rollout_temperature=0.7,
@@ -91,6 +92,7 @@ def _args(**overrides):
         get_mismatch_metrics=False,
         custom_pg_loss_reducer_function_path=None,
         score_centering_is="none",
+        mtp_only_training=False,
         score_centering_tis_clip=2.0,
         score_centering_mis_low=0.5,
         score_centering_mis_high=5.0,
