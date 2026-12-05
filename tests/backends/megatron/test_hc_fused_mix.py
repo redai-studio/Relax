@@ -178,8 +178,9 @@ def test_hc_fusion_fp32_fallback_and_output_mixer(runtime):
 
 
 @gpu
+@pytest.mark.parametrize(("hidden_size", "rank"), [(2560, 320), (2048, 256)])
 @pytest.mark.parametrize(("combine", "triton"), [(False, False), (True, False), (True, True)])
-def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine, triton):
+def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine, triton, hidden_size, rank):
     make, original = runtime
     monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "true" if triton else "0")
     if triton:
@@ -188,7 +189,7 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine
         triton_spy = Mock(wraps=hc_triton_mix.triton_mix)
         monkeypatch.setattr(hc_triton_mix, "triton_mix", triton_spy)
     torch.manual_seed(42)
-    model = make(combine, hidden_size=2560, rank=320)
+    model = make(combine, hidden_size=hidden_size, rank=rank)
     # With 513 rows, the 256 RMSNorm splits must accumulate across rows.
     republished_rows = 513 if triton else 19
     for rows in (11, republished_rows):
@@ -199,7 +200,7 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine
             with torch.no_grad():
                 norm.set_(flat[1:].copy_(norm))
             assert norm.data_ptr() % 16 == norm.element_size()
-        x = torch.randn(rows, 1, 10240, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        x = torch.randn(rows, 1, 4 * hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         expected = tuple(t for t in original(model, x) if t is not None)
         outputs = (
             checkpoint(model._mix, x, use_reentrant=False) if triton and rows == republished_rows else model._mix(x)

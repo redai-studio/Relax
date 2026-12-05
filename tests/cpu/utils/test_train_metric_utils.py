@@ -108,3 +108,22 @@ def test_log_perf_data_raw_reports_baseline_per_card_throughput(monkeypatch):
     assert logged_metrics["perf/actor_train_tok_per_s_per_card"] == 75.0
     assert logged_metrics["perf/step_token_per_s_per_card"] == 50.0
     assert logged_metrics["perf/step_resp_token_per_s_per_card"] == 25.0
+
+
+def test_projection_counts_are_training_only_and_consumed_once(monkeypatch):
+    timer = FakeTimer()
+    timer.head_projection_tokens = {"lm_head_tokens": 43, "mtp_head_tokens": 41}
+    counter = Mock()
+    counter.estimate.return_value = (300.0, 100.0)
+    monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
+    monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda *a, **k: None)
+    args = Namespace(wandb_always_use_train_step=False)
+    for rollout in range(2):
+        train_metric_utils.log_perf_data_raw(rollout, args, True, counter, world_size=2)
+    calls = counter.estimate.call_args_list
+    assert calls[0].kwargs["lm_head_tokens"] == 43
+    assert calls[0].kwargs["mtp_head_tokens"] == 41
+    for call in calls[1:]:
+        assert "lm_head_tokens" not in call.kwargs
+        assert "mtp_head_tokens" not in call.kwargs
+    assert timer.head_projection_tokens is None

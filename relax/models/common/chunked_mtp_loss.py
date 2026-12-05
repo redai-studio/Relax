@@ -17,6 +17,7 @@ from relax.backends.megatron.selective_logits import supports_selective_head_row
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
+from relax.utils.training.packing_metrics import record_head_rows
 
 
 logger = get_logger(__name__)
@@ -143,6 +144,8 @@ def _chunked_head_ce(
             else:
                 # Keep the original head/collective path for all-zero masks.
                 selected_rows = None
+
+            record_head_rows("mtp", seq_len * mtp_hidden.shape[1])
 
             def loss_for_chunk(rows: slice):
                 from relax.backends.megatron.fused_linear_ce import linear_cross_entropy, supported

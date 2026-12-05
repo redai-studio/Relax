@@ -18,6 +18,8 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
     env = os.environ.copy()
     for name in (
         "CONTEXT_LENGTH",
+        "QWEN38_BACKEND_PROFILE",
+        "LOAD_DIR",
         "DATA_MODE",
         "RESUME",
         "EXP_NAME",
@@ -74,8 +76,8 @@ def parse_recipe_args(monkeypatch, payload):
         ("1m", 1048576, 16, 32768, "adaptive"),
     ],
 )
-def test_recipe_cli_and_real_parser(tmp_path, monkeypatch, context, seq, cp, budget, mode):
-    result = run_recipe(tmp_path, CONTEXT_LENGTH=context)
+def test_native_recipe_cli_and_real_parser(tmp_path, monkeypatch, context, seq, cp, budget, mode):
+    result = run_recipe(tmp_path, CONTEXT_LENGTH=context, QWEN38_BACKEND_PROFILE="native")
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     argv, env = payload["argv"], payload["runtime_env"]["env_vars"]
@@ -85,13 +87,14 @@ def test_recipe_cli_and_real_parser(tmp_path, monkeypatch, context, seq, cp, bud
     assert "--custom-dataset-class" not in argv
     assert option(argv, "--num-rollout") == "200"
     assert option(argv, "--load").endswith(f"qwen38-{context}-32gpu")
-    assert "--save" not in argv and "--use-clearml" not in argv
+    assert "--save" not in argv
     assert env["QWEN38_PLE_INPUT_HALO_TRANSPORT"] == mode
     assert json.loads(option(argv, "--train-env-vars"))["QWEN38_PLE_INPUT_HALO_TRANSPORT"] == mode
     assert not (tmp_path / "save").exists()
     import torch
 
     args = parse_recipe_args(monkeypatch, payload)
+    assert args.use_clearml
     assert (args.seq_length, args.context_parallel_size, args.pipeline_model_parallel_size) == (seq, cp, 2)
     assert (args.tensor_model_parallel_size, args.expert_model_parallel_size, args.global_batch_size) == (1, 8, 32)
     assert args.num_layers == 48 and args.mtp_num_layers == 1
@@ -131,7 +134,7 @@ def test_wrappers_and_argument_forwarding(tmp_path, script, context):
         ({"CONTEXT_LENGTH": "unknown"}, "CONTEXT_LENGTH must"),
         ({"MAX_TOKENS_PER_GPU": "0"}, "Require positive"),
         ({"MAX_TOKENS_PER_GPU": "65537"}, "Require positive"),
-        ({"CONTEXT_LENGTH": "1m", "MAX_TOKENS_PER_GPU": "65537"}, "Require positive"),
+        ({"CONTEXT_LENGTH": "1m", "MAX_TOKENS_PER_GPU": "131073"}, "Require positive"),
         ({"RESUME": "yes"}, "RESUME must"),
         ({"RESUME": "1"}, "Set EXP_NAME"),
         ({"RESUME": "1", "EXP_NAME": "saved"}, "original checkpoint tracker"),
@@ -156,6 +159,7 @@ def test_checkpoint_identity_and_resume_scheduler(tmp_path):
     capture = tmp_path / "ray.json"
     result = run_recipe(
         tmp_path,
+        QWEN38_BACKEND_PROFILE="native",
         DRY_RUN="0",
         EXP_NAME="saved",
         SAVE_INTERVAL="100",
@@ -169,16 +173,23 @@ def test_checkpoint_identity_and_resume_scheduler(tmp_path):
     checkpoint = tmp_path / "save/saved"
     assert (checkpoint / "recipe-config.json").is_file()
     (checkpoint / "latest_checkpointed_iteration.txt").write_text("99\n")
-    fresh = run_recipe(tmp_path, EXP_NAME="saved")
+    fresh = run_recipe(tmp_path, QWEN38_BACKEND_PROFILE="native", EXP_NAME="saved")
     assert fresh.returncode != 0 and "Checkpoint already exists" in fresh.stderr
-    resumed = run_recipe(tmp_path, RESUME="1", EXP_NAME="saved", NUM_STEPS="210", extra=("--ckpt-step", "99"))
+    resumed = run_recipe(
+        tmp_path,
+        QWEN38_BACKEND_PROFILE="native",
+        RESUME="1",
+        EXP_NAME="saved",
+        NUM_STEPS="210",
+        extra=("--ckpt-step", "99"),
+    )
     assert resumed.returncode == 0, resumed.stderr
     argv = json.loads(resumed.stdout)["argv"]
     assert "--use-checkpoint-opt_param-scheduler" in argv
     assert option(argv, "--ckpt-step") == "99"
     assert option(argv, "--num-rollout") == "210"
     for changed in ({"CONTEXT_LENGTH": "1m"}, {"GBS": "16"}, {"SEED": "1"}, {"MAX_TOKENS_PER_GPU": "32768"}):
-        mismatch = run_recipe(tmp_path, RESUME="1", EXP_NAME="saved", **changed)
+        mismatch = run_recipe(tmp_path, QWEN38_BACKEND_PROFILE="native", RESUME="1", EXP_NAME="saved", **changed)
         assert mismatch.returncode != 0 and "differs from the saved" in mismatch.stderr
 
 
@@ -302,3 +313,59 @@ def test_original_qwen38_sft_launcher_keeps_existing_packing(tmp_path):
     assert "--qwen38-sft-mok-packing" not in payload["argv"]
     assert option(payload["argv"], "--pipeline-model-parallel-size") == "4"
     assert "RELAX_QSA_EXACT_FRESH_MODE" not in json.loads(option(payload["argv"], "--train-env-vars"))
+
+
+@pytest.mark.parametrize("context,sequence", [("128k", 131072), ("256k", 262144), ("512k", 524288), ("1m", 1048576)])
+def test_default_recipe_uses_real_parser_without_hybridep(tmp_path, monkeypatch, context, sequence):
+    result = run_recipe(tmp_path, CONTEXT_LENGTH=context, RELAX_HYBRID_EP_COMMIT="")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert not (tmp_path / "save").exists()
+    args = parse_recipe_args(monkeypatch, payload)
+    assert (args.seq_length, args.pipeline_model_parallel_size, args.context_parallel_size) == (sequence, 1, 8)
+    assert args.use_megatron_fsdp and args.data_parallel_sharding_strategy == "optim_grads_params"
+    assert args.ckpt_format == "fsdp_dtensor" and not args.gradient_accumulation_fusion
+    assert args.moe_megakernel_backend == "mok"
+    assert args.moe_megakernel_backend_config["fsdp_bf16"] is True
+    assert args.moe_megakernel_backend_config["fixed_num_local_tokens"] == sequence // 8
+
+
+def test_mok_resume_preserves_training_horizon_and_allows_separate_output(tmp_path):
+    executable = tmp_path / "bin/ray"
+    executable.parent.mkdir()
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    settings = dict(CONTEXT_LENGTH="512k")
+    created = run_recipe(
+        tmp_path,
+        DRY_RUN="0",
+        EXP_NAME="reference",
+        SAVE_INTERVAL="180",
+        NUM_STEPS="200",
+        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
+        **settings,
+    )
+    assert created.returncode == 0, created.stderr
+    source = tmp_path / "save/reference"
+    (source / "latest_checkpointed_iteration.txt").write_text("199\n")
+    resumed = run_recipe(
+        tmp_path,
+        RESUME="1",
+        EXP_NAME="resumed",
+        LOAD_DIR=str(source),
+        NUM_STEPS="200",
+        extra=("--ckpt-step", "179"),
+        **settings,
+    )
+    assert resumed.returncode == 0, resumed.stderr
+    payload = json.loads(resumed.stdout)
+    assert option(payload["argv"], "--load") == str(source)
+    assert option(payload["argv"], "--ckpt-step") == "179"
+    assert not (tmp_path / "save/resumed").exists()
+    for changed in (
+        {"NUM_STEPS": "210"},
+        {"RELAX_QWEN38_HC_HEAD_RECOMPUTE": "0"},
+        {"QWEN38_BACKEND_PROFILE": "native"},
+    ):
+        invalid = run_recipe(tmp_path, RESUME="1", EXP_NAME="resumed", LOAD_DIR=str(source), **settings, **changed)
+        assert invalid.returncode != 0 and "differs from the saved" in invalid.stderr
