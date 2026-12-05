@@ -622,6 +622,20 @@ def test_pd_recovery_waits_for_health_and_reuses_effective_bootstrap(monkeypatch
     assert not engine._router_registration_pending
 
 
+def test_pd_readiness_rejects_invalid_spec_before_polling(monkeypatch, sglang_engine_module):
+    from unittest.mock import Mock
+
+    engine = _pd_engine(sglang_engine_module)
+    engine._router_dp_size = 2
+    get = Mock(return_value=_Response(200, {"workers": []}))
+    monkeypatch.setattr(sglang_engine_module.requests, "get", get)
+    monkeypatch.setattr(sglang_engine_module, "time", _Clock())
+
+    with pytest.raises(ValueError, match="dp_size=1"):
+        engine._wait_for_registered_worker(timeout=1)
+    get.assert_not_called()
+
+
 def test_pd_recovery_retries_readiness_without_duplicate_post(monkeypatch, sglang_engine_module):
     from unittest.mock import Mock
 
@@ -807,3 +821,91 @@ def test_pd_id_cleanup_rejects_url_shared_with_another_generation(monkeypatch, s
     )
     assert not sglang_engine_module.remove_dead_router_worker("http://router:3000", old["url"], cleanup)
     assert requests.deletes == []
+
+
+@pytest.mark.parametrize("registration", ["accepted", "rejected", "lost", "foreign", "unconfirmed"])
+def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch, sglang_engine_module, registration):
+    from unittest.mock import Mock
+
+    engine = _make_engine(sglang_engine_module)
+    engine._is_scaled_out = True
+    engine._skip_router_registration = True
+    engine.args.colocate = True
+    engine.args.rollout_external = False
+    monkeypatch.setattr(
+        sglang_engine_module.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_actor_id=lambda: "elastic-actor"),
+    )
+    worker = {
+        "id": "elastic-worker",
+        "url": engine.get_url(),
+        "is_healthy": True,
+        "metadata": {"relax_actor_id": "elastic-actor"},
+    }
+    post = {
+        "accepted": Mock(return_value=_Response(202, {"worker_id": worker["id"]})),
+        "rejected": Mock(return_value=_Response(400)),
+        "lost": Mock(side_effect=ReadTimeout("accepted but response lost")),
+        "foreign": Mock(return_value=_Response(409)),
+        "unconfirmed": Mock(return_value=_Response(504)),
+    }[registration]
+    workers = {
+        "accepted": [[], [worker], []],
+        "rejected": [[]],
+        "lost": [[], [worker], []],
+        "foreign": [[{**worker, "metadata": {"relax_actor_id": "other-actor"}}]],
+        "unconfirmed": [],
+    }[registration]
+    get = Mock(
+        side_effect=[_Response(200, {"workers": rows}) for rows in workers] if workers else None,
+        return_value=_Response(200, {"workers": []}),
+    )
+    delete = Mock(return_value=_Response(202))
+    monkeypatch.setattr(sglang_engine_module.requests, "post", post)
+    monkeypatch.setattr(sglang_engine_module.requests, "get", get)
+    monkeypatch.setattr(sglang_engine_module.requests, "delete", delete)
+    monkeypatch.setattr(sglang_engine_module, "time", _Clock())
+
+    assert engine.register_to_router(confirm=True) is (registration == "accepted")
+    if registration == "accepted":
+        assert get.call_count == 2
+        assert engine.unregister_from_router(wait_for_removal=True)
+        delete.assert_called_once()
+        assert delete.call_args.args[0].endswith("/workers/elastic-worker")
+    elif registration == "unconfirmed":
+        assert not engine.unregister_from_router(wait_for_removal=True, timeout=1, allow_already_absent=True)
+        assert engine._router_registration_pending
+        get.assert_called()
+        delete.assert_not_called()
+    else:
+        assert engine.unregister_from_router(wait_for_removal=True, allow_already_absent=True)
+        engine.shutdown()
+        if registration in ("rejected", "foreign"):
+            get.assert_not_called()
+            delete.assert_not_called()
+        else:
+            assert delete.call_args.args[0].endswith("/workers/elastic-worker")
+    post.assert_called_once()
+
+
+@pytest.mark.parametrize("scaled_out", [False, True])
+def test_failed_full_shutdown_skips_router_and_passes_exit_timeout(monkeypatch, sglang_engine_module, scaled_out):
+    from unittest.mock import Mock
+
+    engine = _make_engine(sglang_engine_module)
+    engine.args.colocate = True
+    engine.args.rollout_external = False
+    engine._skip_router_registration = scaled_out
+    engine._is_scaled_out = scaled_out
+    engine._router_registration_pending = scaled_out
+    engine.process = SimpleNamespace(pid=123, is_alive=lambda: False)
+    unregister = Mock(side_effect=ReadTimeout("Router unresponsive"))
+    kill = Mock()
+    monkeypatch.setattr(engine, "unregister_from_router", unregister)
+    monkeypatch.setattr(sglang_engine_module, "kill_process_tree", kill)
+
+    engine.shutdown(wait_for_exit=2)
+
+    unregister.assert_not_called()
+    kill.assert_called_once_with(123, wait_timeout=2)
