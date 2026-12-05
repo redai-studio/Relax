@@ -48,6 +48,7 @@ def test_compute_advantages_and_returns_wires_baseline_contract(monkeypatch, tmp
             advantage_estimator="reinforce_plus_plus_baseline",
             gamma=1.0,
             use_opd=False,
+            opd_only_reward=False,
             normalize_advantages=True,
             dynamic_context_parallel=False,
             opd_fkl_entropy_gate=False,
