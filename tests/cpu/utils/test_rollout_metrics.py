@@ -16,6 +16,7 @@ from relax.utils.metrics.rollout_metrics import (
     compute_mopd_metrics,
     compute_perf_metrics_from_samples,
 )
+from relax.utils.speculative import SpeculativeCounts
 from relax.utils.types import Sample
 
 
@@ -85,7 +86,7 @@ def test_rollout_metrics_preserve_reward_categories_cache_and_effective_lengths(
             status=Sample.Status.COMPLETED,
             multimodal_train_inputs={"image_grid_thw": [[1, 4, 4]]},
             prefix_cache_info=Sample.PrefixCacheInfo(cached_tokens=4, total_prompt_tokens=8),
-            spec_info=Sample.SpecInfo(spec_accept_token_num=2, spec_draft_token_num=4),
+            spec_info=Sample.SpecInfo(counts=SpeculativeCounts(accepted=2, proposed=4)),
         ),
         Sample(
             index=2,
@@ -95,9 +96,15 @@ def test_rollout_metrics_preserve_reward_categories_cache_and_effective_lengths(
             reward={"score": 0.0, "quality": 1.0},
             status=Sample.Status.TRUNCATED,
             prefix_cache_info=Sample.PrefixCacheInfo(cached_tokens=2, total_prompt_tokens=4),
-            spec_info=Sample.SpecInfo(spec_accept_token_num=3, spec_draft_token_num=4),
+            spec_info=Sample.SpecInfo(counts=SpeculativeCounts(accepted=3, proposed=4)),
         ),
-        Sample(index=3, response="unscored", response_length=3, reward=None),
+        Sample(
+            index=3,
+            response="unscored",
+            response_length=3,
+            reward=None,
+            spec_info=Sample.SpecInfo(counts=SpeculativeCounts()),
+        ),
     ]
     before = copy.deepcopy(samples)
 
@@ -113,7 +120,9 @@ def test_rollout_metrics_preserve_reward_categories_cache_and_effective_lengths(
     assert metrics["repetition_frac"] == 0.0
     assert metrics["prefix_cache_hit_rate"] == 0.5
     assert metrics["avg_cached_tokens_per_sample"] == 2.0
-    assert metrics["spec_accept_rate"] == pytest.approx((0.5 + 0.75) / 3)
+    assert metrics["spec/sample/accept_rate"] == pytest.approx(5 / 8)
+    assert metrics["spec/sample/accept_count_coverage"] == pytest.approx(2 / 3)
+    assert "spec_accept_rate" not in metrics
     assert metrics["image_count/mean"] == pytest.approx(1 / 3)
     assert metrics["multimodal_token_count/max"] == 4
     assert samples == before
