@@ -6,6 +6,7 @@ import pytest
 
 from relax.utils.training.flops_counter import FlopsCounter
 from relax.utils.training.qwen38_flops import _qwen38_indexer_pairs, _qwen38_selected_pairs
+from tests.cpu.utils.test_train_metric_utils import collect_model_perf_metrics
 
 
 class Config:
@@ -135,7 +136,16 @@ def test_flops_counter_qwen38_frozen_vision_forward_cost(qwen38_config):
     assert with_image - baseline == pytest.approx(expected)
 
 
-@pytest.mark.parametrize("policy", [{"lora_rank": 8}, {"only_train_params_name_list": ["output_layer"]}])
-def test_qwen38_flops_rejects_unvalidated_trainable_subset(qwen38_config, policy):
-    result, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, **{**_QWEN38_POLICY, **policy})
+def test_qwen38_flops_rejects_unvalidated_trainable_subset(qwen38_config):
+    result, _ = FlopsCounter(qwen38_config).estimate(
+        [1024], 1.0, **_QWEN38_POLICY, only_train_params_name_list=["output_layer"]
+    )
     assert result == 0.0
+
+
+def test_qwen38_lora_omits_flops_and_mfu_instead_of_logging_zero(monkeypatch, qwen38_config):
+    metrics = collect_model_perf_metrics(monkeypatch, qwen38_config, lora_rank=8, **_QWEN38_POLICY)
+    assert not any(key.endswith("_tflops") and key != "perf/device_peak_tflops" for key in metrics)
+    assert not any(key.startswith("perf/mfu/") for key in metrics)
+    assert metrics["perf/actor_train_time"] == 2.0
+    assert metrics["perf/actor_train_tok_per_s_per_card"] == 75.0

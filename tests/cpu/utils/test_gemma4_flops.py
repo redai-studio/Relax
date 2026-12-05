@@ -10,6 +10,7 @@ import pytest
 
 from relax.utils.training.flops_counter import FlopsCounter
 from relax.utils.training.gemma4_flops import _causal_pairs, estimate_gemma4_flops, gemma4_active_weights
+from tests.cpu.utils.test_train_metric_utils import collect_model_perf_metrics
 
 
 def _config(name="26b"):
@@ -121,6 +122,14 @@ def test_counter_registers_root_and_standalone_text_and_forward_only(monkeypatch
 )
 def test_unsupported_training_paths_omit_mfu(kwargs):
     assert math.isnan(estimate_gemma4_flops(_config(), 4096, [4096], 1, **kwargs))
+
+
+def test_gemma4_text_lora_omits_compute_metrics_but_keeps_timing_and_throughput(monkeypatch):
+    metrics = collect_model_perf_metrics(monkeypatch, _namespace(_config()), lora_rank=8)
+    assert not any(key.endswith("_tflops") and key != "perf/device_peak_tflops" for key in metrics)
+    assert not any(key.startswith("perf/mfu/") for key in metrics)
+    assert metrics["perf/actor_train_time"] == 2.0
+    assert metrics["perf/actor_train_tok_per_s_per_card"] == 75.0
 
 
 @pytest.mark.parametrize("field", ["hidden_size_per_layer_input", "num_kv_shared_layers"])

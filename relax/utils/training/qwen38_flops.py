@@ -50,8 +50,8 @@ def _estimate_qwen38_flops(
     adds are excluded alongside other elementwise operations. Unvalidated
     training policies return zero rather than a misleading MFU.
     """
-    if kwargs.get("lora_rank", 0) or kwargs.get("only_train_params_name_list"):
-        logger.warning("Qwen3.8 MFU does not support LoRA or selective trainable-parameter policies.")
+    if kwargs.get("only_train_params_name_list"):
+        logger.warning("Qwen3.8 MFU does not support selective trainable-parameter policies.")
         return 0.0
     patterns = kwargs.get("freeze_params_name_list") or []
     frozen_indexer = any(re.search(pattern, "decoder.layers.0.self_attention.indexer.weight") for pattern in patterns)
