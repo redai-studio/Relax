@@ -4,6 +4,7 @@
 parallel sync with fallback, and validate_seed_engine."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -101,6 +102,77 @@ class TestGetHealthySeedEngines:
     def test_get_healthy_seed_engine_returns_none(self, patch_ray_get):
         manager = create_test_manager(servers={})
         assert manager._get_healthy_seed_engine("default") is None
+
+    def test_filters_stale_engine_missing_from_last_synced_actor_ids(self, patch_ray_get):
+        """Engines that missed the latest Actor DCS publication must not be
+        chosen as seed even if they are alive and have a non-default
+        version."""
+        e_stale = make_mock_engine(weight_version="v8")
+        e_stale._actor_id.hex.return_value = "actor-stale-v8"
+        e_fresh = make_mock_engine(weight_version="v9")
+        e_fresh._actor_id.hex.return_value = "actor-fresh-v9"
+        g = make_engine_group(engines=[e_stale, e_fresh])
+        srv = make_rollout_server(engine_groups=[g])
+        manager = create_test_manager(servers={"default": srv})
+        manager._last_synced_actor_ids = {"actor-fresh-v9"}
+
+        candidates = manager._get_healthy_seed_engines("default")
+        assert candidates == [e_fresh]
+
+    def test_empty_full_dcs_recipient_intersection_invalidates_cached_seeds(self, patch_ray_get, monkeypatch):
+        """F13: When a full DCS weight publication has an empty PP-stage
+        recipient intersection (synced_actor_ids=[]), CheckpointEngineClient +
+        Actor must report register_recovered_engines([]) and clear
+        _last_synced_actor_ids to an empty set so partially updated engines
+        from the previous step cannot be selected as seed."""
+        import relax.distributed.checkpoint_service.client.engine as client_module
+        from relax.distributed.checkpoint_service.client.engine import CheckpointEngineClient
+
+        e_partial = make_mock_engine(weight_version="v8")
+        e_partial._actor_id.hex.return_value = "actor-a"
+        g = make_engine_group(engines=[e_partial])
+        srv = make_rollout_server(engine_groups=[g])
+        manager = create_test_manager(servers={"default": srv})
+
+        # Before any full publication, initial engine is eligible
+        assert manager._get_healthy_seed_engines("default") == [e_partial]
+
+        # Step 1 full publication succeeds on actor-a
+        manager.register_recovered_engines(["actor-a"])
+        assert manager._get_healthy_seed_engines("default") == [e_partial]
+
+        # Step 2 full publication has disjoint PP stage recipients: stage 0 -> actor-a, stage 1 -> actor-b
+        client = object.__new__(CheckpointEngineClient)
+        client.role_info = SimpleNamespace(role_name="actor", rank=0)
+        client.coordinator_url = "http://coordinator"
+        resp = SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"nodes": {"rollout": {"0": {}, "1": {}}}},
+        )
+        client._http_client = SimpleNamespace(get=AsyncMock(return_value=resp))
+        client._backend = SimpleNamespace(
+            _is_pp_src_rank=True,
+            _lora_adapter_mode=False,
+            managed_lora_publication_enabled=False,
+            rollout_topology={"0": {"metadata": {"actor_id": "actor-a"}}},
+            init_process_group_for_rollout=lambda *_a: None,
+            update_weights_for_rollout=lambda *_a: None,
+        )
+        monkeypatch.setattr(client_module, "get_gloo_group", lambda: "gloo")
+        monkeypatch.setattr(client_module.dist, "get_rank", lambda **kw: 0)
+        monkeypatch.setattr(client_module.dist, "get_world_size", lambda **kw: 2)
+        monkeypatch.setattr(client_module.dist, "broadcast_object_list", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            client_module.dist,
+            "all_gather_object",
+            lambda out, val, **kw: out.__setitem__(slice(None), [{"actor-a"}, {"actor-b"}]),
+        )
+        synced = asyncio.run(client.update_weights_for_rollout(rollout_only=True))
+        assert synced == []
+        assert client._last_rollout_full_sync_reported is True
+
+        manager.register_recovered_engines(synced)
+        assert manager._get_healthy_seed_engines("default") == []
 
 
 # =================== _validate_seed_engine =================================
@@ -517,6 +589,435 @@ class TestSyncWeightsFromSeedEngine:
         assert ok is True
         assert manager._scale_out_weight_updating is False
         manager._weight_sync_lock.release.remote.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_tent_seed_sync_admits_dcs_and_router_before_releasing_lock(self, patch_async_helpers):
+        """F5: When _finalize_engines runs with TENT seed cloning,
+        continue_generation, register_dcs, and register_to_router must all
+        complete through the single canonical finalizer flow BEFORE
+        _weight_sync_lock is released."""
+        from relax.distributed.ray.rollout import ScaleOutRequest
+
+        events: list[str] = []
+        seed = make_mock_engine(url="http://seed-node:30000", weight_version="v9")
+        seed._actor_id.hex.return_value = "seed-actor"
+        new = make_mock_engine(url="http://target-node:30000", weight_version="v9")
+        new._actor_id.hex.return_value = "new-actor"
+
+        rank_meta = {
+            "tp_rank": 0,
+            "ok": True,
+            "session_id": "target-node:15000",
+            "protocol": "tent:rdma",
+            "layout_digest": "digest_tp0",
+            "segments": [(1000, 4096)],
+            "ptrs": [1000],
+            "lengths": [1024],
+            "t_reg_ms": 5.0,
+        }
+
+        def seed_tent_ctrl(cmds, **kwargs):
+            op = cmds[0]["op"]
+            events.append(f"seed:{op}")
+            return AwaitableValue(
+                {
+                    "success": True,
+                    "phase": "completed",
+                    "all_terminated_confirmed": True,
+                    "failed_ranks": [],
+                    "ranks": [dict(rank_meta, tp_rank=r, session_id="seed-node:15000") for r in range(len(cmds))],
+                }
+            )
+
+        def new_tent_ctrl(cmds, **kwargs):
+            op = cmds[0]["op"]
+            events.append(f"new:{op}")
+            return AwaitableValue(
+                {
+                    "success": True,
+                    "phase": "completed",
+                    "all_terminated_confirmed": True,
+                    "failed_ranks": [],
+                    "ranks": [dict(rank_meta, tp_rank=r) for r in range(len(cmds))],
+                }
+            )
+
+        seed.tent_seed_sync_control.remote.side_effect = seed_tent_ctrl
+        new.tent_seed_sync_control.remote.side_effect = new_tent_ctrl
+        new.continue_generation.remote.side_effect = lambda: (
+            events.append("continue_generation"),
+            AwaitableValue(None),
+        )[1]
+        new.register_dcs.remote.side_effect = lambda: (events.append("register_dcs"), AwaitableValue(None))[1]
+        new.register_to_router.remote.side_effect = lambda: (
+            events.append("register_to_router"),
+            AwaitableValue(True),
+        )[1]
+
+        group = make_engine_group(engines=[seed])
+        srv = make_rollout_server(engine_groups=[group])
+        manager = create_test_manager(servers={"default": srv})
+        manager.args.scale_weight_sync_precheck = False
+        manager._last_synced_actor_ids = {"seed-actor"}
+        manager._weight_sync_lock.acquire.remote.side_effect = lambda: (
+            events.append("lock_acquire"),
+            AwaitableValue(True),
+        )[1]
+        manager._weight_sync_lock.release.remote.side_effect = lambda: (
+            events.append("lock_release"),
+            AwaitableValue(None),
+        )[1]
+
+        req = ScaleOutRequest(request_id="req-tent-1", model_name="default", status=ScaleOutStatus.CREATING)
+        result = await manager._finalize_engine_group_registration(request=req, srv=srv, engines=[new])
+
+        assert result.success is True
+        assert "new-actor" in manager._last_synced_actor_ids
+        assert events == [
+            "new:prepare_target",
+            "seed:export_seed",
+            "lock_acquire",
+            "seed:export_seed",
+            "seed:transfer_push",
+            "new:finalize_target",
+            "continue_generation",
+            "register_dcs",
+            "register_to_router",
+            "lock_release",
+        ]
+        seed.init_weights_send_group_for_remote_instance.remote.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_aborts_scale_out_when_no_current_seed_remains_in_lock(self, patch_async_helpers):
+        """F4: If out-of-lock preparation selects seed A (v8) and prepares target
+        TENT MRs, but while waiting for _weight_sync_lock Actor publishes v9
+        only to B and B is dead/unavailable when in_lock_candidates is
+        refreshed, scale-out must abort, retire prepared target MRs, and
+        reliably release _weight_sync_lock without reusing stale candidate A."""
+        seed_a = make_mock_engine(url="http://seed-a:30000", weight_version="v8")
+        seed_a._actor_id.hex.return_value = "actor-a"
+        seed_b = make_mock_engine(url="http://seed-b:30000", weight_version="v9")
+        seed_b._actor_id.hex.return_value = "actor-b"
+        new = make_mock_engine(url="http://target-node:30000", weight_version="default")
+
+        new_ops: list[str] = []
+
+        def new_tent_ctrl(cmds, **kwargs):
+            new_ops.append(cmds[0]["op"])
+            return AwaitableValue(
+                {
+                    "success": True,
+                    "phase": "pre_write",
+                    "all_terminated_confirmed": True,
+                    "ranks": [{"tp_rank": r, "ok": True, "session_id": "target-node:15000"} for r in range(len(cmds))],
+                }
+            )
+
+        new.tent_seed_sync_control.remote.side_effect = new_tent_ctrl
+
+        group = make_engine_group(engines=[seed_a, seed_b])
+        manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[group])})
+        manager._last_synced_actor_ids = {"actor-a"}
+
+        def acquire_and_invalidate_seeds():
+            # Actor published v9 only to actor-b, and seed_b then crashed before in-lock refresh
+            manager._last_synced_actor_ids = {"actor-b"}
+            seed_b.get_weight_version.remote.side_effect = RuntimeError("seed_b crashed")
+            return AwaitableValue(True)
+
+        manager._weight_sync_lock.acquire.remote.side_effect = acquire_and_invalidate_seeds
+        ok = await manager._sync_weights_from_seed_engine([new], timeout=60)
+
+        assert ok is False
+        assert new_ops == ["prepare_target", "retire_target"]
+        seed_a.init_weights_send_group_for_remote_instance.remote.assert_not_called()
+        new.continue_generation.remote.assert_not_called()
+        manager._weight_sync_lock.release.remote.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_parallel_scale_out_failed_sibling_does_not_release_active_replica_lock(self, patch_async_helpers):
+        """When two replica finalizers A and B run concurrently and B fails
+        before acquiring _weight_sync_lock while A is holding the lock and
+        awaiting register_dcs, B's cleanup must not release A's lock."""
+        from relax.distributed.ray.rollout import ScaleOutRequest
+
+        seed = make_mock_engine(url="http://seed-node:30000", weight_version="v1")
+        seed._actor_id.hex.return_value = "seed-actor"
+        new_a = make_mock_engine(url="http://target-a:30000", weight_version="v1")
+        new_a._actor_id.hex.return_value = "new-actor-a"
+        new_b = make_mock_engine(url="http://target-b:30000", weight_version="v1")
+        new_b._actor_id.hex.return_value = "new-actor-b"
+        new_b.pause_generation.remote.return_value = AwaitableValue(RuntimeError("pause failed on B"))
+
+        a_in_dcs = asyncio.Event()
+        release_a_dcs = asyncio.Event()
+
+        class _GatedDcsRef:
+            def __await__(self):
+                async def _wait():
+                    a_in_dcs.set()
+                    await release_a_dcs.wait()
+
+                return _wait().__await__()
+
+        new_a.register_dcs.remote.side_effect = lambda: _GatedDcsRef()
+
+        group = make_engine_group(engines=[seed])
+        srv = make_rollout_server(engine_groups=[group])
+        manager = create_test_manager(servers={"default": srv})
+        manager.args.scale_weight_sync_precheck = False
+
+        req = ScaleOutRequest(request_id="req-parallel", model_name="default", status=ScaleOutStatus.CREATING)
+        task_a = asyncio.create_task(
+            manager._finalize_engine_group_registration(request=req, srv=srv, engines=[new_a], replica_idx=0)
+        )
+        wait_dcs_task = asyncio.create_task(a_in_dcs.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {task_a, wait_dcs_task},
+                timeout=5.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if task_a in done:
+                await task_a
+                pytest.fail("Replica A exited before reaching register_dcs")
+            assert a_in_dcs.is_set(), "Timed out waiting for Replica A to reach register_dcs"
+            assert manager._weight_sync_lock.acquire.remote.call_count == 1
+            assert manager._weight_sync_lock.release.remote.call_count == 0
+
+            # Replica B fails at pause_generation before acquiring _weight_sync_lock
+            res_b = await manager._finalize_engine_group_registration(
+                request=req, srv=srv, engines=[new_b], replica_idx=1
+            )
+            assert res_b.success is False
+            # Replica B MUST NOT have released Replica A's lock while A is still awaiting register_dcs
+            assert manager._weight_sync_lock.release.remote.call_count == 0
+            assert manager._is_weight_updating is True
+
+            release_a_dcs.set()
+            res_a = await asyncio.wait_for(task_a, timeout=5.0)
+            assert res_a.success is True
+            assert manager._weight_sync_lock.release.remote.call_count == 1
+            assert manager._is_weight_updating is False
+        finally:
+            wait_dcs_task.cancel()
+            release_a_dcs.set()
+            if not task_a.done():
+                task_a.cancel()
+            await asyncio.gather(task_a, wait_dcs_task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_in_lock_replacement_seed_runs_precheck_before_sync(self, patch_async_helpers):
+        """F6: When run_precheck=True and the out-of-lock prechecked seed A is
+        superseded by B while waiting for _weight_sync_lock, RolloutManager must
+        run precheck on replacement seed B before syncing from B."""
+        seed_a = make_mock_engine(url="http://seed-a:30000", weight_version="v8")
+        seed_a._actor_id.hex.return_value = "actor-a"
+        seed_b = make_mock_engine(url="http://seed-b:30000", weight_version="v9")
+        seed_b._actor_id.hex.return_value = "actor-b"
+        new = make_mock_engine(url="http://target-node:30000", weight_version="default")
+        new.tent_seed_sync_control.remote.return_value = AwaitableValue(
+            {
+                "success": True,
+                "phase": "pre_write",
+                "all_terminated_confirmed": True,
+                "ranks": [{"tp_rank": r, "ok": True, "session_id": "target-node:15000"} for r in range(2)],
+            }
+        )
+
+        group = make_engine_group(engines=[seed_a, seed_b])
+        manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[group])})
+        manager._last_synced_actor_ids = {"actor-a"}
+
+        prechecked_seeds: list[str] = []
+        orig_precheck = manager._run_scale_weight_sync_precheck
+
+        async def record_precheck(seed_eng, *args, **kwargs):
+            prechecked_seeds.append(seed_eng._actor_id.hex())
+            return await orig_precheck(seed_eng, *args, **kwargs)
+
+        manager._run_scale_weight_sync_precheck = record_precheck
+        manager._weight_sync_lock.acquire.remote.side_effect = lambda: (
+            setattr(manager, "_last_synced_actor_ids", {"actor-b"}),
+            AwaitableValue(True),
+        )[1]
+
+        ok = await manager._sync_weights_from_seed_engine([new], timeout=60, run_precheck=True)
+        assert ok is True
+        assert prechecked_seeds == ["actor-a", "actor-b"]
+        seed_a.init_weights_send_group_for_remote_instance.remote.assert_not_called()
+        seed_b.init_weights_send_group_for_remote_instance.remote.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_tent_layout_mismatch_rejects_without_nccl_fallback(self, patch_async_helpers):
+        """A parameter layout digest mismatch between seed and target must fail
+        immediately without falling back to NCCL broadcast."""
+        seed = make_mock_engine(url="http://seed-node:30000", weight_version="v1")
+        new = make_mock_engine(url="http://target-node:30000", weight_version="default")
+
+        seed.tent_seed_sync_control.remote.return_value = AwaitableValue(
+            {
+                "success": True,
+                "phase": "pre_write",
+                "all_terminated_confirmed": True,
+                "ranks": [
+                    {
+                        "tp_rank": 0,
+                        "ok": True,
+                        "layout_digest": "digest_seed",
+                        "ptrs": [1],
+                        "lengths": [4],
+                        "segments": [(1, 4)],
+                    }
+                ],
+            }
+        )
+        new.tent_seed_sync_control.remote.return_value = AwaitableValue(
+            {
+                "success": True,
+                "phase": "pre_write",
+                "all_terminated_confirmed": True,
+                "ranks": [
+                    {
+                        "tp_rank": 0,
+                        "ok": True,
+                        "layout_digest": "digest_target_different",
+                        "ptrs": [1],
+                        "lengths": [4],
+                        "segments": [(1, 4)],
+                    }
+                ],
+            }
+        )
+
+        group = make_engine_group(engines=[seed])
+        manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[group])})
+        reasons = []
+        ok = await manager._sync_weights_from_seed_engine([new], timeout=60, reason_sink=reasons)
+
+        assert ok is False
+        assert any("layout_mismatch" in r.detail for r in reasons)
+        seed.init_weights_send_group_for_remote_instance.remote.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_tent_partial_write_confirmed_terminated_falls_back_to_inplace_nccl(self, patch_async_helpers):
+        """When TP rank 1 fails mid-transfer with confirmed batch termination
+        and target MR retirement, RolloutManager must fall back in-place to
+        NCCL overwrite and update weight_version."""
+        seed = make_mock_engine(url="http://seed-node:30000", weight_version="v5")
+        new = make_mock_engine(url="http://target-node:30000", weight_version="default")
+        new.update_weight_version.remote.return_value = AwaitableValue({"success": True})
+
+        rank_meta = {
+            "tp_rank": 0,
+            "ok": True,
+            "session_id": "target-node:15000",
+            "layout_digest": "digest_same",
+            "segments": [(1000, 4096)],
+            "ptrs": [1000],
+            "lengths": [1024],
+        }
+
+        def seed_ctrl(cmds, **kwargs):
+            if cmds[0]["op"] == "export_seed":
+                return AwaitableValue(
+                    {
+                        "success": True,
+                        "all_terminated_confirmed": True,
+                        "ranks": [dict(rank_meta, tp_rank=r) for r in range(len(cmds))],
+                    }
+                )
+            return AwaitableValue(
+                {
+                    "success": False,
+                    "phase": "in_flight_terminated",
+                    "all_terminated_confirmed": True,
+                    "failed_ranks": [1],
+                    "error": "rank 1 pre-submit error",
+                    "ranks": [
+                        {"tp_rank": 0, "ok": True, "terminated_confirmed": True},
+                        {"tp_rank": 1, "ok": False, "terminated_confirmed": True},
+                    ],
+                }
+            )
+
+        def new_ctrl(cmds, **kwargs):
+            return AwaitableValue(
+                {
+                    "success": True,
+                    "all_terminated_confirmed": True,
+                    "ranks": [dict(rank_meta, tp_rank=r) for r in range(len(cmds))],
+                }
+            )
+
+        seed.tent_seed_sync_control.remote.side_effect = seed_ctrl
+        new.tent_seed_sync_control.remote.side_effect = new_ctrl
+
+        group = make_engine_group(engines=[seed])
+        manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[group])})
+        ok = await manager._sync_weights_from_seed_engine([new], timeout=60)
+
+        assert ok is True
+        seed.init_weights_send_group_for_remote_instance.remote.assert_called_once()
+        seed.send_weights_to_remote_instance.remote.assert_called_once()
+        new.update_weight_version.remote.assert_called_once_with("v5")
+
+    @pytest.mark.asyncio
+    async def test_tent_uncertain_inflight_failure_fails_closed_without_fallback(self, patch_async_helpers):
+        """An unconfirmed in-flight TENT transfer failure must fail closed
+        without falling back to NCCL or trying another seed, keeping the target
+        paused."""
+        seed1 = make_mock_engine(url="http://seed-node1:30000", weight_version="v5")
+        seed2 = make_mock_engine(url="http://seed-node2:30000", weight_version="v5")
+        new = make_mock_engine(url="http://target-node:30000", weight_version="default")
+
+        rank_meta = {
+            "tp_rank": 0,
+            "ok": True,
+            "session_id": "target-node:15000",
+            "layout_digest": "digest_same",
+            "segments": [(1000, 4096)],
+            "ptrs": [1000],
+            "lengths": [1024],
+        }
+
+        def seed_ctrl(cmds, **kwargs):
+            if cmds[0]["op"] == "export_seed":
+                return AwaitableValue(
+                    {
+                        "success": True,
+                        "all_terminated_confirmed": True,
+                        "ranks": [dict(rank_meta, tp_rank=r) for r in range(len(cmds))],
+                    }
+                )
+            return AwaitableValue(
+                {
+                    "success": False,
+                    "phase": "in_flight_uncertain",
+                    "all_terminated_confirmed": False,
+                    "failed_ranks": [1],
+                    "error": "TENT transfer timed out",
+                    "ranks": [],
+                }
+            )
+
+        seed1.tent_seed_sync_control.remote.side_effect = seed_ctrl
+        new.tent_seed_sync_control.remote.return_value = AwaitableValue(
+            {
+                "success": True,
+                "all_terminated_confirmed": True,
+                "ranks": [dict(rank_meta, tp_rank=r) for r in range(2)],
+            }
+        )
+
+        group = make_engine_group(engines=[seed1, seed2])
+        manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[group])})
+        ok = await manager._sync_weights_from_seed_engine([new], timeout=60)
+
+        assert ok is False
+        seed1.init_weights_send_group_for_remote_instance.remote.assert_not_called()
+        seed2.tent_seed_sync_control.remote.assert_not_called()
+        new.continue_generation.remote.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_sync_failure_releases_weight_sync_lock(self, patch_async_helpers):

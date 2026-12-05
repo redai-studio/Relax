@@ -445,6 +445,11 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MIN_FREE_BYTES = EnvProperty(
         "RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MIN_FREE_BYTES", int, 512 * 1024**2
     )
+    # Scale-out seed weight-clone backend: "auto" (try Mooncake-TENT, pre-write
+    # fallback to NCCL), "tent", or "nccl".
+    RELAX_SCALE_WEIGHT_SYNC_BACKEND = EnvProperty("RELAX_SCALE_WEIGHT_SYNC_BACKEND", str, "auto")
+    # Mooncake-TENT transport selection for scale-out seed clone: "auto", "rdma", "tcp", or "nvlink".
+    RELAX_SCALE_TENT_TRANSPORT = EnvProperty("RELAX_SCALE_TENT_TRANSPORT", str, "auto")
 
     # ------------- Routing Replay -------------
     ENABLE_ROUTING_REPLAY = EnvProperty("ENABLE_ROUTING_REPLAY", bool, False)

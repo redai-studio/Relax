@@ -382,6 +382,7 @@ class CheckpointEngineClient:
         logger.info("Weights updated for rollout role.")
         # Adapter delta-skip can't confirm a replacement got base+adapter; keep existing behavior.
         if actor_fwd_only or self._backend._lora_adapter_mode:
+            self._last_rollout_full_sync_reported = False
             return []
         # A publishable generation must have received every PP stage (each PP source prunes
         # independently; health checks may prune recipients).
@@ -395,6 +396,7 @@ class CheckpointEngineClient:
         all_recipients = [None] * dist.get_world_size(group=group)
         dist.all_gather_object(all_recipients, recipients, group=group)
         sources = [ids for ids in all_recipients if ids is not None]
+        self._last_rollout_full_sync_reported = bool(self.rank == 0 and sources)
         synced = sorted(set.intersection(*sources)) if self.rank == 0 and sources else []
         if expected_rollout_actor_ids is not None:
             error = [None]

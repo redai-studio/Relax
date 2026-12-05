@@ -390,6 +390,16 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
             _run_scheduler_with_model_loading_timeout,
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
+    from relax.backends.sglang.tent_seed_sync import (
+        TENT_SEED_SYNC_LOADER,
+        run_scheduler_with_tent_seed_sync_hook,
+    )
+
+    if TENT_SEED_SYNC_LOADER in (getattr(server_args, "custom_weight_loader", None) or []):
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            run_scheduler_with_tent_seed_sync_hook,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
     launch_server(server_args, **launch_kwargs)
 
 
@@ -754,6 +764,7 @@ class SGLangEngine(RayActor):
             and "speculative_draft_model_path" in actual_server_args
             and _uses_target_checkpoint_for_draft(actual_server_args)
         )
+        self._tent_seed_sync_supported = False
 
         if not self._skip_router_registration:
             self.register_to_router()
@@ -810,6 +821,9 @@ class SGLangEngine(RayActor):
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
+        from relax.backends.sglang.tent_seed_sync import TENT_SEED_SYNC_LOADER
+
+        self._tent_seed_sync_supported = TENT_SEED_SYNC_LOADER in (server_args_dict.get("custom_weight_loader") or [])
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
@@ -1623,6 +1637,109 @@ class SGLangEngine(RayActor):
             },
         )
 
+    def _supports_tent_seed_sync(self) -> bool:
+        """Return True only when this engine is a local pure Fully Async
+        instance with ``TENT_SEED_SYNC_LOADER`` registered and no trainable
+        draft model requiring synchronized updates."""
+        from relax.backends.sglang.tent_seed_sync import TENT_SEED_SYNC_LOADER, is_tent_seed_sync_enabled
+
+        if getattr(self, "_sync_nextn_draft", False):
+            return False
+        if not is_tent_seed_sync_enabled(getattr(self, "args", None)):
+            return False
+        supported = getattr(self, "_tent_seed_sync_supported", None)
+        if supported is not None:
+            return bool(supported)
+        if getattr(self, "process", None) is None:
+            return False
+        try:
+            response = requests.get(f"http://{self.server_host}:{self.server_port}/get_server_info", timeout=5)
+            response.raise_for_status()
+            info = response.json()
+            loaders = info.get("custom_weight_loader") or []
+            self._tent_seed_sync_supported = TENT_SEED_SYNC_LOADER in loaders
+            return self._tent_seed_sync_supported
+        except Exception:
+            return False
+
+    def tent_seed_sync_control(
+        self,
+        per_rank_commands: list[dict],
+        *,
+        flush_cache: bool = False,
+        weight_version: str | None = None,
+        timeout: float = 180.0,
+    ) -> dict:
+        """Execute a collective TENT seed-sync control command across all TP
+        ranks on the serving policy model (``selector='target'``)."""
+        from relax.backends.sglang.tent_seed_sync import (
+            TENT_SEED_SYNC_LOADER,
+            TentSeedSyncPhase,
+            decode_tent_control_response,
+            encode_tent_control_payload,
+        )
+
+        if self.node_rank != 0:
+            return {"success": True, "phase": TentSeedSyncPhase.COMPLETED, "ranks": []}
+
+        op = per_rank_commands[0].get("op") if per_rank_commands else ""
+        if getattr(self, "_sync_nextn_draft", False) or bool(getattr(self.args, "enable_mtp_training", False)):
+            return {
+                "success": False,
+                "phase": TentSeedSyncPhase.PRE_WRITE,
+                "all_terminated_confirmed": True,
+                "failed_ranks": [],
+                "error": "Trainable draft model requires NCCL weight synchronization",
+                "ranks": [],
+            }
+        if not self._supports_tent_seed_sync():
+            return {
+                "success": False,
+                "phase": TentSeedSyncPhase.PRE_WRITE,
+                "all_terminated_confirmed": True,
+                "failed_ranks": [],
+                "error": "TENT_SEED_SYNC_LOADER is not registered on this SGLang engine",
+                "ranks": [],
+            }
+
+        payload: dict[str, Any] = {
+            "serialized_named_tensors": encode_tent_control_payload(per_rank_commands),
+            "load_format": TENT_SEED_SYNC_LOADER,
+            "flush_cache": flush_cache,
+            "selector": "target",
+            "disable_draft_model": True,
+        }
+        if weight_version is not None:
+            payload["weight_version"] = weight_version
+        url = f"http://{self.server_host}:{self.server_port}/update_weights_from_tensor"
+        try:
+            response = requests.post(url, json=payload, timeout=timeout)
+            if response.status_code not in (200, 400):
+                try:
+                    response.raise_for_status()
+                except requests.exceptions.HTTPError as e:
+                    e.add_note(f"{response.text=}")
+                    raise
+            return decode_tent_control_response(
+                response.json(),
+                op=op,
+                expected_tp_size=len(per_rank_commands),
+            )
+        except requests.exceptions.RequestException as exc:
+            # Once a write/finalize HTTP request may have been delivered to the
+            # local SGLang server, a read timeout or connection drop leaves the
+            # remote scheduler/DMA state unknown and must fail closed.
+            in_flight_op = op in ("transfer_push", "finalize_target", "retire_target")
+            uncertain = in_flight_op and not isinstance(exc, ConnectTimeout)
+            return {
+                "success": False,
+                "phase": TentSeedSyncPhase.IN_FLIGHT_UNCERTAIN if uncertain else TentSeedSyncPhase.PRE_WRITE,
+                "all_terminated_confirmed": not uncertain,
+                "failed_ranks": [],
+                "error": f"{type(exc).__name__}: {exc}",
+                "ranks": [],
+            }
+
     def get_scale_weight_sync_transport_fingerprint(self) -> dict:
         """The engine's NCCL transport env — a cheap fingerprint (no NCCL, no
         subprocess) for the Stage-1 seed-vs-new compatibility gate before the
@@ -2379,6 +2496,7 @@ def _compute_server_args(
         kwargs["disable_shared_experts_fusion"] = True
 
     if "custom_weight_loader" in server_arg_field_names:
+        from relax.backends.sglang.tent_seed_sync import TENT_SEED_SYNC_LOADER, is_tent_seed_sync_enabled
         from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 
         # Register alongside user loaders. The sender negotiates this exact
@@ -2388,6 +2506,8 @@ def _compute_server_args(
             loaders.append(EXPERT_SLICE_LOADER)
         if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
+        if is_tent_seed_sync_enabled(args) and TENT_SEED_SYNC_LOADER not in loaders:
+            loaders.append(TENT_SEED_SYNC_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names
