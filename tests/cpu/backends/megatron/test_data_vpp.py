@@ -97,7 +97,7 @@ def test_vpp_microbatch_rounding_uses_ceil_multiple(monkeypatch):
 @pytest.mark.parametrize("cp_rank, expected_rows", [(0, [6, 7]), (1, [0, 1, 2, 3, 4, 5])])
 def test_dynamic_cp_microbatch_slices_score_centering_heads_with_sampled_probs(monkeypatch, cp_rank, expected_rows):
     data_module = _load_data_module(monkeypatch)
-    args = Namespace(dynamic_context_parallel=True, max_tokens_per_gpu=6)
+    args = Namespace(dynamic_context_parallel=True, max_tokens_per_gpu=6, qwen38_sft_mok_packing=False)
     monkeypatch.setattr(data_module, "get_args", lambda: args)
     monkeypatch.setattr(data_module, "dynamic_cp_split_data", lambda batch, budget: 2)
     monkeypatch.setattr(data_module, "PackedSeqParams", types.SimpleNamespace)

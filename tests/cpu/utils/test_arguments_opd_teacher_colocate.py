@@ -141,6 +141,7 @@ def _opd_args() -> SimpleNamespace:
         opd_log_prob_dump_dir=None,
         opd_type="sglang",
         opd_teacher_load=None,
+        sft_async_prepack=False,
         teacher_hf_checkpoint="/teacher",
         resource={"actor": [1, 8], "rollout": [1, 4], "teacher": [1, 4]},
         opd_teacher_url=None,
