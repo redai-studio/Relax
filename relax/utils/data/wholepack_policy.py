@@ -26,7 +26,7 @@ def sampler_padding(
 
 
 def enabled(args) -> bool:
-    return bool(getattr(args, "sft_wholepack", False))
+    return bool(args.sft_wholepack)
 
 
 def config_contract(args) -> tuple[int, int]:
