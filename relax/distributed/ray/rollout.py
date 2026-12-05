@@ -3009,6 +3009,11 @@ class RolloutManager(ReloadableMixin):
             model_name=request.model_name,
             run_precheck=(engine_group is not None and self.args.scale_weight_sync_precheck),
             reason_sink=sync_reasons,
+            publish_weight_version=(
+                engine_group is not None
+                and not getattr(self.args, "rollout_external", False)
+                and not getattr(self.args, "rollout_engine_class_path", None)
+            ),
         )
         if not sync_ok:
             logger.error(f"{log_prefix} {replica_str}: weight sync failed")
@@ -3619,6 +3624,8 @@ class RolloutManager(ReloadableMixin):
         model_name: str = "default",
         run_precheck: bool = False,
         reason_sink: list[ScaleOutFailure] | None = None,
+        *,
+        publish_weight_version: bool = False,
     ) -> bool:
         if not new_engines:
             logger.info("[ScaleOut][WeightSync] No new engines to sync")
@@ -3761,9 +3768,11 @@ class RolloutManager(ReloadableMixin):
                 semaphore = asyncio.Semaphore(max_concurrent)
                 remaining = max(30.0, timeout - (time.time() - start_time))
 
-                async def _sync_one(idx, engine, _seed=seed_engine, _addr=master_address, _rem=remaining):
+                async def _sync_one(
+                    idx, engine, _seed=seed_engine, _version=seed_weight_version, _addr=master_address, _rem=remaining
+                ):
                     async with semaphore:
-                        return await self._sync_single_engine_weights(
+                        synced = await self._sync_single_engine_weights(
                             seed_engine=_seed,
                             new_engine=engine,
                             engine_index=idx,
@@ -3772,6 +3781,19 @@ class RolloutManager(ReloadableMixin):
                             tp_size=tp_size,
                             timeout=_rem,
                         )
+                        if not synced or not publish_weight_version:
+                            return synced
+
+                        # Direct NCCL transfer copies the tensors only. Publish
+                        # the matching version while generation is still paused.
+                        try:
+                            result = await asyncio.wait_for(engine.update_weight_version.remote(_version), timeout=30)
+                        except asyncio.TimeoutError as e:
+                            raise _WeightSyncTimeoutError(f"Version update timed out for engine {idx + 1}") from e
+                        if isinstance(result, dict) and result.get("success") is True:
+                            return True
+                        logger.warning(f"[ScaleOut][WeightSync] Engine {idx + 1} rejected the seed weight version")
+                        return False
 
                 try:
                     results = await asyncio.wait_for(
@@ -3814,7 +3836,9 @@ class RolloutManager(ReloadableMixin):
             if success_count == 0 and total_live > 0:
                 logger.warning("[ScaleOut][WeightSync] Failed to sync any engines")
                 _record(
-                    ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, "NCCL sync failed for all engines")
+                    ScaleOutFailure(
+                        ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, "seed weight sync failed for all engines"
+                    )
                 )
                 return False
 

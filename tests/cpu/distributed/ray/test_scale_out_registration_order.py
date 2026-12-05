@@ -107,6 +107,44 @@ async def test_weight_sync_failure_never_registers_engine_to_dcs():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("version_accepted", [True, False])
+async def test_native_scale_out_publishes_the_copied_seed_version(patch_async_helpers, version_accepted):
+    args = make_mock_args(scale_weight_sync_precheck=False)
+    seed = make_mock_engine(weight_version="17")
+    server = make_rollout_server(engine_groups=[make_engine_group(args=args, engines=[seed])])
+    manager = create_test_manager(args=args, servers={"default": server})
+    engine = make_mock_engine(weight_version="default")
+    group = make_engine_group(args=args, engines=[engine], is_scaled_out=True)
+    request = ScaleOutRequest(request_id="test", status=ScaleOutStatus.CREATING)
+
+    def publish_version(version):
+        assert version == "17"
+        engine.pause_generation.remote.assert_called_once()
+        engine.send_weights_to_remote_instance.remote.assert_called_once()
+        engine.continue_generation.remote.assert_not_called()
+        engine.register_to_router.remote.assert_not_called()
+        return AwaitableValue({"success": version_accepted})
+
+    engine.update_weight_version.remote.side_effect = publish_version
+
+    result = await manager._finalize_engine_group_registration(
+        request, server, engines=group.engines, engine_group=group
+    )
+
+    engine.update_weight_version.remote.assert_called_once_with("17")
+    assert result.success is version_accepted
+    if version_accepted:
+        engine.continue_generation.remote.assert_called_once()
+        engine.register_to_router.remote.assert_called_once()
+        assert group in server.engine_groups
+    else:
+        engine.continue_generation.remote.assert_not_called()
+        engine.register_dcs.remote.assert_not_called()
+        engine.register_to_router.remote.assert_not_called()
+        assert group not in server.engine_groups
+
+
+@pytest.mark.asyncio
 async def test_ray_native_finalizer_failure_rolls_back_precreated_group():
     manager = create_test_manager()
     server = make_rollout_server()
