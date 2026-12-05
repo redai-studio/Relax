@@ -584,6 +584,17 @@ class MegatronTrainRayActor(TrainRayActor):
         self._actor_weights_pending_sync = False
 
         start_rollout_id = loaded_rollout_id + 1
+        if (
+            resumed_from_megatron
+            and role == "actor"
+            and args.save_hf
+            and self._is_final_qwen4_sft_step(loaded_rollout_id)
+        ):
+            from .model import save_hf_model
+
+            save_hf_model(
+                args, loaded_rollout_id, self.model, force_sync=True, native_source=args.load, resume_final=True
+            )
 
         if role == "critic":
             if self.args.offload_train:
@@ -2973,6 +2984,13 @@ class MegatronTrainRayActor(TrainRayActor):
     def record_inference_wait(self, elapsed_seconds: float) -> None:
         Timer().add("wait update_weights_fully_async", elapsed_seconds)
 
+    def _is_final_qwen4_sft_step(self, rollout_id: int) -> bool:
+        return (
+            is_sft_mode(self.args)
+            and self.hf_config.model_type == "qwen4_moe"
+            and rollout_id + 1 == self.args.num_rollout
+        )
+
     @timer
     @annotate_failure_stage("checkpoint")
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
@@ -3041,7 +3059,8 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.save_hf is not None and self.role == "actor":
             from relax.backends.megatron.model import save_hf_model
 
-            save_hf_model(self.args, rollout_id, self.model, force_sync=force_sync)
+            native_source = self.args.save if self._is_final_qwen4_sft_step(rollout_id) else None
+            save_hf_model(self.args, rollout_id, self.model, force_sync=force_sync, native_source=native_source)
 
         if self.args.offload_train and self._per_step_rollout:
             destroy_process_groups()

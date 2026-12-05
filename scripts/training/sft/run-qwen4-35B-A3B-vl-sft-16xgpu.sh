@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # BF16 Qwen4 language SFT with frozen vision tower, projection, QSA indexer and PLE table.
-# HF_CHECKPOINT and DATA_PATH (messages/images/tools JSONL) must be visible on both nodes.
-# The default run consumes 6,400 samples at GBS 128. Pass --save and --save-hf for checkpoint output.
+# Set MODEL_DIR, DATA_DIR (containing train.jsonl) and optionally SAVE_DIR on storage visible to both nodes.
+# HF_CHECKPOINT and DATA_PATH can override the input paths. The default run consumes 6,400 samples at GBS 128.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
@@ -10,8 +10,20 @@ if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     exec bash "$ROOT/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
 fi
 source "$ROOT/scripts/models/qwen4-35B-A3B.sh"
-: "${HF_CHECKPOINT:?Set HF_CHECKPOINT to Qwen4-35B-A3B}"
-: "${DATA_PATH:?Set DATA_PATH to the training JSONL}"
+HF_CHECKPOINT=${HF_CHECKPOINT:-${MODEL_DIR:?Set MODEL_DIR or HF_CHECKPOINT}}
+DATA_PATH=${DATA_PATH:-${DATA_DIR:?Set DATA_DIR or DATA_PATH}/train.jsonl}
+if [[ -n "${SAVE_DIR:-}" ]]; then
+    native_save="$SAVE_DIR/native"
+    overrides=("$@")
+    for ((i = 0; i < ${#overrides[@]}; i++)); do
+        case "${overrides[i]}" in
+            --save) native_save=${overrides[i+1]:?Missing directory after --save} ;;
+            --save=*) native_save=${overrides[i]#--save=} ;;
+        esac
+    done
+    set -- --load "$native_save" --save "$native_save" \
+        --save-hf "$SAVE_DIR/hf-{rollout_id}" --save-interval "${NUM_STEPS:-50}" "$@"
+fi
 seq_length=${SEQ_LENGTH:-40960}
 
 # These settings must also reach the Megatron Ray actors, including the worker node.
@@ -20,7 +32,8 @@ import json
 import os
 
 env = {"QWEN38_PLE_CPU_OFFLOAD": "1", "MCORE_QSA_SPARSE_BACKEND": "flex", "INDEXER_ROPE_NEOX_STYLE": "0"}
-for name in ("NCCL_IB_DISABLE", "NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME"):
+for name in ("NCCL_IB_DISABLE", "NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME",
+             "RELAX_LORA_SHARE_EXPERT_ADAPTERS", "RELAX_LORA_EXCLUDE_FROZEN_MODULES"):
     if name in os.environ:
         env[name] = os.environ[name]
 print(json.dumps(env))
