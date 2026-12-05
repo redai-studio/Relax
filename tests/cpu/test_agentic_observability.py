@@ -2216,6 +2216,7 @@ def test_shutdown_records_terminal_session_before_closing_writer(tmp_path, rollo
         shard, session = _session_observation_fixture(tmp_path)
         shard.args.agentic_session_lifecycle = True
         shard._permit_cleanup_tasks = set()
+        shard._export_worker = service.SessionExportWorker()
         shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
         entered, acknowledge = asyncio.Event(), asyncio.Event()
 

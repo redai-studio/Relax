@@ -31,6 +31,7 @@ def shard_session(backend):
     shard._closed = False
     shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
     shard._pending_backend_cleanups = {}
+    shard._export_worker = service.SessionExportWorker()
     shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
     shard._state_revision, shard._state_changed = 0, asyncio.Event()
     shard._generation_backend = backend
