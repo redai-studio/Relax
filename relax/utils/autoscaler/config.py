@@ -7,6 +7,7 @@ autoscaler service. Configuration is loaded from a YAML file specified via
 --autoscaler-config command-line argument.
 """
 
+import re
 from argparse import Namespace
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -129,6 +130,17 @@ class AutoscalerConfig:
     scale_out_policy: ScaleOutPolicy = field(default_factory=ScaleOutPolicy)
     scale_in_policy: ScaleInPolicy = field(default_factory=ScaleInPolicy)
 
+    genrm_model: Optional[str] = None
+    genrm_service_url: Optional[str] = None
+
+    @property
+    def target_service_url(self) -> str:
+        if self.genrm_model is None:
+            return self.rollout_service_url
+        if self.genrm_service_url is not None:
+            return self.genrm_service_url.rstrip("/")
+        return self.rollout_service_url.rstrip("/").removesuffix("/rollout").removesuffix("/genrm") + "/genrm"
+
     def __post_init__(self):
         """Validate configuration after initialization."""
         self.validate()
@@ -139,6 +151,12 @@ class AutoscalerConfig:
         Raises:
             ValueError: If any configuration value is invalid.
         """
+        if self.genrm_model is not None and (not isinstance(self.genrm_model, str) or not self.genrm_model.strip()):
+            raise ValueError("genrm_model must be a nonempty GenRM model ID")
+        if self.genrm_service_url is not None and (
+            not isinstance(self.genrm_service_url, str) or not self.genrm_service_url.strip()
+        ):
+            raise ValueError("genrm_service_url must be a nonempty URL")
         if self.min_engines < 1:
             raise ValueError(f"min_engines must be >= 1, got {self.min_engines}")
 
@@ -217,21 +235,50 @@ class AutoscalerConfig:
             FileNotFoundError: If the YAML file does not exist.
             yaml.YAMLError: If the YAML file is malformed.
         """
-        path = Path(yaml_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Autoscaler config file not found: {yaml_path}")
+        return cls._from_dict(cls._load_yaml(yaml_path), rollout_service_url)
 
-        with open(path, "r") as f:
-            data = yaml.safe_load(f)
+    @classmethod
+    def deployments_from_yaml(
+        cls, yaml_path: str, rollout_service_url: Optional[str] = None
+    ) -> dict[str, "AutoscalerConfig"]:
+        """Load the primary policy and any independent GenRM policies."""
+        data = cls._load_yaml(yaml_path)
+        primary = cls._from_dict(data, rollout_service_url)
+        deployments = {"autoscaler": primary}
+        genrm_autoscalers = data.get("genrm_autoscalers", {})
+        if not isinstance(genrm_autoscalers, dict):
+            raise ValueError("genrm_autoscalers must map deployment names to GenRM policies")
+        models = {primary.genrm_model}
+        for name, policy in genrm_autoscalers.items():
+            if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+                raise ValueError("GenRM autoscaler names must contain lowercase letters, digits or hyphens")
+            if not isinstance(policy, dict) or policy.get("genrm_model") is None:
+                raise ValueError(f"GenRM autoscaler {name!r} must specify genrm_model")
+            target = cls._from_dict(policy, rollout_service_url)
+            if target.genrm_model in models:
+                raise ValueError(f"Multiple autoscalers target GenRM model {target.genrm_model!r}")
+            models.add(target.genrm_model)
+            deployments[f"autoscaler-genrm-{name}"] = target
+        return deployments
 
+    @staticmethod
+    def _load_yaml(yaml_path: str) -> dict:
+        data = yaml.safe_load(Path(yaml_path).read_text())
         if data is None:
-            data = {}
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError("Autoscaler configuration must be a mapping")
+        return data
 
+    @classmethod
+    def _from_dict(cls, data: dict, rollout_service_url: Optional[str]) -> "AutoscalerConfig":
         scale_out_policy = ScaleOutPolicy.from_dict(data.get("scale_out_policy", {}))
         scale_in_policy = ScaleInPolicy.from_dict(data.get("scale_in_policy", {}))
 
         return cls(
             enabled=data.get("enabled", True),
+            genrm_model=data.get("genrm_model"),
+            genrm_service_url=data.get("genrm_service_url"),
             min_engines=data.get("min_engines", 1),
             max_engines=data.get("max_engines", 32),
             scale_out_cooldown_secs=data.get("scale_out_cooldown_secs", 60.0),
@@ -276,6 +323,8 @@ class AutoscalerConfig:
         """
         return {
             "enabled": self.enabled,
+            "genrm_model": self.genrm_model,
+            "genrm_service_url": self.genrm_service_url,
             "min_engines": self.min_engines,
             "max_engines": self.max_engines,
             "scale_out_cooldown_secs": self.scale_out_cooldown_secs,

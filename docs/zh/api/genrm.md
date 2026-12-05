@@ -16,7 +16,7 @@ GenRM（生成式奖励模型）服务提供基于 LLM 的响应评估。它以 
 
 ### 架构
 
-与 Actor 和 Rollout 不同，GenRM 是一个**被动 HTTP 服务** — 它不运行后台循环，仅响应传入的 `/generate` 请求。
+GenRM 接收评分请求，并提供引擎发现和扩缩容接口。
 
 服务使用 SGLang 引擎执行偏好评估：
 
@@ -42,6 +42,25 @@ GenRM（生成式奖励模型）服务提供基于 LLM 的响应评估。它以 
 ### 多实例（`route_key`）
 
 一次 GenRM 部署可以同时托管多个独立的评判模型（用 `--genrm-instances` 配置），由请求体里的 `route_key` 字段选择具体调用哪一个。不传 `route_key`（或服务仍使用旧的 `--genrm-model-path` 单实例配置）时，请求会落到唯一的 `"__default__"` 实例。配置格式、`/health` 与 `/metrics` 的按实例明细，以及 agentic 场景下按模块路由的写法，参见 [GenRM 示例 · 多实例 GenRM](/zh/examples/generative-reward-model#多实例-genrm一个服务托管多个评判模型)。
+
+### 弹性副本
+
+可以在 colocate、Full-async 和 Hybrid-async 任务上启用 `--genrm-elastic`。初始副本按训练配置放置，新增副本从相同的冻结 checkpoint 加载权重，每个副本占用独立的 Ray Placement Group。配置 QS 额外 Worker Group 时，`RELAX_ELASTIC_NODE_GROUP` 指定新增副本的资源组。在固定 Ray 节点上使用空闲 GPU 时可加 `--no-enable-affinity`。
+
+`POST /genrm/scale_out` 和 `POST /genrm/scale_in` 的 `num_replicas` 是该模型的目标总副本数，包含初始副本。多实例任务可用 `model_name` 选择实例。传入 `wait: false` 后，可用返回的 `request_id` 到对应方向的状态端点查询。重复操作会复用现有请求或返回 `NOOP`，其它在途扩缩请求返回 HTTP 409。缩容先停止向新增副本分配请求，待在途评分结束并确认引擎退出后归还 GPU。初始副本提供容量下限。
+
+在 `--autoscaler-config` 的 YAML 中可配置独立的 GenRM 策略。下面的配置启用一个 GenRM 策略，顶层 `enabled` 控制 Rollout 策略。
+
+```yaml
+enabled: false
+genrm_autoscalers:
+  reward:
+    genrm_model: __default__
+    min_engines: 1
+    max_engines: 2
+```
+
+此配置的状态、触发条件和历史可通过 `/autoscaler-genrm-reward` 查询，也可使用 `python -m relax.utils.autoscaler.monitor --url http://localhost:8000/autoscaler-genrm-reward` 查看。
 
 ## HTTP 端点
 

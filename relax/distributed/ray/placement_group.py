@@ -59,6 +59,10 @@ class InfoActor:
     def get_ip_and_gpu_id(self):
         return ray.util.get_node_ip_address(), ray_get_device_ids()[0]
 
+    def get_gpu_placement(self) -> tuple[str, int, str]:
+        host, gpu = self.get_ip_and_gpu_id()
+        return host, gpu, ray.get_runtime_context().get_node_id()
+
 
 def sort_key(x):
     index, node_identifier, gpu_id = x

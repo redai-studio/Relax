@@ -7,12 +7,14 @@ generative reward model evaluations.
 """
 
 import asyncio
-from typing import Dict, List, Optional
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Dict, List, Optional
+from uuid import uuid4
 
 import httpx
 
 from relax.utils.logging_utils import get_logger
-from relax.utils.utils import get_serve_url
 
 
 # Retry policy for transient network failures against the GenRM service.
@@ -27,6 +29,55 @@ logger = get_logger(__name__)
 
 # Module-level singleton to avoid creating a new client per request
 _genrm_client: Optional["GenRMClient"] = None
+
+
+class GenRMUnavailable(RuntimeError):
+    """The model has no replica currently admitting requests."""
+
+
+@dataclass
+class GenRMLease:
+    host: str
+    port: int
+    request_id: str
+    dispatched: bool = False
+    terminal: bool = False
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def observe_response(self, output: dict) -> None:
+        reason = ((output.get("meta_info") or {}).get("finish_reason") or {}).get("type")
+        self.terminal = reason in {"stop", "length", "abort"}
+
+    def observe_error(self, error: httpx.HTTPStatusError) -> None:
+        from relax.utils.http_utils import is_expected_sglang_499
+
+        self.terminal = error.response.status_code in {400, 404, 422} or is_expected_sglang_499(error)
+
+
+@asynccontextmanager
+async def genrm_request_lease(manager: Any) -> AsyncIterator[GenRMLease]:
+    """Hold the selected replica until this request's HTTP operation ends."""
+    request_id = uuid4().hex
+    admission = asyncio.ensure_future(manager.admit_genrm_request.remote(request_id))
+    lease = None
+
+    async def release() -> None:
+        if await admission is not None:
+            uncertain = lease is not None and lease.dispatched and not lease.terminal
+            await manager.finish_genrm_request.remote(request_id, uncertain)
+
+    try:
+        endpoint = await asyncio.shield(admission)
+        if endpoint is None:
+            raise GenRMUnavailable("GenRM has no ready replica")
+        lease = GenRMLease(*endpoint, request_id)
+        yield lease
+    finally:
+        # Even cancellation before the actor's response must undo a late admission.
+        await asyncio.shield(release())
 
 
 class GenRMClient:
@@ -45,6 +96,8 @@ class GenRMClient:
             timeout: Request timeout in seconds
         """
         if service_url is None:
+            from relax.utils.utils import get_serve_url
+
             service_url = get_serve_url("genrm")
 
         self.service_url = service_url.rstrip("/")

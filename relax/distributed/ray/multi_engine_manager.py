@@ -16,6 +16,7 @@ creates and tears down itself (e.g. a non-colocated OPD teacher). Subclasses
 express this via ``_resolve_placement``.
 """
 
+import time
 from typing import Any, Optional
 
 import ray
@@ -163,7 +164,9 @@ class MultiEngineManager:
     # Engine bring-up.
     # ------------------------------------------------------------------
 
-    def _init_engines(self, ranks: list[int]) -> int:
+    def _init_engines(
+        self, ranks: list[int], *, deadline: float | None = None, cleanup_on_failure: bool = True
+    ) -> int:
         """Create actors for uninitialized or retired slot ranks, fire
         init.remote() for all of them, then await everything in one ray.get so
         a large engine doesn't pay N x cold-load latency.
@@ -204,7 +207,10 @@ class MultiEngineManager:
                 new_engines.append((rank, engine))
                 self.all_engines[rank] = engine
 
-            addr_and_ports = self._allocate_engine_addr_and_ports(new_engines=new_engines)
+            if deadline is None:
+                addr_and_ports = self._allocate_engine_addr_and_ports(new_engines=new_engines)
+            else:
+                addr_and_ports = self._allocate_engine_addr_and_ports(new_engines=new_engines, deadline=deadline)
             for rank, _ in new_engines:
                 self._engine_addr_and_ports[rank] = addr_and_ports[rank]
 
@@ -214,9 +220,11 @@ class MultiEngineManager:
             ]
             # Bounded: a bundle on a dead node never schedules, and an unbounded
             # ray.get would block the training step forever.
-            ray.get(init_handles, timeout=_ENGINE_REBUILD_TIMEOUT_S)
+            timeout = _ENGINE_REBUILD_TIMEOUT_S if deadline is None else max(0.0, deadline - time.monotonic())
+            ray.get(init_handles, timeout=timeout)
         except Exception:
-            self._retire_engines(ranks)
+            if cleanup_on_failure:
+                self._retire_engines(ranks)
             raise
 
         return len(new_engines)

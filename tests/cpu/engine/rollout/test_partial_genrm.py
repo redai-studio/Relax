@@ -279,15 +279,18 @@ async def test_partial_genrm_stops_dispatch_after_discovery_abort(judge, monkeyp
 async def test_partial_genrm_abort_drains_late_http_dispatch(judge, monkeypatch):
     entered, released = asyncio.Event(), asyncio.Event()
     aborts = 0
+    request_ids = []
 
     async def post(client, url, payload, **kwargs):
         nonlocal aborts
         if url.endswith("/abort_request"):
+            assert payload == {"rid": request_ids[0]}
             aborts += 1
             # The first abort arrives before generate reaches the scheduler.
             if aborts == 2:
                 released.set()
             return {}
+        request_ids.append(payload["rid"])
         entered.set()
         await released.wait()
         return _chunk("pre", [1], "abort")

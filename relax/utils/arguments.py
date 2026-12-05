@@ -2804,6 +2804,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="genRM model path. If set to None, genRM will not be enabled.",
             )
             parser.add_argument(
+                "--genrm-elastic",
+                action="store_true",
+                help="Allow dynamically adding frozen GenRM replicas on extra Ray GPUs.",
+            )
+            parser.add_argument(
                 "--genrm-num-gpus",
                 type=int,
                 default=1,

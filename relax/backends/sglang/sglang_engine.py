@@ -367,7 +367,9 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
+def _launch_server_with_patches(
+    server_args: ServerArgs, parent_pid: int, reference_publication: bool = False, isolate_session: bool = False
+):
     """Launch the server with the capture hooks configured by its engine."""
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
@@ -377,6 +379,8 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     kill_itself_when_parent_died()
     if os.getppid() != parent_pid:
         return
+    if isolate_session:
+        os.setsid()
 
     launch_kwargs = {}
     if reference_publication:
@@ -425,7 +429,13 @@ def _resolve_external_model_arch(package_name):
     return None
 
 
-def launch_server_process(server_args: ServerArgs, *, reference_publication: bool = False) -> multiprocessing.Process:
+def launch_server_process(
+    server_args: ServerArgs,
+    *,
+    reference_publication: bool = False,
+    record_owned_process: Callable[[multiprocessing.Process], None] | None = None,
+    startup_timeout: float | None = None,
+) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
     # Each SGLang patch is controlled by its own env flag and applied
@@ -441,9 +451,12 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
     )
 
     p = multiprocessing.Process(
-        target=_launch_server_with_patches, args=(server_args, os.getpid(), reference_publication)
+        target=_launch_server_with_patches,
+        args=(server_args, os.getpid(), reference_publication, record_owned_process is not None),
     )
     p.start()
+    if record_owned_process is not None:
+        record_owned_process(p)
 
     if server_args.node_rank != 0:
         return p
@@ -452,6 +465,7 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
         base_url=server_args.url(),
         api_key=getattr(server_args, "admin_api_key", None) or server_args.api_key,
         is_process_alive=lambda: p.is_alive(),
+        timeout=startup_timeout,
     )
 
     return p
@@ -828,7 +842,13 @@ class SGLangEngine(RayActor):
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        self.process = launch_server_process(server_args, reference_publication=reference_publication)
+        owned_process = self._record_genrm_process if getattr(self.args, "_genrm_elastic_replica", False) else None
+        self.process = launch_server_process(
+            server_args,
+            reference_publication=reference_publication,
+            record_owned_process=owned_process,
+            startup_timeout=getattr(self, "_genrm_startup_timeout", None),
+        )
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
@@ -1948,12 +1968,15 @@ class GenRMEngine(SGLangEngine):
     specific arguments (model path, GPU count, sampling parameters, etc.).
     """
 
-    def init(self, dist_init_addr, port, nccl_port, host=None, disaggregation_bootstrap_port=None):
+    def init(
+        self, dist_init_addr, port, nccl_port, host=None, disaggregation_bootstrap_port=None, startup_timeout=None
+    ):
         """Initialize the genRM engine with genrm-specific arguments."""
         self._isolate_policy_config()
         self.router_ip = ""
         self.router_port = 0
         self._skip_router_registration = True
+        self._genrm_startup_timeout = startup_timeout
 
         host = host or get_host_info()[1]
 
@@ -1991,6 +2014,79 @@ class GenRMEngine(SGLangEngine):
             self._init_external(server_args_dict, external_engine_need_check_fields=external_engine_need_check_fields)
         else:
             self._init_normal(server_args_dict, apply_policy_load_plan=False)
+
+    def _record_genrm_process(self, process: multiprocessing.Process) -> None:
+        # Retain the process even if server readiness later times out.
+        self.process = process
+
+    def elastic_server_alive(self) -> bool:
+        process = getattr(self, "process", None)
+        return process is not None and process.is_alive()
+
+    def requires_elastic_retirement(self) -> bool:
+        return self.is_evicted() or not self.elastic_server_alive()
+
+    def drain_elastic(self, *, fence: bool, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        if fence:
+            self.pause_generation(timeout=timeout)
+        self.flush_cache(timeout_s=max(0, deadline - time.monotonic()))
+
+    def get_elastic_server_info(self) -> dict[str, int | str]:
+        process = self.process
+        deadline = time.monotonic() + 5
+        while os.getsid(process.pid) != process.pid:
+            if not process.is_alive() or time.monotonic() >= deadline:
+                raise RuntimeError("GenRM server session did not start")
+            time.sleep(0.05)
+        return {
+            "node_id": ray.get_runtime_context().get_node_id(),
+            "session_id": process.pid,
+            "pid_namespace": os.stat("/proc/self/ns/pid").st_ino,
+        }
+
+    def shutdown_elastic(self) -> None:
+        import psutil
+
+        from relax.utils.process_utils import process_is_live, server_session_exited
+
+        process = getattr(self, "process", None)
+        if process is None or getattr(self, "_elastic_exit_confirmed", False):
+            return
+        processes = getattr(self, "_elastic_shutdown_processes", None)
+        if processes is None:
+            processes = self._elastic_shutdown_processes = []
+            if process.exitcode is None:
+                try:
+                    processes.append(psutil.Process(process.pid))
+                except psutil.NoSuchProcess:
+                    pass
+
+        # Freeze ancestors before discovering children, then keep the process
+        # identities across retries so a reassigned PID is never killed.
+        pending = list(processes)
+        seen = set()
+        while pending:
+            current = pending.pop()
+            if current in seen or not process_is_live(current):
+                continue
+            seen.add(current)
+            if current not in processes:
+                processes.append(current)
+            try:
+                current.suspend()
+                pending.extend(current.children())
+            except psutil.NoSuchProcess:
+                continue
+        for current in reversed(processes):
+            try:
+                current.kill()
+            except psutil.NoSuchProcess:
+                pass
+        _, alive = psutil.wait_procs(processes, timeout=25)
+        if any(process_is_live(child) for child in alive) or not server_session_exited(process.pid):
+            raise RuntimeError("Cannot confirm the GenRM server session exited")
+        self._elastic_exit_confirmed = True
 
     def _isolate_policy_config(self) -> None:
         """Keep policy launch hooks and model settings out of an independently
