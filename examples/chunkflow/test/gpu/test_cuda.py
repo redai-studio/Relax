@@ -408,6 +408,7 @@ def test_pp1_native_loss_callback_preserves_head_gradients_and_token_count(monke
         recompute_loss_function=True,
         calculate_per_token_loss=True,
         rollout_temperature=0.7,
+        opd_log_prob_top_k=0,
         global_batch_size=3,
         mtp_only_training=False,
     )

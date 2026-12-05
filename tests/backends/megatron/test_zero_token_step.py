@@ -358,6 +358,8 @@ def _make_opd_policy_args(clip: str, per_token: bool, use_tis: bool = False) -> 
         opd_jsd_alpha=0.5,
         opd_token_selection="student_sampled",
         opd_log_prob_top_k=0,
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
         opd_per_token_clip=0.5 if clip == "per_token" else None,
         opd_is_clip=1.0 if clip == "is" else None,
         mtp_only_training=False,

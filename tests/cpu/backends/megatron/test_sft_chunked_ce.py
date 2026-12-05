@@ -404,6 +404,7 @@ def test_chunked_loss_delegates_to_get_log_probs_and_entropy(monkeypatch):
     lm_head_marker = object()
     args = Namespace(
         qkv_format="thd",
+        opd_log_prob_top_k=0,
         calculate_per_token_loss=False,
         megatron_to_hf_mode="raw",
         mtp_only_training=False,
@@ -452,6 +453,7 @@ def test_loss_function_forwards_recompute_checkpoint_mode(monkeypatch, configure
 
     args = Namespace(
         recompute_loss_function_use_reentrant=True,
+        opd_log_prob_top_k=0,
         loss_type="sft",
         megatron_to_hf_mode="raw",
         advantage_estimator=None,

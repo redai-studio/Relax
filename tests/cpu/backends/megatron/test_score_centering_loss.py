@@ -76,6 +76,7 @@ def _args(**overrides):
     values = dict(
         advantage_estimator="score_centering",
         loss_type="policy_loss",
+        opd_log_prob_top_k=0,
         task_type="causal_lm",
         score_centering_vocab_size=5,
         rollout_temperature=0.7,

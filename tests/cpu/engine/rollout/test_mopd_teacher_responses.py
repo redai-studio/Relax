@@ -20,6 +20,7 @@ def _args(**overrides) -> Namespace:
     args = Namespace(
         use_opd=True,
         opd_type="sglang",
+        opd_student_eos_token_id=None,
         group_rm=False,
         partial_rollout=False,
         custom_generate_function_path=None,

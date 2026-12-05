@@ -117,6 +117,7 @@ def _opd_args() -> SimpleNamespace:
         opd_teacher_timeout_s=600,
         opd_log_prob_top_k=0,
         opd_token_selection="student_sampled",
+        opd_student_eos_token_id=None,
         opd_kl_type="reverse_kl",
         use_opd=True,
         opd_fkl_entropy_gate=False,

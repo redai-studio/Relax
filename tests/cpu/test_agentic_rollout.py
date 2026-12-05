@@ -81,6 +81,7 @@ finally:
 def _runtime_args(**overrides):
     base = {
         "use_opd": False,
+        "opd_student_eos_token_id": None,
         "agent_command": "python -c 'pass'",
         "agent_cwd": None,
         "agent_env": [],
