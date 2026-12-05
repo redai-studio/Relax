@@ -1,5 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from importlib import import_module
+from typing import Any
+
+from relax.utils.model_assets import checkpoint_base_requirements, get_model_assets
+
+
+# Recognize saved model requirements even when a different provider is active.
+CHECKPOINT_BASE_REQUIREMENTS = checkpoint_base_requirements()
 _OMNI_NAMES = ("Qwen3OmniMoEBridge", "Qwen3OmniMoeModel", "Qwen3OmniModelProvider")
 # Set when the Qwen3-Omni symbols could not be bound, so __getattr__ can name the
 # real cause instead of a bare "cannot import name" far from it.
@@ -68,6 +76,18 @@ except Exception as _e:
     get_logger(__name__).warning("Failed to import relax.models.kimi_k3: %s", _e)
 
 
+# Register V4.1's configuration and text-weight conversion before AutoBridge dispatch.
+try:
+    from relax.models.deepseekv41 import register_hf_config
+
+    register_hf_config()
+    from relax.models.deepseekv41 import DeepSeekV41Bridge  # noqa: F401
+except Exception as _e:
+    from relax.utils.logging_utils import get_logger
+
+    get_logger(__name__).warning("Failed to import relax.models.deepseekv41: %s", _e)
+
+
 try:
     from relax.models.qwen4 import bridge as qwen4_bridge  # noqa: F401
 except ImportError as _e:
@@ -79,6 +99,15 @@ except ImportError as _e:
 # Only advertise what actually got bound: exporting an unbound name here makes
 # `from relax.models import *` die with an unrelated AttributeError.
 __all__ = [_name for _name in _OMNI_NAMES if _name in globals()]
+
+
+def load_training_hf_config(checkpoint: str) -> Any:
+    """Use the model's training configuration when it differs from the inference registration."""
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
+    module = getattr(get_model_assets(config.model_type), "TRAINING_CONFIG_MODULE", None)
+    return import_module(module).training_hf_config(checkpoint, config) if module else config
 
 
 def __getattr__(name: str):

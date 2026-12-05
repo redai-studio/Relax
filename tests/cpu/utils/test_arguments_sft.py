@@ -168,6 +168,55 @@ def test_dpo_initial_reference_and_resume_keep_separate_checkpoint_roles(
     assert args.ckpt_step == (7 if source == "megatron" and load_mode == "new" else 100)
 
 
+@pytest.fixture
+def static_bshd_sft_args():
+    args = _opd_args()
+    vars(args).update(
+        loss_type="sft",
+        prompt_data=["/train.parquet"],
+        use_dynamic_batch_size=False,
+        qkv_format="bshd",
+        micro_batch_size=1,
+        max_tokens_per_gpu=4096,
+        sft_oversize_strategy="skip",
+        sft_oversize_custom_function_path=None,
+        n_samples_per_prompt=1,
+    )
+    return args
+
+
+def test_static_bshd_sft_requires_bounded_samples(arguments_module, static_bshd_sft_args):
+    arguments_module.relax_validate_args(static_bshd_sft_args)
+    static_bshd_sft_args.sft_oversize_strategy = "keep"
+    with pytest.raises(ValueError, match="requires --use-dynamic-batch-size"):
+        arguments_module.relax_validate_args(static_bshd_sft_args)
+
+
+@pytest.mark.parametrize(
+    ("tp", "cp", "pad", "allgather", "unsafe_budget", "safe_budget"),
+    [
+        pytest.param(2, 2, 128, True, 256, 512, id="allgather-pad"),
+        pytest.param(2, 2, 128, False, 126, 128, id="global-tp-pad"),
+        pytest.param(2, 2, 1, False, 127, 128, id="zigzag-pair"),
+        pytest.param(1, 1, 3, False, 128, 129, id="no-cp"),
+    ],
+)
+def test_static_bshd_sft_budget_covers_padding(
+    arguments_module, static_bshd_sft_args, tp, cp, pad, allgather, unsafe_budget, safe_budget
+):
+    args = static_bshd_sft_args
+    args.tensor_model_parallel_size = tp
+    args.context_parallel_size = cp
+    args.data_pad_size_multiplier = pad
+    args.allgather_cp = allgather
+    args.max_tokens_per_gpu = unsafe_budget
+    with pytest.raises(ValueError, match="--max-tokens-per-gpu"):
+        arguments_module.relax_validate_args(args)
+
+    args.max_tokens_per_gpu = safe_budget
+    arguments_module.relax_validate_args(args)
+
+
 @pytest.mark.parametrize("mode", ["bridge", "raw"])
 def test_i2i_sft_preserves_native_checkpoint_and_image_batching(arguments_module, tmp_path, mode):
     args = _opd_args()

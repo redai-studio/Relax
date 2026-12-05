@@ -25,7 +25,8 @@ from relax.utils.device import get_ray_accelerator_name
 from relax.utils.env import KERNEL_CACHE_ENV_NAMES, Envs, validate_env
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
-from relax.utils.types import Sample
+from relax.utils.timer import Timer
+from relax.utils.types import RolloutBatch, Sample
 
 
 logger = get_logger(__name__)
@@ -40,7 +41,7 @@ def _has_image_inputs(multimodal_train_inputs) -> bool:
     for mm_input in inputs:
         if mm_input is None:
             continue
-        for key in ("pixel_values", "image_position_ids", "image_grid_thw"):
+        for key in ("pixel_values", "image_position_ids", "image_grid_thw", "image_grid_hws"):
             value = mm_input.get(key)
             if value is not None and (value.numel() > 0 if isinstance(value, torch.Tensor) else len(value) > 0):
                 return True
@@ -61,11 +62,17 @@ def _extract_image_grids(multimodal_train_inputs) -> list[tuple[int, int, int]]:
             continue
         for key in ("image_grid_thw", "video_grid_thw"):
             grid = mm_input.get(key)
+            spatial_only = key == "image_grid_thw" and grid is None
+            if spatial_only:
+                grid = mm_input.get("image_grid_hws")
             if grid is None:
                 continue
             if isinstance(grid, torch.Tensor):
                 grid = grid.tolist()
-            grids.extend((int(t), int(h), int(w)) for t, h, w in grid)
+            if spatial_only:
+                grids.extend((1, int(h), int(w)) for h, w in grid)
+            else:
+                grids.extend((int(t), int(h), int(w)) for t, h, w in grid)
     return grids
 
 
@@ -108,6 +115,41 @@ def _extract_audio_seqlens(multimodal_train_inputs) -> list[int]:
             lengths = feat_mask_t.sum(-1)
             audio_seqlens.extend(lengths.tolist())
     return audio_seqlens
+
+
+def record_batch_perf_metadata(
+    rollout_data: RolloutBatch, dp_group: torch.distributed.ProcessGroup, *, include_response_lens: bool
+) -> None:
+    """Gather original sample lengths and CPU modality metadata once per DP
+    group."""
+    mm_inputs = rollout_data.get("multimodal_train_inputs") or []
+    response_lens = []
+    if include_response_lens:
+        # SFT already counted supervised tokens on CPU before moving its loss masks.
+        if "learn_lengths" in rollout_data:
+            response_lens = rollout_data["learn_lengths"]
+        else:
+            counts = [torch.as_tensor(mask).sum() for mask in rollout_data["loss_masks"]]
+            if counts:
+                response_lens = torch.stack(counts).to(device="cpu", dtype=torch.long).tolist()
+    local_metadata = (
+        rollout_data["total_lengths"],
+        response_lens,
+        _has_image_inputs(mm_inputs),
+        _extract_image_grids(mm_inputs),
+        _extract_audio_seqlens(mm_inputs),
+    )
+    # Text-only ranks also participate when another DP shard contains images.
+    gathered = [None] * torch.distributed.get_world_size(dp_group)
+    torch.distributed.all_gather_object(gathered, local_metadata, group=dp_group)
+    lengths, responses, has_images, grids, audio = zip(*gathered, strict=True)
+    timer = Timer()
+    timer.seq_lens = [length for shard in lengths for length in shard]
+    timer.response_lens = [length for shard in responses for length in shard]
+    timer.has_image_inputs = any(has_images)
+    timer.image_grid_thw = [grid for shard in grids for grid in shard]
+    timer.images_seqlens = [h * w for t, h, w in timer.image_grid_thw for _ in range(t)]
+    timer.audio_seqlens = [length for shard in audio for length in shard]
 
 
 def _has_multimodal_payload(value: Any) -> bool:
@@ -265,6 +307,8 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         sc_vocab_size = resolve_score_centering_vocab_size(args)
         for sample in samples:
             validate_score_centering_sample(sample, args.rollout_top_logprobs_num, vocab_size=sc_vocab_size)
+            if sample.multimodal_train_inputs and not args.multimodal_keys:
+                raise ValueError("Score Centering image training inputs require --multimodal-keys to reach the actor")
         for field in SCORE_CENTERING_FIELDS:
             # Keep candidate arrays on the tensor-list path: materializing
             # R*K Python scalars per row stalls long agentic rollouts. Preserve

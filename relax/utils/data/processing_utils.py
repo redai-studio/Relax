@@ -10,6 +10,8 @@ import tempfile
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
+from types import ModuleType
 
 import imageio.v2 as imageio
 import numpy as np
@@ -18,6 +20,7 @@ import torch
 from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerBase, ProcessorMixin
 
 from relax.utils.logging_utils import get_logger
+from relax.utils.model_assets import get_local_model_assets
 
 
 logger = get_logger(__name__)
@@ -119,8 +122,18 @@ def shutdown_encode_executor() -> None:
 DEFAULT_PATCH_SIZE = 14
 
 
+def _model_data_adapter(name_or_path: str) -> tuple[ModuleType | None, dict]:
+    assets, config = get_local_model_assets(name_or_path)
+    module = getattr(assets, "DATA_ADAPTER_MODULE", None)
+    return (import_module(module) if module else None), config
+
+
 def load_tokenizer(name_or_path: str, **kwargs):
-    tokenizer = AutoTokenizer.from_pretrained(name_or_path, **kwargs)
+    adapter, config = _model_data_adapter(name_or_path)
+    if adapter is None:
+        tokenizer = AutoTokenizer.from_pretrained(name_or_path, **kwargs)
+    else:
+        tokenizer = adapter.load_tokenizer(name_or_path, config, **kwargs)
     # Multimodal models like Qwen3-Omni ship the chat template in a standalone
     # chat_template.json (loaded by AutoProcessor) rather than tokenizer_config.json,
     # so AutoTokenizer leaves chat_template unset. Backfill from the sidecar file.
@@ -378,7 +391,13 @@ def build_processor_kwargs(multimodal_inputs: dict | None = None) -> dict:
 
 
 def load_processor(name_or_path: str, **kwargs):
-    # Register local model integrations in fresh preprocessing workers as well.
+    adapter, config = _model_data_adapter(name_or_path)
+    if adapter is not None:
+        processor = adapter.load_processor(name_or_path, config, **kwargs)
+        if processor is not None:
+            return processor
+
+    # Register local HF configurations in fresh preprocessing workers.
     import relax.models  # noqa: F401
 
     try:

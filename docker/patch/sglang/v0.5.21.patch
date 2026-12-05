@@ -206,6 +206,34 @@ index 85ba16c8..fb0916e2 100644
          num_warps=4,
      )
      return out
+diff --git a/python/sglang/kernels/ops/layernorm/mhc.py b/python/sglang/kernels/ops/layernorm/mhc.py
+index 78c163f0c373a8dba5e0f6ba26f1e93d160d688f..0c237e8a1d75eb9736cbc0e6b2d177282e6a5992 100644
+--- a/python/sglang/kernels/ops/layernorm/mhc.py
++++ b/python/sglang/kernels/ops/layernorm/mhc.py
+@@ -1178,14 +1178,17 @@
+     else:
+         if num_tokens <= 2048:
+             assert n_splits == 1
+-            if hc_hidden_size == 16384:
+-                hidden_block = 256
+-            elif hc_hidden_size == 28672:
+-                hidden_block = 128
++            split_size = hc_hidden_size // n_splits_pre
++            for hidden_block in (256, 128):
++                if (
++                    hc_hidden_size % hidden_block == 0
++                    and split_size % hidden_block == 0
++                ):
++                    break
+             else:
+                 raise NotImplementedError(
+-                    f"mhc_pre splitk kernel only supports hc_hidden_size in {{16384, 28672}}, "
+-                    f"got {hc_hidden_size}"
++                    f"mhc_pre splitk kernel needs a hidden_block in {{256, 128}} that divides "
++                    f"hc_hidden_size // split_k = {split_size}, got hc_hidden_size={hc_hidden_size}"
+                 )
+             kernel_0, _ = mhc_pre_gemm_sqrsum_splitk_kernel(
+                 hc_mult3,
 diff --git a/python/sglang/multimodal_gen/configs/pipeline_configs/qwen_image.py b/python/sglang/multimodal_gen/configs/pipeline_configs/qwen_image.py
 index c99622e3..72cd96a1 100644
 --- a/python/sglang/multimodal_gen/configs/pipeline_configs/qwen_image.py
@@ -2886,6 +2914,56 @@ index 5895f2c7..506c1226 100644
  
      return StandardCombineInput(hidden_states=final_hidden_states)
  
+diff --git a/python/sglang/srt/layers/moe/topk.py b/python/sglang/srt/layers/moe/topk.py
+index a4b6541f64415b72246c0da664ea0142a2d56c0d..60767eb65bbbf613b1d06f41fcf4e7c597503b84 100644
+--- a/python/sglang/srt/layers/moe/topk.py
++++ b/python/sglang/srt/layers/moe/topk.py
+@@ -2208,19 +2208,29 @@
+     topk_config: TopKConfig,
+     layer_id: Optional[int],
+     topk_ids: torch.Tensor,
++    num_token_non_padded: Optional[torch.Tensor] = None,
+ ) -> None:
+     """Single capture site for every backend, gated by the per-config opt-out.
+ 
+     Routing all backends through here keeps the draft-side opt-out from being
+     bypassed by an inlined capturer call.
++
++    Capture runs ahead of every padded-region mask in ``_post_process_topk_ids``
++    (and ROCm's masks to 0, a valid expert id), so mask a copy here: replay skips
++    -1 rows but reads a padded one as a real selection.
+     """
+     if not topk_config.allow_routed_experts_capture:
+         return
+-    if (cap := get_global_experts_capturer()) is not None:
+-        cap.capture(
+-            layer_id=layer_id,
+-            topk_indices=topk_ids,
+-        )
++    cap = get_global_experts_capturer()
++    if cap is None:
++        return
++    if num_token_non_padded is not None:
++        topk_ids = topk_ids.clone()
++        _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
++    cap.capture(
++        layer_id=layer_id,
++        topk_indices=topk_ids,
++    )
+ 
+ 
+ def _post_process_topk_ids(
+@@ -2240,7 +2250,9 @@
+     fused_shared_experts_scaling_factor = (
+         topk_config.fused_shared_experts_scaling_factor
+     )
+-    capture_routed_experts_if_allowed(topk_config, layer_id, topk_ids)
++    capture_routed_experts_if_allowed(
++        topk_config, layer_id, topk_ids, num_token_non_padded
++    )
+     recorder_topk_ids = None
+     _fold_pad_into_append = False
+     recorder_was_fused = False
 diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py b/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
 index e1214b46..2ce48da3 100644
 --- a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
@@ -3747,7 +3825,7 @@ index 2791c3a4..3bb77b04 100644
                      if self.profile_in_progress:
                          # force trace flush (a prefill capture must not absorb decode steps)
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index d9a11737..fd5e2eb6 100644
+index d9a11737..20a87c1c 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -31,6 +31,8 @@ from sglang.srt.managers.io_struct import (
@@ -3938,9 +4016,11 @@ index d9a11737..fd5e2eb6 100644
          for tag in tags:
              self.offload_tags.add(tag)
  
-@@ -344,7 +417,6 @@ class SchedulerWeightUpdaterManager:
+@@ -344,7 +417,8 @@ class SchedulerWeightUpdaterManager:
                      if queue is not None:
                          queue.release_memory_occupation()
++            # Cache-clearing kernels must finish before KV memory is unmapped.
++            torch.get_device_module().synchronize()
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
 -            self.flush_cache()
  
@@ -5418,6 +5498,32 @@ index 604a72f4..9cf16997 100644
      def _report_elastic_scale_failure(self, error: str, effective_size: int) -> None:
          if self.tp_rank != 0 or get_exec().moe.is_ep_scale_joiner:
              return
+diff --git a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+index 5d852a613675ac6f71e6cf919843efa9bd9cd312..6998f68738f9c57a1952893d9c6ef452232c58ef 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
++++ b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+@@ -349,9 +349,12 @@
+         self._assert_weight_cache_inactive("update_weights_from_tensor")
+         if load_format == "flattened_bucket":
+             # Handle flattened bucket format
+-            return self._update_weights_from_flattened_bucket(
++            result = self._update_weights_from_flattened_bucket(
+                 flattened_tensor_bucket_dict=named_tensors
+             )
++            # The sender may reuse IPC storage as soon as this RPC returns.
++            torch.get_device_module(self.device).synchronize()
++            return result
+ 
+         # We need to get device after patch otherwise the device would be wrong
+         device_module = torch.get_device_module(self.device)
+@@ -370,6 +373,7 @@
+             self.get_model().load_weights(named_tensors)
+         else:
+             raise NotImplementedError(f"Unknown load_format={load_format}")
++        device_module.synchronize()
+         return True, "Success"
+ 
+     def _update_weights_from_flattened_bucket(
 diff --git a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
 index 1b506b82..715ca9f7 100644
 --- a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
@@ -6109,7 +6215,7 @@ index f451f7e6..bb922151 100644
              # Clone before the next overlapping forward reuses these buffers.
              return TopkCaptureOutput(
 diff --git a/python/sglang/srt/state_capturer/routed_experts.py b/python/sglang/srt/state_capturer/routed_experts.py
-index fab5c4d9..98a7f65a 100644
+index fab5c4d9..faa7e43e 100644
 --- a/python/sglang/srt/state_capturer/routed_experts.py
 +++ b/python/sglang/srt/state_capturer/routed_experts.py
 @@ -1,3 +1,5 @@
@@ -6118,6 +6224,39 @@ index fab5c4d9..98a7f65a 100644
  from typing import Any, Optional
  
  import numpy as np
+@@ -11,6 +13,7 @@
+     is_dp_attention_enabled,
+ )
+ from sglang.srt.layers.moe import get_moe_a2a_backend
++from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ from sglang.srt.runtime_context import (
+     get_exec,
+@@ -30,10 +33,9 @@
+ class RoutedExpertsCapturer(BaseTopkCapturer):
+     """Capturer for routed experts with host buffer.
+ 
+-    Routed experts share a global device buffer across DP ranks (indexed by
+-    dp_rank), so `_get_local_slice` overrides the default to apply DP-rank-aware
+-    slicing. The device cache also holds extra columns for any fused shared
+-    experts; the host cache and user-facing return drop them via the
++    DP-concatenated routing needs a DP-rank offset at readback; DP-local routing
++    already starts at buffer offset zero. The device cache holds extra columns
++    for fused shared experts; the host cache and user-facing return drop them via the
+     [:topk_size] truncation.
+     """
+ 
+@@ -120,8 +122,8 @@
+         can_run_graph: bool,
+         cuda_graph_batch: Optional[int],
+     ) -> torch.Tensor:
+-        # Gathered rows start at buffer offset zero on every DP rank.
+-        if is_dp_attention_enabled() and not _is_scattered_a2a_backend():
++        # DP-local routing and attention-TP gathered rows both start at zero.
++        if is_dp_attention_enabled() and not is_moe_input_scattered_across_dp_ranks():
+             # GPU->CPU sync would break overlap; operate on CPU directly.
+             local_start_pos, local_num_tokens = get_dp_local_slice_cpu(
+                 forward_batch, can_run_graph, cuda_graph_batch
 @@ -139,6 +141,32 @@ def get_global_experts_capturer() -> Optional[RoutedExpertsCapturer]:
      return get_resources().experts_capturer
  
