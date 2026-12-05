@@ -20,9 +20,13 @@ deployment and instantiated without ``__init__`` so no cluster is needed.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import httpx
 import pytest
+from fastapi import HTTPException
 
 
 try:
@@ -237,3 +241,51 @@ class TestManagerLookup:
         replica.genrm_managers["safety"] = object()
         with pytest.raises(RuntimeError, match="route_key"):
             replica.get_genrm_manager()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 499])
+async def test_interrupted_elastic_generation_returns_retryable_response(status):
+    cls = genrm_module.GenRM.func_or_class
+    replica = object.__new__(cls)
+    admitted = []
+    released = []
+
+    async def admit(request_id):
+        admitted.append(request_id)
+        return "localhost", 16001
+
+    async def finish(request_id, uncertain):
+        released.append((request_id, uncertain))
+
+    def respond(request):
+        request_id = json.loads(request.content)["rid"]
+        assert request_id == admitted[-1]
+        if status == 499:
+            body = {"error": {"message": f"Request {request_id} was aborted"}}
+        else:
+            body = {"text": "partial verdict", "meta_info": {"finish_reason": {"type": "abort"}}}
+        return httpx.Response(status, json=body)
+
+    replica._elastic = True
+    replica._logger_instance = Mock()
+    replica.genrm_managers = {
+        "__default__": SimpleNamespace(
+            admit_genrm_request=SimpleNamespace(remote=admit),
+            finish_genrm_request=SimpleNamespace(remote=finish),
+        )
+    }
+    replica.instance_specs = {"__default__": {"sampling_config": {}}}
+    replica.tokenizers = {"__default__": SimpleNamespace(apply_chat_template=Mock(return_value=[1]))}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        replica._http_client = http
+        request = genrm_module.GenerateRequest(messages=[{"role": "user", "content": "Score the reply."}])
+        with pytest.raises(HTTPException) as caught:
+            await replica.generate(request)
+
+    assert caught.value.status_code == 503
+    assert caught.value.headers == {"Retry-After": "1"}
+    assert len(admitted) == 1
+    assert released == [(admitted[0], False)]
+    replica._logger.error.assert_not_called()

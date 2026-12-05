@@ -49,6 +49,8 @@ GenRM 接收评分请求，并提供引擎发现和扩缩容接口。
 
 `POST /genrm/scale_out` 和 `POST /genrm/scale_in` 的 `num_replicas` 是该模型的目标总副本数，包含初始副本。多实例任务可用 `model_name` 选择实例。传入 `wait: false` 后，可用返回的 `request_id` 到对应方向的状态端点查询。重复操作会复用现有请求或返回 `NOOP`，其它在途扩缩请求返回 HTTP 409。缩容先停止向新增副本分配请求，待在途评分结束并确认引擎退出后归还 GPU。初始副本提供容量下限。
 
+开启弹性后，没有副本可接收请求或训练换相打断生成时，`POST /genrm/generate` 会返回 HTTP 503。客户端可按 `Retry-After` 指定的间隔重试。
+
 在 `--autoscaler-config` 的 YAML 中可配置独立的 GenRM 策略。下面的配置启用一个 GenRM 策略，顶层 `enabled` 控制 Rollout 策略。
 
 ```yaml

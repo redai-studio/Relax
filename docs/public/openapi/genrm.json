@@ -32,6 +32,9 @@
               }
             }
           },
+          "503": {
+            "description": "GenRM is temporarily unavailable. Retry the request."
+          },
           "422": {
             "description": "Validation Error",
             "content": {

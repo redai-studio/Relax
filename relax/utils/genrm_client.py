@@ -47,14 +47,17 @@ class GenRMLease:
     def url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
-    def observe_response(self, output: dict) -> None:
+    def observe_response(self, output: dict) -> str | None:
         reason = ((output.get("meta_info") or {}).get("finish_reason") or {}).get("type")
         self.terminal = reason in {"stop", "length", "abort"}
+        return reason
 
-    def observe_error(self, error: httpx.HTTPStatusError) -> None:
+    def observe_error(self, error: httpx.HTTPStatusError) -> bool:
         from relax.utils.http_utils import is_expected_sglang_499
 
-        self.terminal = error.response.status_code in {400, 404, 422} or is_expected_sglang_499(error)
+        aborted = is_expected_sglang_499(error)
+        self.terminal = aborted or error.response.status_code in {400, 404, 422}
+        return aborted
 
 
 @asynccontextmanager
