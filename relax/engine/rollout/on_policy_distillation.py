@@ -201,7 +201,7 @@ class OpdManager:
         self.use_shared_teacher = bool(getattr(args, "opd_teacher_delta_dir", None))
         routes = args.opd_teacher_routes_map
         self.response_stats = TeacherResponseStats(routes) if routes else None
-        self.student_eos_token_id = getattr(args, "opd_student_eos_token_id", None)
+        self.student_eos_token_id = args.opd_student_eos_token_id
         self.teacher_eos_token_id = getattr(args, "opd_teacher_eos_token_id", None)
         self.teacher_response_prefix_token_ids = tuple(
             getattr(args, "opd_teacher_response_prefix_token_ids", None) or ()

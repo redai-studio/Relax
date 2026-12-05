@@ -525,7 +525,7 @@ def get_log_probs_and_entropy(
         sft_chunk_size = getattr(args, "sft_logits_chunk_size", 1024)
         if sft_chunk_size <= 0:
             sft_chunk_size = 1024
-    resolved_topk_k = topk_k if topk_k is not None else getattr(args, "opd_log_prob_top_k", 0)
+    resolved_topk_k = topk_k if topk_k is not None else args.opd_log_prob_top_k
     tp_group = mpu.get_tensor_model_parallel_group()
 
     # Keep entropy metrics, but skip saving entropy-backward activations when
