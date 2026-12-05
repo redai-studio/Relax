@@ -278,7 +278,14 @@ runtime=$(jq -c --args '
     | .env_vars.RELAX_PROPAGATE_ENV_VARS = (((.env_vars.RELAX_PROPAGATE_ENV_VARS // "" | split(",")) + (.env_vars | keys)) | map(select(length > 0)) | unique | join(","))
 ' -- "${forward_env[@]}" <<< "$runtime")
 if [[ ${DRY_RUN:-0} == 1 ]]; then
-    jq -n --argjson runtime_env "$runtime" --args '{runtime_env:$runtime_env, argv:$ARGS.positional}' -- python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}"
+    display_runtime=$(jq -c '
+        if .env_vars then
+            .env_vars |= with_entries(
+                if (.key | startswith("CLEARML_")) then .value = "***" else . end
+            )
+        else . end
+    ' <<< "$runtime")
+    jq -n --argjson runtime_env "$display_runtime" --args '{runtime_env:$runtime_env, argv:$ARGS.positional}' -- python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}"
     exit 0
 fi
 LOG_DIR=${LOG_DIR:-$SAVE_DIR/logs}
