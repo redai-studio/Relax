@@ -3,6 +3,7 @@
 """Placement, admission and lifecycle for the extra replicas of one GenRM."""
 
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from threading import Condition
 from typing import Any, Callable
@@ -35,6 +36,16 @@ def remaining(deadline: float) -> float:
     return budget
 
 
+def wait_for_replica(refs, *, timeout: float, poll: Callable[[], None]):
+    deadline = time.monotonic() + timeout
+    while True:
+        poll()
+        try:
+            return ray.get(refs, timeout=min(1, remaining(deadline)))
+        except ray.exceptions.GetTimeoutError:
+            continue
+
+
 @dataclass
 class ElasticReplica:
     rank: int
@@ -65,7 +76,7 @@ def allocate_replica(
     gpus_per_node: int,
     node_group: str | None,
     deadline: float,
-    stopping: Callable[[], bool],
+    wait_for_startup: Callable,
 ) -> tuple:
     from relax.distributed.ray.placement_group import InfoActor, sort_key
 
@@ -77,15 +88,7 @@ def allocate_replica(
     replica.pg = ray.util.placement_group(
         [dict(bundle) for _ in range(width)], strategy="STRICT_PACK" if per_node == width else "PACK"
     )
-    ready = replica.pg.ready()
-    while not stopping():
-        try:
-            ray.get(ready, timeout=min(1, remaining(deadline)))
-        except ray.exceptions.GetTimeoutError:
-            continue
-        break
-    if stopping():
-        raise RuntimeError("GenRM scale-out stopped")
+    wait_for_startup(replica.pg.ready(), timeout=remaining(deadline))
     probes = []
     try:
         for index in range(width):
@@ -97,7 +100,7 @@ def allocate_replica(
                     **get_ray_accelerator_kwargs(1),
                 ).remote()
             )
-        records = ray.get([probe.get_gpu_placement.remote() for probe in probes], timeout=remaining(deadline))
+        records = wait_for_startup([probe.get_gpu_placement.remote() for probe in probes], timeout=remaining(deadline))
     finally:
         for probe in probes:
             ray.kill(probe)
@@ -229,16 +232,19 @@ class GenRMElasticPool:
         operation.request.update_status(status, error or None)
         self._active = None
 
-    def _select_scale_in(self, target: int, engine_urls: tuple[str, ...]) -> tuple[int, ...]:
+    def _select_scale_in(self, target: int, engine_urls: tuple[str, ...], *, force: bool = False) -> tuple[int, ...]:
         if target:
             count = max(0, self._baseline_count + len(self._extra) - target)
             return tuple(sorted(self._extra, reverse=True)[:count])
         addresses = set(engine_urls)
-        return tuple(
-            rank
-            for rank, replica in self._extra.items()
-            if replica.endpoint is not None and f"{replica.endpoint[0]}:{replica.endpoint[1]}" in addresses
-        )
+        replicas = self._retiring | self._extra if force else self._extra
+        # Prefer an active replica if its address was reused after shutdown.
+        ranks_by_address = {
+            f"{replica.endpoint[0]}:{replica.endpoint[1]}": rank
+            for rank, replica in replicas.items()
+            if replica.endpoint is not None
+        }
+        return tuple(rank for address, rank in ranks_by_address.items() if address in addresses)
 
     def reserve(
         self,
@@ -283,8 +289,8 @@ class GenRMElasticPool:
                     "status": "INVALID",
                     "error_message": f"Cannot scale {direction} from {count} to {target}",
                 }, None
-            selected = () if direction == "out" else self._select_scale_in(target, urls)
-            target_total = target or count - len(selected)
+            selected = () if direction == "out" else self._select_scale_in(target, urls, force=force)
+            target_total = target or count - sum(rank in self._extra for rank in selected)
             if target == count and not dry_run:
                 return {
                     "status": "NOOP",
@@ -428,6 +434,18 @@ class GenRMElasticPool:
             else:
                 ready.append(replica)
 
+        # Earlier replicas can be reclaimed while a later one waits for GPUs.
+        # Recheck privately staged replicas before any of them enter routing.
+        if not self.stopping():
+            verified = []
+            for replica in ready:
+                if not replica.pool.eviction_requested(require_response=True):
+                    verified.append(replica)
+                    continue
+                rejected.append(replica)
+                failures.append(scale_utils.ScaleOutFailure(scale_utils.ScaleOutFailureCategory.HEALTH_CHECK_FAILED))
+            ready = verified
+
         rollback = False
         with self._condition:
             cancelling = request.status == ScaleOutStatus.REMOVING
@@ -465,27 +483,39 @@ class GenRMElasticPool:
                 self._complete(operation, ScaleOutStatus.FAILED)
 
     def _shrink(self, operation: ScaleOperation, request: ScaleInRequest, deadline: float) -> None:
+        timed_out = False
         with self._condition:
             # URL targets stay tied to their original replica IDs even if a port
             # is reused. A numerical target uses the current live count.
             ranks = self._select_scale_in(operation.target, ()) if request.num_replicas else operation.selected
-            selected = {rank: self._extra.pop(rank) for rank in ranks if rank in self._extra}
-            self._retiring.update(selected)
+            selected = {}
+            for rank in ranks:
+                replica = self._extra.pop(rank, None) or self._retiring.get(rank)
+                if replica is not None:
+                    selected[rank] = self._retiring[rank] = replica
             request.selected_engines = [f"engine_{rank}" for rank in ranks]
             if request.force:
                 for replica in selected.values():
                     replica.force = True
                 self._interrupted.update(rid for rid, rank in self._leases.items() if rank in selected)
-            elif not self._condition.wait_for(
-                lambda: selected.keys().isdisjoint(self._leases.values()), timeout=max(0, deadline - time.monotonic())
-            ):
+            else:
+                timed_out = not self._condition.wait_for(
+                    lambda: selected.keys().isdisjoint(self._leases.values()),
+                    timeout=max(0, deadline - time.monotonic()),
+                )
+            if not timed_out:
+                request.update_status(ScaleInStatus.REMOVING)
+
+        if timed_out:
+            # An eviction can arrive between monitor polls while the route is withdrawn.
+            self._fence_evictions(selected.values(), require_response=True)
+            with self._condition:
                 for rank, replica in selected.items():
-                    if not replica.needs_fence:
+                    if not self._closed and not replica.needs_fence:
                         self._extra[rank] = self._retiring.pop(rank)
                 request.failed_engines = request.selected_engines.copy()
                 self._complete(operation, ScaleInStatus.FAILED, "GenRM requests did not drain before timeout")
-                return
-            request.update_status(ScaleInStatus.REMOVING)
+            return
 
         removed, failed = [], []
         for rank, replica in selected.items():
@@ -521,15 +551,19 @@ class GenRMElasticPool:
             occupied = set(self._leases.values())
             return any(replica.force or rank not in occupied for rank, replica in self._retiring.items())
 
-    def retry_cleanup(self) -> None:
+    def retry_cleanup(self, *, deadline: float | None = None) -> None:
         with self._condition:
             occupied = set(self._leases.values())
             replicas = [replica for rank, replica in self._retiring.items() if replica.force or rank not in occupied]
         for replica in replicas:
+            cleanup_deadline = time.monotonic() + 45 if deadline is None else deadline
+            if cleanup_deadline <= time.monotonic():
+                break
             try:
-                self._retire(replica, time.monotonic() + 45)
+                self._retire(replica, cleanup_deadline)
             except Exception:
-                logger.warning("GenRM replica %s still owns resources after retirement", replica.rank, exc_info=True)
+                log = logger.warning if deadline is None else logger.debug
+                log("GenRM replica %s still owns resources after retirement", replica.rank, exc_info=True)
         with self._condition:
             operation = self._active
             if (
@@ -541,13 +575,22 @@ class GenRMElasticPool:
 
     def fence_evicted_replicas(self) -> None:
         with self._condition:
-            replicas = list(self._extra.values())
+            replicas = [*self._extra.values(), *self._retiring.values()]
+        self._fence_evictions(replicas)
+
+    def _fence_evictions(self, replicas: Iterable[ElasticReplica], *, require_response: bool = False) -> None:
         for replica in replicas:
             pool = replica.pool
-            if pool is not None and pool.eviction_requested():
-                with self._condition:
-                    if self._extra.pop(replica.rank, None) is not None:
-                        self._retiring[replica.rank] = replica
+            if replica.endpoint is None or replica.needs_fence or pool is None:
+                continue
+            if not pool.eviction_requested(require_response=require_response):
+                continue
+            with self._condition:
+                if self._extra.get(replica.rank) is replica:
+                    del self._extra[replica.rank]
+                    self._retiring[replica.rank] = replica
+                if self._retiring.get(replica.rank) is replica:
+                    replica.needs_fence = True
 
     def close(self, timeout: float = 60) -> None:
         deadline = time.monotonic() + timeout

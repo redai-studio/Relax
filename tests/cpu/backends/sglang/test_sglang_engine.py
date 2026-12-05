@@ -128,8 +128,8 @@ def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglan
         process.close()
 
 
-@pytest.mark.parametrize("node_rank", [0, 1])
-def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeypatch, sglang_engine_module, node_rank):
+@pytest.mark.parametrize(("node_rank", "gated"), [(0, False), (1, False), (0, True)])
+def test_launch_server_process_only_waits_for_ungated_head(monkeypatch, sglang_engine_module, node_rank, gated):
     module = sglang_engine_module
     events = []
 
@@ -137,7 +137,6 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     process.start.side_effect = lambda: events.append("start")
     process.is_alive.return_value = True
     multiprocessing = SimpleNamespace(set_start_method=Mock(), Process=Mock(return_value=process))
-
     wait = Mock(side_effect=lambda **_kwargs: events.append("wait"))
     monkeypatch.setattr(module, "multiprocessing", multiprocessing)
     monkeypatch.setattr(module, "_wait_server_healthy", wait)
@@ -145,15 +144,16 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     server_args = SimpleNamespace(node_rank=node_rank, url=lambda: "http://worker:8000", api_key="api_key")
+    gate = Mock() if gated else None
 
-    assert module.launch_server_process(server_args) is process
+    assert module.launch_server_process(server_args, launch_gate=gate) is process
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
     multiprocessing.Process.assert_called_once_with(
-        target=module._launch_server_with_patches, args=(server_args, 123, False)
+        target=module._launch_server_with_patches, args=(server_args, 123, False, gate)
     )
     process.start.assert_called_once_with()
-    if node_rank == 0:
+    if node_rank == 0 and not gated:
         assert events == ["start", "wait"]
         wait.assert_called_once()
         assert wait.call_args.kwargs["base_url"] == "http://worker:8000"
@@ -163,6 +163,25 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     else:
         assert events == ["start"]
         wait.assert_not_called()
+
+
+def test_genrm_child_waits_for_ownership_after_isolating_session(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    events = []
+    monkeypatch.setattr(module.os, "getppid", lambda: 123)
+    monkeypatch.setattr(module.os, "setsid", lambda: events.append("session"))
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(
+        sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: events.append("guard"), raising=False
+    )
+    http_server = ModuleType("sglang.srt.entrypoints.http_server")
+    http_server.launch_server = lambda *args, **kwargs: events.append("launch")
+    monkeypatch.setitem(sys.modules, http_server.__name__, http_server)
+    gate = SimpleNamespace(acquire=lambda: events.append("wait for owner"))
+
+    module._launch_server_with_patches(SimpleNamespace(), 123, launch_gate=gate)
+
+    assert events == ["guard", "session", "wait for owner", "launch"]
 
 
 @pytest.mark.parametrize(
@@ -413,8 +432,8 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
     process = SimpleNamespace(pid=123, is_alive=lambda: False)
 
-    def launch(server_args, *, reference_publication=False):
-        module._launch_server_with_patches(server_args, module.os.getppid(), reference_publication)
+    def launch(server_args, *, reference_publication=False, launch_gate=None):
+        module._launch_server_with_patches(server_args, module.os.getppid(), reference_publication, launch_gate)
         return process
 
     monkeypatch.setattr(module, "launch_server_process", launch)
