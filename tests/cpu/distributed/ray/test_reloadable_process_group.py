@@ -17,6 +17,7 @@ def test_reloadable_process_group_resident_compile_and_offload_compatibility(mod
     program = r"""
 import ast
 import contextlib
+from argparse import Namespace
 import os
 import sys
 from collections.abc import Sequence
@@ -31,7 +32,7 @@ source, rendezvous, mode = sys.argv[1:]
 tree = ast.parse(Path(source).read_text())
 names = {"monkey_patch_torch_dist", "ReloadableProcessGroup"}
 nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
-namespace = dict(torch=torch, dist=dist, os=os, timedelta=timedelta, Sequence=Sequence,
+namespace = dict(torch=torch, dist=dist, os=os, timedelta=timedelta, Sequence=Sequence, Namespace=Namespace,
                  old_new_group_dict={}, _wrap_low_level_call=contextlib.nullcontext,
                  logger=SimpleNamespace(info=lambda *a, **kw: None))
 exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
@@ -41,7 +42,11 @@ try:
     # Exercise the multi-rank NCCL selection branch using a real CPU group;
     # group creation itself is substituted because this is a CPU regression.
     dist.new_group = lambda *args, **kwargs: native
-    args = SimpleNamespace(offload_train=mode == "offload") if mode != "unspecified" else None
+    args = (
+        SimpleNamespace(offload_train=mode == "offload", enable_cuda_memory_check=False)
+        if mode != "unspecified"
+        else None
+    )
     namespace["monkey_patch_torch_dist"](args)
     group = dist.new_group(ranks=[0, 1], backend="nccl")
     if mode == "resident":

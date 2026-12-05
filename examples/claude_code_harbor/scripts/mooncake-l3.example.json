@@ -1,0 +1,6 @@
+{
+  "master_server_address": "<master-host>:50051",
+  "metadata_server": "http://<metadata-host>:8080/metadata",
+  "protocol": "rdma",
+  "global_segment_size": 0
+}

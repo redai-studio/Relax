@@ -44,6 +44,7 @@ def _functions(path, names, namespace, *, class_method=False):
 def _args():
     return Namespace(
         loss_type="sft",
+        offload_train=False,
         use_distributed_optimizer=True,
         overlap_grad_reduce=True,
         overlap_param_gather=True,
@@ -56,6 +57,8 @@ def _args():
         num_rollout=3,
         _relax_resident_sft_actor_verified=True,
         keep_old_actor=False,
+        use_rollout_indexer_replay=False,
+        sft_predict_interval=None,
     )
 
 

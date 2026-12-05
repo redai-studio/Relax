@@ -641,6 +641,20 @@ including time spent waiting for an external executor. Receiving that request st
 Group is leased; generation still waits for its gate to open. Exiting before the first request or exceeding this deadline
 drops the whole Group and triggers replenishment. This startup timer is independent of `--agent-timeout`.
 
+Startup metrics are reported under `agentic/startup` on the existing rollout-step axis, without requiring trajectory
+dumping or KV lifecycle flags. `first_ir_latency_s_mean`, `first_ir_latency_s_p50`, `first_ir_latency_s_p95`, and
+`first_ir_latency_s_max` measure agent process scheduling to the first registered usable IR, including executor queue,
+container startup, and request preparation. They exclude model generation after IR registration. Successful arrivals
+since the previous collection form the distribution; timeouts are reported separately as `first_ir_timeout_count`.
+`first_ir_waiting_count` and `first_ir_waiting_max_s` describe Sessions still awaiting their first IR at collection.
+`first_ir_ready_count` counts arrivals in the window. An empty arrival window omits latency metrics rather than reporting
+a zero. Quantiles merge samples across all Shards instead of averaging per-Shard quantiles. Metric names remain stable
+across node placement and Shard topology changes. Each Shard retains at most 4096 arrival durations per train/Eval window;
+`first_ir_sample_dropped_count` exposes truncation. Counts and live waiting ages remain independent of that cap.
+Train and Eval windows are separate; Eval reports use `eval/<dataset>/agentic/startup`. Missing Shard responses are
+visible in `missing_shard_count`. These windows include async prefetch arrivals and are not restricted to samples
+accepted into that rollout's training batch.
+
 Logical train demand is `L = agentic_concurrency * n_samples_per_prompt`. For each Eval dataset, let
 `G_d = n_samples_per_eval_prompt`; Eval Group concurrency is the explicit `--agentic-eval-concurrency`, or
 `ceil(L / G_d)` by default. Its Session ceiling is `E_d = C_d * G_d`. Eval datasets run serially.

@@ -16,6 +16,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+from relax.utils.data.stream_dataloader import StreamingTQIterator
+
 
 _ROOT = Path(__file__).resolve().parents[4]
 
@@ -30,7 +32,7 @@ def _load(path, names, namespace):
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
 
 
-class _Stream:
+class _Stream(StreamingTQIterator):
     def __init__(self, coefficients, events, window=0):
         self.loss_scale = 0.25
         self.window_quota = sum(value is not None for value in coefficients)
@@ -85,6 +87,9 @@ def _train_loop(monkeypatch, step, *, enable_mtp=True, per_token=False):
         ci_load_grad_norm=None,
         mtp_num_layers=1,
         mtp_loss_scaling_factor=0.1,
+        use_rollout_indexer_replay=False,
+        use_dynamic_batch_size=False,
+        recompute_loss_function=False,
     )
     logs, tracker = [], {}
     helper = SimpleNamespace(tracker=tracker, clean_loss_in_tracker=tracker.clear)
@@ -259,17 +264,27 @@ def test_streaming_mtp_rejects_activation_offload_before_consuming_data(monkeypa
 
 
 def test_streaming_mtp_collects_after_optimizer_offload_zero_grad_and_hook(monkeypatch):
+    from relax.backends.megatron import model as model_module
+
     events = []
     _, namespace, _, _ = _train_loop(monkeypatch, None)
     args = namespace["get_args"]()
+    args.advantage_estimator = "grpo"
     args.custom_megatron_before_train_step_hook_path = "test.before_step"
     misc = ModuleType("relax.utils.misc")
     misc.load_function = lambda _: lambda *args: events.append("hook")
     monkeypatch.setitem(sys.modules, misc.__name__, misc)
-    namespace.update(
-        capture_hooks=SimpleNamespace(begin_step_for=lambda *args: events.append("capture")),
-        collect_manual_gc=lambda _: events.append("gc"),
+    monkeypatch.setattr(model_module, "get_args", lambda: args)
+    monkeypatch.setattr(model_module, "get_model_config", namespace["get_model_config"])
+    monkeypatch.setattr(
+        model_module, "capture_hooks", SimpleNamespace(begin_step_for=lambda *args: events.append("capture"))
     )
+    monkeypatch.setattr(model_module, "collect_manual_gc", lambda _: events.append("gc"))
+
+    def before_schedule():
+        raise RuntimeError("window prepared before model computation")
+
+    monkeypatch.setattr(model_module, "PackingMetrics", before_schedule)
     optimizer = SimpleNamespace(
         config=SimpleNamespace(chunked_optimizer_state_offload=True),
         optimizer_state_offload_requires_pre_forward_param_sync=lambda: False,
@@ -277,29 +292,11 @@ def test_streaming_mtp_collects_after_optimizer_offload_zero_grad_and_hook(monke
         zero_grad=lambda: events.append("optimizer_zero"),
     )
     model = SimpleNamespace(zero_grad_buffer=lambda: events.append("model_zero"))
-    path = _ROOT / "relax/backends/megatron/model.py"
-    function = next(
-        node for node in ast.parse(path.read_text()).body if getattr(node, "name", None) == "train_one_step"
-    )
-    preparation_index = next(
-        index
-        for index, statement in enumerate(function.body)
-        if isinstance(statement, ast.Assign)
-        and isinstance(statement.value, ast.Call)
-        and isinstance(statement.value.func, ast.Name)
-        and statement.value.func.id == "_prepare_mtp_training_window"
-    )
-    # Execute the real startup prefix; the remaining body requires a CUDA model.
-    function.body = function.body[: preparation_index + 1]
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), function],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
     for step_id in range(2):
         events.clear()
         stream = _Stream([1, None, 3], events, window=step_id)
-        namespace["train_one_step"](args, 0, step_id, [stream], [model], optimizer, None, 1, 2)
+        with pytest.raises(RuntimeError, match="window prepared before model computation"):
+            model_module.train_one_step(args, 0, step_id, [stream], [model], optimizer, None, 1, 2)
         assert events[:6] == ["capture", "offload", "model_zero", "optimizer_zero", "gc", "hook"]
         assert events[6] == ("fetch", step_id, 0)
         assert stream.mb_count == 3

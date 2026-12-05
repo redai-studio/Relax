@@ -80,6 +80,7 @@ finally:
 
 def _runtime_args(**overrides):
     base = {
+        "use_opd": False,
         "agent_command": "python -c 'pass'",
         "agent_cwd": None,
         "agent_env": [],
@@ -99,12 +100,21 @@ def _runtime_args(**overrides):
         "rollout_skip_special_tokens": False,
         "group_rm": False,
         "reward_max_concurrency": None,
+        "reward_num_workers": 16,
+        "reward_key": None,
+        "rm_type": None,
+        "rm_type_infer": False,
+        "rm_type_fallback": None,
+        "disable_eval_async_judge": False,
+        "defer_reward_to_post_process": False,
         "partial_rollout": False,
         "fully_async": False,
+        "offload_rollout": False,
         "max_staleness": 0,
         "colocate": True,
         "global_batch_size": 2,
         "num_iters_per_train_update": 1,
+        "train_backend": "megatron",
     }
     base.update(overrides)
     if base["over_sampling_batch_size"] is None:
@@ -178,7 +188,7 @@ async def test_resident_teacher_tracks_original_session(monkeypatch, cancel) -> 
         prefix = f"mopd/by_teacher/{teacher}/"
         return metrics[prefix + "responses"], metrics[prefix + "awaiting_submission"]
 
-    async def start_group(mode, teacher, session_specs):
+    async def start_group(mode, teacher, session_specs, *, startup_metrics_scope: str):
         assert all(spec.metadata["teacher_id"] == teacher for spec in session_specs)
         specs[teacher] = session_specs[0]
         shard.group_streams[teacher].first_request_barrier.set_result(True)
@@ -401,6 +411,7 @@ def _group_export(group_id: str, *, row_count: int = 2) -> GroupExport:
 
 def _transfer_args(**overrides: Any) -> Namespace:
     args = {
+        "use_opd": False,
         "fully_async": False,
         "partial_rollout": False,
         "use_dynamic_global_batch_size": False,
@@ -410,6 +421,7 @@ def _transfer_args(**overrides: Any) -> Namespace:
         "global_batch_size": 16,
         "num_iters_per_train_update": 4,
         "n_samples_per_prompt": 2,
+        "agentic_custom_advantage_path": None,
     }
     args.update(overrides)
     return Namespace(**args)
@@ -572,9 +584,9 @@ async def test_prepare_gate_defers_unstarted_groups_and_adhoc_refills_current_ga
         drop_group=SimpleNamespace(remote=AsyncMock()),
     )
     shard = SimpleNamespace(actor_name="shard", handle=handle, group_streams={}, next_session_number=0)
-    runtime = RuntimeDomain(Namespace(rollout_global_dataset=False), "train", [shard], concurrency=2)
+    runtime = RuntimeDomain(Namespace(use_opd=False, rollout_global_dataset=False), "train", [shard], concurrency=2)
 
-    async def exit_before_first_ir(_mode: str, group_id: str, _requests: Any) -> None:
+    async def exit_before_first_ir(_mode: str, group_id: str, _requests: Any, *, startup_metrics_scope: str) -> None:
         stream = shard.group_streams[group_id]
         stream.first_request_barrier.set_result(False)
         for result in stream.session_results:
@@ -618,7 +630,7 @@ async def test_prepare_gate_defers_unstarted_groups_and_adhoc_refills_current_ga
 async def test_cancelled_group_export_releases_shard_ownership(monkeypatch):
     handle = SimpleNamespace(drop_group=SimpleNamespace(remote=AsyncMock()))
     shard = SimpleNamespace(actor_name="shard", handle=handle, group_streams={})
-    runtime = RuntimeDomain(Namespace(rollout_global_dataset=False), "train", [shard], concurrency=1)
+    runtime = RuntimeDomain(Namespace(use_opd=False, rollout_global_dataset=False), "train", [shard], concurrency=1)
     loop = asyncio.get_running_loop()
     barrier = loop.create_future()
     barrier.set_result(True)
@@ -774,6 +786,76 @@ def test_transfer_batch_waterline_follows_fully_async_mode() -> None:
         assert transfer._transfer_batch_group_count == expected_group_count
 
 
+@pytest.mark.parametrize("fully_async,dynamic", [(True, True), (True, False), (False, True)])
+def test_streaming_transfer_releases_first_complete_group_without_closing_gbs(fully_async, dynamic) -> None:
+    args = _transfer_args(
+        offload_rollout=False,
+        fully_async=fully_async,
+        use_dynamic_batch_size=dynamic,
+        global_batch_size=512,
+        num_iters_per_train_update=1,
+        n_samples_per_prompt=8,
+        rollout_batch_size=64,
+    )
+    transfer = TransferDomain(args=args)
+    transfer.open_partition(0, target_groups=64)
+    group = _group_export("first", row_count=11)
+    transfer.accept(group)
+    batches = transfer.detach_ready_batches()
+    if not (fully_async and dynamic):
+        assert batches == ()
+        return
+    assert batches == ((0, (group,), False),)
+    assert transfer.total_debt == 63
+    assert args.global_batch_size == 512
+    assert args.num_iters_per_train_update == 1
+    assert transfer.detach_ready_batches() == ()
+    for number in range(1, 64):
+        next_group = _group_export(str(number))
+        transfer.accept(next_group)
+        assert transfer.detach_ready_batches() == ((0, (next_group,), number == 63),)
+    assert transfer.total_debt == 0
+
+
+def test_streaming_transfer_backfills_previous_partition_before_current() -> None:
+    transfer = TransferDomain(args=_transfer_args(fully_async=True, use_dynamic_batch_size=True))
+    transfer.open_partition(0, target_groups=2)
+    first = _group_export("first")
+    transfer.accept(first)
+    assert transfer.detach_ready_batches() == ((0, (first,), False),)
+    transfer.open_partition(1, target_groups=1)
+    backfill = _group_export("backfill", row_count=5)
+    transfer.accept(backfill)
+    assert transfer.detach_ready_batches() == ((0, (backfill,), True),)
+    current = _group_export("current")
+    transfer.accept(current)
+    assert transfer.detach_ready_batches() == ((1, (current,), True),)
+
+
+async def test_streaming_eos_waits_for_prior_write_before_entering_transfer(monkeypatch) -> None:
+    pipeline = object.__new__(AgenticResidentPipeline)
+    pipeline._stage_recorder = SimpleNamespace(enabled=False)
+    pipeline._changed = asyncio.Event()
+    entered = []
+    release_first = asyncio.Event()
+    context = _StepContext(rollout_id=0, final_backfill=False)
+
+    async def transfer(context, partition_id, groups, is_last):
+        entered.append((partition_id, is_last))
+        if not is_last:
+            await release_first.wait()
+
+    monkeypatch.setattr(pipeline, "_transfer_and_record", transfer)
+    pipeline._submit_tq_batch(context, (0, (_group_export("first"),), False))
+    await _wait_until(lambda: entered == [(0, False)])
+    pipeline._submit_tq_batch(context, (0, (_group_export("last"),), True))
+    await asyncio.sleep(0)
+    assert entered == [(0, False)]
+    release_first.set()
+    await asyncio.gather(*context.tq_put_tasks)
+    assert entered == [(0, False), (0, True)]
+
+
 def test_dynamic_global_requires_partial_oversampling() -> None:
     invalid_overrides = (
         {"partial_rollout": False},
@@ -926,15 +1008,20 @@ async def test_transfer_preserves_original_sample_refs_and_training_fields() -> 
 def _backend_adapter(*, lifecycle_enabled: bool) -> SGLangBackendAdapter:
     adapter = object.__new__(SGLangBackendAdapter)
     adapter._args = SimpleNamespace(
+        advantage_estimator="grpo",
         sglang_router_ip="10.0.0.1",
         sglang_router_port=8000,
         use_rollout_routing_replay=False,
         sglang_router_policy="cache_aware",
+        prefill_num_servers=None,
+        rollout_external=False,
+        sglang_config=None,
     )
     adapter._session_lifecycle = lifecycle_enabled
     adapter._managed_http = MagicMock(spec=httpx.AsyncClient)
     adapter._requests = {}
     adapter._session_endpoints = {}
+    adapter._session_route_seals = set()
     adapter.tokenizer = _FakeTokenizer()
     adapter.compiler = SimpleNamespace(processor=None)
     return adapter
@@ -950,6 +1037,7 @@ def _backend_adapter(*, lifecycle_enabled: bool) -> SGLangBackendAdapter:
         ("round_robin", "manual", False, None, None),
         ("cache_aware", None, False, ("manual", "power_of_two"), {"X-SMG-Routing-Key": "s"}),
         ("cache_aware", None, False, (None, "consistent_hashing"), {"X-SMG-Routing-Key": "s"}),
+        ("cache_aware", None, True, (None, "session_least_load"), {"X-SMG-Routing-Key": "s"}),
         ("manual", None, False, ("cache_aware", "power_of_two"), None),
         ("manual", None, False, ("cache_aware", None), {"X-SMG-Routing-Key": "s"}),
     ],
@@ -1088,6 +1176,101 @@ async def test_generate_score_centering_candidates_are_training_only(monkeypatch
     else:
         assert "top_logprobs_num" not in calls[0]
         assert result.new_topk_token_ids is result.new_topk_log_probs is None
+
+
+def _reserved_token_backend(monkeypatch) -> SGLangBackendAdapter:
+    async def fake_post(_url, _payload, **_kwargs):
+        return {
+            "output_ids": [97, 98, 99, 100],
+            "meta_info": {
+                "output_token_logprobs": [[-1.0, token, None] for token in (97, 98, 99, 100)],
+                "output_top_logprobs": [[[-1.0, token, None], [-2.0, 101, None]] for token in (97, 98, 99, 100)],
+                "finish_reason": {"type": "stop"},
+            },
+        }
+
+    monkeypatch.setattr(runtime_mod, "post", fake_post)
+    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter._args.advantage_estimator = "score_centering"
+    adapter._args.rollout_top_logprobs_num = 2
+    adapter._args.rollout_temperature = 1.0
+    adapter._args.score_centering_vocab_size = 256
+    adapter.tokenizer.pad_token_id = 0
+    adapter.tokenizer.image_token_id = 97
+    adapter.tokenizer.audio_token_id = 98
+    adapter.tokenizer.video_token_id = 99
+    return adapter
+
+
+@pytest.mark.parametrize("empty_media", [None, []])
+async def test_generate_score_centering_preserves_text_only_reserved_tokens(monkeypatch, empty_media):
+    adapter = _reserved_token_backend(monkeypatch)
+    # A loaded VLM processor does not make a media-free request multimodal.
+    adapter.compiler.processor = SimpleNamespace()
+    result = await adapter.generate(
+        input_ids=[10, 11],
+        sampling_params={},
+        session_id="sc-text",
+        request_id="sc-text:0",
+        image_data=empty_media,
+        audio_data=empty_media,
+        video_data=empty_media,
+    )
+
+    assert result.new_tokens == result.raw_output_ids == [97, 98, 99, 100]
+    assert result.new_log_probs == [-1.0, -1.0, -1.0, -1.0]
+    np.testing.assert_array_equal(result.new_topk_token_ids, [[97, 101], [98, 101], [99, 101], [100, 101]])
+    np.testing.assert_array_equal(result.new_topk_log_probs, [[-1.0, -2.0]] * 4)
+    np.testing.assert_array_equal(result.new_topk_support_complete, [False] * 4)
+
+
+@pytest.mark.parametrize("media_key", ["image_data", "audio_data", "video_data"])
+async def test_generate_score_centering_media_sanitization_stays_fail_closed(monkeypatch, media_key):
+    adapter = _reserved_token_backend(monkeypatch)
+    with pytest.raises(ValueError, match="original sampled token IDs"):
+        await adapter.generate(
+            input_ids=[10, 11],
+            sampling_params={},
+            session_id="sc-media",
+            request_id="sc-media:0",
+            **{media_key: ["synthetic-media"]},
+        )
+
+
+async def test_generate_score_centering_kimi_media_placeholder_stays_fail_closed(monkeypatch):
+    class KimiK25Processor:
+        media_processor = object()
+        tokenizer = SimpleNamespace(pad_token_id=0, convert_tokens_to_ids=lambda _token: 100)
+
+    adapter = _reserved_token_backend(monkeypatch)
+    adapter.compiler.processor = KimiK25Processor()
+    adapter.tokenizer.image_token_id = adapter.tokenizer.audio_token_id = adapter.tokenizer.video_token_id = None
+    with pytest.raises(ValueError, match="original sampled token IDs"):
+        await adapter.generate(
+            input_ids=[10, 11],
+            sampling_params={},
+            session_id="sc-kimi-media",
+            request_id="sc-kimi-media:0",
+            image_data=["synthetic-media"],
+        )
+
+
+@pytest.mark.parametrize("image_data", [None, ["synthetic-media"]])
+async def test_generate_without_score_centering_preserves_reserved_token_sanitization(monkeypatch, image_data):
+    adapter = _reserved_token_backend(monkeypatch)
+    result = await adapter.generate(
+        input_ids=[10, 11],
+        sampling_params={},
+        session_id="text",
+        request_id="text:0",
+        collect_score_centering=False,
+        image_data=image_data,
+    )
+
+    assert result.new_tokens == [0, 0, 0, 100]
+    assert result.raw_output_ids == [97, 98, 99, 100]
+    assert result.new_log_probs == [-1.0, -1.0, -1.0, -1.0]
+    assert result.new_topk_token_ids is result.new_topk_log_probs is None
 
 
 @pytest.fixture
@@ -1299,6 +1482,8 @@ async def test_close_session_fans_out_and_is_fail_open(monkeypatch) -> None:
     assert sorted(posts) == [
         ("http://engine-0/close_session", {"session_id": "session-1"}),
         ("http://engine-1/close_session", {"session_id": "session-1"}),
+        ("http://engine-1/close_session", {"session_id": "session-1"}),
+        ("http://engine-1/close_session", {"session_id": "session-1"}),
     ]
 
     adapter._session_lifecycle = False
@@ -1476,10 +1661,31 @@ def test_parse_engine_kv_gauges_uses_max_across_tp_ranks() -> None:
             'sglang:token_usage{tp_rank="1"} 0.915',
         ]
     )
-    gauges = _parse_engine_kv_gauges(text)
+    gauges = _parse_engine_kv_gauges(text)[None]
     assert gauges["sglang:max_total_num_tokens"] == 262144.0
     assert gauges["sglang:num_used_tokens"] == 239901.0
     assert gauges["sglang:token_usage"] == 0.915
+
+
+def test_parse_engine_kv_gauges_keeps_independent_dp_pools() -> None:
+    text = """\
+sglang:max_total_num_tokens{dp_rank="0",tp_rank="0"} 100
+sglang:max_total_num_tokens{dp_rank="0",tp_rank="1"} 100
+sglang:num_used_tokens{dp_rank="0",tp_rank="0"} 10
+sglang:token_usage{dp_rank="0",tp_rank="0"} 0.1
+sglang:max_total_num_tokens{dp_rank="1",tp_rank="2"} 200
+sglang:max_total_num_tokens{dp_rank="1",tp_rank="3"} 200
+sglang:num_used_tokens{dp_rank="1",tp_rank="2"} 160
+sglang:full_token_usage{dp_rank="1",tp_rank="2"} 0.8
+"""
+    pools = _parse_engine_kv_gauges(text)
+    assert set(pools) == {"0", "1"}
+    assert pools["0"]["sglang:max_total_num_tokens"] == 100
+    assert pools["1"]["sglang:max_total_num_tokens"] == 200
+    assert pools["0"]["sglang:num_used_tokens"] == 10
+    assert pools["1"]["sglang:num_used_tokens"] == 160
+    assert pools["0"]["sglang:token_usage"] == 0.1
+    assert pools["1"]["sglang:full_token_usage"] == 0.8
 
 
 def test_budget_state_usage_window_tracks_peak_and_resets() -> None:
@@ -1509,6 +1715,75 @@ def _admission_coordinator(*, max_wait_s: float = 30.0, capacity: int = 100):
     coordinator._cancelled_tickets = {}
     coordinator._counters = {}
     return coordinator_cls, coordinator
+
+
+@pytest.mark.parametrize("legacy_discovery", [False, True])
+async def test_admission_counts_healthy_decode_dp_pools_without_prefill(legacy_discovery: bool) -> None:
+    _, coordinator = _admission_coordinator()
+    coordinator._router_ip = "router"
+    coordinator._router_port = 3000
+    coordinator._state = BudgetState(headroom=0.9, pressure_threshold=0.92, staleness_s=100.0)
+    # Unequal DP pools make max-vs-sum visible; TP copies must not add capacity.
+    decode_metrics = """\
+sglang:max_total_num_tokens{engine_type="decode",dp_rank="0",tp_rank="0"} 100
+sglang:max_total_num_tokens{engine_type="decode",dp_rank="0",tp_rank="1"} 100
+sglang:num_used_tokens{engine_type="decode",dp_rank="0",tp_rank="0"} 10
+sglang:token_usage{engine_type="decode",dp_rank="0",tp_rank="0"} 0.1
+sglang:max_total_num_tokens{engine_type="decode",dp_rank="1",tp_rank="2"} 200
+sglang:max_total_num_tokens{engine_type="decode",dp_rank="1",tp_rank="3"} 200
+sglang:num_used_tokens{engine_type="decode",dp_rank="1",tp_rank="2"} 160
+sglang:full_token_usage{engine_type="decode",dp_rank="1",tp_rank="2"} 0.8
+sglang:max_total_num_tokens{engine_type="decode",dp_rank="2",tp_rank="4"} 9000
+sglang:token_usage{engine_type="decode",dp_rank="2",tp_rank="4"} 1
+"""
+    # Modern discovery must use role metadata even if metrics omit engine_type.
+    prefill_labels = 'engine_type="prefill",' if legacy_discovery else ""
+    prefill_metrics = (
+        f'sglang:max_total_num_tokens{{{prefill_labels}dp_rank="0"}} 9000\n'
+        f'sglang:token_usage{{{prefill_labels}dp_rank="0"}} 0.99\n'
+    )
+    workers = [
+        {"url": "http://prefill:8000@0", "worker_type": "prefill", "is_healthy": True},
+        {"url": "http://decode:8000@0", "worker_type": "decode", "is_healthy": True},
+        {"url": "http://decode:8000@1", "worker_type": "decode", "is_healthy": True},
+        {"url": "http://decode:8000@2", "worker_type": "decode", "is_healthy": False},
+    ]
+    decode_scrapes = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal decode_scrapes
+        if request.url.path == "/workers":
+            return httpx.Response(404) if legacy_discovery else httpx.Response(200, json={"workers": workers})
+        if request.url.path == "/list_workers":
+            return httpx.Response(200, json={"urls": [w["url"] for w in workers if w["is_healthy"]]})
+        if request.url.host == "decode":
+            decode_scrapes += 1
+            return httpx.Response(200, text=decode_metrics)
+        assert request.url.host == "prefill"
+        return httpx.Response(200, text=prefill_metrics)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        coordinator._client = client
+        await coordinator._reconcile_once()
+        assert decode_scrapes == 1
+        assert coordinator._state.ceiling == 270
+        assert coordinator._state.max_usage == 0.8
+        grant = coordinator._state.reserve(ticket_id="fits-both-decode-pools", tokens=250, now=time.monotonic())
+        assert grant.granted
+        exhausted = coordinator._state.reserve(ticket_id="exceeds-decode-budget", tokens=21, now=time.monotonic())
+        assert exhausted.reason is AdmissionReason.CAPACITY_EXHAUSTED
+
+        # The fullest healthy DP still guards pressure; do not average it away.
+        decode_metrics = decode_metrics.replace("} 0.8", "} 0.95")
+        await coordinator._reconcile_once()
+        pressured = coordinator._state.reserve(ticket_id="hot-decode-pool", tokens=1, now=time.monotonic())
+        assert pressured.reason is AdmissionReason.PRESSURE_GUARD
+
+        # Losing all decode workers must not turn prefill memory into a budget.
+        workers[:] = workers[:1]
+        await coordinator._reconcile_once()
+        degraded = coordinator._state.reserve(ticket_id="no-decode", tokens=1, now=time.monotonic())
+        assert degraded.reason is AdmissionReason.DEGRADED
 
 
 async def test_admission_waits_for_router_before_starting_polling() -> None:
@@ -1550,7 +1825,7 @@ async def test_runtime_router_publication_waits_for_every_owner(fails) -> None:
         for i in range(3)
     ]
     runtime = RuntimeDomain(
-        Namespace(rollout_engine_init_timeout=1.0),
+        Namespace(use_opd=False, rollout_engine_init_timeout=1.0),
         "train",
         [SimpleNamespace(handle=handle) for handle in handles[:2]],
         concurrency=1,
@@ -1742,6 +2017,91 @@ async def test_request_permit_compensation_accepts_ray_cancellation() -> None:
     shard._sglang_request_limiter.release_request_permit.remote.assert_not_awaited()
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("after_cancel", [False, True])
+async def test_request_permit_retries_cancelled_release_without_leaking(wrapped: bool, after_cancel: bool) -> None:
+    coordinator_cls = AdmissionCoordinator.__ray_metadata__.modified_class
+    coordinator = object.__new__(coordinator_cls)
+    coordinator._request_permits = asyncio.BoundedSemaphore(1)
+    coordinator._active_request_permits = set()
+    coordinator._cancelled_request_permits = {}
+    acquire = AsyncMock(side_effect=partial(coordinator_cls.acquire_request_permit, coordinator))
+    shard = _request_permit_shard(acquire)
+    cancelled_once = False
+
+    async def release(permit_id):
+        nonlocal cancelled_once
+        if not cancelled_once:
+            cancelled_once = True
+            raise _ray_task_cancellation(wrapped=wrapped)
+        await coordinator_cls.release_request_permit(coordinator, permit_id)
+
+    shard._sglang_request_limiter.release_request_permit.remote = release
+    if after_cancel:
+        acquire_ref = asyncio.create_task(acquire("permit-1"))
+        await shard._release_sglang_request_permit_after_cancel(acquire_ref, "permit-1")
+    else:
+        async with shard._sglang_request_permit():
+            assert len(coordinator._active_request_permits) == 1
+    assert not coordinator._active_request_permits
+    assert not coordinator._cancelled_request_permits
+    # A following request can use the returned slot, and release was not doubled.
+    await asyncio.wait_for(coordinator._request_permits.acquire(), timeout=1)
+    assert coordinator._request_permits.locked()
+    coordinator._request_permits.release()
+
+
+async def test_request_permit_finishes_retry_before_propagating_local_cancellation() -> None:
+    shard = _request_permit_shard(AsyncMock(return_value=True))
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+    released = asyncio.Event()
+    cancelled_once = False
+
+    async def release(permit_id):
+        nonlocal cancelled_once
+        if not cancelled_once:
+            cancelled_once = True
+            started.set()
+            await proceed.wait()
+            raise _ray_task_cancellation(wrapped=False)
+        released.set()
+
+    shard._sglang_request_limiter.release_request_permit.remote = release
+
+    async def request():
+        async with shard._sglang_request_permit():
+            pass
+
+    task = asyncio.create_task(request())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        assert released.is_set()
+    finally:
+        proceed.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_request_permit_release_surfaces_unrecoverable_error(cancelled: bool) -> None:
+    shard = _request_permit_shard(AsyncMock(return_value=True))
+    error = _ray_task_cancellation(wrapped=True) if cancelled else ValueError("coordinator failed")
+    release = AsyncMock(side_effect=error)
+    shard._sglang_request_limiter.release_request_permit.remote = release
+
+    with pytest.raises(RuntimeGroupError, match="SGLang permit release failed") as failure:
+        async with shard._sglang_request_permit():
+            pass
+    assert failure.value.__cause__ is error
+    assert release.await_count == (3 if cancelled else 1)
+
+
 async def test_chat_api_maps_ray_task_cancellation_to_disconnect() -> None:
     service = SimpleNamespace()
     shard = SimpleNamespace(chat=SimpleNamespace(remote=AsyncMock(side_effect=_ray_task_cancellation(wrapped=True))))
@@ -1859,6 +2219,7 @@ def _router_503() -> httpx.HTTPStatusError:
 def _router_recovery_shard():
     shard = _shard_new()
     shard.args = SimpleNamespace(
+        use_opd=False,
         fully_async=True,
         partial_rollout=False,
         partial_rollout_max_aborted_count=None,
@@ -1977,6 +2338,67 @@ async def test_agentic_run_ir_requeues_empty_delta_abort_without_clearing_prefix
     assert ir.pending_weight_version_delta == ["v1"]
     assert ir.pending_spec_delta["completion_token_num"] == 1
     assert ir.pending_prefix_cache_delta["cached_tokens"] == 2
+
+
+async def test_score_centering_reserved_tokens_survive_partial_resume_and_export(monkeypatch):
+    adapter = _reserved_token_backend(monkeypatch)
+    adapter.compiler.processor = SimpleNamespace()
+    calls = []
+    attempts = iter((([97, 98], "abort"), ([99, 100], "stop")))
+
+    async def fake_post(_url, payload, **_kwargs):
+        calls.append(list(payload["input_ids"]))
+        tokens, finish_type = next(attempts)
+        return {
+            "output_ids": tokens,
+            "meta_info": {
+                "prompt_tokens": len(payload["input_ids"]),
+                "output_token_logprobs": [[-1.0, token, None] for token in tokens],
+                "output_top_logprobs": [[[-1.0, token, None], [-2.0, 101, None]] for token in tokens],
+                "finish_reason": {"type": finish_type},
+            },
+        }
+
+    monkeypatch.setattr(runtime_mod, "post", fake_post)
+    shard, _group, session, ir = _router_recovery_shard()
+    shard.args.agentic_reasoning_parser = shard.args.agentic_tool_call_parser = None
+    shard.args.agentic_session_lifecycle = False
+    shard._agent_cleanup_tasks = set()
+    shard._generation_backend = adapter
+    forest, observation = _forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    session.forest = forest
+    ir.parent_state_hash = observation.state_hash
+    ir.history_train_token_prefix = ir.history_rollout_token_prefix = [112]
+    ir.pending_token_delta = []
+    for attempt in range(2):
+        task = asyncio.create_task(shard._run_ir(session, ir))
+        ir.runner_task = task
+        await task
+        if session.cleanup_task is not None:
+            await session.cleanup_task
+        if ir.waiter.done():
+            ir.waiter.result()
+        if attempt == 0:
+            assert ir.pending_token_delta == [97, 98]
+            assert ir.abort_count == 1
+            assert session.queued_irs.popleft() is ir
+
+    assert calls == [[112], [112, 97, 98]]
+    assert ir not in session.live_irs and not session.queued_irs
+    sample = forest.build_sample(
+        leaf_state_hash=session.resp_state_hash_by_request_id[ir.request_id], tokenizer=adapter.tokenizer
+    )
+    assert sample.tokens == [112, 97, 98, 99, 100]
+    assert sample.loss_mask == [1, 1, 1, 1]
+    assert sample.rollout_log_probs == [-1.0, -1.0, -1.0, -1.0]
+    np.testing.assert_array_equal(sample.rollout_topk_token_ids, [[97, 101], [98, 101], [99, 101], [100, 101]])
+    np.testing.assert_array_equal(sample.rollout_topk_log_probs, [[-1.0, -2.0]] * 4)
+    np.testing.assert_array_equal(sample.rollout_topk_support_complete, [False] * 4)
 
 
 async def test_score_centering_partial_attempts_commit_aligned_candidates() -> None:
@@ -2873,7 +3295,7 @@ async def test_managed_backend_direct_transport_never_resends_and_cleans_endpoin
         assert cleanup.call_args.args[0] == "http://managed/abort_request"
         assert not await adapter.close_session("s", timeout_s=1)
         assert adapter._requests["r"].targets == {"http://managed"}
-        assert not adapter._session_endpoints
+        assert adapter._session_endpoints == {"s": {"http://managed"}}
     finally:
         await adapter._managed_http.aclose()
 
@@ -2933,7 +3355,7 @@ async def test_managed_prepare_gate_does_not_bind_and_failed_fleet_injection_clo
     handles = [SimpleNamespace(set_lora_runtime=remote(AsyncMock()), shutdown=remote(AsyncMock())) for _ in range(2)]
     handles[1].set_lora_runtime.remote.side_effect = RuntimeError("failed injection")
     bindings = [SimpleNamespace(actor_name=f"shard-{i}", handle=handle) for i, handle in enumerate(handles)]
-    domain = RuntimeDomain(Namespace(), "train", bindings, concurrency=1)
+    domain = RuntimeDomain(Namespace(use_opd=False), "train", bindings, concurrency=1)
     with pytest.raises(RuntimeError, match="failed to configure"):
         await domain.bind_lora_runtime(object())
     for handle in handles:
@@ -3121,10 +3543,13 @@ async def test_agentic_reference_r3_resumes_and_transfers_original_routes(monkey
 
         await transfer_mod._transfer_batch_to_data_system(
             args=Namespace(
+                train_backend="megatron",
+                advantage_estimator="grpo",
                 use_rollout_routing_replay=True,
                 use_rollout_indexer_replay=False,
                 custom_convert_samples_to_train_data_path=None,
                 custom_reward_post_process_path=None,
+                agentic_custom_advantage_path=None,
                 reward_key=None,
                 rewards_normalization=False,
                 multimodal_keys=None,
@@ -3345,3 +3770,152 @@ async def test_agentic_combined_media_routing_capture_keeps_eval_and_abort_ids(
         if not task.cancelled():
             await task
     assert not adapter._requests
+
+
+def _output_ids_contract_response(raw_ids, sampled_ids, encoding, *, finish_type="stop"):
+    import base64
+
+    meta = {
+        "finish_reason": {"type": finish_type},
+        "output_top_logprobs": [[[-1.0, token, None], [-2.0, 101, None]] for token in sampled_ids],
+        "output_token_sampling_mask": [[token, 101] for token in sampled_ids],
+        "output_token_sampling_logprobs": [[float(np.log(0.75)), float(np.log(0.25))] for _ in sampled_ids],
+    }
+    if encoding == "json":
+        meta["output_token_logprobs"] = [[-1.0, token, None] for token in sampled_ids]
+    else:
+        meta["output_token_logprobs_val_b64"] = base64.b64encode(
+            np.full(len(sampled_ids), -1.0, dtype=np.float32).tobytes()
+        ).decode("ascii")
+        meta["output_token_logprobs_idx_b64"] = base64.b64encode(
+            np.asarray(sampled_ids, dtype=np.int32).tobytes()
+        ).decode("ascii")
+    return {"output_ids": list(raw_ids), "meta_info": meta}
+
+
+async def _generate_output_ids_contract(monkeypatch, response, mode):
+    async def fake_post(_url, _payload, **_kwargs):
+        return response
+
+    monkeypatch.setattr(runtime_mod, "post", fake_post)
+    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter._args.advantage_estimator = "score_centering" if mode != "none" else "grpo"
+    adapter._args.rollout_top_logprobs_num = 2
+    adapter._args.rollout_temperature = 1.0
+    adapter._args.score_centering_vocab_size = 256
+    adapter._args.sglang_sampling_backend = "pytorch"
+    return await adapter.generate(
+        input_ids=[10, 11],
+        sampling_params={"top_k": 2 if mode == "support" else -1},
+        session_id="output-ids-contract",
+        request_id="output-ids-contract:0",
+    )
+
+
+@pytest.mark.parametrize("mode", ["none", "selected", "support"])
+@pytest.mark.parametrize("encoding", ["json", "b64"])
+@pytest.mark.parametrize(
+    "sampled_ids", [[97, 99], [97], [], [97, 98, 99]], ids=["same_length", "short", "empty", "long"]
+)
+async def test_output_ids_contract_rejects_misaligned_tokens(monkeypatch, mode, encoding, sampled_ids):
+    response = _output_ids_contract_response([97, 98], sampled_ids, encoding)
+    with pytest.raises(ValueError, match="token IDs do not match generated output IDs"):
+        await _generate_output_ids_contract(monkeypatch, response, mode)
+    assert response["output_ids"] == [97, 98]
+
+
+@pytest.mark.parametrize("mode", ["none", "selected", "support"])
+@pytest.mark.parametrize("encoding", ["json", "b64"])
+@pytest.mark.parametrize("raw_ids,finish_type", [([97, 98], "stop"), ([], "abort"), ([97], "abort")])
+async def test_output_ids_contract_accepts_normal_zero_partial_abort(
+    monkeypatch, mode, encoding, raw_ids, finish_type
+):
+    response = _output_ids_contract_response(raw_ids, raw_ids, encoding, finish_type=finish_type)
+    result = await _generate_output_ids_contract(monkeypatch, response, mode)
+    assert result.finish_type == finish_type
+    assert result.new_tokens == result.raw_output_ids == raw_ids
+    expected_logprob = float(np.log(0.75)) if mode == "support" else -1.0
+    assert result.new_log_probs == pytest.approx([expected_logprob] * len(raw_ids))
+    if mode == "support":
+        np.testing.assert_array_equal(result.new_topk_support_complete, [True] * len(raw_ids))
+    assert result.raw_output_ids is not result.new_tokens
+    assert result.raw_output_ids is not response["output_ids"]
+    result.new_tokens.append(104)
+    assert result.raw_output_ids == response["output_ids"] == raw_ids
+
+
+@pytest.mark.parametrize("mode", ["none", "selected", "support"])
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "null"])
+async def test_output_ids_contract_requires_independent_ids(monkeypatch, mode, missing):
+    response = _output_ids_contract_response([97], [97], "json")
+    if missing:
+        response.pop("output_ids")
+    else:
+        response["output_ids"] = None
+    with pytest.raises(ValueError, match="requires independent output_ids"):
+        await _generate_output_ids_contract(monkeypatch, response, mode)
+
+
+@pytest.mark.parametrize("raw_ids", [[], [97]])
+@pytest.mark.parametrize("field_state", ["absent", "null"])
+async def test_output_ids_contract_preserves_optional_absent_logprobs(monkeypatch, raw_ids, field_state):
+    response = {"output_ids": raw_ids.copy(), "meta_info": {"finish_reason": {"type": "stop"}}}
+    if field_state == "null":
+        response["meta_info"]["output_token_logprobs"] = None
+    result = await _generate_output_ids_contract(monkeypatch, response, "none")
+    assert result.new_tokens == result.raw_output_ids == raw_ids
+    assert result.new_log_probs == []
+    assert result.new_tokens is not result.raw_output_ids
+
+
+@pytest.mark.parametrize("sampled_id", [97.5, "97"])
+async def test_output_ids_contract_does_not_coerce_json_ids(monkeypatch, sampled_id):
+    response = _output_ids_contract_response([97], [sampled_id], "json")
+    with pytest.raises(ValueError, match="malformed token row"):
+        await _generate_output_ids_contract(monkeypatch, response, "none")
+
+
+@pytest.mark.parametrize("malformed", ["missing_ids", "unequal_arrays", "idx_only"])
+async def test_output_ids_contract_rejects_incomplete_probabilities(monkeypatch, malformed):
+    response = _output_ids_contract_response([97], [97], "b64")
+    meta = response["meta_info"]
+    if malformed == "missing_ids":
+        meta.pop("output_token_logprobs_idx_b64")
+    elif malformed == "unequal_arrays":
+        meta["output_token_logprobs_idx_b64"] = ""
+    else:
+        meta.pop("output_token_logprobs_val_b64")
+    with pytest.raises(ValueError):
+        await _generate_output_ids_contract(monkeypatch, response, "none")
+
+
+def _center_batch_rewards(_args, samples):
+    rewards = [sample.reward for sample in samples]
+    mean = sum(rewards) / len(rewards)
+    return [reward - mean for reward in rewards]
+
+
+def test_streaming_transfer_preserves_batch_wide_custom_reward_processing():
+    from relax.utils.utils import post_process_rewards
+
+    args = _transfer_args(
+        fully_async=True,
+        use_dynamic_batch_size=True,
+        global_batch_size=4,
+        n_samples_per_prompt=2,
+        num_iters_per_train_update=1,
+        custom_reward_post_process_path="tests.cpu.test_agentic_rollout._center_batch_rewards",
+    )
+    transfer = TransferDomain(args=args)
+    transfer.open_partition(0, target_groups=2)
+    groups = tuple(
+        GroupExport(str(index), (SessionExport(tuple(SampleExport(None, Sample(reward=reward)) for _ in range(2))),))
+        for index, reward in enumerate((0.0, 1.0))
+    )
+    transfer.accept(groups[0])
+    assert transfer.detach_ready_batches() == ()
+    transfer.accept(groups[1])
+    ((partition, batch, is_last),) = transfer.detach_ready_batches()
+    assert partition == 0 and batch == groups and is_last
+    samples = [sample for group in batch for sample in group.samples]
+    assert post_process_rewards(args, samples) == [-0.5, -0.5, 0.5, 0.5]

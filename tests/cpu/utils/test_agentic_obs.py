@@ -238,6 +238,7 @@ def test_startup_preserves_unknown_epochs_and_configured_resume(tmp_path, steps_
         num_rollout_per_epoch=steps_per_epoch,
         start_rollout_id=7,
         api_key="must-not-be-recorded",
+        reward_key=None,
     )
     record_run_startup(args)
     record_run_startup(args)  # Service reinitialization creates a new interval.
@@ -264,11 +265,11 @@ def test_startup_preserves_unknown_epochs_and_configured_resume(tmp_path, steps_
 def test_startup_disabled_and_write_failure_do_not_affect_training(tmp_path):
     from relax.utils.agentic_obs.startup import record_run_startup
 
-    record_run_startup(Namespace())
+    record_run_startup(Namespace(reward_key=None, start_rollout_id=None))
     assert not list(tmp_path.iterdir())
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory")
-    record_run_startup(Namespace(dump_agentic_obs=str(blocker)))
+    record_run_startup(Namespace(dump_agentic_obs=str(blocker), reward_key=None, start_rollout_id=None))
 
 
 @pytest.fixture(autouse=True)

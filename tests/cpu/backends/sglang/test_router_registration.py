@@ -14,6 +14,10 @@ from relax.utils.http_utils import router_worker_base_url
 
 @pytest.fixture()
 def sglang_engine_module(monkeypatch):
+    # Publication adapters share process-global configuration. Load them before
+    # substituting the server/process boundaries so no dependency caches test Envs.
+    importlib.import_module("relax.distributed.replay_manager.backend.sglang")
+
     ray = ModuleType("ray")
     ray.get_runtime_context = lambda: SimpleNamespace(get_actor_id=lambda: "replacement-actor")
     monkeypatch.setitem(sys.modules, "ray", ray)
@@ -150,7 +154,11 @@ class _Clock:
 
 def _make_engine(sglang_engine_module):
     engine = sglang_engine_module.SGLangEngine.__new__(sglang_engine_module.SGLangEngine)
-    engine.args = SimpleNamespace()
+    engine.args = SimpleNamespace(
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
+    )
     engine.node_rank = 0
     engine.worker_type = "regular"
     engine.router_ip = "router"

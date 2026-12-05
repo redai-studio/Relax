@@ -34,6 +34,8 @@ def _acquisition(monkeypatch, *, size=8, constant=False, invalid=()):
         num_updates_per_batch=2,
         rotate_ckpt=False,
         seed=7,
+        advantage_estimator="grpo",
+        train_backend="megatron",
     )
     samples, caches = [], {}
     for group in (3, 9):

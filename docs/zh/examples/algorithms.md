@@ -73,7 +73,7 @@ SC_ARGS=(
 
 | 参数 | 解析器默认值 | 说明 |
 |---|---|---|
-| `--rollout-top-logprobs-num` | `128` | 候选数量 K，范围为 1 到真实词表大小；增大会增加采集、传输与评分成本，不改变采样 top-k |
+| `--rollout-top-logprobs-num` | `128` | SC 候选宽度 K（1 到真实词表大小），与采样 top-k 独立。当 `0 < top_k <= K` 且配置选用原生采集时，SC 省略 top-K 请求。SGLang 服务端须支持 `sampling_logprobs_mode="support"`，并为每个支持集 ID 返回对应的 `log-q`。若仅返回所采样 token 的标量 `log-q`，解析会报错。其余受支持的配置请求 top-K logprobs。 |
 | `--score-centering-is` | `none` | 内部 importance weighting：`none`、`tis` 或 `mis`，同时作用于 sampled 项和中心化修正项 |
 | `--score-centering-tis-clip` | `2.0` | TIS 权重上限，须为有限正数 |
 | `--score-centering-mis-low` | `0.5` | MIS 权重保留区间下界 |
