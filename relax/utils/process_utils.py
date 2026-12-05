@@ -17,7 +17,7 @@ def process_is_live(process: psutil.Process) -> bool:
         return False
 
 
-def server_session_exited(session_id: int, pid_namespace: int | None = None) -> bool:
+def server_session_exited(session_id: int, pid_namespace: int | None = None, *, timeout: float = 5) -> bool:
     """Confirm exit on the server's node, independently of its Ray actor.
 
     Servers start a new session before launching backend children. Reparenting
@@ -26,7 +26,7 @@ def server_session_exited(session_id: int, pid_namespace: int | None = None) -> 
     """
     if pid_namespace is not None and os.stat("/proc/self/ns/pid").st_ino != pid_namespace:
         return False
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + timeout
     empty_scans = 0
     while True:
         live = False
@@ -42,9 +42,10 @@ def server_session_exited(session_id: int, pid_namespace: int | None = None) -> 
         # a scan. Re-enumerate after observing an empty session.
         if empty_scans >= 2:
             return True
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return False
-        time.sleep(0.05)
+        time.sleep(min(0.05, remaining))
 
 
 def check_server_session_exit(process_info: dict[str, int | str], *, timeout: float) -> bool:
@@ -67,4 +68,4 @@ def check_server_session_exit(process_info: dict[str, int | str], *, timeout: fl
     probe = ray.remote(num_cpus=0)(server_session_exited).options(
         scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
     )
-    return ray.get(probe.remote(session_id, namespace), timeout=timeout)
+    return ray.get(probe.remote(session_id, namespace, timeout=timeout), timeout=timeout)
