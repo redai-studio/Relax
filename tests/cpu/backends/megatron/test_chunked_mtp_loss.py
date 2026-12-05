@@ -74,6 +74,18 @@ class _FakeHead(nn.Module):
         return input_ @ w.t(), None  # [.., vocab]
 
 
+class _RecordingHead(_FakeHead):
+    """Fake head that records the sequence length of every forward call."""
+
+    def __init__(self, hidden, vocab):
+        super().__init__(hidden, vocab)
+        self.chunk_sizes: list[int] = []
+
+    def forward(self, input_, weight=None, runtime_gather_output=None):
+        self.chunk_sizes.append(input_.size(0))
+        return super().forward(input_, weight=weight, runtime_gather_output=runtime_gather_output)
+
+
 def _stub_clml(labels, logits):
     """Per-token CE: labels [b, s], logits [s, b, V] -> loss [b, s]."""
     s, b, v = logits.shape
@@ -611,3 +623,34 @@ def test_static_mcore_bindings_are_not_replaced():
     assert _mtp_mod.process_mtp_loss is not _patch.process_mtp_loss
     assert gpt_mod.process_mtp_loss is not _patch.process_mtp_loss
     assert getattr(gpt_mod.process_mtp_loss, "_relax_chunked_mtp", False)
+
+
+def test_chunked_mtp_dispatch_slices_through_gpt_model(monkeypatch):
+    """Calling the installed GPTModel entry must reach the chunked head.
+
+    A marker-only assertion cannot catch a dispatch wrapper that always calls
+    the original implementation. Drive the real class-level entry with a small
+    fixed chunk size and verify the output layer receives sequence chunks, then
+    keep the numerical comparison against upstream.
+    """
+    from megatron.core.models.gpt import gpt_model as gpt_mod
+
+    _patch.install_chunked_mtp_loss_patch()
+    head = _RecordingHead(H, V)
+    cfg = _make_config()
+    _, ref = _run_and_capture(_native_process_mtp_loss, head=head, config=cfg, monkeypatch=monkeypatch)
+    head.chunk_sizes.clear()
+    _, got = _run_and_capture(
+        gpt_mod.process_mtp_loss,
+        head=head,
+        config=cfg,
+        monkeypatch=monkeypatch,
+        chunk_size=3,
+    )
+
+    assert head.chunk_sizes, "the GPTModel dispatch must reach the chunked head"
+    assert max(head.chunk_sizes) <= 3
+    assert len(head.chunk_sizes) == LAYERS * ((S + 2) // 3)
+    assert len(got) == len(ref) == LAYERS
+    for d, (g, r) in enumerate(zip(got, ref)):
+        assert torch.equal(g, r), f"depth {d}: dispatch != upstream (max|Δ|={(g - r).abs().max()})"

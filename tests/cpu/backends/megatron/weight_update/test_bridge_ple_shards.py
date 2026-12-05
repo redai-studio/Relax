@@ -7,16 +7,23 @@ import pytest
 import torch
 
 
+_PLE_PROVIDER_MODULES = {
+    "megatron": "megatron.bridge.models.qwen.qwen4_exp_bridge",
+    "mindspeed": "mindspeed_bridge.models.qwen4_exp.qwen4_exp_bridge",
+}
+
+
 @pytest.fixture
 def ple_converter(monkeypatch, request):
-    pytest.importorskip("mindspeed_bridge.models.qwen4_exp.qwen4_exp_bridge")
+    provider, owner, tp_rank = request.param
+    provider_module = pytest.importorskip(_PLE_PROVIDER_MODULES[provider])
     from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
     from megatron.bridge.models.conversion.param_mapping import mpu
-    from mindspeed_bridge.models.qwen4_exp.qwen4_exp_bridge import PLENGramEmbeddingMapping
+
+    PLENGramEmbeddingMapping = provider_module.PLENGramEmbeddingMapping
 
     from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
 
-    owner, tp_rank = request.param
     tp_group = SimpleNamespace(size=lambda: 4, rank=lambda: tp_rank)
     pp_group = SimpleNamespace(size=lambda: 4, rank=lambda: 0 if owner else 1)
     monkeypatch.setattr(mpu, "is_initialized", lambda: True)
@@ -37,7 +44,14 @@ def ple_converter(monkeypatch, request):
 
 
 @pytest.mark.parametrize(
-    "ple_converter", [(owner, rank) for owner in (False, True) for rank in range(4)], indirect=True
+    "ple_converter",
+    [
+        (provider, owner, rank)
+        for provider in _PLE_PROVIDER_MODULES
+        for owner in (False, True)
+        for rank in range(4)
+    ],
+    indirect=True,
 )
 def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(ple_converter, monkeypatch):
     converter, name, mapping, tp_group, pp_group = ple_converter
@@ -72,7 +86,11 @@ def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(ple_converter
     assert mapping.tp_group is tp_group
 
 
-@pytest.mark.parametrize("ple_converter", [(False, 0), (True, 0)], indirect=True)
+@pytest.mark.parametrize(
+    "ple_converter",
+    [(provider, owner, 0) for provider in _PLE_PROVIDER_MODULES for owner in (False, True)],
+    indirect=True,
+)
 def test_bridge_ple_shards_restores_pp_group_on_early_close(ple_converter, monkeypatch):
     converter, name, mapping, tp_group, pp_group = ple_converter
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, *, group: None)
