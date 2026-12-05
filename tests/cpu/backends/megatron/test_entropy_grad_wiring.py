@@ -80,6 +80,7 @@ def test_policy_checkpoint_entropy_matches_eager(monkeypatch, coef, reentrant, r
     kernel = Mock(wraps=loss_module.calculate_log_probs_and_entropy)
     monkeypatch.setattr(loss_module, "calculate_log_probs_and_entropy", kernel)
     args = Namespace(
+        opd_log_prob_top_k=0,
         custom_pg_loss_reducer_function_path=None,
         recompute_loss_function=False,
         loss_type="policy_loss",

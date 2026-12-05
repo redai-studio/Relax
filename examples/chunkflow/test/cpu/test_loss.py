@@ -55,6 +55,7 @@ ROOT = Path(__file__).resolve().parents[4]
 )
 def test_validation_rejects_unsupported_loss_and_streaming_contracts(options, error):
     args = SimpleNamespace(
+        opd_log_prob_top_k=0,
         **{
             "use_chunkflow": True,
             "chunkflow_chunk_size": 128,
@@ -178,6 +179,7 @@ def _parent(mode):
 def test_unit_loss_and_gradients_match_unchunked_native_slicing(native_loss, mode, chunk_size):
     parent = _parent(mode)
     args = SimpleNamespace(
+        opd_log_prob_top_k=0,
         loss_type="policy_loss" if mode == "rl" else "sft",
         task_type="causal_lm",
         advantage_estimator=None,
