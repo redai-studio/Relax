@@ -31,11 +31,21 @@ _RELAX_MTP_INPUT_IDS = contextvars.ContextVar("relax_mtp_input_ids", default=Non
 
 
 def _normalization_counts(num_tokens, original_num_tokens, cp_group):
+    """Return counts normalized over the context-parallel group.
+
+    core_v0.18 has no ``get_mtp_normalization_counts`` helper.  Keep the CP
+    contract locally: every rank must contribute its local pre-roll and
+    post-roll counts, including ranks with no local targets.
+    """
     helper = getattr(_mtp_mod, "get_mtp_normalization_counts", None)
     if helper is not None:
         return helper(num_tokens, original_num_tokens, cp_group)
-    if cp_group is not None and cp_group.size() > 1:
-        raise RuntimeError("MTP with CP requires the current docker/patch/latest/megatron.patch")
+    cp_size = cp_group.size() if cp_group is not None else 1
+    if cp_size > 1:
+        original = torch.zeros_like(num_tokens) if original_num_tokens is None else original_num_tokens
+        counts = torch.stack((num_tokens, original))
+        torch.distributed.all_reduce(counts, group=cp_group)
+        return counts[0], counts[1], cp_size
     return num_tokens, original_num_tokens, 1
 
 

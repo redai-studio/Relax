@@ -30,6 +30,8 @@ try:
 except BaseException as e:
     print(f"failed to import relax.models, error={e}")
 
+CHUNKED_MTP_INSTALL_ERROR: BaseException | None = None
+
 try:
     # core_v0.18 does not carry the 920 Megatron patch that dispatches
     # process_mtp_loss into Relax's chunked implementation.  Install the same
@@ -39,7 +41,26 @@ try:
 
     install_chunked_mtp_loss_patch()
 except BaseException as e:
+    CHUNKED_MTP_INSTALL_ERROR = e
     print(f"failed to install chunked MTP loss dispatch, error={e}")
+
+
+def require_chunked_mtp_dispatch() -> None:
+    """Fail fast when a chunked-MTP run did not install its dispatch.
+
+    The MTP head-call accounting in ``forward_step`` assumes the class-level
+    ``process_mtp_loss`` is Relax's chunked implementation.  Falling back to
+    the original implementation would let it consume the deferred main head as
+    an MTP head, producing wrong losses instead of a clear error.
+    """
+    from megatron.core.models.gpt import gpt_model
+
+    if getattr(gpt_model.process_mtp_loss, "_relax_chunked_mtp", False):
+        return
+    message = "Chunked MTP loss is enabled but its dispatch was not installed"
+    if CHUNKED_MTP_INSTALL_ERROR is not None:
+        raise RuntimeError(message) from CHUNKED_MTP_INSTALL_ERROR
+    raise RuntimeError(message)
 
 # Extension hook (analogue of ``--custom-generate-function-path``): every
 # Megatron actor / driver loads this module, so any module names listed in

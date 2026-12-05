@@ -135,6 +135,7 @@ def _bypass_output_layer(
     gather_passthrough: bool = True,
     unfused_head_wgrad: bool = False,
     recompute_chunks: bool = False,
+    fused_linear_ce: bool = False,
 ) -> Iterator[Callable | None]:
     """Defer the main output_layer so model() returns hidden_states.
 
@@ -151,7 +152,9 @@ def _bypass_output_layer(
 
     ``gather_passthrough=False`` keeps sequence-parallel hidden states local;
     MTP-only needs only a zero-valued autograd anchor and does not consume the
-    gathered sequence. No-op on PP stages with no output layer.
+    gathered sequence. ``fused_linear_ce=True`` leaves the TP input-gradient
+    reduction to the fused CE backward, which all-reduces ``dx`` itself. No-op
+    on PP stages with no output layer.
     """
     assert mtp_output_layer_calls >= 0, f"{mtp_output_layer_calls=}"
     output_layer = _find_lm_output_layer(model)
@@ -169,13 +172,18 @@ def _bypass_output_layer(
     deferred_weight = None
     main_head_deferred = False
 
-    # With SP on, the one-shot gather below is the only place the chunked head's
-    # input gradient can be reduced: `_chunked_call` disables the per-chunk
-    # ColumnParallelLinear dgrad all-reduce, and `tensor_parallel_output_grad=True`
-    # turns the gather's backward into ONE reduce-scatter per microbatch. Both
-    # halves must change together -- True alone double-counts (grad_norm x TP);
-    # disabling alone drops the reduction entirely.
-    chunk_dgrad_via_gather = sp_enabled and gather_passthrough
+    # With SP on, the one-shot gather below is normally the only place the
+    # chunked head's input gradient can be reduced: `_chunked_call` disables the
+    # per-chunk ColumnParallelLinear dgrad all-reduce, and
+    # `tensor_parallel_output_grad=True` turns the gather's backward into ONE
+    # reduce-scatter per microbatch. Both halves must change together -- True
+    # alone double-counts (grad_norm x TP); disabling alone drops the reduction
+    # entirely. Fused linear CE is the exception: `_fused_ce()` bypasses
+    # `_chunked_call()` and its backward already all-reduces dx over TP, so the
+    # gather must only split the gradient and the per-chunk reduction must stay
+    # enabled for any fallback chunk.
+    gather_input_grad = not fused_linear_ce
+    chunk_dgrad_via_gather = sp_enabled and gather_passthrough and gather_input_grad
 
     if sp_enabled and gather_passthrough:
         from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
@@ -198,7 +206,9 @@ def _bypass_output_layer(
         main_head_deferred = True
         deferred_weight = weight
         if sp_enabled and gather_passthrough:
-            input_ = gather_from_sequence_parallel_region(input_, tensor_parallel_output_grad=True, group=tp_group)
+            input_ = gather_from_sequence_parallel_region(
+                input_, tensor_parallel_output_grad=gather_input_grad, group=tp_group
+            )
         return input_, None
 
     def _chunked_call(input_, weight=None, runtime_gather_output=None, *, labels=None):
@@ -1612,6 +1622,10 @@ def train_one_step(
                     head_config.cross_entropy_loss_fusion and head_config.cross_entropy_fusion_impl == "linear"
                 )
                 chunked_mtp_on = mtp_enabled and args.sft_chunked_logits and not fused_linear
+                if chunked_mtp_on:
+                    from relax.backends.megatron import require_chunked_mtp_dispatch
+
+                    require_chunked_mtp_dispatch()
                 mtp_output_layer_calls = (
                     0 if chunked_mtp_on else (int(getattr(args, "mtp_num_layers", 0) or 0) if mtp_enabled else 0)
                 )
@@ -1625,6 +1639,7 @@ def train_one_step(
                     gather_passthrough=not mtp_only,
                     unfused_head_wgrad=(not mtp_enabled and getattr(args, "recompute_loss_function", False)),
                     recompute_chunks=not mtp_only and getattr(args, "recompute_loss_function", False),
+                    fused_linear_ce=bool(args.sft_chunked_logits and Envs.RELAX_SFT_FUSED_LINEAR_CE),
                 ) as lm_head_forward:
                     if use_indexer_replay:
                         with IndexerReplay.forward_stage():
