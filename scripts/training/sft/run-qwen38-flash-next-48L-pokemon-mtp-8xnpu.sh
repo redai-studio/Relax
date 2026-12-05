@@ -56,7 +56,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
     source "${SCRIPT_DIR}/../../entrypoint/local-npu.sh"
 fi
-source "${MODEL_CONFIG_DIR}/qwen38-flash-next-48L.sh"
+source "${MODEL_CONFIG_DIR}/qwen38-flash-next.sh"
 
 # The released checkpoint is the 128-expert variant; the shared 48L config
 # declares the published 512-expert shape.
