@@ -11,8 +11,15 @@ from uuid import uuid4
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from relax.distributed.ray.rollout_scale_types import ScaleInStatus, ScaleOutStatus
+from relax.distributed.ray.rollout_scale_types import (
+    ScaleInRequest,
+    ScaleInStatus,
+    ScaleOutRequest,
+    ScaleOutStatus,
+    normalize_engine_addr,
+)
 from relax.utils import device as device_utils
+from relax.utils import scale_utils
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_ray_accelerator_kwargs
 
@@ -36,17 +43,20 @@ class ElasticReplica:
     endpoint: tuple[str, int] | None = None
     nodes: tuple[str, ...] = ()
     needs_fence: bool = False
+    force: bool = False
 
 
 @dataclass
 class ScaleOperation:
-    direction: str
+    request: ScaleOutRequest | ScaleInRequest
     target: int
-    timeout: float
+    selected: tuple[int, ...] = ()
     started_at: float = field(default_factory=time.monotonic)
-    request_id: str = field(default_factory=lambda: uuid4().hex)
-    status: str = "PENDING"
-    error_message: str | None = None
+    cancel_cleanup: set[int] | None = None
+
+    @property
+    def direction(self) -> str:
+        return "out" if isinstance(self.request, ScaleOutRequest) else "in"
 
 
 def allocate_replica(
@@ -75,7 +85,7 @@ def allocate_replica(
             continue
         break
     if stopping():
-        raise RuntimeError("GenRM is shutting down")
+        raise RuntimeError("GenRM scale-out stopped")
     probes = []
     try:
         for index in range(width):
@@ -113,7 +123,9 @@ def allocate_replica(
 
 
 class GenRMElasticPool:
-    def __init__(self, baseline_count: int, baseline: dict[int, tuple[str, int]]) -> None:
+    def __init__(
+        self, baseline_count: int, baseline: dict[int, tuple[str, int]], *, keep_partial: bool = False
+    ) -> None:
         self._condition = Condition()
         self._baseline_count = baseline_count
         self._baseline = baseline
@@ -121,11 +133,13 @@ class GenRMElasticPool:
         self._extra: dict[int, ElasticReplica] = {}
         self._retiring: dict[int, ElasticReplica] = {}
         self._leases: dict[str, int] = {}
+        self._interrupted: set[str] = set()
         self._cursor = 0
         self._next_rank = baseline_count
         self._operations: dict[str, ScaleOperation] = {}
         self._active: ScaleOperation | None = None
         self._closed = False
+        self._keep_partial = keep_partial
 
     def publish_baseline(self, endpoints: dict[int, tuple[str, int]], *, offloaded: bool = False) -> None:
         with self._condition:
@@ -148,10 +162,12 @@ class GenRMElasticPool:
             self._leases[request_id] = rank
             return endpoints[rank]
 
-    def finish(self, request_id: str, *, uncertain: bool = False) -> None:
+    def finish(self, request_id: str, *, uncertain: bool = False) -> bool:
         with self._condition:
             rank = self._leases.pop(request_id, None)
-            if uncertain and rank is not None:
+            interrupted = request_id in self._interrupted
+            self._interrupted.discard(request_id)
+            if uncertain and not interrupted and rank is not None:
                 replica = self._extra.pop(rank, None) or self._retiring.get(rank)
                 if replica is not None:
                     # A POST may still be in transit. Close engine admission
@@ -159,10 +175,15 @@ class GenRMElasticPool:
                     replica.needs_fence = True
                     self._retiring[rank] = replica
             self._condition.notify_all()
+            return interrupted
 
     def stopping(self) -> bool:
         with self._condition:
-            return self._closed
+            return self._closed or (
+                self._active is not None
+                and self._active.direction == "out"
+                and self._active.request.status == ScaleOutStatus.REMOVING
+            )
 
     def stop_admission(self) -> None:
         with self._condition:
@@ -174,7 +195,13 @@ class GenRMElasticPool:
             endpoints = self._published()
             return {
                 "engines": [
-                    {"rank": rank, "url": f"http://{host}:{port}", "status": "active", "elastic": rank in self._extra}
+                    {
+                        "rank": rank,
+                        "engine_id": f"engine_{rank}",
+                        "url": f"http://{host}:{port}",
+                        "status": "active",
+                        "elastic": rank in self._extra,
+                    }
                     for rank, (host, port) in endpoints.items()
                 ],
                 "current_replicas": self._baseline_count + len(self._extra),
@@ -186,48 +213,111 @@ class GenRMElasticPool:
 
     def _receipt(self, operation: ScaleOperation) -> dict:
         return {
-            "request_id": operation.request_id,
+            **operation.request.to_dict(),
             "direction": operation.direction,
-            "status": operation.status,
             "target_replicas": operation.target,
             "current_replicas": self._baseline_count + len(self._extra),
             "min_replicas": self._baseline_count,
-            "error_message": operation.error_message,
         }
 
-    def reserve(self, direction: str, target: int, timeout: float) -> tuple[dict, str | None]:
+    def _remember(self, operation: ScaleOperation) -> None:
+        self._operations[operation.request.request_id] = operation
+        if len(self._operations) > _HISTORY_SIZE:
+            del self._operations[next(iter(self._operations))]
+
+    def _complete(self, operation: ScaleOperation, status: ScaleInStatus | ScaleOutStatus, error: str = "") -> None:
+        operation.request.update_status(status, error or None)
+        self._active = None
+
+    def _select_scale_in(self, target: int, engine_urls: tuple[str, ...]) -> tuple[int, ...]:
+        if target:
+            count = max(0, self._baseline_count + len(self._extra) - target)
+            return tuple(sorted(self._extra, reverse=True)[:count])
+        addresses = set(engine_urls)
+        return tuple(
+            rank
+            for rank, replica in self._extra.items()
+            if replica.endpoint is not None and f"{replica.endpoint[0]}:{replica.endpoint[1]}" in addresses
+        )
+
+    def reserve(
+        self,
+        direction: str,
+        target: int,
+        timeout: float,
+        *,
+        engine_urls: tuple[str, ...] = (),
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> tuple[dict, str | None]:
+        urls = tuple(dict.fromkeys(normalize_engine_addr(url) for url in engine_urls)) if target == 0 else ()
         with self._condition:
             if self._closed or self._baseline_count == 0:
                 return {"status": "INVALID", "error_message": "GenRM scaling requires a local baseline"}, None
+            if (not target and not urls) or (target and target < self._baseline_count):
+                return {
+                    "status": "INVALID",
+                    "error_message": f"GenRM requires at least {self._baseline_count} baseline replicas",
+                }, None
             if self._active is not None:
-                if (direction, target) == (self._active.direction, self._active.target):
+                pending = self._active.request
+                if direction == "out":
+                    duplicate = isinstance(pending, ScaleOutRequest) and self._active.target == target
+                else:
+                    duplicate = (
+                        isinstance(pending, ScaleInRequest)
+                        and pending.num_replicas == target
+                        and set(pending.engine_urls) == set(urls)
+                        and pending.force == force
+                        and not dry_run
+                    )
+                if duplicate:
                     return self._receipt(self._active), None
                 return {
                     "status": "CONFLICT",
-                    "error_message": f"Scale request {self._active.request_id} is in progress",
+                    "error_message": f"Scale request {pending.request_id} is in progress",
                 }, None
             count = self._baseline_count + len(self._extra)
-            if (
-                target < self._baseline_count
-                or (direction == "out" and target < count)
-                or (direction == "in" and target > count)
-            ):
+            if (direction == "out" and target < count) or (direction == "in" and target > count):
                 return {
                     "status": "INVALID",
-                    "error_message": f"Cannot scale {direction} from {count} to {target}; minimum is {self._baseline_count}",
+                    "error_message": f"Cannot scale {direction} from {count} to {target}",
                 }, None
-            if count == target:
+            selected = () if direction == "out" else self._select_scale_in(target, urls)
+            target_total = target or count - len(selected)
+            if target == count and not dry_run:
                 return {
                     "status": "NOOP",
                     "request_id": None,
                     "current_replicas": count,
-                    "target_replicas": target,
+                    "target_replicas": target_total,
                 }, None
-            operation = ScaleOperation(direction, target, timeout)
-            self._active = self._operations[operation.request_id] = operation
-            if len(self._operations) > _HISTORY_SIZE:
-                del self._operations[next(iter(self._operations))]
-            return self._receipt(operation), operation.request_id
+
+            request_id = uuid4().hex
+            if direction == "out":
+                request = ScaleOutRequest(
+                    request_id, ScaleOutStatus.PENDING, num_replicas=target - count, timeout_secs=timeout
+                )
+            else:
+                request = ScaleInRequest(
+                    request_id,
+                    ScaleInStatus.COMPLETED if dry_run else ScaleInStatus.PENDING,
+                    num_replicas=target,
+                    engine_urls=list(urls),
+                    timeout_secs=timeout,
+                    force=force,
+                    dry_run=dry_run,
+                    selected_engines=[f"engine_{rank}" for rank in selected],
+                )
+            operation = ScaleOperation(request, target_total, selected)
+            self._remember(operation)
+            if isinstance(request, ScaleInRequest) and urls and not selected:
+                request.update_status(ScaleInStatus.FAILED, "No elastic GenRM replicas match engine_urls")
+                return self._receipt(operation), None
+            if dry_run:
+                return self._receipt(operation), None
+            self._active = operation
+            return self._receipt(operation), request_id
 
     def status(self, direction: str, request_id: str) -> dict | None:
         with self._condition:
@@ -236,77 +326,187 @@ class GenRMElasticPool:
                 return None
             return self._receipt(operation)
 
+    def list_requests(self, direction: str, status: str | None) -> list[dict]:
+        with self._condition:
+            return [
+                self._receipt(operation)
+                for operation in reversed(self._operations.values())
+                if operation.direction == direction and (status is None or operation.request.status == status)
+            ]
+
+    def _cancel(self, operation: ScaleOperation, *, dry_run: bool) -> dict:
+        request = operation.request
+        assert isinstance(request, ScaleOutRequest)
+        if not request.can_cancel():
+            return {
+                "request_id": request.request_id,
+                "status": request.status.value,
+                "error": "Request cannot be cancelled in current state",
+            }
+        if not dry_run:
+            if request.status == ScaleOutStatus.PENDING:
+                self._complete(operation, ScaleOutStatus.CANCELLED)
+            else:
+                request.update_status(ScaleOutStatus.REMOVING)
+        return self._receipt(operation)
+
+    def cancel_scale_out(self, request_id: str) -> dict | None:
+        with self._condition:
+            operation = self._operations.get(request_id)
+            if operation is None or operation.direction != "out":
+                return None
+            return self._cancel(operation, dry_run=False)
+
+    def cancel_scale_out_requests(self, status: str | None, dry_run: bool) -> dict:
+        with self._condition:
+            succeeded, skipped = [], []
+            for operation in self._operations.values():
+                if operation.direction != "out" or (status is not None and operation.request.status != status):
+                    continue
+                result = self._cancel(operation, dry_run=dry_run)
+                if "error" in result:
+                    skipped.append(
+                        {
+                            "request_id": result["request_id"],
+                            "reason": result["error"],
+                            "current_status": result["status"],
+                        }
+                    )
+                else:
+                    succeeded.append(result["request_id"])
+            return {"succeeded": succeeded, "skipped": skipped}
+
     def execute(self, request_id: str, bring_up: Callable[[ElasticReplica, float], None]) -> None:
         with self._condition:
             operation = self._active
-            if operation is None or operation.request_id != request_id or operation.status != "PENDING":
+            if operation is None or operation.request.request_id != request_id:
                 return
-        deadline = operation.started_at + operation.timeout
-        try:
-            if operation.direction == "out":
-                self._expand(operation, deadline, bring_up)
-                final = ScaleOutStatus.ACTIVE
+            request = operation.request
+            if request.status.value != "PENDING":
+                return
+            deadline = operation.started_at + request.timeout_secs
+            if isinstance(request, ScaleOutRequest):
+                request.update_status(ScaleOutStatus.CREATING)
             else:
-                self._shrink(operation, deadline)
-                final = ScaleInStatus.COMPLETED
-        except Exception as exc:
-            logger.exception("GenRM scale %s failed for %s", operation.direction, operation.request_id)
-            with self._condition:
-                operation.error_message = str(exc) if isinstance(exc, TimeoutError) else type(exc).__name__
-                operation.status = "FAILED"
-                self._active = None
-            return
-        with self._condition:
-            if operation.direction == "out" and self._baseline_count + len(self._extra) != operation.target:
-                final = ScaleOutStatus.PARTIAL
-                operation.error_message = "A GenRM replica was evicted during the operation"
-            operation.status = final.value
-            self._active = None
+                request.update_status(ScaleInStatus.DRAINING)
+        if isinstance(request, ScaleOutRequest):
+            self._expand(operation, request, deadline, bring_up)
+        else:
+            self._shrink(operation, request, deadline)
 
     def _expand(
-        self, operation: ScaleOperation, deadline: float, bring_up: Callable[[ElasticReplica, float], None]
+        self,
+        operation: ScaleOperation,
+        request: ScaleOutRequest,
+        deadline: float,
+        bring_up: Callable[[ElasticReplica, float], None],
     ) -> None:
         with self._condition:
-            operation.status = ScaleOutStatus.CREATING.value
             count = operation.target - self._baseline_count - len(self._extra)
+            request.num_replicas = count
             ranks = range(self._next_rank, self._next_rank + count)
             self._next_rank += count
-        candidates = []
-        try:
-            for rank in ranks:
-                replica = ElasticReplica(rank)
-                candidates.append(replica)
+        ready, rejected, failures = [], [], []
+        for rank in ranks:
+            if self.stopping():
+                break
+            replica = ElasticReplica(rank)
+            try:
+                remaining(deadline)
                 bring_up(replica, deadline)
-            with self._condition:
-                if self._closed:
-                    raise RuntimeError("GenRM is shutting down")
-                self._extra.update((replica.rank, replica) for replica in candidates)
-        except Exception:
-            with self._condition:
-                self._retiring.update((replica.rank, replica) for replica in candidates)
-            self.retry_cleanup()
-            raise
+            except Exception as exc:
+                rejected.append(replica)
+                if self.stopping():
+                    break
+                category = scale_utils.ScaleOutFailureCategory.ENGINE_INIT_FAILED
+                if replica.pool is None and isinstance(exc, (TimeoutError, ray.exceptions.GetTimeoutError)):
+                    category = scale_utils.ScaleOutFailureCategory.PROVISION_TIMEOUT
+                failures.append(scale_utils.ScaleOutFailure(category))
+                logger.exception("GenRM scale-out %s failed to start engine %s", request.request_id, rank)
+                if not self._keep_partial or time.monotonic() >= deadline:
+                    break
+            else:
+                ready.append(replica)
 
-    def _shrink(self, operation: ScaleOperation, deadline: float) -> None:
+        rollback = False
         with self._condition:
-            operation.status = ScaleInStatus.DRAINING.value
-            count = max(0, self._baseline_count + len(self._extra) - operation.target)
-            selected = {rank: self._extra.pop(rank) for rank in sorted(self._extra, reverse=True)[:count]}
+            cancelling = request.status == ScaleOutStatus.REMOVING
+            request.failed_engines = [f"engine_{replica.rank}" for replica in rejected]
+            if cancelling or self._closed or (rejected and not self._keep_partial):
+                rejected.extend(ready)
+                ready.clear()
+            self._retiring.update((replica.rank, replica) for replica in rejected)
+            if cancelling:
+                operation.cancel_cleanup = {replica.rank for replica in rejected}
+            else:
+                # Publish and mark terminal while holding the same lock as cancel.
+                self._extra.update((replica.rank, replica) for replica in ready)
+                request.engine_ids = [f"engine_{replica.rank}" for replica in ready]
+                request.failure_categories = scale_utils._scale_out_failure_categories(failures)
+                error = scale_utils._aggregate_scale_out_reasons(failures)
+                if self._closed:
+                    status, error = ScaleOutStatus.FAILED, "GenRM is shutting down"
+                elif self._baseline_count + len(self._extra) == operation.target:
+                    status = ScaleOutStatus.ACTIVE
+                elif ready:
+                    status = ScaleOutStatus.PARTIAL
+                    error = error or "A GenRM replica was evicted during the operation"
+                else:
+                    status = ScaleOutStatus.FAILED
+                rollback = status == ScaleOutStatus.FAILED and bool(rejected)
+                if rollback:
+                    request.update_status(ScaleOutStatus.REMOVING, error)
+                else:
+                    self._complete(operation, status, error)
+        if rejected or cancelling:
+            self.retry_cleanup()
+        if rollback:
+            with self._condition:
+                self._complete(operation, ScaleOutStatus.FAILED)
+
+    def _shrink(self, operation: ScaleOperation, request: ScaleInRequest, deadline: float) -> None:
+        with self._condition:
+            # URL targets stay tied to their original replica IDs even if a port
+            # is reused. A numerical target uses the current live count.
+            ranks = self._select_scale_in(operation.target, ()) if request.num_replicas else operation.selected
+            selected = {rank: self._extra.pop(rank) for rank in ranks if rank in self._extra}
             self._retiring.update(selected)
-            if not self._condition.wait_for(
+            request.selected_engines = [f"engine_{rank}" for rank in ranks]
+            if request.force:
+                for replica in selected.values():
+                    replica.force = True
+                self._interrupted.update(rid for rid, rank in self._leases.items() if rank in selected)
+            elif not self._condition.wait_for(
                 lambda: selected.keys().isdisjoint(self._leases.values()), timeout=max(0, deadline - time.monotonic())
             ):
                 for rank, replica in selected.items():
                     if not replica.needs_fence:
                         self._extra[rank] = self._retiring.pop(rank)
-                raise TimeoutError("GenRM requests did not drain before timeout")
-            operation.status = ScaleInStatus.REMOVING.value
-        for replica in selected.values():
-            self._retire(replica, deadline)
+                request.failed_engines = request.selected_engines.copy()
+                self._complete(operation, ScaleInStatus.FAILED, "GenRM requests did not drain before timeout")
+                return
+            request.update_status(ScaleInStatus.REMOVING)
+
+        removed, failed = [], []
+        for rank, replica in selected.items():
+            try:
+                self._retire(replica, deadline)
+            except Exception:
+                logger.exception("GenRM scale-in %s failed to remove engine %s", request.request_id, rank)
+                failed.append(f"engine_{rank}")
+            else:
+                removed.append(f"engine_{rank}")
+        with self._condition:
+            request.removed_engines = removed
+            request.failed_engines = failed
+            status = ScaleInStatus.FAILED if failed else ScaleInStatus.COMPLETED
+            self._complete(operation, status, f"{len(failed)} GenRM replicas could not be removed" if failed else "")
 
     def _retire(self, replica: ElasticReplica, deadline: float) -> None:
         if replica.pool is not None:
-            replica.pool.retire_elastic(deadline, drain=replica.endpoint is not None, fence=replica.needs_fence)
+            replica.pool.retire_elastic(
+                deadline, drain=replica.endpoint is not None, fence=replica.needs_fence, force=replica.force
+            )
             replica.pool = None
         if replica.pg is not None:
             ray.util.remove_placement_group(replica.pg)
@@ -319,17 +519,25 @@ class GenRMElasticPool:
     def needs_cleanup(self) -> bool:
         with self._condition:
             occupied = set(self._leases.values())
-            return any(rank not in occupied for rank in self._retiring)
+            return any(replica.force or rank not in occupied for rank, replica in self._retiring.items())
 
     def retry_cleanup(self) -> None:
         with self._condition:
             occupied = set(self._leases.values())
-            replicas = [replica for rank, replica in self._retiring.items() if rank not in occupied]
+            replicas = [replica for rank, replica in self._retiring.items() if replica.force or rank not in occupied]
         for replica in replicas:
             try:
                 self._retire(replica, time.monotonic() + 45)
             except Exception:
                 logger.warning("GenRM replica %s still owns resources after retirement", replica.rank, exc_info=True)
+        with self._condition:
+            operation = self._active
+            if (
+                operation is not None
+                and operation.cancel_cleanup is not None
+                and operation.cancel_cleanup.isdisjoint(self._retiring)
+            ):
+                self._complete(operation, ScaleOutStatus.CANCELLED)
 
     def fence_evicted_replicas(self) -> None:
         with self._condition:
@@ -348,7 +556,9 @@ class GenRMElasticPool:
             self._retiring.update(self._extra)
             self._extra.clear()
             if not self._condition.wait_for(
-                lambda: self._retiring.keys().isdisjoint(self._leases.values()),
+                lambda: all(
+                    replica.force or rank not in self._leases.values() for rank, replica in self._retiring.items()
+                ),
                 timeout=max(0, deadline - time.monotonic()),
             ):
                 raise TimeoutError("GenRM still has requests in flight during shutdown")

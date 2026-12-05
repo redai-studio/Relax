@@ -22,10 +22,12 @@ class Backend:
     def __init__(self) -> None:
         self.retired = False
         self.fenced = False
+        self.forced = False
 
-    def retire_elastic(self, deadline: float, *, drain: bool, fence: bool) -> None:
+    def retire_elastic(self, deadline: float, *, drain: bool, fence: bool, force: bool) -> None:
         self.retired = True
         self.fenced = fence
+        self.forced = force
 
 
 def prepare(replica, _deadline):
@@ -86,8 +88,9 @@ def test_pending_replica_is_hidden_and_shrink_waits_for_admitted_request():
         assert pool.reserve("in", 1, 10)[0]["status"] == "NOOP"
 
 
-def test_partial_preparation_failure_unpublishes_all_candidates():
-    pool = GenRMElasticPool(1, {0: BASELINE})
+@pytest.mark.parametrize("keep_partial", [False, True])
+def test_scale_out_failure_applies_the_rollout_partial_success_policy(keep_partial):
+    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=keep_partial)
     _, operation = pool.reserve("out", 3, 10)
     backends = []
 
@@ -98,10 +101,113 @@ def test_partial_preparation_failure_unpublishes_all_candidates():
             raise TimeoutError("test capacity deadline")
 
     pool.execute(operation, prepare_and_fail)
-    assert pool.status("out", operation)["status"] == "FAILED"
-    assert [backend.retired for backend in backends] == [True, True]
+    result = pool.status("out", operation)
+    assert result["status"] == ("PARTIAL" if keep_partial else "FAILED")
+    assert result["failed_engines"] == ["engine_2"]
+    assert result["failure_categories"] == ["ENGINE_INIT_FAILED"]
+    assert result["engine_ids"] == (["engine_1"] if keep_partial else [])
+    assert result["current_replicas"] == (2 if keep_partial else 1)
+    assert [backend.retired for backend in backends] == [not keep_partial, True]
     assert pool.admit("new") == BASELINE
+    assert pool.admit("another") == (EXTRA if keep_partial else BASELINE)
     assert pool.describe()["draining_replicas"] == 0
+
+
+def test_scale_out_cancel_during_startup_waits_for_candidate_cleanup():
+    pool = GenRMElasticPool(1, {0: BASELINE})
+    _, request_id = pool.reserve("out", 2, 10)
+    starting, finish_start, retiring, finish_retire = Event(), Event(), Event(), Event()
+
+    class SlowBackend(Backend):
+        def retire_elastic(self, deadline: float, **options) -> None:
+            if not retiring.is_set():
+                retiring.set()
+                assert finish_retire.wait(3)
+                raise TimeoutError("shutdown not yet confirmed")
+            super().retire_elastic(deadline, **options)
+
+    backend = SlowBackend()
+
+    def bring_up(replica, _deadline):
+        replica.pool = backend
+        replica.endpoint = EXTRA
+        starting.set()
+        assert finish_start.wait(3)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        expansion = executor.submit(pool.execute, request_id, bring_up)
+        try:
+            assert starting.wait(3)
+            assert pool.cancel_scale_out(request_id)["status"] == "REMOVING"
+            finish_start.set()
+            assert retiring.wait(3)
+            assert pool.status("out", request_id)["status"] == "REMOVING"
+            assert pool.reserve("out", 3, 10)[0]["status"] == "CONFLICT"
+            assert pool.admit("during-cancel") == BASELINE
+        finally:
+            finish_start.set()
+            finish_retire.set()
+        expansion.result(timeout=4)
+    assert pool.status("out", request_id)["status"] == "REMOVING"
+    assert pool.needs_cleanup()
+    pool.retry_cleanup()
+    assert backend.retired
+    assert pool.status("out", request_id)["status"] == "CANCELLED"
+    assert pool.reserve("out", 2, 10)[1] is not None
+
+
+def test_targeted_force_shrink_preview_and_live_operation_protect_other_replicas():
+    pool = GenRMElasticPool(1, {0: BASELINE})
+    third = ("judge-c", 16510)
+    backends = {}
+
+    def bring_up(replica, _deadline):
+        replica.pool = backends[replica.rank] = Backend()
+        replica.endpoint = EXTRA if replica.rank == 1 else third
+
+    _, expand_id = pool.reserve("out", 3, 10)
+    pool.execute(expand_id, bring_up)
+    invalid, launch = pool.reserve("in", 0, 10, engine_urls=("judge-a:16000",), force=True)
+    assert invalid["status"] == "FAILED" and invalid["selected_engines"] == [] and launch is None
+    urls = ("http://judge-b:16500", "judge-a:16000")
+    preview, launch = pool.reserve("in", 0, 10, engine_urls=urls, force=True, dry_run=True)
+    assert launch is None and preview["selected_engines"] == ["engine_1"]
+    assert not any(backend.retired for backend in backends.values())
+    assert pool.list_requests("in", "COMPLETED")[0]["removed_engines"] == []
+
+    admitted = {pool.admit(rid): rid for rid in ("a", "b", "c")}
+    _, shrink_id = pool.reserve("in", 0, 10, engine_urls=urls, force=True)
+    pool.execute(shrink_id, bring_up)
+    result = pool.status("in", shrink_id)
+    assert result["status"] == "COMPLETED"
+    assert result["removed_engines"] == ["engine_1"]
+    assert result["current_replicas"] == 2
+    assert backends[1].retired and backends[1].forced and not backends[2].retired
+    assert pool.finish(admitted[EXTRA], uncertain=True)
+    assert not pool.finish(admitted[third])
+    assert {pool.admit("after-one"), pool.admit("after-two")} == {BASELINE, third}
+
+
+def test_scale_in_reports_failure_if_any_selected_replica_cannot_be_released():
+    pool = GenRMElasticPool(1, {0: BASELINE})
+
+    class SlowBackend(Backend):
+        def retire_elastic(self, deadline: float, **options) -> None:
+            raise TimeoutError("shutdown not yet confirmed")
+
+    def bring_up(replica, _deadline):
+        replica.pool = SlowBackend() if replica.rank == 1 else Backend()
+        replica.endpoint = ("judge-b", 16500 + replica.rank)
+
+    _, expand_id = pool.reserve("out", 3, 10)
+    pool.execute(expand_id, bring_up)
+    _, shrink_id = pool.reserve("in", 1, 10)
+    pool.execute(shrink_id, bring_up)
+    result = pool.status("in", shrink_id)
+    assert result["status"] == "FAILED"
+    assert result["removed_engines"] == ["engine_2"]
+    assert result["failed_engines"] == ["engine_1"]
+    assert pool.needs_cleanup()
 
 
 def test_lost_scoring_response_removes_route_and_fences_the_backend_before_retiring():

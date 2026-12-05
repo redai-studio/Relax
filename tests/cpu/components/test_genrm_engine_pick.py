@@ -244,7 +244,7 @@ class TestManagerLookup:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [200, 499])
+@pytest.mark.parametrize("status", [200, 499, "forced disconnect"])
 async def test_interrupted_elastic_generation_returns_retryable_response(status):
     cls = genrm_module.GenRM.func_or_class
     replica = object.__new__(cls)
@@ -257,10 +257,13 @@ async def test_interrupted_elastic_generation_returns_retryable_response(status)
 
     async def finish(request_id, uncertain):
         released.append((request_id, uncertain))
+        return status == "forced disconnect"
 
     def respond(request):
         request_id = json.loads(request.content)["rid"]
         assert request_id == admitted[-1]
+        if status == "forced disconnect":
+            raise httpx.ReadError("Replica closed the connection", request=request)
         if status == 499:
             body = {"error": {"message": f"Request {request_id} was aborted"}}
         else:
@@ -287,5 +290,5 @@ async def test_interrupted_elastic_generation_returns_retryable_response(status)
     assert caught.value.status_code == 503
     assert caught.value.headers == {"Retry-After": "1"}
     assert len(admitted) == 1
-    assert released == [(admitted[0], False)]
+    assert released == [(admitted[0], status == "forced disconnect")]
     replica._logger.error.assert_not_called()
