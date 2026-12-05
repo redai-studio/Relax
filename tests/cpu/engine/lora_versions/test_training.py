@@ -3,6 +3,7 @@
 """Exercise rank agreement with two concurrent CPU ranks and real artifacts."""
 
 import copy
+import json
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -151,7 +152,7 @@ def test_lost_publication_reply_retries_same_artifact_before_new_weights(ranks, 
     assert calls[2].identity.digest != calls[0].identity.digest
 
 
-def test_capacity_pressure_keeps_old_version_and_next_export_is_fresh(ranks, publishers):
+def test_capacity_pressure_keeps_old_version_and_next_export_is_fresh(ranks, publishers, tmp_path):
     workers, rpc, calls = publishers
     publish = rpc.side_effect
     ranks.run(lambda rank: workers[rank].publish(frozen().copy_tensors()))
@@ -165,6 +166,10 @@ def test_capacity_pressure_keeps_old_version_and_next_export_is_fresh(ranks, pub
         == [{"status": "published", "version_id": 2}] * 2
     )
     assert calls[-1].identity.version_id == 2
+    # Version ids come from the sync-attempt counter, so 0 then 2 is two
+    # successful publications. The shared mapping must say so, or an offline
+    # audit differences 2 - 0 and reports a release that never happened.
+    assert json.loads((tmp_path / "published-ordinals.json").read_text()) == {"0": 0, "2": 1}
 
 
 @pytest.mark.parametrize("stage", ["export", "gather", "write", "rpc", "initial_capacity", "wrong_version"])

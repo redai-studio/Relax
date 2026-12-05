@@ -202,11 +202,19 @@ def capture_policy_loss(
     total_lengths: list[int],
     reported_loss: dict[str, torch.Tensor],
     micro_batch_index: int | None = None,
+    final_loss_masks: list[torch.Tensor] | None = None,
 ) -> None:
     """Record loss.policy from policy_loss_function (detach only).
 
     Each DataIterator micro-batch is appended. A repeated micro_batch_index
     (activation-checkpoint recompute) is ignored so the first writer wins.
+
+    ``final_loss_masks`` is the mask after every loss-side zeroing downstream
+    of the training-input snapshot (OPSM's whole-sequence mask, a rejection
+    sampling ``tis_func``). Recorded as the ``final_loss_masks`` payload so
+    offline audits can state the tokens the loss actually trained on; absent
+    (the tensors payload is simply not written) when the caller had no
+    loss-side evidence, which older loss paths never did.
     """
     step = capture.current_step()
     if step is None:
@@ -233,6 +241,10 @@ def capture_policy_loss(
         step.loss_masks_tensor = (
             masks if step.loss_masks_tensor is None else torch.cat([step.loss_masks_tensor, masks])
         )
+
+    if final_loss_masks:
+        final = torch.cat([mask.detach().reshape(-1) for mask in final_loss_masks])
+        _append_flat(step, "final_loss_masks", final)
 
     policy_fields = ("loss", "pg_loss", "entropy_loss", "pg_clipfrac", "ppo_kl")
     expected = step.expected.setdefault(StageId.LOSS_POLICY.value, {})
