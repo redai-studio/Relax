@@ -93,6 +93,7 @@ async def test_reference_abort_preserves_prefix_and_releases_response(monkeypatc
     from tests.cpu.distributed.replay_manager.test_reference import MemoryBody
 
     args = SimpleNamespace(
+        use_opd=False,
         ci_test=False,
         sglang_router_ip="localhost",
         sglang_router_port=80,
@@ -548,6 +549,7 @@ async def test_old_partition_is_paid_before_current(monkeypatch, max_staleness, 
 @pytest.mark.asyncio
 async def test_eval_excludes_aborted_scored_and_unscored_samples(monkeypatch, group_rm):
     args = SimpleNamespace(
+        use_opd=False,
         group_rm=group_rm,
         hf_checkpoint="audit",
         apply_chat_template=False,
@@ -849,6 +851,7 @@ def test_sync_reward_worker_preserves_custom_reward_fallback(nested_eval_reward)
 @pytest.mark.asyncio
 async def test_eval_discards_whole_aborted_reward_group(monkeypatch):
     args = SimpleNamespace(
+        use_opd=False,
         group_rm=True,
         hf_checkpoint="audit",
         apply_chat_template=False,
@@ -902,6 +905,7 @@ async def test_eval_keeps_original_complete_prompt_groups(monkeypatch, group_rm,
     from relax.utils.metrics.metric_utils import compute_pass_rate
 
     args = SimpleNamespace(
+        use_opd=False,
         group_rm=group_rm,
         hf_checkpoint="audit",
         apply_chat_template=False,

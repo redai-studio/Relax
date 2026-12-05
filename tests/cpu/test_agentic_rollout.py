@@ -1825,7 +1825,7 @@ async def test_runtime_router_publication_waits_for_every_owner(fails) -> None:
         for i in range(3)
     ]
     runtime = RuntimeDomain(
-        Namespace(rollout_engine_init_timeout=1.0),
+        Namespace(use_opd=False, rollout_engine_init_timeout=1.0),
         "train",
         [SimpleNamespace(handle=handle) for handle in handles[:2]],
         concurrency=1,
