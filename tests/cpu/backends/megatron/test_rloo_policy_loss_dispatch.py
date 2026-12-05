@@ -639,6 +639,37 @@ def test_final_loss_masks_reach_the_consumption_record(monkeypatch):
     )
     assert recorded == []
 
+    # The vanilla tis weight is clamp(exp(ratio), low, high): with the default
+    # lower bound 0 a large train/rollout gap underflows exp to exactly 0 in
+    # FP32, so a masked-in token can carry a zero PG coefficient while the
+    # returned mask still says 1 — the TIS combination stays unknown there.
+    tis_batch = {
+        **batch,
+        "rollout_log_probs": list(
+            torch.full((sum(response_lengths),), -1.0, dtype=torch.float64).split(response_lengths)
+        ),
+    }
+    recorded.clear()
+    loss, _metrics = loss_module.policy_loss_function(
+        args=_args(use_tis=True, tis_clip=2.0, tis_clip_low=0.0, use_opsm=False),
+        batch=tis_batch,
+        logits=torch.empty(1, 1, 1),
+        sum_of_sample_mean=lambda values: values.sum(),
+    )
+    assert recorded == []
+
+    # A positive lower bound is the owner-provided support guarantee: every
+    # weight is clamped to at least that bound, so masked-in tokens provably
+    # carry a nonzero coefficient and the mask stays derivable.
+    recorded.clear()
+    loss, _metrics = loss_module.policy_loss_function(
+        args=_args(use_tis=True, tis_clip=2.0, tis_clip_low=0.5, use_opsm=False),
+        batch=tis_batch,
+        logits=torch.empty(1, 1, 1),
+        sum_of_sample_mean=lambda values: values.sum(),
+    )
+    assert len(recorded) == 1
+
 
 def _cp2_batch(advantages, old_local):
     """A CP=2 micro-batch: full-response lengths and masks, CP-local advantages

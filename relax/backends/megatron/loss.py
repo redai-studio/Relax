@@ -1254,9 +1254,9 @@ def policy_loss_function(
     # or an active agentic-obs update — and only where the final pg-loss
     # membership is provable in response coordinates. "Membership" here is the
     # full PG dependency set — every log-prob whose gradient this update
-    # carries — not merely which per-token gates are zero. Provable means the
-    # loss path is one of the built-in combinations whose mask semantics this
-    # module owns:
+    # carries, at a nonzero coefficient — not merely which per-token gates are
+    # zero. Provable means the loss path is one of the built-in combinations
+    # whose mask semantics this module owns:
     # - score-centering excludes rows through its logit context instead of
     #   the mask, so its trained-token set cannot be encoded here;
     # - a custom tis function may drop tokens (ICEPOP zeroes out-of-band
@@ -1268,7 +1268,15 @@ def policy_loss_function(
     #   token-dropping gate (OPSM) couples the excluded log-probs into the
     #   retained gradient: with a per-token OPD advantage, an OPSM-rejected
     #   token still shapes the update through the shared ratio. A gate that
-    #   provably keeps every token (the vanilla tis path) stays derivable.
+    #   provably keeps every token stays derivable;
+    # - the vanilla tis path keeps every token only when its weight is
+    #   provably nonzero: ``tis_weights = clamp(exp(ratio), low, high)`` and
+    #   ``exp`` underflows to exactly 0 in FP32 for large enough train/rollout
+    #   log-prob gaps, so with the default lower bound 0 a masked-in token can
+    #   carry a zero PG coefficient while the returned mask still says 1. A
+    #   positive ``tis_clip_low`` clamps every weight to at least that bound,
+    #   which is the owner-provided support guarantee — below it the TIS
+    #   combination stays unknown.
     # Under context parallelism the OPSM mask is CP-local (aligned with this
     # rank's advantages and per-token pg-loss, exactly what the
     # `pg_loss * opsm_mask` product above needs), while the input masks and
@@ -1283,6 +1291,7 @@ def policy_loss_function(
         from relax.utils.agentic_obs.train_hooks import final_mask_observation_active
 
         capture_active = final_mask_observation_active()
+    tis_gate_active = args.get_mismatch_metrics or args.use_tis
     if (
         capture_active
         and not is_score_centering
@@ -1292,6 +1301,7 @@ def policy_loss_function(
         and getattr(args, "custom_pg_loss_reducer_function_path", None) is None
         and getattr(args, "loss_type", "policy_loss") != "custom_loss"
         and not (algorithm.kl_level == "sequence" and args.use_opsm)
+        and not (tis_gate_active and args.tis_clip_low <= 0)
     ):
         final_loss_masks = batch["loss_masks"]
         if args.use_opsm:
