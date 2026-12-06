@@ -7,6 +7,16 @@ import pytest
 import torch
 
 from relax.backends.sglang import shard_p2p_weight_loader as loader
+from relax.backends.sglang.weight_loader import COLOCATE_NIXL_LOADER, normalize_shard_control_response
+
+
+def test_dp_control_requires_agreement_between_schedulers():
+    reply = '{"shard_p2p_nixl_capabilities":[{"supported":true}]}'
+    response = {"success": True, "message": f"{reply} | {reply}"}
+    assert normalize_shard_control_response(response, COLOCATE_NIXL_LOADER)["message"] == reply
+    response["message"] += ' | {"shard_p2p_nixl_capabilities":[{"supported":false}]}'
+    with pytest.raises(ValueError, match="schedulers disagree"):
+        normalize_shard_control_response(response, COLOCATE_NIXL_LOADER)
 
 
 def test_cold_plan_registers_only_remote_span_and_reuses_it(monkeypatch):

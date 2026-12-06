@@ -461,7 +461,9 @@ def create_shard_p2p_synchronizer(owner):
     if getattr(owner, "_colocate_tp_ipc_enabled", False):
         from .combined_shard_source import CombinedShardSource
 
-        source = CombinedShardSource(owner, process_group=group, expert=source)
+        source = CombinedShardSource(
+            owner, process_group=group, expert=source, quantized_experts=owner._colocate_single_node
+        )
     if source is None:
         raise ValueError("No qualified shard P2P source")
     return ShardP2PSynchronizer(

@@ -62,6 +62,9 @@ def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[int, .
     """Return the native parameter name and fused shard selected by
     load_weights."""
     name = hf_name
+    remap = getattr(model, "remap_weight_name_to_dpsk_hf_format", None)
+    if remap is not None:
+        name = remap(name)
     model_name = type(model).__name__
     qwen = model_name.startswith("Qwen3") and type(model).__module__ in (
         "sglang.srt.models.qwen3",

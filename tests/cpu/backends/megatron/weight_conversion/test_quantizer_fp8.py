@@ -456,6 +456,10 @@ class TestQuantizeParamScaleFormat:
 
         assert out[self._NAME] is qweight
         assert out[self._NAME.replace(".weight", ".weight_scale_inv")] is packed
+        name = "model.layers.0.attn.wo_a.weight"
+        scale_name = name.removesuffix(".weight") + ".scale"
+        result = qf._quantize_param(name, self._weight(), self._BLOCK, checkpoint_scale_name=scale_name)
+        assert dict(result)[scale_name] is scale
 
     def test_plain_scale_config_keeps_legacy_quantizer(self, monkeypatch):
         qweight = torch.ones(128, 128, dtype=torch.float8_e4m3fn)

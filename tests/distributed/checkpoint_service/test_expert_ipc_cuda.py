@@ -10,40 +10,48 @@ import torch
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA and Triton")
-def test_batched_copy_preserves_all_bits_and_strided_tail(monkeypatch):
+@pytest.mark.parametrize(
+    "dtype,bits_dtype",
+    [(torch.bfloat16, torch.uint16), (torch.float8_e4m3fn, torch.uint8), (torch.float32, torch.uint32)],
+)
+def test_batched_copy_preserves_all_bits_and_strided_tail(monkeypatch, dtype, bits_dtype):
     from relax.distributed.checkpoint_service.backends.shard_p2p.rectangle_batch import (
         launch_rectangles,
         rectangle_metadata,
     )
 
     device = torch.device("cuda", torch.cuda.current_device())
-    bits = torch.arange(65536 + 29 * 23, device=device, dtype=torch.int32).to(torch.uint16)
-    source = bits.view(torch.bfloat16)
-    dense_bits = torch.zeros(65536, device=device, dtype=torch.uint16)
-    tail_bits = torch.full((29 * 19 + 3,), 0xBEEF, device=device, dtype=torch.uint16)
-    targets = {"dense": dense_bits.view(torch.bfloat16), "tail": tail_bits.view(torch.bfloat16)}
+    itemsize = dtype.itemsize
+    bits = torch.arange(65536 + 29 * 23, device=device, dtype=torch.int32)
+    if itemsize == 4:
+        bits = bits * 65537
+    bits = bits.to(bits_dtype)
+    source = bits.view(dtype)
+    dense_bits = torch.zeros(65536, device=device, dtype=bits_dtype)
+    tail_bits = torch.full((29 * 19 + 3,), 0x7F, device=device, dtype=bits_dtype)
+    targets = {"dense": dense_bits.view(dtype), "tail": tail_bits.view(dtype)}
     writes = [
         dict(
             source_rank=0,
             source="s",
             param="dense",
             rows=1,
-            row_bytes=65536 * 2,
+            row_bytes=65536 * itemsize,
             src_offset=0,
             dst_offset=0,
-            src_stride=65536 * 2,
-            dst_stride=65536 * 2,
+            src_stride=65536 * itemsize,
+            dst_stride=65536 * itemsize,
         ),
         dict(
             source_rank=0,
             source="s",
             param="tail",
             rows=29,
-            row_bytes=17 * 2,
-            src_offset=(65536 + 2) * 2,
-            dst_offset=3 * 2,
-            src_stride=23 * 2,
-            dst_stride=19 * 2,
+            row_bytes=17 * itemsize,
+            src_offset=(65536 + 2) * itemsize,
+            dst_offset=3 * itemsize,
+            src_stride=23 * itemsize,
+            dst_stride=19 * itemsize,
         ),
     ]
     expected_tail = tail_bits.cpu()
@@ -73,7 +81,7 @@ def test_batched_copy_preserves_all_bits_and_strided_tail(monkeypatch):
         assert any(check.any().item() for check in checks)
         from relax.distributed.checkpoint_service.backends.shard_p2p import rectangle_kernel
 
-        monkeypatch.setattr(rectangle_kernel, "launch", lambda *args: None)
+        monkeypatch.setattr(rectangle_kernel, "launch", lambda *args, **kwargs: None)
         checks = []
         launch_rectangles(groups, device, metadata, native_checks=checks)
         torch.cuda.synchronize()

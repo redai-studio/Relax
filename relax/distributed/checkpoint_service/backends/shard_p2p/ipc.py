@@ -16,7 +16,7 @@ import torch
 from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
 
 from .plan import fingerprint, validate_coverage
-from .rectangle_batch import rectangle_metadata
+from .rectangle_batch import IPC_DTYPES, rectangle_metadata
 
 
 _FAILED_READS: list[tuple] = []
@@ -82,14 +82,15 @@ def group_storage_views(tensors: Mapping[str, torch.Tensor]) -> tuple[dict, dict
 
 
 def export_tensor(tensor: torch.Tensor) -> dict:
-    if tensor.dtype != torch.bfloat16 or tensor.ndim != 2 or not tensor.is_cuda or not tensor.is_contiguous():
-        raise ValueError("Direct IPC requires a contiguous two-dimensional BF16 CUDA source")
+    if str(tensor.dtype) not in IPC_DTYPES or tensor.ndim != 2 or not tensor.is_cuda or not tensor.is_contiguous():
+        raise ValueError("Direct IPC requires a contiguous two-dimensional CUDA source with a supported dtype")
     rebuild, args = reduce_tensor(tensor.detach())
     if rebuild is not rebuild_cuda_tensor or len(args) != 15 or args[10]:
         raise RuntimeError("Unsupported PyTorch CUDA IPC reduction protocol")
     return dict(
         shape=list(args[1]),
         stride=list(args[2]),
+        dtype=str(tensor.dtype),
         offset=args[3],
         storage_size=args[8],
         storage_offset=args[9],
@@ -103,9 +104,12 @@ def export_tensor(tensor: torch.Tensor) -> dict:
 
 def import_tensor(payload: dict, device: int) -> torch.Tensor:
     shape, stride = payload["shape"], payload["stride"]
+    dtype = IPC_DTYPES.get(payload.get("dtype", "torch.bfloat16"))
+    if dtype is None:
+        raise ValueError("Invalid direct IPC source dtype")
     if len(shape) != 2 or min(shape) <= 0 or stride != [shape[1], 1] or payload["offset"] < 0:
         raise ValueError("Invalid direct IPC source layout")
-    if (payload["offset"] + shape[0] * shape[1]) * 2 > payload["storage_size"]:
+    if (payload["offset"] + shape[0] * shape[1]) * dtype.itemsize > payload["storage_size"]:
         raise ValueError("Direct IPC view exceeds exported storage")
     # Map the allocation into the consumer's context. Source and destination
     # Ray workers can have different CUDA_VISIBLE_DEVICES namespaces.
@@ -115,7 +119,7 @@ def import_tensor(payload: dict, device: int) -> torch.Tensor:
         tuple(stride),
         payload["offset"],
         torch.storage.TypedStorage,
-        torch.bfloat16,
+        dtype,
         device,
         base64.b64decode(payload["handle"]),
         payload["storage_size"],
@@ -128,18 +132,25 @@ def import_tensor(payload: dict, device: int) -> torch.Tensor:
     )
 
 
+def target_shape_and_dtype(spec) -> tuple[tuple[int, ...], torch.dtype]:
+    if isinstance(spec, dict):
+        return tuple(spec["shape"]), IPC_DTYPES[spec["dtype"]]
+    return tuple(spec), torch.bfloat16
+
+
 def validate_target_layouts(parameters: Mapping[str, torch.Tensor], expected: dict) -> dict:
     """Check the native target geometry and physical storage ranges."""
     if set(parameters) != set(expected):
         raise ValueError("Expert IPC geometry does not describe the complete native parameter set")
     layouts, allocations = {}, {}
-    for name, shape in expected.items():
+    for name, spec in expected.items():
         parameter = parameters[name]
-        if parameter.dtype != torch.bfloat16 or not parameter.is_contiguous() or tuple(parameter.shape) != shape:
+        shape, dtype = target_shape_and_dtype(spec)
+        if parameter.dtype != dtype or not parameter.is_contiguous() or tuple(parameter.shape) != shape:
             raise ValueError(f"Native direct projection storage differs from negotiated geometry: {name}")
-        size = parameter.numel() * 2
+        size = parameter.nbytes
         storage = parameter.untyped_storage()
-        offset = parameter.storage_offset() * 2
+        offset = parameter.storage_offset() * parameter.element_size()
         if offset < 0 or offset + size > storage.nbytes():
             raise ValueError(f"Native expert view exceeds its storage: {name}")
         # Distinct storage wrappers (for example DLPack views) may still
@@ -169,11 +180,11 @@ def _layout(tensors: Mapping, *, disjoint: bool = False) -> tuple[tuple, list[in
     allocations, views, schema, pointers, ranges = {}, {}, [], [], []
     for key in sorted(tensors):
         tensor = tensors[key]
-        if tensor.dtype != torch.bfloat16 or not tensor.is_contiguous() or not tensor.numel():
-            raise ValueError("Compiled IPC requires nonempty contiguous BF16 storage")
+        if str(tensor.dtype) not in IPC_DTYPES or not tensor.is_contiguous() or not tensor.numel():
+            raise ValueError("Compiled IPC requires nonempty contiguous storage with a supported dtype")
         storage = tensor.untyped_storage()
-        pointer, size = tensor.data_ptr(), tensor.numel() * 2
-        offset, capacity = tensor.storage_offset() * 2, storage.nbytes()
+        pointer, size = tensor.data_ptr(), tensor.nbytes
+        offset, capacity = tensor.storage_offset() * tensor.element_size(), storage.nbytes()
         base = storage.data_ptr()
         if (
             not 0 < pointer <= pointer + size <= (1 << 63) - 1
