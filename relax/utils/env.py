@@ -446,6 +446,9 @@ class Envs(metaclass=_EnvsMeta):
         "RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MIN_FREE_BYTES", int, 512 * 1024**2
     )
 
+    # Reuse a registered host buffer for remote shards across Colocate onloads.
+    RELAX_COLOCATE_PINNED_NIXL_TARGET = EnvProperty("RELAX_COLOCATE_PINNED_NIXL_TARGET", bool, False)
+
     # ------------- Routing Replay -------------
     ENABLE_ROUTING_REPLAY = EnvProperty("ENABLE_ROUTING_REPLAY", bool, False)
 

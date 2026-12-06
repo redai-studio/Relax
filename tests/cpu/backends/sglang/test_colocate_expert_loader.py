@@ -239,6 +239,7 @@ def _tp_control_error_worker(rank, rendezvous):
     import torch.distributed as dist
 
     from relax.backends.sglang.shard_p2p_weight_loader import _control_tp
+    from relax.distributed.checkpoint_service.backends.shard_p2p.lifecycle import NativeWeightLease
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=20))
     args = SimpleNamespace(
@@ -256,7 +257,7 @@ def _tp_control_error_worker(rank, rendezvous):
             model = torch.nn.Linear(2, 2, bias=False)
             original = model.weight.detach().clone()
             model._relax_expert_ipc = dict(geometry=dict(tp_size=2), tp={}, version=6, failed=False)
-            model._relax_native_weight_guard = SimpleNamespace(failed=False)
+            model._relax_native_weight_lease = NativeWeightLease()
             command = dict(op="apply", session="s", engine=0, tp_rank=rank, version=7, nonce="n")
             payload = "{" if fault == "decode" and rank == 1 else json.dumps(command)
             applied = []
@@ -269,7 +270,7 @@ def _tp_control_error_worker(rank, rendezvous):
             with patch("relax.backends.sglang.shard_p2p_weight_loader.apply_command", side_effect=apply):
                 with pytest.raises(RuntimeError, match="receiver failed"):
                     _control_tp(model, [(payload, torch.empty(0))], args, rank, dist.group.WORLD)
-            assert model._relax_expert_ipc["failed"] and model._relax_native_weight_guard.failed
+            assert model._relax_expert_ipc["failed"] and model._relax_native_weight_lease.failed
             assert model._relax_expert_ipc["version"] == 6 and torch.equal(model.weight, original)
             if fault != "copy":
                 assert not applied

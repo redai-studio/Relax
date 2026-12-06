@@ -25,6 +25,7 @@ def test_cpu_snapshot_recovery_reconnects_after_receiver_loses_fence(module, mon
 
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, offload_train=False, use_direct_gpu_weight_sync=True)
+    updater.shard_p2p_requested = False
     updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = True
     updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(updater.args, []))
     updater.lora_enabled = updater._route_experts = False
