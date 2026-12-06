@@ -17,7 +17,11 @@ from relax.backends.sglang.weight_loader import EXPERT_IPC_LOADER as EXPERT_IPC_
 from relax.backends.sglang.weight_loader import TP_IPC_LOADER as TP_IPC_LOADER
 from relax.backends.sglang.weight_loader import supports_expert_shard_layout, supports_tp_shard_ipc
 from relax.distributed.checkpoint_service.backends.shard_p2p.common import worker_identity
-from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import CompiledIPC, validate_target_layouts
+from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import (
+    CompiledIPC,
+    target_shape_and_dtype,
+    validate_target_layouts,
+)
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import ExpertGeometry
 from relax.distributed.checkpoint_service.backends.shard_p2p.plan import bind_delivery, fingerprint
 from relax.distributed.checkpoint_service.backends.shard_p2p.rectangle_batch import IPC_DTYPES
@@ -117,6 +121,7 @@ def _prepare_delivery(model: torch.nn.Module, command: dict) -> dict:
         or command["version"] < 0
         or type(command.get("engine")) is not int
         or command["engine"] < 0
+        or type(command.get("persistent_targets", False)) is not bool
         or any(not isinstance(command.get(key), str) or not command[key] for key in ("session", "nonce"))
     ):
         raise ValueError("Invalid expert delivery identity")
@@ -136,13 +141,22 @@ def _prepare_delivery(model: torch.nn.Module, command: dict) -> dict:
         raise ValueError("Expert delivery logical checksum differs")
     if binding["delivery"]["routes"]["nixl"] and getattr(model, "_relax_nixl_agent", None) is None:
         raise ValueError("Remote shard delivery requires a successful receiver probe")
-    return dict(
-        identity=_delivery_identity(command), geometry=command["geometry"], writes=command["writes"], **binding
+    prepared = dict(
+        identity=_delivery_identity(command),
+        geometry=command["geometry"],
+        writes=command["writes"],
+        persistent_targets=command.get("persistent_targets", False),
+        **binding,
     )
+    if prepared["persistent_targets"]:
+        from .replica_weight_sync import replica_parameters
+
+        prepared["replica_parameters"] = replica_parameters(parameters)
+    return prepared
 
 
 def validate_epoch_continuation(guard, command: dict | None) -> None:
-    """Allow only this epoch's apply RPC through the native allocation
+    """Allow only this epoch's transfer RPCs through the native allocation
     guard."""
     from .weight_sync_guard import _native_models
 
@@ -151,7 +165,7 @@ def validate_epoch_continuation(guard, command: dict | None) -> None:
     state = getattr(model, "_relax_expert_ipc", None)
     if (
         command is None
-        or command.get("op") != "apply"
+        or command.get("op") not in ("apply", "replica_ready", "replica_gather")
         or tuple(_native_models(guard.manager)) != guard.models
         or len(guard.models) != 1
         or guard.models[0] is not model
@@ -172,6 +186,142 @@ def validate_epoch_continuation(guard, command: dict | None) -> None:
         raise RuntimeError("Colocate NIXL target parameter was replaced during registration")
     if registration is not None:
         registration.validate({name: current[name] for name in epoch["parameters"]})
+
+
+def _prefetch_persistent_targets(state: dict, parameters: dict) -> None:
+    """Register actual resident targets while replica setup and fallback
+    run."""
+    if not state.get("persistent_targets") or "nixl_agent" not in state:
+        return
+    if "persistent_registration" in state:
+        raise RuntimeError("Persistent registration is already owned by this session")
+    from relax.distributed.checkpoint_service.backends.shard_p2p.remote.transport import RegisteredMemory
+
+    remote = set(state["delivery"]["routes"]["nixl"])
+    names = {write["param"] for write in state["writes"] if write["id"] in remote}
+    if not names:
+        return
+    targets = {name: parameters[name] for name in names}
+    registration = RegisteredMemory(state["nixl_agent"], targets)
+    state.update(
+        persistent_registration=registration,
+        persistent_parameters=targets,
+        persistent_storage_ids={name: value.untyped_storage()._cdata for name, value in targets.items()},
+        persistent_registration_key=uuid4().hex,
+    )
+    registration.register(batched=True, asynchronous=True)
+
+
+def _prepare_persistent_targets(model: torch.nn.Module, command: dict, binding: dict) -> None:
+    """Start the initial resident registration after the exact plan agrees."""
+    if (
+        command.get("persistent_targets") is not True
+        or getattr(model, "_relax_expert_ipc", None) is not None
+        or not binding["delivery"]["routes"]["nixl"]
+    ):
+        return
+    if getattr(model, "_relax_persistent_target_prefetch", None) is not None:
+        raise RuntimeError("A prepared resident registration must be retired before replacement")
+    state = dict(
+        persistent_targets=True,
+        nixl_agent=model._relax_nixl_agent,
+        delivery=binding["delivery"],
+        writes=command["writes"],
+    )
+    # Keep live resources outside the JSON delivery identity, and own them
+    # before registration can fail. No writes are possible before seed/bind.
+    model._relax_persistent_target_prefetch = dict(binding=model._relax_expert_delivery, state=state)
+    _prefetch_persistent_targets(state, _parameters(model, command["geometry"]))
+
+
+def _adopt_persistent_targets(model: torch.nn.Module, state: dict, parameters: dict) -> bool:
+    """Transfer the checked prepare's registration without waiting for it."""
+    pending = getattr(model, "_relax_persistent_target_prefetch", None)
+    if pending is None:
+        return False
+    from relax.distributed.checkpoint_service.backends.shard_p2p.remote.common import layout_of
+
+    prepared = pending["state"]
+    owners = prepared["persistent_parameters"]
+    if (
+        not state["persistent_targets"]
+        or pending["binding"] is not model._relax_expert_delivery
+        or state["nixl_agent"] is not prepared["nixl_agent"]
+        or any(parameters.get(name) is not value for name, value in owners.items())
+        or {name: layout_of(parameters[name]) for name in owners} != prepared["persistent_registration"].layouts
+        or {name: value.untyped_storage()._cdata for name, value in owners.items()}
+        != prepared["persistent_storage_ids"]
+    ):
+        raise RuntimeError("Prepared resident registration differs from the accepted native seed")
+    for key in (
+        "persistent_registration",
+        "persistent_parameters",
+        "persistent_storage_ids",
+        "persistent_registration_key",
+    ):
+        state[key] = prepared[key]
+    del model._relax_persistent_target_prefetch
+    return True
+
+
+def retire_persistent_targets(model: torch.nn.Module) -> None:
+    """Retire an idle registration before native reload or allocation
+    changes."""
+    pending = getattr(model, "_relax_persistent_target_prefetch", None)
+    if pending is not None:
+        registration = pending["state"].get("persistent_registration")
+        if registration is not None:
+            registration.release()
+        del model._relax_persistent_target_prefetch
+    state = getattr(model, "_relax_expert_ipc", None)
+    if state is None or not state.get("persistent_targets"):
+        return
+    if state.get("epoch") is not None or state["failed"]:
+        raise RuntimeError("Cannot retire a pending or uncertain direct transfer")
+    registration = state.get("persistent_registration")
+    if registration is not None:
+        registration.release()
+        state.pop("persistent_registration")
+    for key in (
+        "persistent_parameters",
+        "persistent_storage_ids",
+        "persistent_registration_key",
+        "persistent_agent_metadata",
+    ):
+        state.pop(key, None)
+
+
+def refresh_persistent_targets(model: torch.nn.Module) -> None:
+    """Keep registrations only when native post-processing preserved
+    targets."""
+    state = getattr(model, "_relax_expert_ipc", None)
+    if state is None or not state["persistent_targets"]:
+        return
+    previous = state.get("persistent_registration")
+    # Native post-processing may write in place without changing storage.
+    # Fence even if repacking retired the previous round's registration.
+    live = previous.parameters.values() if previous is not None else model.parameters()
+    if any(value.is_cuda for value in live):
+        torch.cuda.synchronize()
+    if previous is None:
+        return
+    from .quantized_expert_layout import mxfp4_loading_parameter
+
+    owners = state["persistent_parameters"]
+    parameters = {name: value for name, value in model.named_parameters() if name in owners}
+    # MXFP4 repacking switches to runtime parameters and retains the serialized
+    # buffers for the next load. Validate those buffers against the registration.
+    for name, owner in owners.items():
+        if parameters.get(name) is not owner and mxfp4_loading_parameter(model, name) is owner:
+            parameters[name] = owner
+    if (
+        {name: value.untyped_storage()._cdata for name, value in parameters.items()} != state["persistent_storage_ids"]
+        or set(parameters) != set(owners)
+        or any(owners[name] is not value for name, value in parameters.items())
+    ):
+        retire_persistent_targets(model)
+    else:
+        previous.validate(parameters)
 
 
 def _bind_epoch(model: torch.nn.Module, command: dict, tp_rank: int) -> dict:
@@ -197,15 +347,51 @@ def _bind_epoch(model: torch.nn.Module, command: dict, tp_rank: int) -> dict:
         raise RuntimeError("Colocate NIXL requires one guarded native model")
     remote = set(state["delivery"]["routes"]["nixl"])
     names = {write["param"] for write in state["writes"] if write["id"] in remote}
-    parameters = {name: value for name, value in _parameters(model, state["geometry"]).items() if name in names}
+    all_parameters = _parameters(model, state["geometry"])
+    parameters = {name: value for name, value in all_parameters.items() if name in names}
+    shapes = target_shapes(state["geometry"])
     if set(parameters) != names or any(
-        not value.is_cuda or value.dtype != torch.bfloat16 for value in parameters.values()
+        not value.is_cuda
+        or not value.is_contiguous()
+        or (tuple(value.shape), value.dtype) != target_shape_and_dtype(shapes[name])
+        for name, value in parameters.items()
     ):
         raise RuntimeError("Colocate NIXL target storage differs from the native seed")
     agent = state.get("nixl_agent") if parameters else None
     if parameters and agent is None:
         raise RuntimeError("Colocate NIXL session has no negotiated receiver agent")
+    persistent = state["persistent_targets"]
     registration = RegisteredMemory(agent, parameters) if agent is not None else None
+    if persistent and registration is not None:
+        previous = state.get("persistent_registration")
+        identities = {name: value.untyped_storage()._cdata for name, value in parameters.items()}
+        owners = state.get("persistent_parameters", {})
+        if previous is not None and (
+            state["persistent_storage_ids"] != identities
+            or set(owners) != set(parameters)
+            or any(owners[name] is not value for name, value in parameters.items())
+        ):
+            retire_persistent_targets(model)
+            previous = None
+        if previous is None or "persistent_agent_metadata" not in state:
+            if "replicas" in state:
+                from .replica_weight_sync import replica_parameters
+
+                if not set(state["replicas"]["config"]["parameters"]) <= set(replica_parameters(parameters)):
+                    raise RuntimeError("Replica alias layout changed; native reseeding is required")
+        if previous is not None:
+            previous.validate(parameters)
+            registration = previous
+        else:
+            registration.register(batched=True)
+            state.update(
+                persistent_registration=registration,
+                persistent_parameters=parameters,
+                persistent_storage_ids=identities,
+                persistent_registration_key=uuid4().hex,
+            )
+        if "persistent_agent_metadata" not in state:
+            state["persistent_agent_metadata"] = base64.b64encode(agent.get_agent_metadata()).decode()
     generation = uuid4().hex
     lease = native_weight_lease(model)
     identity = lease.begin(state["session"], command["version"], state["delivery_hash"])
@@ -222,7 +408,7 @@ def _bind_epoch(model: torch.nn.Module, command: dict, tp_rank: int) -> dict:
         ready=False,
     )
     state["epoch"] = guard.colocate_owner = epoch
-    if registration is not None:
+    if registration is not None and not persistent:
         registration.register(batched=True)
     gpu_id = torch.cuda.current_device()
     return dict(
@@ -232,7 +418,14 @@ def _bind_epoch(model: torch.nn.Module, command: dict, tp_rank: int) -> dict:
         gpu_id=gpu_id,
         target_memory_type="VRAM",
         target_device_id=gpu_id,
-        agent_metadata=base64.b64encode(agent.get_agent_metadata()).decode() if agent is not None else None,
+        persistent_registration_key=state.get("persistent_registration_key"),
+        agent_metadata=(
+            state.get("persistent_agent_metadata")
+            if persistent
+            else base64.b64encode(agent.get_agent_metadata()).decode()
+            if agent is not None
+            else None
+        ),
         params=registration.layouts if registration is not None else {},
     )
 
@@ -244,6 +437,7 @@ def _accept_delivery(model: torch.nn.Module, command: dict) -> dict:
         or pending["identity"] != _delivery_identity(command)
         or pending["plan_hash"] != command.get("delivery_hash")
         or pending["logical_plan_hash"] != command["plan_hash"]
+        or pending["persistent_targets"] is not command.get("persistent_targets", False)
     ):
         raise ValueError("Expert delivery was not prepared by this receiver")
     return pending
@@ -301,6 +495,11 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
         if command["plan_hash"] != compiled_plan.plan_hash:
             raise ValueError("Expert IPC seed plan checksum differs")
         torch.cuda.synchronize()
+        if state is not None and state["persistent_targets"]:
+            from .replica_weight_sync import retire_replica_group
+
+            retire_replica_group(state)
+            retire_persistent_targets(model)
         state = dict(
             session=command["session"],
             engine=command["engine"],
@@ -316,6 +515,7 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
             failed=False,
             delivery=binding["delivery"],
             delivery_hash=binding["plan_hash"],
+            persistent_targets=binding["persistent_targets"],
         )
         model._relax_expert_ipc = state
         if remote_ids:
@@ -330,6 +530,8 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
                 for parameter in parameters.values():
                     parameter.fill_(float("nan"))
                 torch.cuda.synchronize()
+            if state["persistent_targets"] and not _adopt_persistent_targets(model, state, parameters):
+                _prefetch_persistent_targets(state, parameters)
         del model._relax_expert_delivery
         return
     if command["op"] != "apply":
@@ -361,6 +563,10 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
             validator.validate(index_receipts(receipts), epoch["generation"], command["version"])
         elif receipts:
             raise RuntimeError("Local-only receiver received unexpected NIXL receipts")
+        if state["persistent_targets"]:
+            from .replica_weight_sync import validate_replica_completion
+
+            validate_replica_completion(state, receipts)
     elif state["delivery"]["routes"]["nixl"]:
         raise RuntimeError("Colocate NIXL update has no registered allocation epoch")
     bindings = {}
@@ -394,7 +600,7 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
     refresh_native_metadata(model, state["geometry"])
     if epoch is not None:
         torch.cuda.synchronize()
-        if epoch["registration"] is not None:
+        if epoch["registration"] is not None and not state["persistent_targets"]:
             epoch["registration"].release()
         model._relax_native_weight_guard.lease.complete(epoch["token"])
         epoch["ready"] = True
@@ -426,14 +632,14 @@ def _decode_command(model: torch.nn.Module, weights: Sequence[tuple[str, torch.T
     command = json.loads(weights[0][0])
     if command["op"] == "seed":
         geometry = getattr(model, "_relax_expert_delivery", {}).get("geometry", {})
-    elif command["op"] in ("describe_tp", "prepare", "probe_nixl"):
+    elif command["op"] in ("describe_tp", "prepare", "probe_nixl", "retire"):
         geometry = command.get("geometry", {})
     else:
         geometry = getattr(model, "_relax_expert_ipc", {}).get("geometry", {})
     if geometry.get("tp_size") != args.tp_size:
         raise ValueError("Expert IPC layout differs from the running receiver TP")
     if (
-        command["op"] != "probe_nixl"
+        command["op"] not in ("probe_nixl", "retire")
         and geometry.get("expert_enabled", True)
         and not supports_expert_shard_layout(lambda name: getattr(args, name))
     ):
@@ -457,6 +663,70 @@ def control_tp(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor
     from sglang.srt.runtime_context import get_parallel, get_server_args
 
     _control_tp(model, weights, get_server_args(), get_parallel().tp_rank, get_tp_group().cpu_group)
+
+
+def _selected_default_moe_runner(model: torch.nn.Module) -> str | None:
+    try:
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+    except ImportError:
+        return None
+    runners = set()
+    for layer in model.modules():
+        if not isinstance(layer, FusedMoE):
+            continue
+        method = getattr(layer, "quant_method", None)
+        backend = getattr(getattr(method, "runner", None), "runner_backend", None)
+        if type(method) is not UnquantizedFusedMoEMethod or backend is None:
+            return None
+        runners.add(backend.value)
+    return next(iter(runners)) if len(runners) == 1 else None
+
+
+def _resident_layout(model: torch.nn.Module, args, native_flat_bucket: bool) -> dict:
+    layout = getattr(model, "_relax_async_shard_layout", None)
+    if layout is not None:
+        return layout
+    from relax.utils.misc import get_hf_config
+
+    config = get_hf_config(args.model_path)
+    config = getattr(config, "text_config", None) or config
+    keys = (
+        "pp_size",
+        "tp_size",
+        "ep_size",
+        "moe_dp_size",
+        "dwdp_size",
+        "enable_eplb",
+        "ep_num_redundant_experts",
+        "init_expert_location",
+        "ep_join_mode",
+        "elastic_ep_backend",
+        "speculative_algorithm",
+        "speculative_draft_model_path",
+        "moe_runner_backend",
+        "json_model_override_args",
+        "quantization",
+        "enable_lora",
+        "disable_shared_experts_fusion",
+        "enforce_shared_experts_fusion",
+        "kt_weight_path",
+        "custom_weight_loader",
+    )
+    layout = {key: getattr(args, key) for key in keys if hasattr(args, key)}
+    layout.update(
+        is_cuda=torch.version.cuda is not None and torch.version.hip is None,
+        dtype=str(next(model.parameters()).dtype).removeprefix("torch."),
+        num_experts=getattr(config, "num_experts", None) or getattr(config, "n_routed_experts", None),
+        hidden_size=getattr(config, "hidden_size", None),
+        moe_intermediate_size=getattr(config, "moe_intermediate_size", None),
+        quantization_config=getattr(config, "quantization_config", None),
+        native_flat_bucket_v1=native_flat_bucket,
+    )
+    if layout["is_cuda"] and layout.get("moe_runner_backend") == "auto":
+        layout["moe_runner_backend"] = _selected_default_moe_runner(model)
+    model._relax_async_shard_layout = layout
+    return layout
 
 
 def _control_tp(
@@ -484,12 +754,23 @@ def _control_tp(
                 guard.lease.fail()
             raise
 
+    replies_by_op = {
+        "describe_tp": "shard_p2p_tp_targets",
+        "prepare": "shard_p2p_receivers",
+        "probe_nixl": "shard_p2p_nixl_capabilities",
+        "bind_epoch": "shard_p2p_epochs",
+        "replica_bootstrap": "shard_p2p_replica_bootstrap",
+        "replica_ready": "shard_p2p_replica_ready",
+    }
     error, header, command, delivery = None, None, None, None
     try:
         command = _decode_command(model, weights, args)
         if (
             command.get("tp_rank") != tp_rank
-            or command.get("op") not in ("describe_tp", "prepare", "seed", "probe_nixl", "bind_epoch", "apply")
+            or (
+                command.get("op") not in replies_by_op
+                and command.get("op") not in ("seed", "apply", "retire", "replica_configure", "replica_gather")
+            )
             or command.get("op") == "seed"
             and "delivery_hash" not in command
             or "tp" in command
@@ -497,7 +778,7 @@ def _control_tp(
         ):
             raise ValueError("Missing or misrouted cold expert command")
         header = tuple(command.get(key) for key in ("session", "engine", "op", "version", "previous_version"))
-        header += ("delivery_hash" in command,)
+        header += ("delivery_hash" in command, command.get("persistent_targets", False))
         if command["op"] == "seed":
             audit_native = command.get("audit_native")
             if type(audit_native) is not bool:
@@ -510,6 +791,23 @@ def _control_tp(
             delivery = _prepare_delivery(model, command)
         elif command["op"] == "seed":
             _accept_delivery(model, command)
+        elif command["op"] == "retire":
+            state = getattr(model, "_relax_expert_ipc", None)
+            if state is not None and (
+                not state["persistent_targets"]
+                or state["failed"]
+                or state.get("epoch") is not None
+                or state["seed_pending"]
+                or "native_reference" in state
+                or any(command.get(key) != state[key] for key in ("session", "engine", "version", "tp_rank"))
+            ):
+                raise RuntimeError("Cannot retire an incomplete or unrelated Async session")
+            pending = getattr(model, "_relax_persistent_target_prefetch", None)
+            if pending is not None and any(
+                command.get(key) != pending["binding"]["identity"][key]
+                for key in ("session", "engine", "version", "tp_rank")
+            ):
+                raise RuntimeError("Cannot retire an unrelated prepared resident registration")
     except Exception as exc:
         error = str(exc)
     agree(error, header)
@@ -540,7 +838,19 @@ def _control_tp(
                 logical_plan_hash=delivery["logical_plan_hash"],
                 plan_hash=delivery["plan_hash"],
             )
+            if delivery["persistent_targets"]:
+                reply["replica_parameters"] = delivery["replica_parameters"]
             model._relax_expert_delivery = delivery
+            _prepare_persistent_targets(model, command, delivery)
+        elif command["op"] == "retire":
+            state = getattr(model, "_relax_expert_ipc", None)
+            if state is not None:
+                from .replica_weight_sync import retire_replica_group
+
+                retire_replica_group(state)
+            retire_persistent_targets(model)
+            model.__dict__.pop("_relax_expert_ipc", None)
+            model.__dict__.pop("_relax_expert_delivery", None)
         elif command["op"] == "probe_nixl":
             from relax.distributed.checkpoint_service.backends.shard_p2p.remote.common import create_agent
 
@@ -558,15 +868,31 @@ def _control_tp(
                 reply = dict(supported=False, reason=str(exc))
             else:
                 reply = dict(supported=True)
-                try:
-                    native_experts = describe_native_fp8_experts(model)
-                except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
-                    logger.info("Native FP8 expert layout is unavailable: %s", exc)
-                    native_experts = None
-                if native_experts is not None:
-                    reply["native_fp8_experts"] = native_experts
+                if "persistent_targets" in command:
+                    from .native_flat_bucket import native_flat_bucket_supported
+
+                    reply["native_flat_bucket_v1"] = native_flat_bucket_supported(model)
+                    if command["persistent_targets"]:
+                        state = getattr(model, "_relax_expert_ipc", None)
+                        reply.update(
+                            layout=_resident_layout(model, args, reply["native_flat_bucket_v1"]),
+                            session=state["session"] if state else None,
+                        )
+                else:
+                    try:
+                        native_experts = describe_native_fp8_experts(model)
+                    except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                        logger.info("Native FP8 expert layout is unavailable: %s", exc)
+                        native_experts = None
+                    if native_experts is not None:
+                        reply["native_fp8_experts"] = native_experts
         elif command["op"] == "bind_epoch":
             reply = _bind_epoch(model, command, tp_rank)
+        elif command["op"].startswith("replica_"):
+            from .replica_weight_sync import control_replica
+
+            state = model._relax_expert_ipc
+            reply = control_replica(model, command, _parameters(model, state["geometry"]))
         else:
             apply_command(model, command, tp_rank)
     except Exception as exc:
@@ -575,15 +901,9 @@ def _control_tp(
     agree(error)
     if command["op"] == "apply" and "epoch_generation" in command:
         _complete_epoch(model, command, group)
-    if command["op"] in ("describe_tp", "prepare", "probe_nixl", "bind_epoch"):
+    if command["op"] in replies_by_op:
         replies = [None] * dist.get_world_size(group)
         dist.all_gather_object(replies, reply, group=group)
         # The scheduler guard forwards this one-shot reply through SGLang's
         # existing success/message response, after the native RPC completes.
-        key = {
-            "describe_tp": "shard_p2p_tp_targets",
-            "prepare": "shard_p2p_receivers",
-            "probe_nixl": "shard_p2p_nixl_capabilities",
-            "bind_epoch": "shard_p2p_epochs",
-        }[command["op"]]
-        model._relax_weight_sync_reply = json.dumps({key: replies}, separators=(",", ":"))
+        model._relax_weight_sync_reply = json.dumps({replies_by_op[command["op"]]: replies}, separators=(",", ":"))

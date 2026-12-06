@@ -122,6 +122,7 @@ class BufferedWriter:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="p2p-nixl")
         self.next_index = 0
         self.targets: dict[str, tuple[str, str]] = {}
+        self.target_registration_keys: dict[str, tuple[str, str]] = {}
         self.profile: dict[str, float] = {}
         self._active_range_batch: dict | None = None
 
@@ -163,10 +164,17 @@ class BufferedWriter:
         self.profile[name] = self.profile.get(name, 0.0) + value
 
     def connect_target(self, key: str, manifest: dict) -> None:
+        registration_key = manifest.get("persistent_registration_key")
+        identity = (registration_key, manifest["agent_metadata"])
         if key in self.targets:
-            raise RuntimeError("remote shard target registration changed")
+            if not registration_key or self.target_registration_keys.get(key) != identity:
+                raise RuntimeError("remote shard target registration changed")
+            self.targets[key] = (self.targets[key][0], manifest["generation"])
+            return
         peer = self.agent.add_remote_agent(base64.b64decode(manifest["agent_metadata"]))
         self.targets[key] = (peer, manifest["generation"])
+        if registration_key:
+            self.target_registration_keys[key] = identity
 
     def disconnect_targets(self) -> None:
         """Drop remote registrations only after all submitted writes are DONE.
@@ -185,6 +193,7 @@ class BufferedWriter:
             self._retain_failure()
             raise
         self.targets.clear()
+        self.target_registration_keys.clear()
 
     def acquire(self) -> tuple[int, torch.Tensor]:
         index = self.next_index

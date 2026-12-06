@@ -2464,9 +2464,13 @@ def _compute_server_args(
         loaders = list(kwargs.get("custom_weight_loader") or [])
         if EXPERT_SLICE_LOADER not in loaders:
             loaders.append(EXPERT_SLICE_LOADER)
-        if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
+        colocated = getattr(args, "colocate", False)
+        shard_sync = getattr(args, "use_shard_p2p_weight_sync", False) and (
+            colocated or getattr(args, "fully_async", False)
+        )
+        if (colocated or shard_sync) and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
-        if getattr(args, "colocate", False) and getattr(args, "use_shard_p2p_weight_sync", False):
+        if shard_sync:
             from .weight_loader import COLOCATE_NIXL_LOADER, EXPERT_IPC_LOADER, TP_IPC_LOADER
 
             for loader in (EXPERT_IPC_LOADER, TP_IPC_LOADER, COLOCATE_NIXL_LOADER):

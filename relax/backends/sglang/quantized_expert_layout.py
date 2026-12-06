@@ -19,6 +19,16 @@ _EXPERT_COMPONENT = re.compile(
 _PROJECTION = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
 
 
+def mxfp4_loading_parameter(model: torch.nn.Module, name: str) -> torch.nn.Parameter | None:
+    """Resolve the serialized parameter kept by SGLang during inference."""
+    module_name, _, parameter_name = name.rpartition(".")
+    try:
+        module = model.get_submodule(module_name)
+    except AttributeError:
+        return None
+    return getattr(module, "_mxfp4_pristine_params", {}).get(parameter_name)
+
+
 def _native_layout(model, hf, modules, parameters, expert_layout):
     remap = getattr(model, "remap_weight_name_to_dpsk_hf_format", None)
     name = remap(hf) if remap is not None else hf
