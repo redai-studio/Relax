@@ -13059,6 +13059,21 @@ index 3e5ff2f..ca6a720 100644
          if self.moe_single_grouped_weight or self.moe_single_grouped_bias:
              if not self.moe_grouped_gemm:
                  raise ValueError(
+diff --git a/megatron/bridge/models/model_provider.py b/megatron/bridge/models/model_provider.py
+index 0c31726..4b665a0 100644
+--- a/megatron/bridge/models/model_provider.py
++++ b/megatron/bridge/models/model_provider.py
+@@ -68,5 +68,9 @@
+     """Finalize module quantization against paths in the assembled model."""
+     for name, module in model.named_modules():
+         if hasattr(module, "finish_init"):
+-            quant_config = get_quant_config_or_none(name, module.config.quant_recipe)
++            recipe = module.config.quant_recipe
++            # A pre-wrap hook may already have set an explicit TE compute policy.
++            if recipe is None and getattr(module, "te_quant_params", None) is not None:
++                continue
++            quant_config = get_quant_config_or_none(name, recipe)
+             module.finish_init(quant_config)
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
@@ -13070,21 +13085,22 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block
  from megatron.core.fp8_utils import get_fp8_context
  from megatron.core.inference.contexts import BaseInferenceContext
  from megatron.core.packed_seq_params import PackedSeqParams
-@@ -504,6 +505,13 @@
-         self.tp_group = pg_collection.tp
-         self.pp_group = pg_collection.pp
+@@ -465,6 +466,14 @@
+         return sharded_state_dict
 
-+    def _layer_quantization_context(self, layer_number: int, use_inner_fp8_context: bool):
-+        if self.config.fp4:
-+            return get_fp4_context(self.config, layer_number - 1)
-+        if use_inner_fp8_context:
-+            return get_fp8_context(self.config, layer_number - 1)
-+        return nullcontext()
+
++def _layer_quantization_context(config: Qwen3VLTransformerConfig, layer, use_inner_fp8_context: bool):
++    if config.fp4:
++        return get_fp4_context(config, layer.layer_number - 1)
++    if use_inner_fp8_context:
++        return get_fp8_context(config, layer.layer_number - 1)
++    return nullcontext()
 +
-     def _checkpointed_forward(
-         self,
-         hidden_states: Tensor,
-@@ -575,13 +583,9 @@
++
+ class Qwen3VLTransformerBlock(TransformerBlock):
+     """
+     Transformer Block for Qwen3VL model.
+@@ -575,13 +584,9 @@
                      if ple is not None:
                          previous_ple_state = ple.capture_checkpoint_state()
                          ple.restore_checkpoint_state(ple_states[index])
@@ -13093,14 +13109,14 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block
 -                        if use_inner_fp8_context
 -                        else nullcontext()
 -                    )
-+                    inner_quantization_context = self._layer_quantization_context(layer.layer_number, use_inner_fp8_context)
++                    inner_quantization_context = _layer_quantization_context(self.config, layer, use_inner_fp8_context)
                      try:
 -                        with inner_fp8_context:
 +                        with inner_quantization_context:
                              hidden_states, context = layer(
                                  hidden_states,
                                  attention_mask=attention_mask,
-@@ -613,7 +617,7 @@
+@@ -613,7 +618,7 @@
 
          def native_checkpoint_handler(forward_func):
              """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
@@ -13109,7 +13125,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block
                  return te_checkpoint(
                      forward_func,
                      self.config.distribute_saved_activations,
-@@ -677,7 +681,7 @@
+@@ -677,7 +682,7 @@
                  # Skip recomputation when input grad computation is not needed.
                  # Need to have at least one input tensor with gradient computation
                  # for re-enterant autograd engine.
@@ -13118,7 +13134,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block
                      recompute_skip_num_layers += 1
                  if (
                      layer_idx in checkpoint_mask
-@@ -822,12 +826,8 @@
+@@ -822,12 +827,8 @@
                  )
              else:
                  for l_no, layer in enumerate(self.layers):
@@ -13128,7 +13144,7 @@ diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block
 -                        else nullcontext()
 -                    )
 -                    with self.offload_context, inner_fp8_context:
-+                    inner_quantization_context = self._layer_quantization_context(layer.layer_number, use_inner_fp8_context)
++                    inner_quantization_context = _layer_quantization_context(self.config, layer, use_inner_fp8_context)
 +                    with self.offload_context, inner_quantization_context:
                          hidden_states, context = layer(
                              hidden_states,

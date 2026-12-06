@@ -94,7 +94,9 @@ def test_qwen38_nvfp4_fused_rejects_misscaled_4over6_weights(monkeypatch: pytest
 
 @pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4"])
 def test_qwen38_gdn_tp4_shard_preserves_forward_and_backward(runtime, recipe, precision_context):
+    from megatron.bridge.models.model_provider import _finalize_model_quantization
     from megatron.core.extensions.transformer_engine import TELinear
+    from megatron.core.quantization.quant_config import RecipeConfig
 
     from relax.models.qwen3_8.precision import configure_precision
 
@@ -112,6 +114,7 @@ def test_qwen38_gdn_tp4_shard_preserves_forward_and_backward(runtime, recipe, pr
     )
     original = dict(model.named_parameters())
     plan = configure_precision(model, _args(recipe=recipe))
+    _finalize_model_quantization(model)
     assert plan == {"in_proj": "bf16"}
     assert not model.in_proj.will_execute_quantized(True)
     assert all(parameter is original[name] for name, parameter in model.named_parameters())
@@ -126,12 +129,18 @@ def test_qwen38_gdn_tp4_shard_preserves_forward_and_backward(runtime, recipe, pr
     for got, want in zip(received, expected, strict=True):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
+    # An explicitly supplied native recipe still resolves against the assembled path.
+    runtime.quant_recipe = RecipeConfig(matchers=[], config_dict={})
+    _finalize_model_quantization(model)
+    assert model.in_proj.will_execute_quantized(True)
+
 
 @pytest.mark.parametrize(
     "recipe,enable,bf16_eval",
     [("nvfp4", True, False), ("nvfp4", True, True), ("nvfp4", False, False), ("mxfp8", True, True)],
 )
 def test_qwen38_backbone_qkvo_precision_and_gradients(runtime, recipe, enable, bf16_eval, monkeypatch):
+    from megatron.bridge.models.model_provider import _finalize_model_quantization
     from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TERowParallelLinear
     from megatron.core.fp4_utils import get_fp4_context
     from megatron.core.fp8_utils import get_fp8_context
@@ -162,6 +171,7 @@ def test_qwen38_backbone_qkvo_precision_and_gradients(runtime, recipe, enable, b
     model.mtp.self_attention.linear_proj = TERowParallelLinear(256, 256, input_is_parallel=True, **kwargs)
 
     configure_precision(model, _args(recipe=recipe))
+    _finalize_model_quantization(model)
     assert not gdn.self_attention.out_proj.will_execute_quantized(True)
     assert not model.mtp.self_attention.linear_proj.will_execute_quantized(True)
     quantized = recipe == "nvfp4" and enable
