@@ -167,6 +167,7 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
             sglang_router_ip=server.host,
             sglang_router_port=server.port,
             sglang_server_concurrency=1,
+            agentic_native_replay_dir=None,
             rollout_num_gpus=1,
             rollout_num_gpus_per_engine=1,
             use_distributed_post=False,
