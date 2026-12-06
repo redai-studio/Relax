@@ -72,7 +72,9 @@ ACTOR_ARGS=(
     --sequence-parallel
     --allgather-cp
     --moe-token-dispatcher-type alltoall
-    --micro-batch-size 1
+    --moe-permute-fusion
+    --overlap-grad-reduce
+    --overlap-param-gather
     --data-pad-size-multiplier 32
     --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"
     --log-probs-max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"
@@ -95,6 +97,7 @@ ACTOR_ARGS=(
     --kl-coef 0
     --kl-loss-coef 0
     --entropy-coef 0
+
     --optimizer adam
     --lr 1e-6
     --lr-decay-style constant
@@ -108,12 +111,12 @@ ACTOR_ARGS=(
     --use-precision-aware-optimizer
     --no-pin-cpu-grads
     --no-pin-cpu-params
-    --empty-unused-memory-level 1
 )
 SGL_ARGS=(
     --rollout-num-gpus-per-engine 32
     --sglang-ep-size 32
     --sglang-dp-size 4
+    --sglang-router-policy cache_aware
     --sglang-enable-dp-attention
     --sglang-server-concurrency 64
     --sglang-chunked-prefill-size 16384

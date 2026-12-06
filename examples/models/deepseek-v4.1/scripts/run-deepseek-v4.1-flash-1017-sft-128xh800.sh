@@ -40,7 +40,6 @@ TRAIN_ARGS=(
     --num-gpus-per-node 8
     --num-data-storage-units 16
     --train-env-vars '{"PYTORCH_ALLOC_CONF":"expandable_segments:True"}'
-    --max-staleness 0
     --loss-type sft
     --prompt-data "${PROMPT_DATA}"
     --input-key messages
@@ -73,6 +72,9 @@ TRAIN_ARGS=(
     --recompute-loss-function
     --log-probs-chunk-size 4096
     --moe-token-dispatcher-type alltoall
+    --moe-permute-fusion
+    --overlap-grad-reduce
+    --overlap-param-gather
     --optimizer adam
     --lr 1e-6
     --lr-decay-style "${LR_DECAY_STYLE:-constant}"
@@ -100,7 +102,6 @@ TRAIN_ARGS=(
     --tb-experiment-name "${EXP_NAME}-$(date +%Y%m%d-%H%M%S)"
     --use-tensorboard
     --sft-tq-timeout-minutes 90
-    --moe-permute-fusion
     "$@"
 )
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
