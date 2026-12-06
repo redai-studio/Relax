@@ -226,6 +226,9 @@ def create_test_manager(args=None, servers=None):
 
     manager = object.__new__(_OriginalRM)
     manager.args = args
+    manager._inference_only = False
+    manager._engine_shutdown_confirmed = False
+    manager._unconfirmed_rollback_engines = []
     manager._engine_actor_states = _get_engine_actor_states()
     manager.servers = servers if servers is not None else {}
     manager._scale_out_requests = {}

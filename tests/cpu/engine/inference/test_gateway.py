@@ -93,15 +93,24 @@ async def test_gateway_stream_disconnect_aborts_backend_request() -> None:
     retain = AsyncMock()
     owner.retain_unfinished_request = SimpleNamespace(remote=retain)
 
-    async def abort(request):
-        finished.set()
     gateway = InferenceGateway(Role.ROLLOUT, manager_handle=owner)
-    gateway._executor.abort = AsyncMock(side_effect=abort)
+
+    def transport(request):
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": [{"url": "http://engine"}]})
+        assert str(request.url) == "http://engine/abort_request"
+        assert json.loads(request.content) == {"rid": "engine-rid"}
+        assert owner.inflight == {"disconnected"}
+        finished.set()
+        return httpx.Response(200)
+
+    await _use_upstream(gateway, transport)
 
     class Stream(httpx.AsyncByteStream):
         async def __aiter__(self):
             yield b"data: first\n\n"
-            await asyncio.Event().wait()
+            await finished.wait()
+            yield b"data: [DONE]\n\n"
 
         async def aclose(self):
             await asyncio.sleep(0)
@@ -123,8 +132,7 @@ async def test_gateway_stream_disconnect_aborts_backend_request() -> None:
         await response({"type": "http", "asgi": {"spec_version": "2.0"}}, receive, send)
         await asyncio.wait_for(finished.wait(), timeout=1)
         retain.assert_awaited_once_with("disconnected", "model-a", ("engine-rid",))
-        assert owner.inflight == {"disconnected"}
-        gateway._executor.abort.assert_awaited_once_with(admitted)
+        assert not owner.inflight
         assert upstream.is_closed
     finally:
         await gateway.close()

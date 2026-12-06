@@ -4,6 +4,7 @@
 
 import asyncio
 import inspect
+import time
 from copy import deepcopy
 from typing import Any
 from uuid import uuid4
@@ -62,35 +63,26 @@ class InferenceManager:
         self._cleanup_task: asyncio.Task | None = None
         self._worker_closed = False
         self._active_calls: set[asyncio.Future] = set()
-        self._recipients: set[str] = set()
+        self._sync_replicas: dict[str, set[str]] = {}
 
     async def start(self, args: Any, binding: Any) -> dict[str, Any]:
-        from relax.distributed.ray.inference_pool import RolloutPool
+        from relax.distributed.ray.inference_pool import InferencePool
 
         async with self._transition:
-            if self._closing or self._disposed:
+            if self._closing:
                 raise RuntimeError("Inference manager is closed")
-            if self.pool is None:
-                loop = asyncio.get_running_loop()
-
-                def create_pool() -> None:
-                    # Publish ownership inside the operation, even if the RPC
-                    # caller is cancelled before receiving the startup reply.
-                    self.pool = RolloutPool(args, binding)
-                    self.pool.backend._on_eviction_settled = lambda: loop.call_soon_threadsafe(
-                        self._readiness_changed.set
-                    )
-
-                await _blocking(create_pool)
-                self._recipients = set(self.pool.synced_actor_ids)
-                self.memory_ready = True
-                self.state = LifecycleState.READY
-                self._readiness_changed.set()
+            loop = asyncio.get_running_loop()
+            self.pool = InferencePool(Role.ROLLOUT)
+            await _blocking(self.pool.start_rollout, args, binding)
+            self.pool.backend._on_eviction_settled = lambda: loop.call_soon_threadsafe(self._readiness_changed.set)
+            self.memory_ready = True
+            self.state = LifecycleState.READY
+            self._readiness_changed.set()
             primary = next(iter(self.pool.backend.servers))
             return self.pool.backend.get_router_address(primary)
 
     async def snapshot(self, role: Role | str = Role.ROLLOUT) -> RoleSnapshot:
-        if self.pool is None:
+        if self._closing:
             raise RuntimeError("Rollout pool is not running")
         ready = self.memory_ready and not self.ledger.fences
         models = self.pool.observe(ready=ready, state=self.state)
@@ -121,7 +113,7 @@ class InferenceManager:
     async def admit_request(
         self, role: Role | str, model: str | None = None, route_key: str | None = None
     ) -> tuple[str, str, bool, str]:
-        if self.pool is None:
+        if self._closing:
             raise RuntimeError("Rollout pool is not running")
         model_id = resolve_model_id(self.pool.backend.servers, model, route_key)
         target = None
@@ -142,12 +134,10 @@ class InferenceManager:
         async def wait() -> None:
             while True:
                 self._readiness_changed.clear()
-                if self._closing or self._disposed:
+                if self._closing:
                     raise RuntimeError("Inference manager is closing")
                 if self.state is LifecycleState.DEAD:
                     raise RuntimeError("Inference manager cannot restore engine residency")
-                if self.pool is None:
-                    raise RuntimeError("Rollout pool is not running")
                 if self.memory_ready and not self.ledger.fences:
                     names = self.pool.backend.servers
                     try:
@@ -170,23 +160,24 @@ class InferenceManager:
         await self.ledger.retain_unfinished(permit, model_id, rids)
 
     async def begin_weight_update(self) -> str:
-        if self._closing or self._disposed or self.pool is None:
+        if self._closing:
             raise RuntimeError("Inference manager is not running")
         token = uuid4().hex
         self._updates.add(token)
         await self.ledger.drain(token, timeout=120)
         return token
 
-    async def end_weight_update(self, token: str) -> None:
+    async def end_weight_update(self, token: str, *, uses_dcs: bool = False) -> None:
         self._updates.remove(token)
-        if self.pool is not None:
-            self.pool.mark_synced(self._recipients)
+        if not self._closing and not uses_dcs:
+            for replica in self._sync_replicas.values():
+                self.pool.mark_synced(replica)
         self.ledger.fences.discard(token)
         self.ledger.fences.discard("recovery")
         self._readiness_changed.set()
 
     async def begin_rollout(self, rollout_id: int) -> None:
-        if self.pool is None or self._closing or self._disposed:
+        if self._closing:
             raise RuntimeError("Inference manager is not running")
         self.pool.backend.rollout_id = rollout_id
         for monitor in self.pool.backend._health_monitors:
@@ -211,7 +202,7 @@ class InferenceManager:
             self._readiness_changed.set()
 
     async def _pool_call(self, method: str, *args: Any, **kwargs: Any) -> Any:
-        if self.pool is None or self._disposed:
+        if self._disposed:
             raise RuntimeError("Inference manager is not running")
         backend = self.pool.backend
         if method in {"offload", "onload", "onload_weights", "onload_kv"}:
@@ -255,7 +246,6 @@ class InferenceManager:
                     await self.ledger.drain("fully_async", timeout=120)
                 else:
                     await _blocking(backend.set_weight_updating, False)
-                    self.pool.mark_synced(self._recipients)
                     self.ledger.fences.discard("fully_async")
                     self.ledger.fences.discard("recovery")
                 return True
@@ -267,6 +257,7 @@ class InferenceManager:
             # every node in those exact replica generations before publishing
             # success; a later replacement must not inherit this confirmation.
             recipients = {engine._actor_id.hex() for engine in result[0] if engine is not None}
+            replicas = {}
             with backend._engine_lifecycle_lock:
                 for server in backend.servers.values():
                     for group in server.engine_groups:
@@ -274,16 +265,19 @@ class InferenceManager:
                         for first in range(0, len(slots), group.nodes_per_engine):
                             head = slots[first]
                             if head is not None and head._actor_id.hex() in recipients:
-                                recipients.update(
+                                replicas[head._actor_id.hex()] = {
                                     engine._actor_id.hex()
                                     for engine in slots[first : first + group.nodes_per_engine]
                                     if engine is not None
-                                )
-            self._recipients = recipients
-            if method == "recover_rollout_engines" and self._recipients <= self.pool.synced_actor_ids:
+                                }
+            self._sync_replicas = replicas
+            if method == "recover_rollout_engines" and all(
+                replica <= self.pool.synced_actor_ids for replica in replicas.values()
+            ):
                 self.ledger.fences.discard("recovery")
         if method == "register_recovered_engines":
-            self.pool.mark_synced(set(args[0] if args else kwargs["synced_actor_ids"]))
+            for head in args[0] if args else kwargs["synced_actor_ids"]:
+                self.pool.mark_synced(self._sync_replicas.get(head, {head}))
         return result
 
     async def dispose(self, worker: Any = None) -> None:
@@ -317,7 +311,10 @@ class InferenceManager:
             except Exception:
                 logger.exception("Could not abort residual requests during shutdown")
             if worker is not None and not self._worker_closed:
-                await asyncio.wait_for(worker.close.remote(), timeout=30)
+                try:
+                    await asyncio.wait_for(worker.close.remote(), timeout=30)
+                except ray.exceptions.ActorDiedError:
+                    pass
                 self._worker_closed = True
             await self.ledger.wait_for_active_requests(timeout=10)
             if self.pool is not None:
@@ -394,12 +391,14 @@ def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: An
             ray.get(handle.offload.remote())
         return handle, count
     except BaseException:
-        try:
-            ray.get(manager.dispose.remote(worker), timeout=60)
-        except Exception:
-            logger.exception("Managed rollout startup rollback could not be confirmed")
-        finally:
-            if worker is not None:
-                ray.kill(worker)
-            ray.kill(manager)
+        while True:
+            try:
+                ray.get(manager.dispose.remote(worker))
+                break
+            except ray.exceptions.ActorDiedError:
+                raise
+            except Exception:
+                logger.exception("Retrying unconfirmed rollout startup cleanup")
+                time.sleep(2)
+        ray.kill(manager)
         raise

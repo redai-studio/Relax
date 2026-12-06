@@ -85,11 +85,11 @@ def test_handle_survives_serialization_and_routes_by_owner():
             return args, kwargs
 
     manager_handle = SimpleNamespace(pool_call=Remote(), dispose=Remote())
-    worker = SimpleNamespace(generate=Remote(), set_train_parallel_config=Remote())
+    worker = SimpleNamespace(generate=Remote())
     handle = ray.cloudpickle.loads(ray.cloudpickle.dumps(ManagedRolloutHandle(manager_handle, worker)))
     assert handle.generate.remote(3) == ((3,), {})
     assert handle.offload.remote() == (("offload",), {})
-    assert handle.set_train_parallel_config.remote({"tp": 2}) == (({"tp": 2},), {})
+    assert handle.set_train_parallel_config.remote({"tp": 2}) == (("set_train_parallel_config", {"tp": 2}), {})
 
 
 @pytest.mark.asyncio
@@ -106,6 +106,13 @@ async def test_internal_generation_waits_for_weight_update_then_resumes():
             for name in ("admit_request", "complete_request", "wait_ready")
         }
     )
+    waiting = asyncio.Event()
+
+    async def wait_ready(*args):
+        waiting.set()
+        await owner.wait_ready(*args)
+
+    remote.wait_ready.remote = wait_ready
     sent = []
 
     def upstream(request):
@@ -117,7 +124,7 @@ async def test_internal_generation_waits_for_weight_update_then_resumes():
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
         executor = InferenceRequestExecutor(Role.ROLLOUT, remote, client)
         generation = asyncio.create_task(executor.generate_json({"text": "hello"}, {"x-test": "worker"}))
-        await asyncio.sleep(0.01)
+        await asyncio.wait_for(waiting.wait(), timeout=2)
         assert not generation.done()
         assert not sent
         await owner.end_weight_update(token)

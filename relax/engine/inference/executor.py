@@ -3,14 +3,12 @@
 """Execute admitted inference requests and release their permits."""
 
 import asyncio
-import inspect
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
-import ray
 
 from relax.engine.inference.routing import RoutingError
 from relax.engine.inference.types import Role, RoleSnapshot
@@ -104,10 +102,7 @@ class InferenceRequestExecutor:
         self.client = client
 
     async def manager_call(self, method: str, *args: Any) -> Any:
-        value = getattr(self.manager_handle, method).remote(*args)
-        if inspect.isawaitable(value):
-            return await value
-        return await asyncio.to_thread(ray.get, value)
+        return await getattr(self.manager_handle, method).remote(*args)
 
     async def snapshot(self) -> RoleSnapshot:
         return await self.manager_call("snapshot", self.role)
@@ -238,17 +233,21 @@ class InferenceRequestExecutor:
                 raise asyncio.CancelledError
 
     async def release(self, request: AdmittedRequest) -> None:
-        """Return completed permits and retain requests with uncertain outcomes."""
+        """Return completed permits and retain requests with uncertain
+        outcomes."""
         if request.released:
             return
         request.released = True
         try:
             if request.dispatched and not request.finished:
                 # The abort endpoint acknowledges submission, not scheduler exit.
-                await self.manager_call(
-                    "retain_unfinished_request", request.permit, request.model_id, request.engine_rids or (request.rid,)
-                )
                 await self.abort(request)
+                await self.manager_call(
+                    "retain_unfinished_request",
+                    request.permit,
+                    request.model_id,
+                    request.engine_rids or (request.rid,),
+                )
             else:
                 await self.manager_call("complete_request", request.permit)
         except Exception as exc:

@@ -46,7 +46,6 @@ from relax.utils.http_utils import (
     router_worker_base_urls,
 )
 from relax.utils.logging_utils import get_logger
-from relax.utils.metrics.metric_checker import MetricChecker
 from relax.utils.metrics.metric_utils import compute_pass_rate, compute_rollout_step, dict_add_prefix
 from relax.utils.metrics.rollout_metrics import (
     compute_metrics_from_samples,
@@ -933,6 +932,11 @@ class RolloutManager(ReloadableMixin):
     def __init__(self, args, pg, data_source=None, *, inference_only: bool = False):
         self._inference_only = inference_only
         self._engine_shutdown_confirmed = False
+        self._unconfirmed_rollback_engines = []
+        self.servers: dict[str, RolloutServer] = {}
+        self._health_monitors = []
+        self._eviction_monitor_stop = threading.Event()
+        self._eviction_monitor_thread = None
         self.pg = pg
         self.args = args
         self._engine_actor_states = _get_engine_actor_states()
@@ -968,16 +972,16 @@ class RolloutManager(ReloadableMixin):
 
             init_agentic_resident_pipeline(self.args, self.data_source, self.data_system_client)
 
-        if self.args.debug_train_only:
-            self.servers: dict[str, RolloutServer] = {}
-        else:
+        if not self.args.debug_train_only:
             init_http_client(args)
-            self.servers = start_rollout_servers(args, pg)
+            if inference_only:
+                start_rollout_servers(args, pg, servers=self.servers)
+            else:
+                self.servers = start_rollout_servers(args, pg)
         self.rollout_engine_lock = Lock.options(
             **with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})
         ).remote()
         self.rollout_id = -1
-        self._metric_checker = MetricChecker.maybe_create(args)
         self._tokenizer = None  # Lazy-initialized tokenizer for debug data saving
         self._engine_lifecycle_lock = threading.RLock()
         existing_groups = [group for srv in self.servers.values() for group in srv.engine_groups]
@@ -986,7 +990,6 @@ class RolloutManager(ReloadableMixin):
             default=0,
         )
 
-        self._health_monitors = []
         if not self.args.debug_train_only and self.args.use_fault_tolerance:
             for srv in self.servers.values():
                 for group in srv.engine_groups:
@@ -1029,8 +1032,6 @@ class RolloutManager(ReloadableMixin):
         self._max_terminal_requests = 100
 
         # Eviction monitoring: periodically check if any engine received SIGTERM
-        self._eviction_monitor_stop = threading.Event()
-        self._eviction_monitor_thread = None
         self._eviction_check_interval = getattr(args, "eviction_check_interval", 10.0)
         if not self.args.debug_train_only:
             self._start_eviction_monitor()
@@ -1064,12 +1065,12 @@ class RolloutManager(ReloadableMixin):
             self._stop_eviction_monitor(timeout=max(0.0, deadline - time.monotonic()))
             for monitor in self._health_monitors:
                 monitor.stop(timeout=max(0.0, deadline - time.monotonic()))
-            if getattr(self, "_inference_only", False) and (
+            if self._inference_only and (
                 self._eviction_monitor_thread is not None
                 or any(monitor._thread is not None for monitor in self._health_monitors)
             ):
                 raise RuntimeError("Engine topology monitors are still stopping")
-            if not getattr(self, "_engine_shutdown_confirmed", False):
+            if not self._engine_shutdown_confirmed:
                 self._shutdown_all_engines()
                 self._engine_shutdown_confirmed = True
         finally:
@@ -1081,9 +1082,9 @@ class RolloutManager(ReloadableMixin):
                 self.data_system_client = None
                 # Routers are child processes of this Ray actor, so its process
                 # owns the registry; the Controller driver's registry is separate.
-                if not getattr(self, "_inference_only", False) or self._engine_shutdown_confirmed:
+                if not self._inference_only or self._engine_shutdown_confirmed:
                     stop_launched_routers()
-        if getattr(self, "_inference_only", False) and _LAUNCHED_ROUTER_PROCESSES:
+        if self._inference_only and _LAUNCHED_ROUTER_PROCESSES:
             raise RuntimeError("Router process exit is unconfirmed")
 
     def _shutdown_all_engines(self, timeout: float = 15.0):
@@ -1100,7 +1101,7 @@ class RolloutManager(ReloadableMixin):
                     if engine is not None:
                         all_engines.append(engine)
 
-        all_engines.extend(getattr(self, "_unconfirmed_rollback_engines", []))
+        all_engines.extend(self._unconfirmed_rollback_engines)
         if not all_engines:
             return
 
@@ -1231,7 +1232,8 @@ class RolloutManager(ReloadableMixin):
         """
         from relax.engine.sft.predict.loop import run_predict_loop
 
-        await self.onload_kv()
+        if self.args.offload_rollout:
+            await self.onload_kv()
         await run_predict_loop(self, self.args, train_step)
 
     async def generate_predict(
@@ -2504,9 +2506,7 @@ class RolloutManager(ReloadableMixin):
 
         # Step 7: Register health monitor
         if self.args.use_fault_tolerance:
-            monitor = RolloutHealthMonitor(
-                engine_group, self.args, require_confirmed_shutdown=self._inference_only
-            )
+            monitor = RolloutHealthMonitor(engine_group, self.args, require_confirmed_shutdown=self._inference_only)
             monitor.start()
             self._health_monitors.append(monitor)
 
@@ -3328,9 +3328,7 @@ class RolloutManager(ReloadableMixin):
         else:
             engines = engines_or_group
 
-        retained = getattr(self, "_unconfirmed_rollback_engines", None)
-        if retained is None:
-            retained = self._unconfirmed_rollback_engines = []
+        retained = self._unconfirmed_rollback_engines
         # Register the entire batch before any await, including cancellation.
         engines = [engine for engine in engines if engine is not None]
         for engine in engines:
@@ -4944,23 +4942,27 @@ def _rollback_rollout_startup(groups: list[EngineGroup], routers_before: tuple) 
         _LAUNCHED_ROUTER_PROCESSES = previous + _LAUNCHED_ROUTER_PROCESSES
 
 
-def start_rollout_servers(args, pg) -> dict[str, RolloutServer]:
+def start_rollout_servers(args, pg, *, servers: dict[str, RolloutServer] | None = None) -> dict[str, RolloutServer]:
     """Start the deployment atomically, retaining ownership on failure."""
+    caller_owns_servers = servers is not None
     groups: list[EngineGroup] = []
     routers_before = tuple(_LAUNCHED_ROUTER_PROCESSES)
     try:
-        servers = _start_rollout_servers_impl(args, pg, groups)
+        servers = _start_rollout_servers_impl(args, pg, groups, servers)
         if getattr(args, "use_agentic_rollout", False):
             from relax.agentic.rollout import bind_agentic_router
 
             bind_agentic_router(args.sglang_router_ip, args.sglang_router_port)
         return servers
     except Exception:
-        _rollback_rollout_startup(groups, routers_before)
+        # A managed caller already owns the partial topology and disposes it
+        # before stopping its routers. Standalone callers roll back here.
+        if not caller_owns_servers:
+            _rollback_rollout_startup(groups, routers_before)
         raise
 
 
-def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> dict[str, RolloutServer]:
+def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup], servers=None) -> dict[str, RolloutServer]:
     """Start rollout servers: one per model, each with its own router.
 
     Each model defined in the sglang config gets its own router and set
@@ -4975,7 +4977,8 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
     """
     config = _resolve_sglang_config(args)
 
-    servers: dict[str, RolloutServer] = {}
+    if servers is None:
+        servers = {}
     gpu_offset = 0
     engine_offset = 0
 
@@ -5024,6 +5027,8 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             args.sglang_router_port = router_port
 
         engine_groups: list[EngineGroup] = []
+        server = RolloutServer(engine_groups, router_ip, router_port, model_cfg.name)
+        servers[model_cfg.name] = server
         all_init_handles: list = []
         port_cursors: dict[int, int] = {}
 
@@ -5048,9 +5053,9 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
                 require_router_registration=defer_router,
             )
             started_groups.append(group)
+            engine_groups.append(group)
             handles, port_cursors = group.start_engines(port_cursors)
             all_init_handles.extend(handles)
-            engine_groups.append(group)
 
             engine_offset += num_engines
             gpu_offset += group_cfg.num_gpus
@@ -5068,12 +5073,8 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             if model_idx == 0:
                 args.sglang_router_ip, args.sglang_router_port = router_ip, router_port
 
-        servers[model_cfg.name] = RolloutServer(
-            engine_groups=engine_groups,
-            router_ip=router_ip,
-            router_port=router_port,
-            model_name=model_cfg.name,
-        )
+        server.router_ip = router_ip
+        server.router_port = router_port
 
     return servers
 

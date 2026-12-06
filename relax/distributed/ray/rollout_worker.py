@@ -41,15 +41,9 @@ class RolloutWorker:
             raise RuntimeError("Rollout worker is closed")
         task = asyncio.create_task(getattr(self.workload, method)(*args, **kwargs))
         self._active.add(task)
-        try:
-            # A caller cancellation must not hide a still-running generation
-            # thread from close(), which owns the TransferQueue attachment.
-            return await asyncio.shield(task)
-        finally:
-            if task.done():
-                self._active.discard(task)
-            else:
-                task.add_done_callback(self._active.discard)
+        task.add_done_callback(self._active.discard)
+        # close() must still see the work if its caller is cancelled.
+        return await asyncio.shield(task)
 
     async def generate(self, rollout_id: int) -> None:
         await self.manager.begin_rollout.remote(rollout_id)
@@ -70,9 +64,6 @@ class RolloutWorker:
 
     def get_dynamic_global_batch_size(self) -> int:
         return self.workload.get_dynamic_global_batch_size()
-
-    def set_train_parallel_config(self, config: dict) -> None:
-        self.workload.set_train_parallel_config(config)
 
     def reload_function_by_name(self, module_name: str) -> dict:
         return self.workload.reload_function_by_name(module_name)

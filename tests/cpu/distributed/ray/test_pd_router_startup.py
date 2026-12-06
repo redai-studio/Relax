@@ -5,7 +5,15 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from conftest import HAS_DEPS, AwaitableValue, make_engine_group, make_mock_args, make_mock_engine, mock_ray_get
+from conftest import (
+    HAS_DEPS,
+    AwaitableValue,
+    create_test_manager,
+    make_engine_group,
+    make_mock_args,
+    make_mock_engine,
+    mock_ray_get,
+)
 
 
 pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
@@ -222,7 +230,7 @@ def test_startup_publishes_ready_router_or_rolls_back_owned_resources(monkeypatc
     shutdown = Mock()
     monkeypatch.setattr(group, "shutdown_engines", shutdown)
 
-    def start(args, pg, groups):
+    def start(args, pg, groups, servers):
         groups.append(group)
         rollout_module._LAUNCHED_ROUTER_PROCESSES.append(created)
         if fail_at == "engines":
@@ -352,8 +360,7 @@ def test_router_cleanup_retains_failed_process_for_retry(rollout_module):
 
 @pytest.mark.parametrize("failure", [None, "engine", "detach"])
 def test_rollout_owner_releases_tq_and_router_on_disposal(monkeypatch, rollout_module, failure):
-    cls = rollout_module.RolloutManager.__ray_metadata__.modified_class
-    manager = object.__new__(cls)
+    manager = create_test_manager()
     manager._stop_eviction_monitor = Mock()
     manager._health_monitors = [Mock()]
     manager.data_system_client = Mock()
@@ -377,8 +384,7 @@ def test_rollout_owner_releases_tq_and_router_on_disposal(monkeypatch, rollout_m
 
 
 def test_engine_shutdown_uses_one_deadline_for_all_pd_workers(monkeypatch, rollout_module):
-    cls = rollout_module.RolloutManager.__ray_metadata__.modified_class
-    manager = object.__new__(cls)
+    manager = create_test_manager()
     engines = [make_mock_engine() for _ in range(4)]
     manager.servers = {"default": SimpleNamespace(engine_groups=[SimpleNamespace(all_engines=engines)])}
     timeouts = []
@@ -531,8 +537,7 @@ def test_pd_recovery_rolls_back_failed_replacements_and_retries(monkeypatch, rol
 
 
 def test_owner_signals_all_monitors_before_bounded_join(monkeypatch, rollout_module):
-    cls = rollout_module.RolloutManager.__ray_metadata__.modified_class
-    manager = object.__new__(cls)
+    manager = create_test_manager()
     events = []
 
     def stop(name, timeout):

@@ -183,14 +183,44 @@ class InferenceGateway:
         return self._client.build_request(request.method, upstream_url, content=body, headers=headers)
 
     def _stream_response(self, response: httpx.Response, admitted: AdmittedRequest) -> StreamingResponse:
+        chunks = response.aiter_raw()
+        pending = None
+        terminal = False
+        tail = b"\n"
+
+        async def read_chunk():
+            nonlocal pending, terminal, tail
+            if pending is None:
+                pending = asyncio.create_task(anext(chunks, None))
+            chunk = await asyncio.shield(pending)
+            pending = None
+            if chunk:
+                data = tail + chunk
+                terminal |= b"\ndata: [DONE]\n" in data.replace(b"\r\n", b"\n")
+                tail = data[-20:]
+            return chunk
+
         async def finish() -> None:
             try:
-                await response.aclose()
-            finally:
                 await self._executor.release(admitted)
+                if admitted.dispatched and not admitted.finished and response.status_code < 500:
+                    # An abort ACK only confirms delivery. Keep reading the original
+                    # request until SGLang reports its terminal SSE event.
+                    try:
+                        while not terminal and await read_chunk() is not None:
+                            pass
+                    except httpx.RequestError:
+                        pass
+                    if terminal:
+                        await self._executor.manager_call("complete_request", admitted.permit)
+            finally:
+                if pending is not None:
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+                await response.aclose()
 
         async def body():
-            async for chunk in response.aiter_raw():
+            while (chunk := await read_chunk()) is not None:
                 yield chunk
             admitted.finished = response.status_code < 500
 
@@ -206,6 +236,10 @@ class InferenceGateway:
     async def close(self) -> None:
         try:
             if self._request_cleanups:
-                await asyncio.gather(*self._request_cleanups)
+                pending = tuple(self._request_cleanups)
+                _, stalled = await asyncio.wait(pending, timeout=10)
+                for task in stalled:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
         finally:
             await self._client.aclose()

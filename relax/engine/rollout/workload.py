@@ -36,8 +36,6 @@ class RolloutWorkload(ReloadableMixin):
         self.generate_rollout = load_function(args.rollout_function_path)
         self.eval_generate_rollout = load_function(args.eval_function_path)
 
-        self.rollout_id = -1
-        self.train_parallel_config: dict | None = None
         self._dynamic_global_batch_size = None
         self._tokenizer = None  # Lazy-initialized tokenizer for debug data saving
 
@@ -72,7 +70,6 @@ class RolloutWorkload(ReloadableMixin):
         return self._dynamic_global_batch_size
 
     async def generate(self, rollout_id) -> None:
-        self.rollout_id = rollout_id
         output = await asyncio.to_thread(
             call_rollout_fn,
             self.generate_rollout,
@@ -120,6 +117,3 @@ class RolloutWorkload(ReloadableMixin):
             except Exception as e:
                 logger.warning(f"Failed to load tokenizer: {e}")
         return self._tokenizer
-
-    def set_train_parallel_config(self, config: dict) -> None:
-        self.train_parallel_config = config

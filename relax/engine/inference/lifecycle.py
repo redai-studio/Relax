@@ -87,7 +87,10 @@ def managed_weight_update(fn: Callable[..., Any]) -> Callable[..., Any]:
 
         token = rank_zero(lambda: ray.get(manager.begin_weight_update.remote()))
         result = fn(self, *args, **kwargs)
-        rank_zero(lambda: ray.get(manager.end_weight_update.remote(token)))
+        if getattr(self, "_use_dcs_hybrid_weight_sync", False):
+            rank_zero(lambda: ray.get(manager.end_weight_update.remote(token, uses_dcs=True)))
+        else:
+            rank_zero(lambda: ray.get(manager.end_weight_update.remote(token)))
         return result
 
     return wrapped

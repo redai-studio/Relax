@@ -17,11 +17,11 @@ Fixes under test:
 - ``_kill_engine`` pops the counter so a rebuilt engine reusing the slot
   starts clean.
 
-Tests build a bare shell via ``object.__new__`` + stubbed attributes so no
-Ray runtime / GPU is needed.
+Tests stub the Ray engine calls and run without GPUs.
 """
 
 import threading
+from types import SimpleNamespace
 from unittest import mock
 
 import requests
@@ -32,14 +32,13 @@ from relax.utils.health_monitor import RolloutHealthMonitor
 
 
 def _monitor(max_failures=2):
-    """Build a bare RolloutHealthMonitor shell with the attributes the health
-    check / kill paths touch."""
-    m = object.__new__(RolloutHealthMonitor)
-    m._intentionally_removed = set()
-    m._consecutive_failures = {}
-    m._max_consecutive_failures = max_failures
-    m._check_timeout = 30
-    return m
+    args = SimpleNamespace(
+        rollout_health_check_interval=1,
+        rollout_health_check_timeout=30,
+        rollout_health_check_first_wait=0,
+        rollout_health_check_max_consecutive_failures=max_failures,
+    )
+    return RolloutHealthMonitor(_Group([]), args)
 
 
 class _Engine:

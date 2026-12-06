@@ -15,7 +15,7 @@ from typing import Any
 import ray
 
 from relax.engine.inference.placement import ProbedPlacementGroup
-from relax.engine.inference.types import LifecycleState, ModelSnapshot, ReplicaSnapshot
+from relax.engine.inference.types import LifecycleState, ModelSnapshot, ReplicaSnapshot, Role
 from relax.utils.http_utils import _wrap_ipv6
 
 
@@ -58,27 +58,18 @@ def validate_rollout_placement(args: Any, binding: ProbedPlacementGroup) -> None
             offset = end
 
 
-class RolloutPool:
-    def __init__(self, args: Any, binding: Any) -> None:
-        from relax.distributed.ray.rollout import RolloutManager, stop_launched_routers
+class InferencePool:
+    def __init__(self, role: Role) -> None:
+        self.role = role
+        self.backend: Any = None
+
+    def start_rollout(self, args: Any, binding: Any) -> None:
+        from relax.distributed.ray.rollout import RolloutManager
 
         validate_rollout_placement(args, binding)
         implementation = RolloutManager.__ray_metadata__.modified_class
         self.backend = implementation.__new__(implementation)
-        try:
-            implementation.__init__(self.backend, args, binding, inference_only=True)
-        except BaseException:
-            try:
-                if hasattr(self.backend, "_eviction_monitor_stop"):
-                    self.backend.dispose()
-                elif hasattr(self.backend, "servers"):
-                    self.backend._shutdown_all_engines()
-            finally:
-                try:
-                    stop_launched_routers()
-                finally:
-                    self._dispose_locks()
-            raise
+        implementation.__init__(self.backend, args, binding, inference_only=True)
         self.synced_actor_ids = {
             engine._actor_id.hex()
             for server in self.backend.servers.values()
@@ -251,6 +242,8 @@ class RolloutPool:
             lock.release()
 
     def dispose(self) -> None:
+        if self.backend is None:
+            return
         self.backend.dispose()
         self._dispose_locks()
 

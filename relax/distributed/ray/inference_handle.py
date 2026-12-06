@@ -19,7 +19,6 @@ WORKLOAD_METHODS = frozenset(
         "reload_module",
         "get_loaded_modules",
         "get_loaded_functions_info",
-        "set_train_parallel_config",
     }
 )
 
