@@ -9,6 +9,7 @@ or TransferQueue client owns the engines. This adapter is removed when the
 remaining roles no longer need the legacy implementation.
 """
 
+from collections.abc import Callable
 from typing import Any
 
 import ray
@@ -98,6 +99,16 @@ class RolloutPool:
             and (group.is_scaled_out or engine._actor_id.hex() in self.synced_actor_ids)
         )
 
+    @staticmethod
+    def _required_worker_types(server: Any) -> set[str]:
+        if any(group.worker_type in ("prefill", "decode") and group.all_engines for group in server.engine_groups):
+            return {"prefill", "decode"}
+        return {"regular"}
+
+    @staticmethod
+    def _replica_ready(head: int, width: int, slot_count: int, confirmed: Callable[[int], bool]) -> bool:
+        return head + width <= slot_count and all(confirmed(i) for i in range(head, head + width))
+
     def route_target(self, name: str) -> str | None:
         from relax.distributed.ray.rollout import EngineGroupLifecycle, _read_engine_metadata
 
@@ -114,29 +125,25 @@ class RolloutPool:
             ):
                 return None
 
-            required = (
-                {"prefill", "decode"}
-                if any(
-                    group.worker_type in ("prefill", "decode") and group.all_engines for group in server.engine_groups
-                )
-                else {"regular"}
-            )
+            required = self._required_worker_types(server)
             for group in server.engine_groups:
                 if group.worker_type not in required or group.lifecycle_status is not EngineGroupLifecycle.ACTIVE:
                     continue
                 slots = group.all_engines
-                for first in range(0, len(slots) - group.nodes_per_engine + 1, group.nodes_per_engine):
-                    for slot in range(first, first + group.nodes_per_engine):
-                        engine = slots[slot]
-                        record = group.engine_init_records.get(slot)
-                        metadata, _, issue = _read_engine_metadata(
-                            group, slot, engine, record, self.backend._engine_actor_states
-                        )
-                        if not self._confirmed(group, engine, record, metadata, issue):
-                            break
-                    else:
-                        required.remove(group.worker_type)
-                        break
+
+                def confirmed(slot: int) -> bool:
+                    engine = slots[slot]
+                    record = group.engine_init_records.get(slot)
+                    metadata, _, issue = _read_engine_metadata(
+                        group, slot, engine, record, self.backend._engine_actor_states
+                    )
+                    return self._confirmed(group, engine, record, metadata, issue)
+
+                width = group.nodes_per_engine
+                if any(
+                    self._replica_ready(head, width, len(slots), confirmed) for head in range(0, len(slots), width)
+                ):
+                    required.remove(group.worker_type)
                 if not required:
                     return f"http://{_wrap_ipv6(server.router_ip)}:{server.router_port}"
             return None
@@ -197,9 +204,8 @@ class RolloutPool:
                             and not group.is_scaled_out
                             and engine._actor_id.hex() not in self.synced_actor_ids
                         )
-                        head = slot - slot % group.nodes_per_engine
-                        end = head + group.nodes_per_engine
-                        eligible = end <= len(slots) and all(confirmed(index) for index in range(head, end))
+                        if slot % group.nodes_per_engine == 0:
+                            eligible = self._replica_ready(slot, group.nodes_per_engine, len(slots), confirmed)
                         if issue or pending or unsynced:
                             issues.append(
                                 (identity, issue or ("weights_pending" if unsynced else "router_registration_pending"))
@@ -223,8 +229,7 @@ class RolloutPool:
                                 replicas.append(replica)
                         if slot % group.nodes_per_engine == 0 and eligible and replica_state is LifecycleState.READY:
                             available_types.add(group.worker_type)
-                pd = bool(workers)
-                serves = ready and ({"prefill", "decode"} <= available_types if pd else "regular" in available_types)
+                serves = ready and self._required_worker_types(server) <= available_types
                 router = (
                     f"http://{_wrap_ipv6(server.router_ip)}:{server.router_port}"
                     if server.router_ip and server.router_port
