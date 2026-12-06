@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -143,6 +144,59 @@ def test_planned_tied_head_binds_under_its_negotiated_name():
         parameters["lm_head.weight"].copy_(expected)
     assert torch.equal(model.first.weight, expected)
     assert torch.equal(model.lm_head.weight, expected)
+
+
+def test_remote_uint8_seed_preserves_reference_and_poisons_every_byte(monkeypatch):
+    from relax.backends.sglang import shard_p2p_weight_loader as loader
+
+    raw = bytes((0, 127, 128, 255))
+    model = torch.nn.Module()
+    model.packed = torch.nn.Parameter(torch.tensor(list(raw), dtype=torch.uint8).view(2, 2), requires_grad=False)
+    model._relax_nixl_agent = object()
+    geometry = dict(
+        tp_size=1,
+        source_world_size=1,
+        expert_enabled=False,
+        ordinary_targets={"packed": dict(shape=[2, 2], dtype="torch.uint8")},
+    )
+    writes = [
+        dict(
+            target="0",
+            id="w",
+            param="packed",
+            source="s",
+            source_rank=0,
+            rows=2,
+            row_bytes=2,
+            dst_offset=0,
+            dst_stride=2,
+            src_offset=0,
+            src_stride=2,
+        ),
+    ]
+    command = dict(
+        op="seed",
+        session="s",
+        version=1,
+        engine=0,
+        tp_rank=0,
+        nonce="seed",
+        audit_native=True,
+        persistent_targets=True,
+        geometry=geometry,
+        writes=writes,
+        sources=[dict(rank=0, endpoint=_endpoint(0, remote=True))],
+        plan_hash=fingerprint(dict(geometry=geometry, writes=writes)),
+    )
+    monkeypatch.setattr(loader, "worker_identity", lambda *_: _endpoint(1))
+    monkeypatch.setattr(loader, "_prefetch_persistent_targets", lambda *_: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    model._relax_expert_delivery = loader._prepare_delivery(model, command)
+    command["delivery_hash"] = model._relax_expert_delivery["plan_hash"]
+    apply_command(model, command, 0)
+
+    assert model._relax_expert_ipc["native_reference"] == {"packed": hashlib.sha256(raw).hexdigest()}
+    assert model.packed.flatten().tolist() == [value ^ 0xFF for value in raw]
 
 
 def test_compact_seed_publishes_version_after_apply(transfer, delivery):
