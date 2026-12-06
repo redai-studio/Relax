@@ -199,9 +199,9 @@ def v41_lora_checkpoint(tmp_path, request):
         (base / name).parent.mkdir(exist_ok=True)
         (base / name).write_text(f"# {name}\n")
 
-    # Bridge rounds the attention product to BF16 before scaling. FP32 accumulation would give 4.34375.
+    # 1 + 3 * (65/64) * (35/32) = 8873/2048, which rounds once to BF16 as 4.34375.
     merged_values = {
-        "attn.wq_a": 4.3125,
+        "attn.wq_a": 4.34375,
         "ffn.shared_experts.w1": 19,
         "ffn.shared_experts.w2": 64,
         "ffn.shared_experts.w3": 31,

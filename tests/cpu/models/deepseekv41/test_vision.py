@@ -9,7 +9,17 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from relax.models.deepseekv41.thd.images import pack_image_inputs
 from relax.models.deepseekv41.vision import FrozenVisionInput, VisionAttention, VisionConfig, VisionInput
+
+
+def test_bshd_accepts_text_only_batches_and_rejects_image_inputs() -> None:
+    # With a multimodal dataset, text-only samples still carry a slot for image inputs.
+    assert pack_image_inputs([None, {}], [3, 6], qkv_format="bshd", is_pipeline_first_stage=False) == {}
+
+    image = {"image_grid_hws": torch.tensor([[1, 1]]), "image_spans": torch.tensor([[1, 4]])}
+    with pytest.raises(ValueError, match="requires --qkv-format thd"):
+        pack_image_inputs([None, image], [3, 6], qkv_format="bshd", is_pipeline_first_stage=False)
 
 
 @torch.no_grad()

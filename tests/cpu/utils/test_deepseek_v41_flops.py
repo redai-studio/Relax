@@ -128,8 +128,11 @@ def test_v41_image_batch_logs_frozen_vision_flops_and_mfu(monkeypatch, vision_co
     # Separate VisionInput forwards use 20² and 10² attention pairs. Padding the
     # aligner to 3x3 blocks gives 4 and 2 rows respectively, excluding delimiters.
     vision_forward = 75_392 + 31_296
-    train = flops(vision_config.text_config, timer.seq_lens) + vision_forward
-    forward = flops(vision_config.text_config, timer.seq_lens, forward_only=True) + vision_forward
+    # Lengths 11 and 9 give 20 tokens and 21 + 17 sliding-window attention pairs.
+    text_trainable = 20 * (2 * 268 + 64) + 38 * 16  # projections, mHC mixing, attention
+    text_router = 20 * 2 * 4 * 3  # frozen router computes forward and dX
+    train = 3 * text_trainable + 2 * text_router + vision_forward
+    forward = text_trainable + text_router + vision_forward
     for rate_key, mfu_key, expected in (
         ("actor_train_tflops", "actor_train", train / 2 / 2),
         ("log_probs_tflops", "actor_infer", forward / 2),

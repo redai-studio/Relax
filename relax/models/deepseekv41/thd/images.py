@@ -14,12 +14,12 @@ def pack_image_inputs(
 ) -> dict:
     """Rebase the processor's sample-local image spans onto the contiguous
     packed stream."""
-    if qkv_format != "thd":
-        raise ValueError("DeepSeek V4.1 packed image training requires --qkv-format thd")
     grids, spans, pixels = [], [], []
     offset = 0
     for sample, length in zip(samples, lengths, strict=True):
         if sample:
+            if qkv_format != "thd":
+                raise ValueError("DeepSeek V4.1 packed image training requires --qkv-format thd")
             grid = sample["image_grid_hws"]
             positions = sample["image_spans"]
             if grid.device.type != "cpu" or positions.device.type != "cpu":

@@ -173,9 +173,7 @@ fi
 RUNTIME_ENV_JSON=$(python3 - "${RUN_DIR}/tensorboard" <<'PY'
 import json
 import os
-import shutil
 import sys
-from pathlib import Path
 
 runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}")
 env = runtime.setdefault("env_vars", {})
@@ -196,12 +194,6 @@ propagate = [
 names = dict.fromkeys(key.strip() for key in propagate if key.strip())
 if names:
     env["RELAX_PROPAGATE_ENV_VARS"] = ",".join(names)
-# Load the CUDA 13 compatibility library before the host driver on H800 Ray workers.
-nvcc = shutil.which("nvcc")
-cuda = os.environ.get("CUDA_HOME") or (str(Path(nvcc).parent.parent) if nvcc else None)
-if cuda and (Path(cuda) / "compat/libcuda.so.1").is_file():
-    paths = [str(Path(cuda) / "compat"), *env.get("LD_LIBRARY_PATH", "").split(os.pathsep)]
-    env["LD_LIBRARY_PATH"] = os.pathsep.join(dict.fromkeys(p for p in paths if p))
 print(json.dumps(runtime))
 PY
 )

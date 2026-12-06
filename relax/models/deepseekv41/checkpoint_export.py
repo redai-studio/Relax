@@ -325,9 +325,10 @@ def merge_lora_shard(
             if target.expert is not None:
                 a, b = a[target.expert], b[target.expert]
             b = b.narrow(0, target.start, target.rows)
-            # Bridge LoRAMerge rounds each operation to BF16, including the matmul and scaling.
-            merged = weight + scale * (b.to(device) @ a.to(device))
-            output.write(memoryview(merged.cpu().contiguous().view(torch.uint8).numpy()).cast("B"))
+            # Match rollout weight sync: accumulate in FP32 and round once when writing the BF16 tensor.
+            merged = b.to(device=device, dtype=torch.float32) @ a.to(device=device, dtype=torch.float32)
+            merged = merged.mul_(scale).add_(weight).to(device="cpu", dtype=weight.dtype)
+            output.write(memoryview(merged.contiguous().view(torch.uint8).numpy()).cast("B"))
         shutil.copyfileobj(source, output, length=block_size)
     if dst.stat().st_size != src.stat().st_size:
         raise OSError(f"Incomplete merged shard: {dst}")
