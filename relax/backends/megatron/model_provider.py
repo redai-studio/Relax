@@ -341,6 +341,12 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "gdn_conv_pad_alignment",
     ]
 
+    if _is_qwen38_provider(provider) and getattr(args, "fp4", None):
+        args._relax_qwen38_fp4_primary = bool(getattr(args, "fp4_param_gather", False))
+        bridge_keys.extend(
+            ("fp4", "fp4_recipe", "first_last_layers_bf16", "num_layers_at_start_in_bf16", "num_layers_at_end_in_bf16")
+        )
+
     args_dict = vars(args)
     for attr in vars(provider):
         if attr in args_dict and attr in bridge_keys:
@@ -532,9 +538,9 @@ def _configure_bridge_model(
     """Set detach paths and task heads before PEFT, freezing or distributed
     wrapping."""
     if _is_qwen38_provider(provider):
-        from relax.models.qwen3_8.precision import configure_fp8
+        from relax.models.qwen3_8.precision import configure_precision
 
-        configure_fp8(model, args)
+        configure_precision(model, args)
         if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD:
             from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 
@@ -1245,6 +1251,11 @@ def freeze_model_params(model: GPTModel, args: argparse.Namespace):
         from relax.utils.training.embedding import freeze_embedding_unused_heads
 
         freeze_embedding_unused_heads(model)
+
+    if getattr(args, "_relax_qwen38_fp4_primary", False):
+        from relax.models.qwen3_8.precision import validate_grouped_weight_gradients
+
+        validate_grouped_weight_gradients(model)
 
 
 def validate_mtp_only_trainable_params(args: argparse.Namespace, model: Sequence[torch.nn.Module]) -> None:

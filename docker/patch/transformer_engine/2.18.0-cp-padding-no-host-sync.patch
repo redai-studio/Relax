@@ -112,3 +112,36 @@
  
              if self.capturable:
                  # If the optimizer is capturable, then if there's a grad scaler it works
+--- a/transformer_engine/pytorch/tensor/utils.py
++++ b/transformer_engine/pytorch/tensor/utils.py
+@@ -618,12 +618,14 @@
+         num_amaxes = tile_h * tile_w
+         cu_amax_sizes.append(cu_amax_sizes[-1] + num_amaxes)
+
+-    packed_amaxes = torch.zeros(cu_amax_sizes[-1], dtype=torch.float32, device=device)
++    # Tile and global amax values use the same MAX reduction and data-parallel group.
++    all_amaxes = torch.zeros(cu_amax_sizes[-1] + len(params), dtype=torch.float32, device=device)
++    packed_amaxes = all_amaxes[: cu_amax_sizes[-1]]
+     packed_scales = torch.zeros(cu_amax_sizes[-1], dtype=torch.float32, device=device)
+
+     amaxes: List[torch.Tensor] = []
+     scales: List[torch.Tensor] = []
+-    global_amaxes = torch.zeros(len(params), dtype=torch.float32, device=device)
++    global_amaxes = all_amaxes[cu_amax_sizes[-1] :]
+     global_amax_views: List[torch.Tensor] = [global_amaxes[i : i + 1] for i in range(len(params))]
+
+     # Collect tensors for batched multi-tensor amax computation
+@@ -670,11 +672,8 @@
+             block_len,
+         )
+
+-    if packed_amaxes.numel() > 0:
+-        torch.distributed.all_reduce(packed_amaxes, op=torch.distributed.ReduceOp.MAX, group=group)
+-
+-    if global_amaxes.numel() > 0:
+-        torch.distributed.all_reduce(global_amaxes, op=torch.distributed.ReduceOp.MAX, group=group)
++    if torch.distributed.get_world_size(group) > 1:
++        torch.distributed.all_reduce(all_amaxes, op=torch.distributed.ReduceOp.MAX, group=group)
+
+     # Use GPU kernel to compute global encode scales from global amaxes
+     # This replaces multiple Python tensor operations with a single kernel

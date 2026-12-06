@@ -7,6 +7,12 @@
 # Multimodal F0 recipe: 50 steps and evaluation every 100 steps.
 # Keep SAVE_DIR/EXP_NAME stable to resume; save every 50 steps and retain 2.
 # Usage: MODEL_DIR=... DATA_DIR=... SAVE_DIR=... MEGATRON=... bash <this-script>
+# PRECISION=nvfp4 runs the backbone routed experts with BF16 parameter storage.
+# RELAX_QWEN38_NVFP4_QKVO=1 also quantizes the language decoder's full-attention QKV (including gate) and O.
+# RELAX_QWEN38_NVFP4_QKVO_BF16_EVAL=1 evaluates those projections in BF16 after NVFP4 training.
+# RELAX_QWEN38_NVFP4_SHARED_EXPERT=1 also enables NVFP4 for the backbone shared experts.
+# QWEN38_CUBLAS_LIB_DIR selects a worker-local cuBLAS 13.4+ pair for fused NVFP4.
+# PARAM_STORAGE=fp4 stores and gathers routed expert weights in NVFP4 with FP32 optimizer masters.
 # All dependency paths must exist at the same location on every worker node.
 # Set RELAX_SKIP_NONFINITE_GRAD=0 for fail-fast diagnostics.
 set -eo pipefail
@@ -28,7 +34,9 @@ case "${QWEN38_SFT_MODALITY:-multimodal}" in
 esac
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
-export EXP_NAME="${EXP_NAME:-qwen38-qsa-32xblackwell}"
+storage_suffix=""
+if [[ "${PARAM_STORAGE:-bf16}" == fp4 ]]; then storage_suffix="-fp4params"; fi
+export EXP_NAME="${EXP_NAME:-qwen38-qsa-32xblackwell${storage_suffix}}"
 export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-qsa}"
 # Preserve this recipe's setting when ray-job.sh resets the generic variable.
 export QWEN38_CUDA_DEVICE_MAX_CONNECTIONS="${QWEN38_CUDA_DEVICE_MAX_CONNECTIONS:-32}"
@@ -69,6 +77,8 @@ ENV_ARGS=(
     RELAX_QWEN38_QSA_LOCAL_QUERY=1
     RELAX_QWEN38_ROUTER_SORTED_REPLAY=1
     RELAX_QWEN38_QSA_ROUTED_QKV=1
+    "RELAX_QWEN38_NVFP4_QKVO=${RELAX_QWEN38_NVFP4_QKVO:-0}"
+    "RELAX_QWEN38_NVFP4_QKVO_BF16_EVAL=${RELAX_QWEN38_NVFP4_QKVO_BF16_EVAL:-0}"
     RELAX_QWEN38_QSA_RECOMPUTE_REPLAY=1
     RELAX_QWEN38_QSA_CPU_LAYOUT=0
     RELAX_QWEN38_PLE_STREAMED=0
@@ -117,6 +127,43 @@ ENV_ARGS=(
     "RELAX_QWEN38_QSA_CP_TP_SELECTOR=${RELAX_QWEN38_QSA_CP_TP_SELECTOR:-0}"
 )
 unset NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN
+PRECISION_ARGS=()
+case "${PRECISION:-bf16}" in
+    bf16) ;;
+    nvfp4)
+        PRECISION_ARGS=(--fp4-format e2m1 --fp4-recipe nvfp4)
+        for knob in NVTE_NVFP4_DISABLE_RHT NVTE_NVFP4_ROW_SCALED_ACTIVATION \
+            NVTE_NVFP4_4OVER6 NVTE_NVFP4_4OVER6_E4M3_USE_256 NVTE_NVFP4_4OVER6_ERR_MODE; do
+            if [[ -n ${!knob:-} ]]; then ENV_ARGS+=("${knob}=${!knob}"); fi
+        done
+        ;;
+    *) echo "PRECISION must be bf16 or nvfp4" >&2; exit 2 ;;
+esac
+optimizer_precision=--use-precision-aware-optimizer
+case "${PARAM_STORAGE:-bf16}" in
+    bf16) ;;
+    fp4)
+        if [[ "${PRECISION:-bf16}" != nvfp4 ]]; then
+            echo "PARAM_STORAGE=fp4 requires PRECISION=nvfp4" >&2
+            exit 2
+        fi
+        PRECISION_ARGS+=(--fp4-param-gather)
+        optimizer_precision=--no-use-precision-aware-optimizer
+        ;;
+    *) echo "PARAM_STORAGE must be bf16 or fp4" >&2; exit 2 ;;
+esac
+if [[ -n "${QWEN38_CUBLAS_LIB_DIR:-}" ]]; then
+    cublas_preload=$(qwen38_cublas_preload)
+    ENV_ARGS+=("LD_PRELOAD=${cublas_preload}")
+fi
+if [[ -n "${NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM:-}" ]]; then
+    ENV_ARGS+=("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM=${NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM}")
+elif [[ "${PRECISION:-bf16}" == nvfp4 && -n "${QWEN38_CUBLAS_LIB_DIR:-}" ]]; then
+    ENV_ARGS+=(NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM=1)
+fi
+if [[ "${PRECISION:-bf16}" == nvfp4 && -n "${RELAX_QWEN38_NVFP4_SHARED_EXPERT:-}" ]]; then
+    ENV_ARGS+=("RELAX_QWEN38_NVFP4_SHARED_EXPERT=${RELAX_QWEN38_NVFP4_SHARED_EXPERT}")
+fi
 export "${ENV_ARGS[@]}"
 TRAIN_ENV_JSON=$(python3 - "${ENV_ARGS[@]}" <<'PYENV'
 import json
@@ -204,7 +251,6 @@ if [[ "${QWEN38_SFT_MODALITY:-multimodal}" == multimodal ]]; then
     SFT_ARGS+=(
         --multimodal-keys '{"image":"images"}'
         --image-max-token-num 128
-        --sft-image-preprocess-on-rank
     )
 fi
 
@@ -221,7 +267,7 @@ OPTIMIZER_ARGS=(
     --adam-beta2 0.98
     --clip-grad 1.0
     --use-distributed-optimizer
-    --use-precision-aware-optimizer
+    "${optimizer_precision}"
     --no-store-param-remainders
     --moe-aux-loss-coeff 0
 )
@@ -264,6 +310,7 @@ TRAIN_ARGS=(
     "${SFT_ARGS[@]}"
     "${PARALLEL_ARGS[@]}"
     "${OPTIMIZER_ARGS[@]}"
+    "${PRECISION_ARGS[@]}"
     "${MISC_ARGS[@]}"
     "${METRICS_ARGS[@]}"
     "$@"

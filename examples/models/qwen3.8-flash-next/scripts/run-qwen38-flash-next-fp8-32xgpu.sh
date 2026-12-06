@@ -4,7 +4,13 @@
 # Four nodes with a four-stage pipeline; adjust QWEN38_PP_LAYOUT for PLE memory.
 # MODEL_DIR/DATA_DIR are exact input paths; SAVE_DIR is a shared checkpoint root.
 # PRECISION=bf16 runs the same recipe as a numerical reference.
-# PARAM_STORAGE=fp8 keeps backbone expert parameters in MXFP8 with FP32 masters.
+# PRECISION=nvfp4 trains all model components with native FP4 routed experts and BF16 parameters.
+# RELAX_QWEN38_NVFP4_QKVO=1 also quantizes the language decoder's full-attention QKV (including gate) and O.
+# RELAX_QWEN38_NVFP4_QKVO_BF16_EVAL=1 evaluates those projections in BF16 after NVFP4 training.
+# This 32-GPU profile uses PP2/DP8 for the PLE optimizer state and the native Stage-2 QSA indexer.
+# To enable fused grouped GEMM, set QWEN38_CUBLAS_LIB_DIR to a worker-visible cuBLAS 13.4+ pair.
+# PARAM_STORAGE=fp4 or fp8 gathers routed expert weights in that format with FP32 optimizer masters.
+# RELAX_QWEN38_NVFP4_SHARED_EXPERT=1 also selects the backbone shared FC1 and FC2.
 set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,7 +28,7 @@ export RELAX_SKIP_CLUSTER_CLEANUP=1
 PRECISION="${PRECISION:-mxfp8}"
 PARAM_STORAGE="${PARAM_STORAGE:-bf16}"
 PRECISION_LABEL="${PRECISION}"
-if [[ "${PARAM_STORAGE}" == fp8 ]]; then PRECISION_LABEL+="-fp8params"; fi
+if [[ "${PARAM_STORAGE}" != bf16 ]]; then PRECISION_LABEL+="-${PARAM_STORAGE}params"; fi
 export EXP_NAME="${EXP_NAME:-qwen38-full-sft-${PRECISION_LABEL}-32xgpu}"
 export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-fp8}"
 now=$(date +%Y%m%d-%H%M%S)
@@ -31,6 +37,24 @@ if [[ "${DRY_RUN:-0}" != 1 && -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     exec bash "${RELAX}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
 fi
 source "${RELAX}/scripts/models/qwen38-flash-next.sh"
+
+pp_size=4
+default_layout='Et*12|t*14|t*14|t*8mL'
+QSA_ARGS=(--freeze-params-name-list 'self_attention\.indexer\.')
+qsa_backend=mixed
+fused_grouped_gemm=0
+if [[ "${PRECISION}" == nvfp4 ]]; then
+    # DP8 shards the FP32 Adam state of the PLE table across both nodes of stage 0.
+    pp_size=2
+    default_layout='Et*8|t*40mL'
+    QSA_ARGS=(--qsa-indexer-loss-coeff 0.01)
+    qsa_backend=
+    SEQ_LEN="${SEQ_LEN:-2048}"
+    GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-32}"
+    if [[ -n "${QWEN38_CUBLAS_LIB_DIR:-}" ]]; then
+        fused_grouped_gemm=1
+    fi
+fi
 
 # Compile on node-local storage; shared checkpoint filesystems can expose incomplete cache groups.
 RELAX_KERNEL_CACHE_LOCAL_DIR="${RELAX_KERNEL_CACHE_LOCAL_DIR:-${MEGATRON}/.relax-kernel-cache/qwen38/${SUBMISSION_ID}}"
@@ -46,7 +70,7 @@ ENV_ARGS=(
     QWEN38_PLE_CPU_OFFLOAD=0
     RELAX_QWEN38_PLE_STREAMED=0
     RELAX_QWEN38_RETAIN_QSA_ATTENTION=0
-    RELAX_QWEN38_QSA_COMMUNITY_BACKEND=mixed
+    "RELAX_QWEN38_QSA_COMMUNITY_BACKEND=${qsa_backend}"
     RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped
     RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN=0
     RELAX_QWEN38_QSA_FUSED_ATTENTION=0
@@ -56,7 +80,10 @@ ENV_ARGS=(
     RELAX_SKIP_NONFINITE_GRAD=0
     RELAX_DISABLE_VISION_BRANCH_SYNC=0
     RELAX_SFT_RESIDENT_PARAM_OVERLAP=0
-    NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM=0
+    "RELAX_QWEN38_NVFP4_SHARED_EXPERT=${RELAX_QWEN38_NVFP4_SHARED_EXPERT:-0}"
+    "RELAX_QWEN38_NVFP4_QKVO=${RELAX_QWEN38_NVFP4_QKVO:-0}"
+    "RELAX_QWEN38_NVFP4_QKVO_BF16_EVAL=${RELAX_QWEN38_NVFP4_QKVO_BF16_EVAL:-0}"
+    "NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM=${NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM:-${fused_grouped_gemm}}"
     NVTE_USE_CUTLASS_GROUPED_GEMM=0
     NVLINK_DOMAIN_SIZE=8
     USE_MNNVL=0
@@ -71,7 +98,18 @@ ENV_ARGS=(
     "CUDA_CACHE_PATH=${RELAX_KERNEL_CACHE_LOCAL_DIR}/cuda"
     "TORCH_EXTENSIONS_DIR=${RELAX_KERNEL_CACHE_LOCAL_DIR}/extensions"
 )
+if [[ "${PRECISION}" == nvfp4 ]]; then
+    for knob in NVTE_NVFP4_DISABLE_RHT NVTE_NVFP4_ROW_SCALED_ACTIVATION \
+            NVTE_NVFP4_4OVER6 NVTE_NVFP4_4OVER6_E4M3_USE_256 NVTE_NVFP4_4OVER6_ERR_MODE; do
+        if [[ -n ${!knob:-} ]]; then ENV_ARGS+=("${knob}=${!knob}"); fi
+    done
+    ENV_ARGS+=(RELAX_QWEN38_PLE_COMPACT_GRAD=1 "PYTORCH_ALLOC_CONF=${PYTORCH_ALLOC_CONF:-expandable_segments:True}")
+fi
 export "${ENV_ARGS[@]}"
+if [[ -n "${QWEN38_CUBLAS_LIB_DIR:-}" ]]; then
+    cublas_preload=$(qwen38_cublas_preload)
+    ENV_ARGS+=("LD_PRELOAD=${cublas_preload}")
+fi
 TRAIN_ENV_JSON=$(python3 - "${ENV_ARGS[@]}" <<'PY'
 import json
 import sys
@@ -106,10 +144,26 @@ case "${PRECISION}" in
             --use-precision-aware-optimizer
         )
         ;;
+    nvfp4)
+        PRECISION_ARGS=(
+            --fp4-format e2m1
+            --fp4-recipe nvfp4
+        )
+        ;;
     bf16) ;;
-    *) echo "PRECISION must be mxfp8 or bf16" >&2; exit 2 ;;
+    *) echo "PRECISION must be mxfp8, nvfp4 or bf16" >&2; exit 2 ;;
 esac
 case "${PARAM_STORAGE}" in
+    fp4)
+        if [[ "${PRECISION}" != nvfp4 ]]; then
+            echo "PARAM_STORAGE=fp4 requires PRECISION=nvfp4" >&2
+            exit 2
+        fi
+        PRECISION_ARGS+=(
+            --fp4-param-gather
+            --no-use-precision-aware-optimizer
+        )
+        ;;
     fp8)
         if [[ "${PRECISION}" != mxfp8 ]]; then
             echo "PARAM_STORAGE=fp8 requires PRECISION=mxfp8" >&2
@@ -124,12 +178,12 @@ case "${PARAM_STORAGE}" in
         PARAM_GATHER_ARGS=()
         ;;
     bf16) ;;
-    *) echo "PARAM_STORAGE must be fp8 or bf16" >&2; exit 2 ;;
+    *) echo "PARAM_STORAGE must be fp4, fp8 or bf16" >&2; exit 2 ;;
 esac
 PARALLEL_ARGS=(
     --tensor-model-parallel-size 2
-    --pipeline-model-parallel-size 4
-    --pipeline-model-parallel-layout "${QWEN38_PP_LAYOUT:-Et*12|t*14|t*14|t*8mL}"
+    --pipeline-model-parallel-size "${pp_size}"
+    --pipeline-model-parallel-layout "${QWEN38_PP_LAYOUT:-${default_layout}}"
     --context-parallel-size 1
     --expert-model-parallel-size 8
     --expert-tensor-parallel-size 1
@@ -163,7 +217,6 @@ SFT_ARGS=(
     --multimodal-keys '{"image":"images"}'
     --apply-chat-template
     --apply-chat-template-kwargs '{"add_generation_prompt":false,"preserve_thinking":true}'
-    --sft-image-preprocess-on-rank
     --image-max-token-num "${IMAGE_MAX_TOKENS:-128}"
     --sft-invalid-multimodal-strategy error
     --sft-oversize-strategy skip
@@ -180,7 +233,7 @@ SFT_ARGS=(
     --sft-train-data-prefetch
     --sft-chunked-logits
     --sft-logits-chunk-size 1024
-    --freeze-params-name-list 'self_attention\.indexer\.'
+    "${QSA_ARGS[@]}"
     --enable-mtp-training
     --mtp-num-layers 1
     --mtp-loss-scaling-factor 0.1

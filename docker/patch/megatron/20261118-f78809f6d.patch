@@ -13059,6 +13059,80 @@ index 3e5ff2f..ca6a720 100644
          if self.moe_single_grouped_weight or self.moe_single_grouped_bias:
              if not self.moe_grouped_gemm:
                  raise ValueError(
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+@@ -26,6 +26,7 @@
+ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
+ from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
+ from megatron.core.enums import Fp8Recipe
++from megatron.core.fp4_utils import get_fp4_context
+ from megatron.core.fp8_utils import get_fp8_context
+ from megatron.core.inference.contexts import BaseInferenceContext
+ from megatron.core.packed_seq_params import PackedSeqParams
+@@ -504,6 +505,13 @@
+         self.tp_group = pg_collection.tp
+         self.pp_group = pg_collection.pp
+
++    def _layer_quantization_context(self, layer_number: int, use_inner_fp8_context: bool):
++        if self.config.fp4:
++            return get_fp4_context(self.config, layer_number - 1)
++        if use_inner_fp8_context:
++            return get_fp8_context(self.config, layer_number - 1)
++        return nullcontext()
++
+     def _checkpointed_forward(
+         self,
+         hidden_states: Tensor,
+@@ -575,13 +583,9 @@
+                     if ple is not None:
+                         previous_ple_state = ple.capture_checkpoint_state()
+                         ple.restore_checkpoint_state(ple_states[index])
+-                    inner_fp8_context = (
+-                        get_fp8_context(self.config, layer.layer_number - 1)
+-                        if use_inner_fp8_context
+-                        else nullcontext()
+-                    )
++                    inner_quantization_context = self._layer_quantization_context(layer.layer_number, use_inner_fp8_context)
+                     try:
+-                        with inner_fp8_context:
++                        with inner_quantization_context:
+                             hidden_states, context = layer(
+                                 hidden_states,
+                                 attention_mask=attention_mask,
+@@ -613,7 +617,7 @@
+
+         def native_checkpoint_handler(forward_func):
+             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
+-            if self.config.fp8:
++            if self.config.fp8 or self.config.fp4:
+                 return te_checkpoint(
+                     forward_func,
+                     self.config.distribute_saved_activations,
+@@ -677,7 +681,7 @@
+                 # Skip recomputation when input grad computation is not needed.
+                 # Need to have at least one input tensor with gradient computation
+                 # for re-enterant autograd engine.
+-                if self.config.fp8 and not hidden_states.requires_grad:
++                if (self.config.fp8 or self.config.fp4) and not hidden_states.requires_grad:
+                     recompute_skip_num_layers += 1
+                 if (
+                     layer_idx in checkpoint_mask
+@@ -822,12 +826,8 @@
+                 )
+             else:
+                 for l_no, layer in enumerate(self.layers):
+-                    inner_fp8_context = (
+-                        get_fp8_context(self.config, layer.layer_number - 1)
+-                        if use_inner_fp8_context
+-                        else nullcontext()
+-                    )
+-                    with self.offload_context, inner_fp8_context:
++                    inner_quantization_context = self._layer_quantization_context(layer.layer_number, use_inner_fp8_context)
++                    with self.offload_context, inner_quantization_context:
+                         hidden_states, context = layer(
+                             hidden_states,
+                             attention_mask=attention_mask,
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
@@ -14015,4 +14089,54 @@ index ca6a720..7b697cf 100644
              if self.recompute_granularity == "full" and (
                  self.recompute_method != "uniform" or self.recompute_num_layers not in (1, 2)
              ):
+diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
+--- a/megatron/core/optimizer/distrib_optimizer.py
++++ b/megatron/core/optimizer/distrib_optimizer.py
+@@ -1370,7 +1370,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
+     @classmethod
+     def _is_fp8_param_for_param_gather(cls, tensor: torch.Tensor) -> bool:
+         """Check if a quantized param should use the FP8/MXFP8 param-gather cast path."""
+-        return cls._is_distopt_quantized_param(tensor) and not cls._is_grouped_nvfp4_param(tensor)
++        return (
++            cls._is_distopt_quantized_param(tensor)
++            and not is_nvfp4tensor(tensor)
++            and not cls._is_grouped_nvfp4_param(tensor)
++        )
+
+     @classmethod
+     def _expand_quantized_param_shard_for_cast(
+diff --git a/megatron/core/transformer/moe/experts.py b/megatron/core/transformer/moe/experts.py
+--- a/megatron/core/transformer/moe/experts.py
++++ b/megatron/core/transformer/moe/experts.py
+@@ -1443,7 +1443,8 @@ class TEGroupedMLP(MegatronModule):
+                 permuted_probs, unpadded_tokens_per_expert
+             )
+
+-        if self._use_grouped_tensor:
++        # TE 2.21 also selects its native grouped path through the projection's own setting.
++        if self._use_grouped_tensor or (self.config.fp4 and getattr(self.linear_fc1, "use_grouped_tensor", False)):
+             if not isinstance(tokens_per_expert, torch.Tensor):
+                 tokens_per_expert = torch.tensor(
+                     tokens_per_expert, dtype=torch.int64, device=permuted_local_hidden_states.device
+diff --git a/megatron/core/extensions/transformer_engine.py b/megatron/core/extensions/transformer_engine.py
+--- a/megatron/core/extensions/transformer_engine.py
++++ b/megatron/core/extensions/transformer_engine.py
+@@ -2991,4 +2991,8 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
+             if _TE_GROUPED_LINEAR_SUPPORTS_GROUPED_TENSOR:
+-                extra_kwargs["use_grouped_tensor"] = config.moe_use_grouped_tensor
++                # TE 2.21 gives an explicit False precedence over the native NVFP4 GEMM switch.
++                extra_kwargs["use_grouped_tensor"] = config.moe_use_grouped_tensor or (
++                    config.fp4 is not None
++                    and bool(int(os.getenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "0")))
++                )
+             elif config.moe_use_grouped_tensor and not config.use_transformer_engine_op_fuser:
+                 raise RuntimeError(
+@@ -3229,5 +3233,7 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
+         def forward(self, x, m_splits):
+             """Forward."""
++            if self.config.fp4 and getattr(self, "use_grouped_tensor", False):
++                m_splits = torch.as_tensor(m_splits, dtype=torch.int64, device=x.device)
+             if self.num_virtual_experts:
+                 # Virtual slot contents may change between microbatches; TE must not cache their
+                 # quantized weights based on the owned experts' first-microbatch marker.
 # END blackwell

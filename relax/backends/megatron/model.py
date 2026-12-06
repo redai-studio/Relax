@@ -1036,7 +1036,7 @@ def force_param_sync(model_chunks: Sequence[DDP]) -> None:
 
 
 @torch.no_grad()
-def _sync_loaded_mxfp8_params(optimizer: MegatronOptimizer) -> None:
+def _sync_loaded_quantized_params(optimizer: MegatronOptimizer, *, packed_fp4: bool = False) -> None:
     from megatron.core.optimizer import ChainedOptimizer, DistributedOptimizer
     from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 
@@ -1051,10 +1051,14 @@ def _sync_loaded_mxfp8_params(optimizer: MegatronOptimizer) -> None:
     # Dense and expert optimizers can share a DDP chunk. Clear it once before
     # filling any shards, and gather it once after all children have staged.
     chunks = list(dict.fromkeys(chunk for owner in dist_owners for chunk in owner.model_chunks))
-    for chunk in chunks:
-        chunk.zero_grad_buffer()
-    for owner in dist_owners:
-        owner._copy_main_params_to_param_buffer()
+    if packed_fp4:
+        for owner in dist_owners:
+            owner._copy_main_params_to_model_params()
+    else:
+        for chunk in chunks:
+            chunk.zero_grad_buffer()
+        for owner in dist_owners:
+            owner._copy_main_params_to_param_buffer()
     if chunks:
         DistributedOptimizer.start_param_sync_for_model_chunks(chunks, force_sync=True)
     for owner in owners:
@@ -2828,14 +2832,14 @@ def initialize_model_and_optimizer(
         checkpointing_context={},
         skip_load_to_model_and_opt=False,
     )
-    if (
-        optimizer is not None
-        and getattr(args, "fp8_param_gather", False)
-        and getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False)
-    ):
+    packed_fp4 = getattr(args, "_relax_qwen38_fp4_primary", False)
+    reuse_mxfp8_buffer = getattr(args, "fp8_param_gather", False) and getattr(
+        args, "reuse_grad_buf_for_mxfp8_param_ag", False
+    )
+    if optimizer is not None and (packed_fp4 or reuse_mxfp8_buffer):
         # Native checkpoints serialize dequantized model tensors. Recreate both
-        # MXFP8 layouts from restored FP32 masters before the first forward.
-        _sync_loaded_mxfp8_params(optimizer)
+        # quantized layouts from restored FP32 masters before the first forward.
+        _sync_loaded_quantized_params(optimizer, packed_fp4=packed_fp4)
     if role == "critic":
         release_critic_lm_heads(model)
         loaded_value_head_param_ids = validate_critic_value_head_registration(model, optimizer)

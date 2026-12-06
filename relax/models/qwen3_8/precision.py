@@ -1,20 +1,19 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Selective MoE FP8 compute and parameter storage for Qwen3.8 Flash Next.
+"""Selective low-precision GEMMs for Qwen3.8 Flash Next.
 
-The GDN input projection contains small gate sections which make its TP shards
-incompatible with block-scaled FP8. Keep attention, vision, PLE and MTP in
-their original precision while quantizing the backbone's aligned expert GEMMs.
-The global recipe stays enabled for expert padding and activation
-recomputation.
+Backbone experts and optional full-attention QKVO projections inherit the
+decoder layer's precision during forward and activation recomputation.
 """
 
+import os
 from argparse import Namespace
 from collections.abc import Callable
 from typing import Any
 
 import torch
 
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.quant_cast import get_hf_quantization_config
 
@@ -74,19 +73,27 @@ def validate_fp8_hf_import(bridge: Any, optimizer: Any = None) -> bool:
 
 
 @torch.no_grad()
-def _store_mxfp8_weights(module: torch.nn.Module) -> None:
+def _store_quantized_weights(module: torch.nn.Module, recipe: str) -> None:
     """Convert before DDP/optimizer construction, retaining Megatron
     metadata."""
     from transformer_engine import pytorch as te
-    from transformer_engine.common.recipe import Format, MXFP8BlockScaling
-    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
 
     if getattr(module, "primary_weights_in_fp8", False):
         return
     if module._fp8_workspaces:
-        raise RuntimeError("Configure Qwen3.8 FP8 parameter storage before the first forward")
+        raise RuntimeError("Configure Qwen3.8 quantized parameter storage before the first forward")
+    if recipe == "nvfp4":
+        from transformer_engine.common.recipe import NVFP4BlockScaling
+        from transformer_engine.pytorch.tensor.nvfp4_tensor import NVFP4Tensor
+
+        scaling, tensor_type = NVFP4BlockScaling(), NVFP4Tensor
+    else:
+        from transformer_engine.common.recipe import Format, MXFP8BlockScaling
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
+
+        scaling, tensor_type = MXFP8BlockScaling(fp8_format=Format.E4M3), MXFP8Tensor
     module.primary_weights_in_fp8 = True
-    with te.fp8_model_init(enabled=True, recipe=MXFP8BlockScaling(fp8_format=Format.E4M3)):
+    with te.fp8_model_init(enabled=True, recipe=scaling):
         module.init_fp8_metadata(num_gemms=getattr(module, "num_gemms", 1))
     for name, parameter in list(module.named_parameters(recurse=False)):
         if not name.startswith("weight"):
@@ -95,26 +102,124 @@ def _store_mxfp8_weights(module: torch.nn.Module) -> None:
         quantizer.set_usage(rowwise=True, columnwise=True)
         quantizer.internal = False
         quantized = torch.nn.Parameter(quantizer(parameter.detach()), requires_grad=parameter.requires_grad)
-        if not isinstance(quantized, MXFP8Tensor):
-            raise TypeError(f"Expected MXFP8 parameter for {name}, got {type(quantized).__name__}")
+        if not isinstance(quantized, tensor_type):
+            raise TypeError(f"Expected {tensor_type.__name__} for {name}, got {type(quantized).__name__}")
         quantized.__dict__.update(parameter.__dict__)
         module.register_parameter(name, quantized)
 
 
-def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
-    """Configure TE layers before DDP; optionally replace expert weight
-    storage."""
-    if not getattr(args, "fp8", None):
+def _validate_nvfp4(model: torch.nn.Module, args: Namespace, recipe: str) -> None:
+    if recipe != "nvfp4" or getattr(args, "moe_megakernel_backend", None) == "mok":
+        raise ValueError("Qwen3.8 FP4 requires the nvfp4 recipe and TE grouped experts")
+    if int(os.environ.get("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "0")):
+        import transformer_engine_torch as tex
+        from megatron.core.utils import get_te_version
+        from transformer_engine.common.recipe import NVFP4BlockScaling
+
+        version = tex.get_cublasLt_version()
+        if version < 130400:
+            raise RuntimeError(f"Fused NVFP4 grouped GEMM requires cuBLASLt 13.4+ (loaded {version})")
+        scaling = NVFP4BlockScaling()
+        # TE 2.18's grouped GEMM uses 448 to decode both operands even when 4over6 encoded weights with 256.
+        if (
+            get_te_version().release[:2] == (2, 18)
+            and not scaling.disable_rht
+            and getattr(scaling, "nvfp4_4over6", None) in ("weights", "all")
+            and scaling.nvfp4_4over6_e4m3_use_256 in ("weights", "all")
+        ):
+            raise ValueError("Fused TE 2.18 NVFP4 4over6 weights require NVTE_NVFP4_4OVER6_E4M3_USE_256=none")
+    if getattr(model, "language_model", None) is not None:
+        from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
+
+        decoder = model.language_model.decoder
+        if isinstance(decoder, Qwen3VLTransformerBlock) and not hasattr(decoder, "_layer_quantization_context"):
+            raise RuntimeError("Qwen3.8 VL NVFP4 requires the Relax Bridge FP4 forward and recompute patch")
+
+
+def _nvfp4_qkvo_projections(model: torch.nn.Module) -> set[torch.nn.Module]:
+    """Select the full-attention projections owned by the language decoder."""
+    from transformer_engine.pytorch import Linear
+
+    decoder = getattr(getattr(model, "language_model", model), "decoder", None)
+    projections = set()
+    for layer in getattr(decoder, "layers", ()):
+        attention = getattr(layer, "self_attention", None)
+        if not hasattr(attention, "linear_qkv"):  # GDN uses in_proj and out_proj.
+            continue
+        for name in ("linear_qkv", "linear_proj"):
+            projection = getattr(attention, name, None)
+            if not isinstance(projection, Linear):
+                raise ValueError(f"Qwen3.8 NVFP4 QKVO requires TE Linear at self_attention.{name}")
+            projections.add(projection)
+    return projections
+
+
+def _nvfp4_storage_projections(model: torch.nn.Module, args: Namespace) -> set[torch.nn.Module]:
+    """Select routed weights outside BF16-protected layers."""
+    from transformer_engine.common.recipe import NVFP4BlockScaling
+
+    if not getattr(args, "use_distributed_optimizer", False):
+        raise ValueError("Qwen3.8 FP4 parameter gather requires --use-distributed-optimizer")
+    if (
+        getattr(args, "use_precision_aware_optimizer", False)
+        or getattr(args, "use_megatron_fsdp", False)
+        or getattr(args, "optimizer_cpu_offload", False)
+    ):
+        raise ValueError(
+            "Qwen3.8 FP4 parameter gather requires DDP with GPU masters and --no-use-precision-aware-optimizer"
+        )
+    scaling = NVFP4BlockScaling()
+    if scaling.disable_2d_quantization or getattr(scaling, "nvfp4_4over6", "none") in ("weights", "all"):
+        raise ValueError("Qwen3.8 FP4 parameter gather requires the native 2D NVFP4 weight quantizer")
+    decoder = getattr(getattr(model, "language_model", model), "decoder", None)
+    projections = set()
+    for layer in getattr(decoder, "layers", ()):
+        if getattr(args, "first_last_layers_bf16", False) and (
+            layer.layer_number <= args.num_layers_at_start_in_bf16
+            or layer.layer_number > args.num_layers - args.num_layers_at_end_in_bf16
+        ):
+            continue
+        experts = getattr(getattr(layer, "mlp", None), "experts", None)
+        if experts is not None:
+            projections.update((experts.linear_fc1, experts.linear_fc2))
+    return projections
+
+
+def validate_grouped_weight_gradients(model: torch.nn.Module) -> None:
+    """Check the shared gradient requirement of TE grouped weights."""
+    from transformer_engine.pytorch import GroupedLinear
+
+    for name, module in model.named_modules():
+        if isinstance(module, GroupedLinear) and module.primary_weights_in_fp8:
+            flags = {p.requires_grad for n, p in module.named_parameters(recurse=False) if n.startswith("weight")}
+            if len(flags) > 1:
+                raise ValueError(f"Qwen3.8 NVFP4 requires the same requires_grad for all expert weights in {name}")
+
+
+def configure_precision(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
+    """Configure module precision before DDP builds its parameter buffers.
+
+    The returned plan marks projections eligible for the recipe. Their
+    enclosing decoder layer selects the execution precision during forward and
+    recomputation.
+    """
+    fp4 = getattr(args, "fp4", None)
+    if not fp4 and not getattr(args, "fp8", None):
         return {}
     if not getattr(args, "bf16", False):
-        raise ValueError("Qwen3.8 FP8 requires --bf16 for its high-precision modules")
+        raise ValueError("Qwen3.8 expert quantization requires --bf16 for high-precision modules")
     if getattr(args, "use_transformer_engine_op_fuser", False):
         raise ValueError("Qwen3.8 module precision overrides require the TE Linear/GroupedLinear forward path")
     if getattr(args, "te_precision_config_file", None):
-        raise ValueError("Qwen3.8 MoE FP8 cannot be combined with a separate TE precision config")
+        raise ValueError("Qwen3.8 expert quantization cannot be combined with a separate TE precision config")
 
-    recipe = getattr(args.fp8_recipe, "value", args.fp8_recipe)
+    recipe = args.fp4_recipe if fp4 else args.fp8_recipe
+    recipe = getattr(recipe, "value", recipe)
     primary_fp8 = getattr(args, "fp8_param_gather", False)
+    primary_fp4 = getattr(args, "fp4_param_gather", False)
+    if primary_fp4 and (not fp4 or recipe != "nvfp4"):
+        raise ValueError("Qwen3.8 FP4 parameter gather requires the NVFP4 recipe")
+    fp4_storage = _nvfp4_storage_projections(model, args) if primary_fp4 else set()
     mok_muon = (
         primary_fp8
         and recipe == "mxfp8"
@@ -136,62 +241,81 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
         return {}
     if primary_fp8 and getattr(args, "overlap_param_gather", False):
         raise ValueError("Qwen3.8 FP8 parameter storage currently requires synchronous parameter gather")
-    alignment = {"mxfp8": 32, "blockwise": 128, "tensorwise": 16}.get(recipe)
+    # Weight dimensions use the GEMM alignment. MCore handles token-row padding separately.
+    alignment = {"mxfp8": 32, "blockwise": 128, "tensorwise": 16, "nvfp4": 32}.get(recipe)
     if alignment is None:
-        raise ValueError(f"Qwen3.8 MoE FP8 does not support recipe {recipe!r}")
+        raise ValueError(f"Qwen3.8 MoE does not support recipe {recipe!r}")
 
     from megatron.core.quantization.quant_config import MatchContext, QuantizationConfig
     from transformer_engine import pytorch as te
 
+    if fp4:
+        _validate_nvfp4(model, args, recipe)
+    qkvo = _nvfp4_qkvo_projections(model) if fp4 and Envs.RELAX_QWEN38_NVFP4_QKVO else set()
+    qkvo_bf16_eval = bool(qkvo) and Envs.RELAX_QWEN38_NVFP4_QKVO_BF16_EVAL
     plan: dict[str, str] = {}
     pending = []
+    expert_types = {"experts"}
+    if not fp4 or Envs.RELAX_QWEN38_NVFP4_SHARED_EXPERT:
+        expert_types.add("shared_experts")
     for name, module in model.named_modules():
+        parts = name.split(".")
+        backbone = "mtp" not in parts and "vision_model" not in parts
+        if fp4 and backbone and parts[-1] == "mlp" and hasattr(module, "router"):
+            experts = getattr(module, "experts", None)
+            for projection in ("linear_fc1", "linear_fc2"):
+                if not isinstance(getattr(experts, projection, None), te.GroupedLinear):
+                    raise ValueError(f"Qwen3.8 NVFP4 requires TE GroupedLinear at {name}.experts.{projection}")
         if not isinstance(module, (te.Linear, te.LayerNormLinear, te.GroupedLinear)):
             continue
         if not callable(getattr(module, "finish_init", None)):
-            raise RuntimeError(f"Qwen3.8 FP8 requires MCore per-module precision support for {name}")
-        parts = name.split(".")
-        expert = (
-            bool({"experts", "shared_experts"}.intersection(parts))
-            and parts[-1] in ("linear_fc1", "linear_fc2")
-            and "mtp" not in parts
-            and "vision_model" not in parts
-        )
-        if expert:
-            if primary_fp8 and getattr(module, "single_grouped_weight", False):
-                raise ValueError("Qwen3.8 FP8 parameter storage requires individual expert weights")
+            raise RuntimeError(f"Qwen3.8 requires MCore per-module precision support for {name}")
+        expert = backbone and bool(expert_types.intersection(parts)) and parts[-1] in ("linear_fc1", "linear_fc2")
+        quantized = expert or module in qkvo
+        store_weights = (primary_fp8 and expert) or module in fp4_storage
+        quant_config = None  # Inherit the decoder layer's precision, including during recomputation.
+        if quantized:
+            if store_weights and getattr(module, "single_grouped_weight", False):
+                raise ValueError("Qwen3.8 quantized parameter storage requires individual expert weights")
             for param_name, param in module.named_parameters(recurse=False):
                 if param_name.startswith("weight") and param.ndim >= 2:
-                    if primary_fp8 and (param.ndim != 2 or hasattr(param, "main_grad")):
-                        raise ValueError(f"Convert {name}.{param_name} to MXFP8 before DDP, with a 2D weight")
+                    if store_weights and (param.ndim != 2 or hasattr(param, "main_grad")):
+                        raise ValueError(f"Convert {name}.{param_name} before DDP, with a 2D weight")
                     if any(size % alignment for size in param.shape[-2:]):
                         raise ValueError(
                             f"{name}.{param_name} shape {tuple(param.shape)} is not aligned to {alignment} for {recipe}"
                         )
-            quant_config = None  # Inherit the global FP8 context and its recompute state.
-        else:
+        if not quantized or (qkvo_bf16_eval and module in qkvo):
             quant_config = QuantizationConfig(
                 {
                     "transformer_engine_config_type": "TEQuantizationParams",
-                    "training_recipe": {},
+                    "training_recipe": {"override_quantized_autocast": False} if quantized else {},
+                    "evaluation_recipe": {},
                 },
                 match_input=MatchContext(module_path=name, layer_number=None),
-                config_key="qwen38_bf16",
+                config_key="bf16_eval" if quantized else "qwen38_bf16",
             )
-        plan[name] = recipe if expert else "bf16"
-        pending.append((module, quant_config, expert))
+        plan[name] = recipe if quantized else "bf16"
+        pending.append((module, quant_config, store_weights))
 
     # Validate the whole stage before applying any overrides.
-    for module, quant_config, expert in pending:
+    for module, quant_config, store_weights in pending:
         module.finish_init(quant_config)
-        if primary_fp8 and expert:
-            _store_mxfp8_weights(module)
+        if store_weights:
+            _store_quantized_weights(module, recipe)
     logger.info(
-        "Qwen3.8 precision: %d backbone expert GEMMs use %s; %d TE modules retain BF16; expert parameters use %s storage",
+        "Qwen3.8 precision: %d backbone projections (including %d QKVO) inherit the per-layer %s policy, "
+        "%d TE modules retain BF16, %s storage selected for %d expert projections",
         sum(value == recipe for value in plan.values()),
+        len(qkvo),
         recipe,
         sum(value == "bf16" for value in plan.values()),
-        "MXFP8" if primary_fp8 else "BF16",
+        recipe if primary_fp8 or primary_fp4 else "BF16",
+        sum(store_weights for _, _, store_weights in pending),
     )
     logger.debug("Qwen3.8 module precision: %s", plan)
     return plan
+
+
+# Existing callers use this entry point for FP8 parameter setup.
+configure_fp8 = configure_precision
