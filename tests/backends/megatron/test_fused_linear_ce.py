@@ -15,6 +15,13 @@ gpu = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(params=[False, True], ids=["quack", "blackwell"])
+def ce_backend(request, monkeypatch):
+    if request.param and torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("The Blackwell backport requires SM100 or SM103")
+    monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "1" if request.param else "0")
+
+
 @pytest.mark.parametrize("mode", [None, "disable_grad_reduce", "explicit_expert_comm", "is_expert", "hook", "gather"])
 def test_fused_ce_rejects_heads_with_different_communication_or_hooks(monkeypatch, mode):
     from megatron.core.tensor_parallel import layers
@@ -44,7 +51,7 @@ def test_fused_ce_rejects_heads_with_different_communication_or_hooks(monkeypatc
 @gpu
 @pytest.mark.parametrize("temperature", [0.7, 1.0])
 @pytest.mark.parametrize("frozen", ["none", "hidden", "weight"])
-def test_linear_ce_per_row_loss_gradients_and_metrics(temperature, frozen):
+def test_linear_ce_per_row_loss_gradients_and_metrics(ce_backend, temperature, frozen):
     from relax.backends.megatron.fused_linear_ce import linear_cross_entropy
 
     torch.manual_seed(63)
@@ -74,7 +81,7 @@ def test_linear_ce_per_row_loss_gradients_and_metrics(temperature, frozen):
 
 
 @gpu
-def test_linear_ce_fp32_main_grad_accumulates_with_checkpoint():
+def test_linear_ce_fp32_main_grad_accumulates_with_checkpoint(ce_backend):
     from torch.utils.checkpoint import checkpoint
 
     from relax.backends.megatron.fused_linear_ce import linear_cross_entropy
@@ -108,11 +115,12 @@ def test_linear_ce_fp32_main_grad_accumulates_with_checkpoint():
 
 
 @gpu
-def test_linear_ce_production_head_dimensions_retain_no_vocab_activations():
+@pytest.mark.parametrize("hidden_size,local_vocab", [(2560, 124160), (4096, 129408)])
+def test_linear_ce_production_head_dimensions_retain_no_vocab_activations(ce_backend, hidden_size, local_vocab):
     from relax.backends.megatron.fused_linear_ce import linear_cross_entropy
 
     torch.manual_seed(77)
-    rows, hidden_size, local_vocab = 17, 2560, 124160
+    rows = 17
     hidden = torch.randn(rows, hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     weight = torch.nn.Parameter(torch.randn(local_vocab, hidden_size, device="cuda", dtype=torch.bfloat16) * 0.02)
     labels = torch.randint(local_vocab, (rows,), device="cuda")
@@ -134,3 +142,35 @@ def test_linear_ce_production_head_dimensions_retain_no_vocab_activations():
     torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4)
     for got, want in zip(gradients, reference, strict=True):
         assert (got.float() - want.float()).norm() / want.float().norm().clamp_min(1e-12) < 0.008
+
+
+@gpu
+@pytest.mark.parametrize("sum_loss", [False, True], ids=["contiguous-grad", "sum-grad"])
+def test_linear_ce_main_grad_preserves_non_bf16_representable_sum(ce_backend, sum_loss):
+    from relax.backends.megatron.fused_linear_ce import linear_cross_entropy
+
+    # Zero logits have exact uniform probabilities. Each row's CE gradient
+    # crosses the native BF16 logit boundary, but the wgrad sum stays FP32.
+    hidden = torch.tensor([1.0, 1.0, 1 / 128], device="cuda", dtype=torch.bfloat16)[:, None]
+    hidden = hidden.expand(-1, 64).contiguous().requires_grad_()
+    weight = torch.nn.Parameter(torch.zeros(512, 64, device="cuda", dtype=torch.bfloat16))
+    labels = torch.zeros(3, device="cuda", dtype=torch.long)
+    weight.main_grad = torch.full_like(weight, 1 / 8, dtype=torch.float32)
+    weight.grad_added_to_main_grad = False
+    weight.zero_out_wgrad = True
+    probability_gradient = torch.full((512,), 1 / 512, device="cuda")
+    probability_gradient[0] -= 1
+    probability_gradient = probability_gradient.to(torch.bfloat16).float()
+    expected_update = probability_gradient[:, None] * hidden.detach().float().sum(0)[None, :]
+    assert not torch.equal(expected_update, expected_update.to(torch.bfloat16).float())
+    initial = weight.main_grad.clone()
+    for update in range(2):
+        losses, _ = linear_cross_entropy(hidden, weight, labels, None, accumulate=True)
+        if sum_loss:
+            losses.sum().backward()
+        else:
+            losses.backward(torch.ones_like(losses))
+        torch.testing.assert_close(weight.main_grad, initial + (update + 1) * expected_update, rtol=0, atol=0)
+        assert weight.grad_added_to_main_grad
+        assert weight.grad is not None and torch.count_nonzero(weight.grad) == 0
+        weight.grad = None

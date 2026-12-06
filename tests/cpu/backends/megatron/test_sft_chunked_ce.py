@@ -108,6 +108,45 @@ def test_bypass_returns_input_unchanged_during_model_forward():
         torch.testing.assert_close(z, x @ head.weight.t())
 
 
+@pytest.mark.parametrize("instance_wrapper", [False, True])
+@pytest.mark.parametrize("raise_in_loss", [False, True])
+def test_bypass_restores_forward_ownership_across_microbatches(instance_wrapper, raise_in_loss):
+    model = _FakeBridgeVL()
+    head = model.language_model.output_layer
+    original = head.forward
+    calls = []
+
+    def wrapped(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    if instance_wrapper:
+        head.forward = wrapped
+    sentinel = RuntimeError("loss failed")
+    for microbatch in range(2):
+        x = torch.randn(3, 4, requires_grad=True)
+
+        def execute():
+            with _bypass_output_layer(model) as call_head:
+                hidden, _ = head(x)
+                logits, _ = call_head(hidden)
+                torch.testing.assert_close(logits, x @ head.weight.T)
+                logits.sum().backward()
+                if raise_in_loss and microbatch == 1:
+                    raise sentinel
+
+        if raise_in_loss and microbatch == 1:
+            with pytest.raises(RuntimeError) as error:
+                execute()
+            assert error.value is sentinel
+        else:
+            execute()
+        assert ("forward" in vars(head)) == instance_wrapper
+        if instance_wrapper:
+            assert vars(head)["forward"] is wrapped
+    assert len(calls) == (2 if instance_wrapper else 0)
+
+
 def test_bypass_preserves_mtp_heads_and_defers_only_main_head():
     """MTP depths use the real output layer; only the following main call is
     bypassed."""
