@@ -227,7 +227,7 @@ def test_startup_publishes_ready_router_or_rolls_back_owned_resources(monkeypatc
     created.join.side_effect = lambda **kwargs: setattr(created.is_alive, "return_value", False)
     rollout_module._LAUNCHED_ROUTER_PROCESSES.append(existing)
     group = make_engine_group(engines=[make_mock_engine()])
-    shutdown = Mock()
+    shutdown = Mock(side_effect=[TimeoutError(), None] if fail_at == "engines" else None)
     monkeypatch.setattr(group, "shutdown_engines", shutdown)
 
     def start(args, pg, groups, servers):
@@ -250,7 +250,8 @@ def test_startup_publishes_ready_router_or_rolls_back_owned_resources(monkeypatc
     else:
         with pytest.raises(RuntimeError, match="startup failed"):
             rollout_module.start_rollout_servers(args, None)
-        shutdown.assert_called_once_with({0})
+        assert shutdown.call_count == (2 if fail_at == "engines" else 1)
+        shutdown.assert_called_with({0})
         created.terminate.assert_called_once()
         assert rollout_module._LAUNCHED_ROUTER_PROCESSES == [existing]
     existing.terminate.assert_not_called()

@@ -13,7 +13,12 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from relax.engine.inference.executor import AdmittedRequest, InferenceRequestExecutor, assign_backend_rids
+from relax.engine.inference.executor import (
+    AdmittedRequest,
+    InferenceRequestExecutor,
+    StreamOutcome,
+    assign_backend_rids,
+)
 from relax.engine.inference.routing import RoutingError
 from relax.engine.inference.types import Role
 from relax.utils.logging_utils import get_logger
@@ -183,21 +188,18 @@ class InferenceGateway:
         return self._client.build_request(request.method, upstream_url, content=body, headers=headers)
 
     def _stream_response(self, response: httpx.Response, admitted: AdmittedRequest) -> StreamingResponse:
-        chunks = response.aiter_raw()
+        chunks = response.aiter_bytes()
         pending = None
-        terminal = False
-        tail = b"\n"
+        outcome = StreamOutcome()
 
         async def read_chunk():
-            nonlocal pending, terminal, tail
+            nonlocal pending
             if pending is None:
                 pending = asyncio.create_task(anext(chunks, None))
             chunk = await asyncio.shield(pending)
             pending = None
             if chunk:
-                data = tail + chunk
-                terminal |= b"\ndata: [DONE]\n" in data.replace(b"\r\n", b"\n")
-                tail = data[-20:]
+                outcome.observe(chunk)
             return chunk
 
         async def finish() -> None:
@@ -207,12 +209,14 @@ class InferenceGateway:
                     # An abort ACK only confirms delivery. Keep reading the original
                     # request until SGLang reports its terminal SSE event.
                     try:
-                        while not terminal and await read_chunk() is not None:
+                        while not outcome.done and await read_chunk() is not None:
                             pass
                     except httpx.RequestError:
                         pass
-                    if terminal:
+                    if outcome.finished:
                         await self._executor.manager_call("complete_request", admitted.permit)
+                    elif outcome.done and outcome.error:
+                        await self._executor.manager_call("end_error_stream", admitted.permit, admitted.model_id)
             finally:
                 if pending is not None:
                     pending.cancel()
@@ -222,13 +226,13 @@ class InferenceGateway:
         async def body():
             while (chunk := await read_chunk()) is not None:
                 yield chunk
-            admitted.finished = response.status_code < 500
+            admitted.finished = outcome.finished and response.status_code < 500
 
         async def cleanup() -> None:
             # ASGI disconnect cancels awaits in the response's scope.
             await self._run_request_cleanup(finish())
 
-        headers = {key: value for key, value in response.headers.items() if key.lower() not in _HOP_BY_HOP_HEADERS}
+        headers = _response_headers(response, body=False)
         return _GatewayStreamingResponse(
             body(), cleanup=cleanup, status_code=response.status_code, headers=headers, media_type="text/event-stream"
         )

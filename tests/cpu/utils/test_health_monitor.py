@@ -52,6 +52,7 @@ class _Group:
     def __init__(self, engines):
         self.all_engines = list(engines)
         self.nodes_per_engine = 1
+        self.pending_shutdown_indices = set()
 
 
 def _install_ray_get(monkeypatch, seq):

@@ -153,11 +153,18 @@ def test_failed_weight_update_does_not_return_publishable_ids():
         asyncio.run(client.update_weights_for_rollout())
 
 
-def test_adapter_delta_skip_is_not_full_weight_recovery_evidence():
+def test_replacement_receives_base_and_adapter_before_publication():
     client = make_client()
+    client._confirmed_adapter_recipients = {"actor-a"}
+    client._http_client.get.return_value.json.return_value = {"nodes": {"rollout": client._backend.rollout_topology}}
     client._backend._lora_adapter_mode = True
-    assert asyncio.run(client.update_weights_for_rollout()) == []
-    client._backend.update_weights_for_rollout.assert_called_once()
+
+    def transfer(*args):
+        assert client._backend._lora_sync.base_sync_done is False
+        assert client._backend._lora_sync.adapter_loaded is False
+
+    client._backend.update_weights_for_rollout.side_effect = transfer
+    assert asyncio.run(client.update_weights_for_rollout()) == ["actor-b"]
 
 
 def test_same_endpoint_replacement_invalidates_weight_group_cache():

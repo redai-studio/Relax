@@ -106,6 +106,7 @@ class CheckpointEngineClient:
         self.weights_getter = weights_getter
 
         # State
+        self._confirmed_adapter_recipients: set[str] = set()
         self._registered = False
         self._rank = -1
         self._running = False
@@ -307,11 +308,19 @@ class CheckpointEngineClient:
         if not actor_fwd_only and not data.get("nodes", {}).get("rollout"):
             logger.warning("update_weights_for_rollout: no rollout nodes in DCS topology; push will be a no-op")
         if not actor_fwd_only:
+            if self._backend._lora_adapter_mode:
+                # The topology was broadcast to every rank. A new generation needs
+                # both the frozen base and the adapter, even after a delta skip.
+                requested = {
+                    (info.get("metadata") or {}).get("actor_id") for info in data["nodes"].get("rollout", {}).values()
+                }
+                if requested - self._confirmed_adapter_recipients:
+                    self._backend._lora_sync.base_sync_done = False
+                    self._backend._lora_sync.adapter_loaded = False
             self._backend.init_process_group_for_rollout(data)
         self._backend.update_weights_for_rollout(rollout_only, actor_fwd_only)
         logger.info("Weights updated for rollout role.")
-        # Adapter delta-skip can't confirm a replacement got base+adapter; keep existing behavior.
-        if actor_fwd_only or self._backend._lora_adapter_mode:
+        if actor_fwd_only:
             return []
         # A publishable generation must have received every PP stage (each PP source prunes
         # independently; health checks may prune recipients).
@@ -325,7 +334,10 @@ class CheckpointEngineClient:
         all_recipients = [None] * dist.get_world_size(group=group)
         dist.all_gather_object(all_recipients, recipients, group=group)
         sources = [ids for ids in all_recipients if ids is not None]
-        return sorted(set.intersection(*sources)) if self.rank == 0 and sources else []
+        confirmed = set.intersection(*sources) if sources else set()
+        if self._backend._lora_adapter_mode:
+            self._confirmed_adapter_recipients = confirmed
+        return sorted(confirmed) if self.rank == 0 else []
 
     async def _heartbeat_loop(self) -> None:
         """Periodically send heartbeat signals to coordinator."""

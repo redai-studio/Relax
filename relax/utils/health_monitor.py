@@ -222,10 +222,12 @@ class RolloutHealthMonitor:
             logger.debug(f"Skipping kill for engine {rollout_engine_id} (intentionally removed)")
             return
         logger.info(f"Killing engine group {rollout_engine_id}...")
-        for i in range(
+        indices = range(
             rollout_engine_id * self._engine_group.nodes_per_engine,
             (rollout_engine_id + 1) * self._engine_group.nodes_per_engine,
-        ):
+        )
+        self._engine_group.pending_shutdown_indices.update(indices)
+        for i in indices:
             engine = self._engine_group.all_engines[i]
             if engine:
                 logger.info(f"Shutting down and killing engine at index {i}")
@@ -238,7 +240,6 @@ class RolloutHealthMonitor:
                 except Exception as e:
                     logger.warning(f"Engine shutdown at index {i} is unconfirmed: {e}")
                     if self._require_confirmed_shutdown:
-                        self._engine_group.pending_shutdown_indices.add(i)
                         continue
                 else:
                     try:
@@ -250,6 +251,7 @@ class RolloutHealthMonitor:
             else:
                 logger.info(f"Engine at index {i} is already None")
             self._engine_group.all_engines[i] = None
+            self._engine_group.pending_shutdown_indices.discard(i)
         # Drop any stale failure count so a rebuilt engine reusing this slot
         # starts from a clean slate instead of inheriting a near-threshold count.
         self._consecutive_failures.pop(rollout_engine_id, None)

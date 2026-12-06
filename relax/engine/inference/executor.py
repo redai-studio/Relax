@@ -3,8 +3,9 @@
 """Execute admitted inference requests and release their permits."""
 
 import asyncio
+import json
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -93,6 +94,35 @@ def assign_backend_rids(request: AdmittedRequest, payload: dict[str, Any]) -> No
     request.engine_rids = rids
 
 
+class StreamOutcome:
+    """Track SGLang terminal events across HTTP chunk boundaries."""
+
+    def __init__(self) -> None:
+        self.tail = b""
+        self.done = False
+        self.error = False
+
+    def observe(self, chunk: bytes) -> None:
+        *lines, self.tail = (self.tail + chunk).split(b"\n")
+        for line in lines:
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                self.done = True
+            elif b'"error"' in data:
+                try:
+                    event = json.loads(data)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(event, dict) and ("error" in event or event.get("object") == "error"):
+                    self.error = True
+
+    @property
+    def finished(self) -> bool:
+        return self.done and not self.error
+
+
 class InferenceRequestExecutor:
     """Send requests to the targets admitted by the Manager."""
 
@@ -100,6 +130,7 @@ class InferenceRequestExecutor:
         self.role = Role(role)
         self.manager_handle = manager_handle
         self.client = client
+        self._response_watchers: set[asyncio.Task] = set()
 
     async def manager_call(self, method: str, *args: Any) -> Any:
         return await getattr(self.manager_handle, method).remote(*args)
@@ -167,11 +198,47 @@ class InferenceRequestExecutor:
     async def send(self, request: AdmittedRequest, build: Callable[[str], httpx.Request]) -> httpx.Response:
         upstream = build(request.target)
         request.dispatched = True
+
+        async def send_upstream() -> httpx.Response:
+            try:
+                return await self.client.send(upstream, stream=True)
+            except _NOT_SENT_ERRORS:
+                request.dispatched = False
+                raise
+
+        send = asyncio.create_task(send_upstream())
         try:
-            return await self.client.send(upstream, stream=True)
-        except _NOT_SENT_ERRORS:
-            request.dispatched = False
+            return await asyncio.shield(send)
+        except asyncio.CancelledError:
+
+            async def consume() -> None:
+                response = await send
+                if response.headers.get("content-type", "").startswith("text/event-stream"):
+                    outcome = StreamOutcome()
+                    try:
+                        async for chunk in response.aiter_bytes():
+                            outcome.observe(chunk)
+                    finally:
+                        await response.aclose()
+                    request.finished = outcome.finished and response.status_code < 500
+                else:
+                    await self._read_body(request, response)
+
+            self._watch_response(request, consume())
             raise
+
+    def _watch_response(self, request: AdmittedRequest, operation: Awaitable[Any]) -> None:
+        async def watch() -> None:
+            try:
+                await operation
+            except Exception as exc:
+                logger.warning("Lost response for request %s: %s", request.rid, exc)
+            if request.finished or not request.dispatched:
+                await self.manager_call("complete_request", request.permit)
+
+        watcher = asyncio.create_task(watch())
+        self._response_watchers.add(watcher)
+        watcher.add_done_callback(self._response_watchers.discard)
 
     async def read(self, request: AdmittedRequest, response: httpx.Response) -> bytes:
         """Read and close a non-streamed response.
@@ -179,6 +246,14 @@ class InferenceRequestExecutor:
         Only a reply below 500 reports the outcome; a 5xx may come from a
         Router or engine that still runs the request.
         """
+        read = asyncio.create_task(self._read_body(request, response))
+        try:
+            return await asyncio.shield(read)
+        except asyncio.CancelledError:
+            self._watch_response(request, read)
+            raise
+
+    async def _read_body(self, request: AdmittedRequest, response: httpx.Response) -> bytes:
         try:
             content = await response.aread()
         finally:

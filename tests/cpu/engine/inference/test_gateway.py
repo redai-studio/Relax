@@ -84,12 +84,14 @@ def _request(payload: dict, headers: tuple[tuple[bytes, bytes], ...] = ()) -> Re
 
 
 @pytest.mark.asyncio
-async def test_gateway_stream_disconnect_aborts_backend_request() -> None:
+@pytest.mark.parametrize("stream_error", [False, True])
+async def test_gateway_stream_disconnect_aborts_backend_request(stream_error) -> None:
     owner = _Owner()
     owner.inflight.add("disconnected")
     finished = asyncio.Event()
     sent = asyncio.Event()
 
+    owner.end_error_stream = SimpleNamespace(remote=AsyncMock())
     retain = AsyncMock()
     owner.retain_unfinished_request = SimpleNamespace(remote=retain)
 
@@ -110,6 +112,8 @@ async def test_gateway_stream_disconnect_aborts_backend_request() -> None:
         async def __aiter__(self):
             yield b"data: first\n\n"
             await finished.wait()
+            if stream_error:
+                yield b'data: {"error": "invalid second prompt"}\n\n'
             yield b"data: [DONE]\n\n"
 
         async def aclose(self):
@@ -132,7 +136,8 @@ async def test_gateway_stream_disconnect_aborts_backend_request() -> None:
         await response({"type": "http", "asgi": {"spec_version": "2.0"}}, receive, send)
         await asyncio.wait_for(finished.wait(), timeout=1)
         retain.assert_awaited_once_with("disconnected", "model-a", ("engine-rid",))
-        assert not owner.inflight
+        assert owner.inflight == ({"disconnected"} if stream_error else set())
+        assert owner.end_error_stream.remote.await_count == int(stream_error)
         assert upstream.is_closed
     finally:
         await gateway.close()

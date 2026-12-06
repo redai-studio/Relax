@@ -3,6 +3,7 @@
 """Admission and weight-update fences, independent of GPU libraries."""
 
 import asyncio
+from collections.abc import Awaitable
 from functools import wraps
 from typing import Any, Callable
 from uuid import uuid4
@@ -12,7 +13,9 @@ class AdmissionLedger:
     """One actor-loop ledger; drains yield so completions always make
     progress."""
 
-    def __init__(self) -> None:
+    def __init__(self, confirm_idle: Callable[[set[str]], Awaitable[None]]) -> None:
+        self.confirm_idle = confirm_idle
+        self.ended_streams: dict[str, str] = {}
         self.fences: set[str] = set()
         self.permits: set[str] = set()
         self.unfinished_requests: dict[str, tuple[str, tuple[str, ...]]] = {}
@@ -27,12 +30,19 @@ class AdmissionLedger:
         async with self.changed:
             self.permits.discard(token)
             self.unfinished_requests.pop(token, None)
+            self.ended_streams.pop(token, None)
             self.changed.notify_all()
 
     async def retain_unfinished(self, token: str, model_id: str, rids: tuple[str, ...]) -> None:
         async with self.changed:
             if token in self.permits:
                 self.unfinished_requests[token] = model_id, rids
+                self.changed.notify_all()
+
+    async def end_error_stream(self, token: str, model_id: str) -> None:
+        async with self.changed:
+            if token in self.permits:
+                self.ended_streams[token] = model_id
                 self.changed.notify_all()
 
     async def wait_for_active_requests(self, timeout: float) -> None:
@@ -46,7 +56,17 @@ class AdmissionLedger:
         # A failure or cancellation deliberately leaves the fence closed.
         self.fences.add(fence)
         async with self.changed:
-            await asyncio.wait_for(self.changed.wait_for(lambda: not self.permits), timeout=timeout)
+            await asyncio.wait_for(
+                self.changed.wait_for(lambda: self.permits <= self.ended_streams.keys()), timeout=timeout
+            )
+            if self.ended_streams:
+                # A batch error can end the stream before earlier prompts stop.
+                await asyncio.wait_for(self.confirm_idle(set(self.ended_streams.values())), timeout=timeout)
+                self.permits.difference_update(self.ended_streams)
+                for token in self.ended_streams:
+                    self.unfinished_requests.pop(token, None)
+                self.ended_streams.clear()
+                self.changed.notify_all()
 
 
 def managed_weight_update(fn: Callable[..., Any]) -> Callable[..., Any]:
