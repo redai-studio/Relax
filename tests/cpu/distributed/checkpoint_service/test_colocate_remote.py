@@ -113,3 +113,31 @@ def test_target_validation_waits_for_registration(monkeypatch):
         validation.result(timeout=5)
     memory.release()
     agent.deregister_memory.assert_called_once()
+
+
+@pytest.mark.parametrize("persistent,owns_buffer", [(False, True), (False, False), (True, True)])
+def test_ack_releases_colocate_staging_collectively_and_preserves_async(persistent, owns_buffer):
+    from relax.distributed.checkpoint_service.backends.shard_p2p.synchronizer import (
+        ShardP2PSynchronizer,
+        _PendingUpdate,
+    )
+
+    core = object.__new__(ShardP2PSynchronizer)
+    held, observed = {"source": object()}, []
+    core.failed, core._has_remote, core._has_ipc, core.persistent_targets = False, True, False, persistent
+    core._pending = _PendingUpdate(1, held)
+    core._wait_for_receivers = lambda *a, **kw: observed.append("ACK")
+
+    def release():
+        assert observed == ["ACK", "collective"] and core.retained_sources is held
+        observed.append("release")
+
+    def phase(action):
+        observed.append("collective")
+        return action()
+
+    core._phase = phase
+    core._writer = SimpleNamespace(release_buffers=release) if owns_buffer else None
+    core.finish(version=1)
+    assert observed == (["ACK"] if persistent else ["ACK", "collective"] + (["release"] if owns_buffer else []))
+    assert core.completed_version == 1 and core.retained_sources is None

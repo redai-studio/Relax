@@ -8,11 +8,21 @@ from collections.abc import Callable, Sequence
 
 import torch
 
+from .weight_sync_rpc import (
+    COLOCATE_NIXL_LOADER as COLOCATE_NIXL_LOADER,
+)
+from .weight_sync_rpc import (
+    EXPERT_IPC_LOADER as EXPERT_IPC_LOADER,
+)
+from .weight_sync_rpc import (
+    TP_IPC_LOADER as TP_IPC_LOADER,
+)
+from .weight_sync_rpc import (
+    normalize_shard_control_response as normalize_shard_control_response,
+)
+
 
 EXPERT_SLICE_LOADER = "relax.backends.sglang.weight_loader.load_expert_slices"
-EXPERT_IPC_LOADER = "relax.backends.sglang.shard_p2p_weight_loader.control"
-TP_IPC_LOADER = "relax.backends.sglang.shard_p2p_weight_loader.control_tp"
-COLOCATE_NIXL_LOADER = "relax.backends.sglang.shard_p2p_weight_loader.control_remote"
 NATIVE_SYNC_FENCE_LOADER = "relax.backends.sglang.weight_loader.fence_native_weights"
 _SLICE_PREFIX = "relax.expert_slice.v1:"
 _PARAMETER = re.compile(r"model\.layers\.\d+\.mlp\.experts\.(w13_weight|w2_weight)")
@@ -33,33 +43,6 @@ def supports_expert_shard_layout(get: Callable[[str], object]) -> bool:
     return (
         (get("dp_size"), get("ep_size")) == (1, 1) and get("quantization") is None and not get("enable_dp_attention")
     )
-
-
-def normalize_shard_control_response(response: dict | None, load_format: str | None) -> dict | None:
-    """DP schedulers can return the same TP-group reply separated by pipes."""
-    if load_format not in (COLOCATE_NIXL_LOADER, EXPERT_IPC_LOADER, TP_IPC_LOADER):
-        return response
-    if not response or response.get("success") is not True:
-        return response
-    message = response.get("message", "").lstrip()
-    if not message.startswith("{"):
-        return response
-
-    decoder = json.JSONDecoder()
-    reply, end = decoder.raw_decode(message)
-    first_reply = message[:end]
-    remaining = message[end:].strip()
-    if not remaining:
-        return response
-    while remaining:
-        if not remaining.startswith("|"):
-            raise ValueError("Invalid SGLang shard control reply separator")
-        remaining = remaining[1:].lstrip()
-        duplicate, end = decoder.raw_decode(remaining)
-        if duplicate != reply:
-            raise ValueError("SGLang DP schedulers disagree on the shard control reply")
-        remaining = remaining[end:].strip()
-    return {**response, "message": first_reply}
 
 
 def fence_native_weights(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]]) -> None:

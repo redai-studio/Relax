@@ -5,6 +5,7 @@ from concurrent.futures import Future
 
 import torch
 
+from .rectangle_batch import IPC_DTYPES
 from .remote.plan import PACKED_TARGET_ENCODING
 from .remote.transport import BufferedWriter
 
@@ -86,7 +87,7 @@ def send_remote_shards(
                 name = write["source"]
                 if name not in flats:
                     source = sources[name]
-                    if not source.is_cuda or source.dtype != torch.bfloat16 or not source.is_contiguous():
+                    if not source.is_cuda or str(source.dtype) not in IPC_DTYPES or not source.is_contiguous():
                         raise RuntimeError("Remote shard source storage changed")
                     flats[name] = source.view(torch.uint8).view(-1)
                 flat = flats[name]
@@ -101,12 +102,12 @@ def send_remote_shards(
                     or (
                         column_stride != 1
                         and (
-                            column_stride <= 0
+                            sources[name].dtype != torch.bfloat16
+                            or column_stride <= 0
                             or column_stride % 2
                             or write["src_stride"] != 2
                             or write["src_offset"] % 2
                             or write["row_bytes"] % 2
-                            or buffer.numel() % 2
                             or write["row_bytes"] > buffer.numel()
                         )
                     )
@@ -122,6 +123,8 @@ def send_remote_shards(
                 while row < write["rows"]:
                     width = write["row_bytes"]
                     if width <= buffer.numel():
+                        if column_stride != 1:
+                            cursor += cursor % 2
                         count_rows = min(write["rows"] - row, (buffer.numel() - cursor) // width)
                         if not count_rows:
                             flush()
