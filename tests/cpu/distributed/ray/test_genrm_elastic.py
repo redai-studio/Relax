@@ -39,6 +39,30 @@ def prepare(replica, _deadline):
     replica.endpoint = EXTRA
 
 
+@pytest.mark.parametrize(("direction", "target"), [("out", 1), ("in", 2)])
+def test_already_satisfied_absolute_target_is_a_noop(direction, target):
+    pool = GenRMElasticPool(1, {0: BASELINE})
+    _, expand_id = pool.reserve("out", 2, 10)
+    pool.execute(expand_id, prepare)
+    if direction == "in":
+        _, shrink_id = pool.reserve("in", 1, 10)
+        pool.execute(shrink_id, prepare)
+
+    before = pool.describe()
+    history = pool.list_requests(direction, status=None)
+    receipt, launch = pool.reserve(direction, target, 10)
+
+    assert receipt == {
+        "status": "NOOP",
+        "request_id": None,
+        "current_replicas": before["current_replicas"],
+        "target_replicas": target,
+    }
+    assert launch is None
+    assert pool.describe() == before
+    assert pool.list_requests(direction, status=None) == history
+
+
 def test_pending_replica_is_hidden_and_shrink_waits_for_admitted_request():
     pool = GenRMElasticPool(1, {0: BASELINE})
     preparing, can_publish = Event(), Event()

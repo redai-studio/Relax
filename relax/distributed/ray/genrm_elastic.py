@@ -284,21 +284,17 @@ class GenRMElasticPool:
                     "error_message": f"Scale request {pending.request_id} is in progress",
                 }, None
             count = self._baseline_count + len(self._extra)
-            if (direction == "out" and target < count) or (direction == "in" and target > count):
-                return {
-                    "status": "INVALID",
-                    "error_message": f"Cannot scale {direction} from {count} to {target}",
-                }, None
-            selected = () if direction == "out" else self._select_scale_in(target, urls, force=force)
-            target_total = target or count - sum(rank in self._extra for rank in selected)
-            if target == count and not dry_run:
+            target_met = target > 0 and (count >= target if direction == "out" else count <= target)
+            if target_met and not dry_run:
                 return {
                     "status": "NOOP",
                     "request_id": None,
                     "current_replicas": count,
-                    "target_replicas": target_total,
+                    "target_replicas": target,
                 }, None
 
+            selected = () if direction == "out" else self._select_scale_in(target, urls, force=force)
+            target_total = target or count - sum(rank in self._extra for rank in selected)
             request_id = uuid4().hex
             if direction == "out":
                 request = ScaleOutRequest(
