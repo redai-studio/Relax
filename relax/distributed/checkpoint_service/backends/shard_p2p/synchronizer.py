@@ -53,16 +53,24 @@ class ShardP2PSynchronizer:
         update_loader: str,
         validate_devices,
         agent_future: Future | None = None,
+        persistent_targets: bool = False,
+        staging_bytes: int = 64 << 20,
     ) -> None:
         self.source, self.group, self.engines = source, process_group, engines
         self.serialize, self.control_loader, self.update_loader = serialize, control_loader, update_loader
         self.validate_devices = validate_devices
         self._agent_future = agent_future
+        if type(staging_bytes) is not int or staging_bytes <= 0:
+            raise ValueError("Shard staging capacity must be a positive byte count")
+        self.persistent_targets = persistent_targets
+        self.staging_bytes = staging_bytes
         self.rank = dist.get_rank(self.group)
         self.needs_seed, self.failed = True, False
         self.disabled = False
         self.completed_version = None
         self._has_remote = False
+        self._has_ipc = True
+        self._replica_enabled = False
         self._pending = None
         self.geometry = self._phase(source.describe)
         self.context_parallel_size, self.expert_tensor_parallel_size = source.parallel_sizes
@@ -165,7 +173,8 @@ class ShardP2PSynchronizer:
                             serialized_named_tensors=serialized,
                             load_format=(
                                 COLOCATE_NIXL_LOADER
-                                if pair[0]["op"] == "bind_epoch" or "epoch_generation" in pair[0]
+                                if pair[0]["op"] in ("bind_epoch", "retire", "replica_bootstrap", "replica_configure")
+                                or "epoch_generation" in pair[0]
                                 else self.control_loader
                                 if pair[0]["op"] in ("describe_tp", "prepare", "seed")
                                 else self.update_loader
@@ -356,6 +365,7 @@ class ShardP2PSynchronizer:
                         writes=prepared_writes[tp_rank],
                         plan_hash=self._plan_hashes[tp_rank],
                         audit_native=audit_native,
+                        **({"persistent_targets": True} if self.persistent_targets else {}),
                     )
                     for tp_rank in range(self.tp_size)
                 ]
@@ -365,12 +375,14 @@ class ShardP2PSynchronizer:
 
         commands = self._phase(prepare)
         self._negotiate_delivery(commands, endpoints, delivery_builders)
-        if self._has_remote and not self._remote_senders_available():
+        if not self.persistent_targets and self._has_remote and not self._remote_senders_available():
             if active:
                 raise RuntimeError("Active Colocate Shard P2P lost NIXL sender capability")
             self.disabled = True
         if not self.disabled:
             self._fanout(commands)
+            if self._replica_enabled:
+                self._initialize_replica_groups(version)
         self.needs_seed = False
 
     def _remote_senders_available(self) -> bool:
@@ -429,12 +441,14 @@ class ShardP2PSynchronizer:
 
             if self.rank != 0:
                 return None
-            bindings, needed = [], [[] for _ in range(self.geometry["source_world_size"])]
+            bindings, capabilities = [], []
+            needed = [[] for _ in range(self.geometry["source_world_size"])]
             remote_by_owner = [{} for _ in needed]
             remote_plans = {}
             remote_layouts = {}
             self._remote_validators = {}
             self._packed_manifests = {}
+            ordinary_shapes = [command["geometry"].get("ordinary_targets", {}) for command in commands[0]]
             for pair, response in zip(commands, responses, strict=True):
                 if not isinstance(response, Mapping) or response.get("success") is not True:
                     raise ValueError("Missing successful expert prepare response")
@@ -447,46 +461,26 @@ class ShardP2PSynchronizer:
                     )
                     binding = dict(result, plan_hash=fingerprint(result))
                     identity = {key: command[key] for key in ("session", "engine", "tp_rank", "version", "nonce")}
+                    replica_parameters = reply.get("replica_parameters")
                     if reply != dict(
                         identity=identity,
                         receiver=binding["delivery"]["receiver"],
                         logical_plan_hash=binding["logical_plan_hash"],
                         plan_hash=binding["plan_hash"],
+                        **({"replica_parameters": replica_parameters} if self.persistent_targets else {}),
                     ):
                         raise ValueError("Expert receiver feedback differs from the actual source delivery")
                     command["delivery_hash"] = binding["plan_hash"]
                     bindings.append(binding)
+                    capabilities.append(replica_parameters)
                     local = set(binding["delivery"]["routes"]["cuda_ipc"])
                     remote = set(binding["delivery"]["routes"]["nixl"])
                     if remote:
                         target = f"{command['engine']}-{tp_rank}"
                         remote_writes = [write for write in command["writes"] if write["id"] in remote]
                         remote_plans[target] = dict(writes=remote_writes)
-                        validator = self._remote_validators[target] = ReceiptValidator(remote_plans[target])
                         shapes = self.source.target_layouts(command["geometry"])
-                        layout = remote_layouts[target] = {
-                            write["param"]: shapes[write["param"]] for write in remote_writes
-                        }
-                        packed = None
-                        if Envs.RELAX_COLOCATE_PINNED_NIXL_TARGET:
-                            packed = packed_target_regions(
-                                remote_writes, {name: value["nbytes"] for name, value in layout.items()}
-                            )
-                            wire_sizes = {
-                                name: sum(region["rows"] * region["row_bytes"] for region in regions.values())
-                                for name, regions in packed.items()
-                            }
-                            self._packed_manifests[target] = fingerprint(packed), wire_sizes
-                        for write in remote_writes:
-                            owner = remote_by_owner[write["source_rank"]].setdefault(
-                                target, dict(writes=[], plan_hash=validator.plan_hash)
-                            )
-                            owner["writes"].append(write)
-                            if packed is not None:
-                                name, identity = write["param"], write["id"]
-                                owner.setdefault("packed_regions", {}).setdefault(name, {})[identity] = packed[name][
-                                    identity
-                                ]
+                        remote_layouts[target] = {write["param"]: shapes[write["param"]] for write in remote_writes}
                     by_source = [set() for _ in needed]
                     for write in command.pop("writes"):
                         if write["id"] in local:
@@ -502,14 +496,57 @@ class ShardP2PSynchronizer:
                     for start in range(0, len(bindings), width)
                 ],
             )
+            self._replica_configs = {}
+            if self.persistent_targets:
+                from .replicas import partition_writes, replica_configurations, wire_writes
+
+                self._replica_configs = replica_configurations(
+                    bindings,
+                    capabilities,
+                    remote_layouts,
+                    self.tp_size,
+                    ordinary_shapes=ordinary_shapes,
+                    plans=remote_plans,
+                    staging_bytes=self.staging_bytes,
+                )
+                for target, config in self._replica_configs.items():
+                    writes = remote_plans[target]["writes"]
+                    remote_plans[target]["writes"] = partition_writes(
+                        wire_writes(writes, config["transpose_shapes"]),
+                        config["layouts"],
+                        config["parameters"],
+                        int(target.split("-")[0]),
+                        self.engine_count,
+                    )
+            for target, plan in remote_plans.items():
+                validator = self._remote_validators[target] = ReceiptValidator(plan)
+                packed = None
+                if not self.persistent_targets and Envs.RELAX_COLOCATE_PINNED_NIXL_TARGET:
+                    packed = packed_target_regions(
+                        plan["writes"], {name: value["nbytes"] for name, value in remote_layouts[target].items()}
+                    )
+                    wire_sizes = {
+                        name: sum(region["rows"] * region["row_bytes"] for region in regions.values())
+                        for name, regions in packed.items()
+                    }
+                    self._packed_manifests[target] = fingerprint(packed), wire_sizes
+                for write in plan["writes"]:
+                    owner = remote_by_owner[write["source_rank"]].setdefault(
+                        target, dict(writes=[], plan_hash=validator.plan_hash)
+                    )
+                    owner["writes"].append(write)
+                    if packed is not None:
+                        name, identity = write["param"], write["id"]
+                        owner.setdefault("packed_regions", {}).setdefault(name, {})[identity] = packed[name][identity]
             self._receiver_plan_hashes = tuple(binding["plan_hash"] for binding in bindings)
             self._remote_expected_by_owner = tuple(frozenset(owner) for owner in remote_by_owner)
             return needed, remote_by_owner, remote_plans, remote_layouts
 
         details = self._phase(read)
-        config = [(details[0], bool(details[2])) if self.rank == 0 else None]
+        config = [(details[0], bool(details[2]), bool(self._replica_configs)) if self.rank == 0 else None]
         dist.broadcast_object_list(config, src=0, group=self.group)
-        needed, self._has_remote = config[0]
+        needed, self._has_remote, self._replica_enabled = config[0]
+        self._has_ipc = not self.persistent_targets or any(keys for owner in needed for keys in owner)
         self._needed_keys_by_slot = tuple(needed[self.rank])
         if self._has_remote:
             slots = [None]
@@ -517,6 +554,79 @@ class ShardP2PSynchronizer:
             self._remote_local_plans = slots[0]
             self._remote_plans = details[2] if self.rank == 0 else None
             self._remote_layouts = details[3] if self.rank == 0 else None
+
+    def _replica_commands(
+        self, operation: str, version: int, *, manifests: dict | None = None, receipts: dict | None = None
+    ) -> list | None:
+        if self.rank != 0:
+            return None
+        commands = []
+        for engine in range(self.engine_count):
+            pair = []
+            for tp in range(self.tp_size):
+                target = f"{engine}-{tp}"
+                command = dict(
+                    op=operation, session=self.session, engine=engine, tp_rank=tp, version=version, nonce=uuid4().hex
+                )
+                if manifests is None:
+                    command["config"] = self._replica_configs[target]
+                else:
+                    command.update(
+                        epoch_generation=manifests[target]["generation"],
+                        delivery_hash=self._receiver_plan_hashes[engine * self.tp_size + tp],
+                        source_receipts=receipts[target],
+                    )
+                pair.append(command)
+            commands.append(pair)
+        return commands
+
+    def _initialize_replica_groups(self, version: int) -> None:
+        commands = self._phase(lambda: self._replica_commands("replica_bootstrap", version))
+        responses = self._fanout(commands)
+
+        def configure():
+            if self.rank != 0:
+                return None
+            bootstraps = json.loads(responses[0]["message"])["shard_p2p_replica_bootstrap"]
+            commands = self._replica_commands("replica_configure", version)
+            for pair in commands:
+                for tp, command in enumerate(pair):
+                    command["bootstrap"] = bootstraps[tp]["bootstrap"]
+            return commands
+
+        self._fanout(self._phase(configure))
+
+    def _gather_replicas(self, manifests: dict, receipts: dict | None, version: int) -> None:
+        commands = self._phase(
+            lambda: self._replica_commands("replica_ready", version, manifests=manifests, receipts=receipts)
+        )
+        responses = self._fanout(commands)
+
+        def gather():
+            if self.rank != 0:
+                return None
+            ready = [json.loads(response["message"])["shard_p2p_replica_ready"] for response in responses]
+            commands = self._replica_commands("replica_gather", version, manifests=manifests, receipts=receipts)
+            for engine, pair in enumerate(ready):
+                if len(pair) != self.tp_size:
+                    raise RuntimeError("Replica preflight omitted a TP worker")
+                for tp, value in enumerate(pair):
+                    target = f"{engine}-{tp}"
+                    if value != dict(
+                        target=target,
+                        session=self.session,
+                        version=version,
+                        generation=manifests[target]["generation"],
+                        config_hash=fingerprint(self._replica_configs[target]),
+                        receipt_hash=fingerprint(receipts[target]),
+                    ):
+                        raise RuntimeError("Replica preflight changed a participant or completion receipt")
+            for pair in commands:
+                for tp, command in enumerate(pair):
+                    command["ready"] = [values[tp] for values in ready]
+            return commands
+
+        self._fanout(self._phase(gather))
 
     def _send_remote(self, sources: Mapping[str, torch.Tensor], version: int) -> tuple[dict, dict | None]:
         """Bind fresh receiver addresses, then collect actual owner DONE
@@ -578,7 +688,16 @@ class ShardP2PSynchronizer:
                                 or len(manifest["persistent_registration_key"]) != 32
                             )
                         )
-                        or (memory_type == "VRAM" and manifest.get("persistent_registration_key") is not None)
+                        or (
+                            memory_type == "VRAM"
+                            and manifest.get("persistent_registration_key") is not None
+                            and not (
+                                self.persistent_targets
+                                and type(manifest["persistent_registration_key"]) is str
+                                and len(manifest["persistent_registration_key"]) == 32
+                            )
+                        )
+                        or (self.persistent_targets and memory_type != "VRAM")
                         or type(device_id) is not int
                         or device_id != (0 if memory_type == "DRAM" else manifest["gpu_id"])
                         or manifest.get("target_encoding") != encoding
@@ -589,7 +708,7 @@ class ShardP2PSynchronizer:
                         or any(
                             manifest["params"][name].get("nbytes") != layout[name]["nbytes"]
                             or manifest["params"][name].get("wire_nbytes") != wire_sizes.get(name)
-                            or manifest["params"][name].get("dtype") != str(torch.bfloat16)
+                            or manifest["params"][name].get("dtype") != layout[name].get("dtype", str(torch.bfloat16))
                             or type(manifest["params"][name].get("address")) is not int
                             or manifest["params"][name]["address"] <= 0
                             for name in expected
@@ -619,6 +738,7 @@ class ShardP2PSynchronizer:
                 version=version,
                 writer=getattr(self, "_writer", None),
                 agent_future=self._agent_future,
+                buffer_bytes=self.staging_bytes,
             )
             return receipts
 
@@ -641,6 +761,8 @@ class ShardP2PSynchronizer:
             return routed
 
         receipts = self._phase(route)
+        if self._replica_enabled:
+            self._gather_replicas(manifests[0], receipts, version)
         return manifests[0], receipts
 
     def update(self, weights: Mapping[str, torch.Tensor], *, version: int) -> None:
@@ -779,11 +901,12 @@ class ShardP2PSynchronizer:
 
     def finish(self, *, version: int) -> None:
         self.wait_for_apply(version=version)
-        if self._has_remote:
+        if self._has_remote and not self.persistent_targets:
             writer = getattr(self, "_writer", None)
             self._phase(lambda: writer.release_buffers() if writer is not None else None)
         pending = self._pending
         pending.sources = None
-        self._phase(torch.cuda.ipc_collect)
+        if self._has_ipc:
+            self._phase(torch.cuda.ipc_collect)
         self.completed_version = pending.version
         self._pending = None
