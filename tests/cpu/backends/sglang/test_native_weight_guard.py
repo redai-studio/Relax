@@ -2,6 +2,7 @@
 
 import json
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,9 +13,24 @@ import torch.multiprocessing as mp
 
 from relax.backends.sglang.shard_p2p_weight_loader import _control_tp
 from relax.backends.sglang.weight_sync_guard import (
-    _NATIVE_WEIGHT_OPERATIONS,
     _guard_native_weights,
+    commit_native_weight_lease,
     install_native_weight_guard,
+)
+
+
+NATIVE_MUTATIONS = (
+    "release_memory_occupation",
+    "resume_memory_occupation",
+    "begin_weight_update",
+    "end_weight_update",
+    "post_process_weights",
+    "finalize_pending_bf16_weights",
+    "update_weights_from_disk",
+    "update_weights_from_distributed",
+    "update_weights_from_tensor",
+    "update_weights_from_ipc",
+    "check_weights",
 )
 
 
@@ -47,7 +63,7 @@ def _guarded_manager_type():
     def finalize(self):
         self.effects.append("finalize_pending_bf16_weights")
 
-    for name in _NATIVE_WEIGHT_OPERATIONS:
+    for name in NATIVE_MUTATIONS:
         setattr(Manager, name, finalize if name == "finalize_pending_bf16_weights" else operation(name))
     return Manager
 
@@ -63,29 +79,59 @@ def native_guard(monkeypatch):
     return manager, guard
 
 
-def _native_guard_worker(rank, rendezvous):
+def _native_guard_worker(rank, rendezvous, output):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
         manager_type = _guarded_manager_type()
         install_native_weight_guard(manager_type)
-        manager = manager_type(dist.group.WORLD)
-        guard = _guard_native_weights(manager, "initial")
-        guard.failed = rank == 0
-        with pytest.raises(RuntimeError, match="lifetime guard rejected"):
-            manager.release_memory_occupation(None)
-        assert not manager.effects and guard.failed
+        checked = []
+        for name in NATIVE_MUTATIONS:
+            manager = manager_type(dist.group.WORLD)
+            guard = _guard_native_weights(manager, "initial")
+            if rank == 0:
+                guard.lease.begin("one remote reader", 2, "delivery")
+            try:
+                getattr(manager, name)(*(() if name == "finalize_pending_bf16_weights" else (None,)))
+            except RuntimeError as error:
+                assert "lifetime guard rejected" in str(error)
+            else:
+                raise AssertionError("A peer freed an allocation before remote completion")
+            assert not manager.effects and guard.lease.failed
+            checked.append(name)
+        # Completing this rank's native registrations alone cannot unlock it.
+        # A peer still waiting on DONE must keep the whole group quarantined.
+        for complete in (False, True):
+            manager = manager_type(dist.group.WORLD)
+            guard = _guard_native_weights(manager, "initial")
+            identity = guard.lease.begin("session", 2, f"delivery-{rank}")
+            target = object()
+            guard.lease.add(target, 2)
+            if rank == 0 or complete:
+                guard.lease.complete(target)
+            if complete:
+                commit_native_weight_lease(manager.runners[0].model, identity, dist.group.WORLD)
+                assert manager.release_memory_occupation(None) == "release_memory_occupation"
+                assert guard.lease.active is None and not guard.lease.failed
+            else:
+                with pytest.raises(RuntimeError, match="completion was not agreed"):
+                    commit_native_weight_lease(manager.runners[0].model, identity, dist.group.WORLD)
+                assert guard.lease.active == identity and guard.lease.failed and not manager.effects
+        Path(output, f"{rank}.json").write_text(json.dumps(checked))
     finally:
         dist.destroy_process_group()
 
 
-def test_native_guard_one_failed_rank_blocks_tp_peers(tmp_path):
-    mp.spawn(_native_guard_worker, args=((tmp_path / "gloo-store").as_uri(),), nprocs=2, join=True)
+def test_native_guard_one_busy_rank_rejects_all_tp_mutations_without_hanging(tmp_path):
+    rendezvous = (tmp_path / "gloo-store").as_uri()
+    mp.spawn(_native_guard_worker, args=(rendezvous, str(tmp_path)), nprocs=2, join=True)
+    for rank in range(2):
+        assert json.loads((tmp_path / f"{rank}.json").read_text()) == list(NATIVE_MUTATIONS)
 
 
 def test_real_scheduler_manager_rejects_mutations_after_ipc_failure(monkeypatch):
     updater = pytest.importorskip("sglang.srt.managers.scheduler_components.weight_updater")
     manager_type = updater.SchedulerWeightUpdaterManager
-    operations = [name for name in _NATIVE_WEIGHT_OPERATIONS if callable(getattr(manager_type, name, None))]
+    operations = [name for name in NATIVE_MUTATIONS if callable(getattr(manager_type, name, None))]
     for name in operations:
         monkeypatch.setattr(manager_type, name, getattr(manager_type, name))
     install_native_weight_guard(manager_type)
