@@ -62,10 +62,9 @@ class _WorkerWeightGuard:
         models = _native_models(self.manager)
         if not models or any(not isinstance(model, torch.nn.Module) for model in models):
             raise RuntimeError("Native weight guard cannot resolve every actual model")
-        if any(getattr(model, "_relax_native_weight_lease", self.lease) is not self.lease for model in models):
+        if any(getattr(model, "_relax_native_weight_guard", self) is not self for model in models):
             raise RuntimeError("Native weights belong to another allocation lease")
         for model in models:
-            model._relax_native_weight_lease = self.lease
             model._relax_native_weight_guard = self
         self.models = models
 
@@ -76,7 +75,6 @@ def native_weight_lease(model: Any) -> Any:
     guard = getattr(model, "_relax_native_weight_guard", None)
     if (
         not isinstance(guard, _WorkerWeightGuard)
-        or getattr(model, "_relax_native_weight_lease", None) is not guard.lease
         or not any(candidate is model for candidate in guard.models)
         or not any(candidate is model for candidate in _native_models(guard.manager))
     ):

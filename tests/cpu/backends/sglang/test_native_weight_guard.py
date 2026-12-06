@@ -13,10 +13,24 @@ import torch.multiprocessing as mp
 
 from relax.backends.sglang.shard_p2p_weight_loader import _control_tp
 from relax.backends.sglang.weight_sync_guard import (
-    _NATIVE_WEIGHT_OPERATIONS,
     _guard_native_weights,
     commit_native_weight_lease,
     install_native_weight_guard,
+)
+
+
+NATIVE_MUTATIONS = (
+    "release_memory_occupation",
+    "resume_memory_occupation",
+    "begin_weight_update",
+    "end_weight_update",
+    "post_process_weights",
+    "finalize_pending_bf16_weights",
+    "update_weights_from_disk",
+    "update_weights_from_distributed",
+    "update_weights_from_tensor",
+    "update_weights_from_ipc",
+    "check_weights",
 )
 
 
@@ -49,7 +63,7 @@ def _guarded_manager_type():
     def finalize(self):
         self.effects.append("finalize_pending_bf16_weights")
 
-    for name in _NATIVE_WEIGHT_OPERATIONS:
+    for name in NATIVE_MUTATIONS:
         setattr(Manager, name, finalize if name == "finalize_pending_bf16_weights" else operation(name))
     return Manager
 
@@ -71,7 +85,7 @@ def _native_guard_worker(rank, rendezvous, output):
         manager_type = _guarded_manager_type()
         install_native_weight_guard(manager_type)
         checked = []
-        for name in _NATIVE_WEIGHT_OPERATIONS:
+        for name in NATIVE_MUTATIONS:
             manager = manager_type(dist.group.WORLD)
             guard = _guard_native_weights(manager, "initial")
             if rank == 0:
@@ -111,13 +125,13 @@ def test_native_guard_one_busy_rank_rejects_all_tp_mutations_without_hanging(tmp
     rendezvous = (tmp_path / "gloo-store").as_uri()
     mp.spawn(_native_guard_worker, args=(rendezvous, str(tmp_path)), nprocs=2, join=True)
     for rank in range(2):
-        assert json.loads((tmp_path / f"{rank}.json").read_text()) == list(_NATIVE_WEIGHT_OPERATIONS)
+        assert json.loads((tmp_path / f"{rank}.json").read_text()) == list(NATIVE_MUTATIONS)
 
 
 def test_real_scheduler_manager_rejects_mutations_after_ipc_failure(monkeypatch):
     updater = pytest.importorskip("sglang.srt.managers.scheduler_components.weight_updater")
     manager_type = updater.SchedulerWeightUpdaterManager
-    operations = [name for name in _NATIVE_WEIGHT_OPERATIONS if callable(getattr(manager_type, name, None))]
+    operations = [name for name in NATIVE_MUTATIONS if callable(getattr(manager_type, name, None))]
     for name in operations:
         monkeypatch.setattr(manager_type, name, getattr(manager_type, name))
     install_native_weight_guard(manager_type)
