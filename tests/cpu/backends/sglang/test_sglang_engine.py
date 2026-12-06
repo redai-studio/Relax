@@ -222,8 +222,17 @@ def test_draft_weights_cpu_backup_follows_mtp_and_speculative_config(
     assert _enable_draft_weights_cpu_backup(args, overrides) is expected
 
 
-@pytest.mark.parametrize("omni", [False, True])
-def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engine_module, omni):
+@pytest.mark.parametrize(
+    ("omni", "worker_layout", "ordinary_protocol"),
+    [
+        (False, {"ep_size": 1}, 1),
+        (True, {"ep_size": 16}, 0),
+        (False, {"ep_size": 1, "dp_size": 2, "enable_dp_attention": True}, 0),
+    ],
+)
+def test_expert_sync_layout_uses_runtime_overrides(
+    monkeypatch, expert_sync_engine_module, omni, worker_layout, ordinary_protocol
+):
     from relax.utils import misc
 
     module = expert_sync_engine_module
@@ -236,6 +245,10 @@ def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engi
         "model_path": "/test/runtime-model",
         "tp_size": 16,
         "ep_size": 16,
+        "pp_size": 1,
+        "dp_size": 1,
+        "enable_dp_attention": False,
+        "internal_states": [worker_layout],
         "enable_eplb": True,
         "moe_dp_size": 1,
         "ignored_server_field": "ignored",
@@ -253,6 +266,7 @@ def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engi
     monkeypatch.setattr(module.requests, "get", get)
     monkeypatch.setattr(misc, "get_hf_config", config)
     result = engine.get_expert_weight_sync_layout()
+    assert result["ordinary_tp_protocol"] == ordinary_protocol
     assert result["enable_eplb"] is True
     assert result["num_experts"] == 896
     assert result["num_shared_experts"] == 1
@@ -521,9 +535,18 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
 
 
 @pytest.mark.parametrize(
-    "existing", [None, [], ["custom.loader"], ["relax.backends.sglang.weight_loader.load_expert_slices"]]
+    ("existing", "shard_p2p"),
+    [
+        (None, False),
+        ([], False),
+        (["custom.loader"], False),
+        (["relax.backends.sglang.weight_loader.load_expert_slices"], False),
+        (["custom.loader"], True),
+    ],
 )
-def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sglang_engine_module, existing):
+def test_expert_slice_loader_registration_preserves_user_loaders(
+    monkeypatch, sglang_engine_module, existing, shard_p2p
+):
     module = sglang_engine_module
     monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", [("custom_weight_loader", list, None)]))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda value: value)
@@ -542,6 +565,7 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         fp16=False,
         use_rollout_indexer_replay=False,
         colocate=True,
+        use_shard_p2p_weight_sync=shard_p2p,
     )
     result, _ = module._compute_server_args(
         args,
@@ -553,9 +577,16 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         base_gpu_id=0,
         sglang_overrides={"custom_weight_loader": existing},
     )
-    from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
+    from relax.backends.sglang.weight_loader import (
+        EXPERT_IPC_LOADER,
+        EXPERT_SLICE_LOADER,
+        NATIVE_SYNC_FENCE_LOADER,
+        TP_IPC_LOADER,
+    )
 
     expected = list(dict.fromkeys([*(existing or []), EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER]))
+    if shard_p2p:
+        expected.extend([EXPERT_IPC_LOADER, TP_IPC_LOADER])
     assert result["custom_weight_loader"] == expected
     assert result["custom_weight_loader"] is not existing
 

@@ -404,10 +404,24 @@ class Actor(Base):
                 self.actor_model.update_weights()
             return False
 
+        weights_updated = False
         if self.config.hybrid:
             refs = self.actor_model.train_hybrid(self.step)
         elif self.config.fully_async:
             refs = self.actor_model.train_fully_async(self.step)
+        elif (
+            getattr(self.config, "use_shard_p2p_weight_sync", False)
+            and self.config.colocate
+            and self.config.train_backend == "megatron"
+            and self._recovery.state is None
+            and self.rollout_manager is not None
+            and not is_offline_mode(self.config)
+            and not (self.config.debug_train_only or self.config.debug_rollout_only)
+        ):
+            # Every rank prepares its local source as soon as training finishes.
+            # The weight update agrees on training results before touching Rollout.
+            refs = self.actor_model.async_inference_call("train_and_update_weights", self.step)
+            weights_updated = True
         else:
             refs = self.actor_model.async_train(self.step)
         self._recovery.wait(refs)
@@ -420,6 +434,7 @@ class Actor(Base):
                     has_rollout=self.rollout_manager is not None,
                     managed=self._managed_lora_publication,
                     settle=self._recovery.wait,
+                    weights_updated=weights_updated,
                 )
             )
             if not synchronized:
