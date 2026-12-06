@@ -270,6 +270,7 @@ def test_hybrid_training_uses_the_same_stages_with_or_without_recovery(enabled):
     "mode,outcome",
     [
         ("colocate", "success"),
+        ("shard_p2p", "success"),
         ("colocate", "paused"),
         ("hybrid", "success"),
         ("fully_async", "success"),
@@ -309,7 +310,13 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
     monkeypatch.setattr(inference_sync, "check_services_health", Mock(return_value=(True, False)))
     execute = actor_module.Actor.func_or_class._execute_training
     rank = Mock()
+    in_worker = mode == "shard_p2p" and not enabled
+    use_shard_p2p = mode == "shard_p2p"
+    if use_shard_p2p:
+        mode = "colocate"
     train = {"colocate": rank.train, "hybrid": rank.train_hybrid, "fully_async": rank.train_async}[mode]
+    if in_worker:
+        train = rank.train_and_update_weights
     train.remote.return_value = "training"
 
     def send_weights(rollout_id, rollout_only=False, actor_fwd_only=False):
@@ -329,6 +336,8 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
         config=SimpleNamespace(
             hybrid=mode == "hybrid",
             fully_async=mode != "colocate",
+            colocate=mode == "colocate",
+            use_shard_p2p_weight_sync=use_shard_p2p,
             num_critic_only_steps=0,
             num_rollout=5,
             train_backend="megatron",
@@ -355,7 +364,8 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
         if outcome != "paused":
             if mode != "colocate":
                 expected += ["wait_recorded"]
-            expected += ["tail"]
+            if not in_worker:
+                expected += ["tail"]
             if outcome == "success":
                 if mode == "colocate":
                     expected += ["flushed"]
