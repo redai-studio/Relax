@@ -25,15 +25,15 @@ with a rebuilt image: a checkout alone cannot install the new native entry
 points into an older image. Existing feature gates and native fallbacks remain;
 this does not establish binary or numerical compatibility across GPU families.
 
-| Image                    | Shared Qwen model source patches | Optimized TP4 recipe                                | Qwen3.8 SGLang rollout                                                         |
-| ------------------------ | -------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------ |
-| CUDA 13 / 280G Blackwell | Included                         | Build configured; hardware acceptance pending       | Unified SGLang 0.5.21 source                                                   |
-| CUDA 13 / Hopper         | Included                         | HybridEP build added; TP4-only dependencies omitted | Unified source; Hopper acceptance pending                                      |
-| CUDA 12.9 / Hopper       | Included                         | Not enabled; no CUDA 13 libraries installed         | Existing SGLang 0.5.17 retained; not equivalent to the Qwen3.8 CUDA 13 rollout |
+| Image                    | Shared Qwen model source patches | Optimized TP4 recipe                                | Qwen3.8 SGLang rollout                    |
+| ------------------------ | -------------------------------- | --------------------------------------------------- | ----------------------------------------- |
+| CUDA 13 / 280G Blackwell | Included                         | Build configured; hardware acceptance pending       | Unified SGLang 0.5.21 source              |
+| CUDA 13 / Hopper         | Included                         | HybridEP build added; TP4-only dependencies omitted | Unified source; Hopper acceptance pending |
+| CUDA 12.9 / Hopper       | Included                         | Not enabled; no CUDA 13 libraries installed         | SGLang 0.5.21                             |
 
 FlashQLA and DeepEP upstream support Hopper, but the delivered Relax recipe
 checks CUDA 13 library paths, cuBLAS 13.3 and a specific TP4 topology. Installing
-their CUDA 12 packages alone does not port that recipe. CUDA 12 / Blackwell is outside the requested scope. Qwen3.8 27B uses the
+their CUDA 12 packages alone does not port that recipe. The CUDA 12.9 Blackwell DSpark image is documented in the [Docker build guide](README.md#dspark-training-images). Qwen3.8 27B uses the
 Qwen3.5 architecture; the newer Flash-Next/QSA rollout path is the part requiring
 the unified SGLang stack. The CUDA 12 image keeps
 TE 2.14.1 and its existing attention backends; it does not claim complete
@@ -251,7 +251,7 @@ its own build and GPU acceptance; the 280G Blackwell TP4 recipe is not enabled t
 
 This audit environment has no Docker/BuildKit executable. Patch replay and CPU
 checks cannot establish that all three image builds succeed. CUDA 12 Hopper
-retains SGLang 0.5.17 and TE 2.14.1; complete Flash-Next/QSA rollout and HybridEP
+uses SGLang 0.5.21 and TE 2.14.1; complete Flash-Next/QSA rollout and HybridEP
 parity remain unimplemented in that image.
 
 ModelOpt 0.44.0 is installed with `--no-deps`; its `hf` extra declares

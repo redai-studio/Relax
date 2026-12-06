@@ -13,7 +13,7 @@ from transformers import PreTrainedTokenizerFast
 
 from relax.engine.sft.dataset.chat_template import render_with_loss_mask
 from relax.engine.sft.dataset.qwen_chat_template_patch import _QWEN38_PRESERVE_HISTORY_GATE
-from relax.engine.sft.dataset.streaming import SFTStreamingDataset, _build_canonical_sample_from_row
+from relax.engine.sft.dataset.streaming import SFTStreamingDataset, build_canonical_sample_from_row
 from tests.cpu.engine.sft.dataset.test_chat_template import (
     _ds_sample,
     _FakeDeepSeekTokenizer,
@@ -53,7 +53,7 @@ def _tokenizer(native=False):
 
 
 def _sample(messages):
-    return _build_canonical_sample_from_row(
+    return build_canonical_sample_from_row(
         {"messages": messages},
         row_index=0,
         prompt_key="messages",

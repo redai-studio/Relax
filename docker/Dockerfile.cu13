@@ -538,8 +538,10 @@ RUN case "$RELAX_GPU_ARCH" in \
 # Keye/DSA indexers require this CUDA extension; use the same source pin as CUDA 12.
 # Force a local build: upstream's wheel lookup maps CUDA 13 to CUDA 12 wheels.
 RUN . /etc/relax_build.env && \
+    hadamard_flags="-gencode arch=compute_${RELAX_EXPECT_SM},code=sm_${RELAX_EXPECT_SM}" && \
+    if [ "$RELAX_GPU_ARCH" = blackwell ]; then hadamard_flags="$hadamard_flags -gencode arch=compute_100f,code=sm_100f"; fi && \
     CUDA_VISIBLE_DEVICES="" FAST_HADAMARD_TRANSFORM_FORCE_BUILD=TRUE MAX_JOBS=32 \
-    NVCC_APPEND_FLAGS="-gencode arch=compute_${RELAX_EXPECT_SM},code=sm_${RELAX_EXPECT_SM}" \
+    NVCC_APPEND_FLAGS="$hadamard_flags" \
     pip install --no-cache-dir --no-build-isolation --no-deps --force-reinstall \
         git+https://github.com/Dao-AILab/fast-hadamard-transform.git@f134af63deb2df17e1171a9ec1ea4a7d8604d5ca && \
     python -c "from fast_hadamard_transform import hadamard_transform; assert callable(hadamard_transform)" && \

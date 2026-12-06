@@ -5,7 +5,43 @@ ARG NO_PROXY
 ARG BASE_IMAGE=ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129
 ARG TRAIN_IMAGE=train
 ARG HYBRID_EP_COMMIT=eb9cee7de5a24193bf09500668d3a619d3d3f3fb
-FROM ${BASE_IMAGE} as base
+ARG GPU_ARCH=hopper
+FROM ${BASE_IMAGE} as cu129-hopper
+
+# The published cu129 base was compiled for Hopper. Build SGLang's SM100 family
+# kernels from the exact release sources, before the late Python runtime patches.
+FROM cu129-hopper as cu129-blackwell-kernel
+WORKDIR /tmp/sglang-aot
+RUN test "$(git -C /sgl-workspace/sglang rev-parse HEAD)" = e00930c5489053f26d86b179cee0d087f846acbb && \
+    git -C /sgl-workspace/sglang archive HEAD:python/sglang/kernels/aot | tar -x
+RUN CMAKE_ARGS="-DENABLE_BELOW_SM90=OFF -DSGL_KERNEL_ENABLE_FA3=ON" \
+    TORCH_CUDA_ARCH_LIST="10.0a 10.3a" CMAKE_BUILD_PARALLEL_LEVEL=16 CMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    python -m pip wheel --no-deps --no-build-isolation --wheel-dir /wheels .
+
+FROM cu129-hopper as cu129-blackwell-deepep
+WORKDIR /tmp/DeepEP
+RUN git init -q && git remote add origin https://github.com/sgl-project/DeepEP.git && \
+    git fetch --depth=1 origin 8fe7c01e2bc1026be37eea496e5b33969b945ea8 && \
+    git checkout --detach FETCH_HEAD && git submodule update --init --recursive && \
+    git fetch --depth=1 origin fde9a813271be9b4e66251a8dbf8f26fd274b4f4 && \
+    git checkout FETCH_HEAD -- sgl_deep_ep
+RUN --mount=type=bind,source=docker/patch/deepep/fde9a81-cu129.patch,target=/tmp/deepep.patch \
+    git apply /tmp/deepep.patch && \
+    TORCH_CUDA_ARCH_LIST="10.0;10.3" SGL_DEEP_EP_VERSION=0.1.2 \
+    bash sgl_deep_ep/build_sgl_deep_ep.sh /wheels 12.9 x86_64
+
+FROM cu129-hopper as cu129-blackwell
+ENV TORCH_CUDA_ARCH_LIST="10.0a 10.3a" FLASHINFER_CUDA_ARCH_LIST="10.0a 10.3a" \
+    NVTE_CUDA_ARCHS="100;103" FLASH_MLA_DISABLE_SM90=1
+RUN --mount=type=bind,from=cu129-blackwell-kernel,source=/wheels,target=/tmp/sgl-kernels \
+    --mount=type=bind,from=cu129-blackwell-deepep,source=/wheels,target=/tmp/deepep \
+    --mount=type=bind,source=docker/scripts/ensure_sgl_kernel_sm103.py,target=/tmp/check_cubins.py \
+    python -m pip install --no-index --no-deps --force-reinstall /tmp/sgl-kernels/*.whl /tmp/deepep/*.whl && \
+    python /tmp/check_cubins.py --check-cu129-blackwell
+
+FROM cu129-${GPU_ARCH} as base
+ARG GPU_ARCH
+ENV RELAX_GPU_ARCH=${GPU_ARCH}
 
 ENV NVIDIA_PYTORCH_VERSION=25.06 \
     PYTORCH_BUILD_VERSION=2.9.0 \
@@ -46,7 +82,10 @@ ARG PREBUILD_CACHE_TAR_URL
 COPY docker/scripts/export_train_wheels.py /opt/relax/export_train_wheels.py
 
 # Build for the base Torch ABI without relying on a guessed GitHub wheel URL.
-RUN if [ -n "${PREBUILD_CACHE_TAR_URL}" ]; then \
+# The published train wheel bundle is Hopper-only.
+RUN if [ "$GPU_ARCH" = blackwell ] && [ -n "${PREBUILD_CACHE_TAR_URL}" ]; then \
+        echo "The Hopper train wheel cache cannot be used for Blackwell" >&2; exit 1; \
+    fi && if [ -n "${PREBUILD_CACHE_TAR_URL}" ]; then \
         mkdir -p /tmp/train-wheels && \
         curl --fail --location --retry 3 "${PREBUILD_CACHE_TAR_URL}" -o /tmp/train-wheels.tar && \
         tar -xf /tmp/train-wheels.tar -C /tmp/train-wheels && \
@@ -69,7 +108,9 @@ RUN if [ -n "${PREBUILD_CACHE_TAR_URL}" ]; then \
 #     (mcore only allows the fusion on SM90 when dsa_indexer_loss_coeff == 0)
 ARG FLASH_MLA_COMMIT=b7643bd54521f563b839b98289b5cd048c062ba2
 RUN if [ -z "${PREBUILD_CACHE_TAR_URL}" ]; then \
-        MAX_JOBS=64 pip install --no-cache-dir --no-build-isolation --no-deps \
+        hadamard_flags="$NVCC_APPEND_FLAGS"; \
+        if [ "$GPU_ARCH" = blackwell ]; then hadamard_flags="$hadamard_flags -gencode arch=compute_100f,code=sm_100f"; fi && \
+        FAST_HADAMARD_TRANSFORM_FORCE_BUILD=TRUE NVCC_APPEND_FLAGS="$hadamard_flags" MAX_JOBS=64 pip install --no-cache-dir --no-build-isolation --no-deps \
         git+https://github.com/Dao-AILab/fast-hadamard-transform.git@f134af63deb2df17e1171a9ec1ea4a7d8604d5ca && \
     git clone --recurse-submodules https://github.com/deepseek-ai/FlashMLA.git /opt/FlashMLA && \
     cd /opt/FlashMLA && git checkout ${FLASH_MLA_COMMIT} && \
@@ -91,7 +132,7 @@ RUN if [ -z "${PREBUILD_CACHE_TAR_URL}" ]; then \
 # FAILED` (§8.5). Strip the stray top-level module (site-packages root + egg root). Keep
 # flash_attn_config.py: flash_attn_3/flash_attn_interface.py does `from flash_attn_config import
 # CONFIG` at forward time, so deleting it would break the forward with ModuleNotFoundError.
-RUN if [ -z "${PREBUILD_CACHE_TAR_URL}" ]; then \
+RUN if [ "$GPU_ARCH" = hopper ] && [ -z "${PREBUILD_CACHE_TAR_URL}" ]; then \
         MAX_JOBS=64 \
     cd /opt && git clone https://github.com/Dao-AILab/flash-attention.git && \
     cd flash-attention/ && \
@@ -126,7 +167,7 @@ WORKDIR /root
 COPY relax/backends/megatron/kernels/int4_qat /tmp/int4_qat
 RUN if [ -z "${PREBUILD_CACHE_TAR_URL}" ]; then \
         cd /tmp/int4_qat && \
-    pip install . --no-build-isolation --no-cache-dir && \
+    CUDA_VISIBLE_DEVICES="" pip install . --no-build-isolation --no-cache-dir && \
     rm -rf /tmp/int4_qat; \
     else rm -rf /tmp/int4_qat; fi
 
@@ -142,13 +183,15 @@ ARG TRAIN_IMAGE=train
 FROM ${TRAIN_IMAGE} as hybridep_builder
 COPY docker/patch/deepep/eb9cee7-hybridep-namespace.patch /tmp/hybridep-namespace.patch
 ARG HYBRID_EP_COMMIT
-ARG HYBRID_EP_CUDA_ARCH_LIST=9.0
+ARG GPU_ARCH
+ARG HYBRID_EP_CUDA_ARCH_LIST
 RUN pip install --no-deps "nvidia-nvshmem-cu12==3.4.5" "pynvml==13.0.1" && \
     git clone --no-checkout https://github.com/deepseek-ai/DeepEP.git /tmp/HybridEP && \
     cd /tmp/HybridEP && git checkout --detach "$HYBRID_EP_COMMIT" && \
     test "$(git rev-parse HEAD)" = "$HYBRID_EP_COMMIT" && \
     patch --batch --forward --fuzz=0 -p1 < /tmp/hybridep-namespace.patch && \
-    CUDA_VISIBLE_DEVICES="" TORCH_CUDA_ARCH_LIST="$HYBRID_EP_CUDA_ARCH_LIST" HYBRID_EP_MULTINODE=0 \
+    if [ "$GPU_ARCH" = blackwell ]; then archs="10.0a 10.3a"; else archs=9.0; fi && \
+    CUDA_VISIBLE_DEVICES="" TORCH_CUDA_ARCH_LIST="${HYBRID_EP_CUDA_ARCH_LIST:-$archs}" HYBRID_EP_MULTINODE=0 \
         CPATH="/usr/local/cuda/include/cccl${CPATH:+:$CPATH}" \
         LIBRARY_PATH="/usr/local/cuda/lib64/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}" \
         MAX_JOBS=16 pip wheel --no-build-isolation --no-deps --wheel-dir /opt/ep-wheels .
@@ -214,8 +257,9 @@ WORKDIR /root
 
 ARG PATCH_VERSION=latest
 ARG ENABLE_SGLANG_PATCH=1
+ARG GPU_ARCH
 ARG HYBRID_EP_COMMIT
-ENV RELAX_HYBRID_EP_COMMIT=${HYBRID_EP_COMMIT}
+ENV RELAX_GPU_ARCH=${GPU_ARCH} RELAX_HYBRID_EP_COMMIT=${HYBRID_EP_COMMIT}
 
 ARG MEGATRON_BRIDGE_COMMIT=6862ee170a2569607e8ebc5dde91f119779093ca
 ENV MEGATRON_BRIDGE_COMMIT=${MEGATRON_BRIDGE_COMMIT} \
@@ -270,7 +314,6 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
         assert sglang_router.__version__ == b['version'] == '0.3.2+slime.dpaware'; \
         assert b['source_commit'] == '9daabcd801c861088d93b8ce8a2a831490ce4bee'; print(b)" && \
     rm -rf /tmp/router-wheels
-
 
 # The complete CUDA patch retains its provenance in the final image.
 COPY docker/patch/${PATCH_VERSION}/megatron.patch /root/Megatron-LM/megatron.patch
@@ -339,6 +382,9 @@ RUN python -c 'import importlib.metadata as m; print("\n".join("{}=={}".format(d
     python -m py_compile "$CUDNN_SITE/cudnn/deepseek_sparse_attention/sparse_attention_backward/_interface_sm90.py" \
         "$CUDNN_SITE/cudnn/deepseek_sparse_attention/sparse_attention_backward/dsa_bwd_sm90.py" && \
     rm /tmp/cudnn-dsa-sm90-signature-cache.patch
+
+RUN --mount=type=bind,source=docker/scripts/ensure_sgl_kernel_sm103.py,target=/tmp/check_cubins.py \
+    if [ "$GPU_ARCH" = blackwell ]; then python /tmp/check_cubins.py --check-cu129-blackwell; fi
 
 # Match the Blackwell Muon wheel while keeping the CUDA 12 runtime stack pinned.
 RUN printf '%s\n' 'emerging-optimizers==0.3.0 --hash=sha256:e993682a8b93b6953b3056b0d4e2714e3a3182b0c85f456bcc78d76cd7b47429' | \
