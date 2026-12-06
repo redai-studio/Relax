@@ -56,6 +56,8 @@ ______________________________________________________________________
 
 | 📣 Updates                                                                                                                                                                                                    |
 | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **\[12/04/2026\]** `main` only: [Qwen4-35B-A3B multimodal SFT][qwen4-main] uses Megatron Bridge and two 8-GPU nodes. This recipe is not in v0.2.0.                                                            |
+| **\[11/30/2026\]** [Relax v0.2.0 released][relax-v020]: Adds elastic Hybrid rollout, preserves the last good Megatron checkpoint if a save fails, and includes Qwen3.8-Flash-Next 512K/1M SFT recipes.        |
 | **\[08/20/2026\]** 🧠 Added **M2PO**, **RLOO**, and two **REINFORCE++** variants, with runnable RLOO and REINFORCE++ recipes plus an [Algorithm Reference](docs/en/examples/algorithms.md) covering all four. |
 | **\[08/19/2026\]** 🤖 Added multi-agent training with multi-context trajectory export and a [Search-R1 reference recipe](examples/search_r1/).                                                                |
 | **\[08/18/2026\]** 🪶 LoRA RL now supports MoE models in both adapter and merge workflows. See the [LoRA Training Guide](docs/en/guide/low-rank-adaptation-training.md).                                      |
@@ -123,9 +125,16 @@ Relax is designed for **omni-modal RL training** — text, vision, and audio in 
 | **Qwen3-Omni**                                                  | 30B-A3B                                    | Text + Vision + Audio | Audio-visual QA, omni-modal understanding            | Megatron |
 | **Qwen3.6**                                                     | 27B, 35B-A3B                               | Text + Vision         | Reasoning, visual QA, multimodal reasoning           | Megatron |
 | **Qwen3.8**                                                     | 27B                                        | Text + Vision         | Reasoning, SFT, visual QA, multimodal reasoning      | Megatron |
+| **[Qwen3.8-Flash-Next][flash-next]**                            | —                                          | Text + Vision         | 512K/1M SFT on 32 Blackwell GPUs (CUDA 13)           | Megatron |
+| **[Qwen4][qwen4-sft]** (`main`)                                 | 35B-A3B (MoE)                              | Text + Image          | 16-GPU BF16 SFT; frozen vision tower and projection  | Megatron |
 | **GLM5**                                                        | 744B-A40B (MoE)                            | Text                  | Math reasoning, code, multi-turn dialogue            | Megatron |
+| **[DeepSeek-V4-Flash-0731][deepseek-qat]**                      | MoE                                        | Text                  | SFT with MXFP4 QAT on 128 H800 GPUs                  | Megatron |
+| **Gemma 4**                                                     | 26B-A4B (MoE)                              | Text                  | [Text GRPO][gemma-grpo] example                      | Megatron |
+| **[Gemma 4][gemma-text]**                                       | 31B                                        | Text + Image          | 64K text SFT; [packed image SFT][g4-img] (CP1/PP1)   | Megatron |
+| **[Keye-VL 2.0][keye-rl]**                                      | 30B-A3B (MoE)                              | Text + Image          | 8-GPU text/image RL (SGLang 0.5.21)                  | Megatron |
 | **Kimi K2.6**                                                   | ~1T-A32B (MoE)                             | Vision + Language     | Visual QA, multimodal reasoning; INT4 QAT training   | Megatron |
 | **[Kimi K3](./examples/models/kimi-k3/)**                       | ~2.78T (MoE)                               | Vision + Language     | Full-parameter / LoRA SFT, GRPO, HF export           | Megatron |
+| **[Kimi K3.1 Pro][kimi31]**                                     | —                                          | Text + Image          | Full / LoRA SFT; no RL rollout with SGLang 0.5.21    | Megatron |
 | **[dots.mocr](https://huggingface.co/rednote-hilab/dots.mocr)** | 3B                                         | Vision + Language     | OCR, document understanding, multimodal reasoning    | Megatron |
 
 > 📖 New architectures are integrated through Megatron Bridge; see the [External Model Integration Guide](docs/en/guide/external-model-integration.md) for the rollout, training, and weight-conversion hooks.
@@ -287,25 +296,6 @@ We welcome contributions of all kinds! Please read our [Contributing Guide](docs
 
 ______________________________________________________________________
 
-## 🛠️ AI Coding Skills
-
-Relax ships a set of [Claude Code](https://claude.ai/code) slash-command skills under `skills/` to accelerate development and operations. Invoke them in Claude Code with `/skill-name`.
-
-| Skill                | Description                                                                                     |
-| :------------------- | :---------------------------------------------------------------------------------------------- |
-| `/code-review`       | Expert review of git changes — SOLID violations, security risks, ML/distributed training issues |
-| `/debug-hang`        | Automatically diagnose Ray distributed training hangs — collects call stacks and actor states   |
-| `/dev`               | Develop and debug Relax code; submit and monitor jobs on a remote Ray cluster                   |
-| `/doc-writer`        | Write and maintain bilingual (English + Chinese) VitePress documentation                        |
-| `/git-commit`        | Create Conventional Commits with rich markdown body and auto-run pre-commit hooks               |
-| `/model-integration` | Step-by-step guide for integrating new model architectures into the training pipeline           |
-| `/perf-doctor`       | Audit training launch scripts for performance and GPU memory misconfiguration                   |
-| `/ssh-ray-cluster`   | SSH into a remote Ray cluster head node to inspect status, logs, and debug jobs                 |
-| `/verl-to-relax`     | Migrate RL recipes from verl to Relax (rewards, tool envs, launch scripts)                      |
-| `/creating-skills`   | Guide for authoring new Claude Code skills following Anthropic best practices                   |
-
-______________________________________________________________________
-
 ## 📝 Citation
 
 If you find Relax useful in your research, please cite:
@@ -339,3 +329,14 @@ Relax is built upon the shoulders of excellent open-source projects:
 - [HuggingFace Transformers](https://github.com/huggingface/transformers) — State-of-the-art model hub
 
 We sincerely thank all contributors and the open-source community for making this project possible.
+
+[deepseek-qat]: scripts/training/sft/run-deepseek-v4-flash-sft-0731-128xgpu-fp4.sh
+[flash-next]: docs/en/guide/qwen38-long-context.md
+[g4-img]: docs/en/guide/sft-training.md#gemma4-31b-packed-image-sft
+[gemma-grpo]: scripts/training/text/run-gemma4-26B-8xgpu-colocate.sh
+[gemma-text]: docs/en/guide/sft-training.md#gemma4-31b-text-sft-at-64k
+[keye-rl]: examples/models/keye-vl2/README.en.md
+[kimi31]: examples/models/kimi-k3/README.md#kimi-k31-training-entrypoints
+[qwen4-main]: https://github.com/redai-studio/Relax/pull/892
+[qwen4-sft]: scripts/training/sft/run-qwen4-35B-A3B-vl-sft-16xgpu.sh
+[relax-v020]: https://github.com/redai-studio/Relax/releases/tag/v0.2.0

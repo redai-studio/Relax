@@ -56,6 +56,8 @@ ______________________________________________________________________
 
 | 📣 更新                                                                                                                                                                            |
 | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **\[12/04/2026\]** 仅合入 `main`：[Qwen4-35B-A3B 多模态 SFT][qwen4-main] 使用 Megatron Bridge 和两台各配 8 张 GPU 的节点；v0.2.0 不含此配方。                                      |
+| **\[11/30/2026\]** [Relax v0.2.0 已发布][relax-v020]：Hybrid Rollout 扩缩容、保存失败时保留上一次成功的 Megatron checkpoint，以及 Qwen3.8-Flash-Next 512K/1M SFT 配方。            |
 | **\[08/20/2026\]** 🧠 新增 **M2PO**、**RLOO** 与两种 **REINFORCE++** 算法；提供 RLOO 与 REINFORCE++ 可运行配方，并在[算法参考](docs/zh/examples/algorithms.md)中涵盖以上四种算法。 |
 | **\[08/19/2026\]** 🤖 新增支持多上下文轨迹导出的 multi-agent 训练，并提供 [Search-R1 参考配方](examples/search_r1/)。                                                              |
 | **\[08/18/2026\]** 🪶 LoRA RL 现已支持 MoE 模型的 adapter 与 merge 两种工作流，详见 [LoRA 训练指南](docs/zh/guide/low-rank-adaptation-training.md)。                               |
@@ -123,9 +125,16 @@ Relax 专为**全模态强化学习训练**设计 —— 文本、视觉、音�
 | **Qwen3-Omni**                                                  | 30B-A3B                                    | 文本 + 视觉 + 音频 | 图文音频联合问答、全模态理解             | Megatron |
 | **Qwen3.6**                                                     | 27B, 35B-A3B                               | 文本 + 视觉        | 推理、视觉问答、多模态推理               | Megatron |
 | **Qwen3.8**                                                     | 27B                                        | 文本 + 视觉        | 推理、SFT、视觉问答、多模态推理          | Megatron |
+| **[Qwen3.8-Flash-Next][flash-next]**                            | —                                          | 文本 + 视觉        | 512K/1M SFT，32 张 Blackwell（CUDA 13）  | Megatron |
+| **[Qwen4][qwen4-sft]**（`main`）                                | 35B-A3B (MoE)                              | 文本 + 图像        | 16 卡 BF16 SFT，冻结视觉塔和投影层       | Megatron |
 | **GLM5**                                                        | 744B-A40B (MoE)                            | 文本               | 数学推理、代码生成、多轮对话             | Megatron |
+| **[DeepSeek-V4-Flash-0731][deepseek-qat]**                      | MoE                                        | 文本               | 128 张 H800 的 MXFP4 QAT SFT             | Megatron |
+| **Gemma 4**                                                     | 26B-A4B (MoE)                              | 文本               | [文本 GRPO][gemma-grpo] 示例             | Megatron |
+| **[Gemma 4][gemma-text]**                                       | 31B                                        | 文本 + 图像        | 64K 文本 SFT；[图像打包][g4-img] CP1/PP1 | Megatron |
+| **[Keye-VL 2.0][keye-rl]**                                      | 30B-A3B (MoE)                              | 文本 + 图像        | 8 卡文本和图像 RL（SGLang 0.5.21）       | Megatron |
 | **Kimi K2.6**                                                   | ~1T-A32B (MoE)                             | 视觉 + 语言        | 视觉问答、多模态推理；支持 INT4 QAT 训练 | Megatron |
 | **[Kimi K3](./examples/models/kimi-k3/)**                       | ~2.78T (MoE)                               | 视觉 + 语言        | 全参 / LoRA SFT、多模态 GRPO、HF 导出    | Megatron |
+| **[Kimi K3.1 Pro][kimi31]**                                     | —                                          | 文本 + 图像        | 全参/LoRA SFT；SGLang 0.5.21 无 RL 采样  | Megatron |
 | **[dots.mocr](https://huggingface.co/rednote-hilab/dots.mocr)** | 3B                                         | 视觉 + 语言        | OCR、文档理解、多模态推理                | Megatron |
 
 > 📖 新模型架构通过 Megatron Bridge 接入；Rollout、训练与权重转换所需的适配点请参阅[外部模型接入指南](docs/zh/guide/external-model-integration.md)。
@@ -287,25 +296,6 @@ ______________________________________________________________________
 
 ______________________________________________________________________
 
-## 🛠️ AI 编程技能（Skills）
-
-Relax 在 `skills/` 目录下内置了一套 [Claude Code](https://claude.ai/code) 斜杠命令技能，用于加速开发和运维工作。在 Claude Code 中以 `/技能名` 方式调用。
-
-| 技能                 | 描述                                                           |
-| :------------------- | :------------------------------------------------------------- |
-| `/code-review`       | 专业代码审查 —— 检测 SOLID 违规、安全风险、ML/分布式训练问题   |
-| `/debug-hang`        | 自动排查 Ray 分布式训练 hang 问题，收集调用栈与 Actor 状态     |
-| `/dev`               | 开发调试 Relax 代码；向远程 Ray 集群提交并监控训练任务         |
-| `/doc-writer`        | 编写和维护中英双语 VitePress 文档                              |
-| `/git-commit`        | 生成 Conventional Commits 格式提交，自动运行 pre-commit 钩子   |
-| `/model-integration` | 新模型架构接入训练管线的分步指南                               |
-| `/perf-doctor`       | 审查训练启动脚本中的性能与显存配置问题                         |
-| `/ssh-ray-cluster`   | SSH 连接远程 Ray 集群 Head 节点，检查状态、日志和调试任务      |
-| `/verl-to-relax`     | 将 RL 配方从 verl 迁移到 Relax（奖励函数、工具环境、启动脚本） |
-| `/creating-skills`   | 按 Anthropic 最佳实践编写新 Claude Code 技能的指南             |
-
-______________________________________________________________________
-
 ## 📝 引用
 
 如果 Relax 对您的研究有帮助，请引用：
@@ -339,3 +329,14 @@ Relax 的构建离不开以下优秀的开源项目：
 - [HuggingFace Transformers](https://github.com/huggingface/transformers) — 最先进的模型中心
 
 衷心感谢所有贡献者和开源社区的支持！
+
+[deepseek-qat]: scripts/training/sft/run-deepseek-v4-flash-sft-0731-128xgpu-fp4.sh
+[flash-next]: docs/zh/guide/qwen38-long-context.md
+[g4-img]: docs/zh/guide/sft-training.md#gemma4-31b-packed-图像-sft
+[gemma-grpo]: scripts/training/text/run-gemma4-26B-8xgpu-colocate.sh
+[gemma-text]: docs/zh/guide/sft-training.md#gemma4-31b-文本-64k-sft
+[keye-rl]: examples/models/keye-vl2/README.md
+[kimi31]: examples/models/kimi-k3/README.zh-CN.md#kimi-k31-训练入口
+[qwen4-main]: https://github.com/redai-studio/Relax/pull/892
+[qwen4-sft]: scripts/training/sft/run-qwen4-35B-A3B-vl-sft-16xgpu.sh
+[relax-v020]: https://github.com/redai-studio/Relax/releases/tag/v0.2.0
