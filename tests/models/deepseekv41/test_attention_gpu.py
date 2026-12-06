@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Real GPU attention kernels against dense and independently run per-sample references."""
+"""Real GPU attention kernels against dense and independently run per-sample
+references."""
 
 import os
 from datetime import timedelta
@@ -199,7 +200,8 @@ def _config(ratios: list[int], cp_size: int, tp_size: int = 1, sequence_parallel
 
 
 def test_packed_attention_matches_independent_samples_and_gradients(tmp_path: Path) -> None:
-    """Real packed attention vs separate BSHD samples, including empty CP ranks."""
+    """Real packed attention vs separate BSHD samples, including empty CP
+    ranks."""
     import torch.distributed as dist
     from megatron.core import parallel_state
     from megatron.core.process_groups_config import ProcessGroupCollection

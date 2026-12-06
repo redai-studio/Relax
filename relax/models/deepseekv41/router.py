@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Use the checkpoint's modality-specific selection bias with Core's MoE router."""
+"""Use the checkpoint's modality-specific selection bias with Core's MoE
+router."""
 
 from __future__ import annotations
 

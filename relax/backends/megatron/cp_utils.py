@@ -123,7 +123,8 @@ def warmup_static_cp_forward_neighbor_p2p() -> None:
 
 
 def needs_unsplit_forward(args: Namespace, has_mm_inputs: bool = False) -> bool:
-    """Whether the model packs its own VL inputs and splits them across CP ranks."""
+    """Whether the model packs its own VL inputs and splits them across CP
+    ranks."""
     return not getattr(args, "multimodal_input_packer_path", None) and (
         has_mm_inputs or getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
     )

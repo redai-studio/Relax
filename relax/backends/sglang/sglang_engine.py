@@ -2012,7 +2012,8 @@ class GenRMEngine(SGLangEngine):
             self._init_normal(server_args_dict, apply_policy_load_plan=False)
 
     def _isolate_policy_config(self) -> None:
-        """Keep policy launch hooks and model settings out of an independently configured judge."""
+        """Keep policy launch hooks and model settings out of an independently
+        configured judge."""
         engine_config = self.args.genrm_engine_config or {}
         if genrm_inherits_rollout_config(engine_config):
             return
@@ -2335,7 +2336,8 @@ def _compute_server_args(
     num_gpus_per_engine: int | None = None,
     engine_env: dict[str, str] | None = None,
 ):
-    """Build ServerArgs and collect any legacy settings for this engine's worker environment."""
+    """Build ServerArgs and collect any legacy settings for this engine's
+    worker environment."""
     _gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
     nnodes = max(1, _gpus_per_engine // args.num_gpus_per_node)
     node_rank = rank % nnodes

@@ -12,7 +12,8 @@ def pack_image_inputs(
     qkv_format: str,
     is_pipeline_first_stage: bool,
 ) -> dict:
-    """Rebase the processor's sample-local image spans onto the contiguous packed stream."""
+    """Rebase the processor's sample-local image spans onto the contiguous
+    packed stream."""
     if qkv_format != "thd":
         raise ValueError("DeepSeek V4.1 packed image training requires --qkv-format thd")
     grids, spans, pixels = [], [], []

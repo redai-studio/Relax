@@ -14,7 +14,8 @@ if TYPE_CHECKING:
 
 
 def hash_ids_thd(engram: Any, input_ids: torch.Tensor, layout: ThdLayout) -> torch.Tensor:
-    """Return CP-local hashes, blocking the n-gram history at each sample start.
+    """Return CP-local hashes, blocking the n-gram history at each sample
+    start.
 
     Every CP rank participates, including a rank with no valid query. Gathering
     integer IDs preserves the existing Engram communication and avoids moving

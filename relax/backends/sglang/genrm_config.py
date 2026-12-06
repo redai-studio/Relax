@@ -7,7 +7,8 @@ from typing import Any
 
 
 def genrm_inherits_rollout_config(engine_config: dict[str, Any]) -> bool:
-    """Preserve policy settings unless the judge explicitly requests isolation."""
+    """Preserve policy settings unless the judge explicitly requests
+    isolation."""
     inherit = engine_config.get("inherit_rollout_config", True)
     if not isinstance(inherit, bool):
         raise ValueError("GenRM engine_config.inherit_rollout_config must be a boolean.")

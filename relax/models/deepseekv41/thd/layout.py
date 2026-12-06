@@ -1,10 +1,12 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Host-owned packed layout; accelerator metadata is derived without device reads.
+"""Host-owned packed layout; accelerator metadata is derived without device
+reads.
 
 The segment and compression conventions follow Miles #4488 at
 faecb81af3bf69f3684dcad69ef9e3f830036496. Unlike that implementation, physical
-padding is not a real segment: Relax keeps its physical and valid ends separate.
+padding is not a real segment: Relax keeps its physical and valid ends
+separate.
 """
 
 from __future__ import annotations
@@ -45,8 +47,8 @@ class ThdLayout:
     Zero-valid-length segments are omitted from ``seq_starts``/``seq_lens``.
     ``sample_indices`` retains their original sample numbering. Physical gaps
     and the tail remain in the token stream but own no query or compressed key.
-    The private cache contains only derived tensors and never changes the layout.
-    It belongs to this microbatch, not to a model or a global cache.
+    The private cache contains only derived tensors and never changes the
+    layout. It belongs to this microbatch, not to a model or a global cache.
     """
 
     seq_starts: tuple[int, ...]

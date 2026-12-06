@@ -100,7 +100,8 @@ class DeepSeekV41Indexer(MegatronModule):
     def query_features(
         self, x: torch.Tensor, qr: torch.Tensor, freqs: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project all packed queries together before segment-local selection."""
+        """Project all packed queries together before segment-local
+        selection."""
         batch, seqlen, _ = x.shape
         q = self.linear_wq_b(qr)[0].view(batch, seqlen, self.index_n_heads, self.index_head_dim).clone()
         apply_rotary_emb(q[..., -self.rope_dim :], freqs)
@@ -117,7 +118,8 @@ class DeepSeekV41Indexer(MegatronModule):
         lengths: torch.Tensor,
         candidates: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Retrieve keys for queries that share one sample's key coordinate system."""
+        """Retrieve keys for queries that share one sample's key coordinate
+        system."""
         seqlen = q.shape[1]
         n_kv = keys.shape[1]
         indices, masks = [], []

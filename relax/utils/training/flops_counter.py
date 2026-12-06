@@ -607,7 +607,8 @@ class FlopsCounter:
         """Return (estimated_tflops, peak_device_tflops).
 
         ``estimated_tflops`` includes fwd+bwd unless ``forward_only=True``.
-        Estimators can count forward-only work directly when training includes frozen regions.
+        Estimators can count forward-only work directly when training includes
+        frozen regions.
         """
         tokens_sum = sum(batch_seqlens)
         model_type = getattr(self.config, "model_type", None)

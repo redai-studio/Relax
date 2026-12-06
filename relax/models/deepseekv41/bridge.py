@@ -48,7 +48,8 @@ class DeepSeekV41Bridge(MegatronModelBridge):
 
     @staticmethod
     def routed_expert_projection(name: str) -> tuple[int, str] | None:
-        """Resolve the global expert and projection in a native 1017 HF weight name."""
+        """Resolve the global expert and projection in a native 1017 HF weight
+        name."""
         match = _ROUTED_EXPERT.fullmatch(name)
         return (int(match[1]), _EXPERT_PROJECTIONS[match[2]]) if match else None
 

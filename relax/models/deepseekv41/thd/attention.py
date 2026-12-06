@@ -4,9 +4,9 @@
 """Packed V4.1 execution with sequence-local retrieval and CP group ownership.
 
 The layout/ownership rules follow Miles #4488 (faecb81a) and Core #8018
-(28aa0d87). Projections, quantization and sparse attention retain Relax's
-BSHD implementation. Only retrieval is split by segment; attention executes
-once over the packed queries and the shared, sequence-major KV stream.
+(28aa0d87). Projections, quantization and sparse attention retain Relax's BSHD
+implementation. Only retrieval is split by segment; attention executes once
+over the packed queries and the shared, sequence-major KV stream.
 """
 
 from typing import Any
@@ -40,7 +40,8 @@ def _owned_groups(layout: ThdLayout, ratio: int, rank: int) -> tuple[tuple[int, 
 def _compressed_inputs(
     hidden: torch.Tensor, layout: ThdLayout, ratio: int, cp_group: Any
 ) -> tuple[torch.Tensor, torch.Tensor, tuple[int, ...], int]:
-    """Batch complete groups, including the single left halo needed for ratio 2.
+    """Batch complete groups, including the single left halo needed for ratio
+    2.
 
     Every rank executes the same differentiable collective, even when it owns
     no groups. Dummy groups keep kernels nonempty; slicing them out after the
@@ -108,7 +109,8 @@ def _retrieve(
     ratio: int,
     candidates: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Select within each segment, then convert top-k to canonical packed rows."""
+    """Select within each segment, then convert top-k to canonical packed
+    rows."""
     topk = torch.full((1, layout.local_length, indexer.topk), -1, device=x.device, dtype=torch.int64)
     width = layout.candidate_width(ratio)
     if indexer.candidate_source:

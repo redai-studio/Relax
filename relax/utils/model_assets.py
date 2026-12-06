@@ -12,7 +12,8 @@ _MODELS_PATH = Path(__file__).resolve().parents[1] / "models"
 
 @cache
 def load_model_assets(model: str, module: str = "assets") -> ModuleType:
-    """Load a model's checkpoint schema without importing the training bridges."""
+    """Load a model's checkpoint schema without importing the training
+    bridges."""
     path = _MODELS_PATH / model / f"{module}.py"
     spec = spec_from_file_location(f"_relax_{model}_{module}", path)
     if spec is None or spec.loader is None:
@@ -24,7 +25,8 @@ def load_model_assets(model: str, module: str = "assets") -> ModuleType:
 
 @cache
 def iter_model_assets() -> tuple[ModuleType, ...]:
-    """Discover trusted model metadata shipped with Relax without importing training bridges."""
+    """Discover trusted model metadata shipped with Relax without importing
+    training bridges."""
     return tuple(load_model_assets(path.parent.name) for path in sorted(_MODELS_PATH.glob("*/assets.py")))
 
 
@@ -34,7 +36,8 @@ def get_model_assets(model_type: str | None) -> ModuleType | None:
 
 
 def checkpoint_base_requirements(*, exclude: ModuleType | None = None) -> dict[str, str]:
-    """Collect DCP markers that require a different model's original frozen base."""
+    """Collect DCP markers that require a different model's original frozen
+    base."""
     return {
         marker: requirement
         for assets in iter_model_assets()
@@ -44,7 +47,8 @@ def checkpoint_base_requirements(*, exclude: ModuleType | None = None) -> dict[s
 
 
 def get_local_model_assets(model_path: str | None) -> tuple[ModuleType | None, dict]:
-    """Resolve model-owned hooks from a local HF config before loading the model."""
+    """Resolve model-owned hooks from a local HF config before loading the
+    model."""
     config_path = Path(model_path) / "config.json" if model_path else None
     if config_path is None or not config_path.is_file():
         return None, {}

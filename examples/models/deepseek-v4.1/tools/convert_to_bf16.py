@@ -3,7 +3,8 @@
 # Adapted from Miles (Apache-2.0):
 # https://github.com/radixark/miles/blob/6f52e0b3021484e8d6ad0d43c1074100adc8e4b9/tools/convert_deepseek_v4_1_to_bf16.py
 
-"""Prepare a DeepSeek-V4.1 Flash-1017 BF16 HF checkpoint with its native vision branch.
+"""Prepare a DeepSeek-V4.1 Flash-1017 BF16 HF checkpoint with its native vision
+branch.
 
 Process one tensor at a time; raw tensors (including the large Engram tables)
 are streamed without loading them into Torch. No Miles or GPU dependency.
@@ -101,7 +102,8 @@ def converted_entry(name: str, entry: dict[str, Any]) -> dict[str, Any]:
 def plan_conversion(
     src: Path, *, keep_vision: bool = True, decoder_layers: int | None = None
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Inspect all headers, scales and indexed tensors before writing anything."""
+    """Inspect all headers, scales and indexed tensors before writing
+    anything."""
     config = convert_config(
         json.loads((src / "config.json").read_text()), keep_vision=keep_vision, decoder_layers=decoder_layers
     )

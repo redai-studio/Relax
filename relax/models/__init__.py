@@ -102,7 +102,8 @@ __all__ = [_name for _name in _OMNI_NAMES if _name in globals()]
 
 
 def load_training_hf_config(checkpoint: str) -> Any:
-    """Use the model's training configuration when it differs from the inference registration."""
+    """Use the model's training configuration when it differs from the
+    inference registration."""
     from transformers import AutoConfig
 
     config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)

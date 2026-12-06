@@ -125,7 +125,8 @@ def register_hf_config(*, for_training: bool = False) -> None:
 
 
 def training_hf_config(checkpoint: str, config: Any) -> Any:
-    """Restore the composite checkpoint after SGLang registers its flattened inference config."""
+    """Restore the composite checkpoint after SGLang registers its flattened
+    inference config."""
     from transformers import AutoConfig
 
     register_hf_config(for_training=True)
@@ -135,7 +136,8 @@ def training_hf_config(checkpoint: str, config: Any) -> Any:
 
 
 def configure_runtime(provider: Any, args: Namespace) -> None:
-    """Apply training options after the checkpoint's architecture has been loaded."""
+    """Apply training options after the checkpoint's architecture has been
+    loaded."""
     from .execution_config import configure_execution_runtime
 
     if getattr(args, "mtp_num_layers", None):

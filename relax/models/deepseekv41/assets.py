@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Native DeepSeek V4.1 vision checkpoint schema, independent of the model runtime."""
+"""Native DeepSeek V4.1 vision checkpoint schema, independent of the model
+runtime."""
 
 import hashlib
 import json
@@ -44,7 +45,8 @@ V41_REPLICATED_LAYER_WEIGHTS = {
 
 
 def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
-    """Return tensor records and the byte offset of shard data without loading weights."""
+    """Return tensor records and the byte offset of shard data without loading
+    weights."""
     with path.open("rb") as source:
         prefix = source.read(8)
         if len(prefix) != 8:
@@ -58,7 +60,8 @@ def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
 
 
 def vision_tensor_shapes(config: dict[str, Any]) -> dict[str, tuple[int, ...]]:
-    """Return the native tower, aligner, image marker and language router tensor shapes."""
+    """Return the native tower, aligner, image marker and language router
+    tensor shapes."""
     vision = config["vision_config"]
     text = config["text_config"]
     hidden, intermediate = vision["hidden_size"], vision["intermediate_size"]
@@ -113,7 +116,8 @@ CHECKPOINT_BASE_REQUIREMENTS = {FROZEN_BASE_RECORD: "the original composite Deep
 
 @lru_cache(maxsize=4)
 def frozen_base_identity(root: Path) -> dict[str, Any]:
-    """Fingerprint immutable base metadata and shard stats once per process, without reading TBs."""
+    """Fingerprint immutable base metadata and shard stats once per process,
+    without reading TBs."""
     validate_vision_files(root)
     index = root / "model.safetensors.index.json"
     shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
@@ -132,7 +136,8 @@ def frozen_base_identity(root: Path) -> dict[str, Any]:
 
 
 def check_frozen_base(directory: Path, base: Path, *, record: bool = False) -> None:
-    """Bind a DCP iteration to the exact immutable composite base used to train it."""
+    """Bind a DCP iteration to the exact immutable composite base used to train
+    it."""
     path = directory / FROZEN_BASE_RECORD
     expected = frozen_base_identity(base.resolve())
     if path.is_file():

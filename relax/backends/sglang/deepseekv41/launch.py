@@ -22,7 +22,8 @@ GENRM_OPTIONS = {"engram_config"}
 
 
 def _parse_legacy_engram_config(value: object) -> dict[str, str]:
-    """SGLang versions predating the native option expose only table placement."""
+    """SGLang versions predating the native option expose only table
+    placement."""
     config = json.loads(value) if isinstance(value, str) else value
     if not isinstance(config, dict) or set(config) != {"placement"} or config["placement"] not in ("cpu", "gpu"):
         raise ValueError('Engram config must be {"placement":"cpu"} or {"placement":"gpu"} on this SGLang version')
@@ -45,7 +46,8 @@ def _configure_engram_placement(
     external_check_fields: list[str],
     engine_env: dict[str, str] | None,
 ) -> str | None:
-    """Pass Engram placement to the engine in the format its SGLang version supports."""
+    """Pass Engram placement to the engine in the format its SGLang version
+    supports."""
     if config is None:
         return None
     if "engram_config" in server_arg_fields:

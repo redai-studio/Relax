@@ -182,7 +182,8 @@ class VisionInput(nn.Module):
 
 
 class FrozenVisionInput:
-    """Read-only base assets, independent of the trainable module and its optimizer/DCP state."""
+    """Read-only base assets, independent of the trainable module and its
+    optimizer/DCP state."""
 
     def __init__(self, checkpoint: str, config: dict[str, Any], language_width: int) -> None:
         self.checkpoint = checkpoint

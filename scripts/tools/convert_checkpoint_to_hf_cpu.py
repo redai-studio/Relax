@@ -294,7 +294,8 @@ def _reader_workspace(
 def _prefetch_plan(
     current_buffers: list[int], load_buffers: list[int], depth: int, budget: int
 ) -> tuple[list[int], int]:
-    """Last batch that may be in flight while each current batch is converted."""
+    """Last batch that may be in flight while each current batch is
+    converted."""
     cumulative = list(accumulate(load_buffers))
     ends = list(range(len(current_buffers)))
     peak = max(current_buffers)

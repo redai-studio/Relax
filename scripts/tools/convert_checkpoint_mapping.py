@@ -76,7 +76,8 @@ def model_key(key: str) -> bool:
 
 
 def get_checkpoint_exporter(config: dict[str, Any], checkpoint: Path | None = None) -> ModuleType | None:
-    """Resolve the model's exporter, honoring any base requirement recorded in the DCP."""
+    """Resolve the model's exporter, honoring any base requirement recorded in
+    the DCP."""
     selected = get_model_assets(config.get("model_type"))
     if checkpoint is not None:
         for marker, requirement in checkpoint_base_requirements(exclude=selected).items():

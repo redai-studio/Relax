@@ -1,8 +1,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Restore a trained V4.1 BF16 export to its original 1017 mixed-precision HF layout.
+"""Restore a trained V4.1 BF16 export to its original 1017 mixed-precision HF
+layout.
 
-Run on the shared Ray cluster with this tools directory, Relax and Megatron Bridge
-on workers' PYTHONPATH. Each worker reads and writes one original model shard.
+Run on the shared Ray cluster with this tools directory, Relax and Megatron
+Bridge on workers' PYTHONPATH. Each worker reads and writes one original model
+shard.
 """
 
 from __future__ import annotations

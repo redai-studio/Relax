@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Native DeepSeek-V4.1 multimodal SFT inputs from a trusted local checkpoint."""
+"""Native DeepSeek-V4.1 multimodal SFT inputs from a trusted local
+checkpoint."""
 
 from __future__ import annotations
 
@@ -68,7 +69,8 @@ def render_conversation(
     ignore_empty_think: bool = False,
     mask_reasoning: bool = False,
 ) -> tuple[str, list[tuple[int, int]], list[int]]:
-    """Use the reference's message boundaries and return supervised spans and image order."""
+    """Use the reference's message boundaries and return supervised spans and
+    image order."""
     from relax.engine.sft.dataset.deepseek_chat_template_patch import (
         resolve_v41_thinking_mode,
         split_embedded_thinking,
@@ -159,7 +161,8 @@ def render_conversation(
 
 
 def compact_ids_and_mask(tokenizer: Any, text: str, spans: list[tuple[int, int]]) -> tuple[Any, Any]:
-    """Tokenize the complete prompt once; BPE segmentation can depend on adjacent text."""
+    """Tokenize the complete prompt once; BPE segmentation can depend on
+    adjacent text."""
     import torch
 
     encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
@@ -315,7 +318,8 @@ class DeepSeekV41Processor:
 
 
 def expand_sft_mask(compact: Any, mask: Any, expanded: Any, spans: Any) -> Any:
-    """Check sample-local image replacements and keep all image positions out of SFT loss."""
+    """Check sample-local image replacements and keep all image positions out
+    of SFT loss."""
     import torch
 
     collapsed = expanded.tolist()

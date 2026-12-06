@@ -106,7 +106,8 @@ def validate_export_base(checkpoint: Path, model: Path, config: dict[str, Any]) 
 
 
 def frozen_tensor_groups(config: dict[str, Any], schema: dict[str, dict[str, Any]]) -> dict[str, str]:
-    """Validate and identify the non-persistent tensors that the CPU exporter may copy from the base."""
+    """Validate and identify the non-persistent tensors that the CPU exporter
+    may copy from the base."""
     groups = {}
     for layer in config.get("text_config", config).get("engram_layer_ids", ()):
         for field, allowed in (("weight", ("F8_E4M3", "U8")), ("scale", ("F8_E8M0", "U8"))):
@@ -158,7 +159,8 @@ class _LoRATarget(NamedTuple):
 
 
 def _trained_lora_modules(contract: dict, num_layers: int) -> set[str]:
-    """Translate the 1017 training manifest's stage-local parameter names to global DCP module names."""
+    """Translate the 1017 training manifest's stage-local parameter names to
+    global DCP module names."""
     pp_size = contract.get("pipeline_model_parallel_size")
     if not isinstance(pp_size, int) or pp_size < 1 or num_layers < pp_size or num_layers % pp_size:
         raise ValueError(f"Invalid V4.1 LoRA pipeline layout: {num_layers} layers, PP={pp_size}")
@@ -183,7 +185,8 @@ def _trained_lora_modules(contract: dict, num_layers: int) -> set[str]:
 def lora_merge_plan(
     checkpoint: Path, model: Path, config: dict[str, Any]
 ) -> tuple[dict[str, dict[str, _LoRATarget]], float, Any, Any]:
-    """Validate a native language-only LoRA DCP against its original BF16 composite base."""
+    """Validate a native language-only LoRA DCP against its original BF16
+    composite base."""
     import torch
 
     from relax.backends.megatron.checkpoint import _hf_checkpoint_identity
@@ -282,7 +285,8 @@ def lora_merge_plan(
 def merge_lora_shard(
     src: Path, dst: Path, targets: dict[str, _LoRATarget], scale: float, reader: Any, metadata: Any, device: str
 ) -> None:
-    """Stream unchanged bytes, merging only the selected BF16 matrices into the original shard layout."""
+    """Stream unchanged bytes, merging only the selected BF16 matrices into the
+    original shard layout."""
     import torch
 
     from scripts.tools.convert_checkpoint_to_hf_cpu import _read_hf_header, load_slices
