@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from time import monotonic
 from typing import Any
@@ -15,6 +16,7 @@ from ray.actor import ActorHandle
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.sglang.weight_loader import (
+    COLOCATE_NIXL_LOADER,
     EXPERT_IPC_LOADER,
     EXPERT_SLICE_LOADER,
     NATIVE_SYNC_FENCE_LOADER,
@@ -142,6 +144,7 @@ class UpdateWeightFromTensor:
         self._colocate_expert_ipc_enabled = False
         self._colocate_tp_ipc_enabled = False
         self._colocate_expert_ipc = None
+        self._remote_writer_agent_future = None
         self._initial_native_tp_specs = None
 
         self._ipc_gather_group = None
@@ -261,10 +264,12 @@ class UpdateWeightFromTensor:
             for info in ray.get([engine.get_pid_and_node_id.remote() for engine in rollout_engines])
         ]
         receiver_layouts = None
+        require_nixl = self.shard_p2p_requested and len(set(gathered_actor_node_ids)) > 1
         if requested and all(reason is None for reason, _ in statuses):
             receiver_layouts, reason = _query_receiver_layouts(
                 rollout_engines,
                 group,
+                require_nixl=require_nixl,
                 validate=lambda layouts: validate_sglang_weight_sync_support(
                     gathered_actor_node_ids,
                     engine_node_ids,
@@ -275,6 +280,9 @@ class UpdateWeightFromTensor:
                     quantization_config=self.quantization_config,
                 ),
             )
+            for layout in receiver_layouts:
+                if failure := layout.get("colocate_nixl_probe_failed"):
+                    raise RuntimeError(f"Colocate NIXL receiver probe failed: {failure}")
             statuses = [(reason, was_enabled) for _, was_enabled in statuses]
         self.actor_weight_retention_enabled = agree_actor_weight_retention(requested, statuses, group)
         if requested and dist.get_rank(group) == 0:
@@ -594,16 +602,19 @@ class UpdateWeightFromTensor:
             and {EXPERT_IPC_LOADER, TP_IPC_LOADER} <= set(receiver.get("custom_weight_loader") or [])
             for receiver in receiver_layouts
         )
-        local_receivers = (
-            self.actor_weight_retention_enabled
-            and self._expert_ipc_receiver_support
-            and bool(actor_nodes)
-            and all(actor_nodes)
-            and len(set(actor_nodes)) == 1
+        multi_node = len(set(actor_nodes)) > 1
+        receiver_support = self._expert_ipc_receiver_support and (
+            not multi_node
+            or all(
+                receiver.get("colocate_nixl_protocol") == 1
+                and COLOCATE_NIXL_LOADER in (receiver.get("custom_weight_loader") or ())
+                for receiver in receiver_layouts
+            )
         )
+        eligible = self.actor_weight_retention_enabled and receiver_support and bool(actor_nodes) and all(actor_nodes)
         layout = self._direct_expert_layout
         experts = (
-            local_receivers
+            eligible
             and layout is not None
             and (layout.ep_size, layout.moe_dp_size) == (1, 1)
             and all(
@@ -613,7 +624,7 @@ class UpdateWeightFromTensor:
         )
         group = get_gloo_group()
         ordinary = (
-            local_receivers
+            eligible
             and not (self.lora_enabled or self.quantization_config or self._route_experts or self.use_distribute)
             and self.args.megatron_to_hf_mode == "bridge"
             and self.args.rollout_num_gpus_per_engine * len(self.rollout_engines) == dist.get_world_size(group)
@@ -621,6 +632,18 @@ class UpdateWeightFromTensor:
         decision = torch.tensor([int(experts), int(ordinary)], dtype=torch.int32, device="cpu")
         dist.all_reduce(decision, op=dist.ReduceOp.MIN, group=group)
         self._colocate_expert_ipc_enabled, self._colocate_tp_ipc_enabled = map(bool, decision.tolist())
+        if multi_node and any(decision.tolist()) and self._remote_writer_agent_future is None:
+            from relax.distributed.checkpoint_service.backends.shard_p2p.remote.common import create_agent
+
+            device = torch.cuda.current_device()
+
+            def initialize_agent():
+                with torch.cuda.device(device):
+                    return create_agent()
+
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shard-writer-agent")
+            self._remote_writer_agent_future = pool.submit(initialize_agent)
+            pool.shutdown(wait=False)
         if self._colocate_expert_ipc is not None:
             source = self._colocate_expert_ipc.source
             if (source.has_experts, source.has_ordinary) != (
@@ -1211,12 +1234,17 @@ class UpdateWeightFromTensor:
 
 
 def _query_receiver_layouts(
-    engines: Sequence[ActorHandle], group, *, validate: Callable[[list[dict]], str | None] | None = None
+    engines: Sequence[ActorHandle],
+    group,
+    *,
+    validate: Callable[[list[dict]], str | None] | None = None,
+    require_nixl: bool = False,
 ) -> tuple[list[dict], str | None]:
     status = [None]
     if dist.get_rank(group=group) == 0:
         try:
-            layouts = ray.get([engine.get_expert_weight_sync_layout.remote() for engine in engines])
+            options = {"require_nixl": True} if require_nixl else {}
+            layouts = ray.get([engine.get_expert_weight_sync_layout.remote(**options) for engine in engines])
             status[0] = (layouts, validate(layouts) if validate is not None else None)
         except Exception as error:
             status[0] = ([], str(error))

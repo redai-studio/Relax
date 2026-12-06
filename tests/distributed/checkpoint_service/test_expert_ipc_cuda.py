@@ -3,6 +3,8 @@
 
 """Physical CUDA IPC bindings and strided copies."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -79,6 +81,20 @@ def test_batched_copy_preserves_all_bits_and_strided_tail(monkeypatch):
     finally:
         torch.cuda.synchronize()
         metadata.clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires actual CUDA native storage")
+def test_packed_host_target_copies_remote_rows_without_overwriting_local_shards():
+    from relax.distributed.checkpoint_service.backends.shard_p2p.remote.transport import PersistentPinnedTargets
+
+    target = torch.arange(10, device="cuda", dtype=torch.int32).to(torch.uint16).view(torch.bfloat16)
+    write = dict(id="remote", param="w", dst_offset=2, dst_stride=8, rows=2, row_bytes=4)
+    agent = SimpleNamespace(get_reg_descs=lambda values: values, register_memory=lambda descriptors: None)
+    pinned = PersistentPinnedTargets(agent, {"w": target}, writes=[write])
+    pinned.buffer.view(torch.uint16).copy_(torch.tensor([1, 0x7F81, 0x8000, 0xFFFF], dtype=torch.uint16))
+    pinned.copy_to({"w": target})
+    expected = torch.tensor([0, 1, 0x7F81, 3, 4, 0x8000, 0xFFFF, 7, 8, 9], dtype=torch.uint16, device="cuda")
+    assert torch.equal(target.view(torch.uint16), expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires actual CUDA native storage")

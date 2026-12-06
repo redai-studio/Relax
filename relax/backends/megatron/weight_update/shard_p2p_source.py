@@ -472,6 +472,7 @@ def create_shard_p2p_synchronizer(owner):
         control_loader=TP_IPC_LOADER,
         update_loader=EXPERT_IPC_LOADER,
         validate_devices=validate_native_colocate_devices,
+        agent_future=owner._remote_writer_agent_future,
     )
 
 
