@@ -935,6 +935,7 @@ def get_batch(
             prepare_selective_logits,
             prepare_selective_logits_from_cpu_masks,
             prepare_selective_logits_zigzag,
+            supports_multimodal_zigzag_selection,
         )
 
         cpu_batch = batch_device.type == "cpu"
@@ -951,8 +952,15 @@ def get_batch(
                     prepare_selective_logits_from_cpu_masks(batch, get_args())
         elif (
             (cpu_batch or cpu_masks)
-            # Text-only SFT samples can carry empty multimodal slots.
-            and not any(multimodal_train_inputs or ())
+            # Text-only SFT can carry empty slots. Providers may explicitly
+            # declare and validate a postprocessed native multimodal layout.
+            and (
+                not any(multimodal_train_inputs or ())
+                or (
+                    Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS
+                    and supports_multimodal_zigzag_selection(batch, get_args(), cp_size, masks_aligned=cpu_batch)
+                )
+            )
             and not replay_mm
             and not allgather_cp
             and getattr(packed_seq_params, "cp_partition_mode", None) != "contiguous"

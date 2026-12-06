@@ -27,20 +27,20 @@ def _assert_gradient_close(actual: torch.Tensor, expected: torch.Tensor) -> None
     assert torch.isfinite(actual).all()
     assert torch.isfinite(expected).all()
     relative_l2 = (actual.double() - expected).norm() / expected.norm().clamp_min(1e-12)
-    # The kernel uses BF16 dLogits/dWeight, unlike this independent FP64 oracle.
+    # Tiled BF16 GEMMs can differ slightly from the independent dense head.
     assert relative_l2 < 0.008, f"gradient relative L2 error: {relative_l2.item()}"
 
 
 @sm100
 @pytest.mark.parametrize("accumulate", [False, True], ids=["autograd", "checkpoint-main-grad"])
-def test_ce_patch_matches_fp64_loss_and_gradients(patched_ce, accumulate):
+def test_ce_patch_matches_bf16_projection_loss_and_gradients(patched_ce, accumulate):
     generator = torch.Generator(device="cuda").manual_seed(63)
     weight = torch.nn.Parameter(torch.randn(3136, 256, device="cuda", generator=generator).bfloat16() / 16)
     weight.main_grad = torch.full_like(weight, 0.125, dtype=torch.float32)
     initial = weight.main_grad.clone()
     weight.grad_added_to_main_grad = False
     weight.zero_out_wgrad = True
-    expected_total = torch.zeros_like(weight, dtype=torch.float64)
+    expected_total = torch.zeros_like(weight.main_grad)
 
     # Cross the default 3072-vocabulary split and reuse compilation for a tail batch.
     for rows in (129, 17):
@@ -49,10 +49,12 @@ def test_ce_patch_matches_fp64_loss_and_gradients(patched_ce, accumulate):
         labels[:5] = torch.tensor([0, 3071, 3072, 3135, -100], device="cuda")
         upstream = torch.linspace(-0.7, 1.3, rows, device="cuda")
         upstream[::7] = 0
-        x64 = hidden.detach().double().requires_grad_()
-        w64 = weight.detach().double().requires_grad_()
-        expected = F.cross_entropy(F.linear(x64, w64), labels, reduction="none")
-        dx64, dw64 = torch.autograd.grad(expected, (x64, w64), upstream.double())
+        x_ref = hidden.detach().requires_grad_()
+        w_ref = weight.detach().requires_grad_()
+        # Match the native BF16 head's rounding boundary before FP32 CE.
+        logits = F.linear(x_ref, w_ref)
+        expected = F.cross_entropy(logits.float(), labels, reduction="none")
+        dx_ref, dw_ref, dlogits = torch.autograd.grad(expected, (x_ref, w_ref, logits), upstream)
 
         def loss_fn(value):
             return patched_ce(value, weight, labels, None, accumulate=accumulate)[0]
@@ -61,7 +63,8 @@ def test_ce_patch_matches_fp64_loss_and_gradients(patched_ce, accumulate):
             actual = checkpoint(loss_fn, hidden, use_reentrant=True)
             actual.backward(upstream)
             dx = hidden.grad
-            expected_total.add_(dw64)
+            # main_grad accumulates the BF16 dLogits GEMM directly in FP32.
+            expected_total.add_(torch.mm(dlogits.T, x_ref.detach(), out_dtype=torch.float32))
             _assert_gradient_close(weight.main_grad - initial, expected_total)
             assert weight.main_grad.dtype == torch.float32
             assert weight.grad_added_to_main_grad
@@ -69,14 +72,14 @@ def test_ce_patch_matches_fp64_loss_and_gradients(patched_ce, accumulate):
         else:
             actual, metric_logits = patched_ce(hidden, weight, labels, None, return_logits=True)
             dx, dw = torch.autograd.grad(actual, (hidden, weight), upstream)
-            _assert_gradient_close(dw, dw64)
+            _assert_gradient_close(dw, dw_ref)
             assert not metric_logits.requires_grad
             torch.testing.assert_close(metric_logits, F.linear(hidden, weight), atol=0, rtol=0)
             torch.testing.assert_close(weight.main_grad, initial, atol=0, rtol=0)
 
         assert torch.isfinite(actual).all()
-        torch.testing.assert_close(actual.double(), expected, atol=1e-4, rtol=0)
-        _assert_gradient_close(dx, dx64)
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=0)
+        _assert_gradient_close(dx, dx_ref)
         assert actual[4] == 0 and torch.count_nonzero(dx[4]) == 0
 
 
