@@ -79,6 +79,7 @@ def test_mtp_predicts_two_tokens_ahead_without_crossing_documents(monkeypatch, c
     monkeypatch.setattr(mtp.MTPLossAutoScaler, "apply", capture_auxiliary_loss)
     config = SimpleNamespace(
         mtp_num_layers=1,
+        megatron_to_hf_mode="raw",
         mtp_loss_scaling_factor=0.1,
         calculate_per_token_loss=True,
         cross_entropy_loss_fusion=False,

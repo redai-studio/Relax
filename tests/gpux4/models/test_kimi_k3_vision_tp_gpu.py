@@ -32,6 +32,7 @@ def _vision_tp_worker(rank: int, world_size: int, rendezvous: str, checkpoint_pa
         hf_config.vision_config.vt_num_hidden_layers = 2
         config = SimpleNamespace(
             hf_model_path=checkpoint_path,
+            megatron_to_hf_mode="raw",
             trust_remote_code=True,
             vision_config=hf_config.vision_config,
             params_dtype=torch.bfloat16,

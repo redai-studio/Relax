@@ -12,8 +12,10 @@ import json
 import resource
 import threading
 import time
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
@@ -27,11 +29,11 @@ from relax.agentic.session import service
 WINDOW_S = 6
 
 
-def rng(text):
+def rng(text: str) -> np.random.Generator:
     return np.random.default_rng(int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "little"))
 
 
-async def ack(*args, **kwargs):
+async def ack(*args: Any, **kwargs: Any) -> bool:
     return True
 
 
@@ -43,7 +45,7 @@ class SimulatedBackend:
     processor = None
     abort_request = close_session = shutdown = staticmethod(ack)
 
-    def __init__(self, tokenizer_path):
+    def __init__(self, tokenizer_path: str | None) -> None:
         if tokenizer_path:
             from transformers import AutoTokenizer
 
@@ -56,14 +58,16 @@ class SimulatedBackend:
         self.pool = np.asarray(self.pool)
         self.compiler = self
 
-    async def encode_messages(self, messages, **kwargs):
+    async def encode_messages(self, messages: Sequence[dict[str, Any]], **kwargs: Any) -> EncodedMessages:
         text = messages[-1]["content"]
         ids = rng(text).choice(self.pool, size=max(1, len(text) // 4)).tolist()
         return EncodedMessages(ids, ids.copy())
 
     encode_observation_delta = encode_messages
 
-    async def generate(self, *, request_id, input_ids, sampling_params, **kwargs):
+    async def generate(
+        self, *, request_id: str, input_ids: Sequence[int], sampling_params: dict[str, Any], **kwargs: Any
+    ) -> BackendGenerateResult:
         await asyncio.sleep(0.002)
         gen, n = rng(request_id), sampling_params["max_new_tokens"]
         return BackendGenerateResult(
@@ -75,11 +79,11 @@ class SimulatedBackend:
         )
 
 
-def make_shard(tokenizer_path, exits):
-    def launch(spec):
+def make_shard(tokenizer_path: str | None, exits: dict[str, asyncio.Event]) -> service.AgenticSessionShard:
+    def launch(spec: SessionSpec) -> SimpleNamespace:
         done = exits[spec.session_id] = asyncio.Event()
 
-        async def terminate():
+        async def terminate() -> None:
             done.set()
 
         return SimpleNamespace(
@@ -120,10 +124,12 @@ def make_shard(tokenizer_path, exits):
         load_agent_app_spec_from_args=lambda _: None,
         resolve_chat_api_base_url=lambda: "http://127.0.0.1:1",
     ):
-        return service.AgenticSessionShard.__ray_metadata__.modified_class(args, limiter)
+        return cast(
+            service.AgenticSessionShard, service.AgenticSessionShard.__ray_metadata__.modified_class(args, limiter)
+        )
 
 
-async def chat(shard, sid, history, n):
+async def chat(shard: service.AgenticSessionShard, sid: str, history: list[dict[str, Any]], n: int) -> dict[str, Any]:
     reply = await shard.chat(
         session_id=sid,
         messages=history,
@@ -137,12 +143,12 @@ async def chat(shard, sid, history, n):
     return reply["message"]
 
 
-async def prepare_group(shard, name, count, turns):
+async def prepare_group(shard: service.AgenticSessionShard, name: str, count: int, turns: int) -> list[str]:
     ids = [f"{name}-{i}" for i in range(count)]
     await shard.start_group("train", name, tuple(SessionSpec(sid, index=i) for i, sid in enumerate(ids)))
     await shard.lease_group(name, 1)
 
-    async def dialogue(sid):
+    async def dialogue(sid: str) -> None:
         history = []
         for turn in range(turns):
             history.append({"role": "user", "content": f"{sid}:{turn} " + "abc " * (1536 if turn else 2048)})
@@ -153,7 +159,9 @@ async def prepare_group(shard, name, count, turns):
     return ids
 
 
-async def export_group(shard, name, ids, exits):
+async def export_group(
+    shard: service.AgenticSessionShard, name: str, ids: Sequence[str], exits: dict[str, asyncio.Event]
+) -> tuple[dict[str, dict[str, Any]], list[float]]:
     for sid in ids:
         exits[sid].set()
     revision, samples, taken = -1, {}, []
@@ -172,8 +180,8 @@ async def export_group(shard, name, ids, exits):
     return samples, taken
 
 
-async def probes(start, hz, call):
-    async def one(i):
+async def probes(start: float, hz: int, call: Callable[[int], Awaitable[None]]) -> list[float]:
+    async def one(i: int) -> float:
         due = start + i / hz
         await asyncio.sleep(max(0, due - time.monotonic()))
         await call(i)
@@ -182,7 +190,7 @@ async def probes(start, hz, call):
     return await asyncio.gather(*(one(i) for i in range(hz * WINDOW_S)))
 
 
-async def loop_lag(start):
+async def loop_lag(start: float) -> list[float]:
     # Count every 2 ms deadline, even after an export has blocked many ticks.
     delays = []
     for i in range(WINDOW_S * 500):
@@ -193,7 +201,7 @@ async def loop_lag(start):
     return delays
 
 
-def training_digest(samples):
+def training_digest(samples: dict[str, dict[str, Any]]) -> str:
     digest = hashlib.sha256()
     for sid, p in sorted(samples.items()):
         assert len(p["tokens"]) > 0 and len(p["loss_mask"]) == len(p["rollout_log_probs"]) == p["response_length"] > 0
@@ -207,7 +215,7 @@ def training_digest(samples):
     return digest.hexdigest()
 
 
-async def run(args):
+async def run(args: argparse.Namespace) -> dict[str, Any]:
     initial_tasks, exits = asyncio.all_tasks(), {}
     shard = make_shard(args.tokenizer, exits)
     try:
@@ -218,16 +226,16 @@ async def run(args):
         long = await prepare_group(shard, "long", args.sessions, args.turns)
         short = await prepare_group(shard, "short", 8, 0)
 
-        async def short_chat(i):
+        async def short_chat(i: int) -> None:
             await chat(shard, short[i % len(short)], [{"role": "user", "content": f"probe {i}"}], 16)
 
-        async def health(i):
+        async def health(i: int) -> None:
             assert (await shard.health())["ok"]
 
         start = time.monotonic() + 0.05
         due = start + 0.5
 
-        async def long_exports():
+        async def long_exports() -> tuple[dict[str, dict[str, Any]], list[float]]:
             await asyncio.sleep(max(0, due - time.monotonic()))
             return await export_group(shard, "long", long, exits)
 
@@ -275,7 +283,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     assert args.turns > 0 and args.sessions > 0
 
-    async def main():
+    async def main() -> dict[str, Any]:
         async with asyncio.timeout(300):
             return await run(args)
 

@@ -115,7 +115,7 @@ class RayTrainGroup:
                 self.args,
                 role=self.role,
                 with_ref=bool(getattr(self.args, "kl_coef", 0) or getattr(self.args, "use_kl_loss", False)),
-                with_teacher=bool(getattr(self.args, "opd_teacher_load", None)),
+                with_teacher=bool(self.args.opd_teacher_load),
             )
             if reason is None:
                 self._selective_offload_for_weight_sync = True
@@ -140,7 +140,7 @@ class RayTrainGroup:
         if (
             self.args.offload_train
             and self.args.train_backend == "megatron"
-            and not getattr(self.args, "selective_offload", False)
+            and not self.args.selective_offload
             and not self._selective_offload_for_weight_sync
         ):
             import torch_memory_saver

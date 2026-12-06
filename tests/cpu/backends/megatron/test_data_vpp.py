@@ -285,6 +285,7 @@ def test_log_rollout_data_creates_collective_stats_on_training_device(monkeypatc
         ci_test=False,
         log_multi_turn=False,
         log_correct_samples=False,
+        opd_fkl_entropy_gate=False,
     )
     rollout_data = {
         "total_lengths": [4, 6],
@@ -408,12 +409,14 @@ def test_sft_multimodal_metrics_include_text_samples(monkeypatch, cp_size, text_
     monkeypatch.setattr(data_module, "gather_log_data", capture)
     args = Namespace(
         loss_type="sft",
+        sft_chunked_logits=False,
         qkv_format="thd",
         use_opd=False,
         rollout_batch_size=3,
         n_samples_per_prompt=1,
         ci_test=False,
         log_multi_turn=False,
+        opd_fkl_entropy_gate=False,
     )
     batch = {
         "total_lengths": [10, 100, 80],

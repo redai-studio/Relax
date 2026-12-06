@@ -4,7 +4,7 @@
 
 `cute` 长文档后端移植自 [Megatron-LM PR #7553](https://github.com/NVIDIA/Megatron-LM/pull/7553)，固定到 `b375677531eb8374769260b18458231d26763a34`。请使用本版本构建的 CUDA 13 Blackwell 镜像，其中包含 CuTe DSL 4.6.2，以及 Megatron 分发、MTP 元数据和 PLE 接入补丁。若把 `MEGATRON` 指向旧 checkout，就会绕过镜像中的这些补丁。此后端无需可选的 cuDNN PR1765 包或 MoK。
 
-CuTe 是编写 CUDA kernel 的 DSL；选择该后端只改变 QSA attention，不改变优化器或 MoE 后端。Mixed 适配器要求 CUDA BF16、D256、冻结的 Stage-1 indexer、indexer loss 为 0、R4 selected IDs。本地 Q 头数须能被 KV 头数整除，GQA 组大小为 5–128。对于 24Q/2KV 模型，TP1/2/4 满足 kernel 几何要求，TP8 不满足。32 卡 HybridEP 配方支持 TP2/PP4/EP8/ETP1；几何检查通过不等于其他训练拓扑可用。
+CuTe 是编写 CUDA kernel 的 DSL；选择该后端只改变 QSA attention，不改变优化器或 MoE 后端。Mixed 适配器要求 CUDA BF16、D256、冻结的 Stage-1 indexer、indexer loss 为 0、R4 selected IDs。本地 Q 头数须能被 KV 头数整除，GQA 组大小为 1–128；GQA 1–4 使用 8-query tile。对于 24Q/2KV 模型，TP1/2/4/8 均满足 kernel 几何要求，TP8 对应本地 3Q/1KV。32 卡 HybridEP 配方支持 TP2/PP4/EP8/ETP1；几何检查通过不等于其他训练拓扑可用。
 
 显存足够时先用 CP1。CP1 默认将不超过 `4*K+3` token 的文档交给 Flash（`K=512` 时为 2051），更长的文档交给 CuTe。`cute` 路线没有中间 Flex 分支。形状不支持或依赖缺失时会报错，不会静默切回 Grouped。
 
@@ -236,9 +236,10 @@ export RELAX_QWEN38_QSA_FUSED_ATTENTION=0
 | Mixed 长文档后端 | 本地 attention 条件 | 对 global 24Q/2KV/D256 模型的含义 |
 | --- | --- | --- |
 | `grouped` | Q/KV 头数为正，Q 能被 KV 整除，D256 | TP1/2/4/8 分别得到 24Q/2KV、12Q/1KV、6Q/1KV、3Q/1KV，均能通过几何检查 |
+| `cute` | 正整数 GQA 1–128、D256；GQA 1–4 使用 8-query tile | TP1/2/4/8 均能通过几何检查 |
 | `cudnn_pr1765` | **24Q/2KV/D256** 和 **12Q/1KV/D256** | 分别对应 TP1 和 TP2。仅含短文档的 batch 也适用此检查 |
 
-TP4/8 时，模型投影层会在 TP rank 之间共享 KV 组。对 TP4 的 6Q/1KV 或 TP8 的 3Q/1KV，设置 `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped`。
+TP4/8 时，模型投影层会在 TP rank 之间共享 KV 组。TP4 的 6Q/1KV 和 TP8 的 3Q/1KV 均可选择 `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped` 或 `cute`；整机训练仍需满足 Megatron 和 HybridEP 的拓扑约束。
 
 #### 按单篇文档长度分流
 

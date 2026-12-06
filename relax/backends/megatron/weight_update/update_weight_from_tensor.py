@@ -395,6 +395,9 @@ class UpdateWeightFromTensor:
             [
                 int(
                     configure is not None
+                    # Routed EDP replicas elect one sender, but FSDP gathers
+                    # require every shard owner to participate.
+                    and not getattr(self.args, "use_megatron_fsdp", False)
                     and torch.cuda.is_available()
                     and torch.version.hip is None
                     and mpu.get_expert_tensor_parallel_world_size() == 1
@@ -642,9 +645,7 @@ class UpdateWeightFromTensor:
 
         # int4/fp4 post_process
         defer_generation = (
-            getattr(self.args, "inference_recovery", False)
-            and self.args.colocate
-            and not getattr(self.args, "hybrid", False)
+            getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
         )
         if retained and not self._route_experts:
             # Fence receiver reads before repacking or releasing the Actor GPU source.

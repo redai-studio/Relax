@@ -15,6 +15,7 @@ from tests.cpu.backends.megatron.test_score_centering_loss import _backend
 
 def _args(**overrides):
     values = dict(
+        opd_log_prob_top_k=0,
         loss_type="sft",
         task_type="causal_lm",
         advantage_estimator=None,
@@ -30,6 +31,8 @@ def _args(**overrides):
         _sft_dataset_names=("general", "code/a", "unused"),
     )
     values.update(overrides)
+    values.setdefault("recompute_loss_function_use_reentrant", True)
+    values.setdefault("use_rollout_indexer_replay", False)
     return SimpleNamespace(**values, mtp_only_training=False)
 
 

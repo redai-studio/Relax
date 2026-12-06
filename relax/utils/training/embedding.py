@@ -12,27 +12,27 @@ import torch
 
 def validate_embedding_args(args: Namespace) -> None:
     """Validate the shared SFT embedding path before job creation."""
-    if args.loss_type != "sft" or getattr(args, "train_backend", "megatron") != "megatron":
+    if args.loss_type != "sft" or args.train_backend != "megatron":
         raise ValueError("embedding requires --loss-type sft --train-backend megatron")
-    if getattr(args, "megatron_to_hf_mode", "bridge") != "bridge":
+    if args.megatron_to_hf_mode != "bridge":
         raise ValueError("embedding requires --megatron-to-hf-mode bridge")
     if not getattr(args, "custom_dataset_class_path", None):
         raise ValueError("embedding requires a pair-atomic --custom-dataset-class")
-    temperature = float(getattr(args, "contrastive_temperature", 0.05))
+    temperature = float(args.contrastive_temperature)
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("--contrastive-temperature must be finite and positive")
     global_pairs = int(getattr(args, "global_batch_size", 0) or 0)
     if global_pairs <= 0:
         raise ValueError("embedding global_batch_size counts positive query/positive pairs")
-    if global_pairs == 1 and not getattr(args, "custom_loss_function_path", None):
+    if global_pairs == 1 and not args.custom_loss_function_path:
         raise ValueError("embedding InfoNCE requires at least two pairs per global batch")
-    if int(getattr(args, "n_samples_per_prompt", 1)) != 1:
+    if int(args.n_samples_per_prompt) != 1:
         raise ValueError("embedding requires n_samples_per_prompt=1: each TQ row is already a complete pair")
-    if not getattr(args, "use_dynamic_batch_size", False) or int(getattr(args, "max_tokens_per_gpu", 0) or 0) <= 0:
+    if not args.use_dynamic_batch_size or int(getattr(args, "max_tokens_per_gpu", 0) or 0) <= 0:
         raise ValueError("embedding requires dynamic batching with a positive --max-tokens-per-gpu")
-    if int(getattr(args, "data_pad_size_multiplier", 128)) <= 0:
+    if int(args.data_pad_size_multiplier) <= 0:
         raise ValueError("embedding requires a positive data padding multiple")
-    if getattr(args, "num_steps_per_rollout", 1) not in (None, 1):
+    if args.num_steps_per_rollout not in (None, 1):
         raise ValueError("embedding requires one complete pair batch per rollout")
     for name in ("tensor_model_parallel_size", "pipeline_model_parallel_size", "context_parallel_size"):
         if int(getattr(args, name, 1)) != 1:
@@ -71,13 +71,13 @@ def validate_embedding_args(args: Namespace) -> None:
     enabled.extend(name for name in ("eval_size", "num_labels") if getattr(args, name, None) is not None)
     if enabled:
         raise ValueError(f"embedding does not support these options yet: {', '.join(enabled)}")
-    if getattr(args, "qkv_format", "thd") != "thd":
+    if args.qkv_format != "thd":
         raise ValueError("embedding requires --qkv-format thd")
-    if getattr(args, "sft_oversize_strategy", "keep") != "keep":
+    if args.sft_oversize_strategy != "keep":
         raise ValueError("embedding requires --sft-oversize-strategy keep; pairs cannot be truncated or dropped")
     if not getattr(args, "use_gloo_process_groups", False):
         raise ValueError("embedding requires --use-gloo-process-groups for DP batch agreement")
-    if getattr(args, "sft_training_mode", "sft") != "sft":
+    if args.sft_training_mode != "sft":
         raise ValueError("embedding requires the SFT pair producer, not CPT token packing")
 
 
