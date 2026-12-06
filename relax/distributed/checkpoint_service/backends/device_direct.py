@@ -1185,9 +1185,7 @@ class DeviceDirectBackend(CommBackend):
             return self._update_ple_weight_from_distributed(
                 name, param, converted_named_tensors, origin_named_tensors, rollout_only, actor_fwd_only, pbar
             )
-        optimized = self._use_async_native_export
-        options = {"copy_single_rank": True} if optimized else {}
-        param = self._megatron.all_gather_param(self.args, name, param, **options)
+        param = self._megatron.all_gather_param(self.args, name, param)
         if not self._is_pp_src_rank:
             return
 
@@ -1206,7 +1204,7 @@ class DeviceDirectBackend(CommBackend):
                     converted_named_tensors[:] = pending
                 origin_named_tensors.clear()
                 buffer_size = sum(tensor.numel() * tensor.element_size() for _, tensor in pending)
-        if not rollout_only or not optimized:
+        if not rollout_only or not self._use_async_native_export:
             origin_named_tensors.append((name, param))
         if not actor_fwd_only and not self._lora_skip_rollout_base:
             if self._lora_enabled and is_lora_adapter_param(name):
@@ -1356,8 +1354,7 @@ class DeviceDirectBackend(CommBackend):
             #   the reference model's own expert adapters are zeroed at init (actor _init), so no
             #   double-count. Skip the raw adapter param here in both modes.
             return buffer_size
-        options = {"copy_single_rank": True} if self._use_async_native_export else {}
-        param = self._megatron.all_gather_param(self.args, name, param, **options)
+        param = self._megatron.all_gather_param(self.args, name, param)
 
         # Fold this expert's LoRA adapter into its base weight on the owning EP rank (ETP=1, so
         # tp_size=1 and no collective) before it enters the EP-gather + convert path, exactly as

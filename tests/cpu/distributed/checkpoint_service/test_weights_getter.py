@@ -131,8 +131,7 @@ def test_ep1_preserves_etp_reconstruction_and_releases_converted_source(monkeypa
     monkeypatch.setattr(dist, "all_gather_object", no_ep_collective)
     gathered, raw, sent = [], [], []
 
-    def gather(args, name, param, **options):
-        assert options == {"copy_single_rank": True}
+    def gather(args, name, param):
         full = torch.cat([param, param + 10])
         gathered.append(weakref.ref(full))
         return full
