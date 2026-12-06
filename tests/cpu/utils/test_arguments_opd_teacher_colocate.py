@@ -193,6 +193,7 @@ def _opd_args() -> SimpleNamespace:
         critic_lr=None,
         lr=1e-6,
         offload=False,
+        only_load_weight=False,
         train_memory_margin_bytes=0,
         debug_rollout_only=False,
         debug_train_only=False,

@@ -4652,7 +4652,7 @@ def relax_validate_args(args):
             )
 
     if hasattr(args, "rollout_result_dir"):
-        if args.rollout_result_dir is None and getattr(args, "save", None):
+        if args.rollout_result_dir is None and args.save:
             args.rollout_result_dir = f"{args.save}/rollout_result"
         elif args.rollout_result_dir == "":
             args.rollout_result_dir = None

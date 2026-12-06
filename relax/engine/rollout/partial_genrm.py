@@ -56,7 +56,7 @@ class PartialGenRM:
         if not (args.genrm_model_path or getattr(args, "_genrm_instances_resolved", None)):
             raise ValueError("Partial GenRM requires a configured local GenRM")
         if (
-            getattr(args, "group_rm", False)
+            args.group_rm
             or args.custom_generate_function_path
             or args.defer_reward_to_post_process
             or getattr(reward, "supports_async_eval", False)
@@ -116,7 +116,7 @@ class PartialGenRM:
         instances = getattr(self.args, "_genrm_instances_resolved", None) or {
             "__default__": {
                 "model_path": self.args.genrm_model_path,
-                "sampling_config": getattr(self.args, "genrm_sampling_config", None) or {},
+                "sampling_config": self.args.genrm_sampling_config or {},
             }
         }
         key = next(iter(instances)) if route_key is None and len(instances) == 1 else route_key or "__default__"
