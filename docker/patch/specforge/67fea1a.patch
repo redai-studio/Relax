@@ -1,0 +1,536 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index f203a8b4..ae66c0c5 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -12,7 +12,7 @@ authors = [{name = "SGLang Team"}]
+ urls = {Homepage = "https://github.com/sgl-project/SpecForge"}
+ dependencies = [
+     "torch==2.13.0",
+-    "transformers==5.12.1",
++    "transformers==5.16.0",
+     "datasets",
+     "tqdm",
+     "accelerate",
+@@ -23,7 +23,7 @@ dependencies = [
+     "psutil",
+     "pyyaml",
+     "safetensors",
+-    "sglang==0.5.18",
++    "sglang==0.5.21",
+     "requests",
+     "tensorboard",
+     "typing-extensions",
+diff --git a/specforge/algorithms/common/dflash_family_model.py b/specforge/algorithms/common/dflash_family_model.py
+index 842fbabb..9b57843f 100644
+--- a/specforge/algorithms/common/dflash_family_model.py
++++ b/specforge/algorithms/common/dflash_family_model.py
+@@ -386,16 +386,25 @@ class OnlineDFlashModel(nn.Module):
+         hidden_states: torch.Tensor,
+         loss_mask: torch.Tensor,
+         max_valid_anchors: Optional[int] = None,
++        position_offset: Optional[torch.Tensor] = None,
++        sampling_mask: Optional[torch.Tensor] = None,
+     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         bsz, seq_len = input_ids.shape
+         device = input_ids.device
+
++        if (sampling_mask is None) != (position_offset is None):
++            raise ValueError("sampling_mask and position_offset must be supplied together")
++        sampling_mask = loss_mask if sampling_mask is None else sampling_mask
+         anchor_positions, block_keep_mask = self._sample_anchor_positions(
+-            seq_len,
+-            loss_mask,
++            sampling_mask.shape[1],
++            sampling_mask,
+             device,
+             max_valid_anchors=max_valid_anchors,
+         )
++        if position_offset is not None:
++            anchor_positions = torch.where(
++                block_keep_mask, anchor_positions - position_offset, 0
++            )
+
+         noise_embedding = self._create_noise_embed(
+             input_ids, anchor_positions, block_keep_mask
+@@ -406,6 +415,9 @@ class OnlineDFlashModel(nn.Module):
+         )
+         draft_position_ids = self._create_position_ids(anchor_positions)
+         full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
++        if position_offset is not None:
++            # Index the retained context locally but rotate Q/K at absolute positions.
++            full_position_ids = full_position_ids + position_offset
+
+         if self.attention_backend == "native":
+             # The draft model implements the block/window attention pattern
+@@ -669,6 +681,8 @@ class OnlineDFlashModel(nn.Module):
+         loss_mask: torch.Tensor,
+         max_valid_anchors: Optional[int] = None,
+         selector_loss_alpha: Optional[float] = None,
++        position_offset: Optional[torch.Tensor] = None,
++        sampling_mask: Optional[torch.Tensor] = None,
+     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, object]]:
+         """Parallel block-wise training forward pass; returns
+         (loss, accuracy, metrics) — same shape as Domino's forward."""
+@@ -684,6 +698,8 @@ class OnlineDFlashModel(nn.Module):
+             hidden_states=hidden_states,
+             loss_mask=loss_mask,
+             max_valid_anchors=max_valid_anchors,
++            position_offset=position_offset,
++            sampling_mask=sampling_mask,
+         )
+
+         # --- Labels: same-position prediction (position k predicts token anchor+k) ---
+diff --git a/specforge/algorithms/common/hidden_states_data.py b/specforge/algorithms/common/hidden_states_data.py
+index 770ed710..77766a01 100644
+--- a/specforge/algorithms/common/hidden_states_data.py
++++ b/specforge/algorithms/common/hidden_states_data.py
+@@ -5,7 +5,9 @@ Used by the DFlash-family (DFlash/Domino/DSpark) and MTP algorithms.
+
+ from __future__ import annotations
+
++import json
+ from functools import partial
++from pathlib import Path
+
+ from specforge.algorithms.common.collation import pad_and_concatenate_features
+ from specforge.data.loss_mask import has_consecutive_supervised_tokens
+@@ -65,11 +67,19 @@ def normalize_offline_sample(raw, max_len: int):
+         raise ValueError(
+             "offline DFlash-family samples require two consecutive supervised tokens"
+         )
+-    return {
++    result = {
+         "input_ids": input_ids,
+         "loss_mask": loss_mask,
+         "hidden_states": hidden_states,
+     }
++    if "position_offset" in raw:
++        offset = raw["position_offset"]
++        if offset.device.type != "cpu" or offset.ndim != 0 or offset < 0:
++            raise ValueError("expected a nonnegative CPU scalar position_offset")
++        if raw["input_ids"].numel() > max_len:
++            raise ValueError("max_len would truncate a windowed DFlash2 sample")
++        result["position_offset"] = offset
++    return result
+
+
+ def normalize_dspark_offline_sample(raw, max_len: int):
+@@ -107,11 +117,17 @@ def build_offline_reader(
+     # Transitional runtime import; the composition root will inject this port.
+     from specforge.runtime.data_plane.offline_reader import OfflineManifestReader
+
++    keys = ("input_ids", "loss_mask", "hidden_states")
++    manifest = Path(hidden_states_path) / "features_manifest.json"
++    if manifest.is_file() and "dflash2_sliding_window" in json.loads(
++        manifest.read_text()
++    ).get("provenance", {}):
++        keys += ("position_offset",)
+     return OfflineManifestReader(
+         hidden_states_path,
+         run_id=run_id,
+         strategy=strategy,
+-        feature_keys=("input_ids", "loss_mask", "hidden_states"),
++        feature_keys=keys,
+         target_repr=None,
+         ttt_length=ttt_length,
+         max_len=max_len,
+@@ -155,7 +171,7 @@ def build_dspark_offline_normalizer(max_len, **_topology):
+
+ def build_collator():
+     def collate(features):
+-        return pad_and_concatenate_features(
++        batch = pad_and_concatenate_features(
+             features,
+             sequence_axes={
+                 "input_ids": 1,
+@@ -164,6 +180,24 @@ def build_collator():
+             },
+             required_keys=("input_ids", "loss_mask", "hidden_states"),
+         )
++        if "position_offset" in features[0]:
++            import torch
++
++            # Only the sampling mask needs its original shape to preserve the
++            # random draw at each absolute anchor, including in padded batches.
++            batch["position_offset"] = torch.stack(
++                [f["position_offset"] for f in features]
++            )[:, None]
++            batch["sampling_mask"] = torch.nn.utils.rnn.pad_sequence(
++                [
++                    torch.nn.functional.pad(
++                        f["loss_mask"][0], (int(f["position_offset"]), 0)
++                    )
++                    for f in features
++                ],
++                batch_first=True,
++            )
++        return batch
+
+     return collate
+
+diff --git a/specforge/cli.py b/specforge/cli.py
+index 92fed155..a3fb724b 100644
+--- a/specforge/cli.py
++++ b/specforge/cli.py
+@@ -117,6 +117,9 @@ def _train(resolved) -> int:
+     # Make the typed recipe authoritative for the backend's existing FSDP
+     # sharding seam in both direct and managed-local worker processes.
+     os.environ["FSDP_SHARDING"] = cfg.training.fsdp_sharding
++    os.environ["FSDP_NO_SYNC_ACCUM"] = (
++        "1" if cfg.training.fsdp_no_sync_grad_accum else "0"
++    )
+     set_seed(cfg.training.seed)
+     if cfg.training.role == "producer":
+         # A server-capture/offline-ingest producer owns no trainer process
+diff --git a/specforge/config/schema.py b/specforge/config/schema.py
+index e830d712..f8799087 100644
+--- a/specforge/config/schema.py
++++ b/specforge/config/schema.py
+@@ -171,7 +171,12 @@ class DataConfig(StrictConfigModel):
+ class TrackingConfig(StrictConfigModel):
+     """Optional experiment tracking behind the trainer's logger seam."""
+
+-    report_to: Literal["none", "wandb", "tensorboard", "swanlab", "mlflow"] = "none"
++    report_to: Literal[
++        "none", "wandb", "tensorboard", "swanlab", "mlflow", "jsonl"
++    ] = "none"
++    jsonl_path: Optional[str] = None
++    attempt_id: Optional[str] = None
++
+     wandb_project: Optional[str] = None
+     wandb_name: Optional[str] = None
+     wandb_key: Optional[str] = None
+@@ -184,6 +189,12 @@ class TrackingConfig(StrictConfigModel):
+     mlflow_experiment_name: Optional[str] = None
+     mlflow_run_name: Optional[str] = None
+
++    @model_validator(mode="after")
++    def _validate_jsonl(self):
++        if self.report_to == "jsonl" and not (self.jsonl_path and self.attempt_id):
++            raise ValueError("jsonl tracking requires jsonl_path and attempt_id")
++        return self
++
+
+ class ProfilingConfig(StrictConfigModel):
+     """Per-rank PyTorch trace window in completed optimizer steps."""
+@@ -529,6 +540,11 @@ class TrainingConfig(StrictConfigModel):
+     batch_size: int = Field(default=1, gt=0)
+     accumulation_steps: int = Field(default=1, gt=0)
+     fsdp_sharding: Literal["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"] = "SHARD_GRAD_OP"
++    #: Gradient accumulation under FSDP ``no_sync`` keeps UNSHARDED grads on
++    #: every rank between optimizer steps (~2 bytes/param). Set false for very
++    #: large drafters to reduce-scatter every micro-step and accumulate into
++    #: the sharded gradient instead (same sum, 1/world_size grad memory).
++    fsdp_no_sync_grad_accum: bool = True
+     learning_rate: float = Field(default=1e-4, gt=0.0)
+     lr_scheduler: Literal["cosine", "constant"] = "cosine"
+     warmup_ratio: float = Field(default=0.015, ge=0.0, le=1.0)
+diff --git a/specforge/export/to_hf.py b/specforge/export/to_hf.py
+index f97e98c6..b68d178f 100644
+--- a/specforge/export/to_hf.py
++++ b/specforge/export/to_hf.py
+@@ -31,6 +31,7 @@ from specforge.export.checkpoint_io import (
+     materialize_draft,
+     resolve_training_state,
+ )
++from specforge.modeling.draft.moe import unstack_grouped_expert_state_dict
+
+
+ def _load_embedding_tensor(source: str, key: str) -> torch.Tensor:
+@@ -113,7 +114,11 @@ def export_to_hf(
+             embedding_source, embedding_key
+         )
+     full_state.update(state["draft_state_dict"])  # trained keys win
+-    model.save_pretrained(output_dir, state_dict=full_state)
++    # Training checkpoints use per-expert names. Do not export the stacked
++    # in-memory tensors a second time alongside them.
++    model.save_pretrained(
++        output_dir, state_dict=unstack_grouped_expert_state_dict(full_state)
++    )
+     apply_legacy_rope_scaling(output_dir)
+     return output_dir
+
+diff --git a/specforge/tracker.py b/specforge/tracker.py
+index 1189ed6c..019f2344 100644
+--- a/specforge/tracker.py
++++ b/specforge/tracker.py
+@@ -1,9 +1,13 @@
+ # tracker.py
+
+ import abc
++import json
++import logging
++import math
+ import netrc
+ import os
+ from collections.abc import Mapping
++from pathlib import Path
+ from typing import Any, Dict, Optional
+
+ import torch.distributed as dist
+@@ -129,6 +133,98 @@ class NoOpTracker(Tracker):
+         pass  # Do nothing
+
+
++
++class JsonlTracker(Tracker):
++    """Rank-zero scalar journal; remote reporting never runs in the trainer."""
++
++    MAX_BYTES = 64 * 1024 * 1024
++
++    @classmethod
++    def validate_args(cls, parser, args):
++        if not (
++            getattr(args, "jsonl_path", None) and getattr(args, "attempt_id", None)
++        ):
++            parser.error("jsonl tracking requires jsonl_path and attempt_id")
++
++    def __init__(self, args, output_dir: str):
++        super().__init__(args, output_dir)
++        if not (dist.is_available() and dist.is_initialized()):
++            self.rank = int(os.environ.get("RANK", "0"))
++        self._sequence = 0
++        self._bytes = 0
++        self._dropped = 0
++        self._warned_invalid = False
++        self.path = Path(args.jsonl_path)
++        if self.rank == 0:
++            try:
++                self.path.parent.mkdir(parents=True, exist_ok=True)
++                # Each launch has a new attempt. Refuse a second writer/stale journal.
++                self.path.open("x").close()
++                self.is_initialized = True
++            except OSError as error:
++                logging.getLogger(__name__).warning(
++                    "JSONL tracking disabled: %s", error
++                )
++
++    def _write(self, kind, step, **payload):
++        if self.rank != 0 or not self.is_initialized:
++            return
++        self._sequence += 1
++        event = {
++            "schema_version": 1,
++            "attempt_id": self.args.attempt_id,
++            "source": "trainer",
++            "event_id": self._sequence,
++            "kind": kind,
++            "global_step": step,
++            **payload,
++        }
++        try:
++            line = json.dumps(event, allow_nan=False) + "\n"
++            size = len(line.encode("utf-8"))
++            if kind == "metrics" and self._bytes + size > self.MAX_BYTES:
++                self._dropped += 1
++                if self._dropped == 1:
++                    logging.getLogger(__name__).warning(
++                        "JSONL tracking size limit reached: %s", self.path
++                    )
++                return
++            with self.path.open("a", encoding="utf-8") as stream:
++                stream.write(line)
++            self._bytes += size
++        except (OSError, TypeError, ValueError) as error:
++            self.is_initialized = False
++            logging.getLogger(__name__).warning("JSONL tracking disabled: %s", error)
++
++    def log(self, log_dict: Dict[str, Any], step: Optional[int] = None):
++        values = {
++            key: float(value)
++            for key, value in log_dict.items()
++            if isinstance(value, (int, float))
++            and not isinstance(value, bool)
++            and math.isfinite(value)
++        }
++        if len(values) != len(log_dict) and not self._warned_invalid and self.rank == 0:
++            self._warned_invalid = True
++            logging.getLogger(__name__).warning(
++                "JSONL tracking skipped non-finite/non-scalar metrics"
++            )
++        self._write("metrics", step, metrics=values)
++
++    def report_training_state(self, step: int, status: str, total_steps=None):
++        kind = "training_start" if status == "running" else "training_end"
++        self._write(
++            kind,
++            step,
++            status=status,
++            total_steps=total_steps,
++            dropped_events=self._dropped,
++        )
++
++    def close(self):
++        self.is_initialized = False
++
++
+ class WandbTracker(Tracker):
+     """Tracks experiments using Weights & Biases."""
+
+@@ -354,6 +450,7 @@ class MLflowTracker(Tracker):
+
+ # --- Tracker Factory ---
+ TRACKER_REGISTRY = {
++    "jsonl": JsonlTracker,
+     "wandb": WandbTracker,
+     "swanlab": SwanlabTracker,
+     "tensorboard": TensorboardTracker,
+diff --git a/specforge/training/backend.py b/specforge/training/backend.py
+index a7894d75..fc7d3d31 100644
+--- a/specforge/training/backend.py
++++ b/specforge/training/backend.py
+@@ -274,8 +274,8 @@ class FSDPTrainingBackend(TrainingBackend):
+                             transformer_auto_wrap_policy,
+                             transformer_layer_cls=block_classes,
+                         ),
+-                        forward_prefetch=True,
+-                        backward_prefetch=BackwardPrefetch.BACKWARD_PRE,
++                        forward_prefetch=False,
++                        backward_prefetch=BackwardPrefetch.BACKWARD_POST,
+                         limit_all_gathers=True,
+                     )
+                 model = FSDP(model, **fsdp_kwargs)
+@@ -308,12 +308,19 @@ class FSDPTrainingBackend(TrainingBackend):
+             )
+
+     def backward(self, loss: torch.Tensor, *, is_boundary: bool = True) -> None:
+-        """Backward one micro-step with one gradient collective per window.
+-
+-        Non-boundary micro-steps run under the FSDP/DDP ``no_sync()`` context;
+-        the boundary backward reduces the accumulated sum once.
++        """Backward one micro-step.
++
++        By default non-boundary micro-steps run under the FSDP/DDP
++        ``no_sync()`` context and the boundary backward reduces the
++        accumulated sum once. Under FSDP, ``no_sync`` keeps the accumulated
++        gradients UNSHARDED (full size on every rank) — prohibitive for very
++        large drafters (~40 GiB for a 20B model). ``FSDP_NO_SYNC_ACCUM=0``
++        reduce-scatters every micro-step instead, accumulating into the
++        sharded gradient: same sum, one extra collective per micro-step,
++        1/world_size the gradient memory.
+         """
+-        if is_boundary or not self._wrapped:
++        no_sync_accum = os.environ.get("FSDP_NO_SYNC_ACCUM", "1") != "0"
++        if is_boundary or not self._wrapped or not no_sync_accum:
+             loss.backward()
+         else:
+             with self.module.no_sync():
+diff --git a/specforge/training/controller.py b/specforge/training/controller.py
+index eb519514..8f3f7881 100644
+--- a/specforge/training/controller.py
++++ b/specforge/training/controller.py
+@@ -948,6 +948,9 @@ class TrainerController:
+         # Every rank participates: FSDP model gathering is collective and every
+         # rank persists its RNG. Sharded optimizer state stays rank-local; the
+         # identical DDP optimizer is written once in the shared rank0 payload.
++        prepare_checkpoint = getattr(self.core.strategy, "prepare_checkpoint", None)
++        if prepare_checkpoint is not None:
++            prepare_checkpoint()
+         full = self.core.backend.state_dict()
+         mgr = self._checkpoint_manager()
+         replicated_optimizer = bool(
+diff --git a/specforge/training/strategies/base.py b/specforge/training/strategies/base.py
+index 3f048ad7..cb03213d 100644
+--- a/specforge/training/strategies/base.py
++++ b/specforge/training/strategies/base.py
+@@ -467,22 +467,22 @@ class DFlashTrainStrategy(DraftTrainStrategy):
+     def _device(self) -> torch.device:
+         return next(self.dflash_model.parameters()).device
+
++    def _draft_attr(self, name: str, default: float) -> float:
++        # DDP does not forward the draft's schedule attributes.
++        model = getattr(self.dflash_model, "module", self.dflash_model)
++        return float(getattr(model, name, default))
++
+     def _selector_loss_alpha(self, ctx: Optional[StepContext]) -> float:
+-        target = float(getattr(self.dflash_model, "selector_loss_alpha", 0.0))
++        target = self._draft_attr("selector_loss_alpha", 0.0)
+         if target <= 0 or ctx is None or not ctx.total_steps:
+             return target
+
+         total_steps = int(ctx.total_steps)
+-        warmup_steps = int(
+-            total_steps
+-            * float(getattr(self.dflash_model, "selector_warmup_ratio", 0.0))
+-        )
++        warmup_steps = int(total_steps * self._draft_attr("selector_warmup_ratio", 0.0))
+         if ctx.global_step < warmup_steps:
+             return 0.0
+
+-        ramp_steps = int(
+-            total_steps * float(getattr(self.dflash_model, "selector_ramp_ratio", 0.0))
+-        )
++        ramp_steps = int(total_steps * self._draft_attr("selector_ramp_ratio", 0.0))
+         if ramp_steps <= 0:
+             return target
+         ramp_progress = min(
+@@ -505,6 +505,11 @@ class DFlashTrainStrategy(DraftTrainStrategy):
+             loss_mask=t["loss_mask"].to(device, non_blocking=True),
+             max_valid_anchors=max_valid_anchors,
+             selector_loss_alpha=selector_loss_alpha,
++            **{
++                key: t[key].to(device, non_blocking=True)
++                for key in ("position_offset", "sampling_mask")
++                if key in t
++            },
+         )
+         metrics = {"accuracy": accuracy.detach()}
+         if "accuracy_denom" in model_metrics:
+@@ -583,6 +588,13 @@ class DSparkTrainStrategy(DraftTrainStrategy):
+             ratio_metrics=ratio_metrics,
+         )
+
++    def prepare_checkpoint(self) -> None:
++        # V4 normally balances the previous batch at the next forward. Apply it
++        # on all ranks before gathering the checkpoint, after backward recompute.
++        model = getattr(self.dspark_model, "module", self.dspark_model)
++        for stage in getattr(model.draft_model, "mtp", ()):
++            stage.ffn.apply_pending_balance_update()
++
+     def checkpoint_state_filter(self, state_dict: Dict[str, Any]) -> Dict[str, Any]:
+         return {
+             k.replace("draft_model.", ""): v
+diff --git a/specforge/training/tracking.py b/specforge/training/tracking.py
+index d84855a2..52ff1b5b 100644
+--- a/specforge/training/tracking.py
++++ b/specforge/training/tracking.py
+@@ -92,6 +92,11 @@ class TrackerLogger:
+             self.console_logger(values, step)
+         self.tracker.log(values, step=step)
+
++    def report_training_state(self, step: int, status: str, total_steps=None) -> None:
++        finish = getattr(self.tracker, "report_training_state", None)
++        if not self._closed and callable(finish):
++            finish(step, status, total_steps)
++
+     def close(self) -> None:
+         if not self._closed:
+             self.tracker.close()
+diff --git a/specforge/training/trainer.py b/specforge/training/trainer.py
+index d465b947..aa951d47 100644
+--- a/specforge/training/trainer.py
++++ b/specforge/training/trainer.py
+@@ -525,6 +525,9 @@ class Trainer:
+                 close()
+
+         try:
++            report_state = getattr(self._logger, "report_training_state", None)
++            if callable(report_state):
++                report_state(self.global_step, "running", self._controller.total_steps)
+             context = (
+                 self._fit_context if self._fit_context is not None else nullcontext()
+             )
+@@ -561,6 +564,13 @@ class Trainer:
+             )
+             if self._on_fit_finally is not None:
+                 capture_cleanup("on_fit_finally", self._on_fit_finally)
++            finish_tracking = getattr(self._logger, "report_training_state", None)
++            if callable(finish_tracking):
++                status = "failed" if primary_exception or cleanup_errors else "completed"
++                capture_cleanup(
++                    "logger.report_training_state",
++                    lambda: finish_tracking(self.global_step, status, self._controller.total_steps),
++                )
+             close_logger = getattr(self._logger, "close", None)
+             if callable(close_logger):
+                 capture_cleanup("logger.close", close_logger)

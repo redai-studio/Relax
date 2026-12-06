@@ -193,6 +193,8 @@ def main(args):
         if not ray.is_initialized():
             # this is for local ray cluster
             ray.init(runtime_env=runtime_env)
+            # Ray replaces the driver SIGTERM handler during initialization.
+            signal.signal(signal.SIGTERM, _graceful_shutdown)
             logger.info("Ray initialized successfully")
             try:
                 serve.start(

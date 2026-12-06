@@ -1838,7 +1838,7 @@ def test_tool_json_normalization_reaches_chat_template_without_mutating_row(enco
         ],
     }
     original = deepcopy(row)
-    sample = streaming_module._build_canonical_sample_from_row(
+    sample = streaming_module.build_canonical_sample_from_row(
         row,
         row_index=0,
         prompt_key="messages",

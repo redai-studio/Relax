@@ -9,7 +9,7 @@ import pytest
 from transformers import AutoTokenizer
 
 from relax.engine.sft.dataset.chat_template import render_to_text, render_with_loss_mask
-from relax.engine.sft.dataset.streaming import _build_canonical_sample_from_row
+from relax.engine.sft.dataset.streaming import build_canonical_sample_from_row
 
 
 @pytest.fixture(scope="module")
@@ -25,7 +25,7 @@ def _tool_calls():
 
 
 def _canonical(row):
-    return _build_canonical_sample_from_row(
+    return build_canonical_sample_from_row(
         row,
         row_index=0,
         prompt_key="messages",

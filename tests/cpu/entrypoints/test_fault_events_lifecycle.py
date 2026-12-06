@@ -221,6 +221,7 @@ def test_train_runtime_preserves_success_and_failure_cleanup(train_loader, monke
         ("signal_registered", signal.SIGINT),
         "atexit_registered",
     ]
+    assert ("signal_registered", signal.SIGTERM) in events[events.index("ray_init") + 1 : events.index("serve_start")]
     assert events[-3:] == ["serve_shutdown", "ray_shutdown", ("exit", expected)]
     assert events.count("controller_shutdown") == int(fail_at != "tracking")
     assert events.count("training_loop") == int(fail_at not in ("tracking", "startup"))

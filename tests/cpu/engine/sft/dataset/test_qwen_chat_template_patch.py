@@ -387,6 +387,44 @@ def test_qwen36_native_gate_is_idempotent():
     assert result.kwargs["preserve_thinking"] is True
 
 
+@pytest.mark.parametrize("native_gate", [False, True])
+@pytest.mark.parametrize("historical_learn", [False, True])
+@pytest.mark.parametrize("preserve", [None, False, True])
+def test_qwen_structured_history_matches_inline_reasoning(native_gate, historical_learn, preserve):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(WordLevel({"[UNK]": 0, "NEED_SKILL": 1, "FINAL_REASON": 2}, unk_token="[UNK]"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer.chat_template = _QWEN35_RENDER_TEMPLATE.replace(
+        "last_query_index=messages|length - 1", "last_query_index=messages|length - 2"
+    ).replace(
+        "    {%- endif %}\n{%- endfor %}",
+        "    {%- else %}{{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>\\n' }}"
+        "\n    {%- endif %}\n{%- endfor %}",
+    )
+    if native_gate:
+        tokenizer.chat_template = tokenizer.chat_template.replace(_QWEN_HISTORY_GATE, _QWEN_PRESERVE_HISTORY_GATE)
+    kwargs = {} if preserve is None else {"preserve_thinking": preserve}
+    inline = _make_sample(historical_learn=historical_learn)
+    structured = _make_sample(historical_learn=historical_learn)
+    for sample in (inline, structured):
+        sample.messages = [sample.messages[index] for index in (0, 1, 3, 4)]
+        sample.messages[1].tool_calls = None
+    structured.messages[1].content = ""
+    structured.messages[1].reasoning_content = "NEED_SKILL"
+    text = render_to_text(structured, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs)
+    assert text == render_to_text(inline, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs)
+    preserved = historical_learn if preserve is None else preserve
+    assert ("NEED_SKILL" in text) == preserved
+    ids, mask = render_with_loss_mask(structured, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs)
+    assert (1 in ids[mask.bool()].tolist()) == (preserved and historical_learn)
+    assert 2 in ids[mask.bool()].tolist()
+
+
 def test_qwen38_preserve_gate_is_recognized_without_rewrite():
     result = try_patch_qwen_chat_template(_make_sample(), _QWEN38_TEMPLATE, {})
     assert result is not None
