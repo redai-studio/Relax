@@ -10,7 +10,6 @@ from typing import Any, Callable
 from uuid import uuid4
 
 import ray
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from relax.distributed.ray.rollout_scale_types import (
     ScaleInRequest,
@@ -19,10 +18,8 @@ from relax.distributed.ray.rollout_scale_types import (
     ScaleOutStatus,
     normalize_engine_addr,
 )
-from relax.utils import device as device_utils
 from relax.utils import scale_utils
 from relax.utils.logging_utils import get_logger
-from relax.utils.utils import get_ray_accelerator_kwargs
 
 
 logger = get_logger(__name__)
@@ -78,36 +75,17 @@ def allocate_replica(
     deadline: float,
     wait_for_startup: Callable,
 ) -> tuple:
-    from relax.distributed.ray.placement_group import InfoActor, sort_key
+    from relax.distributed.ray.placement_group import gpu_bundle, order_gpu_bundles, probe_gpu_bundles
 
-    bundle = {device_utils.get_ray_accelerator_name(): 1, "CPU": 1}
-    if node_group:
-        # Keep the resource demand even when the extra worker group has zero nodes.
-        bundle[f"{node_group}_gpu"] = 1
+    bundle = gpu_bundle(node_group)
     per_node = min(width, gpus_per_node)
     replica.pg = ray.util.placement_group(
         [dict(bundle) for _ in range(width)], strategy="STRICT_PACK" if per_node == width else "PACK"
     )
     wait_for_startup(replica.pg.ready(), timeout=remaining(deadline))
-    probes = []
-    try:
-        for index in range(width):
-            probes.append(
-                InfoActor.options(
-                    scheduling_strategy=PlacementGroupSchedulingStrategy(
-                        placement_group=replica.pg, placement_group_bundle_index=index
-                    ),
-                    **get_ray_accelerator_kwargs(1),
-                ).remote()
-            )
-        records = wait_for_startup([probe.get_gpu_placement.remote() for probe in probes], timeout=remaining(deadline))
-    finally:
-        for probe in probes:
-            ray.kill(probe)
-    ordered = sorted(
-        ((index, host, gpu, node_id) for index, (host, gpu, node_id) in enumerate(records)),
-        key=lambda entry: sort_key(entry[:3]),
-    )
+    with probe_gpu_bundles(replica.pg, width) as refs:
+        records = wait_for_startup(refs, timeout=remaining(deadline))
+    ordered = order_gpu_bundles(records)
     hosts = set()
     for start in range(0, width, per_node):
         group = ordered[start : start + per_node]
