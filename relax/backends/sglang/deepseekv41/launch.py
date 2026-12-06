@@ -4,6 +4,7 @@
 
 import argparse
 import json
+from collections.abc import MutableMapping
 
 from relax.utils.logging_utils import get_logger
 from relax.utils.model_assets import load_model_assets
@@ -19,6 +20,24 @@ POLICY_ENV_VARS = (
     "SGLANG_DSV4_FP4_DEQUANT",
 )
 GENRM_OPTIONS = {"engram_config"}
+
+
+def clear_policy_settings(
+    args: argparse.Namespace, env: MutableMapping[str, str], *, keep_model_package: bool
+) -> None:
+    """Drop policy settings inherited by an auxiliary engine."""
+    args.sglang_engram_config = None
+    for name in POLICY_ENV_VARS:
+        env.pop(name, None)
+    if keep_model_package:
+        return
+    if args.sglang_external_model_package == __package__:
+        args.sglang_external_model_package = None
+    if env.get("SGLANG_EXTERNAL_MODEL_PACKAGE") == __package__:
+        del env["SGLANG_EXTERNAL_MODEL_PACKAGE"]
+    if env.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE") == __package__:
+        del env["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"]
+        env.pop("SGLANG_EXTERNAL_MM_MODEL_ARCH", None)
 
 
 def _parse_legacy_engram_config(value: object) -> dict[str, str]:
@@ -110,7 +129,7 @@ def configure_policy(
             )
 
 
-def configure_genrm(
+def configure_inference(
     engine_config: dict,
     kwargs: dict,
     server_arg_fields: tuple[str, ...] | set[str],

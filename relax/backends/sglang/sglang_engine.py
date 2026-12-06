@@ -608,6 +608,13 @@ class SGLangEngine(RayActor):
         dist_init_addr = f"{_format_v6_uri(ip_part)}:{port_part}"
 
         engine_env: dict[str, str] = {}
+        if not self.is_policy_engine:
+            # Extra models in --sglang-config have their own checkpoint and never receive policy weights.
+            model_path = self.sglang_overrides.get("model_path", self.args.hf_checkpoint)
+            engine_adapters = model_launch_adapters(model_path)
+            self.args = copy.copy(self.args)
+            for adapter in model_launch_adapters(self.args.hf_checkpoint):
+                adapter.clear_policy_settings(self.args, os.environ, keep_model_package=adapter in engine_adapters)
         server_args_dict, external_engine_need_check_fields = _compute_server_args(
             self.args,
             self.rank,
@@ -621,6 +628,7 @@ class SGLangEngine(RayActor):
             sglang_overrides=self.sglang_overrides,
             num_gpus_per_engine=self.num_gpus_per_engine,
             engine_env=engine_env,
+            is_policy_engine=self.is_policy_engine,
         )
         extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
         extra_cache_file = isinstance(extra_cache_config, str) and extra_cache_config.startswith("@")
@@ -813,7 +821,8 @@ class SGLangEngine(RayActor):
             os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = external_pkg
             os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = external_pkg
             arch = _resolve_external_model_arch(
-                external_pkg, policy_server_args=server_args_dict if apply_policy_load_plan else None
+                external_pkg,
+                policy_server_args=server_args_dict if apply_policy_load_plan and self.is_policy_engine else None,
             )
             if arch:
                 os.environ["SGLANG_EXTERNAL_MM_MODEL_ARCH"] = arch
@@ -2288,7 +2297,7 @@ def _compute_genrm_server_args(
         unused_keys.discard(key)
 
     for adapter in adapters:
-        adapter.configure_genrm(
+        adapter.configure_inference(
             engine_config, kwargs, server_arg_fields, external_engine_need_check_fields, engine_env
         )
 
@@ -2335,6 +2344,7 @@ def _compute_server_args(
     sglang_overrides: dict | None = None,
     num_gpus_per_engine: int | None = None,
     engine_env: dict[str, str] | None = None,
+    is_policy_engine: bool = True,
 ):
     """Build ServerArgs and collect any legacy settings for this engine's
     worker environment."""
@@ -2476,8 +2486,16 @@ def _compute_server_args(
         for key in unused_keys:
             kwargs.pop(key)
 
-    for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"]):
-        adapter.configure_policy(args, kwargs, server_arg_field_names, external_engine_need_check_fields, engine_env)
+    if is_policy_engine:
+        for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"]):
+            adapter.configure_policy(
+                args, kwargs, server_arg_field_names, external_engine_need_check_fields, engine_env
+            )
+    elif sglang_overrides:
+        for adapter in model_launch_adapters(kwargs["model_path"]):
+            adapter.configure_inference(
+                sglang_overrides, kwargs, server_arg_field_names, external_engine_need_check_fields, engine_env
+            )
 
     return kwargs, external_engine_need_check_fields
 

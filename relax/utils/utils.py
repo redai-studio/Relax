@@ -25,6 +25,7 @@ from relax.utils.device import get_ray_accelerator_name
 from relax.utils.env import KERNEL_CACHE_ENV_NAMES, Envs, validate_env
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
+from relax.utils.multimodal.stats import get_image_metric_inputs
 from relax.utils.timer import Timer
 from relax.utils.types import RolloutBatch, Sample
 
@@ -41,10 +42,13 @@ def _has_image_inputs(multimodal_train_inputs) -> bool:
     for mm_input in inputs:
         if mm_input is None:
             continue
-        for key in ("pixel_values", "image_position_ids", "image_grid_thw", "image_grid_hws"):
+        for key in ("pixel_values", "image_position_ids"):
             value = mm_input.get(key)
             if value is not None and (value.numel() > 0 if isinstance(value, torch.Tensor) else len(value) > 0):
                 return True
+        grid, _ = get_image_metric_inputs(mm_input)
+        if grid is not None and len(grid) > 0:
+            return True
     return False
 
 
@@ -60,19 +64,13 @@ def _extract_image_grids(multimodal_train_inputs) -> list[tuple[int, int, int]]:
     for mm_input in inputs:
         if mm_input is None:
             continue
-        for key in ("image_grid_thw", "video_grid_thw"):
-            grid = mm_input.get(key)
-            spatial_only = key == "image_grid_thw" and grid is None
-            if spatial_only:
-                grid = mm_input.get("image_grid_hws")
+        image_grid, _ = get_image_metric_inputs(mm_input)
+        for grid in (image_grid, mm_input.get("video_grid_thw")):
             if grid is None:
                 continue
             if isinstance(grid, torch.Tensor):
                 grid = grid.tolist()
-            if spatial_only:
-                grids.extend((1, int(h), int(w)) for h, w in grid)
-            else:
-                grids.extend((int(t), int(h), int(w)) for t, h, w in grid)
+            grids.extend((int(t), int(h), int(w)) for t, h, w in grid)
     return grids
 
 

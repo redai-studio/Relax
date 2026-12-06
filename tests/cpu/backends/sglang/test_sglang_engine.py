@@ -175,6 +175,83 @@ def test_genrm_launch_respects_instance_config(monkeypatch, sglang_engine_module
     assert os.environ["SGLANG_DSV4_FP4_EXPERTS"] == "1"
 
 
+@pytest.mark.parametrize("reward_type", ["qwen3", "deepseek_v41"])
+def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_module, tmp_path, reward_type):
+    import numpy as np
+    from safetensors.numpy import save_file
+
+    module = sglang_engine_module
+    policy = tmp_path / "policy"
+    reward = tmp_path / "reward"
+    policy.mkdir()
+    reward.mkdir()
+    (policy / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
+    save_file({"embed.weight": np.zeros(1, dtype=np.float32)}, policy / "model.safetensors")
+    (policy / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"embed.weight": "model.safetensors"}})
+    )
+    (reward / "config.json").write_text(
+        json.dumps({"model_type": reward_type, "quantization_config": {"quant_method": "fp8"}})
+    )
+
+    package = "relax.backends.sglang.deepseekv41"
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setenv("SGLANG_EXTERNAL_MODEL_PACKAGE", package)
+    monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", package)
+    monkeypatch.setenv("RELAX_DSV41_CAPTURE_VISION_ROUTES", "1")
+    monkeypatch.setenv("SGLANG_DSV4_FP4_EXPERTS", "0")
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    fields = "model_path node_rank host port dp_size load_format engram_config"
+    monkeypatch.setattr(
+        module, "ServerArgs", make_dataclass("ServerArgs", [(name, object, None) for name in fields.split()])
+    )
+    launch = Mock()
+    monkeypatch.setattr(module, "launch_server_process", launch)
+    args = SimpleNamespace(
+        hf_checkpoint=str(policy),
+        rollout_num_gpus_per_engine=1,
+        num_gpus_per_node=1,
+        seed=1,
+        sglang_dp_size=1,
+        sglang_pp_size=1,
+        sglang_ep_size=1,
+        sglang_router_ip=None,
+        sglang_router_port=None,
+        sglang_external_model_package=package,
+        sglang_engram_config={"placement": "cpu"},
+        train_backend="megatron",
+        rollout_external=False,
+        enable_mtp_training=False,
+        offload_rollout=False,
+        use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        fp16=False,
+        optimize_routing_replay=False,
+        warm_hf_checkpoint_page_cache=False,
+    )
+    overrides = {"model_path": str(reward)}
+    if reward_type == "deepseek_v41":
+        overrides["engram_config"] = {"placement": "gpu"}
+    options = dict(host="localhost", skip_router_registration=True, skip_dcs_registration=True)
+
+    policy_engine = module.SGLangEngine(args, 0, base_gpu_id=0, sglang_overrides=overrides)
+    with pytest.raises(ValueError, match="BF16"):
+        policy_engine.init("localhost:8000", 8001, 8002, **options)
+
+    args._fsdp_turbo_policy_engine = False
+    auxiliary = module.SGLangEngine(args, 1, base_gpu_id=0, sglang_overrides=overrides)
+    monkeypatch.setattr(auxiliary, "get_pid_and_node_id", lambda: {}, raising=False)
+    auxiliary.init("localhost:8000", 8001, 8002, **options)
+    server_args = launch.call_args.args[0]
+    assert server_args.model_path == str(reward)
+    assert server_args.engram_config == overrides.get("engram_config")
+    expected_package = package if reward_type == "deepseek_v41" else None
+    assert os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE") == expected_package
+    assert os.environ.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE") == expected_package
+    assert "RELAX_DSV41_CAPTURE_VISION_ROUTES" not in os.environ
+    assert "SGLANG_DSV4_FP4_EXPERTS" not in os.environ
+
+
 def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module):
     module = sglang_engine_module
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)

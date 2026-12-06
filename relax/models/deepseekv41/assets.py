@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Native DeepSeek V4.1 vision checkpoint schema, independent of the model
+"""Native DeepSeek V4.1 asset and image input schemas, independent of the model
 runtime."""
 
 import hashlib
@@ -42,6 +42,19 @@ V41_REPLICATED_LAYER_WEIGHTS = {
     "v41_engram.q_weight": "engram.q_weight",
     "v41_engram.k_weight": "engram.k_weight",
 }
+
+
+def image_metric_inputs(mm_input: dict[str, Any]) -> tuple[list[tuple[int, int, int]], list[int]] | None:
+    """Image spans include delimiters in addition to patch tokens."""
+    grids = mm_input.get("image_grid_hws")
+    if grids is None:
+        return None
+    if hasattr(grids, "tolist"):
+        grids = grids.tolist()
+    spans = mm_input.get("image_spans")
+    if hasattr(spans, "tolist"):
+        spans = spans.tolist()
+    return [(1, int(h), int(w)) for h, w in grids], [int(length) for _, length in spans or ()]
 
 
 def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
