@@ -385,12 +385,30 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
         }
     elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
         launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
+    from .weight_loader import EXPERT_IPC_LOADER, TP_IPC_LOADER
+
+    if {EXPERT_IPC_LOADER, TP_IPC_LOADER}.intersection(getattr(server_args, "custom_weight_loader", None) or []):
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            _run_scheduler_with_native_weight_guard,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
     if Envs.RELAX_MODEL_LOADING_TIMEOUT_S > 0:
         launch_kwargs["run_scheduler_process_func"] = functools.partial(
             _run_scheduler_with_model_loading_timeout,
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
     launch_server(server_args, **launch_kwargs)
+
+
+def _run_scheduler_with_native_weight_guard(*args, scheduler_entrypoint=None, **kwargs):
+    from .weight_sync_guard import install_native_weight_guard
+
+    install_native_weight_guard()
+    if scheduler_entrypoint is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        scheduler_entrypoint = run_scheduler_process
+    return scheduler_entrypoint(*args, **kwargs)
 
 
 def _resolve_external_model_arch(package_name):
@@ -921,6 +939,7 @@ class SGLangEngine(RayActor):
     def get_expert_weight_sync_layout(self) -> dict:
         """Return resolved layout settings for opt-in colocated expert routing
         and direct BF16 loading."""
+        from relax.backends.sglang.weight_loader import supports_plain_tp_ipc
         from relax.utils.misc import get_hf_config
 
         if self.node_rank != 0 or self.worker_type != "regular":
@@ -939,6 +958,8 @@ class SGLangEngine(RayActor):
             "tp_size",
             "ep_size",
             "pp_size",
+            "dp_size",
+            "enable_dp_attention",
             "moe_dp_size",
             "dwdp_size",
             "enable_eplb",
@@ -1026,6 +1047,7 @@ class SGLangEngine(RayActor):
         layout["quantization_config"] = (
             quantization.to_dict() if quantization is not None and not isinstance(quantization, dict) else quantization
         )
+        layout["ordinary_tp_protocol"] = int(supports_plain_tp_ipc(layout.get))
         return layout
 
     def load_lora_adapter_from_tensors(
@@ -2406,6 +2428,12 @@ def _compute_server_args(
             loaders.append(EXPERT_SLICE_LOADER)
         if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
+        if getattr(args, "colocate", False) and getattr(args, "use_shard_p2p_weight_sync", False):
+            from .weight_loader import EXPERT_IPC_LOADER, TP_IPC_LOADER
+
+            for loader in (EXPERT_IPC_LOADER, TP_IPC_LOADER):
+                if loader not in loaders:
+                    loaders.append(loader)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names

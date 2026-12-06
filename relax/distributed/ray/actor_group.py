@@ -107,7 +107,10 @@ class RayTrainGroup:
         if (
             self.role == "actor"
             and self.args.train_backend == "megatron"
-            and getattr(self.args, "use_direct_gpu_weight_sync", False)
+            and (
+                getattr(self.args, "use_direct_gpu_weight_sync", False)
+                or getattr(self.args, "use_shard_p2p_weight_sync", False)
+            )
         ):
             from relax.backends.megatron.weight_update.utils import validate_actor_weight_retention
 
@@ -128,7 +131,7 @@ class RayTrainGroup:
                 )
                 env_vars["TMS_INIT_ENABLE"] = env_vars["TMS_INIT_ENABLE_CPU_BACKUP"] = "0"
                 logger.info(
-                    "Colocate weight-sync overlap: %sselective offload before Actor startup; "
+                    "Colocate source-weight sync: %sselective offload before Actor startup; "
                     "TMS preload disabled. Unsupported receivers will use ordinary selective offload and weight sync.",
                     "automatically selecting " if not getattr(self.args, "selective_offload", False) else "using ",
                 )

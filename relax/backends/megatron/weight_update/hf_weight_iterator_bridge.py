@@ -426,32 +426,55 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 router.replicated_bytes,
             )
 
-    def get_hf_weight_chunks(self, megatron_local_weights, *, backup_done: torch.cuda.Event | None = None):
+    def get_non_expert_hf_weight_chunks(
+        self,
+        megatron_local_weights,
+        *,
+        backup_done: torch.cuda.Event | None,
+        skip_names: frozenset[str] = frozenset(),
+    ):
+        """Export the weights which still use the native loader."""
+        yield from _chunk_with_mla_pairing(
+            self._iter_hf_params(
+                megatron_local_weights, native_expert_export=False, backup_done=backup_done, skip_names=skip_names
+            ),
+            self.args.update_weight_buffer_size,
+            extra_fused_groups=getattr(self, "_hf_weight_fusion_groups", ()),
+        )
+
+    def iter_initial_hf_weights(self, megatron_local_weights):
+        """Read native ordinary shapes without materializing a send bucket."""
+        yield from self._iter_hf_params(megatron_local_weights, native_expert_export=False, serial_non_experts=True)
+
+    def get_hf_weight_chunks(
+        self,
+        megatron_local_weights,
+        *,
+        backup_done: torch.cuda.Event | None = None,
+        skip_names: frozenset[str] = frozenset(),
+    ):
+        if self._bf16_expert_buckets is not None and self._packed_expert_sync:
+            yield from self.get_non_expert_hf_weight_chunks(
+                megatron_local_weights, backup_done=backup_done, skip_names=skip_names
+            )
+            yield from self._iter_bf16_expert_chunks(megatron_local_weights)
+            return
         native_expert_export = self._bf16_expert_buckets is None and self._expert_router is None
         params = self._iter_hf_params(
-            megatron_local_weights, native_expert_export=native_expert_export, backup_done=backup_done
+            megatron_local_weights,
+            native_expert_export=native_expert_export,
+            backup_done=backup_done,
+            skip_names=skip_names,
         )
-        chunk_size = self.args.update_weight_buffer_size
-        fusion_groups = getattr(self, "_hf_weight_fusion_groups", ())
         if self._bf16_expert_buckets is not None:
             expert_chunks = self._iter_bf16_expert_chunks(megatron_local_weights)
-            if self._packed_expert_sync:
-                yield from _chunk_with_mla_pairing(
-                    params,
-                    chunk_size,
-                    extra_fused_groups=fusion_groups,
-                )
-                # Yield each native projection/range immediately
-                # instead of materializing the next layer through chunk lookahead.
-                yield from expert_chunks
-                return
             params = chain(params, chain.from_iterable(expert_chunks))
         elif self._expert_router is not None:
             yield from self._iter_routed_expert_chunks(megatron_local_weights)
         yield from _chunk_with_mla_pairing(
             params,
-            chunk_size,
-            extra_fused_groups=fusion_groups,
+            self.args.update_weight_buffer_size,
+            extra_fused_groups=getattr(self, "_hf_weight_fusion_groups", ()),
             yield_large_singletons=native_expert_export and backup_done is not None and bool(self.quantization_config),
         )
 
@@ -481,6 +504,8 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         *,
         native_expert_export=True,
         backup_done: torch.cuda.Event | None = None,
+        skip_names: frozenset[str] = frozenset(),
+        serial_non_experts: bool = False,
     ):
         """Yield individual (name, tensor) pairs for all params.
 
@@ -550,8 +575,15 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         trim_event = (
             backup_done if native_expert_export and (self._async_weight_gather or self.quantization_config) else None
         )
-        for bucket_infos in self._non_expert_buckets:
-            bucket_infos = [info for info in bucket_infos if not self.param_filter.should_skip(info.name)]
+        buckets = self._non_expert_buckets
+        if serial_non_experts:
+            buckets = ([info] for bucket in buckets for info in bucket)
+        for bucket_infos in buckets:
+            bucket_infos = [
+                info
+                for info in bucket_infos
+                if info.name not in skip_names and not self.param_filter.should_skip(info.name)
+            ]
             if not bucket_infos:
                 continue
             if trim_event is not None and any(_is_lm_head(info.name) for info in bucket_infos):
@@ -572,7 +604,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             t_bcast_total += t_b1 - t_b0
 
             gathered_params = None
-            if self._async_weight_gather:
+            if self._async_weight_gather and not serial_non_experts:
                 t_g0 = time.monotonic()
                 gathered_params = iter(
                     all_gather_params_async(

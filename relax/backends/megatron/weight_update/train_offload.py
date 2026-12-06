@@ -424,6 +424,101 @@ class _SelectiveOffloadStrategy:
         device_module.empty_cache()
 
     @torch.no_grad()
+    def release_initial_gradients(self, weights: dict[str, torch.Tensor]) -> None:
+        """Reclaim independent gradient storage before the first layout
+        export."""
+        buffers = list(self._iter_ddp_buffers())
+        retained = {tensor.untyped_storage()._cdata for tensor in weights.values()}
+        retained.update(b.param_data.untyped_storage()._cdata for b in buffers if b.param_data is not None)
+        if any(b.grad_data is not None and b.grad_data.untyped_storage()._cdata in retained for b in buffers):
+            return
+        device_module.synchronize()
+        for buffer in buffers:
+            grad = buffer.grad_data
+            if grad is not None and grad.storage().size():
+                buffer.grad_data_size = grad.storage().size()
+                grad.storage().resize_(0)
+        device_module.empty_cache()
+
+    def initial_weight_sync_supported(self, weights: dict, snapshot: dict) -> bool:
+        buffers = list(self._iter_ddp_buffers())
+        if self._actor_weights_pending_release or not buffers or weights.keys() != snapshot.keys():
+            return False
+        backing = {}
+        for buffer in buffers:
+            param, grad = buffer.param_data, buffer.grad_data
+            cpu = getattr(param, "cpu_data", None)
+            if (
+                param is None
+                or param.device.type != "cuda"
+                or param.storage().size()
+                or not getattr(buffer, "param_data_size", 0)
+                or cpu is None
+                or cpu.device.type != "cpu"
+                or (cpu.shape, cpu.dtype) != (param.shape, param.dtype)
+                or grad is not None
+                and grad.storage().size()
+            ):
+                return False
+            backing[param.untyped_storage()._cdata] = param
+        if any(b.grad_data is not None and b.grad_data.untyped_storage()._cdata in backing for b in buffers):
+            return False
+        for name, tensor in weights.items():
+            cpu = snapshot[name]
+            if (
+                tensor.device.type != "cuda"
+                or cpu.device.type != "cpu"
+                or (tensor.shape, tensor.dtype) != (cpu.shape, cpu.dtype)
+            ):
+                return False
+            flat = backing.get(tensor.untyped_storage()._cdata)
+            if flat is None:
+                if not tensor.untyped_storage().nbytes():
+                    return False
+                continue
+            view = getattr(tensor, "_relax_cpu_offload_data", None)
+            if (
+                view is None
+                or view.untyped_storage()._cdata != flat.cpu_data.untyped_storage()._cdata
+                or view.storage_offset() != tensor.storage_offset() - flat.storage_offset()
+                or (view.shape, view.stride(), view.dtype) != (tensor.shape, tensor.stride(), tensor.dtype)
+            ):
+                return False
+        return True
+
+    def _restore_parameter_storage(self, buffer) -> None:
+        buffer.param_data.storage().resize_(buffer.param_data_size)
+        buffer.param_data.copy_(buffer.param_data.cpu_data, non_blocking=_NON_BLOCKING)
+        for param in self._param_index_map(buffer):
+            if hasattr(param, "_relax_cpu_offload_data"):
+                del param._relax_cpu_offload_data
+
+    @torch.no_grad()
+    def begin_initial_weight_sync(self, weights: dict, snapshot: dict) -> torch.cuda.Event:
+        """Restore only parameter storage from the committed initial backup."""
+        buffers = list(self._iter_ddp_buffers())
+        backing = {b.param_data.untyped_storage()._cdata for b in buffers}
+        try:
+            for buffer in buffers:
+                self._restore_parameter_storage(buffer)
+            for name, tensor in weights.items():
+                if tensor.untyped_storage()._cdata not in backing:
+                    tensor.copy_(snapshot[name], non_blocking=_NON_BLOCKING)
+            done = torch.cuda.Event()
+            done.record()
+            done.synchronize()
+        except BaseException:
+            # No receiver has seen a source handle at this point.
+            device_module.synchronize()
+            for buffer in buffers:
+                self._release_parameter_storage(buffer)
+            raise
+        self._cpu_backup_done = done
+        self._cpu_weight_snapshot = snapshot
+        self._actor_weights_pending_release = True
+        return done
+
+    @torch.no_grad()
     def begin_weight_sync(self, weights: dict[str, torch.Tensor], *, overlap: bool) -> torch.cuda.Event:
         """Back up Actor weights to CPU while keeping their GPU storage
         readable.
@@ -545,11 +640,7 @@ class _SelectiveOffloadStrategy:
                 and hasattr(buffer, "param_data_size")
                 and buffer.param_data.storage().size() == 0
             ):
-                buffer.param_data.storage().resize_(buffer.param_data_size)
-                buffer.param_data.copy_(buffer.param_data.cpu_data, non_blocking=_NON_BLOCKING)
-                for param in self._param_index_map(buffer):
-                    if hasattr(param, "_relax_cpu_offload_data"):
-                        del param._relax_cpu_offload_data
+                self._restore_parameter_storage(buffer)
                 # param_data_size and the pinned cpu_data deliberately outlive this call:
                 # the next offload() reuses the same host buffer (see offload()).
 
@@ -700,6 +791,20 @@ class MegatronTrainStateOffloader:
         if not torch.cuda.is_available() or torch.version.hip is not None:
             return "source weight transfer requires CUDA"
         return self._strategy.validate_optimizer_storage_aliases()
+
+    def release_initial_gradients(self, weights: dict[str, torch.Tensor]) -> None:
+        if self.enabled and not self.uses_tms:
+            self._strategy.release_initial_gradients(weights)
+
+    def initial_weight_sync_supported(self, weights: dict, snapshot: dict) -> bool:
+        return self.enabled and not self.uses_tms and self._strategy.initial_weight_sync_supported(weights, snapshot)
+
+    def begin_initial_weight_sync(self, weights: dict, snapshot: dict) -> torch.cuda.Event:
+        return self._strategy.begin_initial_weight_sync(weights, snapshot)
+
+    def abort_initial_weight_sync(self) -> None:
+        if self._strategy._actor_weights_pending_release:
+            self.finish_weight_sync()
 
     def finish_weight_sync(self) -> dict[str, torch.Tensor]:
         """Release Actor GPU weights after receiver ACKs; return the CPU

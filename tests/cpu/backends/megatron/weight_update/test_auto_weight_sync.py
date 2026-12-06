@@ -115,6 +115,7 @@ def test_communicator_plan_is_independent_of_quantization_and_releases_on_remote
         rollout_external=False,
     )
     updater.use_distribute = updater.lora_enabled = updater._sync_groups_configured = False
+    updater.shard_p2p_requested = False
     updater.quantization_config = quantization
     updater.process_groups_for_update = None
     group = SimpleNamespace(_keep_alive_for_weight_sync=True)
@@ -352,7 +353,8 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
             raise RuntimeError("next conversion failed")
         yield []
 
-    def send(tensors, *, dispatch_errors, pack_error_group=None):
+    def send(tensors, *, dispatch_errors, pack_error_group=None, defer_version=False):
+        assert not defer_version
         key = "chunk" + str(len(alive))
         storage = Storage()
         alive[key] = weakref.ref(storage)
