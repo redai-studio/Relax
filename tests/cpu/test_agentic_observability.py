@@ -86,6 +86,7 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "agentic_obs_train_generation_id": "generation",
         "dump_agentic_obs_media": False,
         "agentic_prelaunch": False,
+        "agentic_runtime_groups": None,
         "num_rollout": 10,
         "reward_key": None,
         "use_rollout_routing_replay": False,

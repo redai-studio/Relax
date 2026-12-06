@@ -48,15 +48,26 @@ namespace 创建这一步就挂。
   ```python
   import json, re
   from collections import Counter
+
   rows = [json.loads(l) for l in open("rollout_result/train/N.jsonl")]
+
+
   def cls(t):
-      if "apply-seccomp"          in t: return "seccomp_524"
-      if "bwrap: Can"             in t: return "bwrap_missing_path"
-      if "bwrap: No permissions"  in t: return "bwrap_no_ns"
-      if "bwrap"                  in t: return "bwrap_other"
-      if "sandbox required"       in t: return "sandbox_required"
-      if "cannot be used with root" in t: return "root_check_fail"
+      if "apply-seccomp" in t:
+          return "seccomp_524"
+      if "bwrap: Can" in t:
+          return "bwrap_missing_path"
+      if "bwrap: No permissions" in t:
+          return "bwrap_no_ns"
+      if "bwrap" in t:
+          return "bwrap_other"
+      if "sandbox required" in t:
+          return "sandbox_required"
+      if "cannot be used with root" in t:
+          return "root_check_fail"
       return "clean"
+
+
   tot = Counter()
   for r in rows:
       for t in re.findall(r"<tool_response>(.*?)</tool_response>", r["response"], re.S):

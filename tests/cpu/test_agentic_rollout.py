@@ -81,10 +81,16 @@ finally:
 def _runtime_args(**overrides):
     base = {
         "use_opd": False,
+        "opd_student_eos_token_id": None,
+        "opd_teacher_delta_dir": None,
+        "opd_teacher_eos_token_id": None,
+        "opd_teacher_response_prefix_token_ids": None,
         "agent_command": "python -c 'pass'",
         "agent_cwd": None,
         "agent_env": [],
         "agentic_custom_advantage_path": None,
+        "agentic_runtime_groups": None,
+        "agentic_prepare_groups": 16,
         "hf_checkpoint": "/tmp/relax-test-model",
         "mm_processor_pool_size": 0,
         "rollout_batch_size": 2,
@@ -167,6 +173,12 @@ async def test_resident_teacher_tracks_original_session(monkeypatch, cancel) -> 
         use_dynamic_global_batch_size=False,
         debug_rollout_only=False,
         save_debug_rollout_data=None,
+        opd_student_eos_token_id=None,
+        opd_teacher_delta_dir=None,
+        opd_teacher_eos_token_id=None,
+        opd_teacher_response_prefix_token_ids=None,
+        opd_teacher_prompt_key=None,
+        opd_teacher_image_key=None,
     )
     args.sglang_profile = False
     shard = runtime_mod._SessionShardBinding("shard", MagicMock())
@@ -584,7 +596,17 @@ async def test_prepare_gate_defers_unstarted_groups_and_adhoc_refills_current_ga
         drop_group=SimpleNamespace(remote=AsyncMock()),
     )
     shard = SimpleNamespace(actor_name="shard", handle=handle, group_streams={}, next_session_number=0)
-    runtime = RuntimeDomain(Namespace(use_opd=False, rollout_global_dataset=False), "train", [shard], concurrency=2)
+    runtime = RuntimeDomain(
+        Namespace(
+            use_opd=False,
+            rollout_global_dataset=False,
+            agentic_runtime_groups=None,
+            agentic_prepare_groups=16,
+        ),
+        "train",
+        [shard],
+        concurrency=2,
+    )
 
     async def exit_before_first_ir(_mode: str, group_id: str, _requests: Any, *, startup_metrics_scope: str) -> None:
         stream = shard.group_streams[group_id]
@@ -630,7 +652,17 @@ async def test_prepare_gate_defers_unstarted_groups_and_adhoc_refills_current_ga
 async def test_cancelled_group_export_releases_shard_ownership(monkeypatch):
     handle = SimpleNamespace(drop_group=SimpleNamespace(remote=AsyncMock()))
     shard = SimpleNamespace(actor_name="shard", handle=handle, group_streams={})
-    runtime = RuntimeDomain(Namespace(use_opd=False, rollout_global_dataset=False), "train", [shard], concurrency=1)
+    runtime = RuntimeDomain(
+        Namespace(
+            use_opd=False,
+            rollout_global_dataset=False,
+            agentic_runtime_groups=None,
+            agentic_prepare_groups=16,
+        ),
+        "train",
+        [shard],
+        concurrency=1,
+    )
     loop = asyncio.get_running_loop()
     barrier = loop.create_future()
     barrier.set_result(True)
@@ -765,7 +797,7 @@ def test_zero_staleness_keeps_generation_open_until_partition_is_complete() -> N
 
 def test_runtime_gap_counts_current_debt_oversampling_and_resident_tail() -> None:
     pipeline = object.__new__(AgenticResidentPipeline)
-    pipeline.args = SimpleNamespace(over_sampling_batch_size=6, rollout_batch_size=4)
+    pipeline.args = SimpleNamespace(over_sampling_batch_size=6, rollout_batch_size=4, agentic_runtime_groups=None)
     pipeline.transfer_domain = SimpleNamespace(total_debt=3)
     pipeline._active_group_tasks = [object()]
     pipeline._finalized_groups = deque([object()])
@@ -3543,6 +3575,12 @@ async def test_agentic_reference_r3_resumes_and_transfers_original_routes(monkey
 
         await transfer_mod._transfer_batch_to_data_system(
             args=Namespace(
+                opd_teacher_delta_dir=None,
+                opd_teacher_eos_token_id=None,
+                opd_teacher_response_prefix_token_ids=None,
+                opd_student_eos_token_id=None,
+                opd_teacher_prompt_key=None,
+                opd_teacher_image_key=None,
                 train_backend="megatron",
                 advantage_estimator="grpo",
                 use_rollout_routing_replay=True,

@@ -409,6 +409,7 @@ def test_sft_multimodal_metrics_include_text_samples(monkeypatch, cp_size, text_
     monkeypatch.setattr(data_module, "gather_log_data", capture)
     args = Namespace(
         loss_type="sft",
+        sft_chunked_logits=False,
         qkv_format="thd",
         use_opd=False,
         rollout_batch_size=3,

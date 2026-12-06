@@ -89,6 +89,7 @@ def _main_args(**overrides):
         advantage_estimator="grpo",
         debug_train_only=False,
         load_debug_rollout_data=None,
+        load_forge_rollout_data=None,
         n_samples_per_prompt=1,
         rollout_batch_size=None,
         fully_async=False,

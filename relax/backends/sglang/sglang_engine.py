@@ -800,7 +800,7 @@ class SGLangEngine(RayActor):
             os.environ["RELAX_FORCE_LOGPROBS_BASE64"] = "1"
             logger.info(
                 "Set RELAX_FORCE_LOGPROBS_BASE64=1 (opd_log_prob_top_k=%s; query K is sent per request)",
-                getattr(self.args, "opd_log_prob_top_k", 0),
+                self.args.opd_log_prob_top_k,
             )
 
         # Set SGLang external model/processor package env vars so the spawned

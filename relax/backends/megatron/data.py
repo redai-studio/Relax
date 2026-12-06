@@ -961,7 +961,7 @@ def get_batch(
         Envs.RELAX_SFT_SELECTIVE_LOGITS
         and qkv_format == "thd"
         and getattr(get_args(), "loss_type", None) == "sft"
-        and getattr(get_args(), "sft_chunked_logits", False)
+        and get_args().sft_chunked_logits
     ):
         from .selective_logits import (
             prepare_selective_logits,

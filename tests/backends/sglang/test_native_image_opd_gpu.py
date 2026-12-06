@@ -150,7 +150,11 @@ async def test_native_image_opd_manager_completes_real_rollout_and_teacher_prefi
 
     endpoint = urlparse(os.environ["OPD_GPU_ENDPOINT"])
     args = SimpleNamespace(
+        opd_teacher_image_key=None,
         opd_token_selection=selection,
+        opd_student_eos_token_id=None,
+        opd_teacher_delta_dir=None,
+        opd_teacher_eos_token_id=None,
         opd_log_prob_top_k=4,
         opd_kl_coef=1.0,
         opd_loss_coef=0.0,
