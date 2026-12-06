@@ -2,7 +2,9 @@
 
 [English](./README.en.md)
 
-两个 128 卡示例面向 Hopper / CUDA 13，使用 40 层 BF16 语言模型，保留并冻结完整视觉塔。Vision SFT 使用 BF16 训练，OpenR1 GRPO 的训练和 rollout 都使用 BF16。若单独部署官方 1017 作为 GenRM，可将 judge 的 `model_path` 指向原始混合精度 HF 快照。[Hopper 镜像](../../../../docker/README.md) · [Vision SFT](../scripts/run-deepseek-v4.1-flash-1017-vision-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
+DeepSeek-V4.1-Flash-1017 的视觉头（包括视觉编码器 ViT 和对齐层 aligner）在 Relax 中默认冻结，目前不支持训练视觉头。
+
+两个 128 卡示例均在 Hopper / CUDA 13 上使用完整的 1017 多模态模型进行 BF16 训练，OpenR1 GRPO 的 rollout 也使用 BF16。若单独部署官方 1017 作为 GenRM，可将 judge 的 `model_path` 指向原始混合精度 HF 快照。[Hopper 镜像](../../../../docker/README.md) · [SFT](../scripts/run-deepseek-v4.1-flash-1017-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
 
 SFT 的 `PROMPT_DATA` 和可选的 `VAL_DATA` 指向多模态 JSONL，使用 `messages` 和 `images` 字段，工具定义放在可选的 `tools` 中。OpenR1 原始数据先转换为含 `prompt`、`image`、`label` 的 Parquet，再拆成互不重叠的训练集和验证集，分别传给 `PROMPT_DATA` 和 `EVAL_DATA`。[OpenSearch-VL 数据准备](../../../opensearch_vl/data-preparation.md) · [OpenR1 格式转换](../../../../scripts/tools/process_openr1.py)
 
@@ -27,12 +29,12 @@ convert=(python "$TOOLS/convert_to_bf16.py" --model-dir "$SOURCE_1017" --save-di
 
 ## 在 128 卡 Ray 集群上启动
 
-在 head 节点的仓库根目录执行对应的命令，沿用上面的 `MODEL_DIR`。SFT 默认读取 `DATA_DIR/train.jsonl`，如存在 `val.jsonl` 则启用验证。
+在 head 节点的仓库根目录执行对应的命令，沿用上面的 `MODEL_DIR`。SFT 默认读取 `DATA_DIR/train.jsonl`，如存在 `val.jsonl` 则启用验证。续训已有 SFT 实验时，将 `EXP_NAME` 设为原 checkpoint 目录名。
 
 ```bash
 SCRIPTS=examples/models/deepseek-v4.1/scripts
 DATA_DIR=/path/to/sft-jsonl SAVE_DIR=/path/to/sft-runs \
-  bash scripts/entrypoint/ray-job.sh "$SCRIPTS/run-deepseek-v4.1-flash-1017-vision-sft-128xh800.sh"
+  bash scripts/entrypoint/ray-job.sh "$SCRIPTS/run-deepseek-v4.1-flash-1017-sft-128xh800.sh"
 
 DATA_DIR=/path/to/openr1 SAVE_DIR=/path/to/rl-runs \
   PROMPT_DATA=/path/to/openr1/train.parquet EVAL_DATA=/path/to/openr1/eval.parquet \

@@ -19,7 +19,7 @@ PROMPT_DATA="${PROMPT_DATA:-${DATA_DIR}/train.jsonl}"
 VAL_DATA="${VAL_DATA-$(dirname -- "${PROMPT_DATA}")/val.jsonl}"
 source "${RELAX_ROOT}/scripts/models/deepseek-v4.1-flash.sh"
 validate_deepseek_v41_1017_base "${HF_CKPT}"
-EXP_NAME="${EXP_NAME:-deepseek-v4.1-flash-1017-vision-sft-128xh800}"
+EXP_NAME="${EXP_NAME:-deepseek-v4.1-flash-1017-sft-128xh800}"
 EVAL_ARGS=()
 if [[ -f "${VAL_DATA}" ]]; then
     EVAL_ARGS=(

@@ -2,7 +2,9 @@
 
 [中文](./README.md)
 
-Both 128-GPU recipes target Hopper with CUDA 13 and use the 40-layer BF16 language model with the full vision tower frozen. Vision SFT trains in BF16. OpenR1 GRPO uses BF16 for both training and rollout. To serve the official 1017 model separately as a GenRM judge, point the judge's `model_path` at the original mixed-precision HF snapshot. [Hopper images](../../../../docker/README.md) · [Vision SFT](../scripts/run-deepseek-v4.1-flash-1017-vision-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
+Relax freezes the DeepSeek-V4.1-Flash-1017 vision head by default, including the vision encoder (ViT) and the aligner. Training the vision head is currently unsupported.
+
+Both 128-GPU recipes use the full multimodal 1017 model for BF16 training on Hopper with CUDA 13. OpenR1 GRPO also uses BF16 for rollout. To serve the official 1017 model separately as a GenRM judge, point the judge's `model_path` at the original mixed-precision HF snapshot. [Hopper images](../../../../docker/README.md) · [SFT](../scripts/run-deepseek-v4.1-flash-1017-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
 
 For SFT, set `PROMPT_DATA` and optionally `VAL_DATA` to multimodal JSONL files with `messages`, `images`, and optional `tools` fields. For OpenR1, convert the source data to Parquet with `prompt`, `image`, and `label` columns. Split it into disjoint training and validation sets and pass them as `PROMPT_DATA` and `EVAL_DATA`. [OpenSearch-VL data preparation](../../../opensearch_vl/data-preparation.md) · [OpenR1 converter](../../../../scripts/tools/process_openr1.py)
 
@@ -27,12 +29,12 @@ To resume an interrupted conversion, append `--resume` to the same command. The 
 
 ## Launch on a 128-GPU Ray cluster
 
-Run the appropriate command from the repository root on the head node with `MODEL_DIR` set as above. SFT reads `DATA_DIR/train.jsonl` by default and enables validation when `val.jsonl` is present.
+Run the appropriate command from the repository root on the head node with `MODEL_DIR` set as above. SFT reads `DATA_DIR/train.jsonl` by default and enables validation when `val.jsonl` is present. To resume an existing SFT run, set `EXP_NAME` to its original checkpoint directory name.
 
 ```bash
 SCRIPTS=examples/models/deepseek-v4.1/scripts
 DATA_DIR=/path/to/sft-jsonl SAVE_DIR=/path/to/sft-runs \
-  bash scripts/entrypoint/ray-job.sh "$SCRIPTS/run-deepseek-v4.1-flash-1017-vision-sft-128xh800.sh"
+  bash scripts/entrypoint/ray-job.sh "$SCRIPTS/run-deepseek-v4.1-flash-1017-sft-128xh800.sh"
 
 DATA_DIR=/path/to/openr1 SAVE_DIR=/path/to/rl-runs \
   PROMPT_DATA=/path/to/openr1/train.parquet EVAL_DATA=/path/to/openr1/eval.parquet \
