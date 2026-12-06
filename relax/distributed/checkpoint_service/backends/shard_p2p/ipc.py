@@ -226,6 +226,7 @@ class CompiledIPC:
         *,
         target_shapes: dict,
         owner_rotation: int = 0,
+        write_ids: frozenset[str] | None = None,
     ) -> None:
         # JSON copy both establishes ownership and rejects tensors/handles in
         # the description. Nested geometry is used only during construction.
@@ -235,6 +236,10 @@ class CompiledIPC:
         validate_targets(writes, parameters, target_shapes, source_world_size=geometry["source_world_size"])
         if any(any(type(value) not in (str, int) for value in write.values()) for write in writes):
             raise ValueError("Compiled IPC rectangles must contain scalar descriptions only")
+        if write_ids is not None:
+            if not write_ids <= {write["id"] for write in writes}:
+                raise ValueError("Compiled IPC selection contains unknown write IDs")
+            writes = [write for write in writes if write["id"] in write_ids]
         self._writes = tuple(MappingProxyType(write) for write in writes)
         self._expected = frozenset((write["source_rank"], write["source"]) for write in writes)
         self._target_signature, _ = _layout(parameters, disjoint=True)
