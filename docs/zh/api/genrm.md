@@ -47,7 +47,7 @@ GenRM 接收评分请求，并提供引擎发现和扩缩容接口。
 
 可以在 colocate、Full-async 和 Hybrid-async 任务上启用 `--genrm-elastic`。初始副本按训练配置放置，新增副本从相同的冻结 checkpoint 加载权重，每个副本占用独立的 Ray Placement Group。配置 QS 额外 Worker Group 时，`RELAX_ELASTIC_NODE_GROUP` 指定新增副本的资源组。在固定 Ray 节点上使用空闲 GPU 时可加 `--no-enable-affinity`。
 
-`POST /genrm/scale_out` 和 `POST /genrm/scale_in` 的 `num_replicas` 是该模型的目标总副本数，包含初始副本。多实例任务可用 `model_name` 选择实例。传入 `wait: false` 后，可用返回的 `request_id` 到对应方向的状态端点查询。重复操作会复用现有请求或返回 `NOOP`，其它在途扩缩请求返回 HTTP 409。缩容先停止向新增副本分配请求，待在途评分结束并确认引擎退出后归还 GPU。初始副本提供容量下限。
+`POST /genrm/scale_out` 和 `POST /genrm/scale_in` 的 `num_replicas` 是该模型的目标总副本数，包含初始副本。多实例任务可用 `model_name` 选择实例。传入 `wait: false` 后，可用返回的 `request_id` 到对应方向的状态端点查询。重复操作复用在途请求，其它在途扩缩请求返回 HTTP 409。扩容时已有副本不少于目标，或缩容时已有副本不多于目标，会返回 `NOOP`。缩容先停止向新增副本分配请求，待在途评分结束并确认引擎退出后归还 GPU。初始副本提供容量下限。
 
 `GET /genrm/scale_out` 和 `GET /genrm/scale_in` 可用 `model_name`、`status` 筛选请求。用 `POST /genrm/scale_out/{request_id}/cancel` 取消单个扩容，或用 `POST /genrm/scale_out_cancel` 按 `model_name`、`status_filter` 批量取消。批量取消支持 `dry_run: true`。候选副本仍在清理时显示 `REMOVING`，确认资源归还后显示 `CANCELLED`。
 
