@@ -52,6 +52,9 @@ def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypat
         if step < failed_updates:
             raise RuntimeError("Failed to fetch rollout topology: DCS coordinator unavailable")
 
+    def gather_single_rank(output, value, group):
+        output[0] = value
+
     timing_state.start("train_wait")
     args = SimpleNamespace(
         use_rollout_indexer_replay=False,
@@ -99,8 +102,9 @@ def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypat
     monkeypatch.setattr(train_metric_utils, "tracking_utils", backend.tracking_utils)
     monkeypatch.setattr(backend, "compute_rollout_step", lambda *args: 0)
     monkeypatch.setattr(backend, "evaluation_step_for_rollout", lambda *args: 0)
-    monkeypatch.setattr(backend, "mpu", Mock(get_data_parallel_world_size=Mock(return_value=1)))
-    backend.dist.all_gather_object.side_effect = lambda output, value, **kwargs: output.__setitem__(0, value)
+    monkeypatch.setattr(backend.mpu, "get_data_parallel_group", Mock(return_value=None))
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_single_rank)
     for step in range(failed_updates + 1):
         advance(4)
         worker.train_async(step)

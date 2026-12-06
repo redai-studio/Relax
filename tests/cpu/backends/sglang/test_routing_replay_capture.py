@@ -117,7 +117,7 @@ def test_graph_routing_reaches_only_real_local_host_cache_rows(monkeypatch, mode
         "_get_local_slice",
         {
             "is_dp_attention_enabled": lambda: True,
-            "_is_scattered_a2a_backend": lambda: False,
+            "is_moe_input_scattered_across_dp_ranks": lambda: False,
             "get_dp_local_slice_cpu": dp_slice,
         },
     )
