@@ -10,6 +10,7 @@ from typing import Any
 
 import ray
 
+from relax.engine.inference.phase_plans import PHASE_GENERATE
 from relax.engine.rollout.workload import RolloutWorkload
 from relax.utils.http_utils import init_http_client
 from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
@@ -22,6 +23,7 @@ class RolloutWorker:
         self.args = args
         self.manager = manager
         self._closed = False
+        self.coordinator = args._inference_phase_coordinator
         self._active: set[asyncio.Task] = set()
         init_tracking(args, primary=False)
         init_http_client(args)
@@ -46,10 +48,13 @@ class RolloutWorker:
         return await asyncio.shield(task)
 
     async def generate(self, rollout_id: int) -> None:
+        await self.coordinator.begin_round.remote()
         await self.manager.begin_rollout.remote(rollout_id)
         await self._run("generate", rollout_id)
+        await self.coordinator.complete_round.remote()
 
     async def eval(self, rollout_id: int) -> None:
+        await self.coordinator.switch.remote(PHASE_GENERATE)
         await self.manager.begin_rollout.remote(rollout_id)
         await self._run("eval", rollout_id)
 

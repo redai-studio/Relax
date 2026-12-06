@@ -211,7 +211,7 @@ async def test_group_reward_only_runs_for_completed_group(monkeypatch, status, e
 
     rm_calls: list = []
 
-    async def fake_batched_rm(args, group):
+    async def fake_batched_rm(args, group, *, inline_generation):
         rm_calls.append(group)
         return [1.0] * len(group)
 
@@ -234,6 +234,7 @@ class _RolloutState:
         self.remaining_batch_size = 0
         self.prefetched_samples_ref = None
         self.tokenizer = None
+        self.opd_manager = None
         self.pendings = set()
         self.protected_pendings = set()
 

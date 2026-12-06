@@ -296,6 +296,10 @@ def post_process_rewards(args: Any, samples: list[Sample] | list[list[Sample]]):
     # NOTE(wulumeng): Keep this single-return contract. This function previously returned
     # (raw_rewards, post_processed_rewards); it now intentionally returns only
     # post_processed_rewards.
+    if getattr(args, "_genrm_colocate_with_rollout", False) and getattr(args, "defer_reward_to_post_process", False):
+        cached = [getattr(sample, "train_metadata", None) or {} for sample in samples]
+        if cached and all("_deferred_genrm_reward" in metadata for metadata in cached):
+            return [metadata["_deferred_genrm_reward"] for metadata in cached]
     if args.custom_reward_post_process_path is not None:
         custom_reward_post_process_func = load_function(args.custom_reward_post_process_path)
         return custom_reward_post_process_func(args, samples)
@@ -645,7 +649,8 @@ async def transfer_batch_to_data_system(
     rollout_id: int,
     data_system_client: Any,
     is_last: bool = False,
-) -> None:
+    operation_id: str | None = None,
+) -> Any:
     """Helper function to transfer a batch of samples to the data system
     client.
 
@@ -673,12 +678,30 @@ async def transfer_batch_to_data_system(
             batch_samples = sum(batch_samples, [])
         global CURRENT_ROLLOUT_BATCH
         CURRENT_ROLLOUT_BATCH.extend(batch_samples)
-        rollout_batch = convert_samples_to_train_data(args, batch_samples)
+        from relax.engine.inference.phase_plans import manual_genrm_hook_enabled
+
+        if operation_id is not None and manual_genrm_hook_enabled(args):
+            from relax.utils.async_utils import run_sync_to_completion
+
+            rollout_batch = await run_sync_to_completion(convert_samples_to_train_data, args, batch_samples)
+        else:
+            rollout_batch = convert_samples_to_train_data(args, batch_samples)
         logger.info(f"Prepared rollout batch {batch_count} with {rollout_batch.numel()} samples for transfer")
         logger.info(f"Transferring batch rollout_batch: {rollout_batch}")
 
         # Pass sampler metadata inline so it lands atomically with ready samples.
         custom_meta = build_rollout_custom_meta(rollout_batch)
+        if operation_id is not None:
+            from relax.utils.tq.publication import publish_confirmed
+
+            return await publish_confirmed(
+                data_system_client,
+                rollout_batch,
+                partition_id=f"train_{rollout_id}",
+                operation_id=operation_id,
+                custom_meta=custom_meta,
+                is_last=is_last,
+            )
         await data_system_client.async_put(
             data=rollout_batch, partition_id=f"train_{rollout_id}", custom_meta=custom_meta, is_last=is_last
         )

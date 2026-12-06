@@ -24,6 +24,7 @@ from relax.utils.logging_utils import get_logger
 from relax.utils.model_source import is_model_source_alias, is_model_uri
 from relax.utils.opd.opd_utils import (
     add_opd_arguments,
+    is_managed_opd_teacher_colocate,
     is_managed_opd_teacher_enabled,
     teacher_sglang_parse_args,
     validate_managed_opd_teacher_colocate_args,
@@ -4058,6 +4059,43 @@ def _validate_ref_load(args: argparse.Namespace) -> None:
         )
 
 
+def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
+    if is_managed_opd_teacher_colocate(args):
+        # The configured rollout/teacher split also applies without a training actor.
+        return
+
+    if args.colocate and not args.rollout_num_gpus:
+        args.rollout_num_gpus = args.actor_num_gpus_per_node * args.actor_num_nodes
+    else:
+        args.actor_num_gpus_per_node = min(8, args.rollout_num_gpus)
+        args.actor_num_nodes = args.rollout_num_gpus // args.actor_num_gpus_per_node
+    args.colocate = False
+
+
+def _resolve_genrm_colocate_layout(args: Any, actor_total_gpus: int) -> None:
+    rollout_g = args.rollout_num_gpus
+    genrm_g = sum(spec["num_gpus"] for spec in args._genrm_instances_resolved.values())
+    if rollout_g + genrm_g == actor_total_gpus:
+        args._genrm_colocate_with_rollout = False
+        logger.info(f"GenRM split bundles: rollout={rollout_g}, genrm={genrm_g}, actor={actor_total_gpus}")
+    elif rollout_g == actor_total_gpus and genrm_g == actor_total_gpus:
+        if (getattr(args, "rm_type", None) or "").strip().removeprefix("boxed_") == "dapo-genrm" and not getattr(
+            args, "custom_rm_path", None
+        ):
+            raise ValueError(
+                "Inline dapo-genrm scoring cannot run while GenRM shares the rollout GPUs. "
+                "Use split bundles, or use --rm-type dummy with --defer-reward-to-post-process and a scoring hook."
+            )
+        args._genrm_colocate_with_rollout = True
+        logger.info(f"GenRM phase-shared bundles: rollout=genrm={actor_total_gpus}")
+    else:
+        raise ValueError(
+            "GenRM colocate requires split bundles (rollout + genrm == actor), or deferred shared bundles "
+            "(rollout == genrm == actor with phase-controlled scoring). "
+            f"Got rollout={rollout_g}, genrm={genrm_g}, actor={actor_total_gpus}."
+        )
+
+
 def slime_validate_args(args):
     # Backward compatibility: old scripts may pass --enable-gloo-process-groups
     if not hasattr(args, "use_gloo_process_groups"):
@@ -4566,12 +4604,7 @@ def slime_validate_args(args):
     del args.offload
 
     if args.debug_rollout_only:
-        if args.colocate and (not args.rollout_num_gpus):
-            args.rollout_num_gpus = args.actor_num_gpus_per_node * args.actor_num_nodes
-        else:
-            args.actor_num_gpus_per_node = min(8, args.rollout_num_gpus)
-            args.actor_num_nodes = args.rollout_num_gpus // args.actor_num_gpus_per_node
-        args.colocate = False
+        _configure_rollout_only_gpus(args)
         args.offload_train = args.offload_rollout = False
         if args.train_memory_margin_bytes > 0:
             logger.warning("Force train_memory_margin_bytes=0 since debug_rollout_only does not support it")
@@ -4638,7 +4671,8 @@ def slime_validate_args(args):
                 f"* actor_num_nodes {args.actor_num_nodes}, overriding rollout_num_gpus to match actor_num_gpus_per_node * actor_num_nodes."
             )
             args.rollout_num_gpus = args.actor_num_gpus_per_node * args.actor_num_nodes
-    elif args.colocate and genrm_enabled:
+    # GenRM may coexist with a managed Teacher; validate both role layouts.
+    if args.colocate and not args.hybrid and genrm_enabled:
         if args.offload_train is None:
             args.offload_train = True
         if args.offload_rollout is None:
@@ -4655,28 +4689,7 @@ def slime_validate_args(args):
         if args.use_critic:
             actor_total_gpus += args.critic_num_gpus_per_node * args.critic_num_nodes
 
-        rollout_g = args.rollout_num_gpus
-        genrm_g = sum(spec["num_gpus"] for spec in args._genrm_instances_resolved.values())
-        if rollout_g + genrm_g == actor_total_gpus:
-            args._genrm_colocate_with_rollout = False
-            logger.info(
-                f"GenRM colocate (split bundles): rollout={rollout_g}, genrm={genrm_g}, "
-                f"actor total={actor_total_gpus}."
-            )
-        elif rollout_g == actor_total_gpus and genrm_g == actor_total_gpus:
-            args._genrm_colocate_with_rollout = True
-            logger.info(
-                f"GenRM colocate (shared bundles with rollout): rollout=genrm={actor_total_gpus} GPUs. "
-                f"Set per-engine SGLang mem_fraction_static via --sglang-config (rollout) and "
-                f"--genrm-engine-config '{{\"mem_fraction_static\": <float>}}' (genrm)."
-            )
-        else:
-            raise ValueError(
-                "In colocated mode with genRM enabled, GPU allocation must satisfy one of:\n"
-                f"  (1) split: --rollout-num-gpus + --genrm-num-gpus == actor total ({actor_total_gpus}), or\n"
-                f"  (2) shared: --rollout-num-gpus == --genrm-num-gpus == actor total ({actor_total_gpus}).\n"
-                f"Got rollout={rollout_g}, genrm={genrm_g}, actor total={actor_total_gpus}."
-            )
+        _resolve_genrm_colocate_layout(args, actor_total_gpus)
 
     if args.offload_train is None:
         args.offload_train = False

@@ -754,13 +754,15 @@ async def generate_and_rm(
     # Custom generation may already have assigned rewards to some outputs.
     if isinstance(generated, list):
         samples_need_reward = [sample for sample in generated if sample.reward is None]
-        rewards = await batched_async_rm(args, samples_need_reward)
+        rewards = await batched_async_rm(args, samples_need_reward, inline_generation=True)
         for sample, reward in zip(samples_need_reward, rewards, strict=False):
             sample.reward = reward
     elif generated.reward is None:
-        generated.reward = await async_rm(args, generated)
+        generated.reward = await async_rm(args, generated, inline_generation=True)
 
-    if opd.is_opd_enabled(args, evaluation=evaluation):
+    from relax.engine.rollout.deferred_inference import deferred_opd_active
+
+    if opd.is_opd_enabled(args, evaluation=evaluation) and (evaluation or not deferred_opd_active(args)):
         await state.opd_manager.prefill(generated, _encode_multimodal_inputs)
 
     return generated
@@ -853,11 +855,13 @@ async def generate_and_rm_group(
                 state.opd_manager.response_stats.finish(sample.response_key)
         return group
 
-    rewards = await batched_async_rm(args, group)
+    rewards = await batched_async_rm(args, group, inline_generation=True)
     for sample, reward in zip(group, rewards, strict=False):
         sample.reward = reward
 
-    if opd.is_opd_enabled(args, evaluation=evaluation):
+    from relax.engine.rollout.deferred_inference import deferred_opd_active
+
+    if opd.is_opd_enabled(args, evaluation=evaluation) and (evaluation or not deferred_opd_active(args)):
         await state.opd_manager.prefill(group, _encode_multimodal_inputs)
 
     return group
@@ -963,6 +967,17 @@ async def generate_rollout_async(
     assert args.rollout_global_dataset
 
     state = GenerateState(args)
+    from relax.engine.rollout.deferred_inference import DeferredInferenceSession
+
+    deferred_session = DeferredInferenceSession.maybe_create(
+        args,
+        rollout_id,
+        data_system_client,
+        state.opd_manager,
+        publish=transfer_batch_to_data_system,
+        encode_multimodal_inputs=_encode_multimodal_inputs,
+    )
+    transfer = deferred_session.transfer if deferred_session is not None else transfer_batch_to_data_system
     teacher_routing_enabled = opd.is_teacher_routing_enabled(args)
     if teacher_routing_enabled:
         state.opd_manager.response_stats.new_window()
@@ -1137,7 +1152,7 @@ async def generate_rollout_async(
                 # is_last: this backfill closes the previous partition's debt.
                 prev_is_last = args.fully_async and (committed_prev + n >= prev_target)
                 transfer_task = asyncio.create_task(
-                    transfer_batch_to_data_system(
+                    transfer(
                         args,
                         batch_to_transfer,
                         n,
@@ -1158,7 +1173,7 @@ async def generate_rollout_async(
                     # it always closes the debt, so it is the previous partition's last.
                     prev_is_last = args.fully_async and (committed_prev + n_prev >= prev_target)
                     transfer_task = asyncio.create_task(
-                        transfer_batch_to_data_system(
+                        transfer(
                             args,
                             batch_to_transfer[:cutoff_batch],
                             n_prev,
@@ -1179,7 +1194,7 @@ async def generate_rollout_async(
                     # target (no deficit carried) — otherwise the tail is backfilled next step.
                     curr_is_last = args.fully_async and (committed_curr + n >= curr_target)
                     transfer_task = asyncio.create_task(
-                        transfer_batch_to_data_system(
+                        transfer(
                             args,
                             batch_to_transfer,
                             n,
@@ -1200,7 +1215,7 @@ async def generate_rollout_async(
         if is_final_backfill:
             prev_is_last = args.fully_async and (committed_prev + n >= prev_target)
             transfer_task = asyncio.create_task(
-                transfer_batch_to_data_system(
+                transfer(
                     args,
                     batch_to_transfer,
                     n,
@@ -1218,7 +1233,7 @@ async def generate_rollout_async(
             if n_prev:
                 transfer_tasks.append(
                     asyncio.create_task(
-                        transfer_batch_to_data_system(
+                        transfer(
                             args,
                             batch_to_transfer[:n_prev],
                             n_prev,
@@ -1234,7 +1249,7 @@ async def generate_rollout_async(
             if n:
                 transfer_tasks.append(
                     asyncio.create_task(
-                        transfer_batch_to_data_system(
+                        transfer(
                             args,
                             batch_to_transfer,
                             n,
@@ -1333,8 +1348,11 @@ async def generate_rollout_async(
             for group in accepted:
                 data.append(group)
             if accepted:
-                await transfer_batch_to_data_system(args, accepted, len(accepted), rollout_id, data_system_client)
+                await transfer(args, accepted, len(accepted), rollout_id, data_system_client)
             logger.info(f"Transferred {len(accepted)} extra completed groups to training ")
+
+    if deferred_session is not None:
+        await deferred_session.flush()
 
     global CURRENT_ROLLOUT_BATCH
     filter_metrics = metric_gatherer.collect()

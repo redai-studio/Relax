@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from relax.engine.inference.phase_plans import PHASE_GENERATE
 from relax.engine.inference.types import Role
 
 
@@ -37,6 +38,15 @@ class PlacementPlanner:
         self.binding = binding
         self.gpus_per_node = gpus_per_node
         self._occupied: dict[str, set[tuple[str, int]]] = {}
+
+    def check_borrowed_binding(self, binding: ProbedPlacementGroup, owned: bool) -> None:
+        if owned or binding[0] != self.binding[0]:
+            raise ValueError("Shared inference engines must borrow the controller's placement group")
+        if binding[1:] != self.binding[1:] or (binding.node_ids, binding.local_gpu_ids) != (
+            self.binding.node_ids,
+            self.binding.local_gpu_ids,
+        ):
+            raise ValueError("Shared inference placement differs from the probed node and GPU binding")
 
     def plan(
         self,
@@ -96,7 +106,9 @@ class PlacementPlanner:
             model.resolve(args)
             for group in model.engine_groups:
                 if group.worker_type != "placeholder":
-                    self.plan(Role.ROLLOUT, model.name, offset, group.num_gpus, group.num_gpus_per_engine, "inference")
+                    self.plan(
+                        Role.ROLLOUT, model.name, offset, group.num_gpus, group.num_gpus_per_engine, PHASE_GENERATE
+                    )
                 elif offset + group.num_gpus > len(bundles):
                     raise ValueError(f"Placement group has too few bundles for {model.name}")
                 offset += group.num_gpus

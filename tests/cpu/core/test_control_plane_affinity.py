@@ -257,8 +257,8 @@ def test_multi_genrm_managers_have_route_specific_names(monkeypatch, tmp_path):
     }
     args = _elastic_args(
         tmp_path,
-        offload_rollout=False,
-        colocate=True,
+        colocate=False,
+        rollout_function_path="custom.generate_rollout",
         _genrm_instances_resolved={"quality": dict(spec), "safety": dict(spec)},
     )
 

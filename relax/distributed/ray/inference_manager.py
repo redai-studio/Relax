@@ -36,6 +36,7 @@ def create_static_inference_manager(
     *,
     runtime_env: Any = None,
     name: str | None = None,
+    pending_owners: list[Any] | None = None,
     **pool_options: Any,
 ) -> Any:
     """Start one static model with rollback before returning its owner."""
@@ -45,9 +46,12 @@ def create_static_inference_manager(
     if name is not None:
         options["name"] = name
     manager = ray.remote(max_concurrency=4096)(pool).options(**with_control_plane_affinity(args, options)).remote()
+    if pending_owners is not None:
+        pending_owners.append(manager)
     try:
         ray.get(manager.initialize.remote(args, binding, pool_options))
     except BaseException:
-        rollback_static_inference_manager(manager)
+        if pending_owners is None:
+            rollback_static_inference_manager(manager)
         raise
     return manager

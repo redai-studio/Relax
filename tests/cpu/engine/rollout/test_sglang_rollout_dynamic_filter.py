@@ -79,6 +79,7 @@ def run_rollout(monkeypatch: pytest.MonkeyPatch) -> Callable:
             reward_key=reward_key,
         )
         state = SimpleNamespace(
+            opd_manager=None,
             last_step_current_deficit=0,
             remaining_batch_size=0,
             prefetched_samples_ref=None,

@@ -359,7 +359,7 @@ class RewardExecutor:
         async with self._semaphore:
             return await self._execute_custom(args, sample, kwargs)
 
-    async def execute(self, args, sample: Sample, **kwargs):
+    async def execute(self, args, sample: Sample, *, inline_generation: bool = False, **kwargs):
         """Execute a single reward computation with concurrency control.
 
         - Custom rm paths bypass the format-aware router: async customs are
@@ -382,6 +382,14 @@ class RewardExecutor:
                 fallback=getattr(args, "rm_type_fallback", None),
                 sample_index=getattr(sample, "index", None),
             )
+            if inline_generation and route.rm_type == "dapo-genrm":
+                from relax.engine.inference.phase_plans import genrm_shares_rollout_bundles
+
+                if genrm_shares_rollout_bundles(args):
+                    raise ValueError(
+                        f"Sample {sample.index} routes to inline dapo-genrm while GenRM shares the rollout GPUs. "
+                        "Use split GenRM bundles or route this sample to a score computed without the shared GenRM."
+                    )
             if route.zero_reward:
                 # Fallback "zero": no dispatch. Reuse the dummy reward so the
                 # 0.0 is reward-key aware and cannot mix dict/scalar shapes.
@@ -480,6 +488,8 @@ async def async_rm(args, sample: Sample, **kwargs):
 async def batched_async_rm(
     args,
     samples: list[Sample],
+    *,
+    inline_generation: bool = False,
     **kwargs,
 ) -> list[int | float | dict[str, Any]]:
     """Score multiple samples.
@@ -489,4 +499,6 @@ async def batched_async_rm(
     """
     if args.custom_rm_path is not None and not kwargs.get("ignore_custom", False):
         return await _get_reward_executor(args)._execute_custom_with_concurrency(args, samples, **kwargs)
-    return await asyncio.gather(*(async_rm(args, sample, **kwargs) for sample in samples))
+    return await asyncio.gather(
+        *(async_rm(args, sample, inline_generation=inline_generation, **kwargs) for sample in samples)
+    )

@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from copy import copy
 from typing import Any, Optional
 
 import ray
@@ -951,6 +952,8 @@ class EnginePool:
 
     def __init__(self) -> None:
         self.static_backend: Any = None
+        self._shared_placement = None
+        self.start_sleeping = False
         self._last_health = 0.0
         self._replica_cursor = 0
         self.ledger = AdmissionLedger(self._confirm_idle)
@@ -968,9 +971,14 @@ class EnginePool:
     async def initialize(self, args: Any, binding: Any, options: dict[str, Any]) -> None:
         async with self._transition:
             self.model_id = options.get("model_id", "default")
+            self.start_sleeping = options.get("start_sleeping", False)
+            if options.get("phase", "resident") != "resident":
+                self._shared_placement = PlacementPlanner(binding, args.num_gpus_per_node)
             await _blocking(self.start, args, binding, options)
-            self.memory_ready = True
-            self.state = LifecycleState.READY
+            self.memory_ready = not self.start_sleeping
+            self.state = LifecycleState.READY if self.memory_ready else LifecycleState.SLEEPING
+            if self.start_sleeping:
+                self.ledger.fences.add("memory")
             self._last_health = asyncio.get_running_loop().time()
             self._readiness_changed.set()
 
@@ -981,6 +989,9 @@ class EnginePool:
         raise NotImplementedError
 
     def validate_placement(self) -> None:
+        if self._shared_placement is not None:
+            for binding, owned in self.static_backend._engine_placements.values():
+                self._shared_placement.check_borrowed_binding(binding, owned)
         for binding, offset, total, tp in self._placement_ranges():
             PlacementPlanner(binding, self.static_backend.args.num_gpus_per_node).plan(
                 self.role, self.model_id, offset, total, tp, "resident"
@@ -998,6 +1009,8 @@ class EnginePool:
         self.static_backend = implementation.__new__(implementation)
         try:
             implementation.__init__(self.static_backend, *ctor_args, **ctor_kwargs)
+            if self.start_sleeping:
+                self.static_backend.offload()
         except BaseException:
             if hasattr(self.static_backend, "all_engines"):
                 self._shutdown_engines()
@@ -1035,6 +1048,8 @@ class EnginePool:
         async with self._transition:
             if self._closing:
                 raise RuntimeError("Inference manager is closed")
+            if not self.memory_ready or "memory" in self.ledger.fences:
+                return
             dead = await _blocking(self.static_backend.unhealthy_ranks)
             self._last_health = asyncio.get_running_loop().time()
             if not dead:
@@ -1247,6 +1262,9 @@ class GenRMEnginePool(EnginePool):
     def start(self, args: Any, binding: Any, options: dict[str, Any]) -> None:
         from relax.distributed.ray.genrm import GenRMManager
 
+        if self.start_sleeping:
+            args = copy(args)
+            args.genrm_engine_config = dict(args.genrm_engine_config or {}, enable_memory_saver=True)
         self._validate_layout(
             args.genrm_model_path, args.genrm_num_gpus, args.genrm_num_gpus_per_engine, args.num_gpus_per_node
         )
@@ -1270,17 +1288,27 @@ class TeacherEnginePool(EnginePool):
     def _placement_ranges(self) -> Iterator[tuple[ProbedPlacementGroup, int, int, int]]:
         backend = self.static_backend
         tp = backend.gpus_per_replica
-        for binding, owned in backend._engine_placements.values():
-            if owned:
-                yield binding, 0, tp, tp
+        for rank, (binding, owned) in backend._engine_placements.items():
+            if rank % backend.nodes_per_engine == 0:
+                yield binding, 0 if owned else backend._resolve_placement(rank)[2], tp, tp
 
     def start(self, args: Any, binding: Any, options: dict[str, Any]) -> None:
         from relax.distributed.ray.teacher_manager import TeacherManager
+        from relax.engine.inference.phase_plans import PHASE_GENERATE
 
+        kwargs = {}
+        if self._shared_placement is not None:
+            kwargs.update(pg=binding, shared_pg=True, bundle_offset=options.get("bundle_offset", 0))
+        if self.start_sleeping:
+            args = copy(args)
+            args.teacher_sglang_enable_memory_saver = True
+            if self._shared_placement is not None and options["phase"] != PHASE_GENERATE:
+                args.rollout_num_gpus = 0
+                args._requires_weights_cpu_backup = True
         replicas = options["num_replicas"]
         tp = options["gpus_per_replica"]
         self._validate_layout(args.teacher_hf_checkpoint, replicas * tp, tp, args.num_gpus_per_node)
-        self._start_backend(TeacherManager.__ray_metadata__.modified_class, args, replicas, tp)
+        self._start_backend(TeacherManager.__ray_metadata__.modified_class, args, replicas, tp, **kwargs)
 
 
 @ray.remote(
@@ -1326,6 +1354,8 @@ class RolloutManager(ReloadableMixin):
         self.memory_ready = False
         self._transition = asyncio.Lock()
         self._readiness_changed = asyncio.Event()
+        self._weights_resident = False
+        self._worker = None
         self._updates: set[str] = set()
         self._disposed = False
         self._closing = False
@@ -1444,6 +1474,8 @@ class RolloutManager(ReloadableMixin):
         async with self._transition:
             if self._closing:
                 raise RuntimeError("Rollout manager is closing")
+            if self.servers is not None:
+                return self.get_router_address(next(iter(self.servers)))
             loop = asyncio.get_running_loop()
             await _blocking(self._start_managed_engines)
             owner_loop = asyncio.get_running_loop()
@@ -1620,8 +1652,14 @@ class RolloutManager(ReloadableMixin):
                         self.state = LifecycleState.DEAD
                         raise
                     self.memory_ready = False
+                    self._weights_resident = False
                     self.state = LifecycleState.SLEEPING
                 else:
+                    if method == "onload" and not args and not kwargs:
+                        if self.state is LifecycleState.READY and self.memory_ready:
+                            return None
+                        if self.state is LifecycleState.SLEEPING and self._weights_resident:
+                            method = "onload_kv"
                     # Close admission before even a partial memory transition.
                     await self.ledger.drain("memory", timeout=120)
                     self.state = LifecycleState.ONLOADING
@@ -1634,6 +1672,7 @@ class RolloutManager(ReloadableMixin):
                     self.memory_ready = method == "onload_kv" or (
                         method == "onload" and (tags is None or "kv_cache" in tags)
                     )
+                    self._weights_resident = self._weights_resident or method == "onload_weights"
                     self.state = LifecycleState.READY if self.memory_ready else LifecycleState.SLEEPING
                     if self.memory_ready:
                         self.ledger.fences.discard("memory")
@@ -1684,7 +1723,15 @@ class RolloutManager(ReloadableMixin):
                 self.mark_synced(self._sync_replicas.get(head, {head}))
         return result
 
+    async def attach_worker(self, worker: Any) -> None:
+        if self._closing:
+            raise RuntimeError("Rollout manager is closing")
+        self._worker = worker
+
     async def close_managed(self, worker: Any = None) -> None:
+        if worker is not None:
+            self._worker = worker
+        worker = self._worker
         self._closing = True
         self.ledger.fences.add("shutdown")
         self._readiness_changed.set()
