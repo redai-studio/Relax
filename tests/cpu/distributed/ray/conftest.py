@@ -152,6 +152,7 @@ def make_mock_args(**overrides):
         scale_in_shutdown_timeout=30.0,
         fully_async=True,
         debug_train_only=False,
+        use_agentic_rollout=False,
         offload_rollout=False,
         sglang_pp_size=1,
         scale_out_max_concurrent_weight_syncs=4,

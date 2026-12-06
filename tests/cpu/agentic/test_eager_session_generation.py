@@ -48,6 +48,7 @@ async def harness(*, mode="train", **overrides):
         partial_rollout_max_aborted_count=None,
         rollout_global_dataset=False,
         agentic_program_admission=False,
+        agentic_native_replay_dir=None,
         agentic_runtime_groups=None,
         agentic_prepare_groups=16,
         agentic_admission_scope="all",

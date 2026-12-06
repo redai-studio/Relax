@@ -89,6 +89,8 @@ def _runtime_args(**overrides):
         "agent_cwd": None,
         "agent_env": [],
         "agentic_custom_advantage_path": None,
+        "agentic_native_replay_dir": None,
+        "agentic_program_admission": False,
         "agentic_runtime_groups": None,
         "agentic_prepare_groups": 16,
         "hf_checkpoint": "/tmp/relax-test-model",
@@ -1539,7 +1541,7 @@ def test_session_shard_actor_class_serialization(monkeypatch) -> None:
 async def test_terminal_session_closes_lifecycle_once() -> None:
     shard_cls = AgenticSessionShard.__ray_metadata__.modified_class
     shard = object.__new__(shard_cls)
-    shard.args = SimpleNamespace(agentic_session_lifecycle=True)
+    shard.args = SimpleNamespace(agentic_session_lifecycle=True, agentic_native_replay_dir=None)
     shard._pending_backend_cleanups = {}
     shard._generation_backend = SimpleNamespace(
         abort_request=AsyncMock(),
@@ -2224,7 +2226,7 @@ async def test_admission_lease_uses_train_prefix_and_releases_after_backend_atte
 
 def _shard_new():
     shard = object.__new__(AgenticSessionShard.__ray_metadata__.modified_class)
-    shard.args = SimpleNamespace(fully_async=True, partial_rollout=False)
+    shard.args = SimpleNamespace(fully_async=True, partial_rollout=False, agentic_native_replay_dir=None)
     shard._pending_backend_cleanups = {}
     return shard
 
@@ -2256,6 +2258,7 @@ def _router_recovery_shard():
         partial_rollout=False,
         partial_rollout_max_aborted_count=None,
         router_cb_timeout_duration_secs=0,
+        agentic_native_replay_dir=None,
     )
     shard._train_generation_open = True
     shard._generation_gate_lock = asyncio.Lock()
@@ -2976,7 +2979,12 @@ async def test_agentic_router_503_waits_once_without_losing_prefix(monkeypatch, 
     if observe:
         session.observation = SessionObservation()
         shard._trajectory_recorder = ShardTrajectoryRecorder(
-            Namespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="retry"), shard_ordinal=0
+            Namespace(
+                dump_agentic_obs=str(tmp_path),
+                agentic_obs_run_id="retry",
+                dump_agentic_obs_media=False,
+            ),
+            shard_ordinal=0,
         )
 
     async def generate(**kwargs):

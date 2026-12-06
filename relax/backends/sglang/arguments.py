@@ -331,7 +331,7 @@ def validate_router_replay_support() -> None:
 
 def validate_args(args):
     if getattr(args, "router_decode_policy", None) == "session_least_load" and not (
-        getattr(args, "use_agentic_rollout", False) and getattr(args, "agentic_session_lifecycle", False)
+        args.use_agentic_rollout and getattr(args, "agentic_session_lifecycle", False)
     ):
         raise ValueError("session_least_load requires agentic rollout with Session lifecycle cleanup")
 
