@@ -102,6 +102,7 @@ def _sender_buckets(weight_sync_functions, entries, limit, pairing):
     original = []
     state = SimpleNamespace(
         _is_pp_src_rank=True,
+        _use_async_native_export=False,
         _rollout_bucket_splitter=(
             weight_sync_functions["get_dcs_bucket_splitter"]("deepseekv4config", use_bridge=True, has_model=True)
             if pairing
