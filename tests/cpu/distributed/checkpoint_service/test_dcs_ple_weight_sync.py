@@ -67,12 +67,7 @@ def _collective_worker(rank: int, rendezvous: str) -> None:
                 local_rows = table[rank * 6 : (rank + 1) * 6].clone()
                 emitted, raw, shard_events, gathered = [], [], [], []
 
-                def gather(args, name, param, **options):
-                    assert options == (
-                        {"copy_single_rank": True}
-                        if fully_async and enabled and not native_audit and name != PLE_NAME
-                        else {}
-                    )
+                def gather(args, name, param):
                     if name == PLE_NAME:
                         assert not rollout_only, "Hybrid must not materialize the full PLE table"
                     gathered.append(name)
