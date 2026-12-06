@@ -1,9 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Describe direct TP copies from SGLang linear-module metadata.
-
-Only known BF16 copy loaders qualify. Other parameters retain the native
-loader, including quantized/aliased parameters and numerical transforms.
-"""
+"""Describe direct shard copies into SGLang's native loading buffers."""
 
 from collections import defaultdict
 from math import prod
@@ -13,7 +9,9 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import TensorRegion
 from relax.distributed.checkpoint_service.backends.shard_p2p.plan import fingerprint, region_write, validate_coverage
+from relax.distributed.checkpoint_service.backends.shard_p2p.rectangle_batch import IPC_DTYPES
 
+from .quantized_expert_layout import quantized_expert_targets
 from .tp_shard_adapters import full_copy_module, needs_native_refresh, packed_copy_loader, target_parameter
 
 
@@ -218,9 +216,10 @@ def _writes(sources, targets, tp_rank: int) -> list[dict]:
         for rank, source in sources[target["hf"]]:
             if source["global_shape"] != target["global_shape"] or source["dtype"] != target["dtype"]:
                 raise ValueError("Canonical TP source and native target disagree")
+            itemsize = IPC_DTYPES[source["dtype"]].itemsize
             write = region_write(
-                TensorRegion.from_descriptor(source, itemsize=2),
-                TensorRegion.from_descriptor(target, itemsize=2),
+                TensorRegion.from_descriptor(source, itemsize=itemsize),
+                TensorRegion.from_descriptor(target, itemsize=itemsize),
                 id=f"ordinary:{tp_rank}:{len(result)}",
                 source=source["source"],
                 source_rank=rank,
@@ -284,6 +283,8 @@ def describe_tp_targets(model: torch.nn.Module, description: dict, tp_rank: int)
         if kind is None:
             continue
         targets[name].extend(_target_regions(name, param, module, kind, shard, hf, specs[hf]))
+    expert_targets, unowned = quantized_expert_targets(model, sources, specs, modules, params, aliased)
+    targets.update(expert_targets)
 
     graph = defaultdict(set)
 
@@ -317,10 +318,15 @@ def describe_tp_targets(model: torch.nn.Module, description: dict, tp_rank: int)
         copies = [region for name in sorted(native) for region in targets[name]]
         if names != {region["hf"] for region in copies}:
             continue
-        shapes = {name: list(params[name].shape) for name in native}
+        shapes = {
+            name: list(params[name].shape)
+            if params[name].dtype == torch.bfloat16
+            else dict(shape=list(params[name].shape), dtype=str(params[name].dtype))
+            for name in native
+        }
         try:
             plan = _writes(sources, copies, tp_rank)
-            coverage = {name: dict(nbytes=prod(shape) * 2) for name, shape in shapes.items()}
+            coverage = {name: dict(nbytes=params[name].nbytes) for name in native}
             if validate_coverage(plan, coverage, source_world_size=world) != native:
                 continue
         except (ValueError, TypeError):
@@ -336,6 +342,7 @@ def describe_tp_targets(model: torch.nn.Module, description: dict, tp_rank: int)
         description_hash=fingerprint(description),
         tp_rank=tp_rank,
         selected_hf=sorted(selected),
+        unowned_experts=sorted(unowned),
         components=components,
         target_shapes=layouts,
         target_hf=target_hf,

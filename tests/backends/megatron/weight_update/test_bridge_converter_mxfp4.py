@@ -352,3 +352,19 @@ def test_mxfp4_quantizer_rejects_wrong_output_dtypes():
     bad_scale = MagicMock(return_value=(torch.zeros(8, 32, dtype=torch.int8), torch.zeros(8, 2, dtype=torch.float32)))
     with _fake_quant_kernel(bad_scale), pytest.raises(ValueError, match="scale"):
         _Mxfp4OnlineQuantizer()(weight, (1, 32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA for MXFP4 compiler validation")
+@torch.no_grad()
+def test_compiled_mxfp4_preserves_eager_bytes_and_live_outputs():
+    base = torch.tensor([0.0, -0.0, 0.25, 0.75, 1.25, 1.75, 3.5, 6.0], device="cuda", dtype=torch.bfloat16)
+    block = torch.cat((base, -base)).repeat(2)
+    around = (block, torch.nextafter(block, torch.full_like(block, float("inf"))), torch.nextafter(block, block * 0))
+    weight = torch.stack([row * 2.0**exponent for row in around for exponent in (-130, -120, -1, 0, 1, 120)])
+    quantizer = _Mxfp4OnlineQuantizer()
+    expected = quantizer(weight, (1, 32))
+    first = quantizer.compiled(weight, (1, 32))
+    weight.mul_(2)
+    second = quantizer.compiled(weight, (1, 32))
+    for reference, actual in zip((*expected, *quantizer(weight, (1, 32))), (*first, *second), strict=True):
+        assert reference.dtype == actual.dtype and torch.equal(reference, actual)

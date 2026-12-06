@@ -380,8 +380,8 @@ def test_skipped_weights_survive_rollout_offload_configuration(monkeypatch, sgla
     ("omni", "worker_layout", "ordinary_protocol"),
     [
         (False, {"ep_size": 1}, 1),
-        (True, {"ep_size": 16}, 0),
-        (False, {"ep_size": 1, "dp_size": 2, "enable_dp_attention": True}, 0),
+        (True, {"ep_size": 16, "dp_size": 2, "enable_dp_attention": True}, 1),
+        (False, {"pp_size": 2}, 0),
     ],
 )
 def test_expert_sync_layout_uses_runtime_overrides(

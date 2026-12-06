@@ -9,10 +9,18 @@ BLOCK_SIZE = 8192
 
 
 @triton.jit
-def _copy(metadata, checks, N: tl.constexpr, COLUMNS: tl.constexpr, BLOCK: tl.constexpr, VERIFY: tl.constexpr):
+def _copy(
+    metadata,
+    checks,
+    N: tl.constexpr,
+    COLUMNS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    VERIFY: tl.constexpr,
+    ELEMENT: tl.constexpr,
+):
     descriptor = metadata + tl.program_id(1) * 7
-    source = tl.load(descriptor).to(tl.pointer_type(tl.uint16))
-    target = tl.load(descriptor + 1).to(tl.pointer_type(tl.uint16))
+    source = tl.load(descriptor).to(tl.pointer_type(ELEMENT))
+    target = tl.load(descriptor + 1).to(tl.pointer_type(ELEMENT))
     source_offset, target_offset = tl.load(descriptor + 2), tl.load(descriptor + 3)
     source_stride, target_stride = tl.load(descriptor + 5), tl.load(descriptor + 6)
     position = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
@@ -29,7 +37,15 @@ def _copy(metadata, checks, N: tl.constexpr, COLUMNS: tl.constexpr, BLOCK: tl.co
         tl.store(checks + tl.program_id(1) * tl.cdiv(N, BLOCK) + tl.program_id(0), mismatch.to(tl.int32))
 
 
-def launch(metadata, elements: int, columns: int, checks=None) -> None:
+def launch(metadata, elements: int, columns: int, checks=None, *, itemsize: int) -> None:
+    element = {1: tl.uint8, 2: tl.uint16, 4: tl.uint32}[itemsize]
     _copy[(triton.cdiv(elements, BLOCK_SIZE), metadata.shape[0])](
-        metadata, checks if checks is not None else 0, elements, columns, BLOCK_SIZE, checks is not None, num_warps=4
+        metadata,
+        checks if checks is not None else 0,
+        elements,
+        columns,
+        BLOCK_SIZE,
+        checks is not None,
+        element,
+        num_warps=4,
     )

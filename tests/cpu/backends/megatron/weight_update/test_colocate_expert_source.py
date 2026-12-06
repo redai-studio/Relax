@@ -24,6 +24,28 @@ def module(monkeypatch):
     return update_weight_from_tensor
 
 
+def test_incomplete_quantized_projection_stays_native():
+    from relax.backends.megatron.weight_update.combined_shard_source import CombinedShardSource
+    from relax.backends.megatron.weight_update.quantized_expert_source import QuantizedExpertSource
+
+    source = object.__new__(CombinedShardSource)
+    source.rank = 0
+    source.quantized = object.__new__(QuantizedExpertSource)
+    source.quantized._families = {"fc1": {"fc1.weight0", "fc1.weight1"}}
+    left, right = ["packed0", "scale0"], ["packed1", "scale1"]
+    specs = {name: dict(shape=[4, 2], dtype="torch.uint8") for name in left + right}
+    records = [{"groups": {"fc1.weight0": left}}, {"groups": {"fc1.weight1": right}}]
+    description = dict(records=records, native_specs=specs)
+    left_reply = dict(components=[], target_shapes={}, writes=[], selected_hf=left, unowned_experts=right)
+    right_reply = dict(left_reply, selected_hf=right, unowned_experts=left)
+    selected = source.select_targets(description, [left_reply, right_reply], engine_count=1)
+    assert selected["names"] == [["fc1.weight0"], ["fc1.weight1"]]
+    incomplete = source.select_targets(
+        description, [left_reply, dict(right_reply, selected_hf=right[:1])], engine_count=1
+    )
+    assert incomplete["names"] == [[], []]
+
+
 @pytest.mark.parametrize(
     ("failure", "has_initial_specs", "auditing"),
     [(None, False, False), (None, True, False), ("prepare", False, False), ("copy", True, False), (None, True, True)],
@@ -69,6 +91,7 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
     helper.source = SimpleNamespace(
         has_experts=True,
         has_ordinary=has_initial_specs,
+        quantized=None,
         begin_native_seed=lambda: None,
         observe_native=Mock(),
         ordinary=SimpleNamespace(),
@@ -133,6 +156,18 @@ def _expert_partial_dispatch_worker(rank, rendezvous, directory, failure):
     )
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=20))
+    student_group = dist.new_group(ranks=[0], backend="gloo")
+    updater = object.__new__(module.UpdateWeightFromTensor)
+    updater._ipc_engine = Mock() if rank == 0 else None
+    updater._ipc_allocator_version = updater.weight_version = 1
+    updater._ipc_bucket_allocator = object()
+    updater._ipc_gather_src, updater._ipc_gather_group = 0, student_group if rank == 0 else None
+    updater._route_experts = updater.use_distribute = False
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(module, "make_current_torch_device", lambda: torch.device("cpu"))
+        patch.setattr(module, "_pack_native_bucket", Mock(side_effect=ValueError("student packing failed")))
+        with pytest.raises(RuntimeError, match="student packing failed"):
+            updater._send_hf_params([("p", torch.ones(1))], pack_error_group=dist.group.WORLD)
     marker = Path(directory) / "late-reader-fenced"
     helper = object.__new__(ShardP2PSynchronizer)
     held = {"source": object()}
@@ -252,7 +287,7 @@ def test_source_role_reads_expert_dp_coordinates_not_dense_dp_or_global_order(mo
         assert helper.local_plan({}, sources_only=True) == ({}, None)
 
 
-@pytest.mark.parametrize("rejected", [None, "receiver", "dp_attention", "peer", "remote_source"])
+@pytest.mark.parametrize("rejected", [None, "receiver", "dp_attention", "peer", "remote_source", "partial"])
 def test_expert_consumer_qualifies_without_enabling_backup_overlap(module, monkeypatch, rejected):
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater.shard_p2p_requested = True
@@ -266,7 +301,7 @@ def test_expert_consumer_qualifies_without_enabling_backup_overlap(module, monke
     updater._colocate_expert_ipc = None
     updater.lora_enabled = updater._route_experts = updater.use_distribute = False
     updater.quantization_config = None
-    updater._direct_expert_layout = SimpleNamespace(ep_size=1, moe_dp_size=1)
+    updater._direct_expert_layout = SimpleNamespace(ep_size=1, moe_dp_size=1, tp_size=1)
     updater.args.megatron_to_hf_mode = "bridge"
     updater.args.rollout_num_gpus_per_engine = 1
     updater.rollout_engines = [object()]
@@ -281,12 +316,11 @@ def test_expert_consumer_qualifies_without_enabling_backup_overlap(module, monke
         dp_size=2 if dp_attention else 1,
         ep_size=1,
         enable_dp_attention=dp_attention,
-        ordinary_tp_protocol=int(not dp_attention),
+        ordinary_tp_protocol=1,
     )
-    updater._configure_colocate_expert_ipc(
-        ["node", "other-node" if rejected == "remote_source" else "node"],
-        [receiver],
-    )
+    actor_nodes = {"remote_source": ["node", "other-node"], "partial": ["node", "node"]}.get(rejected, ["node"])
+    monkeypatch.setattr(module.dist, "get_world_size", lambda group: len(actor_nodes))
+    updater._configure_colocate_expert_ipc(actor_nodes, [receiver])
     assert updater._colocate_expert_ipc_enabled == (rejected is None)
-    assert updater._colocate_tp_ipc_enabled == (rejected is None)
+    assert updater._colocate_tp_ipc_enabled == (rejected in (None, "dp_attention", "partial"))
     assert updater.actor_weight_retention_enabled

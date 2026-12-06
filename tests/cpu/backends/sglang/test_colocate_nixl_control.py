@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from relax.backends.sglang.weight_loader import shard_probe_commands
+from relax.backends.sglang.weight_loader import COLOCATE_NIXL_LOADER, normalize_shard_control_response, shard_probe_commands
 
 
 @pytest.mark.parametrize("persistent_targets", [None, False, True])
@@ -23,3 +23,12 @@ def test_shard_probe_addresses_every_tp_rank_and_preserves_target_mode(persisten
             assert "persistent_targets" not in command
         else:
             assert command["persistent_targets"] is persistent_targets
+
+
+def test_dp_control_requires_agreement_between_schedulers():
+    reply = '{"shard_p2p_nixl_capabilities":[{"supported":true}]}'
+    response = {"success": True, "message": f"{reply} | {reply}"}
+    assert normalize_shard_control_response(response, COLOCATE_NIXL_LOADER)["message"] == reply
+    response["message"] += ' | {"shard_p2p_nixl_capabilities":[{"supported":false}]}'
+    with pytest.raises(ValueError, match="schedulers disagree"):
+        normalize_shard_control_response(response, COLOCATE_NIXL_LOADER)

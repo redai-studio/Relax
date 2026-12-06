@@ -232,8 +232,10 @@ def local_tp_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_
     return result
 
 
-def observe_native_specs(specs: dict, values) -> None:
+def observe_native_specs(specs: dict, values, *, include_experts: bool = False) -> None:
     for name, tensor in values:
+        if name.startswith("relax.expert_slice.v1:") or (not include_experts and ".experts." in name):
+            continue
         spec = dict(shape=list(tensor.shape), dtype=str(tensor.dtype))
         if specs.setdefault(name, spec) != spec:
             raise ValueError("Native HF schema changed during TP seed")
@@ -256,9 +258,6 @@ class OrdinaryTPSource:
         self.selected = frozenset()
         self._bound_selection: frozenset[str] | None = None
         self._recipes = {}
-
-    def observe_native(self, values) -> None:
-        observe_native_specs(self.native_specs, values)
 
     def _views(self, weights: Mapping[str, torch.Tensor]) -> tuple[dict, list, dict]:
         converter = self.iterator._bridge_converter

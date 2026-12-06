@@ -131,7 +131,16 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
     monkeypatch.setattr(module.dist, "all_reduce", lambda *a, **kw: None)
     monkeypatch.setattr(module.dist, "all_gather_object", lambda out, value, **kw: out.__setitem__(0, value))
     monkeypatch.setattr(module.dist, "barrier", lambda **kw: None)
-    monkeypatch.setattr(module.ray, "get", lambda value: value)
+
+    def wait_for_handles(handles):
+        if isinstance(handles, list) and "teacher-onload" in handles:
+            events.append("teachers_ready")
+        return handles
+
+    monkeypatch.setattr(
+        module, "append_managed_opd_teacher_onload_handle", lambda handles, _: handles.append("teacher-onload")
+    )
+    monkeypatch.setattr(module.ray, "get", wait_for_handles)
     monkeypatch.setattr(module, "reload_process_groups", lambda **kw: None)
     destroy_groups = Mock()
     monkeypatch.setattr(module, "destroy_process_groups", destroy_groups)
@@ -158,7 +167,7 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
         assert "release" not in events and "resume" not in events
     else:
         module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
-        assert events == ["backup", "onload", "ack", "release", "kv", "resume"]
+        assert events == ["backup", "onload", "ack", "release", "kv", "teachers_ready", "resume"]
         assert destroy_groups.call_count == (0 if keep_process_groups else 1)
         assert actor.weights_backuper.get("actor") is snapshot
         assert not actor._actor_weights_pending_sync and actor._training_state_parked

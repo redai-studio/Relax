@@ -47,6 +47,7 @@ from .expert_gather import Bf16ExpertGather, PackedExpertGather, bucket_expert_p
 from .expert_layout import DirectExpertLayout
 from .expert_routing import ExpertLayout, ExpertRouter
 from .hf_weight_iterator_base import HfWeightIteratorBase
+from .utils import raise_if_any_rank_failed
 
 
 logger = get_logger(__name__)
@@ -287,6 +288,11 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         rank = dist.get_rank(metadata_group)
         owned, error = [], None
         try:
+            if (
+                layout.fp8_block_size is not None
+                and tuple((self.quantization_config or {}).get("weight_block_size") or ()) != layout.fp8_block_size
+            ):
+                raise ValueError("Native FP8 routing requires matching source and receiver quantization blocks")
             for bucket in source_buckets:
                 for info in bucket:
                     if info.name in self._vanilla_key_map and (
@@ -342,9 +348,10 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
     @property
     def _routed_ipc_budget(self) -> int:
         budget = self.args.update_weight_buffer_size
-        # BF16 uses no quantization scratch and each IPC is acknowledged before
-        # advancing. Preserve the conservative existing MXFP4 staging budget.
-        return max(1, budget // 3) if self.quantization_config else budget
+        # Native FP8 is already bounded by the source and receive plans.
+        if self.quantization_config and self.quantization_config.get("quant_method") != "fp8":
+            return max(1, budget // 3)
+        return budget
 
     def weight_sync_process_groups(self) -> list[dist.ProcessGroup]:
         """All collectives used by this iterator, including ordinary TP/ETP."""
@@ -357,7 +364,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         return [group() for size, group in dimensions if size() > 1]
 
     def _iter_routed_expert_chunks(
-        self, megatron_local_weights: Mapping[str, torch.Tensor]
+        self, megatron_local_weights: Mapping[str, torch.Tensor], *, skip_names: frozenset[str] = frozenset()
     ) -> Iterator[list[tuple[str, torch.Tensor]]]:
         router = self._expert_router
         router.reset_metrics()
@@ -371,6 +378,10 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         ipc_chunks = 0
         ipc_budget = self._routed_ipc_budget
         for bucket_index, bucket_infos in enumerate(self._expert_buckets):
+            if skip_names:
+                bucket_infos = [info for info in bucket_infos if info.name not in skip_names]
+                if not bucket_infos:
+                    continue
             start = time.monotonic()
             converted = []
             error = None
@@ -389,7 +400,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         del tensor
                 raw_bytes = sum(info.size for info in bucket_infos if info.src_rank == router.rank)
                 if sum(t.numel() * t.element_size() for _, t in converted) > raw_bytes:
-                    raise ValueError("Routed MXFP4 tensors exceed their source-byte budget")
+                    raise ValueError("Routed expert tensors exceed their source-byte budget")
             except Exception as exc:
                 error = str(exc)
             convert_seconds += time.monotonic() - start
@@ -470,7 +481,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             expert_chunks = self._iter_bf16_expert_chunks(megatron_local_weights)
             params = chain(params, chain.from_iterable(expert_chunks))
         elif self._expert_router is not None:
-            yield from self._iter_routed_expert_chunks(megatron_local_weights)
+            yield from self._iter_routed_expert_chunks(megatron_local_weights, skip_names=skip_names)
         yield from _chunk_with_mla_pairing(
             params,
             self.args.update_weight_buffer_size,
@@ -550,17 +561,33 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             if native_expert_export
             else getattr(self, "_unrouted_expert_broadcast_caches", [])
         )
+        compile_mxfp4 = bool(skip_names) and (self.quantization_config or {}).get("format") == "mxfp4-pack-quantized"
+        convert_options = {"compile_mxfp4": True} if compile_mxfp4 else {}
         for bucket_infos, phase_caches in zip(expert_buckets, caches, strict=True):
+            if skip_names:
+                bucket_infos = [info for info in bucket_infos if info.name not in skip_names]
+                if not bucket_infos:
+                    continue
             t_c0 = time.monotonic()
             params = load_bucket(bucket_infos)
             all_converted = []
+            conversion_error = None
             for info, param in zip(bucket_infos, params, strict=True):
                 gathered = all_gather_param(self.args, info.name, param)
                 if rank == info.src_rank:
-                    all_converted.append(self._bridge_converter.convert(info.name, gathered))
+                    try:
+                        all_converted.append(self._bridge_converter.convert(info.name, gathered, **convert_options))
+                    except Exception as exc:
+                        if not compile_mxfp4:
+                            raise
+                        conversion_error = f"{type(exc).__name__}: {exc}"
+                        all_converted.append(None)
                 else:
                     all_converted.append(None)
                 del gathered
+            if compile_mxfp4:
+                # Settle bucket gathers on every rank before reporting an owner-side failure.
+                raise_if_any_rank_failed(conversion_error, get_gloo_group(), "MXFP4 expert export failed")
             del params
             t_convert_total += time.monotonic() - t_c0
 
@@ -1251,6 +1278,8 @@ def _chunk_with_mla_pairing(
 
     for name, tensor in named_params:
         pair_key = _fused_pair_key(name)
+        if name.endswith(".wo_a.scale") or (name.endswith(".wo_a.weight") and tensor.dtype == torch.float8_e4m3fn):
+            pair_key = name.rpartition(".")[0]
         required_parts = 2
         matches = [
             (len(fragment), index, fragment)
@@ -1303,6 +1332,8 @@ def _chunk_with_mla_pairing(
             bucket_size = 0
 
     for pair_key, parts in pending_pairs.items():
+        if pair_key.endswith(".wo_a"):
+            raise ValueError(f"Unpaired FP8 wo_a tensor in Bridge export: {parts[0][0]}")
         if pair_key in pending_members:
             raise ValueError(f"Incomplete declared fused weight group: {[name for name, _ in parts]}")
         for name, tensor in parts:

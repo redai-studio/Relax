@@ -8,20 +8,27 @@ from megatron.core import parallel_state as mpu
 
 from relax.backends.sglang.shard_p2p_weight_loader import target_shapes
 from relax.distributed.checkpoint_service.backends.shard_p2p.common import snapshot_digests
+from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import target_shape_and_dtype
 from relax.utils.logging_utils import get_logger
 
-from .tp_shard_source import OrdinaryTPSource
+from .quantized_expert_source import QuantizedExpertSource, supports_quantized_expert_source
+from .tp_shard_source import OrdinaryTPSource, observe_native_specs
 
 
 logger = get_logger(__name__)
 
 
 class CombinedShardSource:
-    def __init__(self, owner, *, process_group, expert=None) -> None:
+    def __init__(self, owner, *, process_group, expert=None, quantized_experts: bool = False) -> None:
         self.expert = expert
         self.group = process_group
         self.rank = dist.get_rank(self.group)
         self.ordinary = OrdinaryTPSource(owner._hf_weight_iterator, process_group=self.group)
+        self.quantized = (
+            QuantizedExpertSource(owner._hf_weight_iterator)
+            if quantized_experts and supports_quantized_expert_source(owner._hf_weight_iterator)
+            else None
+        )
         self._tp_size = owner.args.rollout_num_gpus_per_engine
         self._num_layers = owner.args.num_layers
         self.check_weight_consistency = getattr(owner.args, "check_shard_p2p_weight_consistency", False)
@@ -49,6 +56,8 @@ class CombinedShardSource:
         if self.expert is not None:
             self.expert.reset()
         self.ordinary.selected = frozenset()
+        if self.quantized is not None:
+            self.quantized.selected = frozenset()
         self.native_skip_names = frozenset()
         self._plans = None
 
@@ -61,14 +70,7 @@ class CombinedShardSource:
             self.expert.select_raw_recipe(enabled)
 
     def observe_native(self, values) -> None:
-        # Packed expert slices use another loader and are not canonical HF inputs.
-        self.ordinary.observe_native(
-            [
-                (name, value)
-                for name, value in values
-                if ".experts." not in name and not name.startswith("relax.expert_slice.v1:")
-            ]
-        )
+        observe_native_specs(self.ordinary.native_specs, values, include_experts=self.quantized is not None)
 
     def begin_native_seed(self) -> None:
         self.ordinary.native_specs.clear()
@@ -98,7 +100,12 @@ class CombinedShardSource:
                 raise ValueError("Ordinary TP DP/CP replica weights differ")
 
     def target_catalogue(self, weights) -> dict:
-        return self.ordinary.catalogue(weights)
+        record = self.ordinary.catalogue(weights)
+        if self.quantized is not None:
+            regions, groups = self.quantized.catalogue(weights)
+            record["regions"].extend(regions)
+            record["groups"].update(groups)
+        return record
 
     def target_description(self, records) -> dict | None:
         if self.rank != 0:
@@ -124,9 +131,15 @@ class CombinedShardSource:
         if self.rank != 0:
             return None
         records = description["records"]
-        selected = set.intersection(*(set(reply["selected_hf"]) for reply in replies))
+        selected = set.union(*(set(reply["selected_hf"]) for reply in replies))
+        selected.intersection_update(
+            *(set(reply["selected_hf"]) | set(reply.get("unowned_experts", ())) for reply in replies)
+        )
         groups = [group for reply in replies for group in reply["components"]]
-        groups += [names for record in records for names in record["groups"].values()]
+        groups.extend(names for record in records for names in record["groups"].values())
+        if self.quantized is not None:
+            source_groups = {name: hfs for record in records for name, hfs in record["groups"].items()}
+            groups.extend(self.quantized.complete_families(source_groups, selected))
         previous = None
         while previous != selected:
             previous = set(selected)
@@ -148,11 +161,13 @@ class CombinedShardSource:
             for rank, plan in enumerate(plans):
                 plan.append(writes_by_rank.get(rank, []))
         names = [[name for name, hfs in record["groups"].items() if set(hfs) <= selected] for record in records]
+        selected_specs = [description["native_specs"][name] for name in selected]
         logger.info(
-            "SHARD_P2P_TP selected_hf=%d logical_bytes=%d receiver_bytes=%d effective=%s",
+            "SHARD_P2P_TP selected_hf=%d logical_bytes=%d quantized_bytes=%d receiver_bytes=%d effective=%s",
             len(selected),
-            sum(prod(description["native_specs"][name]["shape"]) * 2 for name in selected),
-            sum(prod(shape) * 2 for layout in layouts for shape in layout.values()) * engine_count,
+            sum(layout_nbytes(spec) for spec in selected_specs),
+            sum(layout_nbytes(spec) for spec in selected_specs if spec["dtype"] != "torch.bfloat16"),
+            sum(layout_nbytes(shape) for layout in layouts for shape in layout.values()) * engine_count,
             bool(selected),
         )
         return dict(
@@ -164,7 +179,11 @@ class CombinedShardSource:
         )
 
     def apply_targets(self, result, weights) -> None:
-        self.ordinary.selected = frozenset(result["names"][self.rank])
+        names = frozenset(result["names"][self.rank])
+        if self.quantized is not None:
+            self.quantized.select(names)
+            names -= self.quantized.selected
+        self.ordinary.selected = names
         self.native_skip_names = frozenset(name for names in result["names"] for name in names)
         self._plans = result["plans"][self.rank]
         self._target_shapes = result["layouts"]
@@ -174,6 +193,8 @@ class CombinedShardSource:
 
     def local_plan(self, weights, *, sources_only: bool = False):
         sources = self.ordinary.bind(weights)
+        if self.quantized is not None:
+            sources.update(self.quantized.bind(weights))
         plans = None if sources_only else [[dict(write) for write in pair] for pair in self._plans]
         if self.expert is not None:
             extra, expert_plans = self.expert.local_plan(weights, sources_only=sources_only)
@@ -196,4 +217,12 @@ class CombinedShardSource:
 
     @staticmethod
     def target_layouts(geometry: dict) -> dict:
-        return {name: dict(nbytes=prod(shape) * 2) for name, shape in target_shapes(geometry).items()}
+        return {
+            name: dict(nbytes=layout_nbytes(shape), **({"dtype": shape["dtype"]} if isinstance(shape, dict) else {}))
+            for name, shape in target_shapes(geometry).items()
+        }
+
+
+def layout_nbytes(spec) -> int:
+    shape, dtype = target_shape_and_dtype(spec)
+    return prod(shape) * dtype.itemsize

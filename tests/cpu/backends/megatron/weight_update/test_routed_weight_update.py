@@ -204,8 +204,11 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
             engine.update_weight_version.remote.assert_called_once_with(weight_version="1")
 
 
-@pytest.mark.parametrize("failure", [None, "fence", "repack"])
-def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("quant_method", "failure"),
+    [("compressed-tensors", failure) for failure in (None, "fence", "repack")] + [("fp8", None), ("fp8", "fence")],
+)
+def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch, quant_method, failure):
 
     import torch
 
@@ -218,7 +221,8 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
         events.append(method)
         return {"success": success}
 
-    for method in ("pause_generation", "flush_cache", "begin_weight_update", "end_weight_update"):
+    methods = ("pause_generation", "flush_cache", "begin_weight_update", "end_weight_update", "update_weight_version")
+    for method in methods:
         getattr(engine, method).remote.side_effect = lambda name=method, **kw: record(name)
     engine.post_process_weights.remote.side_effect = lambda **kw: record(
         "restore" if kw["restore_weights_before_load"] else "repack",
@@ -233,8 +237,10 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
 
     engine.update_weights_from_tensor.remote.side_effect = receive
     updater = object.__new__(module.UpdateWeightFromTensor)
-    updater._route_experts = updater.lora_enabled = updater.use_distribute = False
-    updater.quantization_config = {"quant_method": "compressed-tensors"}
+    updater.lora_enabled = updater.use_distribute = False
+    routed = quant_method == "fp8"
+    updater._route_experts = updater._auto_expert_routing = routed
+    updater.quantization_config = {"quant_method": quant_method}
     updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, update_weight_buffer_size=16)
     updater.rollout_engines, updater.distributed_rollout_engines = [engine], []
     updater.weight_version = 0
@@ -263,20 +269,18 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
     else:
         with pytest.raises(RuntimeError, match="Routed weight load failed"):
             updater.update_weights(live_weights={}, backup_done=object())
-    expected = [
-        "pause_generation",
-        "flush_cache",
-        "restore",
-        "begin_weight_update",
-        "send",
-        "send",
-        *data_acks,
-        "fence",
-    ]
-    if failure != "fence":
+    expected = ["pause_generation", "flush_cache"]
+    if not routed:
+        expected.append("restore")
+    expected.append("begin_weight_update")
+    expected.extend(["send", data_acks[0], "send", data_acks[1]] if routed else ["send", "send", *data_acks])
+    expected.append("fence")
+    if not routed and failure != "fence":
         expected.append("repack")
     if failure is None:
         expected.append("end_weight_update")
+        if routed:
+            expected.append("update_weight_version")
     assert events == expected
     module.MultiprocessingSerializer.serialize.assert_called_with([], output_str=True)
     engine.update_weights_from_tensor.remote.assert_called_with(
