@@ -39,7 +39,7 @@ class GenRMManager(MultiEngineManager):
     - Onload/offload operations
     """
 
-    def __init__(self, args, pg, bundle_offset: int = 0, port_window_index: int = 0):
+    def __init__(self, args, pg, bundle_offset: int = 0, port_window_index: int = 0, *, dedicated_pg: bool = False):
         init_http_client(args)
 
         num_gpu_per_engine = min(args.genrm_num_gpus_per_engine, args.num_gpus_per_node)
@@ -47,6 +47,7 @@ class GenRMManager(MultiEngineManager):
         nodes_per_engine = max(1, args.genrm_num_gpus_per_engine // args.num_gpus_per_node)
 
         self.pg = pg
+        self.dedicated_pg = dedicated_pg
         self.num_gpu_per_engine = num_gpu_per_engine
         self.bundle_offset = bundle_offset
         self.port_window_index = port_window_index
@@ -68,31 +69,8 @@ class GenRMManager(MultiEngineManager):
         return self.engines, self.genrm_engine_lock, self.num_new_engines
 
     def get_engine_hosts_ports(self):
-        """Return a list of (host, port) tuples for each live genRM engine.
-
-        This is used by the GenRM service to send HTTP generation requests
-        directly to the underlying SGLang servers.
-
-        The host/port information is captured during engine initialization
-        from the addr_and_ports dict passed to ``_allocate_engine_addr_and_ports``.
-
-        ``all_engines`` holds one entry per *node*, so a multi-node engine
-        (genrm_num_gpus_per_engine > num_gpus_per_node) occupies
-        ``nodes_per_engine`` consecutive ranks. Only node_rank 0 of each group
-        runs the SGLang HTTP server -- the followers are compute-only workers
-        and answer /generate with 404 -- so stride the same way the
-        ``engines`` property does and return head nodes only.
-
-        The list is also compacted over dead engines, so callers must swap it
-        and any derived round-robin state together.
-        """
-        results = []
-        for rank in range(0, len(self.all_engines), self.nodes_per_engine):
-            engine = self.all_engines[rank]
-            if engine is not None and rank not in self._unready_ranks and rank in self._engine_addr_and_ports:
-                info = self._engine_addr_and_ports[rank]
-                results.append((info["host"], info["port"]))
-        return results
+        """HTTP addresses of complete GenRM replicas, in slot order."""
+        return [(info["host"], info["port"]) for _, info, ready in self.replica_endpoints() if ready and info]
 
     # ------------------------------------------------------------------
     # MultiEngineManager hooks.
@@ -101,7 +79,7 @@ class GenRMManager(MultiEngineManager):
     def _resolve_placement(self, rank):
         gpu_idx = rank * self.num_gpu_per_engine + self.bundle_offset
         shared_with_rollout = getattr(self.args, "_genrm_colocate_with_rollout", False)
-        if not self.args.fully_async and not shared_with_rollout:
+        if not self.args.fully_async and not shared_with_rollout and not self.dedicated_pg:
             gpu_idx += self.args.rollout_num_gpus
 
         return self.pg, False, gpu_idx

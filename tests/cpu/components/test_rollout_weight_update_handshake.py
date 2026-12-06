@@ -192,7 +192,6 @@ async def test_managed_rollout_http_routes_use_admission(handler, path):
     from starlette.requests import Request
 
     from relax.components.inference_gateway import InferenceGateway
-    from relax.engine.inference.types import Role
 
     inflight = set()
 
@@ -207,7 +206,7 @@ async def test_managed_rollout_http_routes_use_admission(handler, path):
         admit_request=SimpleNamespace(remote=admit),
         complete_request=SimpleNamespace(remote=complete),
     )
-    gateway = InferenceGateway(Role.ROLLOUT, manager_handle=owner)
+    gateway = InferenceGateway(manager_handle=owner)
     await gateway._client.aclose()
 
     def upstream(request):

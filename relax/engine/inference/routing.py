@@ -7,7 +7,7 @@ from a previously observed snapshot. No function here sends or retries
 requests.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection
 
 from relax.engine.inference.types import (
     LifecycleState,
@@ -34,7 +34,7 @@ def resolve_model(snapshot: RoleSnapshot, *, model: str | None = None, route_key
     return models[selected]
 
 
-def resolve_model_id(models: Mapping[str, object], model: str | None, route_key: str | None) -> str:
+def resolve_model_id(models: Collection[str], model: str | None, route_key: str | None) -> str:
     """Live rollout routes use model names as keys and the first server as the
     default."""
     default = next(iter(models), None)

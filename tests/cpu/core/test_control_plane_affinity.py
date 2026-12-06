@@ -176,7 +176,7 @@ def test_genrm_manager_requests_stable_cpu(monkeypatch, tmp_path):
 
     genrm_module.GenRMManager = FakeGenRMManager
     monkeypatch.setitem(sys.modules, "relax.distributed.ray.genrm", genrm_module)
-    args = _elastic_args(tmp_path, offload_rollout=False)
+    args = _elastic_args(tmp_path, offload_rollout=False, colocate=True)
 
     placement_group_module.create_genrm_manager(args, "pg", runtime_env={"env_vars": {"A": "B"}})
 
@@ -258,6 +258,7 @@ def test_multi_genrm_managers_have_route_specific_names(monkeypatch, tmp_path):
     args = _elastic_args(
         tmp_path,
         offload_rollout=False,
+        colocate=True,
         _genrm_instances_resolved={"quality": dict(spec), "safety": dict(spec)},
     )
 

@@ -8,7 +8,7 @@ import ray
 
 from relax.distributed.ray.inference_handle import ManagedRolloutHandle
 from relax.distributed.ray.rollout import RolloutManager
-from relax.engine.inference.types import LifecycleState, Role
+from relax.engine.inference.types import LifecycleState
 
 
 def test_handle_survives_serialization_and_routes_by_owner():
@@ -68,7 +68,7 @@ async def test_health_retirement_blocks_new_permits_even_if_shutdown_times_out()
     assert observed == [None, None]
     assert not (await owner.snapshot()).models[0].admission
     with pytest.raises(RoutingError, match="not accepting requests"):
-        await owner.admit_request("rollout")
+        await owner.admit_request()
 
 
 @pytest.mark.asyncio
@@ -105,7 +105,7 @@ async def test_internal_generation_waits_for_weight_update_then_resumes():
         return httpx.Response(200, json={"text": "continued"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
-        executor = InferenceRequestExecutor(Role.ROLLOUT, remote, client)
+        executor = InferenceRequestExecutor(remote, client)
         generation = asyncio.create_task(executor.generate_json({"text": "hello"}, {"x-test": "worker"}))
         await asyncio.wait_for(waiting.wait(), timeout=2)
         assert not generation.done()
@@ -148,7 +148,7 @@ async def test_failed_scale_out_rollback_wakes_fenced_generation():
     await owner.start_managed()
     owner._unconfirmed_rollback_engines = []
     owner.ledger.fences.add("dcs")
-    waiting = asyncio.create_task(owner.wait_ready("rollout"))
+    waiting = asyncio.create_task(owner.wait_ready())
     engine = SimpleNamespace(
         unregister_dcs=SimpleNamespace(remote=AsyncMock()),
         shutdown=SimpleNamespace(remote=AsyncMock(side_effect=RuntimeError("exit unconfirmed"))),

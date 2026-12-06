@@ -20,7 +20,6 @@ from relax.engine.inference.executor import (
     assign_backend_rids,
 )
 from relax.engine.inference.routing import RoutingError
-from relax.engine.inference.types import Role
 from relax.utils.logging_utils import get_logger
 
 
@@ -90,13 +89,12 @@ class InferenceGateway:
 
     def __init__(
         self,
-        role: str | Role,
         *,
         manager_handle: Any,
         timeout: float | None = None,
     ) -> None:
         self._executor = InferenceRequestExecutor(
-            role, manager_handle, httpx.AsyncClient(timeout=timeout, limits=httpx.Limits(max_connections=2048))
+            manager_handle, httpx.AsyncClient(timeout=timeout, limits=httpx.Limits(max_connections=2048))
         )
         self._logger = get_logger(__name__)
         self._request_cleanups: set[asyncio.Task] = set()

@@ -71,8 +71,8 @@ def use_managed_rollout(args: Any) -> bool:
     standard = "relax.engine.rollout.sglang_rollout.generate_rollout"
     return not (
         is_offline_mode(args)
-        or bool(getattr(args, "_genrm_instances_resolved", None))
-        or bool(getattr(args, "use_opd", False))
+        or (bool(getattr(args, "_genrm_instances_resolved", None)) and bool(getattr(args, "colocate", False)))
+        or (bool(getattr(args, "use_opd", False)) and bool(getattr(args, "colocate", False)))
         or bool(getattr(args, "use_agentic_rollout", False))
         or bool(getattr(args, "rollout_engine_class_path", None))
         or bool(getattr(args, "use_distributed_post", False))
@@ -161,3 +161,8 @@ def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: An
                 time.sleep(2)
         ray.kill(manager)
         raise
+
+
+def use_managed_auxiliary(args: Any) -> bool:
+    """Use independent ownership for non-colocated auxiliary roles."""
+    return not getattr(args, "colocate", False) and use_managed_rollout(args)

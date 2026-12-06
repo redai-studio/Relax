@@ -13,7 +13,7 @@ import random
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, Optional
 
 import ray
@@ -35,7 +35,7 @@ from relax.distributed.ray.rollout_scale_types import (
 from relax.distributed.ray.rollout_validation import validate_server_group_gpu_indices
 from relax.engine.inference.discovery import new_manager_epoch
 from relax.engine.inference.lifecycle import AdmissionLedger
-from relax.engine.inference.placement import PlacementPlanner
+from relax.engine.inference.placement import PlacementPlanner, ProbedPlacementGroup
 from relax.engine.inference.routing import RoutingError, resolve_model_id
 from relax.engine.inference.types import (
     LifecycleState,
@@ -944,6 +944,345 @@ async def _blocking(fn: Any, *args: Any, **kwargs: Any) -> Any:
     return result
 
 
+class EnginePool:
+    """Manage admission and lifecycle for one dedicated auxiliary model."""
+
+    role: Role
+
+    def __init__(self) -> None:
+        self.static_backend: Any = None
+        self._last_health = 0.0
+        self._replica_cursor = 0
+        self.ledger = AdmissionLedger(self._confirm_idle)
+        self.epoch = new_manager_epoch()
+        self.revision = 0
+        self._topology: Any = None
+        self.state = LifecycleState.STARTING
+        self.memory_ready = False
+        self._transition = asyncio.Lock()
+        self._readiness_changed = asyncio.Event()
+        self._disposed = False
+        self._closing = False
+        self._cleanup_task: asyncio.Task | None = None
+
+    async def initialize(self, args: Any, binding: Any, options: dict[str, Any]) -> None:
+        async with self._transition:
+            self.model_id = options.get("model_id", "default")
+            await _blocking(self.start, args, binding, options)
+            self.memory_ready = True
+            self.state = LifecycleState.READY
+            self._last_health = asyncio.get_running_loop().time()
+            self._readiness_changed.set()
+
+    def start(self, args: Any, binding: Any, options: dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def _placement_ranges(self) -> Iterator[tuple[ProbedPlacementGroup, int, int, int]]:
+        raise NotImplementedError
+
+    def validate_placement(self) -> None:
+        for binding, offset, total, tp in self._placement_ranges():
+            PlacementPlanner(binding, self.static_backend.args.num_gpus_per_node).plan(
+                self.role, self.model_id, offset, total, tp, "resident"
+            )
+
+    def _validate_layout(self, checkpoint: str, total: int, tp: int, num_gpus_per_node: int) -> None:
+        if not checkpoint:
+            raise ValueError("Static inference requires a checkpoint")
+        if min(total, tp, num_gpus_per_node) < 1 or total % tp:
+            raise ValueError("Static GPUs must contain complete replicas")
+        if tp > num_gpus_per_node and tp % num_gpus_per_node:
+            raise ValueError("Multi-node engines must occupy complete nodes")
+
+    def _start_backend(self, implementation: type, *ctor_args: Any, **ctor_kwargs: Any) -> None:
+        self.static_backend = implementation.__new__(implementation)
+        try:
+            implementation.__init__(self.static_backend, *ctor_args, **ctor_kwargs)
+        except BaseException:
+            if hasattr(self.static_backend, "all_engines"):
+                self._shutdown_engines()
+            raise
+
+        self.validate_placement()
+
+    def _replicas(self) -> Iterator[tuple[int, str | None, bool]]:
+        for rank, info, complete in self.static_backend.replica_endpoints():
+            url = f"http://{_wrap_ipv6(info['host'])}:{info['port']}" if info else None
+            yield rank, url, complete
+
+    def _observe_static(self, *, ready: bool, state: LifecycleState) -> tuple[ModelSnapshot, ...]:
+        replicas = []
+        for rank, url, complete in self._replicas():
+            available = ready and complete and url is not None
+            replicas.append(
+                ReplicaSnapshot(
+                    f"{self.model_id}/replica-{rank}",
+                    LifecycleState.READY if available else state,
+                    url,
+                    direct_eligible=available,
+                )
+            )
+        return (
+            ModelSnapshot(
+                self.model_id,
+                tuple(replicas),
+                state=state,
+                admission=any(replica.direct_eligible for replica in replicas),
+            ),
+        )
+
+    async def recover_static(self) -> None:
+        async with self._transition:
+            if self._closing:
+                raise RuntimeError("Inference manager is closed")
+            dead = await _blocking(self.static_backend.unhealthy_ranks)
+            self._last_health = asyncio.get_running_loop().time()
+            if not dead:
+                return
+            await self.ledger.drain("health", timeout=120)
+            self.state = LifecycleState.DRAINING
+            try:
+                await _blocking(self.static_backend.replace_unhealthy_replicas, dead)
+                await _blocking(self.validate_placement)
+            except BaseException:
+                self.state = LifecycleState.DEAD
+                self._readiness_changed.set()
+                raise
+            self.state = LifecycleState.READY
+            self._last_health = asyncio.get_running_loop().time()
+            self.ledger.fences.discard("health")
+            self._readiness_changed.set()
+
+    async def _refresh_static_health(self) -> None:
+        if (
+            not self._closing
+            and not self.ledger.fences
+            and not self._transition.locked()
+            and not self.ledger.permits
+            and asyncio.get_running_loop().time() - self._last_health >= 5
+        ):
+            await self.recover_static()
+
+    async def snapshot(self) -> RoleSnapshot:
+        if self._closing:
+            raise RuntimeError("Inference manager is closing")
+        ready = self.memory_ready and not self.ledger.fences
+        models = self._observe_static(ready=ready, state=self.state)
+        topology = tuple(
+            (
+                model.model_id,
+                model.router_url,
+                tuple((item.engine_id, item.base_url, item.state) for item in model.replicas),
+                tuple((kind, item.engine_id, item.base_url, item.state) for kind, item in model.pd_workers),
+                model.issues,
+                model.admission,
+            )
+            for model in models
+        )
+        if topology != self._topology:
+            self.revision += 1
+            self._topology = topology
+        names = tuple(model.model_id for model in models)
+        return RoleSnapshot(
+            self.role,
+            self.epoch,
+            self.revision,
+            "inference",
+            models,
+            RoutingSpec(default_model=names[0] if names else None, route_key_to_model=tuple((n, n) for n in names)),
+        )
+
+    async def admit_request(
+        self,
+        model: str | None = None,
+        route_key: str | None = None,
+        replica_cursor: int | None = None,
+    ) -> tuple[str, str, bool, str]:
+        if self._closing:
+            raise RuntimeError("Inference manager is closing")
+        await self._refresh_static_health()
+        model_id = resolve_model_id((self.model_id,), model, route_key)
+        target = None
+        if self.memory_ready and not self.ledger.fences:
+            urls = [url for _, url, complete in self._replicas() if complete and url]
+            if urls:
+                cursor = self._replica_cursor if replica_cursor is None else replica_cursor
+                target = urls[cursor % len(urls)]
+                if replica_cursor is None:
+                    self._replica_cursor += 1
+        if target is None:
+            raise RoutingError("unavailable", "Model is not accepting requests", status_code=503, model_id=model_id)
+        # Target selection and permit registration share one actor-loop turn.
+        return target, model_id, False, self.ledger.admit()
+
+    async def wait_ready(self, model_id: str | None = None) -> None:
+        """Internal generation pauses across weight, memory and topology
+        changes."""
+
+        async def wait() -> None:
+            while True:
+                self._readiness_changed.clear()
+                if self._closing:
+                    raise RuntimeError("Inference manager is closing")
+                if self.state is LifecycleState.DEAD:
+                    raise RuntimeError("Inference manager cannot restore engine residency")
+                if self.memory_ready and not self.ledger.fences:
+                    if model_id in (None, self.model_id) and any(url and ready for _, url, ready in self._replicas()):
+                        return
+                await self._readiness_changed.wait()
+
+        try:
+            await asyncio.wait_for(wait(), timeout=120)
+        except TimeoutError as exc:
+            raise TimeoutError("Inference model did not become ready within 120 seconds") from exc
+
+    async def complete_request(self, permit: str) -> None:
+        await self.ledger.complete(permit)
+
+    async def retain_unfinished_request(self, permit: str, model_id: str, rids: tuple[str, ...]) -> None:
+        await self.ledger.retain_unfinished(permit, model_id, rids)
+
+    async def end_error_stream(self, permit: str, model_id: str) -> None:
+        await self.ledger.end_error_stream(permit, model_id)
+
+    async def _confirm_idle(self, models: set[str]) -> None:
+        engines = []
+        for model in models:
+            replicas = self.static_backend.engines
+            if not replicas or None in replicas:
+                raise RuntimeError(f"Cannot confirm idle replicas for {model} during drain")
+            engines.extend(replicas)
+        await asyncio.gather(*(engine.flush_cache.remote() for engine in engines))
+
+    async def get_engine_hosts_ports(self) -> list[tuple[str, int]]:
+        async with self._transition:
+            return await _blocking(self.static_backend.get_engine_hosts_ports)
+
+    async def shutdown(self) -> None:
+        await self.dispose()
+
+    async def get_urls(self) -> list[str]:
+        return [
+            replica.base_url + "/generate"
+            for model in (await self.snapshot()).models
+            for replica in model.replicas
+            if replica.direct_eligible
+        ]
+
+    async def health_check(self) -> bool:
+        await self.recover_static()
+        return any(model.admission for model in (await self.snapshot()).models)
+
+    async def offload(self) -> None:
+        async with self._transition:
+            if self._closing:
+                raise RuntimeError("Inference manager is closing")
+            await self.ledger.drain("memory", timeout=120)
+            self.state = LifecycleState.DRAINING
+            try:
+                await _blocking(self.static_backend.offload)
+            except BaseException:
+                self.state = LifecycleState.DEAD
+                raise
+            finally:
+                self._readiness_changed.set()
+            self.memory_ready = False
+            self.state = LifecycleState.SLEEPING
+
+    async def onload(self) -> None:
+        async with self._transition:
+            if self._closing:
+                raise RuntimeError("Inference manager is closing")
+            await self.ledger.drain("memory", timeout=120)
+            self.state = LifecycleState.ONLOADING
+            try:
+                await _blocking(self.static_backend.onload)
+            except BaseException:
+                self.state = LifecycleState.DEAD
+                raise
+            finally:
+                self._readiness_changed.set()
+            self.memory_ready = True
+            self.state = LifecycleState.READY
+            self.ledger.fences.discard("memory")
+
+    def _shutdown_engines(self) -> None:
+        self.static_backend.shutdown()
+
+    async def dispose(self) -> None:
+        self._closing = True
+        self.ledger.fences.add("shutdown")
+        self._readiness_changed.set()
+        if self._cleanup_task is None or (self._cleanup_task.done() and not self._disposed):
+            self._cleanup_task = asyncio.create_task(self._dispose())
+        await asyncio.shield(self._cleanup_task)
+
+    async def _dispose(self) -> None:
+        async with self._transition:
+            if self.static_backend is not None and hasattr(self.static_backend, "all_engines"):
+                try:
+                    engines = [engine for engine in self.static_backend.engines if engine is not None]
+                    if engines:
+                        await _blocking(ray.get, [engine.abort_requests.remote() for engine in engines], timeout=10)
+                except Exception:
+                    logger.exception("Could not abort residual requests during shutdown")
+                await self.ledger.wait_for_active_requests(timeout=10)
+                await _blocking(self._shutdown_engines)
+                self.static_backend = None
+                self.state = LifecycleState.DEAD
+                self.memory_ready = False
+                for permit in tuple(self.ledger.unfinished_requests):
+                    await self.ledger.complete(permit)
+            await self.ledger.drain("shutdown", timeout=10)
+            self._disposed = True
+
+
+class GenRMEnginePool(EnginePool):
+    role = Role.GENRM
+
+    def _placement_ranges(self) -> Iterator[tuple[ProbedPlacementGroup, int, int, int]]:
+        backend = self.static_backend
+        yield backend.pg, backend.bundle_offset, backend.args.genrm_num_gpus, backend.args.genrm_num_gpus_per_engine
+
+    def start(self, args: Any, binding: Any, options: dict[str, Any]) -> None:
+        from relax.distributed.ray.genrm import GenRMManager
+
+        self._validate_layout(
+            args.genrm_model_path, args.genrm_num_gpus, args.genrm_num_gpus_per_engine, args.num_gpus_per_node
+        )
+        kwargs = {key: options[key] for key in ("bundle_offset", "port_window_index") if key in options}
+        self._start_backend(GenRMManager.__ray_metadata__.modified_class, args, binding, dedicated_pg=True, **kwargs)
+
+    async def get_genrm_engines_and_lock(self) -> Any:
+        async with self._transition:
+            return await _blocking(self.static_backend.get_genrm_engines_and_lock)
+
+    def _shutdown_engines(self) -> None:
+        super()._shutdown_engines()
+        lock = getattr(self.static_backend, "genrm_engine_lock", None)
+        if lock is not None:
+            ray.kill(lock)
+
+
+class TeacherEnginePool(EnginePool):
+    role = Role.TEACHER
+
+    def _placement_ranges(self) -> Iterator[tuple[ProbedPlacementGroup, int, int, int]]:
+        backend = self.static_backend
+        tp = backend.gpus_per_replica
+        for binding, owned in backend._engine_placements.values():
+            if owned:
+                yield binding, 0, tp, tp
+
+    def start(self, args: Any, binding: Any, options: dict[str, Any]) -> None:
+        from relax.distributed.ray.teacher_manager import TeacherManager
+
+        replicas = options["num_replicas"]
+        tp = options["gpus_per_replica"]
+        self._validate_layout(args.teacher_hf_checkpoint, replicas * tp, tp, args.num_gpus_per_node)
+        self._start_backend(TeacherManager.__ray_metadata__.modified_class, args, replicas, tp)
+
+
 @ray.remote(
     concurrency_groups={
         "health_monitoring": 1,
@@ -1125,7 +1464,7 @@ class RolloutManager(ReloadableMixin):
             if engine is not None
         }
 
-    async def snapshot(self, role: Role | str = Role.ROLLOUT) -> RoleSnapshot:
+    async def snapshot(self) -> RoleSnapshot:
         if self._closing:
             raise RuntimeError("Rollout pool is not running")
         ready = self.memory_ready and not self.ledger.fences
@@ -1155,7 +1494,10 @@ class RolloutManager(ReloadableMixin):
         )
 
     async def admit_request(
-        self, role: Role | str, model: str | None = None, route_key: str | None = None
+        self,
+        model: str | None = None,
+        route_key: str | None = None,
+        replica_cursor: int | None = None,
     ) -> tuple[str, str, bool, str]:
         if self._closing:
             raise RuntimeError("Rollout pool is not running")
@@ -1176,7 +1518,7 @@ class RolloutManager(ReloadableMixin):
         self.state = LifecycleState.DEAD
         self._readiness_changed.set()
 
-    async def wait_ready(self, role: Role | str, model_id: str | None = None) -> None:
+    async def wait_ready(self, model_id: str | None = None) -> None:
         """Internal generation pauses across weight, memory and topology
         changes."""
 

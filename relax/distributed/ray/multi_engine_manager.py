@@ -16,6 +16,7 @@ creates and tears down itself (e.g. a non-colocated OPD teacher). Subclasses
 express this via ``_resolve_placement``.
 """
 
+from collections.abc import Iterator
 from typing import Any, Optional
 
 import ray
@@ -113,6 +114,17 @@ class MultiEngineManager:
             for rank, engine in enumerate(self.all_engines)
             if rank % self.nodes_per_engine == 0
         ]
+
+    def replica_endpoints(self) -> Iterator[tuple[int, dict | None, bool]]:
+        """Yield each replica head, its recorded address and whether all its
+        slots are ready."""
+        width = self.nodes_per_engine
+        for head in range(0, len(self.all_engines), width):
+            end = head + width
+            ready = end <= len(self.all_engines) and all(
+                self.all_engines[i] is not None and i not in self._unready_ranks for i in range(head, end)
+            )
+            yield head, self._engine_addr_and_ports.get(head), ready
 
     # ------------------------------------------------------------------
     # Hooks -- subclasses must implement these.
@@ -249,17 +261,19 @@ class MultiEngineManager:
 
     def health_check(self) -> bool:
         """Perform a health check on every engine."""
-        health_results = []
-        for engine in self.engines:
-            if engine is not None:
+        return not self.unhealthy_ranks()
+
+    def unhealthy_ranks(self) -> list[int]:
+        dead = []
+        for rank, _, ready in self.replica_endpoints():
+            if ready:
                 try:
-                    health_results.append(ray.get(engine.health_generate.remote(), timeout=5.0))
-                except Exception as e:
-                    logger.warning(f"{self._log_prefix} engine health check failed: {e}")
-                    health_results.append(False)
-            else:
-                health_results.append(False)
-        return all(health_results)
+                    if ray.get(self.all_engines[rank].health_generate.remote(), timeout=5.0):
+                        continue
+                except Exception as exc:
+                    logger.warning(f"{self._log_prefix} engine health check failed: {exc}")
+            dead.append(rank)
+        return dead
 
     def onload(self, tags: Optional[list[str]] = None) -> None:
         """Load engine weights to GPU.
@@ -369,12 +383,16 @@ class MultiEngineManager:
                 0
             ][1]
 
-    def recover(self) -> set:
-        """Rebuild engines with missing slots. Returns all slot ranks rebuilt.
+    def replace_unhealthy_replicas(self, ranks: list[int]) -> None:
+        """Used after admission drains for clients that resolve fresh
+        addresses."""
+        self._retire_engines(ranks)
+        self._rebuild_missing_slots()
 
-        Retirement clears every slot in a logical engine, so recovery rebuilds
-        its whole TP group.
-        """
+    def recover(self) -> set:
+        return self._rebuild_missing_slots()
+
+    def _rebuild_missing_slots(self) -> set:
         pending = [i for i in self._unready_ranks if self.all_engines[i] is not None]
         if pending:
             # Retry cleanup before replacing an actor that may still own GPUs.

@@ -346,7 +346,7 @@ class Rollout(Base):
             config, pg, data_source=data_source, runtime_env=runtime_env
         )
         self._inference_gateway = (
-            InferenceGateway("rollout", manager_handle=self.rollout_manager.inference_manager)
+            InferenceGateway(manager_handle=self.rollout_manager.inference_manager)
             if isinstance(self.rollout_manager, ManagedRolloutHandle)
             else None
         )

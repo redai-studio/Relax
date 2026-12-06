@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from relax.engine.inference.routing import RoutingError
-from relax.engine.inference.types import Role, RoleSnapshot
+from relax.engine.inference.types import RoleSnapshot
 from relax.utils.logging_utils import get_logger
 
 
@@ -126,8 +126,7 @@ class StreamOutcome:
 class InferenceRequestExecutor:
     """Send requests to the targets admitted by the Manager."""
 
-    def __init__(self, role: str | Role, manager_handle: Any, client: httpx.AsyncClient) -> None:
-        self.role = Role(role)
+    def __init__(self, manager_handle: Any, client: httpx.AsyncClient) -> None:
         self.manager_handle = manager_handle
         self.client = client
         self._response_watchers: set[asyncio.Task] = set()
@@ -136,15 +135,22 @@ class InferenceRequestExecutor:
         return await getattr(self.manager_handle, method).remote(*args)
 
     async def snapshot(self) -> RoleSnapshot:
-        return await self.manager_call("snapshot", self.role)
+        return await self.manager_call("snapshot")
 
-    async def admit(self, trace_id: str, *, model: str | None = None, route_key: str | None = None) -> AdmittedRequest:
+    async def admit(
+        self,
+        trace_id: str,
+        *,
+        model: str | None = None,
+        route_key: str | None = None,
+        replica_cursor: int | None = None,
+    ) -> AdmittedRequest:
         """Resolve a target and take a permit for it.
 
         Raises :class:`RoutingError` when no target resolves or the Manager
         refuses the admission (503, e.g. the model is draining).
         """
-        call = asyncio.ensure_future(self.manager_call("admit_request", self.role, model, route_key))
+        call = asyncio.ensure_future(self.manager_call("admit_request", model, route_key, replica_cursor))
         try:
             target, model_id, via_router, permit = await asyncio.shield(call)
         except asyncio.CancelledError:
@@ -269,20 +275,22 @@ class InferenceRequestExecutor:
         await self.read(request, response)
         return response
 
-    async def generate_json(self, payload: dict[str, Any], headers: dict[str, str] | None = None) -> Any:
+    async def generate_json(
+        self, payload: dict[str, Any], headers: dict[str, str] | None = None, *, replica_cursor: int | None = None
+    ) -> Any:
         """Execute internal rollout directly, without re-entering its Serve
         deployment."""
         trace_id = str(payload.get("rid") or uuid.uuid4().hex)
         while True:
             try:
-                request = await self.admit(trace_id)
+                request = await self.admit(trace_id, replica_cursor=replica_cursor)
                 break
             except RoutingError as exc:
                 if exc.code != "unavailable":
                     raise
                 # External HTTP remains fail-fast; internal fully-async work
                 # must pause rather than fail during an ordinary weight update.
-                await self.manager_call("wait_ready", self.role, exc.model_id)
+                await self.manager_call("wait_ready", exc.model_id)
         payload = dict(payload)
         assign_backend_rids(request, payload)
         try:
