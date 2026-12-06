@@ -36,10 +36,22 @@ def receiver(backend="triton", **overrides):
     )
 
 
+def test_fp8_routing_requires_ownership_from_every_receiver():
+    layout = receiver(
+        ep_size=2,
+        quantization="fp8",
+        quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+        native_fp8_experts=[[], []],
+    )
+    with pytest.raises(ValueError, match="ownership is unavailable"):
+        sync.validate_fp8_server_layout(layout, 2, 2, 4)
+
+
 @pytest.mark.parametrize("failure", ["none", "layout", "query", "source", "peer", "fsdp", "retained"])
 def test_bf16_routing_negotiates_before_enabling_and_restores_fallback(monkeypatch, failure):
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater.args = SimpleNamespace(num_experts=4, use_megatron_fsdp=failure == "fsdp")
+    updater.quantization_config = None
     updater.actor_weight_retention_enabled = failure == "retained"
     updater._route_experts = updater._auto_expert_routing = False
     updater.rollout_engines = [Mock()]
