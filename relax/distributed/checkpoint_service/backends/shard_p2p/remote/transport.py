@@ -165,7 +165,7 @@ class PersistentPinnedTargets:
         self.registration.validate({"buffer": self.buffer})
 
     def layouts(self, parameters: dict[str, torch.Tensor]) -> dict[str, dict]:
-        self.validate(parameters)
+        """Describe the targets validated by epoch binding."""
         return {
             name: dict(
                 layout_of(value),
