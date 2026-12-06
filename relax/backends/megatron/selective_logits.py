@@ -12,7 +12,7 @@ CP_MULTIMODAL_LAYOUT_V1 = "postprocessed-document-zigzag-v1"
 
 
 def supports_multimodal_zigzag_selection(batch: dict, args: Namespace, cp_size: int, *, masks_aligned: bool) -> bool:
-    """Validate a provider-declared layout using producer-owned CPU metadata."""
+    """Validate provider-declared CP layout against host metadata."""
     if getattr(args, "sft_selective_cp_mm_layout", None) != CP_MULTIMODAL_LAYOUT_V1:
         return False
     if getattr(args, "enable_mtp_training", False) or batch.get("unconcat_pre_shifted_labels") is not None:
