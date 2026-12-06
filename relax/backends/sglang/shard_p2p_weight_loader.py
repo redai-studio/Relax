@@ -484,7 +484,7 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
         torch.cuda.synchronize()
         if epoch["registration"] is not None:
             epoch["registration"].release()
-        model._relax_native_weight_lease.complete(epoch["token"])
+        model._relax_native_weight_guard.lease.complete(epoch["token"])
         epoch["ready"] = True
         return
     state.pop("audit_native", None)
@@ -561,9 +561,8 @@ def _control_tp(
             state = getattr(model, "_relax_expert_ipc", None)
             if state is not None:
                 state["failed"] = True
-            lease = getattr(model, "_relax_native_weight_lease", None)
-            if lease is not None:
-                lease.fail()
+            if guard is not None:
+                guard.lease.fail()
             raise
 
     error, header, command, delivery = None, None, None, None
