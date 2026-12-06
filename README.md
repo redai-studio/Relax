@@ -54,10 +54,16 @@ ______________________________________________________________________
 
 ## 📢 News
 
-| 📣 Updates                                                                                                                                                                                                                        |
-| :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **\[12/04/2026\]** `main` only: [Qwen4-35B-A3B multimodal SFT][qwen4-main] uses Megatron Bridge and two 8-GPU nodes. This recipe is not in v0.2.0.                                                                                |
-| **\[11/30/2026\]** [Relax v0.2.0 released][relax-v020]: Scale rollout engines during Hybrid training, keep the last successful Megatron checkpoint if a save fails, and try 512K and 1M-token SFT recipes for Qwen3.8-Flash-Next. |
+| 📣 Updates                                                                                                                                                                                                    |
+| :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **\[12/04/2026\]** `main` only: [Qwen4-35B-A3B multimodal SFT][qwen4-main] uses Megatron Bridge and two 8-GPU nodes. This recipe is not in v0.2.0.                                                            |
+| **\[11/30/2026\]** [Relax v0.2.0 released][relax-v020]: Adds elastic Hybrid rollout, preserves the last good Megatron checkpoint if a save fails, and includes Qwen3.8-Flash-Next 512K/1M SFT recipes.        |
+| **\[08/20/2026\]** 🧠 Added **M2PO**, **RLOO**, and two **REINFORCE++** variants, with runnable RLOO and REINFORCE++ recipes plus an [Algorithm Reference](docs/en/examples/algorithms.md) covering all four. |
+| **\[08/19/2026\]** 🤖 Added multi-agent training with multi-context trajectory export and a [Search-R1 reference recipe](examples/search_r1/).                                                                |
+| **\[08/18/2026\]** 🪶 LoRA RL now supports MoE models in both adapter and merge workflows. See the [LoRA Training Guide](docs/en/guide/low-rank-adaptation-training.md).                                      |
+| **\[05/26/2026\]** 🔁 New **Hybrid** execution mode — streaming data + in-process ref/actor_fwd, with `--balance-data` support. See the [Hybrid Training Guide](docs/en/guide/hybrid-training.md).            |
+| **\[05/11/2026\]** 🚀 Support for Qwen3.6 series models (text + VLM)!                                                                                                                                         |
+| **\[04/15/2026\]** 🎉 Relax is now open-source!                                                                                                                                                               |
 
 ______________________________________________________________________
 
