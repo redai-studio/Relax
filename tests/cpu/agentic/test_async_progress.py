@@ -299,6 +299,7 @@ class _Harness:
             save=None,
             save_interval=None,
             agentic_prelaunch=False,
+            agentic_runtime_groups=None,
         )
         self.sink = _Sink(self)
         self.manager = SimpleNamespace(training_weight_updating=False)
