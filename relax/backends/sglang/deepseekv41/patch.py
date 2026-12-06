@@ -91,7 +91,7 @@ def apply_dp_prefill_padding_patch() -> None:
             forward_batch.forward_mode.is_extend_without_speculative()
             and backend.get_parallel().attn_dp_size > 1
             and not backend.dsa_use_prefill_cp(forward_batch)
-            and not self.low_ratio_prefill_graph
+            and not self._low_ratio_in_prefill_graph()
         ):
             # DP attention pads tensors to attention-TP alignment, but the eager
             # request/compressor/indexer metadata describes only real tokens.

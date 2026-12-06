@@ -27,6 +27,7 @@ from relax.models.deepseekv41.configuration import (  # noqa: E402
 )
 from relax.models.deepseekv41.execution_config import validate_execution_config  # noqa: E402
 from relax.models.deepseekv41.provider import DeepSeekV41ModelProvider  # noqa: E402
+from relax.utils.misc import resolve_is_vl_model  # noqa: E402
 
 
 @pytest.fixture
@@ -145,7 +146,13 @@ def test_training_registration_restores_rollout_override_without_rebinding_confi
     assert config.vision_config == checkpoint_config["vision_config"]
 
 
-def test_autobridge_selects_v41_provider_without_hf_model_instantiation(checkpoint_config: dict[str, Any]) -> None:
+@pytest.mark.parametrize("with_vision", [False, True])
+def test_autobridge_selects_v41_provider_without_hf_model_instantiation(
+    checkpoint_config: dict[str, Any], tmp_path: Path, with_vision: bool
+) -> None:
+    if not with_vision:
+        del checkpoint_config["vision_config"]
+    (tmp_path / "processor_config.json").write_text("{}")
     config = DeepSeekV41Config(**deepcopy(checkpoint_config))
     original = deepcopy(config.to_dict())
     auto_bridge = AutoBridge.from_hf_config(config)
@@ -156,8 +163,9 @@ def test_autobridge_selects_v41_provider_without_hf_model_instantiation(checkpoi
     assert provider.num_layers == 4
     assert provider.v41_kv_source_layer_ids == (1, 2)
     assert provider.v41_hf_config == config.to_dict() == original
-    assert provider.relax_multimodal_input_packer_path is not None
-    assert provider.relax_first_stage_only_mm_fields == ("pixel_values",)
+    assert resolve_is_vl_model(provider, str(tmp_path)) is with_vision
+    assert (provider.relax_multimodal_input_packer_path is not None) is with_vision
+    assert provider.relax_first_stage_only_mm_fields == (("pixel_values",) if with_vision else ())
 
 
 @pytest.mark.parametrize(

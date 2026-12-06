@@ -15,7 +15,7 @@ from torch import nn
 
 from .ops.compressor import DeepSeekV41Compressor
 from .ops.indexer import DeepSeekV41Indexer
-from .runtime import V41Runtime
+from .runtime import V41Runtime, v41_kv_source_layer
 
 
 class DeepSeekV41Attention(MegatronModule):
@@ -62,15 +62,7 @@ class DeepSeekV41Attention(MegatronModule):
 
         self.is_kv_source = layer_id in config.v41_kv_source_layer_ids
         self.is_index_source = layer_id in config.v41_index_source_layer_ids
-        self.kv_source_layer = None
-        if self.compress_ratio:
-            sources = [
-                layer
-                for layer in config.v41_kv_source_layer_ids
-                if layer <= layer_id and config.csa_compress_ratios[layer] == self.compress_ratio
-            ]
-            assert sources, f"layer {layer_id} has no kv_source layer"
-            self.kv_source_layer = max(sources)
+        self.kv_source_layer = v41_kv_source_layer(config, layer_id)
 
         config_no_sp = copy.copy(config)
         config_no_sp.sequence_parallel = False

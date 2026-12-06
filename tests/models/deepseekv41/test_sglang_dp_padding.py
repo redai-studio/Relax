@@ -62,8 +62,8 @@ def test_sglang_v41_idle_engram_preserves_padding_and_history(num_tokens):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-@pytest.mark.parametrize("lengths,padded", [([2, 3], 8), ([8], 8)])
-def test_sglang_v41_dp_prefill_sources_ignore_padding(monkeypatch, lengths, padded):
+@pytest.mark.parametrize("lengths,padded,graph_capable", [([2, 3], 8, False), ([2, 3], 8, True), ([8], 8, False)])
+def test_sglang_v41_dp_prefill_sources_ignore_padding(monkeypatch, lengths, padded, graph_capable):
     device = "cuda"
     from sglang.srt.layers.attention import deepseek_v4_backend as backend
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -88,15 +88,13 @@ def test_sglang_v41_dp_prefill_sources_ignore_padding(monkeypatch, lengths, padd
     def index(layer, x, q_lora, req, pos, forward_batch):
         calls.append(("index", x.shape[0], q_lora.shape[0], req))
 
-    instance = SimpleNamespace(
-        low_ratio_prefill_graph=False,
-        forward_metadata=SimpleNamespace(),
-        _low_ratio_in_prefill_graph=lambda: False,
-        _low_ratio_compress=compress,
-        _low_ratio_index_topk=index,
-    )
-    backend.DeepseekV4AttnBackend.forward_low_ratio_sources(
-        instance,
+    # Exercise SGLang's actual graph-context check in eager mode on both hardware paths.
+    monkeypatch.setattr(backend.DeepseekV4AttnBackend, "low_ratio_prefill_graph", graph_capable)
+    instance = object.__new__(backend.DeepseekV4AttnBackend)
+    instance.forward_metadata = SimpleNamespace()
+    instance._low_ratio_compress = compress
+    instance._low_ratio_index_topk = index
+    instance.forward_low_ratio_sources(
         layer=SimpleNamespace(compressor=object(), indexer=object()),
         x=torch.zeros(padded, 4, device=device),
         q_lora=torch.zeros(padded, 2, device=device),
