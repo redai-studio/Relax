@@ -126,6 +126,84 @@ def _seed(transfer, delivery, *, audit_native=True):
     return confirm
 
 
+@pytest.mark.parametrize("corrupt", [False, True], ids=["native-bytes", "corrupt-byte"])
+def test_remote_uint8_seed_audits_received_bytes(monkeypatch, corrupt):
+    from relax.backends.sglang import shard_p2p_weight_loader as loader
+    from relax.backends.sglang.weight_sync_guard import _WorkerWeightGuard
+
+    raw = bytes((0, 127, 128, 255))
+    native = torch.tensor(list(raw), dtype=torch.uint8).view(2, 2)
+    model = torch.nn.Module()
+    model.packed = torch.nn.Parameter(native.clone(), requires_grad=False)
+    model._relax_nixl_agent = SimpleNamespace(
+        get_reg_descs=tuple, register_memory=lambda _: None, get_agent_metadata=lambda: b"receiver"
+    )
+    worker = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+    _WorkerWeightGuard(SimpleNamespace(tp_worker=worker, draft_worker=None)).refresh()
+    geometry = dict(
+        tp_size=1,
+        source_world_size=1,
+        expert_enabled=False,
+        ordinary_targets={"packed": dict(shape=[2, 2], dtype="torch.uint8")},
+    )
+    writes = [
+        dict(
+            target="0",
+            id="w",
+            param="packed",
+            source="s",
+            source_rank=0,
+            rows=2,
+            row_bytes=2,
+            dst_offset=0,
+            dst_stride=2,
+            src_offset=0,
+            src_stride=2,
+        ),
+    ]
+    command = dict(
+        op="seed",
+        session="s",
+        version=1,
+        engine=0,
+        tp_rank=0,
+        nonce="seed",
+        audit_native=True,
+        persistent_targets=True,
+        geometry=geometry,
+        writes=writes,
+        sources=[dict(rank=0, endpoint=_endpoint(0, remote=True))],
+        plan_hash=fingerprint(dict(geometry=geometry, writes=writes)),
+    )
+    monkeypatch.setattr(loader, "worker_identity", lambda *_: _endpoint(1))
+    monkeypatch.setattr(torch.nn.Parameter, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    model._relax_expert_delivery = loader._prepare_delivery(model, command)
+    command["delivery_hash"] = model._relax_expert_delivery["plan_hash"]
+    apply_command(model, command, 0)
+
+    assert model.packed.flatten().tolist() == [value ^ 0xFF for value in raw]
+
+    bound = loader._bind_epoch(model, command, 0)
+    model.packed.copy_(native)
+    if corrupt:
+        model.packed[0, 0] = 1
+    receipt = dict(
+        source_rank=0,
+        version=1,
+        generation=bound["generation"],
+        plan_hash=fingerprint(dict(writes=writes)),
+        writes=["w"],
+    )
+    update = dict(command, op="apply", nonce="update", bindings=[], source_receipts=[receipt])
+    if corrupt:
+        with pytest.raises(RuntimeError, match="differs from the native-loader reference"):
+            apply_command(model, update, 0)
+    else:
+        apply_command(model, update, 0)
+
+
 def test_compact_seed_publishes_version_after_apply(transfer, delivery):
     model, parameters, _, _, update = transfer
     for parameter in parameters.values():
