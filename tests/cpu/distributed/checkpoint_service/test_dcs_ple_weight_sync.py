@@ -34,6 +34,9 @@ def _backend(converter, gather, send_hf, send_raw, *, source=True, skip_base=Fal
     backend._is_pp_src_rank = source
     backend._use_bridge = True
     backend._bridge_converter = converter
+    backend.weight_version = 0
+    backend.weight_sync_attempts = 0
+    backend._skip_empty_actor_fwd_ref_sync = False
     backend._megatron = SimpleNamespace(
         all_gather_param=gather,
         mpu=SimpleNamespace(
@@ -461,10 +464,13 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     if expect_raw or expect_hf:
                         assert converter_calls == ["init", "configs"]
                         assert cache_releases == [True]
-                        assert backend.weight_version == step + 1
                     else:
                         assert converter_calls == cache_releases == []
-                        assert backend.weight_version == 0
+                    # Only a sync that reaches the rollout engines publishes a new
+                    # ordinal. An actor_fwd-only refresh moves tensors to the
+                    # reference model but leaves generation on the previous
+                    # version, so its label must not advance.
+                    assert backend.weight_version == (0 if actor_fwd_only else step + 1)
                     dist.barrier(group=dist.group.WORLD)
     finally:
         dist.destroy_process_group()

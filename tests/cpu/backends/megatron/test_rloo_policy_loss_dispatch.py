@@ -300,6 +300,526 @@ def test_rloo_unequal_lengths_use_global_token_scalar_and_gradient_oracle(monkey
     assert torch.allclose(log_probs.grad, expected_gradient)
 
 
+def test_capture_records_opsm_whole_sequence_zeroing_as_final_loss_masks(monkeypatch, tmp_path):
+    """OPSM multiplies the whole rejected sequence's mask by zero; the captured
+    final_loss_masks payload must show that, while the input masks stay
+    intact."""
+    from relax.utils.replay.capture import (
+        CaptureConfig,
+        begin_step,
+        current_step,
+        disable,
+        enable,
+        end_step,
+    )
+    from relax.utils.replay.schema import ActorStepId, Identity, RecomputeConfig
+
+    response_lengths = [2, 4]
+    masks = [torch.tensor([1.0, 1.0]), torch.tensor([1.0, 1.0, 1.0, 1.0])]
+    log_probs = torch.tensor([-0.5, -0.5, -0.5, -0.5, -0.5, -0.5], dtype=torch.float64, requires_grad=True)
+    # Sample 1: positive advantage, untouched. Sample 2: negative advantage with
+    # a large positive old-vs-current drift (mean seq_kl = 3 > opsm_delta), so
+    # compute_opsm_mask rejects the whole sequence.
+    advantages = torch.tensor([1.0, 1.0, -1.0, -1.0, -1.0, -1.0], dtype=torch.float64)
+    old_log_probs = torch.tensor([-1.5, -1.5, 2.5, 2.5, 2.5, 2.5], dtype=torch.float64)
+
+    monkeypatch.setattr(
+        loss_module.mpu, "get_dynamic_data_context_parallel_groups", lambda group_size: None, raising=False
+    )
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(
+        loss_module,
+        "all_gather_with_cp",
+        lambda tensor, *args, **kwargs: tensor,
+    )
+    monkeypatch.setattr(
+        loss_module,
+        "get_log_probs_and_entropy",
+        lambda *_args, **_kwargs: (
+            None,
+            {"log_probs": list(log_probs.split(response_lengths)), "entropy": [torch.zeros_like(log_probs)]},
+        ),
+    )
+    monkeypatch.setattr(loss_module, "resolve_opd_gather_topk_token_ids", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(loss_module, "compute_policy_opd_loss", lambda **_kwargs: (None, {}))
+
+    args = SimpleNamespace(
+        advantage_estimator="grpo",
+        task_type="causal_lm",
+        true_on_policy_mode=False,
+        use_rollout_logprobs=False,
+        use_opsm=True,
+        opsm_delta=1e-4,
+        get_mismatch_metrics=False,
+        use_tis=False,
+        custom_tis_function_path=None,
+        custom_pg_loss_reducer_function_path=None,
+        calculate_per_token_loss=True,
+        qkv_format="thd",
+        entropy_coef=0.0,
+        use_kl_loss=False,
+        eps_clip=0.2,
+        eps_clip_high=0.28,
+    )
+    batch = {
+        "advantages": list(advantages.split(response_lengths)),
+        "log_probs": list(old_log_probs.split(response_lengths)),
+        "response_lengths": response_lengths,
+        "total_lengths": [3, 5],
+        "unconcat_tokens": [torch.arange(3), torch.arange(5)],
+        "loss_masks": masks,
+        "dynamic_cp_size": 1,
+        "dynamic_cp_rank": 0,
+    }
+
+    identity = Identity(
+        actor_step_id=ActorStepId(rollout_id=120, step_id=0), rank={"dp": 0, "tp": 0, "pp": 0, "cp": 1}
+    )
+    config = RecomputeConfig(advantage_estimator="grpo")
+    enable(CaptureConfig(enabled=True, output_dir=str(tmp_path)))
+    begin_step((120, 0), identity=identity, config=config, bundle_id="b-opsm")
+    try:
+        loss, _metrics = loss_module.policy_loss_function(
+            args, batch, torch.empty(1, 1, 1), lambda values: values.sum()
+        )
+        loss.backward()
+    finally:
+        step = current_step()
+        end_step()
+        disable()
+
+    assert step is not None
+    assert "final_loss_masks" in step.tensors
+    # Input masks unchanged (all ones); OPSM zeroed the rejected sample's whole
+    # response and kept the accepted sample's tokens.
+    torch.testing.assert_close(
+        step.tensors["final_loss_masks"], torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 0.0]), rtol=0, atol=0
+    )
+    torch.testing.assert_close(step.loss_masks_tensor, torch.ones(6), rtol=0, atol=0)
+    # The rejected sequence contributes no gradient even though its input mask
+    # is all ones.
+    torch.testing.assert_close(log_probs.grad[2:], torch.zeros(4, dtype=torch.float64), rtol=0, atol=0)
+    torch.testing.assert_close(step.tensors["advantages"], advantages, rtol=0, atol=0)
+
+
+def test_custom_tis_mask_rewrite_keeps_the_final_mask_unknown(monkeypatch, tmp_path):
+    """A custom tis function owns its own mask contract, so no final evidence.
+
+    A rejection-sampling tis_func rewrote the masks the reducer consumes — but
+    the audit's final mask may only be derived for combinations whose
+    membership semantics this module proves: the vanilla tis path keeps every
+    token, while a custom tis function may drop them (ICEPOP zeroes out-of-band
+    weights yet returns the input mask). A custom tis path therefore derives
+    nothing: the bundle writes no final_loss_masks payload and the ordinary
+    loss math still applies the rewritten masks.
+    """
+
+    from relax.utils.replay.capture import (
+        CaptureConfig,
+        begin_step,
+        disable,
+        enable,
+        end_step,
+    )
+    from relax.utils.replay.schema import ActorStepId, Identity, RecomputeConfig
+
+    response_lengths = [2, 4]
+    masks = [torch.tensor([1.0, 1.0]), torch.tensor([1.0, 1.0, 1.0, 1.0])]
+    log_probs = torch.tensor([-0.5, -0.5, -0.5, -0.5, -0.5, -0.5], dtype=torch.float64, requires_grad=True)
+    advantages = torch.tensor([1.0, 1.0, -1.0, -1.0, -1.0, -1.0], dtype=torch.float64)
+
+    def rejection_sampling_tis(args, *, pg_loss, loss_masks, response_lengths, **_kwargs):
+        """Zero the second sample's tokens the way a RS tis_func would."""
+        rewritten = [mask.clone() if index == 0 else torch.zeros_like(mask) for index, mask in enumerate(loss_masks)]
+        return pg_loss, rewritten, {}
+
+    monkeypatch.setattr(loss_module, "resolve_opd_gather_topk_token_ids", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(loss_module, "compute_policy_opd_loss", lambda **_kwargs: (None, {}))
+    monkeypatch.setattr(loss_module, "load_function", lambda _path: rejection_sampling_tis)
+    monkeypatch.setattr(
+        loss_module,
+        "get_log_probs_and_entropy",
+        lambda *_args, **_kwargs: (
+            None,
+            {"log_probs": list(log_probs.split(response_lengths)), "entropy": [torch.zeros_like(log_probs)]},
+        ),
+    )
+    monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_group", lambda: None, raising=False)
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 1, raising=False)
+
+    args = SimpleNamespace(
+        advantage_estimator="grpo",
+        task_type="causal_lm",
+        true_on_policy_mode=False,
+        use_rollout_logprobs=False,
+        use_opsm=False,
+        get_mismatch_metrics=False,
+        use_tis=True,
+        tis_clip=2.0,
+        tis_clip_low=0.5,
+        custom_tis_function_path="tests.fixtures.rejection_tis",
+        custom_pg_loss_reducer_function_path=None,
+        calculate_per_token_loss=True,
+        qkv_format="thd",
+        entropy_coef=0.0,
+        use_kl_loss=False,
+        eps_clip=0.2,
+        eps_clip_high=0.28,
+        rollout_temperature=1.0,
+        log_probs_chunk_size=-1,
+        opd_log_prob_top_k=0,
+        opd_token_selection="student_sampled",
+        allgather_cp=False,
+    )
+    batch = {
+        "advantages": advantages,
+        "log_probs": list(log_probs.detach().split(response_lengths)),
+        "rollout_log_probs": list(log_probs.detach().split(response_lengths)),
+        "response_lengths": response_lengths,
+        "total_lengths": [3, 5],
+        "unconcat_tokens": [torch.arange(3), torch.arange(5)],
+        "loss_masks": masks,
+        "dynamic_cp_size": 1,
+        "dynamic_cp_rank": 0,
+    }
+
+    identity = Identity(
+        actor_step_id=ActorStepId(rollout_id=120, step_id=0), rank={"dp": 0, "tp": 0, "pp": 0, "cp": 1}
+    )
+    config = RecomputeConfig(advantage_estimator="grpo")
+    enable(CaptureConfig(enabled=True, output_dir=str(tmp_path)))
+    begin_step((120, 0), identity=identity, config=config, bundle_id="b-tis")
+    try:
+        loss, _metrics = loss_module.policy_loss_function(
+            args, batch, torch.empty(1, 1, 1), lambda values: values.sum()
+        )
+        loss.backward()
+    finally:
+        end_step()
+        disable()
+
+    # Verified against the written bundle, not the in-memory accumulator: no
+    # final_loss_masks payload may exist in either the tensors or the manifest.
+    from relax.utils.replay.bundle import BundleReader
+
+    loaded = BundleReader(tmp_path / "b-tis").load()
+    assert "final_loss_masks" not in loaded.tensors
+    assert "final_loss_masks" not in loaded.manifest.payloads
+    # The input masks travel in the index samples (all ones here), and the
+    # custom tis rewrite still drives the training objective: the rejected
+    # sample's gradient is zero.
+    assert all(value == 1 for sample in loaded.index.samples for value in sample.loss_mask)
+    torch.testing.assert_close(log_probs.grad[2:], torch.zeros(4, dtype=torch.float64), rtol=0, atol=0)
+
+
+def test_final_loss_masks_reach_the_consumption_record(monkeypatch):
+    """The staleness audit's consumption record receives the final mask.
+
+    ``policy_loss_function`` must hand the same mask it captured for replay to
+    ``train_hooks.record_final_loss_masks`` — that call is the only link
+    between the loss side and the train stream the audit reads — and it must
+    stay silent where the final pg-loss mask is not provable.
+    """
+
+    response_lengths = [2, 4]
+    masks = [torch.tensor([1.0, 1.0]), torch.tensor([1.0, 1.0, 1.0, 1.0])]
+    log_probs = torch.tensor([-0.5, -0.5, -0.5, -0.5, -0.5, -0.5], dtype=torch.float64, requires_grad=True)
+    advantages = torch.tensor([1.0, 1.0, -1.0, -1.0, -1.0, -1.0], dtype=torch.float64)
+    old_log_probs = torch.tensor([-1.5, -1.5, 2.5, 2.5, 2.5, 2.5], dtype=torch.float64)
+
+    monkeypatch.setattr(
+        loss_module.mpu, "get_dynamic_data_context_parallel_groups", lambda group_size: None, raising=False
+    )
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(loss_module, "all_gather_with_cp", lambda tensor, *args, **kwargs: tensor)
+    monkeypatch.setattr(
+        loss_module,
+        "get_log_probs_and_entropy",
+        lambda *_args, **_kwargs: (
+            None,
+            {"log_probs": list(log_probs.split(response_lengths)), "entropy": [torch.zeros_like(log_probs)]},
+        ),
+    )
+    monkeypatch.setattr(loss_module, "resolve_opd_gather_topk_token_ids", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(loss_module, "compute_policy_opd_loss", lambda **_kwargs: (None, {}))
+
+    def _args(**overrides):
+        base = SimpleNamespace(
+            advantage_estimator="grpo",
+            task_type="causal_lm",
+            true_on_policy_mode=False,
+            use_rollout_logprobs=False,
+            use_opsm=True,
+            opsm_delta=1e-4,
+            get_mismatch_metrics=False,
+            use_tis=False,
+            custom_tis_function_path=None,
+            custom_pg_loss_reducer_function_path=None,
+            calculate_per_token_loss=True,
+            qkv_format="thd",
+            entropy_coef=0.0,
+            use_kl_loss=False,
+            eps_clip=0.2,
+            eps_clip_high=0.28,
+        )
+        for key, value in overrides.items():
+            setattr(base, key, value)
+        return base
+
+    batch = {
+        "advantages": list(advantages.split(response_lengths)),
+        "log_probs": list(old_log_probs.split(response_lengths)),
+        "response_lengths": response_lengths,
+        "total_lengths": [3, 5],
+        "unconcat_tokens": [torch.arange(3), torch.arange(5)],
+        "loss_masks": masks,
+        "dynamic_cp_size": 1,
+        "dynamic_cp_rank": 0,
+    }
+
+    recorded = []
+
+    def _spy(final_loss_masks, response_lengths_arg, micro_batch_index=None):
+        recorded.append(([mask.clone() for mask in final_loss_masks], list(response_lengths_arg), micro_batch_index))
+
+    # The record hook only fires when a consumer exists: an active agentic-obs
+    # update declares itself here so the test exercises the dispatch, not the
+    # gate (the gate-off case is the CP/dummy/off tests below and the
+    # train_hooks suite).
+    monkeypatch.setattr(
+        "relax.utils.agentic_obs.train_hooks.final_mask_observation_active", lambda: True, raising=False
+    )
+    monkeypatch.setattr("relax.utils.agentic_obs.train_hooks.record_final_loss_masks", _spy, raising=False)
+    loss, _metrics = loss_module.policy_loss_function(
+        args=_args(), batch=batch, logits=torch.empty(1, 1, 1), sum_of_sample_mean=lambda values: values.sum()
+    )
+    # The OPSM-zeroed second sample reaches the consumption record's hook with
+    # the same mask the replay payload carries.
+    assert len(recorded) == 1
+    final_masks, lengths, mb_index = recorded[0]
+    torch.testing.assert_close(torch.cat(final_masks), torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 0.0]), rtol=0, atol=0)
+    assert lengths == response_lengths
+    assert mb_index is None  # the fixture batch carries no micro_batch_index
+
+    # A dummy micro-batch holds no input snapshot to pair with: the hook must
+    # not fire for it.
+    recorded.clear()
+    loss, _metrics = loss_module.policy_loss_function(
+        args=_args(),
+        batch={**batch, "__is_dummy__": True},
+        logits=torch.empty(1, 1, 1),
+        sum_of_sample_mean=lambda values: values.sum(),
+    )
+    assert recorded == []
+
+    # GSPO derives one sequence ratio from the pre-gate masks, so an OPSM gate
+    # that drops a token couples the excluded log-prob into the retained
+    # gradient (with a per-token OPD advantage the rejected token still shapes
+    # the update through the shared ratio): the membership set cannot be
+    # encoded as a response mask, so the hook must stay silent even though
+    # every other gate condition passes.
+    recorded.clear()
+    loss, _metrics = loss_module.policy_loss_function(
+        args=_args(advantage_estimator="gspo"),
+        batch=batch,
+        logits=torch.empty(1, 1, 1),
+        sum_of_sample_mean=lambda values: values.sum(),
+    )
+    assert recorded == []
+
+    # A top-level custom loss may nest a built-in policy loss behind its own
+    # token-filtering reducer with both custom-path fields empty, so its
+    # membership contract is unknown too.
+    recorded.clear()
+    loss, _metrics = loss_module.policy_loss_function(
+        args=_args(loss_type="custom_loss"),
+        batch=batch,
+        logits=torch.empty(1, 1, 1),
+        sum_of_sample_mean=lambda values: values.sum(),
+    )
+    assert recorded == []
+
+
+def _cp2_batch(advantages, old_local):
+    """A CP=2 micro-batch: full-response lengths and masks, CP-local advantages
+    and log-probs for a 4-token response split across two ranks."""
+
+    return {
+        "advantages": [advantages],
+        "log_probs": [old_local],
+        "response_lengths": [4],
+        "total_lengths": [6],
+        "unconcat_tokens": [torch.arange(6)],
+        "loss_masks": [torch.tensor([1.0, 1.0, 1.0, 1.0])],
+        "dynamic_cp_size": 2,
+        "dynamic_cp_rank": 0,
+    }
+
+
+def _opsm_args():
+    return SimpleNamespace(
+        advantage_estimator="grpo",
+        task_type="causal_lm",
+        true_on_policy_mode=False,
+        use_rollout_logprobs=False,
+        use_opsm=True,
+        opsm_delta=1e-4,
+        get_mismatch_metrics=False,
+        use_tis=False,
+        custom_tis_function_path=None,
+        custom_pg_loss_reducer_function_path=None,
+        calculate_per_token_loss=True,
+        qkv_format="thd",
+        entropy_coef=0.0,
+        use_kl_loss=False,
+        eps_clip=0.2,
+        eps_clip_high=0.28,
+    )
+
+
+def _cp2_fixtures(monkeypatch):
+    """Wire the OPSM path for CP=2 with distinct gather results.
+
+    The rank holds two local tokens of a 4-token response. The gathered
+    sequence KL is 0.1 (old 0.1 above new per token), above ``opsm_delta`` and
+    with a negative advantage, so OPSM masks the whole local shard; the local
+    ratio ``exp(-0.1)`` stays inside the PPO clip band, where the gradient
+    would be nonzero without OPSM — the zero-gradient assertion below is
+    therefore attributable to the OPSM rejection, not to clipping. The two
+    gathers must differ, or ``compute_opsm_mask`` would see ``seq_kl = 0`` and
+    keep an all-one mask. The coordinate contract under test: local length 2,
+    full length 4, and the local mask must never be split by full lengths.
+    """
+
+    local_log_probs = torch.tensor([-0.5, -0.5], dtype=torch.float64, requires_grad=True)
+    advantages = torch.tensor([-1.0, -1.0], dtype=torch.float64)
+    old_local = torch.tensor([-0.4, -0.4], dtype=torch.float64)
+    full_new = torch.tensor([-0.5, -0.5, -0.5, -0.5], dtype=torch.float64)
+    full_old = torch.tensor([-0.4, -0.4, -0.4, -0.4], dtype=torch.float64)
+
+    monkeypatch.setattr(
+        loss_module.mpu, "get_dynamic_data_context_parallel_groups", lambda group_size: None, raising=False
+    )
+    monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
+
+    def _gather(tensor, *args, **kwargs):
+        # New log-probs gather to full_new; old log-probs gather to full_old so
+        # the gathered sequence KL is the real 0.1, not 0.
+        return full_old if tensor is old_local else full_new
+
+    monkeypatch.setattr(loss_module, "all_gather_with_cp", _gather)
+    monkeypatch.setattr(
+        loss_module,
+        "get_log_probs_and_entropy",
+        lambda *_args, **_kwargs: (
+            None,
+            {"log_probs": [local_log_probs], "entropy": [torch.zeros_like(local_log_probs)]},
+        ),
+    )
+    monkeypatch.setattr(loss_module, "resolve_opd_gather_topk_token_ids", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(loss_module, "compute_policy_opd_loss", lambda **_kwargs: (None, {}))
+    return local_log_probs, advantages, old_local
+
+
+def test_cp2_without_capture_survives_opsm_loss_and_backward(monkeypatch):
+    """OPSM + CP=2 with every capture off must train as before.
+
+    The audit-mask derivation sits behind its consumer gate, so a plain OPSM+CP
+    step — replay capture off, agentic-obs update off — neither derives the
+    unprovable mask nor touches the record hook: the loss and backward run
+    exactly as the pre-audit baseline did. The fixture puts the local ratio
+    inside the PPO clip band, so the zero gradient here is the OPSM rejection
+    at work (without OPSM the same inputs backprop nonzero), not clipping.
+    """
+
+    from relax.utils.agentic_obs import train_hooks
+
+    local_log_probs, advantages, old_local = _cp2_fixtures(monkeypatch)
+    recorded = []
+    monkeypatch.setattr(
+        train_hooks, "record_final_loss_masks", lambda *call_args, **_kw: recorded.append(call_args), raising=False
+    )
+    loss, _metrics = loss_module.policy_loss_function(
+        _opsm_args(), _cp2_batch(advantages, old_local), torch.empty(1, 1, 1), lambda values: values.sum()
+    )
+    loss.backward()
+    # No final-mask consumer, no derivation, no record: the local pg-loss math
+    # (which multiplies the CP-local opsm_mask) is untouched.
+    assert recorded == []
+    torch.testing.assert_close(local_log_probs.grad, torch.zeros(2, dtype=torch.float64), rtol=0, atol=0)
+
+
+def test_cp2_with_active_observation_records_no_final_mask(monkeypatch):
+    """CP=2 cannot prove the final mask in response coordinates.
+
+    Even with an agentic-obs update waiting for the mask, a zig-zag shard holds
+    only this rank's half of each response: deriving a mask here would mean
+    pairing CP-local OPSM slices against full-response lengths, which is
+    exactly the crash. The hook stays silent and the train record reports the
+    tokens as unknown.
+    """
+
+    from relax.utils.agentic_obs import train_hooks
+
+    _local_log_probs, advantages, old_local = _cp2_fixtures(monkeypatch)
+    recorded = []
+    monkeypatch.setattr(
+        train_hooks, "record_final_loss_masks", lambda *call_args, **_kw: recorded.append(call_args), raising=False
+    )
+    monkeypatch.setattr(train_hooks, "final_mask_observation_active", lambda: True, raising=False)
+    loss, _metrics = loss_module.policy_loss_function(
+        _opsm_args(), _cp2_batch(advantages, old_local), torch.empty(1, 1, 1), lambda values: values.sum()
+    )
+    loss.backward()
+    assert recorded == []
+
+
+def test_cp2_with_capture_writes_no_final_loss_mask_payload(monkeypatch, tmp_path):
+    """The replay payload carries no final_loss_masks under CP > 1.
+
+    A CP-local final mask cannot be reordered into response coordinates offline
+    either, so the bundle omits the tensor entirely instead of writing a shard
+    the reader would misread as full-response. Verified against the on-disk
+    bundle: no final_loss_masks payload, the input masks retained, and pg_loss
+    still in the expected stage output.
+    """
+
+    from relax.utils.replay.bundle import BundleReader
+    from relax.utils.replay.capture import (
+        CaptureConfig,
+        begin_step,
+        disable,
+        enable,
+        end_step,
+    )
+    from relax.utils.replay.schema import ActorStepId, Identity, RecomputeConfig, StageId
+
+    local_log_probs, advantages, old_local = _cp2_fixtures(monkeypatch)
+    identity = Identity(
+        actor_step_id=ActorStepId(rollout_id=130, step_id=0), rank={"dp": 0, "tp": 0, "pp": 0, "cp": 2}
+    )
+    config = RecomputeConfig(advantage_estimator="grpo")
+    enable(CaptureConfig(enabled=True, output_dir=str(tmp_path)))
+    begin_step((130, 0), identity=identity, config=config, bundle_id="b-cp2")
+    try:
+        loss, _metrics = loss_module.policy_loss_function(
+            _opsm_args(), _cp2_batch(advantages, old_local), torch.empty(1, 1, 1), lambda values: values.sum()
+        )
+        loss.backward()
+    finally:
+        end_step()
+        disable()
+
+    loaded = BundleReader(tmp_path / "b-cp2").load()
+    assert "final_loss_masks" not in loaded.tensors
+    assert "final_loss_masks" not in loaded.manifest.payloads
+    # The rest of the loss.policy stage is captured normally: the input mask
+    # travels in the index samples and pg_loss stays in the expected stage
+    # output.
+    assert all(sample.loss_mask == [1, 1, 1, 1] for sample in loaded.index.samples)
+    assert "pg_loss" in loaded.expected[StageId.LOSS_POLICY.value]
+
+
 def test_get_responses_cp1_returns_matching_empty_chunks_for_empty_response():
     args = SimpleNamespace(
         qkv_format="thd",

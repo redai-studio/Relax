@@ -178,7 +178,13 @@ class DeviceDirectBackend(CommBackend):
         self.model = model
         self.model_name = model_name
         self.quantization_config = quantization_config
+        # Published rollout ordinal carried in every weight payload and echoed
+        # back by generation. Only a sync that actually reaches the rollout
+        # engines advances it, so generation labels and training consumption
+        # stamps stay on one sequence.
         self.weight_version = 0
+        # Every call, including actor_fwd-only refreshes that publish nothing.
+        self.weight_sync_attempts = 0
         self.http_client = httpx.Client(timeout=30.0)
         self.coordinator_url = coordinator_url
         self.lock = lock
@@ -260,6 +266,21 @@ class DeviceDirectBackend(CommBackend):
     @property
     def managed_lora_publication_enabled(self) -> bool:
         return getattr(self, "_managed_lora_publisher", None) is not None
+
+    @property
+    def published_weight_version(self) -> int | None:
+        """Ordinal the rollout engines currently serve.
+
+        Managed LoRA publication labels generation from its own confirmed
+        version sequence, so that sequence is what a consumed-samples audit
+        must join. A capacity-skipped publication keeps the previous default,
+        which this reports rather than the attempt count. The traditional path
+        has no such sequence and uses ``weight_version``.
+        """
+        publisher = self._managed_lora_publisher
+        if publisher is None:
+            return self.weight_version
+        return publisher.published_version
 
     def configure_lora_publication(self, config: Any, rollout_manager: Any) -> None:
         """Install the same immutable publication configuration on every
@@ -825,14 +846,29 @@ class DeviceDirectBackend(CommBackend):
 
         Sequence: pause rollout generation, flush caches, gather and broadcast
         model parameters (non-expert then expert), then resume generation.
+
+        ``weight_version`` is the published ordinal generation reports back in
+        ``meta_info``, so it advances when this call pushes weights to the
+        rollout engines. An ``actor_fwd_only`` call still moves tensors, but
+        only to the reference model — generation keeps serving the previous
+        ordinal, and counting the call would label the next generation one
+        version newer than the weights it used and inflate every later
+        consumption age by one. The flag is rank-uniform (it comes from the
+        service-health check), so the counter stays in step on every rank.
+
+        Managed LoRA publication labels generation from its own version
+        sequence (``session.lora_binding.version_id``), so this counter is only
+        the ordinal of the traditional weight-sync paths.
         """
+        self.weight_sync_attempts += 1
         if self._skip_empty_actor_fwd_ref_sync:
             # All TP ranks know the receiver topology. Avoid gathering full
             # raw weights (especially PLE) when only rollout consumes them.
             if actor_fwd_only:
                 return
             rollout_only = True
-        self.weight_version += 1
+        if not actor_fwd_only:
+            self.weight_version += 1
         managed = self.managed_lora_publication_enabled
         if managed:
             from relax.engine.lora_versions.training import run_on_training_rank_zero
@@ -1621,6 +1657,11 @@ class DeviceDirectBackend(CommBackend):
         network-FS write (rank 0) + per-engine read (``/load_lora_adapter``) round-trip
         of the previous disk path. Same-name replacement is handled server-side.
 
+        After the engines confirm the load, rank 0 stamps the published ordinal on them
+        via ``/update_weight_version``: unlike the base-weight payload, the adapter
+        payload carries no version, so this call is what lets generation labels follow
+        each adapter publish instead of staying at the first base sync forever.
+
         The broadcast is bucketed by ``--update-weight-buffer-size`` so peak device memory
         is one bucket rather than the whole (multi-GB, per-expert) adapter, on this rank and
         on every engine. The bucket boundaries travel in the payload as ``bucket_sizes``.
@@ -1635,6 +1676,14 @@ class DeviceDirectBackend(CommBackend):
         if not first_sync and unchanged:
             logger.debug("LoRA adapter unchanged on all ranks, skipping adapter push")
             self._lora_sync.prev_state = new_state
+            # Nothing reaches the rollout engines, so they keep serving the
+            # adapter — and the ordinal — from the previous sync. The caller
+            # already advanced ``weight_version`` for this call; undo it, or
+            # generation would label its tokens one version newer than the
+            # adapter it actually sampled from and every consumption age would
+            # read one too high. ``weight_sync_attempts`` stays advanced: the
+            # attempt did happen, it just published nothing.
+            self.weight_version -= 1
             return
 
         # Export full HF-format adapter tensors (bridge TP-gathers internally), then gather across
@@ -1690,6 +1739,19 @@ class DeviceDirectBackend(CommBackend):
                     bucket.clear()
                     offset += count
                 ray.get(futures)
+                # The adapter payload carries no version, so without this the engines keep
+                # labeling generation with the first base ordinal while ``weight_version``
+                # advances every push — every consumption age would read that push count too
+                # high. Stamp the just-published ordinal before generation resumes; failure
+                # flows into the caller's push_error path (fail on every rank, stay paused).
+                # ``abort_all_requests=False`` mirrors the ``sglang_engine`` wrapper: generation
+                # is already paused here, so no in-flight request needs aborting.
+                ray.get(
+                    self._batch_request(
+                        "/update_weight_version",
+                        {"new_version": str(self.weight_version), "abort_all_requests": False},
+                    )
+                )
                 logger.info(
                     "[lora-adapter] broadcast %d tensors in %d bucket(s) over %s",
                     len(names),
