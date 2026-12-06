@@ -24,6 +24,7 @@ from relax.agentic.pipeline import (
     RuntimeGroupError,
     SampleExport,
     SessionExport,
+    TrainingFieldArtifact,
 )
 from relax.agentic.pipeline import runtime as runtime_mod
 from relax.agentic.pipeline.prepare import PrepareDomain
@@ -540,6 +541,43 @@ def test_session_forest_build_sample_and_session_spec() -> None:
     )
     assert session_spec.sampling_params == {"temperature": 0.2}
     assert session_spec.input_payload["messages"] == [{"role": "user", "content": "hello"}]
+
+
+@pytest.mark.parametrize("same_tokens", [False, True])
+def test_export_artifact_round_trip_and_snapshot_ownership(same_tokens):
+    tokens = [7, 8]
+    rollout = tokens if same_tokens else [9, 8]
+    routes = np.array([[[3]]], dtype=np.int32)
+    sample = Sample(tokens=tokens, rollout_tokens=rollout, rollout_routed_experts=routes, metadata={"nested": [1]})
+    snapshot = TrainingFieldArtifact.from_sample(sample)
+    owned = TrainingFieldArtifact.from_sample(sample, take_ownership=True)
+    for artifact in (snapshot, owned):
+        result = artifact.to_sample()
+        assert result.tokens == tokens and result.rollout_tokens == rollout
+        np.testing.assert_array_equal(result.rollout_routed_experts, [[[3]]])
+    assert owned.sample_payload["rollout_routed_experts"] is routes
+    sample.metadata["nested"].append(2)
+    routes.fill(0)
+    assert snapshot.to_sample().metadata == {"nested": [1]}
+    np.testing.assert_array_equal(snapshot.to_sample().rollout_routed_experts, [[[3]]])
+
+
+@pytest.mark.parametrize("mode", ["native", "cleanup", "custom"])
+def test_session_export_decode_preserves_public_tokenizer_text(monkeypatch, mode):
+    from tokenizers import Tokenizer, models
+
+    from relax.agentic.session.state import _decode_tokens
+
+    backend_cls = pytest.importorskip("transformers.tokenization_utils_tokenizers").TokenizersBackend
+    backend = Tokenizer(models.WordLevel({"[UNK]": 0, "多": 1, ",": 2, "é": 3, "[SEP]": 4}, unk_token="[UNK]"))
+    backend.add_special_tokens(["[SEP]"])
+    tokenizer = backend_cls(tokenizer_object=backend, clean_up_tokenization_spaces=mode == "cleanup")
+    if mode == "custom":
+        original = tokenizer._decode
+        monkeypatch.setattr(tokenizer, "_decode", lambda *a, **kw: "custom:" + original(*a, **kw))
+    ids = [1, 2, 3, 4]
+    expected = tokenizer.decode(ids, skip_special_tokens=False)
+    assert "[SEP]" in expected and _decode_tokens(tokenizer=tokenizer, token_ids=ids) == expected
 
 
 def test_score_centering_forest_preserves_multiturn_and_branch_candidates() -> None:
@@ -3362,6 +3400,8 @@ async def test_managed_transport_failure_and_concurrent_finish_do_not_wait_on_ea
 async def test_managed_shard_shutdown_is_idempotent_after_host_exits():
     shard, _group, session, _ir, _host, manager = _managed_shard_session()
     shard._permit_cleanup_tasks = set()
+    shard._inflight_exports = set()
+    shard._export_executor = service_mod.ThreadPoolExecutor(max_workers=1)
     shard._generation_backend = SimpleNamespace(
         abort_request=AsyncMock(),
         close_session=AsyncMock(),

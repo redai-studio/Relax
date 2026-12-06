@@ -6,6 +6,7 @@ retries."""
 import asyncio
 import gc
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -30,6 +31,8 @@ def shard_session(backend):
     shard.args = SimpleNamespace(agentic_session_lifecycle=True, agentic_native_replay_dir="enabled")
     shard._closed = False
     shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
+    shard._inflight_exports = set()
+    shard._export_executor = ThreadPoolExecutor(max_workers=1)
     shard._pending_backend_cleanups = {}
     shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
     shard._state_revision, shard._state_changed = 0, asyncio.Event()
