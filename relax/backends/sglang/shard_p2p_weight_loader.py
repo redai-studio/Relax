@@ -528,7 +528,7 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
             if state.pop("audit_native"):
                 state["native_reference"] = _digests(parameters)
                 for parameter in parameters.values():
-                    parameter.fill_(float("nan"))
+                    parameter.view(torch.uint8).bitwise_not_()
                 torch.cuda.synchronize()
             if state["persistent_targets"] and not _adopt_persistent_targets(model, state, parameters):
                 _prefetch_persistent_targets(state, parameters)
