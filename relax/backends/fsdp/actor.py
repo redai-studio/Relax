@@ -2690,7 +2690,7 @@ class FSDPTrainRayActor(TrainRayActor):
     def _maybe_resume(self) -> int:
         from relax.backends.fsdp import checkpoint as ckpt
 
-        if not getattr(self.args, "load", None):
+        if not self.args.load:
             return 0
         is_art = self._sampling_cfg().get("algorithm") == "art"
         if is_art:

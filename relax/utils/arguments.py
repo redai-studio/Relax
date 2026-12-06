@@ -3685,9 +3685,9 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError(f"--agent-env entry must include a non-empty key, got {item!r}.")
         if key.startswith("RELAX_"):
             raise ValueError(f"--agent-env does not allow reserved key {key!r}.")
-    runtime_groups = getattr(args, "agentic_runtime_groups", None)
+    runtime_groups = args.agentic_runtime_groups
     if runtime_groups is not None:
-        prepare_groups = getattr(args, "agentic_prepare_groups", 16)
+        prepare_groups = args.agentic_prepare_groups
         if runtime_groups <= 0 or prepare_groups <= 0:
             raise ValueError("--agentic-runtime-groups and --agentic-prepare-groups must be > 0.")
         if not args.fully_async or args.use_dynamic_global_batch_size:
@@ -3773,7 +3773,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
             "reinforce_plus_plus_baseline freezes inclusive group-mean centering; "
             "--agentic-custom-advantage-path is not supported."
         )
-    if not getattr(args, "rewards_normalization", True):
+    if not args.rewards_normalization:
         raise ValueError(
             "reinforce_plus_plus_baseline requires group-mean centering; "
             "--disable-rewards-normalization is not supported."

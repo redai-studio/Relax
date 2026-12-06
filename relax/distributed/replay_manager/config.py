@@ -104,7 +104,7 @@ def default_reference_r3(args: Any) -> bool:
         and _r3_unsupported_layout(args) is None
         and not is_offline_mode(args)
         and not args.debug_train_only
-        and not getattr(args, "load_forge_rollout_data", None)
+        and not args.load_forge_rollout_data
         and args.rollout_function_path
         in {"relax.engine.rollout.sglang_rollout.generate_rollout", "relax.agentic.rollout.generate_rollout"}
         and not args.custom_generate_function_path
