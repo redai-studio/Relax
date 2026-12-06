@@ -14,6 +14,10 @@ arguments_module = _arguments_module_fixture
 
 def _sc_args(**overrides) -> SimpleNamespace:
     values = dict(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         advantage_estimator="score_centering",
         loss_type="policy_loss",
         use_opd=False,

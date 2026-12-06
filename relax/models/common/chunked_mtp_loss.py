@@ -255,7 +255,7 @@ def _resolve_chunk_size() -> int:
         args = get_args()
     except Exception:
         args = None
-    cs = int(getattr(args, "sft_logits_chunk_size", 1024) or 1024) if args is not None else 1024
+    cs = int(args.sft_logits_chunk_size or 1024) if args is not None else 1024
     return cs if cs > 0 else 1024
 
 
