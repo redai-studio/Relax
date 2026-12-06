@@ -1,22 +1,15 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Tests for ``scripts/tools/merge_lora_adapter_to_hf.py``.
-
-The tool folds ``base + (alpha/r) * (B @ A)`` into a base HF checkpoint offline.
-Its correctness rests on three pure steps that this file pins down:
-
-- pairing ``lora_A``/``lora_B`` and refusing anything half-understood
-- resolving a pair to its base tensor, incl. grouped 3-D MoE expert parameters
-- the merge arithmetic itself (2-D linear and batched per-expert)
-
-Everything else (safetensors streaming, aux-file copying) is plumbing.
-"""
+"""CPU coverage of PEFT and native DeepSeek V4.1 LoRA checkpoint merges."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import pathlib
+import shutil
+import sys
+from argparse import Namespace
 
 import pytest
 
@@ -165,3 +158,208 @@ class TestReadAdapterScaling:
         (tmp_path / "adapter_config.json").write_text(json.dumps({"r": 16}))
         with pytest.raises(ValueError, match="missing 'r' / 'lora_alpha'"):
             merge_lora._read_adapter_scaling(tmp_path)
+
+
+@pytest.fixture
+def v41_lora_checkpoint(tmp_path, request):
+    from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
+    from safetensors.torch import save_file
+    from torch.distributed.checkpoint import save
+
+    from relax.backends.megatron.checkpoint import _hf_checkpoint_identity
+    from relax.utils.model_assets import load_model_assets
+
+    base = tmp_path / "base"
+    base.mkdir()
+    assets = load_model_assets("deepseekv41")
+    variant = getattr(request, "param", None)
+    pp_size = 2 if variant in ("language", "missing_adapter_pair") else 1
+    config = {
+        "model_type": "deepseek_v41",
+        "image_token_id": 1,
+        "text_config": {
+            "hidden_size": 1,
+            "vocab_size": 4,
+            "num_hidden_layers": pp_size,
+            "n_routed_experts": 2,
+            "engram_layer_ids": [0],
+        },
+        "vision_config": {
+            "hidden_size": 1,
+            "intermediate_size": 1,
+            "patch_size": 1,
+            "downsample_ratio": 1,
+            "num_hidden_layers": 1,
+        },
+    }
+    (base / "config.json").write_text(json.dumps(config))
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        (base / name).write_text("{}")
+    for name in assets.NATIVE_VISION_FILES:
+        (base / name).parent.mkdir(exist_ok=True)
+        (base / name).write_text(f"# {name}\n")
+
+    # Bridge rounds the attention product to BF16 before scaling. FP32 accumulation would give 4.34375.
+    merged_values = {
+        "attn.wq_a": 4.3125,
+        "ffn.shared_experts.w1": 19,
+        "ffn.shared_experts.w2": 64,
+        "ffn.shared_experts.w3": 31,
+        "ffn.experts.0.w1": 16,
+        "ffn.experts.0.w2": 82,
+        "ffn.experts.0.w3": 19,
+        "ffn.experts.1.w1": 43,
+        "ffn.experts.1.w2": 121,
+        "ffn.experts.1.w3": 49,
+    }
+    merged_values = {
+        f"layers.{layer}.{name}.weight": value for layer in range(pp_size) for name, value in merged_values.items()
+    }
+    language = {name: torch.ones(1, 1, dtype=torch.bfloat16) for name in merged_values}
+    for layer in range(pp_size):
+        language[f"layers.{layer}.attn.wo_b.weight"] = torch.ones(1, 1, dtype=torch.bfloat16)
+    language["layers.0.engram.embed.weight"] = torch.tensor([127, 255], dtype=torch.uint8)
+    language["layers.0.engram.embed.scale"] = torch.tensor([0, 128], dtype=torch.uint8)
+    vision = {
+        name: torch.full(shape, value, dtype=torch.bfloat16)
+        for value, (name, shape) in enumerate(assets.vision_tensor_shapes(config).items(), start=1)
+    }
+    weight_map = {}
+    for filename, tensors in (("language.safetensors", language), ("vision.safetensors", vision)):
+        save_file(tensors, base / filename)
+        weight_map.update(dict.fromkeys(tensors, filename))
+    (base / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+
+    factors = {
+        "self_attention.linear_q_down_proj": ([[1.015625]], [[1.09375]]),
+        "mlp.shared_experts.linear_fc1": ([[2]], [[3], [5]]),
+        "mlp.shared_experts.linear_fc2": ([[3]], [[7]]),
+        "mlp.experts.experts.linear_fc1": ([[[1]], [[2]]], [[[5], [6]], [[7], [8]]]),
+        "mlp.experts.experts.linear_fc2": ([[[3]], [[4]]], [[[9]], [[10]]]),
+    }
+    scope = "language"
+    targets = ("linear_q_down_proj", "linear_fc1", "linear_fc2")
+    if variant in ("all", "language"):
+        scope = variant
+        targets = ("linear_qkv", "linear_proj")
+        factors = {"self_attention.linear_proj": ([[2]], [[3]])}
+        merged_values = {f"layers.{layer}.attn.wo_b.weight": 19 for layer in range(pp_size)}
+    elif variant == "unsupported_adapter":
+        factors["self_attention.linear_qkv"] = ([[2]], [[3]])
+    elif variant == "empty_adapter":
+        factors = {}
+    elif variant == "wrong_rank":
+        factors["self_attention.linear_proj"] = ([[2], [4]], [[3, 5]])
+    state = {"optimizer": torch.zeros(1)}
+    trainable_names = []
+    for module, pair in factors.items():
+        for side, value in zip(("in", "out"), pair, strict=True):
+            local_module = module.replace("mlp.experts.experts.", "mlp.experts.")
+            trainable_names.append(f"decoder.layers.0.{local_module}.adapter.linear_{side}.weight")
+            for layer in range(pp_size):
+                state[f"decoder.layers.{layer}.{module}.adapter.linear_{side}.weight"] = torch.tensor(
+                    value, dtype=torch.bfloat16
+                )
+    if variant == "missing_expert_factor":
+        del state["decoder.layers.0.mlp.experts.experts.linear_fc2.adapter.linear_out.weight"]
+    elif variant == "missing_adapter_pair":
+        for side in ("in", "out"):
+            del state[f"decoder.layers.1.mlp.shared_experts.linear_fc2.adapter.linear_{side}.weight"]
+    elif variant == "extra_model_weight":
+        state["v41_frozen_vision.projector.weight"] = torch.ones(1, dtype=torch.bfloat16)
+    iteration = tmp_path / "iter_0000007"
+    save(state, checkpoint_id=iteration, no_dist=True)
+    contract = {
+        "format_version": 1,
+        "base_hf_checkpoint": _hf_checkpoint_identity(str(base)),
+        "lora_scope": scope,
+        "lora_target_modules": targets,
+        "lora_rank": 1,
+        "lora_alpha": 3,
+        "pipeline_model_parallel_size": pp_size,
+        "trainable_parameter_names": tuple(trainable_names),
+    }
+    args = Namespace(save_lora_only=True, relax_lora_checkpoint_metadata=contract)
+    torch.save({"args": args, "iteration": 7, "opt_param_scheduler": {}, "rng_state": []}, iteration / "common.pt")
+    save_config(CheckpointingConfig(sharded_backend="torch_dist"), str(iteration))
+    assets.check_frozen_base(iteration, base, record=True)
+    return base, iteration, merged_values
+
+
+def _run_native_merge(monkeypatch, base, iteration, output, *extra):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(_SCRIPT_PATH),
+            "--base-hf-dir",
+            str(base),
+            "--adapter-dir",
+            str(iteration),
+            "--output-dir",
+            str(output),
+            "--device",
+            "cpu",
+            *extra,
+        ],
+    )
+    merge_lora.main()
+
+
+@pytest.mark.parametrize("v41_lora_checkpoint", [None, "all", "language"], indirect=True)
+def test_native_v41_lora_merges_language_and_preserves_composite_assets(tmp_path, monkeypatch, v41_lora_checkpoint):
+    from safetensors.torch import load_file
+
+    base, iteration, expected = v41_lora_checkpoint
+    output = tmp_path / "merged"
+    _run_native_merge(monkeypatch, base, iteration, output, "--dry-run")
+    assert not output.exists()
+    _run_native_merge(monkeypatch, base, iteration, output)
+
+    for source in base.rglob("*"):
+        if source.suffix in {".py", ".json"} and source.name != "model.safetensors.index.json":
+            assert (output / source.relative_to(base)).read_bytes() == source.read_bytes()
+
+    def read_weights(root):
+        index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+        shards = {filename: load_file(root / filename) for filename in set(index.values())}
+        return {name: shards[filename][name] for name, filename in index.items()}
+
+    original, merged = read_weights(base), read_weights(output)
+    assert merged.keys() == original.keys()
+    for name, tensor in original.items():
+        assert merged[name].dtype == tensor.dtype
+        if name in expected:
+            assert torch.equal(tensor, torch.ones_like(tensor)), name
+            tensor = torch.full_like(tensor, expected[name])
+        assert torch.equal(merged[name], tensor), name
+
+
+def test_native_v41_lora_rejects_changed_vision_asset(tmp_path, monkeypatch, v41_lora_checkpoint):
+    base, iteration, _ = v41_lora_checkpoint
+    other_base = shutil.copytree(base, tmp_path / "other-base")
+    (other_base / "inference/vision.py").write_text("# a different visual encoder\n")
+    output = tmp_path / "merged"
+    with pytest.raises(ValueError, match="(?i)base|identity"):
+        _run_native_merge(monkeypatch, other_base, iteration, output)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("v41_lora_checkpoint", "error"),
+    [
+        ("missing_expert_factor", "Incomplete LoRA pair"),
+        ("missing_adapter_pair", r"Missing trained LoRA.*decoder\.layers\.1\.mlp\.shared_experts\.linear_fc2"),
+        ("unsupported_adapter", "linear_qkv"),
+        ("extra_model_weight", "v41_frozen_vision"),
+        ("empty_adapter", "No LoRA adapter"),
+        ("wrong_rank", "Invalid LoRA shapes"),
+    ],
+    indirect=["v41_lora_checkpoint"],
+)
+def test_native_v41_lora_rejects_invalid_saved_weights(tmp_path, monkeypatch, v41_lora_checkpoint, error):
+    base, iteration, _ = v41_lora_checkpoint
+    output = tmp_path / "merged"
+    with pytest.raises(ValueError, match=error):
+        _run_native_merge(monkeypatch, base, iteration, output)
+    assert not output.exists()

@@ -528,8 +528,9 @@ def test_fp8_master_guard_rejects_optimizers_that_ignore_captured_values(precisi
             precision.validate_fp8_hf_import(bridge, optimizer)
 
 
-@pytest.fixture
-def checkpoint_api(monkeypatch):
+def _load_isolated_checkpoint(monkeypatch):
+    from relax.utils.model_assets import checkpoint_base_requirements
+
     def stub(name, path=None, **attributes):
         module = ModuleType(name)
         module.__path__ = [] if path is None else [str(path)]
@@ -542,7 +543,7 @@ def checkpoint_api(monkeypatch):
     stub("megatron.training.checkpointing", load_checkpoint=lambda: None, save_checkpoint=lambda: None)
     stub("megatron.training.global_vars", get_args=lambda: None)
     stub("relax.backends.megatron", ROOT / "relax/backends/megatron")
-    stub("relax.models", ROOT / "relax/models")
+    stub("relax.models", ROOT / "relax/models", CHECKPOINT_BASE_REQUIREMENTS=checkpoint_base_requirements())
     from torch.distributed._shard.sharded_tensor import ShardedTensor
     from torch.distributed._shard.sharding_spec.api import EnumerableShardingSpec
 
@@ -556,6 +557,12 @@ def checkpoint_api(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def checkpoint_api(monkeypatch):
+    module = _load_isolated_checkpoint(monkeypatch)
     monkeypatch.setattr(module.megatron_bridge_utils, "patch_megatron_model", lambda model: nullcontext())
     return module
 

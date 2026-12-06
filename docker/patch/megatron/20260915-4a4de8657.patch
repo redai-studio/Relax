@@ -2069,6 +2069,72 @@ diff --git a/megatron/core/optimizer/optimizer.py b/megatron/core/optimizer/opti
      if hasattr(source, 'shared'):
          destination.shared = source.shared
      if hasattr(source, GRAD_NORM_GROUP_ATTR):
+diff --git a/megatron/core/tensor_parallel/mappings.py b/megatron/core/tensor_parallel/mappings.py
+--- a/megatron/core/tensor_parallel/mappings.py
++++ b/megatron/core/tensor_parallel/mappings.py
+@@ -19,7 +19,7 @@
+     dist_reduce_scatter_func = torch.distributed._reduce_scatter_base
+ 
+ 
+-def _reduce(input_, group):
++def _reduce(input_, group, fp32=False):
+     """All-reduce the input tensor across model parallel group."""
+     assert group is not None, "group should not be None"
+ 
+@@ -28,6 +28,11 @@
+         return input_
+ 
+     # All-reduce.
++    if fp32:
++        input_fp32 = input_.float().contiguous()
++        torch.distributed.all_reduce(input_fp32, group=group)
++        return input_fp32.to(input_.dtype)
++
+     # Note: If input_ is contiguous, it is mutated in-place.
+     # If not, a new contiguous tensor is created and returned;
+     # callers must use the returned value to ensure the reduced result is captured.
+@@ -202,20 +207,21 @@
+     """Pass the input to the model parallel region."""
+ 
+     @staticmethod
+-    def symbolic(graph, input_, group):
++    def symbolic(graph, input_, group, all_reduce_grad_fp32=False):
+         """Symbolic function for tracing."""
+         return input_
+ 
+     @staticmethod
+-    def forward(ctx, input_, group):
+-        """Forward function."""
+-        ctx.group = group
++    def forward(ctx, input_, group, all_reduce_grad_fp32=False):
++        """Forward function."""
++        ctx.group = group
++        ctx.all_reduce_grad_fp32 = all_reduce_grad_fp32
+         return input_
+ 
+     @staticmethod
+     def backward(ctx, grad_output):
+         """Backward function."""
+-        return _reduce(grad_output, ctx.group), None
++        return _reduce(grad_output, ctx.group, fp32=ctx.all_reduce_grad_fp32), None, None
+ 
+ 
+ class _ReduceFromModelParallelRegion(torch.autograd.Function):
+@@ -534,10 +540,10 @@
+ # -----------------
+ 
+ 
+-def copy_to_tensor_model_parallel_region(input_, group=None):
+-    """Wrapper for autograd function: forward: copy, backward allreduce"""
+-    group = get_tensor_model_parallel_group_if_none(group)
+-    return _CopyToModelParallelRegion.apply(input_, group)
++def copy_to_tensor_model_parallel_region(input_, group=None, all_reduce_grad_fp32=False):
++    """Forward: copy; backward: allreduce, optionally accumulating gradients in FP32."""
++    group = get_tensor_model_parallel_group_if_none(group)
++    return _CopyToModelParallelRegion.apply(input_, group, all_reduce_grad_fp32)
+ 
+ 
+ def reduce_from_tensor_model_parallel_region(input_, group=None):
 diff --git a/megatron/core/tensor_parallel/layers.py b/megatron/core/tensor_parallel/layers.py
 index 3318972..07ea934 100644
 --- a/megatron/core/tensor_parallel/layers.py
@@ -2196,6 +2262,15 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
      ) -> None:
          super().__init__(config=config, pg_collection=pg_collection)
  
+@@ -229,7 +239,7 @@
+         self.rotary_pos_emb_cache = {}
+ 
+         # Transformer.
+-        self.decoder = TransformerBlock(
++        self.decoder = self._get_transformer_block_class()(
+             config=self.config,
+             spec=transformer_layer_spec,
+             pre_process=self.pre_process,
 @@ -244,6 +254,8 @@
                  spec=self.mtp_block_spec,
                  vp_stage=vp_stage,
@@ -2205,7 +2280,18 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
              )
  
              self._setup_mtp_cuda_graphs()
-@@ -557,6 +569,7 @@
+@@ -301,6 +313,10 @@
+             if hasattr(module, 'finish_init'):
+                 quant_config = get_quant_config_or_none(name, self.config.quant_recipe)
+                 module.finish_init(quant_config)
++
++    def _get_transformer_block_class(self) -> type[TransformerBlock]:
++        """Allow model-specific decoder blocks without replacing global core classes."""
++        return TransformerBlock
+ 
+     def set_input_tensor(self, input_tensor: Tensor) -> None:
+         """Sets input tensor to the model.
+@@ -557,6 +573,7 @@
          padding_mask: Optional[Tensor] = None,
          output_processor: Optional[Callable[..., Tensor]] = None,
          output_processor_context: Optional[Any] = None,
@@ -2213,7 +2299,7 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
      ) -> Tensor:
          """Forward function of the GPT Model This function passes the input tensors
          through the embedding layer, and then the decoder and finally into the post
-@@ -602,6 +615,11 @@
+@@ -602,6 +619,11 @@
          ) = preproc_output[:6]
  
          rotary_pos_cos_sin = preproc_output[6] if len(preproc_output) == 7 else None
@@ -2225,7 +2311,7 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
  
          # Pass input_ids to decoder for hash-based MoE routing
          decoder_extra_block_kwargs = extra_block_kwargs or {}
-@@ -652,7 +670,55 @@
+@@ -652,7 +674,55 @@
              mhc_multistream=mhc_multistream,
              output_processor=output_processor,
              output_processor_context=output_processor_context,
@@ -2282,7 +2368,7 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
  
      def _postprocess(
          self,
-@@ -677,6 +743,7 @@
+@@ -677,6 +747,7 @@
          mhc_multistream=None,
          output_processor=None,
          output_processor_context=None,
@@ -2290,7 +2376,7 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
      ):
          """Postprocesses decoder hidden states to generate logits or compute loss.
  
-@@ -696,11 +763,32 @@
+@@ -696,11 +767,32 @@
              and inference_context.is_dynamic_batching()
              and inference_context.num_speculative_tokens > 0
          )
@@ -2323,7 +2409,7 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
              and not (in_inference_mode or is_spec_decode)
          ):
              mtp_cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
-@@ -708,7 +796,7 @@
+@@ -708,7 +800,7 @@
              # MTP field's compact successor rows in one grouped operation. The extra
              # row covers RL's initial label derivation before the per-layer rolls.
              sequence_roll_context = prepare_mtp_sequence_roll_context(
@@ -2332,7 +2418,7 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
                  cp_group=mtp_cp_group,
                  packed_seq_params=packed_seq_params,
              )
-@@ -718,15 +806,12 @@
+@@ -718,15 +810,12 @@
                  )
                  sequence_roll_context = sequence_roll_context.prefetch_halos(
                      width=self.config.mtp_num_layers + 1,
@@ -2351,7 +2437,7 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
                  )
  
          # logits and loss
-@@ -734,7 +819,7 @@
+@@ -734,7 +823,7 @@
          if self.share_embeddings_and_output_weights:
              output_weight = self.shared_embedding_or_output_weight()
  
@@ -2360,7 +2446,7 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
              hidden_states = self.mtp(
                  input_ids=input_ids,
                  position_ids=position_ids,
-@@ -750,6 +835,7 @@
+@@ -750,6 +839,7 @@
                  sequence_len_offset=sequence_len_offset,
                  padding_mask=padding_mask,
                  embedding=self.embedding,
@@ -2368,7 +2454,7 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
                  **(extra_block_kwargs or {}),
              )
  
-@@ -762,11 +848,11 @@
+@@ -762,11 +852,11 @@
                  # Cache decoder hidden states for serial MTP computation
                  # after speculative token verification.
                  self._decoder_hidden_states_cache = hidden_states
@@ -2382,7 +2468,7 @@ diff --git a/megatron/core/models/gpt/gpt_model.py b/megatron/core/models/gpt/gp
                      loss_mask=loss_mask,
                      output_layer=self.output_layer,
                      output_weight=output_weight,
-@@ -780,6 +866,7 @@
+@@ -780,6 +870,7 @@
                      sequence_roll_context=sequence_roll_context,
                      scale_logits_fn=self._scale_logits if self.config.use_mup else None,
                      input_ids=input_ids,
@@ -9098,15 +9184,46 @@ index 000000000..37e3800d8
 +        )
 +    return output
 diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/transformer/transformer_block.py
-index 5cd9c3203..17a7ddd74 100755
 --- a/megatron/core/transformer/transformer_block.py
 +++ b/megatron/core/transformer/transformer_block.py
-@@ -399,3 +399,3 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+@@ -398,21 +398,25 @@
+                 eps=self.config.layernorm_epsilon,
              )
 -            if self.config.enable_hyper_connections:
 +            if self.config.enable_hyper_connections and not getattr(self.final_layernorm, "contracts_mhc_streams", False):
-                 hc_mult = self.config.num_residual_streams
-@@ -524,10 +524,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+-                hc_mult = self.config.num_residual_streams
+-                hc_dim = self.config.hidden_size * hc_mult
+-                self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
+-                self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
+-                self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
+-                nn.init.xavier_uniform_(self.hc_head_fn)
+-                if self.config.sequence_parallel:
+-                    setattr(self.hc_head_fn, 'sequence_parallel', True)
+-                    setattr(self.hc_head_base, 'sequence_parallel', True)
+-                    setattr(self.hc_head_scale, 'sequence_parallel', True)
++                self._build_hyper_connection_output_head()
+         else:
+             self.final_layernorm = None  # Either this or nn.Identity
+ 
+         if self.config.inference_fuse_tp_communication:
+             self._setup_fused_tp_communication()
++
++    def _build_hyper_connection_output_head(self) -> None:
++        """Build the default learned contraction head; model-specific blocks may override."""
++        hc_mult = self.config.num_residual_streams
++        hc_dim = self.config.hidden_size * hc_mult
++        self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
++        self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
++        self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
++        nn.init.xavier_uniform_(self.hc_head_fn)
++        if self.config.sequence_parallel:
++            setattr(self.hc_head_fn, 'sequence_parallel', True)
++            setattr(self.hc_head_base, 'sequence_parallel', True)
++            setattr(self.hc_head_scale, 'sequence_parallel', True)
+ 
+     def has_final_layernorm_in_this_stage(self):
+         """
+@@ -524,10 +528,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
              # [s, b, n*C] -> [s, b, C]
 -            hidden_states = learned_output_contract(
 -                hidden_states,
@@ -9126,7 +9243,7 @@ index 5cd9c3203..17a7ddd74 100755
 +                    self.config.layernorm_epsilon,
 +                )
  
-@@ -580,17 +581,3 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+@@ -580,17 +585,3 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
  
 -    def _checkpointed_forward(
 -        self,
@@ -9145,13 +9262,13 @@ index 5cd9c3203..17a7ddd74 100755
 -    ):
 +    def _checkpointed_forward(self, hidden_states: Tensor, attention_mask: Tensor, context: Tensor, context_mask: Tensor, rotary_pos_emb: Tensor, attention_bias: Tensor, packed_seq_params: PackedSeqParams, use_inner_quantization_context: bool, padding_mask: Optional[Tensor]=None, extract_layer_indices: Optional[Set[int]]=None, layer_offset: int=0, input_ids: Optional[Tensor]=None):
          """Forward method with activation checkpointing.
-@@ -609,2 +596,5 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+@@ -609,2 +600,5 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
          """
 +        _relax_checkpoint_mask = None
 +        if getattr(self.config, '_relax_qwen35_optimized', False):
 +            _relax_checkpoint_mask = tuple(getattr(packed_seq_params, '_qwen_recompute_mask'))
          if extract_layer_indices is None:
-@@ -612,9 +602,4 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+@@ -612,9 +606,4 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
          intermediate_hidden_states: List[Tensor] = []
 -
 -        # Unpack dual RoPE before checkpointing because autograd only accepts
@@ -9162,7 +9279,7 @@ index 5cd9c3203..17a7ddd74 100755
 -        ), "Dual RoPE input length is not equal to 2"
 +        assert not is_dual_rope or len(rotary_pos_emb) == 2, 'Dual RoPE input length is not equal to 2'
          rotary_pos_emb = rotary_pos_emb if is_dual_rope else (None, rotary_pos_emb)
-@@ -629,17 +614,5 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+@@ -629,17 +618,5 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
  
 -            def custom_forward(
 -                hidden_states,
@@ -9182,7 +9299,7 @@ index 5cd9c3203..17a7ddd74 100755
 +            def custom_forward(hidden_states, attention_mask, context, context_mask, rotary_pos_emb_local, rotary_pos_emb_global, padding_mask=None):
 +                rotary_pos_emb = (rotary_pos_emb_local, rotary_pos_emb_global) if is_dual_rope else rotary_pos_emb_global
                  for index in range(start, end):
-@@ -651,14 +624,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+@@ -651,14 +628,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                      try:
 -
 -                        # Get appropriate inner quantization context
@@ -9199,7 +9316,7 @@ index 5cd9c3203..17a7ddd74 100755
 -                                )
 +                                inner_quantization_context = get_fp4_context(self.config, layer.layer_number - 1)
                              else:
-@@ -667,16 +633,4 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+@@ -667,16 +637,4 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                              inner_quantization_context = nullcontext()
 -
                          with inner_quantization_context:
@@ -9217,13 +9334,13 @@ index 5cd9c3203..17a7ddd74 100755
 -                            )
 +                            hidden_states, context = layer(hidden_states=hidden_states, attention_mask=attention_mask, context=context, context_mask=context_mask, rotary_pos_emb=rotary_pos_emb, attention_bias=attention_bias, inference_context=None, packed_seq_params=packed_seq_params, padding_mask=padding_mask, input_ids=input_ids)
                      finally:
-@@ -684,4 +638,3 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+@@ -684,4 +642,3 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                              ple.restore_checkpoint_state(previous_ple_state)
 -                return hidden_states, context
 -
 +                return (hidden_states, context)
              return custom_forward
-@@ -690,84 +643,34 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+@@ -690,84 +647,34 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
              """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
 -            # TODO: check if fp4 is supported in this case
              if self.config.fp8 or self.config.fp4:

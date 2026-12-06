@@ -401,6 +401,7 @@ def test_streaming_dataset_builds_multimodal_classification_sample(tmp_path: Pat
     mm_inputs = {
         "pixel_values": torch.zeros(1, 3, 2, 2),
         "image_grid_thw": torch.tensor([[1, 2, 2]]),
+        "image_spans": torch.tensor([[1, 1]]),
     }
 
     with (

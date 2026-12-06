@@ -1,12 +1,16 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import argparse
+import json
+import os
 import sys
 from dataclasses import make_dataclass
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer, run_reference_scheduler
 
 
 pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
@@ -96,11 +100,6 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
         assert events == ["guard", "parent_check", "launch"]
         kwargs = {"run_scheduler_process_func": module._patched_run_scheduler_process} if routing_replay else {}
         if reference_publication:
-            from relax.distributed.replay_manager.backend.sglang import (
-                run_reference_detokenizer,
-                run_reference_scheduler,
-            )
-
             kwargs = {
                 "run_scheduler_process_func": run_reference_scheduler,
                 "run_detokenizer_process_func": run_reference_detokenizer,
@@ -109,6 +108,71 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
     else:
         assert events == ["guard", "parent_check"]
         http_server.launch_server.assert_not_called()
+
+
+@pytest.mark.parametrize("isolated", [False, True], ids=["legacy", "isolated"])
+def test_genrm_launch_respects_instance_config(monkeypatch, sglang_engine_module, isolated, tmp_path):
+    module = sglang_engine_module
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v41",
+                "text_config": {"model_type": "deepseek_v41_text"},
+                "vision_config": {"hidden_size": 128},
+                "quantization_config": {"quant_method": "fp8", "expert_dtype": "fp4"},
+            }
+        )
+    )
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    fields = "model_path node_rank host port dp_size load_format tokenizer_path enable_return_routed_experts"
+    server_args_type = make_dataclass("ServerArgs", [(name, object, None) for name in fields.split()])
+    monkeypatch.setattr(module, "ServerArgs", server_args_type)
+    policy_package = ModuleType("policy.package")
+    policy_package.__path__ = []
+    monkeypatch.setitem(sys.modules, policy_package.__name__, policy_package)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setenv("SGLANG_EXTERNAL_MODEL_PACKAGE", "judge.package")
+    monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", "policy.package")
+    monkeypatch.setenv("RELAX_DSV41_CAPTURE_VISION_ROUTES", "1")
+    monkeypatch.setenv("SGLANG_DSV4_FP4_EXPERTS", "1")
+    launch = Mock()
+    monkeypatch.setattr(module, "launch_server_process", launch)
+
+    config = {
+        "inherit_rollout_config": False,
+        "env_vars": {"SGLANG_EXTERNAL_MODEL_PACKAGE": "judge.package", "SGLANG_DSV4_FP4_EXPERTS": "1"},
+    }
+    engine = object.__new__(module.GenRMEngine)
+    engine.args = SimpleNamespace(
+        genrm_num_gpus_per_engine=8,
+        enable_mtp_training=False,
+        warm_hf_checkpoint_page_cache=False,
+        optimize_routing_replay=False,
+        num_gpus_per_node=8,
+        genrm_model_path=str(tmp_path),
+        genrm_engine_config=config if isolated else {},
+        seed=1,
+        offload_rollout=False,
+        use_rollout_routing_replay=True,
+        fp16=False,
+        rollout_external=False,
+        sglang_tokenizer_path="/models/policy",
+        sglang_external_model_package="policy.package",
+        sglang_load_format="dummy",
+    )
+    engine.rank = engine.base_gpu_id = 0
+    engine.worker_type = "regular"
+    engine.init("127.0.0.1:1234", 1235, 1236, host="127.0.0.1")
+
+    (server_args,) = launch.call_args.args
+    assert server_args.model_path == str(tmp_path)
+    assert server_args.load_format == "auto"
+    assert server_args.tokenizer_path == (None if isolated else "/models/policy")
+    assert bool(server_args.enable_return_routed_experts) == (not isolated)
+    assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == ("judge.package" if isolated else "policy.package")
+    assert os.environ.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE") == (None if isolated else "policy.package")
+    assert (os.environ.get("RELAX_DSV41_CAPTURE_VISION_ROUTES") == "1") == (not isolated)
+    assert os.environ["SGLANG_DSV4_FP4_EXPERTS"] == "1"
 
 
 def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module):
@@ -142,6 +206,7 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     engine = module.GenRMEngine(
         SimpleNamespace(
             rollout_external=False,
+            genrm_engine_config={},
             optimize_routing_replay=False,
             sglang_external_model_package=None,
             warm_hf_checkpoint_page_cache=False,
@@ -245,17 +310,20 @@ def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engi
     }
     get = Mock(return_value=response)
     text = SimpleNamespace(num_experts=896, n_shared_experts=1)
-    config = Mock(
-        return_value=SimpleNamespace(thinker_config=SimpleNamespace(text_config=text))
-        if omni
-        else SimpleNamespace(text_config=text)
-    )
+    quantization = {"quant_method": "fp8"}
+    if omni:
+        text.quantization_config = quantization
+        hf_config = SimpleNamespace(thinker_config=SimpleNamespace(text_config=text))
+    else:
+        hf_config = SimpleNamespace(text_config=text, quantization_config=quantization)
+    config = Mock(return_value=hf_config)
     monkeypatch.setattr(module.requests, "get", get)
     monkeypatch.setattr(misc, "get_hf_config", config)
     result = engine.get_expert_weight_sync_layout()
     assert result["enable_eplb"] is True
     assert result["num_experts"] == 896
     assert result["num_shared_experts"] == 1
+    assert result["quantization_config"] == quantization
     assert result["speculative_draft_model_path"] == "/test/runtime-model"
     assert result["custom_weight_loader"] == ["relax.backends.sglang.weight_loader.load_expert_slices"]
     assert "ignored_server_field" not in result
@@ -491,7 +559,11 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
     module = sglang_engine_module
     server_args = make_dataclass(
         "ServerArgs",
-        [("disable_shared_experts_fusion", bool, False), ("enforce_shared_experts_fusion", bool, False)],
+        [
+            ("model_path", str, ""),
+            ("disable_shared_experts_fusion", bool, False),
+            ("enforce_shared_experts_fusion", bool, False),
+        ],
     )
     monkeypatch.setattr(module, "ServerArgs", server_args)
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
@@ -525,7 +597,11 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
 )
 def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sglang_engine_module, existing):
     module = sglang_engine_module
-    monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", [("custom_weight_loader", list, None)]))
+    monkeypatch.setattr(
+        module,
+        "ServerArgs",
+        make_dataclass("ServerArgs", [("model_path", str, ""), ("custom_weight_loader", list, None)]),
+    )
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda value: value)
     args = SimpleNamespace(
         custom_megatron_init_path=None,
@@ -567,7 +643,12 @@ def test_policy_pd_routing_replay_accepts_configured_topology(monkeypatch, sglan
         module,
         "ServerArgs",
         make_dataclass(
-            "ServerArgs", [("disaggregation_mode", str, "null"), ("enable_return_routed_experts", bool, False)]
+            "ServerArgs",
+            [
+                ("model_path", str, ""),
+                ("disaggregation_mode", str, "null"),
+                ("enable_return_routed_experts", bool, False),
+            ],
         ),
     )
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
