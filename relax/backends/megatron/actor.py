@@ -3070,7 +3070,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
     @timer
     @managed_weight_update
-    def update_weights(self) -> None:
+    def update_weights(self, *, weight_token: str | None = None) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
         self._flush_resident_sft_parameters()
@@ -3083,7 +3083,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     dist.barrier(group=get_gloo_group())
                     self._onload_rollout_weights(include_kv=True)
                 with self._train_state_offloader.disable_during_update():
-                    self.update_weights_fully_async(0, rollout_only=True)
+                    self.update_weights_fully_async(0, rollout_only=True, dcs_token=weight_token)
                     self._advance_keep_old_actor_queue()
             finally:
                 if self.args.offload_train:
@@ -3123,7 +3123,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 raise RuntimeError(f"Rollout engine recovery failed: {recovery_error[0]}")
 
         rollout_engines, rollout_engine_lock, num_new_engines, engine_gpu_counts, engine_gpu_offsets = ray.get(
-            self.rollout_manager.get_rollout_engines_and_lock.remote()
+            self.rollout_manager.get_rollout_engines_and_lock.remote(
+                **({"weight_token": weight_token} if weight_token else {})
+            )
         )
 
         # Disaggregate PPO tears down the actor↔rollout NCCL groups on sleep(),
@@ -3324,7 +3326,9 @@ class MegatronTrainRayActor(TrainRayActor):
         dist.barrier(group=get_gloo_group())
 
     @timer
-    def update_weights_fully_async(self, rollout_id, rollout_only=False, actor_fwd_only=False) -> None:
+    def update_weights_fully_async(
+        self, rollout_id, rollout_only=False, actor_fwd_only=False, *, dcs_token: str | None = None
+    ) -> None:
         """Fully async version of update_weights, which will be called by actor
         train engine after it train update.
 
@@ -3338,35 +3342,89 @@ class MegatronTrainRayActor(TrainRayActor):
         dist.barrier(group=get_gloo_group())
         print_memory("before update_weights")
 
+        from relax.distributed.ray.inference_handle import ManagedRolloutHandle
+        from relax.engine.inference.lifecycle import run_on_training_rank_zero
+
+        task_manager = (
+            self.rollout_manager.inference_manager if isinstance(self.rollout_manager, ManagedRolloutHandle) else None
+        )
+        policy_token = dcs_token
+        if policy_token is None and task_manager is not None and not actor_fwd_only:
+            policy_token = run_on_training_rank_zero(
+                lambda: ray.get(task_manager.begin_weight_update.remote("dcs")), phase="DCS weight-update fence"
+            )
+
         weight_sync_lock = getattr(self, "_weight_sync_lock", None)
-        if weight_sync_lock is not None and dist.get_rank() == 0:
-            acquired = False
-            while not acquired:
-                acquired = ray.get(weight_sync_lock.acquire.remote())
-                if not acquired:
+
+        def acquire_sync_lock() -> None:
+            if weight_sync_lock is not None:
+                while not ray.get(weight_sync_lock.acquire.remote()):
                     time.sleep(1)
 
+        lock_acquired = False
         try:
-            # Every PP source must select recipients after rank 0 owns the sync lock.
-            dist.barrier(group=get_gloo_group())
+            if weight_sync_lock is not None:
+                run_on_training_rank_zero(acquire_sync_lock, phase="DCS weight-sync lock acquisition")
+                lock_acquired = True
+            if policy_token is not None:
+                run_on_training_rank_zero(
+                    lambda: ray.get(task_manager.capture_dcs_recipients.remote(policy_token)),
+                    phase="DCS recipient selection",
+                )
             if not rollout_only:
                 run(self.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref(rollout_id))
             synced_actor_ids = run(
                 self.checkpoint_engine_client.update_weights_for_rollout(rollout_only, actor_fwd_only)
             )
-            if not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and synced_actor_ids:
+            if policy_token is not None:
+                run_on_training_rank_zero(
+                    lambda: ray.get(
+                        self.rollout_manager.register_recovered_engines.remote(
+                            synced_actor_ids,
+                            weight_token=policy_token,
+                            weight_version=str(self.checkpoint_engine_client.backend.weight_version),
+                            base_weights_confirmed=not self.checkpoint_engine_client.backend._lora_skip_rollout_base,
+                        ),
+                        timeout=self.args.rollout_http_timeout,
+                    ),
+                    phase="DCS recipient publication",
+                )
+            elif not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and synced_actor_ids:
                 try:
                     ray.get(
                         self.rollout_manager.register_recovered_engines.remote(synced_actor_ids),
                         timeout=self.args.rollout_http_timeout,
                     )
                 except Exception:
-                    # Publication is unconfirmed; retry after the next successful
-                    # sync without stranding other ranks at their barrier.
                     logger.exception("Recovered engine Router publication failed; will retry after weight sync")
         finally:
-            if weight_sync_lock is not None and dist.get_rank() == 0:
-                ray.get(weight_sync_lock.release.remote())
+            if lock_acquired:
+                run_on_training_rank_zero(
+                    lambda: ray.get(weight_sync_lock.release.remote()), phase="DCS weight-sync cleanup"
+                )
+
+        # Remote replicas copy from a confirmed seed. This must happen after
+        # releasing the DCS lock, since their native sync acquires the same lock.
+        if policy_token is not None:
+
+            def sync_scaled_out_engines() -> None:
+                result = ray.get(
+                    self.rollout_manager.sync_weights_for_scaled_out_engines.remote(),
+                    timeout=self.args.rollout_http_timeout,
+                )
+                if not result.get("success"):
+                    raise RuntimeError(f"Scaled-out replica weight sync failed: {result}")
+
+            run_on_training_rank_zero(sync_scaled_out_engines, phase="Scaled-out replica weight sync")
+            if dcs_token is None:
+                run_on_training_rank_zero(
+                    lambda: ray.get(
+                        task_manager.end_weight_update.remote(
+                            policy_token, str(self.checkpoint_engine_client.backend.weight_version)
+                        )
+                    ),
+                    phase="DCS weight-update publication",
+                )
 
     @timer
     def recv_weight_fully_async(self, rollout_id) -> None:

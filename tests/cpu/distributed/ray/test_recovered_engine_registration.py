@@ -132,6 +132,17 @@ def test_publication_requires_all_pipeline_stages(monkeypatch):
     assert asyncio.run(client.update_weights_for_rollout()) == ["actor-shared"]
 
 
+def test_dcs_remote_rank_failure_prevents_recipient_publication(monkeypatch):
+    client = make_client()
+
+    def gather(output, local_recipients, **kwargs):
+        output[:] = [local_recipients, "RuntimeError: transfer failed"]
+
+    monkeypatch.setattr(client_module.dist, "all_gather_object", gather)
+    with pytest.raises(RuntimeError, match="DCS weight transfer failed on rank 1"):
+        asyncio.run(client.update_weights_for_rollout())
+
+
 def test_non_source_rank_still_participates_without_claiming_recipients(monkeypatch):
     client = make_client(rank=1)
     client._backend._is_pp_src_rank = False

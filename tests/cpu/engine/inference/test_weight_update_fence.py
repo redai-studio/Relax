@@ -14,7 +14,7 @@ from relax.distributed.ray.inference_handle import ManagedRolloutHandle
 from relax.engine.inference.lifecycle import managed_weight_update
 
 
-def _rank(rank: int, rendezvous: str, directory: str, fail: bool) -> None:
+def _rank(rank: int, rendezvous: str, directory: str, fail: bool | str) -> None:
     from relax.utils.distributed_utils import init_gloo_group
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
@@ -23,26 +23,31 @@ def _rank(rank: int, rendezvous: str, directory: str, fail: bool) -> None:
     ray.get = lambda value: value
     entered = False
 
-    def begin():
-        if fail:
+    def begin(source):
+        if fail is True:
             raise RuntimeError("manager rejected admission")
         return "weight-token"
 
     class Backend:
         args = SimpleNamespace(rank=rank)
+        weight_updater = SimpleNamespace(weight_version="transport-1")
         rollout_manager = ManagedRolloutHandle(
             SimpleNamespace(
                 begin_weight_update=SimpleNamespace(remote=begin),
-                end_weight_update=SimpleNamespace(remote=lambda token: None),
+                end_weight_update=SimpleNamespace(
+                    remote=lambda token, version: Path(directory, f"end-{rank}.txt").write_text(str(version))
+                ),
             ),
             None,
         )
 
         @managed_weight_update
-        def update(self):
+        def update(self, *, weight_token):
             nonlocal entered
             entered = True
             dist.all_reduce(value, group=group)
+            if fail == "body" and rank == 1:
+                raise RuntimeError("rank-local post-sync failed")
 
     import torch
 
@@ -60,7 +65,7 @@ def _rank(rank: int, rendezvous: str, directory: str, fail: bool) -> None:
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo collectives")
-@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("fail", [False, True, "body"])
 def test_weight_fence_outcome_reaches_all_ranks_before_collectives(tmp_path, fail):
     rendezvous = f"file://{tmp_path / 'rendezvous'}"
     context = mp.spawn(_rank, args=(rendezvous, str(tmp_path), fail), nprocs=2, join=False)
@@ -75,7 +80,51 @@ def test_weight_fence_outcome_reaches_all_ranks_before_collectives(tmp_path, fai
                 process.terminate()
             process.join(timeout=5)
     results = [(tmp_path / f"rank-{rank}.txt").read_text() for rank in range(2)]
-    if fail:
+    if fail == "body":
+        assert all("Policy weight synchronization failed on ranks [1]" in result for result in results)
+        assert not list(tmp_path.glob("end-*.txt"))
+    elif fail:
         assert results == ["entered=False,error=Inference weight-update fence failed: RuntimeError"] * 2
     else:
         assert results == ["entered=True,sum=2"] * 2
+
+
+@pytest.mark.parametrize("transport", ["megatron", "dcs", "fsdp"])
+def test_managed_fence_publishes_transport_version_after_sync(monkeypatch, transport):
+    events = []
+    owner = SimpleNamespace(
+        begin_weight_update=SimpleNamespace(remote=lambda source: "transaction"),
+        end_weight_update=SimpleNamespace(remote=lambda token, version: events.append((token, version))),
+    )
+    monkeypatch.setattr(ray, "get", lambda value: value)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+
+    class Backend:
+        args = SimpleNamespace(rank=0, rollout_id=9999)
+        rollout_manager = ManagedRolloutHandle(owner, None)
+
+        @managed_weight_update
+        def sync(self, *, weight_token):
+            assert weight_token == "transaction"
+            if transport == "megatron":
+                self.weight_updater.weight_version = "tensor-13"
+            elif transport == "dcs":
+                self.checkpoint_engine_client.backend.weight_version = "dcs-17"
+            else:
+                self.policy_version = 23
+            return "completed"
+
+    backend = Backend()
+    if transport == "megatron":
+        backend.weight_updater = SimpleNamespace(weight_version="tensor-12")
+        expected = "tensor-13"
+    elif transport == "dcs":
+        backend._use_dcs_hybrid_weight_sync = True
+        backend.weight_updater = SimpleNamespace(weight_version="unrelated")
+        backend.checkpoint_engine_client = SimpleNamespace(backend=SimpleNamespace(weight_version="dcs-16"))
+        expected = "dcs-17"
+    else:
+        backend.policy_version = 22
+        expected = "23"
+    assert backend.sync() == "completed"
+    assert events == [("transaction", expected)]

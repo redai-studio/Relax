@@ -24,21 +24,18 @@ def test_handle_survives_serialization_and_routes_by_owner():
     assert handle.set_train_parallel_config.remote({"tp": 2}) == (("set_train_parallel_config", {"tp": 2}), {})
 
 
-@pytest.mark.asyncio
-async def test_health_retirement_blocks_new_permits_even_if_shutdown_times_out():
+def actor(identity):
+    return SimpleNamespace(_actor_id=SimpleNamespace(hex=lambda: identity), _get_local_state=lambda: "ALIVE")
+
+
+@pytest.fixture
+def rollout_owner():
     from threading import RLock
-    from unittest.mock import Mock
 
     from relax.distributed.ray.rollout import EngineGroupLifecycle, _EngineInitRecord
-    from relax.engine.inference.routing import RoutingError
-    from relax.utils.health_monitor import RolloutHealthMonitor
 
-    owner = RolloutManager.__ray_metadata__.modified_class(None, None, inference_only=True)
     group = SimpleNamespace(
-        all_engines=[
-            SimpleNamespace(_actor_id=SimpleNamespace(hex=lambda: "head"), _get_local_state=lambda: "ALIVE")
-            for _ in range(2)
-        ],
+        all_engines=[actor("head"), actor("peer")],
         nodes_per_engine=2,
         pending_shutdown_indices=set(),
         engine_init_records={i: _EngineInitRecord({"url": "http://engine"}) for i in range(2)},
@@ -47,14 +44,32 @@ async def test_health_retirement_blocks_new_permits_even_if_shutdown_times_out()
         is_scaled_out=False,
         lifecycle_status=EngineGroupLifecycle.ACTIVE,
     )
+    owner = RolloutManager.__ray_metadata__.modified_class(None, None, inference_only=True)
+    owner.requires_weight_confirmation = True
+    owner.synced_actor_ids = set()
     owner.servers = {"default": SimpleNamespace(engine_groups=[group], router_ip="router", router_port=80)}
     owner._engine_lifecycle_lock = RLock()
     owner._engine_actor_states = SimpleNamespace(Name=str)
     owner._training_weight_updating = False
     owner._scale_out_weight_updating = False
-    owner.synced_actor_ids = {"head"}
+    owner.get_rollout_engines_and_lock = lambda: ([group.all_engines[0]], None, 0, [], [])
+    owner.register_recovered_engines = lambda ids: None
     owner.memory_ready = True
     owner.state = LifecycleState.READY
+    return owner
+
+
+@pytest.mark.asyncio
+async def test_health_retirement_blocks_new_permits_even_if_shutdown_times_out(rollout_owner):
+    from unittest.mock import Mock
+
+    from relax.engine.inference.routing import RoutingError
+    from relax.utils.health_monitor import RolloutHealthMonitor
+
+    owner = rollout_owner
+    owner.requires_weight_confirmation = False
+    owner.synced_actor_ids.update(("head", "peer"))
+    group = owner.servers["default"].engine_groups[0]
     observed = []
 
     def shutdown():
@@ -72,17 +87,80 @@ async def test_health_retirement_blocks_new_permits_even_if_shutdown_times_out()
 
 
 @pytest.mark.asyncio
-async def test_internal_generation_waits_for_weight_update_then_resumes():
+async def test_replacement_during_dcs_sync_needs_its_own_base_weights(rollout_owner):
+    owner = rollout_owner
+    group = owner.servers["default"].engine_groups[0]
+
+    async def publish(version, *, replace=False, base=True):
+        token = await owner.begin_weight_update("dcs")
+        await owner.capture_dcs_recipients(token)
+        if replace:
+            group.all_engines[1] = actor("replacement")
+        await owner.pool_call(
+            "register_recovered_engines",
+            ["head"],
+            weight_token=token,
+            weight_version=version,
+            base_weights_confirmed=base,
+        )
+        await owner.end_weight_update(token, version)
+        snapshot = (await owner.snapshot()).models[0]
+        assert snapshot.required_weight_version == version
+        assert snapshot.admission == bool(owner.route_target("default"))
+        return snapshot
+
+    assert (await publish("1")).admission
+    assert not (await publish("2", replace=True)).admission
+    assert not (await publish("3", base=False)).admission
+    recovered = await publish("4")
+    assert recovered.admission and recovered.replicas[0].weight_version == "4"
+
+
+def test_scaled_replica_receipt_belongs_to_all_members_and_current_version(rollout_owner):
+    pool = rollout_owner
+    group = pool.servers["default"].engine_groups[0]
+    group.is_scaled_out = True
+    pool.required_weight_version = "2"
+    pool._seed_sync_receipts = {"head": (("head", "peer"), "1")}
+    assert pool.route_target("default") is None
+    pool._seed_sync_receipts["head"] = (("head", "peer"), "2")
+    assert pool.route_target("default") == "http://router:80"
+    group.all_engines[1] = actor("replacement")
+    assert pool.route_target("default") is None
+    assert not pool.observe(ready=True, state=LifecycleState.READY)[0].admission
+
+
+@pytest.mark.asyncio
+async def test_pd_router_needs_current_versions_on_prefill_and_decode(rollout_owner):
+    from copy import copy
+
+    owner = rollout_owner
+    groups = owner.servers["default"].engine_groups
+    prefill = groups[0]
+    prefill.worker_type = "prefill"
+    decode = copy(prefill)
+    decode.worker_type = "decode"
+    decode.rank_offset = 2
+    decode.all_engines = [actor("decode-head"), actor("decode-peer")]
+    groups.append(decode)
+    for version, heads, expected in (("1", ["head"], False), ("2", ["head", "decode-head"], True)):
+        token = await owner.begin_weight_update("dcs")
+        await owner.capture_dcs_recipients(token)
+        await owner.pool_call("register_recovered_engines", heads, weight_token=token, weight_version=version)
+        await owner.end_weight_update(token, version)
+        assert bool(owner.route_target("default")) == expected
+        assert (await owner.snapshot()).models[0].admission == expected
+
+
+@pytest.mark.asyncio
+async def test_internal_generation_waits_for_weight_update_then_resumes(rollout_owner):
     import httpx
 
     from relax.engine.inference.executor import InferenceRequestExecutor
 
-    owner = RolloutManager.__ray_metadata__.modified_class(None, None, inference_only=True)
-    owner.servers = {"default": object()}
-    owner.route_target = lambda _: "http://router"
-    owner.memory_ready = True
-    owner.state = LifecycleState.READY
+    owner = rollout_owner
     token = await owner.begin_weight_update()
+    await owner.pool_call("get_rollout_engines_and_lock", weight_token=token)
     remote = SimpleNamespace(
         **{
             name: SimpleNamespace(remote=getattr(owner, name))
@@ -110,15 +188,14 @@ async def test_internal_generation_waits_for_weight_update_then_resumes():
         await asyncio.wait_for(waiting.wait(), timeout=2)
         assert not generation.done()
         assert not sent
-        await owner.end_weight_update(token)
+        await owner.end_weight_update(token, "1")
         assert await asyncio.wait_for(generation, 2) == {"text": "continued"}
     assert not owner.ledger.permits
 
 
 @pytest.mark.asyncio
-async def test_error_stream_drain_waits_for_backend_idle():
-    owner = RolloutManager.__ray_metadata__.modified_class(None, None, inference_only=True)
-    owner.servers = {"default": SimpleNamespace()}
+async def test_error_stream_drain_waits_for_backend_idle(rollout_owner):
+    owner = rollout_owner
     flushed = asyncio.Event()
     entered = asyncio.Event()
 

@@ -327,7 +327,6 @@ class TestSyncWeightsFromSeedEngine:
 
         assert ok is False
         sync.assert_awaited_once()
-        manager._weight_sync_lock.release.remote.assert_called_once()
         new.continue_generation.remote.assert_not_called()
 
     @pytest.mark.asyncio
@@ -480,26 +479,12 @@ class TestSyncWeightsFromSeedEngine:
         seed.init_weights_send_group_for_remote_instance.remote.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_lock_acquired_and_released(self, patch_async_helpers):
-        """The weight_sync_lock is acquired and released."""
-        seed = make_mock_engine(url="http://seed:1", weight_version="v1")
-        g = make_engine_group(engines=[seed])
-        srv = make_rollout_server(engine_groups=[g])
-        manager = create_test_manager(servers={"default": srv})
-
-        await manager._sync_weights_from_seed_engine(
-            [make_mock_engine()],
-            timeout=60,
-            model_name="default",
-        )
-        manager._weight_sync_lock.acquire.remote.assert_called()
-        manager._weight_sync_lock.release.remote.assert_called()
-
-    @pytest.mark.asyncio
     async def test_scale_out_claims_lifecycle_owner_before_weight_sync_lock(self, patch_async_helpers):
         seed = make_mock_engine(url="http://seed:1", weight_version="v1")
         group = make_engine_group(engines=[seed])
-        server = make_rollout_server(engine_groups=[group])
+        server = make_rollout_server(
+            engine_groups=[group, make_engine_group(engines=[make_mock_engine()], is_scaled_out=True)]
+        )
         manager = create_test_manager(servers={"default": server})
 
         def acquire_lock():
@@ -508,13 +493,9 @@ class TestSyncWeightsFromSeedEngine:
 
         manager._weight_sync_lock.acquire.remote.side_effect = acquire_lock
 
-        ok = await manager._sync_weights_from_seed_engine(
-            [make_mock_engine()],
-            timeout=60,
-            model_name="default",
-        )
+        result = await manager.sync_weights_for_scaled_out_engines("default", timeout=60)
 
-        assert ok is True
+        assert result["success"] is True
         assert manager._scale_out_weight_updating is False
         manager._weight_sync_lock.release.remote.assert_called_once()
 
@@ -533,16 +514,14 @@ class TestSyncWeightsFromSeedEngine:
             {"success": False, "message": "NCCL error"}
         )
         group = make_engine_group(engines=[seed])
-        server = make_rollout_server(engine_groups=[group])
+        server = make_rollout_server(
+            engine_groups=[group, make_engine_group(engines=[make_mock_engine()], is_scaled_out=True)]
+        )
         manager = create_test_manager(servers={"default": server})
 
-        ok = await manager._sync_weights_from_seed_engine(
-            [make_mock_engine()],
-            timeout=60,
-            model_name="default",
-        )
+        result = await manager.sync_weights_for_scaled_out_engines("default", timeout=60)
 
-        assert ok is False
+        assert result["success"] is False
         manager._weight_sync_lock.acquire.remote.assert_called()
         # P0 invariant: the shared training lock is released even when sync fails.
         manager._weight_sync_lock.release.remote.assert_called()
@@ -578,6 +557,11 @@ class TestSyncWeightsForScaledOutEngines:
         srv = make_rollout_server(engine_groups=[g_init, g_scaled])
         manager = create_test_manager(servers={"default": srv})
 
-        result = await manager.sync_weights_for_scaled_out_engines()
+        e_scaled._actor_id.hex.return_value = "scaled"
+        stale = await manager.sync_weights_for_scaled_out_engines(required_version="v2")
+        assert not stale["success"]
+        assert "scaled" not in manager._seed_sync_receipts
+        result = await manager.sync_weights_for_scaled_out_engines(required_version="v1")
+        assert manager._seed_sync_receipts["scaled"] == (("scaled",), "v1")
         assert result["success"] is True
         assert result["synced_count"] == 1

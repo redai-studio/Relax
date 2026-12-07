@@ -147,6 +147,7 @@ def remove_dead_router_worker(
                     body = response.json()
                     if (response.status_code, body.get("code")) in (
                         (400, "BAD_REQUEST"),
+                        (409, "WORKER_BUSY"),
                         (500, "INTERNAL_SERVER_ERROR"),
                     ) and isinstance(body.get("error"), str):
                         cleanup.delete_requested = False
@@ -385,7 +386,7 @@ def _resolve_external_model_arch(package_name):
     return None
 
 
-def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
+def launch_server_process(server_args: ServerArgs, *, owner: "SGLangEngine") -> None:
     multiprocessing.set_start_method("spawn", force=True)
 
     # Each SGLang patch is controlled by its own env flag and applied
@@ -402,17 +403,17 @@ def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
 
     p = multiprocessing.Process(target=_launch_server_with_patches, args=(server_args, os.getpid()))
     p.start()
+    # Publish ownership before the health check so shutdown can clean up on failure.
+    owner.process = p
 
     if server_args.node_rank != 0:
-        return p
+        return
 
     _wait_server_healthy(
         base_url=server_args.url(),
         api_key=server_args.api_key,
         is_process_alive=lambda: p.is_alive(),
     )
-
-    return p
 
 
 def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
@@ -689,7 +690,7 @@ class SGLangEngine(RayActor):
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        self.process = launch_server_process(server_args)
+        launch_server_process(server_args, owner=self)
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
@@ -1036,7 +1037,7 @@ class SGLangEngine(RayActor):
                 raise TimeoutError("Timeout while flushing cache.")
             time.sleep(1)
 
-    def shutdown(self):
+    def shutdown(self) -> None:
         if self.args.rollout_external:
             if self.unregister_from_router(wait_for_removal=True, timeout=5.0) is False:
                 raise RuntimeError("External worker router removal is unconfirmed")
@@ -1046,7 +1047,7 @@ class SGLangEngine(RayActor):
         try:
             # Address allocation can fail before init creates server attributes.
             if hasattr(self, "server_host") and hasattr(self, "server_port"):
-                if self.unregister_from_router(timeout=5.0) is False:
+                if self.unregister_from_router(wait_for_removal=True, timeout=5.0) is False:
                     raise RuntimeError("Worker router removal is unconfirmed")
         finally:
             process = getattr(self, "process", None)
@@ -1156,8 +1157,20 @@ class SGLangEngine(RayActor):
             pass
         return {"pid": os.getpid(), "node_id": node_id}
 
-    def register_to_router(self, bootstrap_port: int | None = None, strict: bool = True) -> bool:
+    def register_to_router(
+        self,
+        bootstrap_port: int | None = None,
+        strict: bool = True,
+    ) -> bool:
         required = getattr(self, "_require_router_registration", False)
+        router_version = parse(sglang_router.__version__)
+        deferred_registration = (
+            not required
+            and router_version >= parse("0.3.0")
+            and not self.args.use_slime_router
+            and (getattr(self, "_skip_router_registration", False) or getattr(self, "_is_scaled_out", False))
+        )
+        track_registration = required or deferred_registration
         if self.node_rank != 0:
             return True
         if not self.router_ip or not self.router_port:
@@ -1176,9 +1189,24 @@ class SGLangEngine(RayActor):
                 self._wait_for_registered_pd_worker()
                 self._router_registration_pending = False
                 return True
+            if deferred_registration:
+                if self._router_unregister_submitted:
+                    return False
+                if getattr(self, "_router_registration_pending", False):
+                    # Job status and the physical UUID are both keyed by URL.
+                    # Another POST could hide a still-running AddWorker.
+                    if self._router_worker_id is None:
+                        self._router_worker_id = self._find_owned_physical_router_worker(worker_url, timeout=5)
+                    return self._router_worker_id is not None and not getattr(
+                        self, "_router_registration_outcome_unknown", False
+                    )
+                if self._router_worker_id is not None:
+                    # Strict removal settled the AddWorker and may still be
+                    # waiting for its DELETE to take effect.
+                    return False
             if required and self.worker_type == "prefill" and bootstrap_port is None:
                 bootstrap_port = self._router_bootstrap_port
-            if parse(sglang_router.__version__) <= parse("0.2.1") or self.args.use_slime_router:
+            if router_version <= parse("0.2.1") or self.args.use_slime_router:
                 if self.worker_type != "regular":
                     msg = "pd disaggregation is not supported in old router or slime router."
                     if strict:
@@ -1186,36 +1214,32 @@ class SGLangEngine(RayActor):
                     logger.warning(msg)
                     return False
                 response = requests.post(
-                    f"http://{self.router_ip}:{self.router_port}/add_worker?url={worker_url}",
-                    timeout=30,
+                    f"http://{self.router_ip}:{self.router_port}/add_worker?url={worker_url}", timeout=30
                 )
             else:
                 payload = {
                     "url": worker_url,
                     "worker_type": self.worker_type,
                 }
-                if (required or getattr(self, "_is_scaled_out", False)) and parse(sglang_router.__version__) >= parse(
-                    "0.3.0"
-                ):
+                if track_registration and router_version >= parse("0.3.0"):
                     payload["labels"] = {"relax_actor_id": ray.get_runtime_context().get_actor_id()}
                 if self.worker_type == "prefill" and bootstrap_port is not None:
                     payload["bootstrap_port"] = bootstrap_port
-                if required:
+                if track_registration:
                     # The router may accept the worker before its HTTP response
                     # is lost. Reconcile that mutation instead of posting twice.
                     self._router_registration_pending = True
+                    self._router_registration_outcome_unknown = False
                     self._router_worker_id = None
                 try:
                     response = requests.post(
-                        f"http://{self.router_ip}:{self.router_port}/workers",
-                        json=payload,
-                        timeout=30,
+                        f"http://{self.router_ip}:{self.router_port}/workers", json=payload, timeout=30
                     )
                 except ConnectTimeout:
-                    if required:
+                    if track_registration:
                         self._router_registration_pending = False
                     raise
-                if required and response.status_code >= 400:
+                if track_registration and response.status_code >= 400:
                     # Client rejections and the router's queue errors prove
                     # that no registration was submitted. A gateway timeout
                     # or an unrecognized server error can still hide acceptance.
@@ -1229,12 +1253,17 @@ class SGLangEngine(RayActor):
                             isinstance(body, dict)
                             and body.get("code") == "INTERNAL_SERVER_ERROR"
                             and isinstance(body.get("error"), str)
+                            and (
+                                body["error"] == "Job queue not initialized"
+                                or body["error"] == "Job queue shutting down: AppContext dropped"
+                                or body["error"].startswith("Job queue full: ")
+                            )
                         )
                     if rejected:
                         self._router_registration_pending = False
             response.raise_for_status()
             self._router_worker_id = None
-            if parse(sglang_router.__version__) > parse("0.2.1") and not self.args.use_slime_router:
+            if router_version > parse("0.2.1") and not self.args.use_slime_router:
                 try:
                     response_payload = response.json()
                 except ValueError:
@@ -1261,27 +1290,45 @@ class SGLangEngine(RayActor):
                 self._router_registration_pending = True
                 self._wait_for_registered_pd_worker()
                 self._router_registration_pending = False
+            if deferred_registration and self._router_worker_id is None:
+                return False
             logger.info(f"Registered engine {worker_url} to router {self.router_ip}:{self.router_port}")
             return True
         except Exception as e:
             logger.warning(f"Failed to register engine to router: {e}")
             return False
 
+    def _read_router_workers(self, timeout: float) -> list[dict]:
+        response = requests.get(f"http://{self.router_ip}:{self.router_port}/workers", timeout=timeout)
+        response.raise_for_status()
+        return response.json()["workers"]
+
+    def _find_owned_physical_router_worker(self, worker_url: str, timeout: float) -> str | None:
+        actor_id = ray.get_runtime_context().get_actor_id()
+        physical_ids = set()
+        for worker in self._read_router_workers(timeout):
+            if router_worker_base_url(worker["url"]) != worker_url:
+                continue
+            metadata = worker.get("metadata")
+            if not isinstance(metadata, dict) or metadata.get("relax_actor_id") != actor_id:
+                return None
+            if worker["url"] == worker_url:
+                worker_id = worker.get("id")
+            else:
+                # The patched Router exposes the physical UUID in rank metadata.
+                worker_id = metadata.get("relax_physical_worker_id")
+            if not isinstance(worker_id, str) or not worker_id:
+                return None
+            physical_ids.add(worker_id)
+        return physical_ids.pop() if len(physical_ids) == 1 else None
+
     def _wait_for_router_removal(self, worker_url: str, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
         last_error = None
         while True:
             try:
-                response = requests.get(
-                    f"http://{self.router_ip}:{self.router_port}/workers",
-                    timeout=min(5.0, max(1.0, deadline - time.monotonic())),
-                )
-                response.raise_for_status()
-                workers = response.json().get("workers", [])
-                if not any(
-                    isinstance(worker, dict) and router_worker_base_url(worker.get("url", "")) == worker_url
-                    for worker in workers
-                ):
+                workers = self._read_router_workers(min(5.0, max(1.0, deadline - time.monotonic())))
+                if not any(router_worker_base_url(worker["url"]) == worker_url for worker in workers):
                     return True
                 last_error = None
             except Exception as e:
@@ -1307,6 +1354,18 @@ class SGLangEngine(RayActor):
             return removed
 
         try:
+            if (
+                router_version >= parse("0.3.0")
+                and not self.args.use_slime_router
+                and self._router_worker_id is None
+                and getattr(self, "_router_registration_pending", False)
+            ):
+                self._router_worker_id = self._find_owned_physical_router_worker(worker_url, timeout=min(5.0, timeout))
+                if self._router_worker_id is None:
+                    logger.warning(
+                        "Cannot confirm Router registration for %s without its physical worker UUID", worker_url
+                    )
+                    return False
             if router_version <= parse("0.2.1") or self.args.use_slime_router:
                 response = requests.post(
                     f"http://{self.router_ip}:{self.router_port}/remove_worker?url={worker_url}",
@@ -1318,8 +1377,55 @@ class SGLangEngine(RayActor):
                     timeout=timeout,
                 )
             elif self._router_worker_id is not None:
+                worker_endpoint = (
+                    f"http://{self.router_ip}:{self.router_port}/workers/{quote(self._router_worker_id, safe='')}"
+                )
+                if wait_for_removal and getattr(self, "_router_registration_pending", False):
+                    # The add and remove jobs can run concurrently.
+                    deadline = time.monotonic() + timeout
+                    while (remaining := deadline - time.monotonic()) > 0:
+                        status = requests.get(worker_endpoint, timeout=min(5.0, remaining))
+                        if status.status_code == 404:
+                            logger.warning(
+                                "Cannot confirm Router removal for %s: GET %s returned 404 while AddWorker was pending. "
+                                "For an external DP-aware Router, upgrade to the Relax-built wheel that supports "
+                                "physical worker UUID status queries before using elastic scaling.",
+                                worker_url,
+                                worker_endpoint,
+                            )
+                            return False
+                        status.raise_for_status()
+                        job = status.json().get("job_status")
+                        failed_add = (
+                            isinstance(job, dict)
+                            and job.get("job_type") == "AddWorker"
+                            and job.get("status") == "failed"
+                        )
+                        if failed_add:
+                            message = job.get("message")
+                            # The router also records errors from the waiter's
+                            # timeout or state lookup while AddWorker can run.
+                            if not isinstance(message, str) or not (
+                                message.startswith("Workflow failed at step ")
+                                or message.startswith("Failed to start local worker registration workflow:")
+                                or message.startswith("Failed to start external worker registration workflow:")
+                                or message in {"Workflow engines not initialized", "AppContext dropped"}
+                            ):
+                                self._router_registration_outcome_unknown = True
+                                return False
+                        if failed_add or (
+                            job is None and not getattr(self, "_router_registration_outcome_unknown", False)
+                        ):
+                            self._router_registration_pending = False
+                            timeout = deadline - time.monotonic()
+                            if timeout <= 0:
+                                return False
+                            break
+                        time.sleep(min(0.5, remaining))
+                    else:
+                        return False
                 response = requests.delete(
-                    f"http://{self.router_ip}:{self.router_port}/workers/{quote(self._router_worker_id, safe='')}",
+                    worker_endpoint,
                     timeout=timeout,
                 )
             else:
@@ -1348,6 +1454,10 @@ class SGLangEngine(RayActor):
                     )
                     return False
                 if exact_worker is None:
+                    if getattr(self, "_skip_router_registration", False) and not getattr(
+                        self, "_router_registration_pending", False
+                    ):
+                        return True
                     logger.warning(f"Worker {worker_url} not found in router during unregister.")
                     return False
 

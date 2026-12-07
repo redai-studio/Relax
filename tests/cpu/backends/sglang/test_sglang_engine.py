@@ -8,12 +8,11 @@ from unittest.mock import Mock
 
 import pytest
 
-
-pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
+from tests.cpu.backends.sglang.test_router_registration import sglang_engine_module as sglang_engine_module
 
 
 @pytest.mark.parametrize("node_rank", [0, 1])
-def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeypatch, sglang_engine_module, node_rank):
+def test_launch_server_process_records_owner_before_head_waits(monkeypatch, sglang_engine_module, node_rank):
     module = sglang_engine_module
     events = []
 
@@ -22,7 +21,13 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     process.is_alive.return_value = True
     multiprocessing = SimpleNamespace(set_start_method=Mock(), Process=Mock(return_value=process))
 
-    wait = Mock(side_effect=lambda **_kwargs: events.append("wait"))
+    owner = SimpleNamespace(process=None)
+
+    def record_wait(**kwargs):
+        assert owner.process is process
+        events.append("wait")
+
+    wait = Mock(side_effect=record_wait)
     monkeypatch.setattr(module, "multiprocessing", multiprocessing)
     monkeypatch.setattr(module, "_wait_server_healthy", wait)
     monkeypatch.setattr(module.os, "getpid", lambda: 123)
@@ -30,7 +35,8 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     server_args = SimpleNamespace(node_rank=node_rank, url=lambda: "http://worker:8000", api_key="api_key")
 
-    assert module.launch_server_process(server_args) is process
+    module.launch_server_process(server_args, owner=owner)
+    assert owner.process is process
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
     multiprocessing.Process.assert_called_once_with(target=module._launch_server_with_patches, args=(server_args, 123))

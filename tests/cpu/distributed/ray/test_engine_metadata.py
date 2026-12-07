@@ -87,6 +87,11 @@ def make_manager(engines, refs):
     group.engine_init_records = {slot: SimpleNamespace(value=ref) for slot, ref in enumerate(refs)}
     server = rollout.RolloutServer(engine_groups=[group], router_ip="127.0.0.1", router_port=3000, model_name="actor")
     manager = object.__new__(rollout.RolloutManager.__ray_metadata__.modified_class)
+    manager._engine_lifecycle_lock = threading.RLock()
+    manager._scale_out_weight_updating = False
+    manager._weight_sync_lock = MagicMock()
+    manager._weight_sync_lock.acquire.remote.return_value = InitResult(True)
+    manager._weight_sync_lock.release.remote.return_value = InitResult(None)
     manager._engine_actor_states = ActorState
     manager.servers = {"actor": server}
     manager.args = SimpleNamespace(

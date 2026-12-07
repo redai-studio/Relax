@@ -395,12 +395,13 @@ class TestRetryOnBindFailure:
         seed = make_seed_engine(node)
         new = make_new_engine()
         group = make_engine_group(engines=[seed])
-        manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[group])})
+        scaled_group = make_engine_group(engines=[new], is_scaled_out=True)
+        manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[group, scaled_group])})
 
         # Drive the FULL sync path so the lock acquire/release is exercised.
-        ok = await manager._sync_weights_from_seed_engine([new], timeout=60)
+        result = await manager.sync_weights_for_scaled_out_engines("default", timeout=60)
 
-        assert ok is False
+        assert result["success"] is False
         # (1) Port-hardening retry restored: full bounded attempts, not a
         # single-shot abort.
         assert node.init_calls == manager._WEIGHT_SYNC_MAX_INIT_ATTEMPTS

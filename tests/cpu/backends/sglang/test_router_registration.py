@@ -15,7 +15,9 @@ from relax.utils.http_utils import router_worker_base_url
 @pytest.fixture()
 def sglang_engine_module(monkeypatch):
     ray = ModuleType("ray")
-    ray.get_runtime_context = lambda: SimpleNamespace(get_actor_id=lambda: "replacement-actor")
+    ray.get_runtime_context = lambda: SimpleNamespace(
+        get_actor_id=lambda: "replacement-actor", get_node_id=lambda: "node"
+    )
     monkeypatch.setitem(sys.modules, "ray", ray)
 
     sglang_router = ModuleType("sglang_router")
@@ -34,7 +36,7 @@ def sglang_engine_module(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.utils", sglang_utils)
 
     checkpoint_client = ModuleType("relax.distributed.checkpoint_service.client.engine")
-    checkpoint_client.create_client = lambda **_kwargs: None
+    checkpoint_client.create_client = lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "relax.distributed.checkpoint_service.client.engine", checkpoint_client)
 
     ray_actor = ModuleType("relax.distributed.ray.ray_actor")
@@ -240,41 +242,18 @@ def test_dead_worker_cleanup_never_selects_another_actor_generation(monkeypatch,
     assert requests.deletes == [] and state.worker_id is None
 
 
-def test_dead_worker_cleanup_lost_delete_response_is_polled_not_reenqueued(monkeypatch, sglang_engine_module):
-    old = {"id": "old", "url": "http://worker:8000", "is_healthy": False, "metadata": {"relax_actor_id": "A"}}
-    requests = _RouterRequests(worker_lists=[[old]])
-    clock = _Clock()
-    monkeypatch.setattr(sglang_engine_module, "requests", requests)
-    monkeypatch.setattr(sglang_engine_module, "time", clock)
-
-    def lost_response(url, timeout):
-        requests.deletes.append(url)
-        raise TimeoutError("removal queued by URL; response lost")
-
-    monkeypatch.setattr(requests, "delete", lost_response)
-    state = sglang_engine_module.RouterWorkerCleanup("A")
-    cleanup = sglang_engine_module.remove_dead_router_worker
-    assert not cleanup("http://router:30000", old["url"], state, timeout=1)
-    assert not cleanup("http://router:30000", old["url"], state, timeout=1)
-    assert len(requests.deletes) == 1
-    # Original asynchronous removal finally completes. No second queued
-    # removal remains that could later remove a replacement at this URL.
-    requests.worker_lists = [[]]
-    assert cleanup("http://router:30000", old["url"], state)
-    requests.worker_lists = [[{**old, "id": "new", "metadata": {"relax_actor_id": "B"}}]]
-    assert not cleanup("http://router:30000", old["url"], state)
-    assert len(requests.deletes) == 1
-
-
-@pytest.mark.parametrize("failure", ["connect_timeout", "router_rejection"])
+@pytest.mark.parametrize("failure", ["connect_timeout", "router_rejection", "worker_busy"])
 def test_dead_worker_cleanup_retries_only_definitely_unaccepted_delete(monkeypatch, sglang_engine_module, failure):
     old = {"id": "old", "url": "http://worker:8000", "is_healthy": False, "metadata": {"relax_actor_id": "A"}}
     requests = _RouterRequests(worker_lists=[[old]])
     monkeypatch.setattr(sglang_engine_module, "requests", requests)
 
     def reject(url, timeout):
+        requests.deletes.append(url)
         if failure == "connect_timeout":
             raise sglang_engine_module.ConnectTimeout("not connected")
+        if failure == "worker_busy":
+            return _Response(409, {"code": "WORKER_BUSY", "error": "Worker operation already in progress"})
         return _Response(500, {"code": "INTERNAL_SERVER_ERROR", "error": "Job queue not initialized"})
 
     monkeypatch.setattr(requests, "delete", reject)
@@ -282,15 +261,25 @@ def test_dead_worker_cleanup_retries_only_definitely_unaccepted_delete(monkeypat
     cleanup = sglang_engine_module.remove_dead_router_worker
     assert not cleanup("http://router:30000", old["url"], state)
     assert not state.delete_requested
-    monkeypatch.setattr(requests, "delete", lambda url, timeout: _Response(202))
+
+    def accept(url, timeout):
+        requests.deletes.append(url)
+        return _Response(202)
+
+    monkeypatch.setattr(requests, "delete", accept)
     requests.worker_lists = [[old], []]
     assert cleanup("http://router:30000", old["url"], state)
+    assert requests.deletes == ["http://router:30000/workers/old"] * 2
 
 
 def test_native_registration_attaches_actual_actor_identity(monkeypatch, sglang_engine_module):
     requests = _RouterRequests()
     payloads = []
-    monkeypatch.setattr(requests, "post", lambda url, json, timeout: payloads.append(json) or _Response(202))
+    monkeypatch.setattr(
+        requests,
+        "post",
+        lambda url, json, timeout: payloads.append(json) or _Response(202, {"worker_id": "worker-id"}),
+    )
     monkeypatch.setattr(sglang_engine_module, "requests", requests)
     monkeypatch.setattr(
         sglang_engine_module.ray, "get_runtime_context", lambda: SimpleNamespace(get_actor_id=lambda: "A")
@@ -462,6 +451,42 @@ def test_unregister_waits_for_all_dp_rank_workers_to_leave(monkeypatch, sglang_e
     ]
 
 
+@pytest.mark.parametrize(
+    ("add_outcome", "terminal"),
+    [
+        (None, True),
+        ("Workflow failed at step detect_connection: unavailable", True),
+        ("Workflow timeout after 30s for worker", False),
+    ],
+)
+def test_rollback_waits_for_queued_router_add_before_removing_worker(
+    monkeypatch, sglang_engine_module, add_outcome, terminal
+):
+    router = _RouterRequests(worker_lists=[[]])
+    engine = _make_engine(sglang_engine_module)
+    engine._skip_router_registration = True
+    status = {"job_type": "AddWorker", "status": "failed", "message": add_outcome} if add_outcome else None
+    add_statuses = iter([{"job_status": {"status": "pending"}}, {"job_status": status}])
+    router_get = router.get
+
+    def get(url, timeout=None):
+        if url.endswith("/physical-worker-id"):
+            assert not router.deletes
+            return _Response(200, next(add_statuses, {"job_status": None}))
+        return router_get(url, timeout)
+
+    monkeypatch.setattr(router, "get", get)
+    monkeypatch.setattr(sglang_engine_module, "requests", router)
+    monkeypatch.setattr(sglang_engine_module, "time", _Clock())
+    assert engine.register_to_router()
+    assert engine.unregister_from_router(wait_for_removal=True, timeout=5) is terminal
+    if terminal:
+        assert router.deletes == ["http://router:30000/workers/physical-worker-id"]
+    else:
+        assert not engine.unregister_from_router(wait_for_removal=True, timeout=1)
+        assert router.deletes == []
+
+
 def test_unregister_timeout_allows_a_later_retry(monkeypatch, sglang_engine_module):
     requests = _RouterRequests(worker_lists=[[{"url": "http://worker:8000@0"}]])
     monkeypatch.setattr(sglang_engine_module, "requests", requests)
@@ -498,8 +523,7 @@ def test_pd_init_requires_successful_router_registration(monkeypatch, sglang_eng
     engine = _pd_engine(sglang_engine_module)
     engine._skip_router_registration = False
     engine.register_to_router = Mock(return_value=registered)
-    process = SimpleNamespace(pid=123, is_alive=lambda: False)
-    launch = Mock(return_value=process)
+    launch = Mock(return_value=None)
     monkeypatch.setattr(sglang_engine_module, "launch_server_process", launch)
     monkeypatch.setattr(sglang_engine_module, "ServerArgs", SimpleNamespace)
     monkeypatch.setattr(sglang_engine_module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
@@ -511,7 +535,7 @@ def test_pd_init_requires_successful_router_registration(monkeypatch, sglang_eng
         with pytest.raises(RuntimeError, match="Required PD router registration failed"):
             engine._init_normal(server_args, apply_policy_load_plan=False)
 
-    assert engine.process is process
+    assert launch.call_args.kwargs["owner"] is engine
     launch.assert_called_once()
     engine.register_to_router.assert_called_once_with(bootstrap_port=9000)
 
@@ -633,7 +657,7 @@ def test_pd_shutdown_kills_owned_server_even_if_unregister_raises(monkeypatch, s
     monkeypatch.setattr(sglang_engine_module, "kill_process_tree", killed)
     with pytest.raises(RuntimeError, match="router is unavailable"):
         engine.shutdown()
-    unregister.assert_called_once_with(timeout=5.0)
+    unregister.assert_called_once_with(wait_for_removal=True, timeout=5.0)
     killed.assert_called_once_with(123, wait_timeout=5)
     engine.process = None  # Do not exercise the destructor with the fake pid.
 

@@ -193,7 +193,13 @@ async def test_ray_native_scale_out_inherits_canonical_model_override():
 async def test_router_false_is_registration_failure():
     manager = create_test_manager()
     engine = make_mock_engine()
-    engine.register_to_router.remote.return_value = AwaitableValue(False)
+
+    def reject_registration():
+        assert manager._scale_out_weight_updating
+        manager._weight_sync_lock.release.remote.assert_not_called()
+        return AwaitableValue(False)
+
+    engine.register_to_router.remote.side_effect = reject_registration
     server = make_rollout_server()
     request = ScaleOutRequest(request_id="test", status=ScaleOutStatus.CREATING)
     manager._health_check_engines = AsyncMock(return_value=True)
@@ -208,6 +214,9 @@ async def test_router_false_is_registration_failure():
     assert result.success is False
     assert result.group is None
     assert result.reason is not None and result.reason.category is ScaleOutFailureCategory.ROUTER_REGISTRATION_FAILED
+    assert "Router rejected 1 engine" in result.reason.detail
+    manager._weight_sync_lock.release.remote.assert_called_once()
+    assert not manager._scale_out_weight_updating
 
 
 @pytest.mark.asyncio

@@ -77,7 +77,7 @@ def test_global_restart_disposes_owner_before_deleting_deployments(monkeypatch, 
     controller.serve_dict = {controller_module.ROLES.rollout: SimpleNamespace(_stop_heartbeat_thread=Mock())}
     events = []
     controller._cancel_pending_tasks = lambda: events.append("cancel")
-    controller._dispose_rollout_manager = lambda: events.append("dispose")
+    controller._dispose_rollout_manager = Mock(side_effect=lambda: events.append("dispose") or True)
     monkeypatch.setattr(controller_module, "recovery_load_path", lambda config: None)
 
     class ReachedDeletion(BaseException):

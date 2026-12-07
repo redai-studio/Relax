@@ -229,12 +229,15 @@ def create_test_manager(args=None, servers=None):
     manager._inference_only = False
     manager._engine_shutdown_confirmed = False
     manager._unconfirmed_rollback_engines = []
+    manager._unconfirmed_rollback_placement_groups = []
     manager._engine_actor_states = _get_engine_actor_states()
     manager.servers = servers if servers is not None else {}
     manager._scale_out_requests = {}
     manager._scale_in_requests = {}
     manager._engine_lifecycle_lock = threading.RLock()
     manager._training_weight_updating = False
+    manager._seed_is_current = None
+    manager._seed_sync_receipts = {}
     manager._scale_out_weight_updating = False
     manager._next_engine_rank = max(
         (

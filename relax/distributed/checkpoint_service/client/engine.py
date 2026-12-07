@@ -307,32 +307,42 @@ class CheckpointEngineClient:
         logger.info(f"get topology: {data}")
         if not actor_fwd_only and not data.get("nodes", {}).get("rollout"):
             logger.warning("update_weights_for_rollout: no rollout nodes in DCS topology; push will be a no-op")
-        if not actor_fwd_only:
-            if self._backend._lora_adapter_mode:
-                # The topology was broadcast to every rank. A new generation needs
-                # both the frozen base and the adapter, even after a delta skip.
-                requested = {
-                    (info.get("metadata") or {}).get("actor_id") for info in data["nodes"].get("rollout", {}).values()
-                }
-                if requested - self._confirmed_adapter_recipients:
-                    self._backend._lora_sync.base_sync_done = False
-                    self._backend._lora_sync.adapter_loaded = False
-            self._backend.init_process_group_for_rollout(data)
-        self._backend.update_weights_for_rollout(rollout_only, actor_fwd_only)
-        logger.info("Weights updated for rollout role.")
-        if actor_fwd_only:
-            return []
-        # A publishable generation must have received every PP stage (each PP source prunes
-        # independently; health checks may prune recipients).
+        # Report transport errors in the same collective as successful PP
+        # recipients. Otherwise a failed rank can enter lock cleanup while its
+        # peers are still waiting in this gather.
         recipients = None
-        if self._backend._is_pp_src_rank:
-            recipients = {
-                actor_id
-                for info in self._backend.rollout_topology.values()
-                if (actor_id := (info.get("metadata") or {}).get("actor_id"))
-            }
+        try:
+            if not actor_fwd_only:
+                if self._backend._lora_adapter_mode:
+                    # The topology was broadcast to every rank. A new generation needs
+                    # both the frozen base and the adapter, even after a delta skip.
+                    requested = {
+                        (info.get("metadata") or {}).get("actor_id")
+                        for info in data["nodes"].get("rollout", {}).values()
+                    }
+                    if requested - self._confirmed_adapter_recipients:
+                        self._backend._lora_sync.base_sync_done = False
+                        self._backend._lora_sync.adapter_loaded = False
+                self._backend.init_process_group_for_rollout(data)
+            self._backend.update_weights_for_rollout(rollout_only, actor_fwd_only)
+            logger.info("Weights updated for rollout role.")
+            # A publishable generation must have received every PP stage (each PP source prunes
+            # independently; health checks may prune recipients).
+            if not actor_fwd_only and self._backend._is_pp_src_rank:
+                recipients = {
+                    actor_id
+                    for info in self._backend.rollout_topology.values()
+                    if (actor_id := (info.get("metadata") or {}).get("actor_id"))
+                }
+        except Exception as exc:
+            recipients = f"{type(exc).__name__}: {exc}"
         all_recipients = [None] * dist.get_world_size(group=group)
         dist.all_gather_object(all_recipients, recipients, group=group)
+        for rank, receipt in enumerate(all_recipients):
+            if isinstance(receipt, str):
+                raise RuntimeError(f"DCS weight transfer failed on rank {rank}: {receipt}")
+        if actor_fwd_only:
+            return []
         sources = [ids for ids in all_recipients if ids is not None]
         confirmed = set.intersection(*sources) if sources else set()
         if self._backend._lora_adapter_mode:

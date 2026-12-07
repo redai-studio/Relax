@@ -1356,7 +1356,7 @@ class FSDPTrainRayActor(TrainRayActor):
                 logger.warning(f"[rollout {rollout_id}] metric flush skipped ({e}).")
 
     @managed_weight_update
-    def update_weights(self, *, offload_after_sync: bool = True) -> bool:
+    def update_weights(self, *, offload_after_sync: bool = True, weight_token: str | None = None) -> bool:
         """Stream the full transformer to every rollout engine (design doc
         10.3)."""
         if getattr(self.args, "debug_train_only", False):
@@ -1439,7 +1439,9 @@ class FSDPTrainRayActor(TrainRayActor):
 
         with timer("weight_sync"):
             try:
-                self._run_weight_transaction(manifest, iterator)
+                self._run_weight_transaction(
+                    manifest, iterator, **({"weight_token": weight_token} if weight_token else {})
+                )
             except WeightSyncError as exc:
                 # The streamed version is INVALID on some/all engines. Roll back the
                 # version bump so a whole-round retry rebuilds the manifest with the
@@ -1810,7 +1812,7 @@ class FSDPTrainRayActor(TrainRayActor):
             f"tp={self._ipc_tp} block_offset={self._ipc_block_offset}"
         )
 
-    def _run_weight_transaction(self, manifest, iterator) -> None:
+    def _run_weight_transaction(self, manifest, iterator, *, weight_token: str | None = None) -> None:
         """Stream the full transformer to the co-located engine(s) via CUDA
         IPC.
 
@@ -1842,7 +1844,11 @@ class FSDPTrainRayActor(TrainRayActor):
         engine_state = None
         local_error = None
         try:
-            engine_state = ray.get(self.rollout_manager.get_rollout_engines_and_lock.remote())
+            engine_state = ray.get(
+                self.rollout_manager.get_rollout_engines_and_lock.remote(
+                    **({"weight_token": weight_token} if weight_token else {})
+                )
+            )
         except Exception as exc:
             local_error = f"{type(exc).__name__}: {exc}"
         _raise_weight_sync_errors(
