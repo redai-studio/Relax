@@ -1,0 +1,8 @@
+**
+!examples/
+!examples/claude_code_harbor/
+!examples/claude_code_harbor/docker/
+!examples/claude_code_harbor/docker/Dockerfile
+!examples/claude_code_harbor/docker/image.py
+!examples/claude_code_harbor/docker/assets.lock.json
+!examples/claude_code_harbor/sandbox-runtime-0.0.77-apptainer.patch

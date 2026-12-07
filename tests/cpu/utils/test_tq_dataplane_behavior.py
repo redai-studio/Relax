@@ -377,6 +377,10 @@ def test_advantages_advances_after_actor_retires_final_batch(tq_factory, streami
                         partition_id=partition_id,
                         task_name="actor_train",
                     )
+                    if actor_meta.size == 0:
+                        # Streaming publishes one prompt group at a time; the
+                        # actor cannot retire until all eight identities exist.
+                        return result
                     assert actor_meta.size == 8
                     outputs = await self.async_get_data(actor_meta)
                     assert all(
@@ -392,16 +396,19 @@ def test_advantages_advances_after_actor_retires_final_batch(tq_factory, streami
             service = cls.__new__(cls)
             Base.__init__(service)
             service.config = Namespace(
+                use_opd=False,
                 num_rollout=2,
                 global_batch_size=8,
                 num_iters_per_train_update=1,
                 fully_async=True,
                 use_dynamic_batch_size=streaming,
                 true_on_policy_mode=True,
+                megatron_to_hf_mode="raw",
                 kl_coef=0,
                 use_kl_loss=False,
                 use_rollout_logprobs=True,
                 advantage_estimator="grpo",
+                n_samples_per_prompt=1,
             )
             service.data_system_client = real_client
             service._recovery = RecoveryGate(service.config, "advantages")

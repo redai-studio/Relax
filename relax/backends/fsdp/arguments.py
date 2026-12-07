@@ -651,7 +651,7 @@ def validate_generative_config(args: Namespace) -> None:
     # generative reference-policy flags above.
     _fail(
         errors,
-        float(getattr(args, "kl_coef", 0.0) or 0.0) != 0.0 or bool(args.use_kl_loss),
+        float(args.kl_coef or 0.0) != 0.0 or bool(args.use_kl_loss),
         "kl_coef/use_kl_loss are not supported for train_backend=fsdp.",
     )
     _fail(

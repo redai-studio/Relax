@@ -23,28 +23,27 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
         or getattr(text, "hidden_size", None) != hidden_size
     ):
         unsupported.append("requires the model visual width and R4 embeddings without DeepStack")
-    asynchronous = getattr(args, "fully_async", False) or getattr(args, "hybrid", False)
-    if is_offline or getattr(args, "train_backend", None) != "megatron" or not (args.colocate or asynchronous):
+    asynchronous = args.fully_async or args.hybrid
+    if is_offline or args.train_backend != "megatron" or not (args.colocate or asynchronous):
         unsupported.append("requires online Megatron training")
     if asynchronous and (
         getattr(args, "pipeline_model_parallel_size", 1) != 1
         or getattr(args, "virtual_pipeline_model_parallel_size", None) not in (None, 1)
     ):
         unsupported.append("asynchronous MM replay requires PP1 without interleaving")
-    if getattr(args, "fully_async", False) and not getattr(args, "hybrid", False):
-        if not getattr(args, "use_dynamic_batch_size", False):
+    if args.fully_async and not args.hybrid:
+        if not args.use_dynamic_batch_size:
             unsupported.append("fully-async MM replay requires dynamic token batching")
-        inline_forward = getattr(args, "true_on_policy_mode", False) or (
-            getattr(args, "rollout_batch_size", 0) * getattr(args, "n_samples_per_prompt", 1)
-            == getattr(args, "global_batch_size", -1)
+        inline_forward = args.true_on_policy_mode or (
+            args.rollout_batch_size * args.n_samples_per_prompt == getattr(args, "global_batch_size", -1)
         )
         if not inline_forward:
             unsupported.append("fully-async MM replay requires inline actor log-probabilities")
-        if getattr(args, "kl_coef", 0.0) != 0 or args.use_kl_loss:
+        if args.kl_coef != 0 or args.use_kl_loss:
             unsupported.append("fully-async MM replay does not support a separate reference policy")
     if getattr(args, "context_parallel_size", 1) != 1 or getattr(args, "dynamic_context_parallel", False):
         unsupported.append("requires CP1 without dynamic CP")
-    if not getattr(args, "freeze_vision_model", False) or not getattr(args, "freeze_vision_projection", False):
+    if not args.freeze_vision_model or not args.freeze_vision_projection:
         unsupported.append("requires frozen vision model and projection/merger")
     if not getattr(args, "bf16", True):
         unsupported.append("requires BF16 visual embeddings")
@@ -64,12 +63,12 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
         if getattr(args, field, False):
             unsupported.append(field)
     if (
-        getattr(args, "rollout_function_path", "relax.engine.rollout.sglang_rollout.generate_rollout")
+        args.rollout_function_path
         not in ("relax.engine.rollout.sglang_rollout.generate_rollout", "relax.agentic.rollout.generate_rollout")
-        or getattr(args, "custom_generate_function_path", None) is not None
+        or args.custom_generate_function_path is not None
     ):
         unsupported.append("custom rollout/generation function")
-    if getattr(args, "qkv_format", "thd") != "thd":
+    if args.qkv_format != "thd":
         unsupported.append("requires packed THD")
     if unsupported:
         raise ValueError("--use-rollout-mm-embedding-replay: " + ", ".join(unsupported))

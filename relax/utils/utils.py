@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import json
 import os
 import socket
 from argparse import Namespace
@@ -10,6 +11,7 @@ from typing import Any, Dict, List, Optional, Union
 import numpy as np
 import ray
 import torch
+from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 from tensordict import TensorDict, TensorDictBase
 
 from relax.algorithms import get_algorithm
@@ -123,7 +125,7 @@ def _has_multimodal_payload(value: Any) -> bool:
 
 
 def _validate_turbo_rollout_payload(args: Any, train_data: Any) -> None:
-    if getattr(args, "train_backend", None) != "fsdp_turbo" or getattr(args, "loss_type", None) == "sft":
+    if args.train_backend != "fsdp_turbo" or getattr(args, "loss_type", None) == "sft":
         return
     get_field = train_data.get_non_tensor if isinstance(train_data, TensorDictBase) else train_data.get
     if any(_has_multimodal_payload(get_field(key, None)) for key in ("multimodal_inputs", *MULTIMODAL_PAYLOAD_FIELDS)):
@@ -132,7 +134,7 @@ def _validate_turbo_rollout_payload(args: Any, train_data: Any) -> None:
 
 def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[Sample]]):
     """Convert inference generated samples to training data."""
-    if getattr(args, "train_backend", None) == "fsdp_turbo" and getattr(args, "loss_type", None) != "sft":
+    if args.train_backend == "fsdp_turbo" and getattr(args, "loss_type", None) != "sft":
         for item in samples:
             for sample in item if isinstance(item, list) else [item]:
                 if _has_multimodal_payload(sample.multimodal_inputs) or _has_multimodal_payload(
@@ -147,7 +149,7 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         custom_convert_func = load_function(custom_convert_path)
         train_data = custom_convert_func(args, samples)
         _validate_turbo_rollout_payload(args, train_data)
-        if getattr(args, "advantage_estimator", None) == "score_centering":
+        if args.advantage_estimator == "score_centering":
             from relax.utils.score_centering import SCORE_CENTERING_FIELDS
 
             missing = [field for field in (*SCORE_CENTERING_FIELDS, "rollout_log_probs") if field not in train_data]
@@ -254,7 +256,7 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     if samples[0].rollout_log_probs is not None:
         train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
 
-    if getattr(args, "advantage_estimator", None) == "score_centering":
+    if args.advantage_estimator == "score_centering":
         from relax.utils.score_centering import (
             SCORE_CENTERING_FIELDS,
             resolve_score_centering_vocab_size,
@@ -265,9 +267,13 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         for sample in samples:
             validate_score_centering_sample(sample, args.rollout_top_logprobs_num, vocab_size=sc_vocab_size)
         for field in SCORE_CENTERING_FIELDS:
-            # TQ's numeric nested-list path expects one flat variable-length row
-            # per sample. Restore [R, K] at the training ingestion boundary.
-            train_data[field] = [getattr(sample, field).reshape(-1).tolist() for sample in samples]
+            # Keep candidate arrays on the tensor-list path: materializing
+            # R*K Python scalars per row stalls long agentic rollouts. Preserve
+            # the previous wire dtypes and restore [R, K] at training ingestion.
+            dtype = torch.int64 if field == "rollout_topk_token_ids" else torch.float32
+            train_data[field] = [
+                torch.from_numpy(getattr(sample, field).reshape(-1)).to(dtype=dtype) for sample in samples
+            ]
         train_data["rollout_topk_support_complete"] = [
             torch.from_numpy(sample.rollout_topk_support_complete)
             if sample.rollout_topk_support_complete is not None
@@ -348,7 +354,7 @@ def post_process_rewards(args: Any, samples: list[Sample] | list[list[Sample]]):
         custom_reward_post_process_func = load_function(args.custom_reward_post_process_path)
         return custom_reward_post_process_func(args, samples)
 
-    if getattr(args, "agentic_custom_advantage_path", None) is not None:
+    if args.agentic_custom_advantage_path is not None:
         return [sample.custom_advantage for sample in samples]
 
     raw_rewards = [sample.get_reward_value(args) for sample in samples]
@@ -633,6 +639,13 @@ def post_process_env(args, env):
         if not var or var in env["env_vars"]:
             continue
         val = os.environ.get(var)
+        if var == "LD_LIBRARY_PATH":
+            # Ray Jobs gives the driver the original runtime environment.
+            # Keep the reference so each worker expands its own library path.
+            job_env = json.loads(os.environ.get(RAY_JOB_CONFIG_JSON_ENV_VAR, "{}")).get("runtime_env", {})
+            job_path = job_env.get("env_vars", {}).get(var, "")
+            if "${LD_LIBRARY_PATH}" in job_path:
+                val = job_path
         if val is not None:
             env["env_vars"][var] = val
 
@@ -885,14 +898,14 @@ def recovery_load_path(args: Namespace) -> Optional[str]:
     if args.save is not None:
         if os.path.exists(os.path.join(args.save, "latest_checkpointed_iteration.txt")):
             load_path = args.save
-        if getattr(args, "train_backend", None) == "fsdp_turbo":
+        if args.train_backend == "fsdp_turbo":
             from relax.backends.fsdp_turbo.checkpoint_metadata import find_latest_complete_checkpoint
 
             if load_path is None and find_latest_complete_checkpoint(args.save) is not None:
                 load_path = args.save
     if load_path is not None:
         args.no_load_optim = args.no_save_optim
-        if getattr(args, "train_backend", None) == "fsdp_turbo":
+        if args.train_backend == "fsdp_turbo":
             from relax.backends.fsdp_turbo.checkpoint_metadata import checkpoint_recovery_load_policy
 
             args._turbo_recovery_load_path, args.no_load_optim = checkpoint_recovery_load_policy(args, load_path)

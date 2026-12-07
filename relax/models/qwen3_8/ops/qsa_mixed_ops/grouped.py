@@ -33,7 +33,8 @@ def _forward(
     SCALE: tl.constexpr,
     BF16_PRODUCTS: tl.constexpr,
 ):
-    t, kh = tl.program_id(0), tl.program_id(1)
+    # Widen before multiplication: long-sequence element offsets can exceed int32.
+    t, kh = tl.program_id(0).to(tl.int64), tl.program_id(1)
     h = tl.arange(0, BH)
     d = tl.arange(0, D)
     b = tl.arange(0, BK)
@@ -43,7 +44,7 @@ def _forward(
     acc = tl.zeros((BH, D), tl.float32)
     for start in range(tl.cdiv(S, BK)):
         offset = start * BK + b
-        ids = tl.load(I + t * S + offset, offset < S, other=-1)
+        ids = tl.load(I + t * S + offset, offset < S, other=-1).to(tl.int64)
         valid = ids >= 0
         k = tl.load(K + (tl.maximum(ids, 0)[:, None] * HK + kh) * D + d[None, :], valid[:, None], other=0)
         v = tl.load(V + (tl.maximum(ids, 0)[:, None] * HK + kh) * D + d[None, :], valid[:, None], other=0)
@@ -87,7 +88,8 @@ def _backward(
     SCALE: tl.constexpr,
     BF16_PRODUCTS: tl.constexpr,
 ):
-    t, kh = tl.program_id(0), tl.program_id(1)
+    # Widen before multiplication: long-sequence element offsets can exceed int32.
+    t, kh = tl.program_id(0).to(tl.int64), tl.program_id(1)
     h, d, b = tl.arange(0, BH), tl.arange(0, D), tl.arange(0, BK)
     qptr = (t * HQ + kh * G + h[:, None]) * D + d[None, :]
     q = tl.load(Q + qptr, h[:, None] < G, other=0)
@@ -98,7 +100,7 @@ def _backward(
     dq = tl.zeros((BH, D), tl.float32)
     for start in range(tl.cdiv(S, BK)):
         offset = start * BK + b
-        ids = tl.load(I + t * S + offset, offset < S, other=-1)
+        ids = tl.load(I + t * S + offset, offset < S, other=-1).to(tl.int64)
         valid = ids >= 0
         ptr = (tl.maximum(ids, 0)[:, None] * HK + kh) * D + d[None, :]
         k = tl.load(K + ptr, valid[:, None], other=0)

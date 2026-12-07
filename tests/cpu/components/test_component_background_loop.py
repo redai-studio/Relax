@@ -116,6 +116,7 @@ async def test_sft_partition_cleanup_overlaps_the_next_step_and_drains_on_exit(c
     component.config = Namespace(
         loss_type="sft",
         train_backend="megatron",
+        debug_train_only=False,
         sft_async_prepack=True,
         fully_async=False,
         hybrid=False,
@@ -215,6 +216,7 @@ async def test_component_constructor_initializes_shared_runner(component, monkey
     config = Namespace(
         tq_config={},
         kl_coef=0,
+        megatron_to_hf_mode="raw",
         use_kl_loss=False,
         opd_teacher_load=None,
         start_rollout_id=0,

@@ -39,6 +39,8 @@ def arguments():
         expert_model_parallel_size=8,
         expert_tensor_parallel_size=1,
         bf16=True,
+        debug_train_only=False,
+        load_debug_rollout_data=None,
     )
 
 

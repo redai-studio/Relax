@@ -343,6 +343,7 @@ def test_hybrid_training_uses_the_same_stages_with_or_without_recovery(enabled):
     "mode,outcome",
     [
         ("colocate", "success"),
+        ("colocate", "paused"),
         ("hybrid", "success"),
         ("fully_async", "success"),
         ("fully_async", "paused"),
@@ -394,6 +395,7 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
         rank.update_weights.remote.return_value = "tail"
     rank.record_inference_wait.remote.return_value = "wait_recorded"
     rank.finish_training_metrics.remote.return_value = "flushed"
+    rank.finish_training_after_skipped_sync.remote.return_value = "skipped_sync"
     group = object.__new__(RayTrainGroup)
     group._actor_handlers = [rank]
     actor = SimpleNamespace(
@@ -436,7 +438,7 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
                 if enabled:
                     expected += ["release"]
         else:
-            expected += ["flushed"]
+            expected += ["skipped_sync"]
         if mode == "fully_async" and outcome in {"success", "paused"}:
             expected += ["save"]
     assert events == expected
@@ -465,6 +467,7 @@ def test_failed_weight_sync_does_not_commit_training_step(monkeypatch, failure):
         num_rollout=6,
         debug_train_only=False,
         debug_rollout_only=False,
+        true_on_policy_mode=False,
         inference_recovery=True,
         use_fault_tolerance=False,
         rollout_http_timeout=2,
@@ -648,3 +651,29 @@ def test_initial_and_recovery_sync_use_one_explicit_step_for_sender_and_receiver
     receiver.recv_weight_fully_async(**options)
     assert sender.actor_model.async_inference_call.call_args.args[:2] == ("update_weights_fully_async", sync_step)
     receiver.actor_model.async_inference_call.assert_called_once_with("recv_weight_fully_async", sync_step)
+
+
+@pytest.mark.parametrize("missing_rank", [None, 0, 1])
+@pytest.mark.asyncio
+async def test_replacement_collectively_publishes_current_training_weights(missing_rank):
+    from relax.components.actor import Actor
+
+    cached = {"stream": "actor", "version": 2, "root": "before"}
+    current = {"stream": "actor", "version": 3, "root": "after"}
+    records = [cached, cached]
+    if missing_rank is not None:
+        records[missing_rank] = None
+    calls = Mock(side_effect=[records, [current, current]])
+    actor = SimpleNamespace(
+        _recovery=SimpleNamespace(wait_for_maintenance=lambda refs: refs),
+        actor_model=SimpleNamespace(async_inference_call=calls),
+        _install_replacement_version=AsyncMock(),
+    )
+    members = ["replacement"]
+    await Actor.func_or_class.restore_confirmed_rollout_weights(actor, members)
+    expected = cached if missing_rank is None else current
+    actor._install_replacement_version.assert_awaited_once_with([expected, expected], members)
+    methods = [call.args[0] for call in calls.call_args_list]
+    assert methods == ["get_confirmed_weight_version"] + (
+        ["publish_weight_version"] if missing_rank is not None else []
+    )

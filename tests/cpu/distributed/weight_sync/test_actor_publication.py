@@ -39,6 +39,7 @@ class PublicationRoutingTests(unittest.TestCase):
             loss_type="sft",
             use_routing_replay=False,
             use_rollout_routing_replay=False,
+            use_rollout_indexer_replay=False,
             compute_advantages_and_returns=False,
             ref_update_interval=None,
             num_rollout=2,
@@ -200,6 +201,14 @@ class PublicationRoutingTests(unittest.TestCase):
                             method(actor, "capture-0")
                     else:
                         self.assertEqual(method(actor, "capture-0"), {"version": 0})
+                        from relax.distributed.weight_sync.provenance import record_optimizer_step
+
+                        current = actor_method("get_confirmed_weight_version")
+                        self.assertEqual(current(actor), {"version": 0})
+                        record_optimizer_step(actor.args, 1, 0, updated=False)
+                        self.assertEqual(current(actor), {"version": 0})
+                        record_optimizer_step(actor.args, 1, 1, updated=True)
+                        self.assertIsNone(current(actor))
                 self.assertFalse(active)
                 self.assertEqual(events[:3], ["reload", "enter", "setup"])
                 self.assertEqual(events[-2:], ["exit", "destroy"])

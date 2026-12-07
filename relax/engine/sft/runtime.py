@@ -121,7 +121,7 @@ def validate_preference_args(args: Namespace) -> None:
         raise ValueError("preference objectives do not support --custom-dataset-class")
     if getattr(args, "multimodal_keys", None) is not None:
         raise ValueError("preference objectives v1 support pure text only")
-    if int(getattr(args, "n_samples_per_prompt", 1)) != 1:
+    if int(args.n_samples_per_prompt) != 1:
         raise ValueError("preference objectives require --n-samples-per-prompt 1")
     topology = {
         "tensor_model_parallel_size": int(getattr(args, "tensor_model_parallel_size", 1) or 1),
@@ -133,13 +133,13 @@ def validate_preference_args(args: Namespace) -> None:
         raise ValueError(f"preference objectives v1 require TP=CP=PP=1, got {invalid}")
     if getattr(args, "dynamic_context_parallel", False):
         raise ValueError("preference objectives v1 do not support dynamic context parallelism")
-    if getattr(args, "qkv_format", "thd") != "thd":
+    if args.qkv_format != "thd":
         raise ValueError("preference objectives v1 require --qkv-format thd")
     if args.fully_async or args.hybrid:
         raise ValueError("preference objectives v1 support synchronous offline training only")
     if not getattr(args, "use_gloo_process_groups", False):
         raise ValueError("preference objectives require --use-gloo-process-groups for DP iterator control data")
-    if args.sft_chunked_logits or getattr(args, "enable_mtp_training", False):
+    if args.sft_chunked_logits or args.enable_mtp_training:
         raise ValueError("preference objectives v1 do not support SFT chunked logits or MTP")
     if getattr(args, "calculate_per_token_loss", False):
         raise ValueError("preference objectives use pair reduction and reject --calculate-per-token-loss")
@@ -194,7 +194,7 @@ def should_skip_sft_weight_management(
     return bool(
         is_sft_mode(args)
         and args.sft_predict_interval is None
-        and not getattr(args, "offload_train", False)
+        and not args.offload_train
         and not with_ref
         and not with_opd_teacher
         and not args.keep_old_actor
@@ -274,12 +274,12 @@ def overlaps_sft_step_tail(args: Namespace) -> bool:
     readers."""
     return (
         is_sft_mode(args)
-        and getattr(args, "train_backend", None) == "megatron"
+        and args.train_backend == "megatron"
         and getattr(args, "sft_async_prepack", False)
         and not args.fully_async
         and not args.hybrid
         and not getattr(args, "inference_recovery", False)
-        and not getattr(args, "debug_train_only", False)
+        and not args.debug_train_only
         and not args.eval_prompt_data
         and args.eval_size is None
         and not args.sft_predict_interval
