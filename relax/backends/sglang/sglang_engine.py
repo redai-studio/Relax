@@ -396,7 +396,7 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     """Launch the server with the capture hooks configured by its engine."""
     from relax.backends.sglang.qwen4_patch import apply_patch, is_qwen4_moe_model
 
-    qwen4_moe = is_qwen4_moe_model(getattr(server_args, "model_path", None))
+    qwen4_moe = is_qwen4_moe_model(server_args.model_path)
     if qwen4_moe:
         apply_patch()
 

@@ -248,7 +248,12 @@ class GenerateState(metaclass=SingletonMeta):
 
 
 async def _run_image_processor(
-    state: GenerateState, args: Namespace, prompt: str | list[dict[str, str]], multimodal_inputs: dict
+    state: GenerateState,
+    args: Namespace,
+    prompt: str | list[dict[str, str]],
+    multimodal_inputs: dict,
+    *,
+    prompt_ids: list[int] | None = None,
 ) -> tuple[list[int], dict | None, float]:
     """Run HF processor and return (prompt_ids, mm_train_inputs,
     elapsed_seconds)."""
@@ -257,13 +262,15 @@ async def _run_image_processor(
     # The shared media may already hold the OPD transport cache. It is not an
     # HF processor input and must not cross the processor worker boundary.
     multimodal_inputs = {key: value for key, value in multimodal_inputs.items() if key != "_opd_image_b64_cache"}
+    processor_kwargs = {
+        "use_audio_in_video": args.use_audio_in_video,
+        "return_mm_token_type_ids": False,
+    }
+    if prompt_ids is not None:
+        processor_kwargs["input_ids"] = prompt_ids
 
     if state.processor_pool is not None:
         mm_inputs_ipc = prepare_mm_inputs_for_ipc(multimodal_inputs)
-        processor_kwargs = {
-            "use_audio_in_video": args.use_audio_in_video,
-            "return_mm_token_type_ids": False,
-        }
         processor_prompt_ids, mm_train_inputs = await loop.run_in_executor(
             state.processor_pool.executor,
             process_sample_in_worker,
@@ -282,12 +289,9 @@ async def _run_image_processor(
             adapted = adapt_processor_kwargs(
                 state.processor,
                 multimodal_inputs,
-                {
-                    "use_audio_in_video": args.use_audio_in_video,
-                    "return_mm_token_type_ids": False,
-                },
+                processor_kwargs,
             )
-            processor_output = state.processor(text=prompt, **adapted)
+            processor_output = state.processor(text=None if "input_ids" in adapted else prompt, **adapted)
             prompt_ids = processor_output["input_ids"][0]
             # K2.x adapt_processor_kwargs forces return_tensors="pt", so
             # input_ids is a 1D Tensor; downstream sample.tokens contract is list[int].
@@ -437,7 +441,9 @@ async def _generate(
         image_inputs(sample.multimodal_inputs)
     from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
 
-    if is_kimi_k3_tokenizer(state.tokenizer):
+    if sample.prompt_token_ids is not None:
+        tokenizer_prompt_ids = sample.prompt_token_ids.copy()
+    elif is_kimi_k3_tokenizer(state.tokenizer):
         tokenizer_prompt_ids = encode_kimi_k3_rollout_prompt(
             state.tokenizer, sample.prompt, len((sample.multimodal_inputs or {}).get("images") or [])
         )
@@ -445,7 +451,7 @@ async def _generate(
         tokenizer_prompt_ids = state.tokenizer.encode(sample.prompt, add_special_tokens=False)
     if state.processor and _has_media:
         processor_prompt_ids, sample.multimodal_train_inputs, _t_image_processor = await _run_image_processor(
-            state, args, sample.prompt, sample.multimodal_inputs
+            state, args, sample.prompt, sample.multimodal_inputs, prompt_ids=sample.prompt_token_ids
         )
     else:
         processor_prompt_ids = tokenizer_prompt_ids
