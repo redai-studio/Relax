@@ -4,7 +4,11 @@ import json
 
 import pytest
 
-from relax.backends.sglang.weight_loader import COLOCATE_NIXL_LOADER, normalize_shard_control_response, shard_probe_commands
+from relax.backends.sglang.weight_loader import (
+    COLOCATE_NIXL_LOADER,
+    normalize_shard_control_response,
+    shard_probe_commands,
+)
 
 
 @pytest.mark.parametrize("persistent_targets", [None, False, True])
