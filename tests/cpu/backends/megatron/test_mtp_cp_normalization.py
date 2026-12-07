@@ -19,6 +19,8 @@ from torch import nn
 
 pytest.importorskip("megatron.core")
 
+from megatron.core.transformer import multi_token_prediction as _native_mtp_module
+
 
 class _Head(nn.Module):
     def __init__(self):
@@ -45,6 +47,21 @@ def _roll(tensors, *, cp_group=None, **kwargs):
     return results
 
 
+def _native_roll(tensor, **kwargs):
+    [rolled] = _roll([tensor], **kwargs)
+    return rolled, rolled.sum()
+
+
+def _select_native_roll_adapter(roll_tensor_fn):
+    """Pick the adapter matching the installed MCore roll_tensor API."""
+    if "tensors" in inspect.signature(roll_tensor_fn).parameters:
+        return _roll
+    return _native_roll
+
+
+_NATIVE_ROLL_ADAPTER = _select_native_roll_adapter(_native_mtp_module.roll_tensor)
+
+
 def _exercise(cp_group, *, chunked, mode, mask, teacher_mask, drop_native_normalization=False):
     from megatron.core import parallel_state as mpu
     from megatron.core.transformer import multi_token_prediction as native
@@ -68,11 +85,7 @@ def _exercise(cp_group, *, chunked, mode, mask, teacher_mask, drop_native_normal
         cross_entropy_fusion_impl="native",
         mtp_detach_lm_head=False,
     )
-    def _native_roll(tensor, **kwargs):
-        [rolled] = _roll([tensor], **kwargs)
-        return rolled, rolled.sum()
-
-    native.roll_tensor = _native_roll
+    native.roll_tensor = _NATIVE_ROLL_ADAPTER
     chunked_loss.roll_tensor = _roll
     chunked_loss._ROLL_TENSOR_PARAMETERS = {"tensors"}
     chunked_loss._chunked_mtp_enabled = lambda: chunked
@@ -204,6 +217,17 @@ def test_native_and_chunked_cp2_match_unsharded_loss_and_gradients(tmp_path, mon
     monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "0")
     monkeypatch.setenv("RELAX_SFT_MTP_ACCEPTANCE_METRICS", "0")
     mp.spawn(_worker, args=(str(tmp_path / "gloo"),), nprocs=2, join=True)
+
+
+def test_native_roll_adapter_matches_mcore_api():
+    def list_api(tensors, **kwargs):
+        return tensors
+
+    def scalar_api(tensor, **kwargs):
+        return tensor
+
+    assert _select_native_roll_adapter(list_api) is _roll
+    assert _select_native_roll_adapter(scalar_api) is _native_roll
 
 
 def test_chunked_cp_normalization_falls_back_without_native_helper(monkeypatch):

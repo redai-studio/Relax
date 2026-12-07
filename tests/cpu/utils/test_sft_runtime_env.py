@@ -10,6 +10,20 @@ from relax.utils.env import Envs, env_flag_enabled, known_env_names
 from relax.utils.utils import post_process_env
 
 
+@pytest.fixture(autouse=True)
+def _preconfigure_logging():
+    """Configure logging before caplog installs its root handler.
+
+    ``configure_logger()`` removes all root handlers on its first effective
+    call. Doing that during setup keeps pytest's caplog handler intact for the
+    test call phase.
+    """
+    from relax.utils.logging_utils import configure_logger
+
+    configure_logger()
+    yield
+
+
 def _make_args() -> SimpleNamespace:
     return SimpleNamespace(
         fully_async=False,
