@@ -35,7 +35,7 @@ class _Owner:
 
 async def _use_upstream(gateway: InferenceGateway, upstream) -> None:
     await gateway._client.aclose()
-    gateway._executor.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    gateway._client = gateway._executors["default"].client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
 
 
 @pytest.mark.asyncio
@@ -46,7 +46,7 @@ async def test_gateway_refused_admission_returns_retryable_503_without_forwardin
         raise RuntimeError("model offloaded")
 
     owner.admit_request.remote = reject
-    gateway = InferenceGateway(Role.ROLLOUT, manager_handle=owner)
+    gateway = InferenceGateway(Role.ROLLOUT, managers={"default": owner})
 
     def upstream(_request):
         pytest.fail("rejected requests must not reach the offloaded engine")
@@ -96,7 +96,7 @@ async def test_gateway_stream_disconnect_aborts_backend_request(stream_error) ->
     retain = AsyncMock()
     owner.retain_unfinished_request = SimpleNamespace(remote=retain)
 
-    gateway = InferenceGateway(Role.ROLLOUT, manager_handle=owner)
+    gateway = InferenceGateway(Role.ROLLOUT, managers={"default": owner})
 
     def transport(request):
         if request.url.path == "/workers":
@@ -122,7 +122,7 @@ async def test_gateway_stream_disconnect_aborts_backend_request(stream_error) ->
 
     upstream = httpx.Response(200, stream=Stream())
     admitted = AdmittedRequest("model-a", "http://router", True, "disconnected", "engine-rid", dispatched=True)
-    response = gateway._stream_response(upstream, admitted)
+    response = gateway._stream_response(upstream, admitted, gateway._executors["default"])
 
     async def send(message):
         await asyncio.sleep(0)

@@ -207,7 +207,7 @@ async def test_managed_rollout_http_routes_use_admission(handler, path):
     owner = SimpleNamespace(
         dispatch=SimpleNamespace(remote=lambda role, key, method, *args: operations[method](*args))
     )
-    gateway = InferenceGateway(Role.ROLLOUT, manager_handle=owner)
+    gateway = InferenceGateway(Role.ROLLOUT, managers={"default": owner})
     await gateway._client.aclose()
 
     def upstream(request):
@@ -217,7 +217,7 @@ async def test_managed_rollout_http_routes_use_admission(handler, path):
         return httpx.Response(200, json={"result": "ok"})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
-    gateway._executor.client = client
+    gateway._client = gateway._executors["default"].client = client
     shell = object.__new__(Rollout)
     shell._inference_gateway = gateway
     payload = {"model": "default", "messages": []} if path.startswith("v1/") else {"text": "hello"}

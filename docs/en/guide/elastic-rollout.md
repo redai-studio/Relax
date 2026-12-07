@@ -427,7 +427,7 @@ ______________________________________________________________________
 ## Query Engine Status
 
 ```bash
-curl http://<rollout-host>/rollout/engines
+curl http://<rollout-host>/rollout/engines?schema_version=1
 ```
 
 **Response Example:**
@@ -496,7 +496,7 @@ ______________________________________________________________________
 
 ```bash
 # 1. Check current engine status
-curl http://localhost:8000/rollout/engines
+curl http://localhost:8000/rollout/engines?schema_version=1
 # Returns: total_engines = 4
 
 # 2. Scale out to 8 engines
@@ -510,7 +510,7 @@ curl http://localhost:8000/rollout/scale_out/abc-123
 # State transitions: PENDING → CREATING → HEALTH_CHECKING → WEIGHT_SYNCING → READY
 
 # 4. Confirm scale-out completed
-curl http://localhost:8000/rollout/engines
+curl http://localhost:8000/rollout/engines?schema_version=1
 # Returns: total_engines = 8
 ```
 

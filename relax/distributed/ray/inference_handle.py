@@ -73,7 +73,6 @@ def use_managed_rollout(args: Any) -> bool:
     standard = "relax.engine.rollout.sglang_rollout.generate_rollout"
     return not (
         is_offline_mode(args)
-        or bool(getattr(args, "use_distributed_post", False))
         or bool(getattr(args, "use_agentic_rollout", False))
         or bool(getattr(args, "rollout_engine_class_path", None))
         or (

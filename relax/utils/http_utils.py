@@ -4,13 +4,18 @@ import asyncio
 import ipaddress
 import json
 import multiprocessing
+import os
 import random
 import re
 import socket
-from collections.abc import Iterable
+import threading
+import time
+from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 
@@ -21,6 +26,18 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 MAX_RETRIES = 6
+# HTTPX raises these failures before sending any request bytes.
+REQUEST_NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+_POSTER_STOP_TIMEOUT_S = 20
+_MAX_PENDING_POSTER_CANCELLATIONS = 4096
+
+
+class DistributedPostUnconfirmed(RuntimeError):
+    """A distributed poster may still dispatch an admitted request."""
+
+    def __init__(self, message: str, poster: object | None = None) -> None:
+        super().__init__(message)
+        self.poster = poster
 
 
 @dataclass
@@ -246,6 +263,35 @@ _post_actors: list[object] = []
 _post_actor_idx: int = 0
 
 
+@dataclass(frozen=True)
+class _PosterProcess:
+    node_id: str
+    pid: int
+    start_ticks: int
+    pid_namespace: int
+
+
+@dataclass(frozen=True)
+class _PosterShutdownTarget:
+    actor: object
+    process: _PosterProcess
+
+
+_poster_processes: dict[int, _PosterProcess | Awaitable[_PosterProcess | None] | None] = {}
+
+
+@dataclass
+class _PosterRequests:
+    active: int = 0
+    stop: asyncio.Task | None = None
+    process: _PosterProcess | None = None
+
+
+# The RolloutWorker dispatches on one event loop. Keep receipts until the
+# last request dispatched to this actor has observed its outcome.
+_poster_requests: dict[int, _PosterRequests] = {}
+
+
 def _next_actor():
     global _post_actor_idx
     if not _post_actors:
@@ -353,7 +399,7 @@ def _init_ray_distributed_post(args):
         raise RuntimeError("No alive Ray nodes to place HTTP POST actors.")
 
     # Define the async actor
-    @ray.remote
+    @ray.remote(concurrency_groups={"control": 1})
     class _HttpPosterActor:
         def __init__(self, concurrency: int):
             # Lazy creation to this actor's event loop
@@ -361,11 +407,78 @@ def _init_ray_distributed_post(args):
                 limits=httpx.Limits(max_connections=max(1, concurrency)),
                 timeout=httpx.Timeout(None),
             )
+            self._requests_lock = threading.Lock()
+            self._stopped = False
+            self._active_requests: dict[str, asyncio.Task] = {}
+            self._cancelled_requests: set[str] = set()
 
         async def do_post(self, url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no_workers=False):
             return await _post_with_error_envelope(
                 self._client, url, payload, max_retries, headers, fail_fast_no_workers
             )
+
+        @ray.method(concurrency_group="control")
+        async def process_info(self) -> _PosterProcess | None:
+            pid = os.getpid()
+            try:
+                return _PosterProcess(
+                    ray.get_runtime_context().get_node_id(),
+                    pid,
+                    _process_start_ticks(pid),
+                    os.stat("/proc/self/ns/pid").st_ino,
+                )
+            except OSError:
+                return None
+
+        async def do_request(self, url, body, headers, request_id: str):
+            task = asyncio.current_task()
+            assert task is not None
+            with self._requests_lock:
+                if self._stopped or request_id in self._cancelled_requests:
+                    self._cancelled_requests.discard(request_id)
+                    return None, [], b"", ("PoolTimeout", "Distributed HTTP request did not dispatch")
+                self._active_requests[request_id] = task
+            try:
+                return await _request_once(self._client, url, body, headers)
+            finally:
+                with self._requests_lock:
+                    self._active_requests.pop(request_id)
+
+        @ray.method(concurrency_group="control")
+        async def cancel_request(self, request_id: str) -> bool:
+            with self._requests_lock:
+                if self._stopped:
+                    return False
+                active = self._active_requests.get(request_id)
+                if active is None:
+                    # The work RPC may still be queued or in transit. Retain
+                    # its marker until it arrives, or retire at the cap.
+                    if len(self._cancelled_requests) >= _MAX_PENDING_POSTER_CANCELLATIONS:
+                        return False
+                    self._cancelled_requests.add(request_id)
+                    return True
+            await self._cancel_active((active,))
+            return True
+
+        @ray.method(concurrency_group="control")
+        async def stop_requests(self) -> None:
+            # A control RPC must run even when all request slots are occupied.
+            with self._requests_lock:
+                self._stopped = True
+                active = tuple(self._active_requests.values())
+                self._cancelled_requests.clear()
+            await self._cancel_active(active)
+
+        async def _cancel_active(self, active: tuple[asyncio.Task, ...]) -> None:
+            if active:
+
+                async def cancel_active() -> None:
+                    for task in active:
+                        task.cancel()
+                    await asyncio.gather(*active, return_exceptions=True)
+
+                stopped = asyncio.run_coroutine_threadsafe(cancel_active(), active[0].get_loop())
+                await asyncio.shield(asyncio.wrap_future(stopped))
 
     # Create actors per node
     created = []
@@ -377,16 +490,203 @@ def _init_ray_distributed_post(args):
         scheduling = NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
         for _ in range(args.num_gpus_per_node):
             actor = _HttpPosterActor.options(
-                name=None,
-                lifetime="detached",
                 scheduling_strategy=scheduling,
                 max_concurrency=per_actor_conc,
                 # Use tiny CPU to schedule
                 num_cpus=0.001,
             ).remote(per_actor_conc)
             created.append(actor)
+            _poster_processes[id(actor)] = actor.process_info.remote()
 
     _post_actors = created
+
+
+async def _request_once(client, url, body, headers):
+    """Serialize one admitted request without replaying an unknown outcome."""
+    try:
+        response = await client.post(url, content=body, headers=headers)
+        try:
+            content = await response.aread()
+            # HTTPX has already decoded and buffered the body.
+            headers = [
+                (key, value)
+                for key, value in response.headers.multi_items()
+                if key not in {"content-encoding", "content-length", "transfer-encoding"}
+            ]
+            return response.status_code, headers, content, None
+        finally:
+            await response.aclose()
+    except httpx.RequestError as error:
+        return None, {}, b"", (type(error).__name__, str(error))
+
+
+async def send_distributed_request(request: httpx.Request) -> httpx.Response:
+    if not _post_actors:
+        return await _http_client.send(request, stream=True)
+    body = await request.aread()
+    actor = _next_actor()
+    if actor is None:
+        return await _http_client.send(request, stream=True)
+    import ray
+
+    requests = _poster_requests.setdefault(id(actor), _PosterRequests())
+    requests.active += 1
+    try:
+        process = _poster_processes.get(id(actor))
+        if requests.process is None and process is not None:
+            if not isinstance(process, _PosterProcess):
+                # The cleanup owner needs a process receipt before the first POST.
+                try:
+                    process = await asyncio.wait_for(process, _POSTER_STOP_TIMEOUT_S)
+                except (ray.exceptions.RayActorError, ray.exceptions.TaskCancelledError, TimeoutError) as exc:
+                    if isinstance(exc, ray.exceptions.ActorDiedError):
+                        if actor in _post_actors:
+                            _post_actors.remove(actor)
+                        _poster_processes.pop(id(actor), None)
+                    raise httpx.ConnectError(
+                        "Distributed HTTP poster was unavailable before dispatch", request=request
+                    ) from exc
+                if id(actor) in _poster_processes:
+                    _poster_processes[id(actor)] = process
+            requests.process = process
+        request_id = uuid4().hex
+        ref = actor.do_request.remote(str(request.url), body, request.headers.multi_items(), request_id)
+        pending = asyncio.ensure_future(ref)
+        try:
+            status, headers, body, error = await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            await _cancel_poster_request(actor, requests, request_id, pending)
+            raise
+    except (ray.exceptions.RayActorError, ray.exceptions.TaskCancelledError):
+        await _confirm_poster_stopped(actor, requests)
+        raise
+    finally:
+        requests.active -= 1
+        if not requests.active:
+            del _poster_requests[id(actor)]
+    if error is not None:
+        safe_errors = {cls.__name__: cls for cls in REQUEST_NOT_SENT_ERRORS}
+        error_type = safe_errors.get(error[0], httpx.ReadError)
+        raise error_type(error[1], request=request)
+    return httpx.Response(status, headers=headers, content=body, request=request)
+
+
+async def _cancel_poster_request(
+    actor: object, requests: _PosterRequests, request_id: str, pending: asyncio.Future
+) -> None:
+    if pending.done() and not pending.cancelled() and pending.exception() is None:
+        return
+    try:
+        # Ray can rewrite a connection error to TaskCancelledError without
+        # the actor seeing the cancellation. Require an application ACK.
+        if requests.stop is None:
+            try:
+                if await _poster_control_ack(lambda: actor.cancel_request.remote(request_id)) is True:
+                    return
+            except DistributedPostUnconfirmed:
+                logger.warning("Could not confirm distributed POST cancellation; stopping the poster")
+        await _confirm_poster_stopped(actor, requests)
+    finally:
+        if not pending.cancel() and not pending.cancelled():
+            pending.exception()
+
+
+async def _confirm_poster_stopped(actor: object, requests: _PosterRequests) -> None:
+    """Retire a poster after an ambiguous actor error, holding the permit."""
+    if requests.stop is None:
+        if actor in _post_actors:
+            _post_actors.remove(actor)
+        _poster_processes.pop(id(actor), None)
+        requests.stop = asyncio.create_task(stop_distributed_poster(actor))
+    while not requests.stop.done():
+        try:
+            await asyncio.shield(requests.stop)
+        except asyncio.CancelledError:
+            continue
+        except DistributedPostUnconfirmed:
+            break
+    target = _PosterShutdownTarget(actor, requests.process) if requests.process is not None else actor
+    if requests.stop.cancelled():
+        raise DistributedPostUnconfirmed("HTTP poster stop was cancelled", target)
+    try:
+        requests.stop.result()
+    except DistributedPostUnconfirmed as exc:
+        exc.poster = target
+        raise
+
+
+def _process_start_ticks(pid: int) -> int:
+    # Field 22 in /proc/<pid>/stat is relative to boot, independent of wall time.
+    stat = Path(f"/proc/{pid}/stat").read_bytes()
+    return int(stat.rsplit(b")", 1)[1].split()[19])
+
+
+def _poster_process_exited(receipt: _PosterProcess) -> bool:
+    import psutil
+
+    if os.stat("/proc/self/ns/pid").st_ino != receipt.pid_namespace:
+        return False
+    try:
+        process = psutil.Process(receipt.pid)
+        deadline = time.monotonic() + 2
+        while _process_start_ticks(receipt.pid) == receipt.start_ticks and process.status() != psutil.STATUS_ZOMBIE:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        return True
+    except (FileNotFoundError, psutil.NoSuchProcess):
+        return True
+
+
+async def _confirm_poster_process_exit(process: _PosterProcess) -> bool:
+    import ray
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    try:
+        probe = ray.remote(num_cpus=0)(_poster_process_exited).options(
+            scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=process.node_id, soft=False)
+        )
+        return await asyncio.wait_for(probe.remote(process), timeout=5)
+    except Exception:
+        logger.warning(
+            "Could not verify exit of poster PID %s on node %s", process.pid, process.node_id, exc_info=True
+        )
+        return False
+
+
+async def stop_distributed_poster(poster: object) -> None:
+    """Wait for the poster's acknowledgement or independently verify process
+    exit."""
+    actor = poster.actor if isinstance(poster, _PosterShutdownTarget) else poster
+    try:
+        await _poster_control_ack(actor.stop_requests.remote)
+    except DistributedPostUnconfirmed as exc:
+        if isinstance(poster, _PosterShutdownTarget) and await _confirm_poster_process_exit(poster.process):
+            return
+        exc.poster = poster
+        raise
+
+
+async def _poster_control_ack(call: Callable[[], Awaitable]) -> object:
+    import ray
+
+    async def control():
+        while True:
+            try:
+                return await call()
+            except ray.exceptions.ActorUnavailableError:
+                await asyncio.sleep(0.5)
+
+    ack = asyncio.ensure_future(asyncio.wait_for(control(), _POSTER_STOP_TIMEOUT_S))
+    while True:
+        try:
+            return await asyncio.shield(ack)
+        except asyncio.CancelledError:
+            if ack.cancelled():
+                raise DistributedPostUnconfirmed("HTTP poster stop was cancelled") from None
+        except Exception as exc:
+            # Ray can mark a partitioned node dead while its process still runs.
+            raise DistributedPostUnconfirmed("Could not confirm that the distributed HTTP poster stopped") from exc
 
 
 async def post(url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no_workers=False):

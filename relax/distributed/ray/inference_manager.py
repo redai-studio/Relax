@@ -148,6 +148,24 @@ class InferenceManager:
     async def pool_call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         return await self.models[Role.ROLLOUT, "default"].pool_call(method, *args, **kwargs)
 
+    async def role_snapshot(self, role: str):
+        from dataclasses import replace
+
+        from relax.engine.inference.types import RoutingSpec
+
+        snapshots = [await pool.snapshot() for (kind, _), pool in self.models.items() if kind == Role(role)]
+        models = tuple(model for snapshot in snapshots for model in snapshot.models)
+        names = tuple(model.model_id for model in models)
+        default = (
+            names[0] if len(names) == 1 else next((key for key in ("__default__", "default") if key in names), None)
+        )
+        return replace(
+            snapshots[0],
+            models=models,
+            topology_revision=sum(snapshot.topology_revision for snapshot in snapshots),
+            routing=RoutingSpec(default_model=default, route_key_to_model=tuple((name, name) for name in names)),
+        )
+
     async def dispatch(self, role: str, model_id: str, method: str, *args: Any, **kwargs: Any) -> Any:
         pool = self.models[Role(role), model_id]
         return await getattr(pool, method)(*args, **kwargs)

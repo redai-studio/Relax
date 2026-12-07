@@ -215,6 +215,7 @@ def cpu_controller_class(ray_adapter, serve_adapter, *, native=False):
             self._health_manager.mark_healthy(role)
             svc = object.__new__(Service)
             svc.role, svc.healthy, svc.config = role, self._health_manager.status, self.config
+            svc.gateway_roles = ()
             svc._start_heartbeat = lambda: None
             svc._stop_heartbeat_thread = lambda: None
             svc._ensure_placement_group = lambda: None

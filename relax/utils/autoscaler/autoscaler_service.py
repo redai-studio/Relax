@@ -381,14 +381,16 @@ class AutoscalerService(Base):
             return [], incomplete("discovery_error")
 
         url = f"{self.config.rollout_service_url}/engines"
-
         try:
-            async with self._http_session.get(url) as response:
-                if response.status != 200:
-                    logger.warning(f"Failed to fetch engines: HTTP {response.status}")
-                    return [], incomplete("discovery_error")
-
-                data = await response.json()
+            for endpoint in (f"{url}?schema_version=2", url):
+                async with self._http_session.get(endpoint) as response:
+                    if response.status == 400 and endpoint != url:
+                        continue
+                    if response.status != 200:
+                        logger.warning(f"Failed to fetch engines: HTTP {response.status}")
+                        return [], incomplete("discovery_error")
+                    data = await response.json()
+                    break
         except Exception as e:
             logger.warning(f"Error fetching engines: {e}")
             return [], incomplete("discovery_error")
@@ -399,6 +401,27 @@ class AutoscalerService(Base):
             if not isinstance(data, dict) or not isinstance(data.get("models"), dict):
                 raise ValueError("models must be a dict")
             for model_name, model_info in data["models"].items():
+                if data.get("schema_version") == 2:
+                    if not isinstance(model_info, dict) or not isinstance(model_info.get("engines"), list):
+                        raise ValueError("engines must be a list")
+                    for replica in model_info["engines"]:
+                        if not isinstance(replica, dict):
+                            raise ValueError("replica must be a dict")
+                        if replica.get("state") != "ready":
+                            continue
+                        address = replica.get("base_url")
+                        if address:
+                            if not isinstance(address, str) or not isinstance(replica.get("engine_id"), str):
+                                raise ValueError("ready engine needs a valid address and id")
+                            engines.append(
+                                {
+                                    "id": replica["engine_id"],
+                                    "url": address,
+                                    "model_name": model_name,
+                                    "status": "active",
+                                }
+                            )
+                    continue
                 if not isinstance(model_info, dict) or not isinstance(model_info.get("engine_groups"), list):
                     raise ValueError("engine_groups must be a list")
                 for group in model_info["engine_groups"]:

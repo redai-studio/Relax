@@ -196,3 +196,38 @@ def get_genrm_client(service_url: Optional[str] = None, timeout: float = 1800.0)
     if _genrm_client is None:
         _genrm_client = GenRMClient(service_url=service_url, timeout=timeout)
     return _genrm_client
+
+
+async def prepare_genrm_payload(tokenizer, spec: dict, messages: list, sampling_params: dict | None) -> dict:
+    sampling_config = spec["sampling_config"]
+    chat_template_kwargs = sampling_config.get("chat_template_kwargs", {}) or {}
+    input_ids = await asyncio.to_thread(
+        tokenizer.apply_chat_template,
+        messages,
+        tokenize=True,
+        add_generation_prompt=True,
+        **chat_template_kwargs,
+    )
+
+    if not isinstance(input_ids, list):
+        input_ids = (
+            input_ids["input_ids"]
+            if hasattr(input_ids, "__getitem__") and "input_ids" in input_ids
+            else list(input_ids)
+        )
+
+    # Merge per-request sampling params with default config
+    default_sampling = {
+        "temperature": sampling_config.get("temperature", 0.2),
+        "top_p": sampling_config.get("top_p", 1.0),
+        "top_k": sampling_config.get("top_k", -1),
+        "max_new_tokens": sampling_config.get("max_response_len", 1024),
+    }
+    # Override defaults with per-request params
+    if sampling_params:
+        default_sampling.update(sampling_params)
+
+    return {
+        "input_ids": input_ids,
+        "sampling_params": default_sampling,
+    }

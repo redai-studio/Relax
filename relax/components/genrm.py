@@ -294,48 +294,11 @@ class GenRM(Base):
             key = self._resolve_instance_key(route_key)
         else:
             key, idx, host, port = self._pick_engine(route_key)
-        spec = self.instance_specs[key]
-        # ensure plain list — some tokenizers return BatchEncoding which is not JSON-serializable
-        # Tokenization (chat-template render + encode) is synchronous CPU work; run it in a
-        # worker thread so it does not block this replica's event loop. Fast (Rust) tokenizers
-        # release the GIL during encode, so concurrent requests tokenize in parallel instead of
-        # serializing — without this a single replica throttles dispatch and starves the engines.
-        # Forward chat_template_kwargs from the instance's sampling_config through to
-        # the jinja template — e.g. `{"enable_thinking": false}` for Qwen3+ to
-        # suppress the default <think> block. Keys unused by the template are
-        # silently dropped by transformers, so this is safe across model families.
-        sampling_config = spec["sampling_config"]
-        chat_template_kwargs = sampling_config.get("chat_template_kwargs", {}) or {}
-        input_ids = await asyncio.to_thread(
-            self.tokenizers[key].apply_chat_template,
-            messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            **chat_template_kwargs,
+        from relax.utils.genrm_client import prepare_genrm_payload
+
+        payload = await prepare_genrm_payload(
+            self.tokenizers[key], self.instance_specs[key], messages, sampling_params
         )
-
-        if not isinstance(input_ids, list):
-            input_ids = (
-                input_ids["input_ids"]
-                if hasattr(input_ids, "__getitem__") and "input_ids" in input_ids
-                else list(input_ids)
-            )
-
-        # Merge per-request sampling params with default config
-        default_sampling = {
-            "temperature": sampling_config.get("temperature", 0.2),
-            "top_p": sampling_config.get("top_p", 1.0),
-            "top_k": sampling_config.get("top_k", -1),
-            "max_new_tokens": sampling_config.get("max_response_len", 1024),
-        }
-        # Override defaults with per-request params
-        if sampling_params:
-            default_sampling.update(sampling_params)
-
-        payload = {
-            "input_ids": input_ids,
-            "sampling_params": default_sampling,
-        }
 
         if self._managed:
             from relax.engine.inference.executor import InferenceRequestExecutor

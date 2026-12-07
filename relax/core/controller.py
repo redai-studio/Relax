@@ -894,7 +894,16 @@ class Controller:
                             pending_future.cancel()
                             if phase == ServiceStartupPhase.DEPLOY:
                                 try:
-                                    serve.delete(pending_role)
+                                    pending_service = getattr(self, "_pending_inference_pg_services", {}).get(
+                                        pending_role
+                                    )
+                                    if pending_service is not None:
+                                        pending_service.delete_deployment()
+                                    else:
+                                        from relax.distributed.ray.inference_handle import use_managed_rollout
+
+                                        managed = pending_role == "rollout" and use_managed_rollout(self.config)
+                                        serve.delete("inference" if managed else pending_role)
                                 except Exception as exc:
                                     logger.warning(
                                         f"[{pending_role}] Failed to cancel deployment during phase abort: {exc}"
@@ -984,7 +993,7 @@ class Controller:
                     except Exception:
                         logger.exception("Could not confirm aborted GenRM startup cleanup")
             try:
-                serve.delete(role)
+                service.delete_deployment()
             except Exception as e:
                 logger.warning(f"[{role}] Failed to delete deployment during phase abort: {e}")
         if getattr(service, "_is_shared_pgs", False):
@@ -1015,7 +1024,7 @@ class Controller:
             if hasattr(service, "_stop_heartbeat_thread"):
                 service._stop_heartbeat_thread()
             if token is None or token == current:
-                serve.delete(role)
+                service.delete_deployment()
             pgs = getattr(service, "pgs", None)
             if pgs is not None and not getattr(service, "_is_shared_pgs", False):
                 pg = pgs[0] if isinstance(pgs, tuple) else pgs
@@ -1072,11 +1081,22 @@ class Controller:
                 for service in prepared_services.values():
                     service._inference_task_owner = getattr(self.config, "_rollout_engine_manager", None)
                     service._inference_deployment_token = getattr(self.config, "_inference_startup_token", None)
+            deployments = prepared_services.copy()
+            auxiliary = {}
+            if getattr(self, "_shared_inference_startup", False):
+                auxiliary = {role: deployments.pop(role) for role in ("genrm", "teacher") if role in deployments}
+                roles = ("rollout", *auxiliary)
+                for role in roles:
+                    prepared_services[role].gateway_roles = roles
             services = self._run_service_phase(
                 ServiceStartupPhase.DEPLOY,
                 self._deploy_service_task,
-                list(prepared_services.items()),
+                list(deployments.items()),
             )
+            for role, service in auxiliary.items():
+                service.handle = services["rollout"].handle
+                service._deployed = True
+                services[role] = service
         except BaseException:
             if getattr(self, "_shared_inference_startup", False):
                 self._dispose_shared_inference_task()
@@ -1329,6 +1349,8 @@ class Controller:
         relax_utils.report_train_start(_build_train_start_config(self.config))
 
         actor_rollout_pg_roles = _actor_rollout_pg_roles(self.config)
+        if self._shared_inference_startup and shared_colocate and "teacher" in role_names:
+            actor_rollout_pg_roles.append("teacher")
         self._validate_gpu_resources(roles_to_create, shared_colocate, actor_rollout_pg_roles)
 
         if teacher_pg is not None:
@@ -1777,6 +1799,7 @@ class Controller:
             ROLES.critic,
             ROLES.reference,
             GENRM_ROLE,
+            "teacher",
         }
         global_restart = role in full_rewire_roles or restart_count >= 3
         self._restart_mode = "global" if global_restart else "local"
@@ -1928,7 +1951,7 @@ class Controller:
                 logger.warning(f"[Global Restart] Failed to stop heartbeat for '{svc_role}': {e}")
 
             try:
-                serve.delete(svc_role)
+                service.delete_deployment()
                 logger.info(f"[Global Restart] Deleted Ray Serve deployment '{svc_role}'")
             except Exception as e:
                 logger.warning(f"[Global Restart] Failed to delete deployment '{svc_role}': {e}")

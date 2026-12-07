@@ -62,7 +62,7 @@ def _mock_deployment(*args, **kwargs):
     return lambda cls: cls  # @serve.deployment(...)
 
 
-def _mock_ingress(_app):
+def _mock_ingress(_app=None):
     """Stand-in for ``ray.serve.ingress`` — identity decorator."""
     return lambda cls: cls
 
@@ -91,6 +91,7 @@ sys.modules.update(
 for _name in [
     "relax.distributed.ray",
     "relax.distributed.ray.placement_group",
+    "relax.distributed.ray.inference_handle",
     "relax.engine.sft.runtime",
     "relax.utils.async_utils",
     "relax.utils.data.processing_utils",
@@ -176,7 +177,7 @@ SERVICES: list[tuple[str, str, str, str]] = [
         ),
     ),
     (
-        "relax.components.rollout",
+        "relax.components.inference_gateway",
         "rollout",
         "Rollout Service",
         (
@@ -189,7 +190,7 @@ SERVICES: list[tuple[str, str, str, str]] = [
         ),
     ),
     (
-        "relax.components.genrm",
+        "relax.components.inference_gateway",
         "genrm",
         "GenRM Service",
         (
@@ -200,6 +201,12 @@ SERVICES: list[tuple[str, str, str, str]] = [
             "GenRM is a passive HTTP service — unlike Actor or Rollout it does not run "
             "a background loop.  It only responds to incoming ``/generate`` requests."
         ),
+    ),
+    (
+        "relax.components.inference_gateway",
+        "teacher",
+        "Teacher Inference Gateway",
+        "Checkpoint-owned teacher inference, task admission and v2 logical-replica discovery.",
     ),
     (
         "relax.components.actor_fwd",
@@ -223,7 +230,7 @@ def main() -> None:
     for module_path, name, title, description in SERVICES:
         # Import the module – this triggers class definition & route registration
         mod = importlib.import_module(module_path)
-        app: FastAPI = getattr(mod, "app")
+        app: FastAPI = mod.gateway_app(name) if module_path.endswith("inference_gateway") else getattr(mod, "app")
 
         # Inject metadata (the source code typically uses bare FastAPI())
         app.title = title

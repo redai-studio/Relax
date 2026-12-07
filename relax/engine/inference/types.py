@@ -60,15 +60,23 @@ class ModelSnapshot:
     # confirm; any issue makes the view incomplete, so scaling must wait.
     issues: tuple[tuple[str, str], ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, status_filter: str | None = None) -> dict[str, Any]:
+        def keep(replica: ReplicaSnapshot) -> bool:
+            return status_filter is None or status_filter == (
+                "dead" if replica.state == LifecycleState.DEAD else "active"
+            )
+
+        replicas = [replica for replica in self.replicas if keep(replica)]
         return {
             "state": self.state.value if self.state is not None else None,
             "admission": self.admission,
             "router_url": self.router_url,
             "required_weight_version": self.required_weight_version,
-            "engines": [replica.to_dict() for replica in self.replicas],
+            "engines": [replica.to_dict() for replica in replicas],
             "pd_workers": [
-                {"worker_type": worker_type, **worker.to_dict()} for worker_type, worker in self.pd_workers
+                {"worker_type": worker_type, **worker.to_dict()}
+                for worker_type, worker in self.pd_workers
+                if keep(worker)
             ],
             "issues": [{"scope": scope, "reason": reason} for scope, reason in self.issues],
         }
@@ -102,8 +110,10 @@ class RoleSnapshot:
     models: tuple[ModelSnapshot, ...] = ()
     routing: RoutingSpec = RoutingSpec()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, status_filter: str | None = None) -> dict[str, Any]:
         """Serialize a complete, JSON-compatible v2 discovery snapshot."""
+        if status_filter not in (None, "active", "dead"):
+            raise ValueError("status_filter must be one of: active, dead")
         return {
             "schema_version": 2,
             "role": self.role.value,
@@ -111,7 +121,7 @@ class RoleSnapshot:
             "topology_revision": self.topology_revision,
             "phase": self.phase,
             "routing": self.routing.to_dict(),
-            "models": {model.model_id: model.to_dict() for model in self.models},
+            "models": {model.model_id: model.to_dict(status_filter) for model in self.models},
             "observation": self.observation(),
         }
 
@@ -120,6 +130,44 @@ class RoleSnapshot:
         any status filter."""
         issues = [{"scope": scope, "reason": reason} for model in self.models for scope, reason in model.issues]
         return {"complete": not issues, "issues": issues}
+
+    def to_legacy_dict(self, status_filter: str | None = None) -> dict[str, Any]:
+        """Project discovery to the legacy rollout ``/engines`` shape.
+
+        This exposes endpoint liveness only; ``active`` does not imply READY.
+        """
+        if status_filter not in (None, "active", "dead"):
+            raise ValueError("status_filter must be one of: active, dead")
+        models: dict[str, dict[str, Any]] = {}
+        total_engines = 0
+        for model in self.models:
+            engines = []
+            for rank, replica in enumerate(model.replicas):
+                alive = replica.state != LifecycleState.DEAD
+                if status_filter is not None and status_filter != ("active" if alive else "dead"):
+                    continue
+                engine = {"rank": rank, "status": "active" if alive else "dead"}
+                if replica.base_url is not None:
+                    engine["url"] = replica.base_url
+                engines.append(engine)
+            groups = []
+            if engines:
+                groups.append(
+                    {
+                        "group_index": 0,
+                        "num_gpus_per_engine": None,
+                        "num_new_engines": 0,
+                        "engines": engines,
+                    }
+                )
+            models[model.model_id] = {
+                "router_ip": None,
+                "router_port": None,
+                "engine_groups": groups,
+                "total_engines": len(engines),
+            }
+            total_engines += len(engines)
+        return {"models": models, "total_engines": total_engines, "observation": self.observation()}
 
 
 @dataclass(frozen=True)

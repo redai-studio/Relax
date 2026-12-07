@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import pickle
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -38,6 +40,102 @@ def _response(status_code: int, *, body: str | dict):
 def _status_error(status_code: int, *, body: str | dict) -> httpx.HTTPStatusError:
     response = _response(status_code, body=body)
     return httpx.HTTPStatusError("boom", request=response.request, response=response)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["gzip", "server_error", "read_timeout", "actor_error"])
+async def test_admitted_distributed_post_never_replays_unknown_outcome(monkeypatch, outcome):
+    from relax.utils import http_utils
+
+    calls = []
+
+    def upstream(request):
+        calls.append(request)
+        if outcome == "read_timeout":
+            raise httpx.ReadTimeout("reply lost", request=request)
+        if outcome == "gzip":
+            return httpx.Response(
+                200,
+                headers={"content-encoding": "gzip", "content-type": "application/json"},
+                content=gzip.compress(b'{"text":"generated"}'),
+            )
+        return httpx.Response(500, text="unknown outcome")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+
+        async def remote(url, body, headers, request_id):
+            if outcome == "actor_error":
+                raise RuntimeError("poster actor died")
+            return await http_utils._request_once(client, url, body, headers)
+
+        monkeypatch.setattr(http_utils, "_post_actors", [SimpleNamespace(do_request=SimpleNamespace(remote=remote))])
+        monkeypatch.setattr(http_utils, "_http_client", _StubClient([]))
+        request = client.build_request("POST", "http://engine/generate", json={"rid": "one-execution"})
+        if outcome == "gzip":
+            response = await http_utils.send_distributed_request(request)
+            assert response.json() == {"text": "generated"}
+            assert response.headers["content-type"] == "application/json"
+        elif outcome == "server_error":
+            response = await http_utils.send_distributed_request(request)
+            assert response.status_code == 500
+        else:
+            with pytest.raises(httpx.ReadError if outcome == "read_timeout" else RuntimeError):
+                await http_utils.send_distributed_request(request)
+        assert len(calls) == (0 if outcome == "actor_error" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("join_before_ack", [True, False])
+async def test_distributed_post_shares_poster_stop_receipt(monkeypatch, join_before_ack):
+    import ray
+
+    from relax.utils import http_utils
+
+    both_sent, lose_second, stopping, confirmed = (asyncio.Event() for _ in range(4))
+    sent = 0
+    stop_calls = 0
+
+    async def remote(*args):
+        nonlocal sent
+        sent += 1
+        if sent == 1:
+            await both_sent.wait()
+            raise ray.exceptions.ActorUnavailableError("connection lost", None)
+        both_sent.set()
+        await lose_second.wait()
+        raise ray.exceptions.TaskCancelledError()
+
+    async def stop():
+        nonlocal stop_calls
+        stop_calls += 1
+        if stop_calls > 1:
+            raise ray.exceptions.ActorDiedError()
+        stopping.set()
+        await confirmed.wait()
+
+    actor = SimpleNamespace(do_request=SimpleNamespace(remote=remote), stop_requests=SimpleNamespace(remote=stop))
+    monkeypatch.setattr(http_utils, "_post_actors", [actor])
+    request = lambda: httpx.Request("POST", "http://engine/generate")  # noqa: E731
+    first, second = [asyncio.create_task(http_utils.send_distributed_request(request())) for _ in range(2)]
+    try:
+        await asyncio.wait_for(stopping.wait(), 1)
+        if join_before_ack:
+            lose_second.set()
+            # If the second request starts a second stop, it can fail even
+            # while the original stop call is waiting for acknowledgement.
+            done, _ = await asyncio.wait({second}, timeout=0.05)
+            assert not done
+        confirmed.set()
+        with pytest.raises(ray.exceptions.ActorUnavailableError):
+            await asyncio.wait_for(first, 1)
+        lose_second.set()
+        with pytest.raises(ray.exceptions.TaskCancelledError):
+            await asyncio.wait_for(second, 1)
+        assert stop_calls == 1
+    finally:
+        confirmed.set()
+        lose_second.set()
+        await asyncio.gather(first, second, return_exceptions=True)
 
 
 @pytest.mark.parametrize(
@@ -104,7 +202,6 @@ def test_post_retries_retryable_503_then_succeeds():
 
 
 def test_post_retry_marks_generation_token_count_incomplete(monkeypatch):
-    from unittest.mock import AsyncMock
 
     from relax.utils.http_utils import PostObservation, post_observation
 
@@ -243,6 +340,32 @@ def test_distributed_post_success_envelope_preserves_payload(monkeypatch):
     monkeypatch.setattr(http_utils, "_post_actors", [actor])
 
     assert asyncio.run(http_utils.post("http://test/generate", {})) == {"ok": True}
+
+
+@pytest.mark.asyncio
+async def test_shutdown_requires_process_exit_after_poster_loses_acknowledgement(monkeypatch):
+    import ray
+
+    from relax.utils import http_utils
+
+    async def lost_ack():
+        raise ray.exceptions.ActorDiedError()
+
+    actor = SimpleNamespace(stop_requests=SimpleNamespace(remote=lost_ack))
+    receipt = http_utils._PosterProcess("poster-node", 123, 456, 789)
+    target = http_utils._PosterShutdownTarget(actor, receipt)
+    exited = False
+
+    async def check_process(process):
+        assert process == receipt
+        return exited
+
+    monkeypatch.setattr(http_utils, "_confirm_poster_process_exit", check_process)
+    with pytest.raises(http_utils.DistributedPostUnconfirmed) as error:
+        await http_utils.stop_distributed_poster(target)
+    assert error.value.poster == target
+    exited = True
+    await http_utils.stop_distributed_poster(target)
 
 
 def test_post_does_fall_back_to_local_on_remote_transport_error(monkeypatch):

@@ -405,7 +405,7 @@ ______________________________________________________________________
 ## 查询引擎状态
 
 ```bash
-curl http://<rollout-host>/rollout/engines
+curl http://<rollout-host>/rollout/engines?schema_version=1
 ```
 
 **响应示例：**
@@ -474,7 +474,7 @@ ______________________________________________________________________
 
 ```bash
 # 1. 查看当前引擎状态
-curl http://localhost:8000/rollout/engines
+curl http://localhost:8000/rollout/engines?schema_version=1
 # 返回：total_engines = 4
 
 # 2. 扩容到 8 个引擎
@@ -488,7 +488,7 @@ curl http://localhost:8000/rollout/scale_out/abc-123
 # 状态流转：PENDING → CREATING → HEALTH_CHECKING → WEIGHT_SYNCING → READY
 
 # 4. 确认扩容完成
-curl http://localhost:8000/rollout/engines
+curl http://localhost:8000/rollout/engines?schema_version=1
 # 返回：total_engines = 8
 ```
 

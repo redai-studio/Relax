@@ -1059,6 +1059,7 @@ class EnginePool:
         self.static_server: RolloutServer | None = None
         self.servers: dict[str, RolloutServer] | None = None
         self._last_health = 0.0
+        self._unconfirmed_posters: dict[str, Any] = {}
         self.ledger = AdmissionLedger(self._confirm_idle)
         self.epoch = new_manager_epoch()
         self.revision = 0
@@ -1563,6 +1564,11 @@ class EnginePool:
             engines.extend(replicas)
         await asyncio.gather(*(engine.flush_cache.remote() for engine in engines))
 
+    async def fail_request_transport(self, permit: str, model_id: str, rids: tuple[str, ...], poster: Any) -> None:
+        self._unconfirmed_posters[permit] = poster
+        self.ledger.fences.add("transport")
+        await self.retain_unfinished_request(permit, model_id, rids)
+
     def _capture_sync_replicas(self, token: str, heads: set[str] | None = None) -> None:
         replicas = {}
         with self._engine_lifecycle_lock:
@@ -1818,7 +1824,12 @@ class EnginePool:
 
     async def _dispose(self) -> None:
         async with self._transition:
+            from relax.utils.http_utils import stop_distributed_poster
+
             await self.ledger.wait_for_active_requests(timeout=10)
+            for permit, poster in tuple(self._unconfirmed_posters.items()):
+                await stop_distributed_poster(poster)
+                del self._unconfirmed_posters[permit]
             if self.servers is not None or self.static_server is not None:
                 await _blocking(self.dispose_engines)
                 self.servers = None

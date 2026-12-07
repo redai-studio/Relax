@@ -86,6 +86,7 @@ def test_global_restart_cleans_both_router_owners(
     service = SimpleNamespace(
         _stop_heartbeat_thread=Mock(),
         get_rollout_manager=get_rollout_manager,
+        delete_deployment=lambda: controller_module.serve.delete("rollout"),
     )
     config = SimpleNamespace(
         sglang_router_ip=initial_router_ip, sglang_router_port=3000 if initial_router_ip else None
@@ -186,6 +187,7 @@ def test_managed_genrm_cleanup_waits_for_serve_response(monkeypatch, aborted):
     service = SimpleNamespace(
         _deployed=True,
         _stop_heartbeat_thread=Mock(),
+        delete_deployment=lambda: controller_module.serve.delete("genrm"),
         handle=SimpleNamespace(close=SimpleNamespace(remote=lambda: response)),
         pgs=None,
     )

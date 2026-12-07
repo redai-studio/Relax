@@ -94,8 +94,8 @@ CPU `RolloutWorker` 执行生成、评估与数据传输。Worker 通过公共�
 使用标准生成、评估函数和框架创建的 placement group 时，框架自动选择此路径。
 GenRM、OPD、Agentic、native/自定义引擎、外部引擎、自定义生成/数据集或后处理
 hook，以及 offline 训练任务仍完整保留原有编排，不需要新增启动参数。
-`/rollout/engines` 默认响应保持原格式；使用新路径的任务还可通过
-`?schema_version=2` 获取 Manager 的发现快照。
+托管 Gateway 的 `/rollout/engines` 默认返回 v2 发现快照。使用
+`?schema_version=1` 可获取旧版引擎列表。
 
 引擎层提供 Rollout 数据生成和奖励计算能力：
 

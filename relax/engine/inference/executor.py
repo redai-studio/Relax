@@ -13,15 +13,14 @@ import httpx
 
 from relax.engine.inference.routing import RoutingError
 from relax.engine.inference.types import Role, RoleSnapshot
+from relax.engine.rollout.request_permit import GenerationAborted
+from relax.utils.http_utils import REQUEST_NOT_SENT_ERRORS, DistributedPostUnconfirmed
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
 
 _ABORT_TIMEOUT_S = 10.0
-
-# Failures raised before any byte of the request reached the upstream.
-_NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 @dataclass
@@ -46,6 +45,7 @@ class AdmittedRequest:
     dispatched: bool = False
     finished: bool = False
     released: bool = False
+    unconfirmed_poster: Any = None
 
 
 # SGLang's scheduler aborts every request whose rid starts with the aborted
@@ -127,12 +127,19 @@ class InferenceRequestExecutor:
     """Send requests to the targets admitted by the Manager."""
 
     def __init__(
-        self, role: str | Role, manager_handle: Any, client: httpx.AsyncClient, *, model_id: str = "default"
+        self,
+        role: str | Role,
+        manager_handle: Any,
+        client: httpx.AsyncClient,
+        *,
+        model_id: str = "default",
+        send_request: Callable[[httpx.Request], Awaitable[httpx.Response]] | None = None,
     ) -> None:
         self.role = Role(role)
         self.manager_handle = manager_handle
         self.model_id = model_id
         self.client = client
+        self._send_request = send_request
         self._response_watchers: set[asyncio.Task] = set()
 
     async def manager_call(self, method: str, *args: Any) -> Any:
@@ -206,14 +213,31 @@ class InferenceRequestExecutor:
                 logger.warning("Failed to return abandoned permit %s of request %s: %s", permit, trace_id, exc)
                 return
 
-    async def send(self, request: AdmittedRequest, build: Callable[[str], httpx.Request]) -> httpx.Response:
+    async def send(
+        self,
+        request: AdmittedRequest,
+        build: Callable[[str], httpx.Request],
+        *,
+        abort_event: asyncio.Event | None = None,
+    ) -> httpx.Response:
+        if abort_event is not None and abort_event.is_set():
+            raise GenerationAborted()
         upstream = build(request.target)
         request.dispatched = True
+        if self._send_request is not None:
+            try:
+                return await self._send_request(upstream)
+            except DistributedPostUnconfirmed as exc:
+                request.unconfirmed_poster = exc.poster
+                raise
+            except REQUEST_NOT_SENT_ERRORS:
+                request.dispatched = False
+                raise
 
         async def send_upstream() -> httpx.Response:
             try:
                 return await self.client.send(upstream, stream=True)
-            except _NOT_SENT_ERRORS:
+            except REQUEST_NOT_SENT_ERRORS:
                 request.dispatched = False
                 raise
 
@@ -287,6 +311,7 @@ class InferenceRequestExecutor:
         *,
         replica_cursor: int | None = None,
         target: str | None = None,
+        abort_event: asyncio.Event | None = None,
     ) -> Any:
         """Execute internal rollout directly, without re-entering its Serve
         deployment."""
@@ -301,12 +326,13 @@ class InferenceRequestExecutor:
                 # External HTTP remains fail-fast; internal fully-async work
                 # must pause rather than fail during an ordinary weight update.
                 await self.manager_call("wait_ready", exc.model_id)
-        payload = dict(payload)
-        assign_backend_rids(request, payload)
         try:
+            payload = dict(payload)
+            assign_backend_rids(request, payload)
             response = await self.send(
                 request,
                 lambda target: self.client.build_request("POST", f"{target}/generate", json=payload, headers=headers),
+                abort_event=abort_event,
             )
             await self.read(request, response)
             response.raise_for_status()
@@ -322,7 +348,7 @@ class InferenceRequestExecutor:
                     if cleanup.cancelled():
                         raise
                     cancelled = True
-            if cancelled:
+            if cancelled and request.unconfirmed_poster is None:
                 raise asyncio.CancelledError
 
     async def release(self, request: AdmittedRequest) -> None:
@@ -332,6 +358,15 @@ class InferenceRequestExecutor:
             return
         request.released = True
         try:
+            if request.unconfirmed_poster is not None:
+                await self.manager_call(
+                    "fail_request_transport",
+                    request.permit,
+                    request.model_id,
+                    request.engine_rids or (request.rid,),
+                    request.unconfirmed_poster,
+                )
+                return
             if request.dispatched and not request.finished:
                 # The abort endpoint acknowledges submission, not scheduler exit.
                 await self.abort(request)

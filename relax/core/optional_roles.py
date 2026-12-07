@@ -53,5 +53,13 @@ def register_extra_roles(config: Namespace, algo: dict) -> list:
     order."""
     extras = []
     extras.extend(register_genrm(config, algo))
+    from relax.distributed.ray.inference_handle import shared_task_enabled
+    from relax.utils.opd.opd_utils import is_managed_opd_teacher_enabled
+
+    if is_managed_opd_teacher_enabled(config) and shared_task_enabled(config):
+        from relax.components.inference_gateway import InferenceGatewayService
+
+        algo["teacher"] = InferenceGatewayService
+        extras.append("teacher")
     extras.extend(register_sft_rollout(config, algo))
     return extras

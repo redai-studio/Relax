@@ -6,7 +6,7 @@ import copy
 import inspect
 import uuid
 from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractAsyncContextManager, contextmanager
 from itertools import groupby
 from time import monotonic
@@ -25,8 +25,8 @@ from relax.distributed.ray.rollout import _log_rollout_data
 from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
 from relax.engine.rewards import async_rm, batched_async_rm
 from relax.engine.rollout import on_policy_distillation as opd
-from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
-from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
+from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, rollout_group_cleanup
+from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager, wait_for_generation_retry
 from relax.utils.async_utils import run
 from relax.utils.data.data import Dataset
 from relax.utils.data.processing_utils import (
@@ -39,6 +39,7 @@ from relax.utils.data.processing_utils import (
 )
 from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for_ipc, process_sample_in_worker
 from relax.utils.http_utils import (
+    DistributedPostUnconfirmed,
     get,
     is_expected_sglang_499,
     is_router_no_available_workers,
@@ -187,7 +188,41 @@ class GenerateState(metaclass=SingletonMeta):
         if rollout abort has been signalled by the time the permit is acquired.
         """
         async with self.inference_permit():
-            return await post(url, payload, headers=headers)
+            if not getattr(self.args, "use_distributed_post", False):
+                return await post(url, payload, headers=headers)
+
+            from relax.utils import http_utils
+
+            client = http_utils._http_client
+            manager = getattr(self.args, "_inference_manager_handle", None)
+            if manager is not None:
+                from relax.engine.inference.executor import InferenceRequestExecutor
+
+                executor = InferenceRequestExecutor(
+                    "rollout", manager, client, send_request=http_utils.send_distributed_request
+                )
+                return await executor.generate_json(
+                    payload, headers, target=url.rsplit("/", 1)[0], abort_event=self.abort_event
+                )
+
+            for attempt in range(1, http_utils.MAX_RETRIES + 1):
+                if self.abort_event.is_set():
+                    raise GenerationAborted()
+                try:
+                    response = await http_utils.send_distributed_request(
+                        client.build_request("POST", url, json=payload, headers=headers)
+                    )
+                except http_utils.REQUEST_NOT_SENT_ERRORS:
+                    if attempt == http_utils.MAX_RETRIES:
+                        raise
+                    await wait_for_generation_retry(1, self.abort_event)
+                    continue
+                try:
+                    await response.aread()
+                    response.raise_for_status()
+                    return response.json()
+                finally:
+                    await response.aclose()
 
     def reset(self) -> None:
         self.remaining_batch_size = 0
@@ -348,6 +383,34 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
     return values.reshape(num_rows, values.size // num_rows)
 
 
+def _track_rollout_cleanup(tasks: Iterable[asyncio.Future]) -> None:
+    cleanup = asyncio.gather(*tasks, return_exceptions=True)
+    track_cleanup = rollout_group_cleanup.get()
+    if track_cleanup is not None:
+        track_cleanup(cleanup)
+
+
+async def _cancel_rollout_tasks(tasks: list[asyncio.Task]) -> None:
+    pending = set(tasks)
+    for task in pending:
+        if not task.done():
+            task.cancel()
+    cancelled = False
+    while pending:
+        try:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            cancelled = True
+            continue
+        for task in done:
+            if not task.cancelled() and isinstance(failure := task.exception(), DistributedPostUnconfirmed):
+                # A sibling reward can still be unwinding after the fatal result is known.
+                _track_rollout_cleanup(done | pending)
+                raise failure
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 async def _post_generation(
     args: Namespace, state: "GenerateState", url: str, payload: dict, headers: dict | None, evaluation: bool
 ) -> Any:
@@ -361,7 +424,14 @@ async def _post_generation(
                 from relax.engine.inference.executor import InferenceRequestExecutor
                 from relax.utils import http_utils
 
-                executor = InferenceRequestExecutor("rollout", manager, http_utils._http_client)
+                executor = InferenceRequestExecutor(
+                    "rollout",
+                    manager,
+                    http_utils._http_client,
+                    send_request=http_utils.send_distributed_request
+                    if getattr(args, "use_distributed_post", False)
+                    else None,
+                )
                 if evaluation:
                     return await executor.generate_json(payload, headers)
                 if state.abort_event.is_set():
@@ -374,10 +444,7 @@ async def _post_generation(
                         raise GenerationAborted
                     return await generation
                 finally:
-                    aborted.cancel()
-                    if not generation.done():
-                        generation.cancel()
-                    await asyncio.gather(generation, aborted, return_exceptions=True)
+                    await _cancel_rollout_tasks([generation, aborted])
             return await post(url, payload, headers=headers, fail_fast_no_workers=router_recovery_enabled)
         except httpx.HTTPStatusError as error:
             if not evaluation and is_expected_sglang_499(error):
@@ -843,7 +910,14 @@ async def generate_and_rm_group(
             asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
         )
 
-    group = await asyncio.gather(*tasks)
+    try:
+        # Waiting for completed tasks leaves child cancellation to the cleanup path.
+        for completed in asyncio.as_completed(tasks):
+            await completed
+    except BaseException:
+        await _cancel_rollout_tasks(tasks)
+        raise
+    group = [task.result() for task in tasks]
 
     # Group rewards require complete trajectories, including during evaluation.
     group_aborted = any(sample.status == Sample.Status.ABORTED for sample in group)
@@ -867,44 +941,23 @@ async def generate_and_rm_group(
     return group
 
 
-async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], list[list[Sample]]]:
-    aborted_samples = []
-    completed_protected_samples = []
+def _raise_unconfirmed_dispatch(
+    state: GenerateState, done: set[asyncio.Task], transfers: list[asyncio.Task] | None = None
+) -> None:
+    for task in done:
+        if task.cancelled() or not isinstance(failure := task.exception(), DistributedPostUnconfirmed):
+            continue
+        pending = state.pendings | state.protected_pendings
+        for group in pending:
+            group.cancel()
+        # In-flight queue writes can finish while the groups unwind.
+        _track_rollout_cleanup([*(done | pending), *(transfers or ())])
+        state.pendings.clear()
+        state.protected_pendings.clear()
+        raise failure
 
-    state = GenerateState(args)
-    assert not state.aborted
 
-    # Wait for any in-progress eval to finish before aborting.
-    # Aborting during eval would send abort_all to SGLang workers and kill eval requests.
-    if state.evaluating > 0:
-        logger.info(
-            f"Abort deferred: {state.evaluating} eval task(s) in progress. "
-            f"Waiting for eval to complete before aborting rollout {rollout_id}."
-        )
-        while state.evaluating > 0:
-            await asyncio.sleep(0.5)
-        logger.info(f"Eval completed. Proceeding with abort for rollout {rollout_id}.")
-
-    # Step 1: Wait for protected tasks (abort_count >= partial_rollout_max_aborted_count) to finish naturally.
-    if state.protected_pendings:
-        logger.info(
-            f"Waiting for {len(state.protected_pendings)} protected tasks "
-            f"(abort_count >= partial_rollout_max_aborted_count) to complete before aborting others."
-        )
-        while state.protected_pendings:
-            done, state.protected_pendings = await asyncio.wait(
-                state.protected_pendings, return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in done:
-                group = task.result()
-                completed_protected_samples.append(group)
-
-        logger.info(f"All {len(completed_protected_samples)} protected tasks completed.")
-
-    # Step 2: Now abort the remaining (non-protected) pending tasks.
-    state.aborted = True
-    state.abort_event.set()
-
+async def _abort_router_workers(args: Namespace) -> None:
     if parse(sglang_router.__version__) <= parse("0.2.1") or args.use_slime_router:
         response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/list_workers")
         urls = response["urls"]
@@ -920,25 +973,92 @@ async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], l
         if isinstance(result, BaseException):
             logger.warning(f"Failed to abort worker at {url}: {result}")
 
-    # make sure all the pending tasks are finished
+
+async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], list[list[Sample]]]:
+    aborted_samples = []
+    completed_protected_samples = []
+
+    state = GenerateState(args)
+    assert not state.aborted
+
+    # Wait for any in-progress eval to finish before aborting.
+    # Aborting during eval would send abort_all to SGLang workers and kill eval requests.
+    if state.evaluating > 0:
+        logger.info(
+            f"Abort deferred: {state.evaluating} eval task(s) in progress. "
+            f"Waiting for eval to complete before aborting rollout {rollout_id}."
+        )
+        watched = state.pendings | state.protected_pendings
+        while state.evaluating > 0:
+            if watched:
+                done, watched = await asyncio.wait(watched, timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+                _raise_unconfirmed_dispatch(state, done)
+            else:
+                await asyncio.sleep(0.5)
+        logger.info(f"Eval completed. Proceeding with abort for rollout {rollout_id}.")
+
+    # Step 1: Wait for protected tasks (abort_count >= partial_rollout_max_aborted_count) to finish naturally.
+    if state.protected_pendings:
+        logger.info(
+            f"Waiting for {len(state.protected_pendings)} protected tasks "
+            f"(abort_count >= partial_rollout_max_aborted_count) to complete before aborting others."
+        )
+        unprotected = state.pendings.copy()
+        while state.protected_pendings:
+            done, _ = await asyncio.wait(state.protected_pendings | unprotected, return_when=asyncio.FIRST_COMPLETED)
+            _raise_unconfirmed_dispatch(state, done)
+            unprotected.difference_update(done)
+            completed = state.protected_pendings.intersection(done)
+            state.protected_pendings.difference_update(completed)
+            for task in completed:
+                group = task.result()
+                completed_protected_samples.append(group)
+
+        logger.info(f"All {len(completed_protected_samples)} protected tasks completed.")
+
+    # Step 2: Now abort the remaining (non-protected) pending tasks.
+    state.aborted = True
+    state.abort_event.set()
+
+    router_abort = asyncio.create_task(_abort_router_workers(args))
+    router_pending = {router_abort}
+
     count = 0
-    while state.pendings:
-        done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
+    partial_failure = None
+    try:
+        while state.pendings or router_pending:
+            done, _ = await asyncio.wait(state.pendings | router_pending, return_when=asyncio.FIRST_COMPLETED)
+            completed = done.intersection(state.pendings)
+            state.pendings.difference_update(completed)
+            _raise_unconfirmed_dispatch(state, completed)
 
-        if not args.partial_rollout:
-            continue
+            if router_abort in done:
+                router_pending.clear()
+                router_abort.result()
 
-        # for partial rollout, collect the partial samples into the data buffer
-        for task in done:
-            group = task.result()
-            for sample in group:
-                if sample.status == Sample.Status.ABORTED:
-                    sample.abort_count += 1
-                if sample.response and "start_rollout_id" not in sample.metadata:
-                    sample.metadata["start_rollout_id"] = rollout_id
-            aborted_samples.append(group)
-            count += len(group)
+            # for partial rollout, collect the partial samples into the data buffer
+            for task in completed:
+                try:
+                    group = task.result()
+                except (Exception, asyncio.CancelledError) as exc:
+                    if args.partial_rollout and partial_failure is None:
+                        partial_failure = exc
+                    continue
+                if not args.partial_rollout:
+                    continue
+                for sample in group:
+                    if sample.status == Sample.Status.ABORTED:
+                        sample.abort_count += 1
+                    if sample.response and "start_rollout_id" not in sample.metadata:
+                        sample.metadata["start_rollout_id"] = rollout_id
+                aborted_samples.append(group)
+                count += len(group)
+    finally:
+        if router_pending:
+            _track_rollout_cleanup(router_pending)
 
+    if partial_failure is not None:
+        raise partial_failure
     if args.partial_rollout:
         logger.info(f"Collected {count} partial samples into the data buffer")
 
@@ -1082,6 +1202,12 @@ async def generate_rollout_async(
         done, remaining = await asyncio.wait(all_pendings, return_when=asyncio.FIRST_COMPLETED)
         state.pendings = state.pendings & remaining
         state.protected_pendings = state.protected_pendings & remaining
+        try:
+            _raise_unconfirmed_dispatch(state, done, transfer_tasks)
+        except DistributedPostUnconfirmed:
+            pbar.close()
+            timer.end("rollout")
+            raise
         for task in done:
             group: list[Sample] = task.result()
 

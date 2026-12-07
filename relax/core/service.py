@@ -66,6 +66,9 @@ class Service:
         self.data_source = data_source
         self.runtime_env = runtime_env
         self._is_shared_pgs = actor_rollout_pgs is not None
+        from relax.distributed.ray.inference_handle import use_managed_rollout
+
+        self.gateway_roles = ("rollout",) if role == "rollout" and use_managed_rollout(config) else ()
         self._deployed = False
         self._task_ref: Optional[Any] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
@@ -97,7 +100,7 @@ class Service:
                 raise RuntimeError("Inference deployment startup has been retired")
             self._deploy(self.pgs)
         except Exception:
-            if str(self.role) in {"rollout", "genrm"} and (
+            if str(self.role) in {"rollout", "genrm", "teacher"} and (
                 getattr(self, "_inference_task_owner", None) is not None
                 or getattr(self.config, "_rollout_engine_manager", None) is not None
             ):
@@ -107,13 +110,20 @@ class Service:
             # A failed Serve deployment can leave the PG allocated even though
             # this wrapper never becomes visible to the Controller.
             try:
-                serve.delete(self.role)
+                self.delete_deployment()
             except Exception as exc:
                 logger.warning(f"[{self.role}] Failed to delete deployment after deploy error: {exc}")
             self._release_placement_group()
             raise
         self._deployed = True
         logger.info(f"[{self.role}] Service deployed successfully")
+
+    def delete_deployment(self) -> None:
+        if self.gateway_roles:
+            if self.role == "rollout":
+                serve.delete("inference")
+        else:
+            serve.delete(self.role)
 
     def _release_placement_group(self) -> None:
         """Release this service's owned placement group, if any."""
@@ -152,6 +162,24 @@ class Service:
                 **ray_actor_options.get("resources", {}),
                 resource: 0.001,
             }
+        if self.role == "rollout" and self.gateway_roles:
+            from relax.components.inference_gateway import InferenceGatewayService, gateway_limits
+
+            limits = gateway_limits()
+            self.service = InferenceGatewayService.options(
+                ray_actor_options=ray_actor_options,
+                max_constructor_retry_count=1,
+                max_ongoing_requests=sum(limits[role] for role in self.gateway_roles),
+            ).bind(
+                self.gateway_roles,
+                healthy=self.healthy,
+                pg=pgs,
+                config=self.config,
+                runtime_env=self.runtime_env,
+                data_source=self.data_source,
+            )
+            self.handle = serve.run(self.service, name="inference", route_prefix="/")
+            return
         if self.data_source is not None:
             self.service = self.cls.options(ray_actor_options=ray_actor_options, max_constructor_retry_count=1).bind(
                 self.healthy, pgs, self.config, data_source=self.data_source, runtime_env=self.runtime_env
@@ -230,7 +258,7 @@ class Service:
         """
         self.healthy.set_task_status.remote(self.role, True)
         self._start_heartbeat()
-        self._task_ref = self.handle.run.remote()
+        self._task_ref = self.handle.run.remote(self.role) if self.gateway_roles else self.handle.run.remote()
         return self._task_ref
 
     async def set_rollout_manager(self, rollout_manager: Any) -> None:
@@ -250,9 +278,14 @@ class Service:
         return await self.handle.get_genrm_manager.remote(route_key)
 
     async def set_step(self, set_step: int) -> None:
-        await self.handle.set_step.remote(set_step)
+        if self.gateway_roles:
+            await self.handle.set_step.remote(set_step, self.role)
+        else:
+            await self.handle.set_step.remote(set_step)
 
     async def get_step(self) -> int:
+        if self.gateway_roles:
+            return await self.handle.get_step.remote(self.role)
         return await self.handle.get_step.remote()
 
     async def train(self, step: int, clear_data: bool = True) -> None:
@@ -305,7 +338,7 @@ class Service:
         except Exception as e:
             logger.warning(f"[{self.role}] Failed to gracefully stop old deployment: {e}")
         try:
-            serve.delete(self.role)
+            self.delete_deployment()
             logger.info(f"[{self.role}] Ray Serve deployment deleted")
         except Exception as e:
             logger.warning(f"[{self.role}] Failed to delete Ray Serve deployment: {e}")
