@@ -10510,10 +10510,21 @@ index 6f1866d..c8b626d 100644
          build_minimax_fused_qkv_index(self)
 
 diff --git a/python/sglang/srt/models/minimax_vl_common.py b/python/sglang/srt/models/minimax_vl_common.py
-index 333076e..6e52bb0 100644
+index 333076e..ee56680 100644
 --- a/python/sglang/srt/models/minimax_vl_common.py
 +++ b/python/sglang/srt/models/minimax_vl_common.py
-@@ -836,25 +836,20 @@ def load_vision_weight(
+@@ -762,6 +762,10 @@ class MiniMaxVLVisionModel(nn.Module):
+         # Required by run_dp_sharded_mrope_vision_model when input is empty.
+         self.out_hidden_size = text_hidden_size
+ 
++    @property
++    def device(self) -> torch.device:
++        return self.vision_model.embeddings.patch_embedding.weight.device
++
+     def forward(
+         self,
+         pixel_values: torch.Tensor,
+@@ -836,25 +840,20 @@ def load_vision_weight(
      name: str,
      loaded_weight: torch.Tensor,
      params_dict: dict,
@@ -10551,7 +10562,7 @@ index 333076e..6e52bb0 100644
          return
 
      param_name = name
-@@ -869,33 +864,3 @@ def load_vision_weight(
+@@ -869,33 +868,3 @@ def load_vision_weight(
          param = params_dict[param_name]
          weight_loader = getattr(param, "weight_loader", default_weight_loader)
          weight_loader(param, loaded_weight)
