@@ -6,6 +6,7 @@ weights."""
 
 import argparse
 import contextlib
+import copy
 import hashlib
 import importlib.metadata
 import json
@@ -187,6 +188,49 @@ def validate_resume(training: argparse.Namespace, model: Path) -> int | None:
     return iteration
 
 
+def validate_dataset(
+    path: str, tokenizer: Any, processor: Any, vocab_size: int, training: argparse.Namespace | None = None
+) -> dict:
+    """Exercise a bounded slice through the production loader, without cleaning
+    data."""
+    from relax.utils.data.data import Dataset
+    from relax.utils.data.data_utils import get_preencoded_text_prompt_ids, parse_generalized_path
+
+    path_spec, row_slice = parse_generalized_path(path)
+    start = (row_slice.start or 0) if row_slice else 0
+    stop = min(row_slice.stop, start + 128) if row_slice and row_slice.stop is not None else start + 128
+    bounded_path = f"{path_spec}@[{start}:{stop}]"
+    if training is None:
+        dataset = Dataset(
+            bounded_path,
+            tokenizer,
+            processor,
+            max_length=2048,
+            prompt_key="prompt",
+            label_key="reward_model.ground_truth",
+            metadata_key="extra_info",
+            apply_chat_template=True,
+            apply_chat_template_kwargs={"enable_thinking": True},
+        )
+    else:
+        from relax.engine.rollout.data_source import _create_dataset
+        from relax.utils.multimodal.config import MultimodalConfig
+
+        sampled = copy.copy(training)
+        sampled.prompt_data = bounded_path
+        sampled.use_streaming_dataset = False
+        dataset = _create_dataset(sampled, tokenizer, processor, MultimodalConfig.from_args(sampled))
+    if len(dataset) < 16:
+        raise ValueError("the first 128 source rows must include one complete 16-prompt batch within the length limit")
+    for sample in dataset.samples:
+        if not isinstance(sample.label, str) or not sample.label.strip():
+            raise ValueError("DAPO ground_truth must be a nonempty string")
+        ids = get_preencoded_text_prompt_ids(sample)
+        if ids is None or any(token_id >= vocab_size for token_id in ids):
+            raise ValueError("the Qwen4 chat template must preserve native prompt token IDs within the vocabulary")
+    return {"checked_source_rows_limit": 128, "validated_prompts": len(dataset)}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
@@ -266,31 +310,8 @@ def main() -> None:
         if getattr(provider, key, None) != expected:
             raise ValueError(f"Bridge provider {key}={getattr(provider, key, None)!r}, expected {expected}")
 
-    count = 0
-    with args.data.open(encoding="utf-8") as stream:
-        for line in stream:
-            row = json.loads(line)
-            if row["metadata"].get("answer_format") != "boxed":
-                raise ValueError("the math reward requires the prepared boxed-answer prompts")
-            ids = row["metadata"]["prompt_token_ids"]
-            if not isinstance(ids, list) or not 0 < len(ids) <= 2048:
-                raise ValueError("prepared prompt must have 1..2048 native token IDs")
-            if any(type(token_id) is not int or not 0 <= token_id < config.text_config.vocab_size for token_id in ids):
-                raise ValueError("prepared token ID is outside the model vocabulary")
-            if not isinstance(row["prompt"], str) or not isinstance(row["label"], str) or not row["label"].strip():
-                raise ValueError("prepared DAPO prompt and label must be strings; label cannot be empty")
-            count += 1
-    if count < 16:
-        raise ValueError("prepared dataset must contain at least one complete 16-prompt batch")
-
-    # Exercise the same eager/streaming loader as the rollout data-source actor.
-    if training is not None:
-        from relax.engine.rollout.data_source import _create_dataset
-        from relax.utils.multimodal.config import MultimodalConfig
-
-        dataset = _create_dataset(training, tokenizer, processor, MultimodalConfig.from_args(training))
-        if len(dataset) != count:
-            raise ValueError(f"rollout loader retained {len(dataset)} of {count} prepared prompts")
+    data_path = training.prompt_data if training is not None else str(args.data)
+    data_validation = validate_dataset(data_path, tokenizer, processor, config.text_config.vocab_size, training)
 
     root = Path(__file__).resolve().parents[4]
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=False)
@@ -318,8 +339,8 @@ def main() -> None:
                 "checkpoint_validation": checkpoint,
                 "training_mode": training_mode,
                 "resume_iteration": resume_iteration,
-                "data": str(args.data.resolve()),
-                "prompts": count,
+                "data": data_path,
+                "data_validation": data_validation,
                 "validation": "CPU config and data only; GPU load, weight sync and RL updates still required",
             },
             sort_keys=True,

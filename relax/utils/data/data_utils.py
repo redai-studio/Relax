@@ -38,6 +38,7 @@ try:
 except ImportError:
     pq = None
 
+from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.opd.opd_utils import build_opd_teacher_sample_fields
 from relax.utils.types import MultimodalTypes, Sample
@@ -333,6 +334,16 @@ def build_messages(
     return prompt
 
 
+def _dataset_field(data: dict, key: str) -> Any:
+    """Read a top-level column or a dotted path through nested columns."""
+    if key in data:
+        return data[key]
+    value = data
+    for part in key.split("."):
+        value = value[part]
+    return value
+
+
 def process_raw_sample(
     data: dict,
     tokenizer: Any,
@@ -413,7 +424,23 @@ def process_raw_sample(
     # wins. Samples without this metadata key keep the global behavior unchanged.
     per_sample_kwargs = metadata.get("apply_chat_template_kwargs") if isinstance(metadata, dict) else None
     merged_chat_template_kwargs = {**(apply_chat_template_kwargs or {}), **(per_sample_kwargs or {})}
-    if apply_chat_template:
+    if (
+        apply_chat_template
+        and qwen4_chat_encoder(tokenizer) is not None
+        and not multimodal_keys
+        and not any(count_message_multimodal_items(prompt).values())
+    ):
+        # Native Qwen4 template IDs cannot be recovered by re-encoding its display text.
+        preencoded_ids = tokenizer.apply_chat_template(
+            prompt,
+            tools=tools,
+            tokenize=True,
+            add_generation_prompt=True,
+            **merged_chat_template_kwargs,
+        )
+        metadata = {**metadata, "prompt_token_ids": preencoded_ids}
+        output_prompt = tokenizer.decode(preencoded_ids, skip_special_tokens=False)
+    elif apply_chat_template:
         output_prompt = tokenizer.apply_chat_template(
             prompt,
             tools=tools,
@@ -458,7 +485,7 @@ def process_raw_sample(
 
     return Sample(
         prompt=output_prompt,
-        label=data[label_key] if label_key is not None else None,
+        label=_dataset_field(data, label_key) if label_key is not None else None,
         metadata=metadata,
         multimodal_inputs=multimodal_inputs,
         teacher_prompt=teacher_prompt_str,

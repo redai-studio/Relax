@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Qwen4 DAPO text RL: native checkpoint, 2x8 H800, frozen PLE, BF16 KV.
 # Requires the native Qwen4 runtime patches; not Miles' FP4 KV reproduction.
-# See ../README.md for preparation, launch, and acceptance checks.
+# See ../README.md for launch and acceptance checks.
 # Usage: NUM_ROLLOUT=50 bash examples/models/qwen4/scripts/run-qwen4-dapo-epoch-16xh800.sh
 set -eo pipefail
 set +x
@@ -10,14 +10,16 @@ set +x
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 RELAX_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 : "${MODEL_DIR:?Set MODEL_DIR to the original Qwen4-35B-A3B HF checkpoint}"
-: "${DATA_DIR:?Set DATA_DIR to the prepared native-token dataset directory}"
+: "${DATA_DIR:?Set DATA_DIR to the directory containing dapo-math-17k.parquet}"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent output root}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/rl/qwen4-dapo}"
-EXP_NAME="${EXP_NAME:-qwen4-dapo-bf16kv-epoch-16h800-t2p2c1e8}"
+EXP_NAME="${EXP_NAME:-qwen4-dapo-raw-bf16kv-epoch-16h800-t2p2c1e8}"
 now=$(date +%Y%m%d-%H%M%S)
-# 17,391 prepared prompts / 16 prompts per rollout, rounded up. The last
-# fixed-size batch includes one prompt from the next shuffled epoch.
-NUM_ROLLOUT="${NUM_ROLLOUT:-1087}"
+# Default to the framework's one-epoch schedule over the original dataset.
+STEP_ARGS=(--num-epoch 1)
+if [[ -n "${NUM_ROLLOUT:-}" ]]; then
+    STEP_ARGS=(--num-rollout "${NUM_ROLLOUT}")
+fi
 
 export RELAX="${RELAX_ROOT}"
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
@@ -71,13 +73,17 @@ CKPT_ARGS=(
     --max-actor-ckpt-to-keep 2
 )
 ROLLOUT_ARGS=(
-    --prompt-data "${DATA_DIR}/dapo-math-native.jsonl"
+    --prompt-data "${DATA_DIR}/dapo-math-17k.parquet"
     --input-key prompt
-    --label-key label
-    --metadata-key metadata
+    --label-key reward_model.ground_truth
+    --metadata-key extra_info
+    --apply-chat-template
+    --apply-chat-template-kwargs '{"enable_thinking": true}'
+    --use-streaming-dataset
     --rollout-shuffle
-    --rm-type math
-    --num-rollout "${NUM_ROLLOUT}"
+    --rm-type dapo
+    --reward-key score
+    "${STEP_ARGS[@]}"
     --rollout-batch-size 16
     --n-samples-per-prompt 8
     --global-batch-size 128
@@ -206,7 +212,7 @@ fi
 mkdir -p "${SAVE_DIR}/logs"
 python3 "${SCRIPT_DIR}/preflight.py" \
     --model "${MODEL_DIR}" \
-    --data "${DATA_DIR}/dapo-math-native.jsonl" \
+    --data "${DATA_DIR}/dapo-math-17k.parquet" \
     -- "${TRAIN_ARGS[@]}" \
     | tee "${SAVE_DIR}/logs/${EXP_NAME}-${now}-preflight.log"
 
