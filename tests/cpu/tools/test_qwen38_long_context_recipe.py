@@ -53,8 +53,14 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
     shim.mkdir(exist_ok=True)
     executable = shim / "python3"
     probe = ROOT / "scripts/tools/validate_mok_architecture.py"
+    probe_code = (
+        "import json,os\nfrom pathlib import Path\n"
+        "if path := os.environ.get('CAPTURE_ARCHITECTURE_PROBE'):\n"
+        " Path(path).write_text(json.dumps({'address':os.environ.get('RAY_ADDRESS')}))\n"
+    )
     executable.write_text(
-        f'#!/bin/sh\nif [ "$1" = {shlex.quote(str(probe))} ]; then exit 0; fi\n'
+        f'#!/bin/sh\nif [ "$1" = {shlex.quote(str(probe))} ]; then '
+        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(probe_code)}; fi\n"
         f'exec {shlex.quote(sys.executable)} "$@"\n'
     )
     executable.chmod(0o755)
@@ -246,7 +252,8 @@ def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
     assert ("--no-wait" in submitted) == bool(no_wait)
 
 
-def test_node_discovery_and_submission_share_ray_address(tmp_path):
+@pytest.mark.parametrize("core_address", ["192.0.2.20:6379", "http://192.0.2.20:8265"])
+def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address):
     # Run the real shared entrypoint; replace only external executables. No Ray
     # service, GPU query, cleanup, or kernel-cache agent is started by this test.
     binary = tmp_path / "bin"
@@ -268,6 +275,7 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path):
     jq.chmod(0o755)
     capture = tmp_path / "ray.jsonl"
     address = "http://192.0.2.20:8265"
+    probe_capture = tmp_path / "probe.json"
     result = run_recipe(
         tmp_path,
         DRY_RUN="0",
@@ -276,6 +284,8 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path):
         RELAX_KERNEL_CACHE_DIR="",
         RAY_NO_WAIT="1",
         RAY_API_SERVER_ADDRESS=address,
+        RAY_ADDRESS=core_address,
+        CAPTURE_ARCHITECTURE_PROBE=str(probe_capture),
         CAPTURE_RAY=str(capture),
         PATH=str(binary) + os.pathsep + os.environ["PATH"],
     )
@@ -283,6 +293,7 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path):
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
     assert [call["argv"][:2] for call in calls] == [["list", "nodes"], ["job", "submit"]]
     assert all(call["address"] == address for call in calls)
+    assert json.loads(probe_capture.read_text())["address"] == core_address
 
 
 @pytest.mark.parametrize(

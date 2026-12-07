@@ -2,7 +2,9 @@
 
 The existing long-context SFT entrypoints now default to MoK BF16/FSDP for 128K–1M training on 32 Blackwell GPUs. The 512K/1M script names remain unchanged; no additional profile selection is needed. The runtime must include MoK/FSDP, HC/head recomputation, PLE chunking and checkpoint-input offload support.
 
-The supplied MoK wheel is compiled for **SM103**. SM100 devices and cannot use this wheel. Before submission the recipe checks the GPU capability on every live GPU node; `DRY_RUN=1` skips hardware checks. Use a compatible MoK build or the native profile for other architectures. `RELAX_SKIP_NONFINITE_GRAD=1` is not supported with MoK/FSDP.
+The supplied MoK wheel is compiled for **SM103**. SM100 devices cannot use this wheel. Before submission the recipe checks the GPU capability on every live GPU node; `DRY_RUN=1` skips hardware checks. Use a compatible MoK build or the native profile for other architectures. `RELAX_SKIP_NONFINITE_GRAD=1` is not supported with MoK/FSDP.
+
+The preflight preserves an explicit GCS or `ray://` address in `RAY_ADDRESS` and checks that it belongs to the Jobs endpoint resolved by Ray. With an HTTP(S) `RAY_ADDRESS`, it discovers an existing local Core connection and verifies that same membership; remote Jobs access alone does not discover a remote Core address. Set an explicit Core/Client address for remote clusters. The full preflight has a 90-second timeout.
 
 ## Configuration and data
 

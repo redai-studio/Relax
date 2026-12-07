@@ -527,7 +527,7 @@ fi
 
 cd "${RELAX}"
 if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
-    RAY_ADDRESS=auto python3 "${RELAX_ROOT}/scripts/tools/validate_mok_architecture.py"
+    timeout 90 python3 "${RELAX_ROOT}/scripts/tools/validate_mok_architecture.py"
 fi
 
 mkdir -p "${SAVE_DIR}/${EXP_NAME}/logs"
