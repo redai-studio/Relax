@@ -66,6 +66,9 @@ def test_lightning_opd_accepts_global_batch_derived_later_from_rollout_batch():
     )
     with pytest.raises(ValueError, match="one global batch"):
         validate_lightning_opd_args(_lightning_opd_args(rollout_batch_size=256, global_batch_size=128))
+    # Without either option Megatron later picks micro_batch_size * dp_size instead of the rollout size.
+    with pytest.raises(ValueError, match="--global-batch-size 256"):
+        validate_lightning_opd_args(_lightning_opd_args(rollout_batch_size=256, global_batch_size=None))
 
 
 def test_lightning_opd_rejects_oversize_strategies_it_cannot_honour():

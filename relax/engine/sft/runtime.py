@@ -122,6 +122,13 @@ def validate_lightning_opd_args(args: Namespace) -> None:
     if global_batch_size is None and steps_per_rollout and args.rollout_batch_size is not None:
         # This check runs before relax_validate_args derives --global-batch-size from these options.
         global_batch_size = args.rollout_batch_size * args.n_samples_per_prompt // steps_per_rollout
+    if global_batch_size is None and args.rollout_batch_size is not None:
+        # Megatron would fill the gap with micro_batch_size * data_parallel_size, so each update would
+        # train on part of the offline batch while step counts and metrics still follow the rollout size.
+        raise ValueError(
+            "lightning_opd requires --global-batch-size to equal --rollout-batch-size; "
+            f"pass --global-batch-size {args.rollout_batch_size}"
+        )
     if (
         args.rollout_batch_size is not None
         and global_batch_size is not None
