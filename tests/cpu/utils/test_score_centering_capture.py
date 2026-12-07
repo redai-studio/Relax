@@ -451,26 +451,15 @@ def test_score_centering_capture_reports_specific_backend_probability_gaps(args,
         configure_score_centering_request(args, {"sampling_params": sampling})
 
 
-def test_score_centering_capture_validates_image_response_suffix():
+def test_score_centering_capture_rejects_actual_multimodal_sample():
     sample = _sample()
     sample.multimodal_inputs = {"images": [object()]}
-    with pytest.raises(ValueError, match="missing processed training inputs"):
+    with pytest.raises(ValueError, match="text-only"):
         validate_score_centering_sample(sample, 2, vocab_size=8)
+    sample.multimodal_inputs = {"images": []}
     sample.multimodal_train_inputs = {"pixel_values": np.zeros((1, 3, 2, 2))}
-    sample.rollout_tokens = [7, 4, 2]
-    sample.tokens = [7, 7, 7, 4, 2]
-    validate_score_centering_sample(sample, 2, vocab_size=8)
-    sample.rollout_tokens[-1] = 3
-    with pytest.raises(ValueError, match="response IDs differ"):
+    with pytest.raises(ValueError, match="text-only"):
         validate_score_centering_sample(sample, 2, vocab_size=8)
-    sample.multimodal_inputs["videos"] = [object()]
-    with pytest.raises(ValueError, match="text and image"):
-        validate_score_centering_sample(sample, 2, vocab_size=8)
-
-
-def test_score_centering_local_composite_vocab(tmp_path):
-    (tmp_path / "config.json").write_text('{"model_type":"custom_vlm","text_config":{"vocab_size":7}}')
-    assert resolve_score_centering_vocab_size(_args(hf_checkpoint=tmp_path, score_centering_vocab_size=None)) == 7
 
 
 def test_score_centering_capture_resolves_real_model_vocab_once(monkeypatch):
@@ -487,8 +476,8 @@ def test_score_centering_capture_resolves_real_model_vocab_once(monkeypatch):
     assert calls == ["model"]
 
 
-@pytest.mark.parametrize(("packed", "with_image"), [(False, False), (True, False), (True, True)])
-def test_score_centering_native_generation_appends_resume_without_rescoring(monkeypatch, packed, with_image):
+@pytest.mark.parametrize("packed", [False, True])
+def test_score_centering_native_generation_appends_resume_without_rescoring(monkeypatch, packed):
     """Run the real generate function with only its HTTP/processor boundary
     mocked."""
     from relax.engine.rollout import sglang_rollout
@@ -496,14 +485,6 @@ def test_score_centering_native_generation_appends_resume_without_rescoring(monk
     tokenizer = SimpleNamespace(encode=lambda *args, **kwargs: [0])
     state = SimpleNamespace(tokenizer=tokenizer, processor=None, opd_manager=None)
     calls = []
-    expanded = [7, 7, 7] if with_image else [0]
-    pixels = {"pixel_values": np.ones((1, 3, 2, 2))}
-
-    async def run_processor(*args):
-        return expanded, pixels, 0.0
-
-    if with_image:
-        state.processor = object()
 
     async def post_generation(args, state, url, payload, headers, evaluation):
         calls.append(copy.deepcopy(payload))
@@ -514,17 +495,10 @@ def test_score_centering_native_generation_appends_resume_without_rescoring(monk
             [math.log(0.2), math.log(0.5), math.log(0.3)],
             [math.log(0.6 / 0.9), math.log(0.3 / 0.9)],
         ]
-        meta["prompt_tokens"] = len(payload["input_ids"]) + len(expanded) - 1
-        output = {"text": "answer", "meta_info": _packed_metadata(meta) if packed else meta}
-        if not packed:
-            output["output_ids"] = [4, 2]
-        if payload.get("return_prompt_token_ids"):
-            output["prompt_token_ids"] = expanded + payload["input_ids"][1:]
-        return output
+        return {"text": "answer", "output_ids": [4, 2], "meta_info": _packed_metadata(meta) if packed else meta}
 
     monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: state)
     monkeypatch.setattr(sglang_rollout, "_post_generation", post_generation)
-    monkeypatch.setattr(sglang_rollout, "_run_image_processor", run_processor)
     args = _args(
         ci_test=False,
         sglang_router_ip="localhost",
@@ -536,40 +510,19 @@ def test_score_centering_native_generation_appends_resume_without_rescoring(monk
         mask_offpolicy_in_partial_rollout=True,
     )
     sample = Sample(prompt="prompt")
-    if with_image:
-        sample.multimodal_inputs = {"images": [object()]}
-        sample._pre_encoded_mm = {"image_data": ["encoded"]}
     sampling = {"max_new_tokens": 8, "temperature": 0.7, "top_k": 3}
-    if with_image:
-        stale = copy.deepcopy(sample)
-        stale.tokens = [7, 6, 7]
-        with pytest.raises(ValueError, match="expanded input IDs differ"):
-            asyncio.run(sglang_rollout.generate(args, stale, sampling.copy()))
-        assert stale.response_length == 0
-        calls.clear()
     asyncio.run(sglang_rollout.generate(args, sample, sampling))
-    if with_image:
-        assert calls[0]["image_data"] == ["encoded"]
-        assert sample.multimodal_train_inputs is pixels
-        sample._pre_encoded_mm = {"image_data": ["encoded"]}
     sample.loss_mask = [0, 0]
     first_head = sample.rollout_topk_log_probs.copy()
     asyncio.run(sglang_rollout.generate(args, sample, sampling))
     assert calls[0]["top_logprobs_num"] == 2
     assert calls[1]["input_ids"] == [0, 4, 2]
-    assert sample.tokens == expanded + [4, 2, 4, 2] and sample.loss_mask == [0, 0, 1, 1]
+    assert sample.tokens == [0, 4, 2, 4, 2] and sample.loss_mask == [0, 0, 1, 1]
     np.testing.assert_array_equal(sample.rollout_topk_log_probs[:2], first_head)
     np.testing.assert_array_equal(sample.rollout_topk_support_complete, [False, True, False, True])
     restored = Sample.from_dict(pickle.loads(pickle.dumps(sample.to_dict())))
     np.testing.assert_array_equal(restored.rollout_topk_support_complete, sample.rollout_topk_support_complete)
     validate_score_centering_sample(sample, 2, vocab_size=8)
-    if with_image:
-        # The prefix on resume includes the previously sampled response.
-        sample.tokens[-1] = 3
-        sample._pre_encoded_mm = {"image_data": ["encoded"]}
-        with pytest.raises(ValueError, match="expanded input IDs differ"):
-            asyncio.run(sglang_rollout.generate(args, sample, {**sampling, "max_new_tokens": 12}))
-        assert sample.response_length == 4
 
 
 def test_score_centering_converter_flattens_candidates_and_rejects_missing_fields(monkeypatch):
@@ -586,12 +539,6 @@ def test_score_centering_converter_flattens_candidates_and_rejects_missing_field
         sample = _sample()
         data = module.convert_samples_to_train_data(args, [sample])
         assert data["rollout_topk_token_ids"][0].tolist() == [1, 2, 2, 3]
-        sample.multimodal_train_inputs = {"pixel_values": np.ones((1, 3, 2, 2))}
-        with pytest.raises(ValueError, match="require --multimodal-keys"):
-            module.convert_samples_to_train_data(args, [sample])
-        args.multimodal_keys = {"image": "image"}
-        data = module.convert_samples_to_train_data(args, [sample])
-        assert data["multimodal_train_inputs"] == [sample.multimodal_train_inputs]
         assert data["rollout_topk_support_complete"][0].tolist() == [False, False]
         np.testing.assert_allclose(
             data["rollout_topk_log_probs"][0].reshape(2, 2).numpy(), sample.rollout_topk_log_probs

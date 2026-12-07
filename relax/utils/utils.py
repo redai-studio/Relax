@@ -305,8 +305,6 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         sc_vocab_size = resolve_score_centering_vocab_size(args)
         for sample in samples:
             validate_score_centering_sample(sample, args.rollout_top_logprobs_num, vocab_size=sc_vocab_size)
-            if sample.multimodal_train_inputs and not args.multimodal_keys:
-                raise ValueError("Score Centering image training inputs require --multimodal-keys to reach the actor")
         for field in SCORE_CENTERING_FIELDS:
             # Keep candidate arrays on the tensor-list path: materializing
             # R*K Python scalars per row stalls long agentic rollouts. Preserve

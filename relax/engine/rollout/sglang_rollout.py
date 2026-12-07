@@ -515,7 +515,6 @@ async def _generate(
             len(image_inputs(sample.multimodal_inputs)),
             get_image_token_id(state.processor, state.tokenizer),
         )
-    if native_image_opd or (_has_media and sc_sampling_mode is not None):
         payload["return_prompt_token_ids"] = True
 
     # Provide a routing key so cache-affinity routers pin related requests to the same
@@ -553,21 +552,12 @@ async def _generate(
             vocab_size=resolve_score_centering_vocab_size(args),
             return_support_complete=True,
         )
-        if _has_media and sc_result[0] and meta_info.get("prompt_tokens") != len(sample.tokens):
-            raise ValueError(
-                "Score Centering image prompt length differs between SGLang and the training processor: "
-                f"SGLang={meta_info.get('prompt_tokens')}, training={len(sample.tokens)}"
-            )
-    if native_image_opd or (_has_media and sc_result is not None and sc_result[0]):
+    if native_image_opd:
         validate_prompt_token_ids(output, sample.tokens)
 
     captured_replay_tokens = None
     _t_post_generate_start = monotonic()
-    if sc_result is not None:
-        new_response_tokens, new_response_log_probs, *_ = sc_result
-        # Keep an independent copy to detect in-place token sanitization.
-        sc_tokens_before_sanitization = list(new_response_tokens)
-    elif "output_token_logprobs" in output["meta_info"]:
+    if "output_token_logprobs" in output["meta_info"]:
         new_response_tokens = [item[1] for item in output["meta_info"]["output_token_logprobs"]]
         new_response_log_probs = [item[0] for item in output["meta_info"]["output_token_logprobs"]]
     else:
@@ -578,6 +568,11 @@ async def _generate(
         new_response_tokens, new_response_log_probs = state.opd_manager.parse_rollout_logprobs(
             output["meta_info"], new_response_tokens, new_response_log_probs
         )
+
+    if sc_result is not None:
+        new_response_tokens, new_response_log_probs, *_ = sc_result
+        # Keep an independent copy to detect in-place token sanitization.
+        sc_tokens_before_sanitization = list(new_response_tokens)
 
     if native_image_opd:
         media_token_ids = {
