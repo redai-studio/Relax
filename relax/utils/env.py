@@ -397,7 +397,6 @@ class Envs(metaclass=_EnvsMeta):
     # Model numerical alignment; enabled only by an explicit recipe.
     RELAX_QWEN38_GDN_BF16_EXP = EnvProperty("RELAX_QWEN38_GDN_BF16_EXP", bool, False)
     RELAX_QWEN38_FP32_ROUTER = EnvProperty("RELAX_QWEN38_FP32_ROUTER", bool, False)
-    RELAX_QWEN_ROUTED_FP32_REDUCE = EnvProperty("RELAX_QWEN_ROUTED_FP32_REDUCE", bool, False)
     RELAX_SG_ATTN_TP_FP32_REDUCE = EnvProperty("RELAX_SG_ATTN_TP_FP32_REDUCE", bool, False)
     RELAX_GDN_PREFILL_FP32_PRODUCT = EnvProperty("RELAX_GDN_PREFILL_FP32_PRODUCT", bool, False)
     RELAX_GDN_DECODE_FP32_PRODUCT = EnvProperty("RELAX_GDN_DECODE_FP32_PRODUCT", bool, False)

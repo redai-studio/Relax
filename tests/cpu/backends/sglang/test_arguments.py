@@ -176,3 +176,26 @@ def test_session_least_load_requires_owned_agentic_lifecycle(sglang_arguments_mo
     else:
         with pytest.raises(ValueError, match="Session lifecycle"):
             sglang_arguments_module.validate_args(args)
+
+
+@pytest.mark.parametrize("capabilities", [[], ["pd_replay_manifest_v1"]])
+def test_pd_reference_requires_manifest_router(sglang_arguments_module, monkeypatch, tmp_path, capabilities):
+    router = ModuleType("sglang_router")
+    router.__file__ = str(tmp_path / "__init__.py")
+    router.__version__ = "0.3.2+slime.dpaware"
+    monkeypatch.setitem(sys.modules, "sglang_router", router)
+    (tmp_path / "_relax_build.json").write_text(
+        json.dumps(
+            {
+                "version": router.__version__,
+                "source_commit": "9daabcd801c861088d93b8ce8a2a831490ce4bee",
+                "capabilities": capabilities,
+            }
+        )
+    )
+    sglang_arguments_module.validate_router_replay_support()
+    if capabilities:
+        sglang_arguments_module.validate_router_replay_support(pd_references=True)
+    else:
+        with pytest.raises(ValueError, match="pd_replay_manifest_v1"):
+            sglang_arguments_module.validate_router_replay_support(pd_references=True)
