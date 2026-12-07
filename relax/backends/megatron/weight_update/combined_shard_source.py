@@ -136,21 +136,19 @@ class CombinedShardSource:
                 if not set(names) <= selected:
                     selected.difference_update(names)
         layouts, plans = [], [[] for _ in records]
-        for tp, reply in enumerate(replies):
+        for reply in replies:
             targets = {
                 name: shape
                 for name, shape in reply["target_shapes"].items()
                 if set(reply["target_hf"][name]) <= selected
             }
             layouts.append(targets)
-            for rank in range(len(records)):
-                plans[rank].append(
-                    [
-                        write
-                        for write in reply["writes"]
-                        if write["source_rank"] == rank and write["param"] in targets and write["hf"] in selected
-                    ]
-                )
+            writes_by_rank = {}
+            for write in reply["writes"]:
+                if write["param"] in targets and write["hf"] in selected:
+                    writes_by_rank.setdefault(write["source_rank"], []).append(write)
+            for rank, plan in enumerate(plans):
+                plan.append(writes_by_rank.get(rank, []))
         names = [[name for name, hfs in record["groups"].items() if set(hfs) <= selected] for record in records]
         logger.info(
             "SHARD_P2P_TP selected_hf=%d logical_bytes=%d receiver_bytes=%d effective=%s",
