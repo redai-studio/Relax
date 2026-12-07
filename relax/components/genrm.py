@@ -35,8 +35,7 @@ from relax.components.scale_api import (
 )
 from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.distributed.ray.placement_group import create_genrm_managers
-from relax.distributed.ray.rollout_scale_types import ScaleInStatus, ScaleOutStatus
-from relax.utils.autoscaler.scaling_decision import is_scale_request_terminal
+from relax.distributed.ray.rollout_scale_types import ScaleInStatus, ScaleOutStatus, is_scale_request_terminal
 from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.env import Envs
 from relax.utils.genrm_client import GenRMUnavailable, genrm_request_lease

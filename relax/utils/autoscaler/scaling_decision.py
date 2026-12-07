@@ -13,32 +13,21 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 
+from relax.distributed.ray.rollout_scale_types import (
+    SCALE_IN_TERMINAL_STATUSES as SCALE_IN_TERMINAL_STATUSES,
+)
+from relax.distributed.ray.rollout_scale_types import (
+    SCALE_OUT_TERMINAL_STATUSES as SCALE_OUT_TERMINAL_STATUSES,
+)
+from relax.distributed.ray.rollout_scale_types import (
+    is_scale_request_terminal as is_scale_request_terminal,
+)
 from relax.utils.autoscaler.config import AutoscalerConfig
 from relax.utils.autoscaler.metrics_collector import AggregatedMetrics
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-
-
-SCALE_OUT_TERMINAL_STATUSES = frozenset({"ACTIVE", "PARTIAL", "FAILED", "CANCELLED"})
-SCALE_IN_TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED"})
-
-
-def is_scale_request_terminal(action: Optional[str], status: Optional[str]) -> bool:
-    """Return True if a scale request has reached a terminal status.
-
-    Args:
-        action: "scale_out" or "scale_in". Anything other than "scale_in" is
-            treated as scale-out (matching the existing default in the service).
-        status: The request status string (may be None).
-
-    Returns:
-        True if the status is terminal for the given action.
-    """
-    if action == "scale_in":
-        return status in SCALE_IN_TERMINAL_STATUSES
-    return status in SCALE_OUT_TERMINAL_STATUSES
 
 
 class ScalingAction(Enum):
