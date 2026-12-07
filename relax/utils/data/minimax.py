@@ -16,8 +16,7 @@ _VISION_END = "]<]end of image[>["
 _IMAGE_PLACEHOLDER = re.compile(re.escape(IMAGE_TOKEN))
 _IMAGE_RUN = re.compile(f"{re.escape(_VISION_START)}(?:{re.escape(IMAGE_TOKEN)})+{re.escape(_VISION_END)}")
 
-MINIMAX_EOS_TOKEN = "[e~["
-_RESPONSE_MARKERS = ("<mm:think>", "</mm:think>", "]<]minimax[>[", "<tool_call>", "</tool_call>", MINIMAX_EOS_TOKEN)
+_RESPONSE_MARKERS = ("<mm:think>", "</mm:think>", "]<]minimax[>[", "<tool_call>", "</tool_call>", "[e~[")
 
 
 def minimax_answer_spans(tokenizer: Any, token_ids: list[int]) -> list[tuple[int, int]]:

@@ -75,7 +75,6 @@ from relax.engine.lora_versions.identity import VersionIdentity
 from relax.engine.lora_versions.manager import SessionKey
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.agentic_obs.writers import best_effort
-from relax.utils.data.minimax import MINIMAX_EOS_TOKEN
 from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
 from relax.utils.types import get_spec_token_counts
@@ -177,6 +176,13 @@ def _extend_token_ids(target: set[int], value: Any) -> None:
         target.update(int(item) for item in value)
 
 
+def _eos_token_ids(tokenizer: Any) -> set[int]:
+    eos_ids: set[int] = set()
+    _extend_token_ids(eos_ids, getattr(tokenizer, "eos_token_id", None))
+    _extend_token_ids(eos_ids, getattr(tokenizer, "eos_token_ids", None))
+    return eos_ids
+
+
 def _last_token_is_stop_token(
     *,
     token_ids: list[int],
@@ -185,9 +191,7 @@ def _last_token_is_stop_token(
 ) -> bool:
     if not token_ids:
         return False
-    stop_token_ids: set[int] = set()
-    _extend_token_ids(stop_token_ids, getattr(tokenizer, "eos_token_id", None))
-    _extend_token_ids(stop_token_ids, getattr(tokenizer, "eos_token_ids", None))
+    stop_token_ids = _eos_token_ids(tokenizer)
     _extend_token_ids(stop_token_ids, getattr(tokenizer, "additional_stop_token_ids", None))
     _extend_token_ids(stop_token_ids, sampling_params.get("stop_token_ids"))
     return token_ids[-1] in stop_token_ids
@@ -236,12 +240,10 @@ def _decode_response_payload(
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
-    # MiniMax's end-of-turn token belongs to the training trajectory, not the agent message.
-    message_ids = token_ids
-    if getattr(tokenizer, "eos_token", None) == MINIMAX_EOS_TOKEN and token_ids[-1] == tokenizer.eos_token_id:
-        message_ids = token_ids[:-1]
-        if not message_ids:
-            return [{"role": "assistant", "content": ""}], False
+    # Keep the sampled EOS for training. Other stop tokens may delimit tool calls.
+    message_ids = token_ids[:-1] if token_ids[-1] in _eos_token_ids(tokenizer) else token_ids
+    if not message_ids:
+        return [{"role": "assistant", "content": ""}], False
     text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
     if not text:
         raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")

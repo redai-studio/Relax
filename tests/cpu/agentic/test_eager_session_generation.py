@@ -177,31 +177,41 @@ async def harness(*, mode="train", **overrides):
         await shard._trajectory_recorder.aclose()
 
 
-async def test_minimax_terminal_eos_is_hidden_only_from_agent_message():
-    async with harness() as h:
+@pytest.mark.parametrize(
+    ("tokenizer_ids", "tokens", "expected"),
+    [
+        ({"eos_token": "[e~[", "eos_token_id": 200020}, [97, 200020], "a"),
+        ({"eos_token_id": 1, "eos_token_ids": [1, 2]}, [1, 97, 2], "<eos>a"),
+        ({"eos_token_id": 1}, [1], ""),
+        ({"eos_token_id": 1, "additional_stop_token_ids": [3]}, [97, 3], "a</tool_call>"),
+    ],
+)
+async def test_terminal_eos_is_hidden_only_from_agent_message(tokenizer_ids, tokens, expected):
+    async with harness(rollout_stop_token_ids=[3]) as h:
         backend = h.shard._generation_backend
+        pieces = {1: "<eos>", 2: "<end>", 3: "</tool_call>", 97: "a", 112: "p", 200020: "[e~["}
         backend.tokenizer = SimpleNamespace(
-            eos_token="[e~[",
-            eos_token_id=200020,
-            decode=lambda ids, **kwargs: "".join("[e~[" if i == 200020 else chr(i) for i in ids),
+            **tokenizer_ids,
+            decode=lambda ids, **kwargs: "".join(pieces[i] for i in ids),
         )
+        logprobs = [-0.1, -0.2, -0.3][: len(tokens)]
         backend.generate = AsyncMock(
-            return_value=BackendGenerateResult([97, 200020], [-0.5, -0.1], "stop", {"prompt_tokens": 1}, 0.01)
+            return_value=BackendGenerateResult(tokens.copy(), logprobs.copy(), "stop", {"prompt_tokens": 1}, 0.01)
         )
         stream = await h.prepare()
         session = next(iter(h.shard._groups[stream.group_id].sessions))
         await h.runtime.resume_generation(0)
         await h.runtime.lease_group(stream, 0)
         response = await h.chat(session)
-        assert response["message"]["content"] == "a"
-        assert response["usage"]["completion_tokens"] == 2
+        assert response["message"]["content"] == expected
+        assert response["usage"]["completion_tokens"] == len(tokens)
         sample = session.forest.build_sample(
             leaf_state_hash=session.resp_state_hash_by_request_id[response["request_id"]],
             tokenizer=backend.tokenizer,
         )
-        assert sample.tokens[-2:] == [97, 200020]
-        assert sample.loss_mask == [1, 1]
-        assert sample.rollout_log_probs == pytest.approx([-0.5, -0.1])
+        assert sample.tokens[-len(tokens) :] == tokens
+        assert sample.loss_mask == [1] * len(tokens)
+        assert sample.rollout_log_probs == pytest.approx(logprobs)
 
 
 @pytest.mark.parametrize("mode", ["train", "eval"])
