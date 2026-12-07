@@ -43,6 +43,16 @@ def select_library_path(library_path: str, cuda_home: Path, driver_version: Path
     return os.pathsep.join(paths)
 
 
+def worker_python() -> str:
+    # Ray activates the worker's environment, but the job can supply its own PATH.
+    for name in ("VIRTUAL_ENV", "CONDA_PREFIX"):
+        if prefix := os.environ.get(name):
+            python = Path(prefix) / "bin" / "python"
+            if python.is_file() and os.access(python, os.X_OK):
+                return str(python)
+    return sys.executable
+
+
 def main() -> None:
     if sys.argv[1:] == ["--ray-runtime-env"]:
         runtime_env = json.load(sys.stdin)
@@ -60,7 +70,8 @@ def main() -> None:
     )
     if sys.argv[1:2] == ["--exec"]:
         os.environ["LD_LIBRARY_PATH"] = library_path
-        os.execv(sys.executable, [sys.executable, *sys.argv[2:]])
+        python = worker_python()
+        os.execv(python, [python, *sys.argv[2:]])
     sys.stdout.write(library_path)
 
 

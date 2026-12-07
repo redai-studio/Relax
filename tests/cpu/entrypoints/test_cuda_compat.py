@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import venv
 from errno import ELOOP
 from pathlib import Path
 
@@ -84,8 +85,11 @@ def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path) 
         timeout=10,
     )
     launcher = json.loads(runtime_env.stdout)["py_executable"]
+    worker_env = tmp_path / "worker-env"
+    venv.create(worker_env, with_pip=False)
     env = os.environ.copy()
     env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env['PATH']}"
+    env["VIRTUAL_ENV"] = str(worker_env)
     env["CUDA_HOME"] = str(tmp_path)
     env["LD_LIBRARY_PATH"] = f"{tmp_path}/torch:{tmp_path}/nvshmem"
     result = subprocess.run(
@@ -95,7 +99,7 @@ def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path) 
             f'exec {launcher} "$@"',
             "ray-worker",
             "-c",
-            'import json, os, sys; print(json.dumps([os.environ["LD_LIBRARY_PATH"], sys.argv[1:]]))',
+            'import json, os, sys; print(json.dumps([sys.prefix, os.environ["LD_LIBRARY_PATH"], sys.argv[1:]]))',
             "--worker-id=42",
             "argument with spaces",
         ],
@@ -106,4 +110,7 @@ def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path) 
         text=True,
         timeout=10,
     )
-    assert json.loads(result.stdout) == [env["LD_LIBRARY_PATH"], ["--worker-id=42", "argument with spaces"]]
+    prefix, library_path, args = json.loads(result.stdout)
+    assert Path(prefix).resolve() == worker_env.resolve()
+    assert library_path == env["LD_LIBRARY_PATH"]
+    assert args == ["--worker-id=42", "argument with spaces"]
