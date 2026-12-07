@@ -2,6 +2,9 @@
 
 """Numeric Qwen3.8 performance oracles retained from the baseline branch."""
 
+from argparse import Namespace
+from types import SimpleNamespace
+
 import pytest
 
 from relax.utils.training.flops_counter import FlopsCounter
@@ -133,6 +136,38 @@ def test_flops_counter_qwen38_frozen_vision_forward_cost(qwen38_config):
         + 2 * 64 * ((4 * 1152) ** 2 + 4 * 1152 * 2560)
     ) / 1e12
     assert with_image - baseline == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("indexer_loss", [0.0, 0.1])
+def test_qwen4_mtp_mfu_without_indexer_freeze(qwen38_config, monkeypatch, indexer_loss):
+    from relax.utils.training import train_metric_utils
+
+    qwen38_config.model_type = "qwen4_moe"
+    text = qwen38_config.text_config
+    text.mtp_layer_types = ["indexed_attention"]
+    args = Namespace(
+        **_QWEN38_MTP,
+        freeze_params_name_list=[r"per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$"],
+        qsa_indexer_loss_coeff=indexer_loss,
+        wandb_always_use_train_step=False,
+    )
+    timer = SimpleNamespace(seq_lens=[512, 1024, 4096], log_dict=lambda: {"actor_train": 2.0}, reset=lambda: None)
+    metrics = {}
+    monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
+    monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda _, values, **kw: metrics.update(values))
+    monkeypatch.setattr("relax.utils.training.flops_counter.get_device_peak_flops", lambda unit: 148.0)
+    train_metric_utils.log_perf_data_raw(0, args, True, FlopsCounter(qwen38_config), world_size=32)
+
+    assert metrics["perf/actor_train_tokens"] == 5632
+    if indexer_loss == 0:
+        # MTP golden above plus the two PLE projections' and convolution's weight gradients.
+        ple_backward = 2 * (2560 * 2560 * 5 + 4 * 2560 * 4) * 5632 / 1e12
+        per_gpu = (261.24036079616 + ple_backward) / 2 / 32
+        assert metrics["perf/actor_train_tflops"] == pytest.approx(per_gpu)
+        assert metrics["perf/mfu/actor_train"] == pytest.approx(per_gpu / 148)
+    else:
+        assert "perf/actor_train_tflops" not in metrics
+        assert "perf/mfu/actor_train" not in metrics
 
 
 @pytest.mark.parametrize("policy", [{"lora_rank": 8}, {"only_train_params_name_list": ["output_layer"]}])
