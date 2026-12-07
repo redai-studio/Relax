@@ -50,7 +50,7 @@ git clone https://gitcode.com/cann/ops-transformer.git qsa-patched
 cd qsa-patched
 git checkout --detach bbcdd0b99dfc822112363fa1058f4641f3c717e5
 patch="$materials/QSA.patch"
-echo "e2b213a043bd5e8a13a52d9b207909c0aa9d95b2b9a5a2d1fd329da4b6681b98  $patch" | sha256sum -c -
+echo "a6216dcee1ae52b9b928bffae6a2892721cae3df650ef4b9b101250ca78fb873  $patch" | sha256sum -c -
 git apply --check "$patch"
 git apply --index "$patch"
 test "$(git write-tree)" = 9aee4c9ba9d1115b593e95b2ebef18aa53089983
