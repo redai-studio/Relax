@@ -200,8 +200,9 @@ Launcher 协议和 socket 命名空间，不与运行中的旧 Launcher 混用�
 资源证明和诊断文件，而不是删除活跃池状态。新代码应先在真实 Harbor 沙箱验证该释放链，
 再验收完整训练步、权重同步和有效组吞吐；CPU 槽位测试不代表端到端提速。
 
-后端 `close_session` 的成功仅表示控制送达，不表示 KV 已物理释放。关闭失败时保留原目标
-与 Session 清理 owner，按退避重试；它与进程／容器的释放凭据及已发布的结果独立。
+`session_least_load` 独立管理 Router 路由绑定，Session 结束时释放该绑定；Router 的 seal ACK
+仅确认路由关闭，与请求 abort、R3 清理和进程／容器释放凭据独立。Relax 不向 engine 发送
+Session KV 标签或 `close_session` 控制，KV 由 engine 的缓存策略回收。
 
 ### 可选的 Prefill Mooncake L3
 

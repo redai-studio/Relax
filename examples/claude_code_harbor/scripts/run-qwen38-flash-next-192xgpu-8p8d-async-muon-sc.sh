@@ -238,7 +238,6 @@ ROLLOUT_ARGS=(
 AGENTIC_ARGS=(
     --use-agentic-rollout
     --agentic-prelaunch
-    --agentic-session-lifecycle
     --agentic-program-admission
     --agent-command "${AGENT_COMMAND}"
     --agent-cwd "${RELAX_ROOT}"
@@ -359,7 +358,6 @@ SGLANG_ARGS=(
     --sglang-disable-prefill-cuda-graph
     --sglang-cuda-graph-max-bs-decode 64
     --sglang-disaggregation-transfer-backend mooncake
-    --sglang-enable-session-radix-cache
     --sglang-radix-eviction-policy priority
     --sglang-router-policy consistent_hashing
     --sglang-router-prefill-policy cache_aware

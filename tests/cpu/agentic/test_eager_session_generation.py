@@ -52,7 +52,6 @@ async def harness(*, mode="train", **overrides):
         agentic_runtime_groups=None,
         agentic_prepare_groups=16,
         agentic_admission_scope="all",
-        agentic_session_lifecycle=True,
         use_rollout_routing_replay=False,
         n_samples_per_prompt=2,
         rollout_temperature=1.0,
@@ -80,7 +79,6 @@ async def harness(*, mode="train", **overrides):
     shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
     shard._pending_backend_cleanups = {}
     shard._admission_client = None
-    shard._lifecycle_close_count = shard._lifecycle_close_failure_count = 0
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
     processes, generated, held_permits = {}, [], set()
     generation_gate = asyncio.Event()
@@ -128,7 +126,7 @@ async def harness(*, mode="train", **overrides):
         tokenizer=SimpleNamespace(decode=lambda ids, **_kw: "".join(chr(i) for i in ids)),
         generate=generate,
         abort_request=AsyncMock(),
-        close_session=AsyncMock(return_value=True),
+        release_routing_key=AsyncMock(return_value=True),
         shutdown=AsyncMock(),
     )
 
@@ -193,7 +191,7 @@ async def harness(*, mode="train", **overrides):
         await shard._trajectory_recorder.aclose()
 
 
-async def test_unconfirmed_session_close_keeps_owner_and_retries_without_blocking_exports(monkeypatch):
+async def test_unconfirmed_routing_release_keeps_owner_and_retries_without_blocking_exports(monkeypatch):
     monkeypatch.setattr(service_module, "_BACKEND_CLEANUP_RETRY_SECONDS", 0.01, raising=False)
     async with harness() as h:
         stream = await h.prepare()
@@ -208,12 +206,13 @@ async def test_unconfirmed_session_close_keeps_owner_and_retries_without_blockin
                 return True
             attempts += 1
             if attempts == 1:
-                return False
+                raise RuntimeError("routing seal unavailable")
             retried.set()
             await allow_ack.wait()
             return True
 
-        h.shard._generation_backend.close_session = close
+        h.shard.args.router_decode_policy = "session_least_load"
+        h.shard._generation_backend.release_routing_key = close
         try:
             await h.runtime.resume_generation(0)
             await h.runtime.lease_group(stream, 0)
@@ -301,7 +300,8 @@ async def test_export_and_group_capacity_do_not_wait_for_cleanup(cleanup_failure
             if cleanup_failure:
                 process.cleanup_error = OSError("process cleanup unavailable")
             process.exit.set()
-        h.shard._generation_backend.close_session = AsyncMock(side_effect=OSError("cleanup unavailable"))
+        h.shard.args.router_decode_policy = "session_least_load"
+        h.shard._generation_backend.release_routing_key = AsyncMock(side_effect=OSError("cleanup unavailable"))
         group = await asyncio.wait_for(h.runtime.collect_group(stream), 3)
         assert len(group.sessions) == 2 and h.runtime.resident_group_count == 0
         replacement = await asyncio.wait_for(h.prepare("replacement"), 3)
@@ -424,7 +424,7 @@ async def test_first_ir_timeout_drops_group_and_releases_capacity(monkeypatch, m
 
 async def test_first_request_metrics_follow_actual_ir_registration_and_keep_pending_across_steps(monkeypatch):
     now = 100.0
-    async with harness(agentic_session_lifecycle=False, agentic_program_admission=False) as h:
+    async with harness(agentic_program_admission=False) as h:
         h.shard._first_request_metrics = FirstRequestMetrics(clock=lambda: now)
         stream = await h.prepare()
         sessions = tuple(h.shard._groups[stream.group_id].sessions)
@@ -480,7 +480,7 @@ async def test_drop_before_first_ir_does_not_publish_again_on_late_event():
 
 
 async def test_lost_startup_rpc_reply_does_not_advance_runtime_cursor():
-    async with harness(agentic_session_lifecycle=False, agentic_program_admission=False) as h:
+    async with harness(agentic_program_admission=False) as h:
         stream = await h.prepare()
         sessions = tuple(h.shard._groups[stream.group_id].sessions)
         await h.runtime.resume_generation(0)

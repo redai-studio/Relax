@@ -109,7 +109,7 @@ _AGENTIC_SHARD_ALLOCATOR_ENV = {
 # value can starve long-lived chat/progress RPCs, while an unnecessarily large
 # value permits more live Python coroutines and memory pressure.
 _AGENTIC_SHARD_MAX_CONCURRENCY = 4096
-_SESSION_CLOSE_TIMEOUT_S = 2.0
+_BACKEND_CONTROL_TIMEOUT_S = 2.0
 _BACKEND_CLEANUP_RETRY_SECONDS = 1.0
 _AGENT_CLEANUP_TIMEOUT_S = 150.0
 # Explicit external-resource accounting includes the supervisor's separate root
@@ -1587,8 +1587,6 @@ class AgenticSessionShard:
         self._admission_client = RayAdmissionClient(admission_coordinator) if args.agentic_program_admission else None
         self._permit_cleanup_tasks: set["asyncio.Task[None]"] = set()
         self._trajectory_recorder = ShardTrajectoryRecorder(args)
-        self._lifecycle_close_count = 0
-        self._lifecycle_close_failure_count = 0
         self._generation_backend = SGLangBackendAdapter(args)
         self._agent_launcher = ManagedAgentLauncher(
             load_agent_app_spec_from_args(args),
@@ -2103,7 +2101,7 @@ class AgenticSessionShard:
                 await finish_before_cancellation(
                     asyncio.wait_for(
                         self._generation_backend.abort_request(request_id, retain_request=True),
-                        _SESSION_CLOSE_TIMEOUT_S,
+                        _BACKEND_CONTROL_TIMEOUT_S,
                     ),
                     f"backend-pause:{request_id}",
                 )
@@ -2454,19 +2452,6 @@ class AgenticSessionShard:
             "interrupted_group_ids": tuple(group["group_id"] for group in groups if group["interrupted"]),
             "permit_cleanup_task_count": len(self._permit_cleanup_tasks),
         }
-
-    async def agentic_kv_metrics(self, reset: bool = False) -> dict[str, float]:
-        if not self.args.agentic_session_lifecycle:
-            return {}
-        metrics = {
-            "session/lifecycle_enabled": 1.0,
-            "session/close": float(self._lifecycle_close_count),
-            "session/close_failure": float(self._lifecycle_close_failure_count),
-        }
-        if reset:
-            self._lifecycle_close_count = 0
-            self._lifecycle_close_failure_count = 0
-        return metrics
 
     def _group_debug_state(self, group: ResidentGroup) -> dict[str, Any]:
         """Project one group from owned refs."""
@@ -3036,7 +3021,7 @@ class AgenticSessionShard:
 
             async def abort() -> None:
                 await asyncio.wait_for(
-                    self._generation_backend.abort_request(request_id), timeout=_SESSION_CLOSE_TIMEOUT_S
+                    self._generation_backend.abort_request(request_id), timeout=_BACKEND_CONTROL_TIMEOUT_S
                 )
 
                 ir.backend_started = False
@@ -3924,11 +3909,7 @@ class AgenticSessionShard:
 
         def completed(finished: asyncio.Task[None]) -> None:
             self._agent_cleanup_done(finished)
-            if (
-                session.session_id in self._pending_backend_cleanups
-                and self.args.agentic_session_lifecycle
-                and not getattr(self, "_closed", False)
-            ):
+            if session.session_id in self._pending_backend_cleanups and not getattr(self, "_closed", False):
                 delay = session.cleanup_retry_delay_s or _BACKEND_CLEANUP_RETRY_SECONDS
                 session.cleanup_retry_delay_s = min(delay * 2, 30.0)
                 session.cleanup_retry = asyncio.get_running_loop().call_later(
@@ -3949,12 +3930,10 @@ class AgenticSessionShard:
         irs = tuple(session.live_irs)
         resources = session.resources
         runner_tasks = tuple(ir.runner_task for ir in irs if ir.runner_task is not None)
-        lifecycle_closed = not self.args.agentic_session_lifecycle
         if resources is not None:
             resources.watcher_task.cancel()
 
         async def cleanup_backend() -> None:
-            nonlocal lifecycle_closed
             abort_outcomes = await asyncio.gather(
                 *(self._abort_backend_ir(ir) for ir in irs if ir.backend_started),
                 session.replay.discard(),
@@ -3970,36 +3949,21 @@ class AgenticSessionShard:
             await asyncio.gather(*runner_tasks, return_exceptions=True)
             # Draining the runners can deliver a final replay response.
             await session.replay.discard()
-            if self.args.agentic_session_lifecycle:
-                self._lifecycle_close_count += 1
-                closed = False
+            if getattr(self.args, "router_decode_policy", None) == "session_least_load":
                 try:
-                    closed = await self._generation_backend.close_session(
-                        session.session_id, timeout_s=_SESSION_CLOSE_TIMEOUT_S
+                    await self._generation_backend.release_routing_key(
+                        session.session_id, timeout_s=_BACKEND_CONTROL_TIMEOUT_S
                     )
-                    lifecycle_closed = closed
-                except Exception as error:
-                    logger.warning("Backend session close failed for session_id=%s: %s", session.session_id, error)
-                finally:
-                    self._lifecycle_close_failure_count += int(not closed)
-                if not closed:
-                    logger.warning("Backend session close unconfirmed for session_id=%s", session.session_id)
+                except Exception:
                     self._observe_session(
                         session,
                         "cleanup",
                         "failed",
-                        reason_code="session_close_failed",
+                        reason_code="routing_key_release_failed",
                         category="infra",
-                        reason="backend session close was not confirmed",
+                        reason="router binding release was not confirmed",
                     )
-                    raise RuntimeGroupError(f"Backend session close is unconfirmed for {session.session_id}")
-            elif session.lora_key is not None:
-                try:
-                    await self._generation_backend.close_session(
-                        session.session_id, timeout_s=_SESSION_CLOSE_TIMEOUT_S
-                    )
-                except Exception as error:
-                    logger.warning("LoRA backend close failed for session_id=%s: %s", session.session_id, error)
+                    raise
             release_error = await self._release_lora_session(session)
             if release_error is not None:
                 raise RuntimeGroupError(f"LoRA session release failed for {session.session_id}: {release_error}")
@@ -4041,7 +4005,6 @@ class AgenticSessionShard:
             session.queued_irs.clear()
             metadata, session.cleanup_native_outcome = session.cleanup_native_outcome, None
             if metadata is not None:
-                metadata["lifecycle_closed"] = lifecycle_closed
                 try:
                     self._generation_backend.record_session_outcome(session.session_id, metadata)
                 except Exception as error:

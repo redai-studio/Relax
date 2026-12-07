@@ -1828,15 +1828,6 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
-                "--agentic-session-lifecycle",
-                action="store_true",
-                default=False,
-                help=(
-                    "Tag every backend attempt with its Agentic session ID and release the session's radix-cache "
-                    "entries when the session terminates. Requires --sglang-enable-session-radix-cache."
-                ),
-            )
-            parser.add_argument(
                 "--agentic-program-admission",
                 action="store_true",
                 default=False,
@@ -3711,11 +3702,6 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError("--agentic-admission-pressure-threshold must be in (0, 1].")
         if args.agentic_admission_max_wait_s < 0:
             raise ValueError("--agentic-admission-max-wait-s must be >= 0.")
-    if args.agentic_session_lifecycle:
-        if not args.sglang_enable_session_radix_cache:
-            raise ValueError("--agentic-session-lifecycle requires --sglang-enable-session-radix-cache.")
-        if args.sglang_radix_eviction_policy != "priority":
-            raise ValueError("--agentic-session-lifecycle requires --sglang-radix-eviction-policy priority.")
 
 
 def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
