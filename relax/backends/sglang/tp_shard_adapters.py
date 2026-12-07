@@ -13,6 +13,9 @@ def full_copy_module(module, param) -> bool:
         or getattr(param, "packed_dim", None) is not None
     ):
         return False
+    embedding = sys.modules.get("sglang.srt.models.gemma3_causal")
+    if type(module) is getattr(embedding, "Gemma3TextScaledWordEmbedding", None):
+        return not hasattr(param, "weight_loader") and not hasattr(module, "quant_method")
     linear = sys.modules.get("sglang.srt.layers.linear")
     if type(module) is not getattr(linear, "ReplicatedLinear", None):
         return False
@@ -79,6 +82,8 @@ def target_parameter(model, hf_name: str) -> tuple[str, str | int | tuple[int, .
                 ".down_proj",
                 ".o_proj",
                 ".embed_tokens",
+                ".embed_tokens_per_layer",
+                ".per_layer_model_projection",
                 ".lm_head",
             )
         )
