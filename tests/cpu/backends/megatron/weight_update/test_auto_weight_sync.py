@@ -408,7 +408,7 @@ def test_full_chunk_is_released_before_next_parameter_is_constructed(paired):
         assert all(ref() is None for ref in alive), "Previous full chunk survived into the next conversion"
         yield "lm_head.weight", torch.zeros(4)
 
-    chunks = _chunk_with_mla_pairing(parameters(), chunk_size=16)
+    chunks = _chunk_with_mla_pairing(parameters(), chunk_size=16, extra_fused_groups=())
     first = next(chunks)
     assert [name for name, _ in first] == names
     assert all(torch.equal(tensor, torch.ones(4)) for _, tensor in first)
