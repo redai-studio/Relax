@@ -18,6 +18,8 @@ control flow is observable.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 
@@ -96,6 +98,7 @@ class _FakeClock:
 
 def _make_engine():
     engine = m.GenRMEngine.__new__(m.GenRMEngine)
+    engine.args = SimpleNamespace(rollout_http_timeout=120.0)
     engine.node_rank = 0
     engine.server_host = "127.0.0.1"
     engine.server_port = 30000

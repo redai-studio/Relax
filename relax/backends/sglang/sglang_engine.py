@@ -460,7 +460,7 @@ def launch_server_process(
 
     _wait_server_healthy(
         base_url=server_args.url(),
-        api_key=server_args.api_key,
+        api_key=getattr(server_args, "admin_api_key", None) or server_args.api_key,
         is_process_alive=lambda: p.is_alive(),
     )
 
@@ -636,6 +636,53 @@ class SGLangEngine(RayActor):
             sglang_overrides=self.sglang_overrides,
             num_gpus_per_engine=self.num_gpus_per_engine,
         )
+        extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
+        extra_cache_file = isinstance(extra_cache_config, str) and extra_cache_config.startswith("@")
+        if isinstance(extra_cache_config, str):
+            if extra_cache_config.startswith("@"):
+                filename = extra_cache_config[1:]
+                suffix = os.path.splitext(filename)[1].lower()
+                with open(filename, "rb" if suffix == ".toml" else "r") as config_file:
+                    if suffix == ".json":
+                        extra_cache_config = json.load(config_file)
+                    elif suffix in (".yaml", ".yml"):
+                        import yaml
+
+                        extra_cache_config = yaml.safe_load(config_file)
+                    elif suffix == ".toml":
+                        import tomllib
+
+                        extra_cache_config = tomllib.load(config_file)
+                    else:
+                        raise ValueError(f"Unsupported HiCache config format: {suffix}")
+                # Inspect the same file as native SGLang without narrowing its
+                # YAML/TOML value types (for example, unquoted date tags).
+            elif extra_cache_config.lstrip().startswith("{"):
+                extra_cache_config = json.loads(extra_cache_config)
+        self._weight_versioned_hicache = (
+            isinstance(extra_cache_config, dict) and extra_cache_config.get("relax_weight_versioned_cache") is True
+        )
+        if self._weight_versioned_hicache and (
+            server_args_dict.get("hicache_storage_backend") != "mooncake"
+            or self.worker_type != "prefill"
+            or not self.args.fully_async
+        ):
+            raise ValueError("Versioned Mooncake HiCache requires a fully-async prefill engine")
+        if self._weight_versioned_hicache and extra_cache_file:
+            normalized_cache_config = dict(extra_cache_config)
+            if "extra_backend_tag" in normalized_cache_config:
+                # Mooncake converts this field with str(), including YAML/TOML dates.
+                normalized_cache_config["extra_backend_tag"] = str(normalized_cache_config["extra_backend_tag"])
+            server_args_dict["hicache_storage_backend_extra_config"] = json.dumps(normalized_cache_config)
+        self._admin_request_kwargs = {}
+        if self._weight_versioned_hicache:
+            from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
+
+            admin_key = load_hicache_admin_key()
+            if server_args_dict.get("admin_api_key") not in (None, admin_key):
+                raise ValueError("Versioned HiCache requires a shared admin API key")
+            server_args_dict["admin_api_key"] = admin_key
+            self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
         reference_publication = False
         if Envs.RELAX_REPLAY_REFERENCES:
             from relax.distributed.replay_manager.backend.sglang import configure_engine_publication
@@ -694,15 +741,21 @@ class SGLangEngine(RayActor):
                         "num_gpus_per_engine": effective_num_gpus,
                         "actor_id": ray.get_runtime_context().get_actor_id(),
                         "sync_nextn_draft": self._sync_nextn_draft,
+                        "weight_versioned_hicache": getattr(self, "_weight_versioned_hicache", False),
                     },
                 )
             )
 
     def _init_external(self, expect_server_args, external_engine_need_check_fields, timeout: float = 300):
-        logger.info(f"Use external SGLang engine (rank={self.rank}, expect_server_args={expect_server_args})")
+        logger.info(f"Use external SGLang engine (rank={self.rank})")
+
+        api_key = expect_server_args.get("admin_api_key") or expect_server_args.get("api_key")
+        request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
 
         def _get_actual_server_args():
-            response = requests.get(f"http://{self.server_host}:{self.server_port}/get_server_info", timeout=10)
+            response = requests.get(
+                f"http://{self.server_host}:{self.server_port}/get_server_info", timeout=10, **request_kwargs
+            )
             response.raise_for_status()
             return response.json()
 
@@ -710,13 +763,11 @@ class SGLangEngine(RayActor):
             for name in external_engine_need_check_fields:
                 expect_value = expect_server_args.get(name)
                 actual_value = actual_server_args.get(name)
-                assert actual_value == expect_value, (
-                    f"{name=} {expect_value=} {actual_value=} {expect_server_args=} {actual_server_args=}"
-                )
+                assert actual_value == expect_value, f"External SGLang engine argument differs: {name}"
 
         _wait_server_healthy(
             base_url=f"http://{self.server_host}:{self.server_port}",
-            api_key=None,
+            api_key=api_key,
             is_process_alive=lambda: True,
             timeout=timeout,
         )
@@ -741,11 +792,7 @@ class SGLangEngine(RayActor):
             if self._is_scaled_out:
                 server_args_dict = _materialize_scaled_out_s3_model(server_args_dict, self.args)
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
-            if (
-                getattr(self.args, "train_backend", None) == "fsdp_turbo"
-                and not getattr(self.args, "debug_rollout_only", False)
-                and self.is_policy_engine
-            ):
+            if self.args.train_backend == "fsdp_turbo" and not self.args.debug_rollout_only and self.is_policy_engine:
                 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override
 
                 config_path = resolve_s3_model_metadata_to_shm(server_args_dict["model_path"], self.args)
@@ -756,14 +803,14 @@ class SGLangEngine(RayActor):
                 )
 
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
-        if getattr(self.args, "optimize_routing_replay", False):
+        if self.args.optimize_routing_replay:
             os.environ["RELAX_OPTIMIZE_ROUTING_REPLAY"] = "1"
 
         if Envs.RELAX_OPD_PER_POS_TOKEN_IDS:
             os.environ["RELAX_FORCE_LOGPROBS_BASE64"] = "1"
             logger.info(
                 "Set RELAX_FORCE_LOGPROBS_BASE64=1 (opd_log_prob_top_k=%s; query K is sent per request)",
-                getattr(self.args, "opd_log_prob_top_k", 0),
+                self.args.opd_log_prob_top_k,
             )
 
         # Set SGLang external model/processor package env vars so the spawned
@@ -771,7 +818,7 @@ class SGLangEngine(RayActor):
         # Must be set before launch_server_process() spawns child process
         # (multiprocessing start_method='spawn'), because the child inherits
         # the parent's os.environ at spawn time.
-        external_pkg = getattr(self.args, "sglang_external_model_package", None)
+        external_pkg = self.args.sglang_external_model_package
         if external_pkg:
             os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = external_pkg
             os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = external_pkg
@@ -784,7 +831,7 @@ class SGLangEngine(RayActor):
         # subprocess mmaps the safetensors. Applies uniformly to rollout / genrm /
         # teacher because they all take this path; the shared marker keyed by
         # abs_path collapses repeated calls on the same node to a single read.
-        if getattr(self.args, "warm_hf_checkpoint_page_cache", False):
+        if self.args.warm_hf_checkpoint_page_cache:
             from relax.utils.hf_page_cache import warm_hf_checkpoint_page_cache
 
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
@@ -822,6 +869,21 @@ class SGLangEngine(RayActor):
             if getattr(self, "_require_router_registration", False) and self.node_rank == 0 and not registered:
                 raise RuntimeError("Required PD router registration failed")
 
+    def _control_request_kwargs(self, installation_control: bool) -> dict:
+        options = getattr(self, "_admin_request_kwargs", {})
+        if installation_control and getattr(self, "_weight_consumer_enabled", False):
+            from relax.distributed.weight_sync.store import canonical
+
+            group = self._get_version_consumer().session.engines
+            return {
+                "headers": {
+                    **group.control_headers,
+                    **options.get("headers", {}),
+                    "X-Relax-Installation": canonical(group.installation_identity).decode(),
+                }
+            }
+        return options
+
     def _make_request(self, endpoint: str, payload: dict | None = None, timeout: float | None = None):
         """Make a POST request to the specified endpoint with the given
         payload.
@@ -846,19 +908,7 @@ class SGLangEngine(RayActor):
         elif changes_memory and timeout is None:
             timeout = self.args.rollout_http_timeout
         url = f"http://{self.server_host}:{self.server_port}/{endpoint}"
-        request_options = {}
-        if getattr(self, "_weight_consumer_enabled", False) and endpoint in (
-            "release_memory_occupation",
-            "resume_memory_occupation",
-            "flush_cache",
-        ):
-            from relax.distributed.weight_sync.store import canonical
-
-            group = self._get_version_consumer().session.engines
-            request_options["headers"] = {
-                **group.control_headers,
-                "X-Relax-Installation": canonical(group.installation_identity).decode(),
-            }
+        request_options = self._control_request_kwargs(changes_memory or endpoint == "flush_cache")
         try:
             response = requests.post(url, json=payload or {}, timeout=timeout, **request_options)
         except (requests.Timeout, requests.ConnectionError) as exc:
@@ -998,7 +1048,19 @@ class SGLangEngine(RayActor):
             and layout.get("device") == "cuda"
             and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
         )
-        config = get_hf_config(layout["model_path"])
+        model_overrides = json.loads(layout.get("json_model_override_args") or "{}")
+        revision = info.get("revision")
+        if model_overrides or revision:
+            from sglang.srt.utils.hf_transformers_utils import get_config as get_sglang_config
+
+            config = get_sglang_config(
+                layout["model_path"],
+                trust_remote_code=info.get("trust_remote_code", True),
+                revision=revision,
+                model_override_args=model_overrides,
+            )
+        else:
+            config = get_hf_config(layout["model_path"])
         text_config = (
             getattr(config, "text_config", None)
             or getattr(getattr(config, "thinker_config", None), "text_config", None)
@@ -1026,8 +1088,17 @@ class SGLangEngine(RayActor):
             or getattr(text_config, "num_shared_experts", None)
             or int(bool(getattr(text_config, "shared_expert_intermediate_size", 0)))
         )
-        for key in ("hidden_size", "moe_intermediate_size", "quantization_config"):
+        for key in ("hidden_size", "moe_intermediate_size"):
             layout[key] = getattr(text_config, key, None)
+        # Match SGLang's checkpoint metadata precedence, including multimodal wrappers.
+        quantization = getattr(config, "quantization_config", None)
+        if quantization is None:
+            quantization = getattr(text_config, "quantization_config", None)
+        if quantization is None:
+            quantization = getattr(config, "compression_config", None)
+        layout["quantization_config"] = (
+            quantization.to_dict() if quantization is not None and not isinstance(quantization, dict) else quantization
+        )
         return layout
 
     def load_lora_adapter_from_tensors(
@@ -1159,6 +1230,7 @@ class SGLangEngine(RayActor):
                 f"http://{self.server_host}:{self.server_port}/abort_request",
                 json={"abort_all": True},
                 timeout=timeout,
+                **getattr(self, "_admin_request_kwargs", {}),
             )
         except Exception as e:  # noqa: BLE001 — best-effort, keep offloading
             logger.info(f"abort_requests failed (continuing to flush): {e}")
@@ -1169,15 +1241,7 @@ class SGLangEngine(RayActor):
             return
         deadline = time.monotonic() + timeout_s
         connect_errors = 0
-        request_options = {}
-        if getattr(self, "_weight_consumer_enabled", False):
-            from relax.distributed.weight_sync.store import canonical
-
-            group = self._get_version_consumer().session.engines
-            request_options["headers"] = {
-                **group.control_headers,
-                "X-Relax-Installation": canonical(group.installation_identity).decode(),
-            }
+        request_options = self._control_request_kwargs(installation_control=True)
         # flush cache will not return status_code 200 when there are pending requests
         while True:
             try:
@@ -1188,7 +1252,7 @@ class SGLangEngine(RayActor):
                 )
                 if response.status_code == 200:
                     break
-                if request_options and response.status_code != 400:
+                if getattr(self, "_weight_consumer_enabled", False) and response.status_code != 400:
                     response.raise_for_status()
                 # 400 = running/waiting requests present; wait and retry below.
                 connect_errors = 0
@@ -1944,7 +2008,10 @@ class SGLangEngine(RayActor):
 
     def pause_generation(self, timeout: float | None = None):
         response = requests.post(
-            f"http://{self.server_host}:{self.server_port}/pause_generation", json={}, timeout=timeout
+            f"http://{self.server_host}:{self.server_port}/pause_generation",
+            json={},
+            timeout=timeout,
+            **getattr(self, "_admin_request_kwargs", {}),
         )
         response.raise_for_status()
         return response
@@ -1990,7 +2057,10 @@ class SGLangEngine(RayActor):
 
     def continue_generation(self, timeout: float | None = None):
         response = requests.post(
-            f"http://{self.server_host}:{self.server_port}/continue_generation", json={}, timeout=timeout
+            f"http://{self.server_host}:{self.server_port}/continue_generation",
+            json={},
+            timeout=timeout,
+            **getattr(self, "_admin_request_kwargs", {}),
         )
         response.raise_for_status()
         return response
@@ -2175,7 +2245,7 @@ def _uses_target_checkpoint_for_draft(server_args: dict) -> bool:
 
 
 def _enable_draft_weights_cpu_backup(args, sglang_overrides: dict | None = None) -> bool:
-    if getattr(args, "enable_mtp_training", False):
+    if args.enable_mtp_training:
         return False
 
     speculative_algorithm = getattr(args, "sglang_speculative_algorithm", None)
@@ -2431,7 +2501,7 @@ def _compute_server_args(
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
-    if getattr(args, "use_rollout_indexer_replay", False):
+    if args.use_rollout_indexer_replay:
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"
@@ -2478,13 +2548,15 @@ def _compute_server_args(
         kwargs["disable_shared_experts_fusion"] = True
 
     if "custom_weight_loader" in server_arg_field_names:
-        from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER
+        from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 
         # Register alongside user loaders. The sender negotiates this exact
         # capability from server_info before emitting partial native tensors.
         loaders = list(kwargs.get("custom_weight_loader") or [])
         if EXPERT_SLICE_LOADER not in loaders:
             loaders.append(EXPERT_SLICE_LOADER)
+        if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
+            loaders.append(NATIVE_SYNC_FENCE_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_field_names

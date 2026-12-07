@@ -85,7 +85,9 @@ class Actor(Base):
         self._loop_runner = BackgroundLoopRunner()
         self._pending_sft_clear: Future[None] | None = None
 
-        self.actor_model = allocate_train_group(args=config, num_gpus=num_gpus, pg=pgs, runtime_env=runtime_env)
+        self.actor_model = allocate_train_group(
+            args=config, num_gpus=num_gpus, pg=pgs, runtime_env=runtime_env, role=self.role
+        )
 
         self.data_system_client = attach_tq_client(
             self.config.tq_config,
@@ -158,6 +160,12 @@ class Actor(Base):
         publications = await asyncio.to_thread(
             self._recovery.wait_for_maintenance, self.actor_model.async_inference_call("get_confirmed_weight_version")
         )
+        if any(record is None for record in publications):
+            # A pause can skip the sync tail after the optimizer has stepped.
+            # Export on every training rank before installing on the replacement.
+            publications = await asyncio.to_thread(
+                self._recovery.wait_for_maintenance, self.actor_model.async_inference_call("publish_weight_version")
+            )
         await self._install_replacement_version(publications, expected_actor_ids)
 
     async def _install_replacement_version(self, publications: list[dict], expected_actor_ids: list[str]) -> None:
@@ -453,7 +461,9 @@ class Actor(Base):
                 )
             )
             if not synchronized:
-                self._recovery.wait(self.actor_model.async_inference_call("finish_training_metrics", self.step))
+                self._recovery.wait(
+                    self.actor_model.async_inference_call("finish_training_after_skipped_sync", self.step)
+                )
         if self.config.fully_async and not self.config.hybrid:
             self._maybe_save_model()
         return True

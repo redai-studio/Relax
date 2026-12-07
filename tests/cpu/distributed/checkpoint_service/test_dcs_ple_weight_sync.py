@@ -29,6 +29,7 @@ PLE_NAME = "module.module.decoder.layers.0.per_layer_embedding.ple_embedding.ngr
 
 def _backend(converter, gather, send_hf, send_raw, *, source=True, skip_base=False, control_group=None):
     backend = DeviceDirectBackend.__new__(DeviceDirectBackend)
+    backend.device = torch.device("cpu")
     backend.args = Namespace(update_weight_buffer_size=8)
     backend._is_pp_src_rank = source
     backend._use_bridge = True
@@ -375,8 +376,9 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
 
             def create_raw_group(**kwargs):
                 assert rank == 0 and kwargs["rank"] == 0
-                group_creations.append(kwargs["world_size"])
-                return object()
+                group = object()
+                group_creations.append((kwargs["world_size"], group))
+                return group
 
             converter = SimpleNamespace(
                 iter_ple_shards=shards,
@@ -422,11 +424,11 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     )
                 # Source-only topologies do not create a raw receiver group.
                 expected_group = rank == 0 and topologies[0] > 1
-                assert group_creations == ([topologies[0]] if expected_group else [])
-                assert (backend._model_update_groups_for_actor_fwd_ref is not None) == (
-                    rank == 0 and topologies[-1] > 1
-                )
-                assert retire_group.call_count == int(rank == 0 and topologies == (2, 1))
+                assert [size for size, _ in group_creations] == ([topologies[0]] if expected_group else [])
+                if rank == 0 and topologies == (2, 1):
+                    retire_group.assert_called_once_with(group_creations[0][1])
+                else:
+                    retire_group.assert_not_called()
                 for step in range(2):
                     table = torch.arange(24, dtype=torch.float32).reshape(12, 2) + 100 * (2 * case_index + step)
                     local_rows.data.copy_(table[rank * 6 : (rank + 1) * 6])

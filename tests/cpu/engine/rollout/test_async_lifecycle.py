@@ -37,6 +37,7 @@ def harness(monkeypatch):
         lora_adapter_mode=False,
         group_rm=True,
         use_dynamic_batch_size=False,
+        use_opd=False,
     )
     state_class = rollout.GenerateState
     state = SimpleNamespace(
