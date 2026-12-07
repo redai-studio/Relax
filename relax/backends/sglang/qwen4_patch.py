@@ -8,9 +8,6 @@ import json
 from pathlib import Path
 
 
-_DUMMY_FREQS = {}
-
-
 def is_qwen4_moe_model(model_path: str | None) -> bool:
     """Return True if ``model_path`` is a local ``qwen4_moe`` checkpoint."""
     if not model_path:
@@ -42,11 +39,8 @@ def _normalize_qwen4_moe(config_dict: dict, exp_cls, exp_text_cls, exp_vision_cl
 
 def apply_patch() -> None:
     """Install Qwen4-35B-A3B SGLang runtime hooks (idempotent)."""
-    import torch
-    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import rope_tail_fake_quant_fp4
     from sglang.srt.configs import qwen4_exp as qwen4_exp_cfg
     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
-    from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer
     from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
     from sglang.srt.utils.hf_transformers.common import _CONFIG_REGISTRY
     from transformers import AutoConfig
@@ -74,28 +68,7 @@ def apply_patch() -> None:
     _CONFIG_REGISTRY["qwen4_moe"] = Qwen4MoeConfig
     AutoConfig.register("qwen4_moe", Qwen4MoeConfig, exist_ok=True)
 
-    # 2. QSA FP4 K/V fake-quantization for published qwen4_moe checkpoints
-    orig_layer_init = Qwen4ExpAttentionDecoderLayer.__init__
-    orig_prepare = Qwen4ExpAttentionDecoderLayer._prepare_qkv_gate
-
-    @functools.wraps(orig_layer_init)
-    def _patched_layer_init(self, config, *args, **kwargs):
-        orig_layer_init(self, config, *args, **kwargs)
-        self.qwen4_fp4_kv = getattr(config, "source_model_type", None) == "qwen4_moe"
-
-    @functools.wraps(orig_prepare)
-    def _patched_prepare(self, *args, **kwargs):
-        q, k, v, gate = orig_prepare(self, *args, **kwargs)
-        if self.qwen4_fp4_kv:
-            freqs = _DUMMY_FREQS.setdefault(k.device, torch.empty((1, 1), dtype=torch.complex64, device=k.device))
-            k = rope_tail_fake_quant_fp4(k.reshape(-1, self.head_dim), freqs, 0, compressed_kv=True).reshape_as(k)
-            v = rope_tail_fake_quant_fp4(v.reshape(-1, self.head_dim), freqs, 0, compressed_kv=True).reshape_as(v)
-        return q, k, v, gate
-
-    Qwen4ExpAttentionDecoderLayer.__init__ = _patched_layer_init
-    Qwen4ExpAttentionDecoderLayer._prepare_qkv_gate = _patched_prepare
-
-    # 3. Forward pre-tokenized input_ids for Qwen4VLProcessor.
+    # 2. Forward pre-tokenized input_ids for Qwen4VLProcessor.
     # Preserve chat control-token boundaries when the processor expands vision pads.
     orig_combine = QwenVLImageProcessor.process_and_combine_mm_data_async
 
@@ -107,7 +80,7 @@ def apply_patch() -> None:
 
     QwenVLImageProcessor.process_and_combine_mm_data_async = _patched_combine
 
-    # 4. Preserve native chat-template IDs for Qwen4Tokenizer in OpenAI serving
+    # 3. Preserve native chat-template IDs for Qwen4Tokenizer in OpenAI serving
     orig_chat_init = OpenAIServingChat.__init__
     orig_engine_prompt = OpenAIServingChat._engine_prompt
 
