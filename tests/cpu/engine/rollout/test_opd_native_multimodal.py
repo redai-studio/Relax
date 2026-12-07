@@ -36,7 +36,7 @@ def processor_state(monkeypatch):
     module = ModuleType("relax.engine.rollout.sglang_rollout")
     module.GenerateState = lambda args: state
 
-    async def process(state, args, prompt, media):
+    async def process(state, args, prompt, media, *, prompt_ids=None):
         assert isinstance(prompt, str)
         assert media["images"]
         return [8, 99, 99, 99, 9], {"image_grid_thw": [[1, 2, 6]]}, 0.0
@@ -411,7 +411,7 @@ def native_generate(monkeypatch):
     }
     requests = []
 
-    async def process(state, args, prompt, media):
+    async def process(state, args, prompt, media, *, prompt_ids=None):
         return [1, 99, 99, 99, 2], {"image_grid_thw": [[1, 2, 6]]}, 0.0
 
     async def post(args, state, url, payload, headers, evaluation):

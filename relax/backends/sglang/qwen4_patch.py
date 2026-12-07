@@ -117,7 +117,7 @@ def apply_patch() -> None:
         if type(self.tokenizer_manager.tokenizer).__name__ == "Qwen4Tokenizer":
             self._qwen4_tokenizer = True
             self._prompt_text_round_trip_is_lossy = True
-            self.template_manager.jinja_template_content_format = "openai"
+            self.template_manager._jinja_template_content_format = "openai"
 
     @functools.wraps(orig_engine_prompt)
     def _patched_engine_prompt(self, processed_messages, is_multimodal):

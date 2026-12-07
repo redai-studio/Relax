@@ -38,6 +38,7 @@ try:
 except ImportError:
     pq = None
 
+from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.opd.opd_utils import build_opd_teacher_sample_fields
 from relax.utils.types import MultimodalTypes, Sample
@@ -405,14 +406,19 @@ def process_raw_sample(
     # wins. Samples without this metadata key keep the global behavior unchanged.
     per_sample_kwargs = metadata.get("apply_chat_template_kwargs") if isinstance(metadata, dict) else None
     merged_chat_template_kwargs = {**(apply_chat_template_kwargs or {}), **(per_sample_kwargs or {})}
+    prompt_token_ids = None
     if apply_chat_template:
+        native_ids = qwen4_chat_encoder(tokenizer) is not None
         output_prompt = tokenizer.apply_chat_template(
             prompt,
             tools=tools,
-            tokenize=False,
+            tokenize=native_ids,
             add_generation_prompt=True,
             **merged_chat_template_kwargs,
         )
+        if native_ids:
+            prompt_token_ids = output_prompt
+            output_prompt = tokenizer.decode(prompt_token_ids)
     else:
         output_prompt = prompt
 
@@ -450,6 +456,7 @@ def process_raw_sample(
 
     return Sample(
         prompt=output_prompt,
+        prompt_token_ids=prompt_token_ids,
         label=data[label_key] if label_key is not None else None,
         metadata=metadata,
         multimodal_inputs=multimodal_inputs,
@@ -485,9 +492,9 @@ def check_sample_length(
             sample.metadata.get("apply_chat_template_kwargs") if isinstance(sample.metadata, dict) else None
         )
         merged_chat_template_kwargs = {**(apply_chat_template_kwargs or {}), **(per_sample_kwargs or {})}
+        input_ids = sample.prompt_token_ids
         if isinstance(sample.prompt, str):
             prompt_text = sample.prompt
-            input_ids = None
         elif isinstance(sample.prompt, list):
             if not hasattr(tokenizer, "apply_chat_template"):
                 logger.warning("Skipping max_length check for list prompt because tokenizer has no chat template.")
@@ -499,7 +506,6 @@ def check_sample_length(
                 add_generation_prompt=True,
                 **merged_chat_template_kwargs,
             )
-            input_ids = None
         else:
             return True
 
@@ -507,7 +513,9 @@ def check_sample_length(
             from relax.utils.data.processing_utils import adapt_processor_kwargs
 
             adapted = adapt_processor_kwargs(processor, sample.multimodal_inputs)
-            processor_output = processor(text=prompt_text, **adapted)
+            if input_ids is not None:
+                adapted["input_ids"] = input_ids
+            processor_output = processor(text=None if input_ids is not None else prompt_text, **adapted)
             input_ids = processor_output["input_ids"][0]
         elif input_ids is None:
             if isinstance(sample.prompt, list):
@@ -631,7 +639,7 @@ def filter_long_prompts(
                 else:
                     logger.debug(f"Filtered sample exceeding max_length={max_length}")
     else:
-        if isinstance(samples[0].prompt, list):
+        if isinstance(samples[0].prompt, list) or any(sample.prompt_token_ids is not None for sample in samples):
             filtered_samples = []
             for sample in samples:
                 if check_sample_length(
