@@ -825,9 +825,11 @@ class SFT(Base):
         self._logger.info(f"Resolved multimodal pad token ids from model config: {sorted(pad_token_ids)}")
 
         cp_size = max(1, getattr(self.config, "context_parallel_size", 1) or 1)
-        capacity = (
-            self.config.max_tokens_per_gpu * cp_size if self.config.max_tokens_per_gpu else self.config.seq_length
-        )
+        if is_lightning_opd_mode(self.config) and not self.config.use_dynamic_batch_size:
+            # Fixed Lightning-OPD micro-batches are bounded by --seq-length and may leave the token budget unset.
+            capacity = self.config.seq_length
+        else:
+            capacity = self.config.max_tokens_per_gpu * cp_size
         prefetch_buffer_size = getattr(self.config, "sft_prefetch_buffer_size", 256)
         prefetch_chunk_size = getattr(self.config, "sft_prefetch_chunk_size", 32)
         prefetch_num_workers = getattr(self.config, "sft_prefetch_num_workers", 4)
