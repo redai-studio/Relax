@@ -1905,7 +1905,9 @@ class Controller:
         self._dispose_rollout_manager()
         if getattr(self, "_autoscaler_apps", ()):
             self._delete_autoscaler_apps()
-        genrm_dispose_error = self._dispose_elastic_genrm()
+        genrm_dispose_error = None
+        if getattr(getattr(self, "config", None), "_relax_elastic_genrm_enabled", False):
+            genrm_dispose_error = self._dispose_elastic_genrm()
 
         shutdown_managed_opd_teacher(self._teacher_manager)
 
