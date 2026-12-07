@@ -31,11 +31,11 @@ Rollout 当前配置开启 full decode CUDA Graph，捕获 batch 上限为 64；
 
 三个根目录通过 `MODEL_DIR`、`DATA_DIR`、`SAVE_DIR` 指定。`MODEL_DIR` 直接指向官方原始模型目录，`DATA_DIR` 指向包含 `dapo-math-17k.parquet` 的目录，`SAVE_DIR` 使用持久化共享盘。直接读取原始 parquet，无需运行数据准备脚本或生成 JSONL。
 
-训练入口会自动校验原始模型目录的官方模型配置和 PLE 分片键，检查索引引用的权重文件是否齐全，并记录配置和索引的 hash。
+训练入口沿用公共参数解析、Megatron checkpoint 校验和数据指纹检查，不再额外执行模型专属 preflight。原生 tokenizer、SGLang config 和 processor 的加载兼容性由回归测试覆盖。
 
 已验证的原始 `dapo-math-17k.parquet` 共 1,791,700 行。保留重复题、冲突答案和原始指令；`--rollout-shuffle` 在训练时打乱行顺序。答案通过通用的嵌套字段路径 `--label-key reward_model.ground_truth` 读取，`extra_info` 保留为样本 metadata。
 
-加载时应用原生 `apply_chat_template(tokenize=True, enable_thinking=True)`，将原生 token IDs 直接交给 rollout 和训练，显示文本不会重新编码来替代这些 IDs。保留 prompt 长度上限 2,048 tokens，超长样本按框架正常长度过滤。使用 streaming loader 按需应用模板，避免启动时为所有行生成 token IDs。预检只通过真实数据加载器检查前 128 行，不扫描全量数据做清洗。
+加载时应用原生 `apply_chat_template(tokenize=True, enable_thinking=True)`，将原生 token IDs 直接交给 rollout 和训练，显示文本不会重新编码来替代这些 IDs。保留 prompt 长度上限 2,048 tokens，超长样本按框架正常长度过滤。使用 streaming loader 按需应用模板，避免启动时为所有行生成 token IDs。
 
 使用已有 `--rm-type dapo --reward-key score`，识别原始提示要求的 `Answer:`，答对为 +1，答错为 -1。这与旧 boxed-answer / `math` 的 0/1 奖励不同，原始 reward 曲线不能直接比较；改用原始数据后也不再声称与 Miles 数据预处理一致。
 
@@ -50,9 +50,9 @@ export SAVE_DIR=/path/to/qwen4-dapo/output
 bash examples/models/qwen4/scripts/run-qwen4-dapo-epoch-16xh800.sh
 ```
 
-脚本建立 `ray-job.sh` 环境，用真实解析器校验完整训练参数，并检查原生 HF Config / Bridge、SGLang config parser、tokenizer / processor、R3 router，再通过实际 rollout 数据加载器检查原始数据切片，最后提交。预检会在分配模型内存前拒绝缺少原生适配的旧镜像。默认阻塞跟随日志。`DRY_RUN=1 MEGATRON=<镜像中的路径>` 只打印训练命令，不能证明 GPU 可运行。
+脚本建立 `ray-job.sh` 环境并提交训练，由公共训练入口解析参数并加载模型与数据。默认阻塞跟随日志。`DRY_RUN=1 MEGATRON=<镜像中的路径>` 只打印训练命令，不能证明 GPU 可运行。
 
-默认 ClearML project 为 `Relax/rl/qwen4-dapo`，experiment 为 `qwen4-dapo-raw-bf16kv-epoch-16h800-t2p2c1e8`；两者都可覆盖。日志和预检记录在 `${SAVE_DIR}/logs`。Checkpoint 使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，默认每 2 个 rollout 保存、最多保留 2 份，可用 `--save-interval` 覆盖保存间隔。恢复保持 `SAVE_DIR` 和 `EXP_NAME` 不变。更换数据、奖励或精度模式时，使用新的 `EXP_NAME`，从原始 HF 权重开始，实验目录须尚不存在或为空。旧清洗数据的 checkpoint 数据游标不能用于本 recipe。`NUM_ROLLOUT=95` 是总目标步数，不能视为无条件追加 95 步。
+默认 ClearML project 为 `Relax/rl/qwen4-dapo`，experiment 为 `qwen4-dapo-raw-bf16kv-epoch-16h800-t2p2c1e8`；两者都可覆盖。日志记录在 `${SAVE_DIR}/logs`。脚本不再批量转发 `HF_*` 和 `CLEARML_*`；各节点使用镜像或挂载配置提供认证，确需跨进程传递的变量通过显式 runtime env 配置。公共入口只记录环境变量名。Checkpoint 使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，默认每 2 个 rollout 保存、最多保留 2 份，可用 `--save-interval` 覆盖保存间隔。恢复保持 `SAVE_DIR` 和 `EXP_NAME` 不变。更换数据、奖励或精度模式时，使用新的 `EXP_NAME`，从原始 HF 权重开始，实验目录须尚不存在或为空。旧清洗数据的 checkpoint 数据游标不能用于本 recipe。`NUM_ROLLOUT=95` 是总目标步数，不能视为无条件追加 95 步。
 
 ### 控制训练步数
 
@@ -70,7 +70,7 @@ bash examples/models/qwen4/scripts/run-qwen4-dapo-epoch-16xh800.sh \
 
 不设置 `NUM_ROLLOUT` 时，使用框架的 `--num-epoch 1`，按原始行数向下取整为完整 batch 数。这份文件为 `1,791,700 // 16 = 111,981` 个 rollout，不足一批的最后 4 行不计入默认步数；长度过滤可能影响实际采样覆盖，因此这不是唯一题目覆盖数。已有有效 checkpoint 会恢复调度进度、优化器、RNG 和数据游标；`--override-opt-param-scheduler` 允许扩展 constant LR / WD 调度器的目标长度，不重置进度。脚本不使用 `--finetune` 或 `--no-load-optim`。仅做 3 步验证时设置 `NUM_ROLLOUT=3` 即可。
 
-恢复预检会检查选中的 Megatron checkpoint、优化器、调度器、RNG 以及同一步的数据游标，并核对游标记录的数据指纹。3 步验收的最终 checkpoint 为 `iter_0000002`，对应 `dataset/global_dataset_state_dict_2.pt`；无重填样本时，游标应为 `epoch_id=0`、`sample_offset=48`、`sample_group_index=48`、`sample_index=384`，恢复后从 step 3 开始。若最新模型保存后、游标写入前中断，预检会拒绝提交。可用正整数 `--ckpt-step` 选择上一份完整配对。首次保存中断且没有完整配对时，使用新的 `EXP_NAME` 从原始 HF 权重开始。
+恢复前应确认选中的模型 checkpoint 与同一步数据游标完整配对。3 步验收的最终 checkpoint 为 `iter_0000002`，对应 `dataset/global_dataset_state_dict_2.pt`；无重填样本时，游标应为 `epoch_id=0`、`sample_offset=48`、`sample_group_index=48`、`sample_index=384`，恢复后从 step 3 开始。若模型保存后、游标写入前中断，可用正整数 `--ckpt-step` 选择上一份完整配对。模型与数据游标的原子配对校验留给公共恢复路径处理，本 recipe 不再提供额外预检。首次保存中断且没有完整配对时，使用新的 `EXP_NAME` 从原始 HF 权重开始。
 
 完成后使用 `rollout_result/train/<rollout_id>.jsonl` 对题组编号和数据游标做覆盖核对。原始文件包含重复题，不能将读取行数当作不同题目数；旧清洗数据的 17,391 题和 1,087 步计数不再适用。
 
@@ -93,4 +93,14 @@ Miles 正式 FP4 + R3 实验报告 reward 从约 0.48 升至 0.7–0.8（5 步�
 - 冻结 PLE 不等于免同步。现有共卡 Bridge 会在 PP ranks 上临时物化约 19.1 GiB 的 TP 本地表，再逐分片导出；先测发布峰值。跳过后续冻结表同步需要额外覆盖首次导入、engine 重建和恢复，不能全局过滤所有 `requires_grad=False` 参数。
 - CPU / streamed PLE、FSDP、MM replay 和多模态 OpenR1MM 不在本次文本 recipe 的实机验收范围。现有 MM replay 的 Qwen4-Exp 校验还固定 H2560，不能直接套到 H2048。新模型名没有据此放开该校验。
 
-本轮复用 main 的 Megatron 模型注册，并修改现有 SGLang 依赖补丁，不升级依赖版本，不修改 Controller、Service、Launcher 或参数解析。此前 3 步结果属于兼容配置路径；本 PR 原生接入后的 16 卡训练、数值和权重同步仍需用新镜像重新验收。
+本轮复用 main 的 Megatron 模型注册，并修改现有 SGLang 依赖补丁，不升级依赖版本，不修改 Controller、Service、Launcher 或参数解析。原始 parquet 数据路径已完成 CUDA 13 下的 16 卡、5 次更新和 640 条回答验证；loss、梯度与 mismatch 指标均为有限值。这不能证明与旧清洗数据 recipe 的效果等价或性能提升，也不代表复现 Miles 的 FP4 KV 结果。
+
+原生加载回归使用本地 checkpoint 的配置、tokenizer 代码、词表和 processor 文件，不加载权重：
+
+```bash
+QWEN4_TEST_MODEL_DIR=/path/to/Qwen4-35B-A3B pytest -q \
+    tests/cpu/backends/megatron/test_qwen4_native_config.py \
+    tests/cpu/backends/sglang/test_qwen4_sglang_config.py
+```
+
+这需要包含本 PR 补丁的 Megatron / SGLang 环境。未指定本地模型目录时，依赖真实 tokenizer / processor 文件的用例会明确跳过。

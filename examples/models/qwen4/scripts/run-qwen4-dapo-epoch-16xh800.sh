@@ -210,12 +210,6 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
 fi
 
 mkdir -p "${SAVE_DIR}/logs"
-python3 "${SCRIPT_DIR}/preflight.py" \
-    --model "${MODEL_DIR}" \
-    --data "${DATA_DIR}/dapo-math-17k.parquet" \
-    -- "${TRAIN_ARGS[@]}" \
-    | tee "${SAVE_DIR}/logs/${EXP_NAME}-${now}-preflight.log"
-
 export RUNTIME_ENV_JSON
 RUNTIME_ENV_JSON=$(python3 - <<'PY'
 import json
@@ -223,7 +217,7 @@ import os
 runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}")
 env = runtime.setdefault("env_vars", {})
 for name, value in os.environ.items():
-    if name.startswith(("RELAX_QWEN38_", "NVTE_", "NCCL_", "HF_", "SGLANG_", "CLEARML_")) or name in (
+    if name.startswith(("RELAX_QWEN38_", "NVTE_", "NCCL_", "SGLANG_")) or name in (
         "PYTHONPATH", "MEGATRON", "RELAX", "QWEN38_PLE_CPU_OFFLOAD", "MCORE_QSA_SPARSE_BACKEND", "RUST_LOG",
     ):
         env[name] = value

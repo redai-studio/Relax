@@ -4,6 +4,9 @@
 
 import importlib
 import json
+import os
+from argparse import Namespace
+from pathlib import Path
 
 import pytest
 
@@ -62,3 +65,40 @@ def test_qwen4_registration_preserves_an_existing_native_implementation(native_c
     config = AutoConfig.for_model("qwen4_moe", hidden_size=1024)
     assert isinstance(config, ExistingNativeConfig)
     assert config.hidden_size == 1024
+
+
+def test_qwen4_native_megatron_tokenizer_builder_preserves_token_ids(native_config_module):
+    model = os.environ.get("QWEN4_TEST_MODEL_DIR")
+    if not model:
+        pytest.skip("Set QWEN4_TEST_MODEL_DIR to local native Qwen4 checkpoint/tokenizer files")
+    from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
+    from transformers import AutoTokenizer
+
+    config_path = Path(model) / "config.json"
+    original = config_path.read_bytes()
+    assert json.loads(original)["model_type"] == "qwen4_moe"
+    args = Namespace(
+        tokenizer_type="HuggingFaceTokenizer",
+        tokenizer_model=model,
+        chat_template=None,
+        vocab_file=None,
+        merge_file=None,
+        special_tokens=None,
+        tokenizer_hf_no_use_fast=False,
+        trust_remote_code=True,
+        tokenizer_hf_no_include_special_tokens=False,
+        metadata_path=None,
+        pad_vocab_size=False,
+    )
+    tokenizer = build_tokenizer(args)
+    reference = AutoTokenizer.from_pretrained(model, trust_remote_code=True, local_files_only=True)
+    text = "<|im_start|>user\nCompute 2 + 2.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    expected = reference.encode(text, add_special_tokens=False)
+    assert tokenizer.tokenize(text) == expected
+    assert tokenizer.eod == reference.eos_token_id
+    assert config_path.read_bytes() == original
+
+    # The checkpoint ships custom tokenizer code; Megatron must forward the trust flag.
+    args.trust_remote_code = False
+    with pytest.raises(ValueError, match="trust_remote_code"):
+        build_tokenizer(args)

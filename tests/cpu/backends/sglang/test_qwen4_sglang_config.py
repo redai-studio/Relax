@@ -4,6 +4,9 @@
 
 import copy
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -88,3 +91,46 @@ def test_sglang_native_qwen4_loads_without_rewriting_checkpoint(
     adapter = Qwen4MoeTextConfig if text_only else Qwen4MoeConfig
     adapter.from_dict(raw)
     assert raw == reference
+
+
+def test_sglang_native_qwen4_processor_loads_in_isolated_process(config_module):
+    model = os.environ.get("QWEN4_TEST_MODEL_DIR")
+    if not model:
+        pytest.skip("Set QWEN4_TEST_MODEL_DIR to local native Qwen4 checkpoint/tokenizer/processor files")
+    # A fresh interpreter must not inherit Megatron's native config registration.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import json
+import sys
+from pathlib import Path
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+model = Path(sys.argv[1])
+original = (model / "config.json").read_bytes()
+assert json.loads(original)["model_type"] == "qwen4_moe"
+names = ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
+registered = {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING}
+
+from sglang.srt.utils.hf_transformers.config import get_config
+from sglang.srt.utils.hf_transformers.processor import get_processor
+
+config = get_config(str(model), trust_remote_code=True)
+processor = get_processor(str(model), model_name=str(model), trust_remote_code=True)
+assert config.model_type == "qwen4_exp"
+assert config.source_model_type == "qwen4_moe"
+assert type(processor).__name__ == "Qwen4VLProcessor"
+assert processor.tokenizer.encode("<|im_start|>", add_special_tokens=False) == [248045]
+assert not any(name == "megatron" or name.startswith("megatron.") for name in sys.modules)
+assert {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING} == registered
+assert (model / "config.json").read_bytes() == original
+""",
+            model,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

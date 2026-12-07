@@ -6,6 +6,7 @@ import importlib
 import math
 import pickle
 import sys
+import warnings
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -562,3 +563,45 @@ def test_score_centering_converter_flattens_candidates_and_rejects_missing_field
         sys.modules.pop("relax.utils.utils", None)
         if previous is not None:
             sys.modules["relax.utils.utils"] = previous
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "strided", "reversed", "read_only"])
+def test_sc_tensordict_preserves_candidate_bytes_and_dtype(layout):
+    import torch
+
+    from relax.utils.utils import convert_samples_to_train_data
+
+    sample = _sample()
+    sample.rollout_topk_log_probs[1, 1] = math.log(0.4)
+    sample.rollout_topk_support_complete = np.array([False, True])
+    sample.reward = 0.5
+    fields = {
+        "rollout_topk_token_ids": torch.int32,
+        "rollout_topk_log_probs": torch.float32,
+        "rollout_topk_support_complete": torch.bool,
+    }
+    for field in fields:
+        array = getattr(sample, field)
+        if layout == "strided":
+            array = np.repeat(array, 2, axis=0)[::2]
+        elif layout == "reversed":
+            array = array[::-1].copy()[::-1]
+        elif layout == "read_only":
+            array.setflags(write=False)
+        setattr(sample, field, array)
+    args = _args(
+        debug_train_only=False,
+        multimodal_keys=None,
+        use_opd=False,
+        reward_key=None,
+        agentic_custom_advantage_path=None,
+        custom_reward_post_process_path=None,
+        rewards_normalization=False,
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*not writable.*|.*not writeable.*")
+        batch = convert_samples_to_train_data(args, [sample])
+    for field, dtype in fields.items():
+        row = batch[field].unbind()[0]
+        assert row.dtype == dtype
+        assert row.numpy().tobytes() == getattr(sample, field).tobytes()
