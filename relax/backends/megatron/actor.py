@@ -2364,12 +2364,8 @@ class MegatronTrainRayActor(TrainRayActor):
         is_train_done = (rollout_id + 1) == self.args.num_rollout
         if should_save_checkpoint(self.args, rollout_id + 1):
             self.save_model(rollout_id, force_sync=is_train_done)
-        if (
-            self._actor_weights_pending_sync
-            and self.args.use_shard_p2p_weight_sync
-            and getattr(self.args, "inference_recovery", False)
-        ):
-            # Prepare only the local source. The recovery gate still owns all Rollout access.
+        if self._actor_weights_pending_sync and self.args.use_shard_p2p_weight_sync:
+            # Prepare the local backup while the driver waits for training on all ranks.
             self._prepared_actor_weight_sync = self._prepare_actor_weight_sync()
         if (
             self._per_step_rollout
@@ -3187,11 +3183,6 @@ class MegatronTrainRayActor(TrainRayActor):
         self._actor_weights_pending_sync = True
         return weights, event
 
-    def train_and_update_weights(self, rollout_id: int) -> None:
-        """Agree across ranks after successful local training."""
-        self.train(rollout_id)
-        self.update_weights(wait_for_train_ranks=True)
-
     def _prepare_actor_weight_sync(self) -> tuple[dict[str, torch.Tensor], torch.cuda.Event]:
         if self._active_model_tag != "actor" or set(self.weights_backuper.backup_tags) != {"actor"}:
             raise RuntimeError("Source weight sync requires the live actor version")
@@ -3208,23 +3199,17 @@ class MegatronTrainRayActor(TrainRayActor):
         self.weights_backuper.reuse_actor_cpu_backup(snapshot)
 
     @timer
-    def update_weights(self, *, wait_for_train_ranks: bool = False) -> None:
+    def update_weights(self) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
         from .weight_update.utils import run_rank0_rpc_calls, run_with_distributed_error_check
 
         self._flush_resident_sft_parameters()
         retain_actor_weights = getattr(self, "_actor_weights_pending_sync", False)
-        if retain_actor_weights or wait_for_train_ranks:
-
-            def prepare_actor_weights_for_sync():
-                if not retain_actor_weights:
-                    return None
-                return self._prepared_actor_weight_sync or self._prepare_actor_weight_sync()
-
-            prepared = run_with_distributed_error_check(prepare_actor_weights_for_sync, get_gloo_group())
-            if retain_actor_weights:
-                weights, backup_done = prepared
+        if retain_actor_weights:
+            weights, backup_done = run_with_distributed_error_check(
+                lambda: self._prepared_actor_weight_sync or self._prepare_actor_weight_sync(), get_gloo_group()
+            )
 
         if getattr(self, "_use_dcs_hybrid_weight_sync", False):
             if self.args.offload_train:
