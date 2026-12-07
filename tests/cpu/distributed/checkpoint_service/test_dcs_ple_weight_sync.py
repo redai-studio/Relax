@@ -95,7 +95,7 @@ def _collective_worker(rank: int, rendezvous: str) -> None:
                     assert name != PLE_NAME, "PLE must use the collective shard iterator"
                     return [(f"hf.{name}", param)]
 
-                def send_hf(weights, pbar=None):
+                def send_hf(weights, pbar=None, *, shard=None):
                     assert rank == 0
                     for name, tensor in weights:
                         emitted.append((name, tensor.clone()))
@@ -232,7 +232,7 @@ def test_dcs_ple_keeps_pending_fused_weights_across_shards(single_rank_control):
     backend = _backend(
         SimpleNamespace(iter_ple_shards=shards),
         lambda *args: pytest.fail("unexpected full-table gather"),
-        lambda weights, pbar=None: sent.extend(name for name, _ in weights),
+        lambda weights, pbar=None, *, shard=None: sent.extend(name for name, _ in weights),
         lambda weights: pytest.fail("unexpected raw consumer"),
     )
     backend._rollout_bucket_splitter = partial(
@@ -257,7 +257,7 @@ def test_dcs_ple_closes_export_iterator_when_receiver_fails(single_rank_control)
         finally:
             state.pp_group = original_group
 
-    def fail_send(weights, pbar=None):
+    def fail_send(weights, pbar=None, *, shard=None):
         raise RuntimeError("receiver failed")
 
     backend = _backend(SimpleNamespace(iter_ple_shards=shards), lambda *args: None, fail_send, lambda weights: None)
@@ -390,7 +390,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     dist.all_reduce(shard, group=dist.group.WORLD)
                     yield f"hf.ple.shard_{index}.weight", shard
 
-            def send_hf(weights, pbar=None):
+            def send_hf(weights, pbar=None, *, shard=None):
                 assert rank == 0 and expect_hf
                 emitted.extend((name, tensor.clone()) for name, tensor in weights)
 

@@ -24,7 +24,7 @@ from contextlib import closing
 from datetime import timedelta
 from functools import lru_cache
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import httpx
 import ray
@@ -50,6 +50,9 @@ from relax.utils.megatron_peft_utils import (
     is_lora_merge_mode,
 )
 
+
+if TYPE_CHECKING:
+    from relax.backends.megatron.weight_update.async_shard import AsyncShardSync
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
@@ -330,9 +333,6 @@ class DeviceDirectBackend(CommBackend):
             self.args, self.model, include_persistent_buffers=self._use_bridge
         ):
             if name_filter is not None and not name_filter(name):
-                continue
-            shard = getattr(self, "_async_shard_sync", None)
-            if shard is not None and shard.skips_native(name):
                 continue
             yield name, tensor
 
@@ -836,14 +836,8 @@ class DeviceDirectBackend(CommBackend):
 
     @torch.no_grad()
     def update_weights_for_rollout(self, rollout_only=False, actor_fwd_only=False) -> None:
-        """Update weights used by rollout nodes.
-
-        Sequence: pause rollout generation, flush caches, gather and broadcast
-        model parameters (non-expert then expert), then resume generation.
-        """
-        shard = getattr(self, "_async_shard_sync", None)
-        already_paused = False
-        if self._use_async_native_export and not (shard is not None and shard.native_phase):
+        """Choose and run a weight update for the requested recipients."""
+        if self._use_async_native_export:
             from relax.backends.megatron.weight_update.async_shard import (
                 AsyncShardSync,
                 async_receivers_supported,
@@ -851,6 +845,7 @@ class DeviceDirectBackend(CommBackend):
                 supports_async_shards,
             )
 
+            shard = getattr(self, "_async_shard_sync", None)
             eligible = supports_async_shards(self, rollout_only=True, actor_fwd_only=actor_fwd_only)
             supported = getattr(self, "_async_shard_receivers_supported", None)
             if eligible and shard is None and supported is None:
@@ -861,13 +856,13 @@ class DeviceDirectBackend(CommBackend):
                 if rollout_only:
                     if shard is None:
                         self._async_shard_sync = shard = AsyncShardSync(self)
-                    if shard.update(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only):
-                        return
-                    # The worker declined before mutation. Finish natively in the same pause.
-                    already_paused = True
-                    self._async_shard_receivers_supported = False
-                    self._async_shard_sync = shard = None
-                    self._async_shard_initial_seed = None
+                    if not shard.update():
+                        # The worker declined before mutation. Finish natively in the same pause.
+                        self._async_shard_receivers_supported = False
+                        self._async_shard_sync = None
+                        self._async_shard_initial_seed = None
+                        self._update_native_weights_for_rollout(rollout_only=True, already_paused=True)
+                    return
                 elif self.weight_version == 0 and not Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK:
                     seed = getattr(self, "_async_shard_initial_seed", None)
                     self._async_shard_initial_seed = dict(
@@ -877,12 +872,25 @@ class DeviceDirectBackend(CommBackend):
                         signature=self._rollout_topology_signature,
                         agent_future=seed["agent_future"] if seed is not None else prefetch_sender_agent(),
                     )
+        self._update_native_weights_for_rollout(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only)
+
+    def _update_native_weights_for_rollout(
+        self,
+        *,
+        rollout_only: bool,
+        actor_fwd_only: bool = False,
+        already_paused: bool = False,
+        shard: "AsyncShardSync | None" = None,
+    ) -> None:
+        """Broadcast native buckets.
+
+        A mixed update owns pause and publication.
+        """
         if self._skip_empty_actor_fwd_ref_sync:
             # The recipient topology is known on all ranks.
             if actor_fwd_only:
                 return
             rollout_only = True
-        external_lifecycle = shard is not None and shard.native_phase
         self.weight_version += 1
         managed = self.managed_lora_publication_enabled
         if managed:
@@ -939,7 +947,7 @@ class DeviceDirectBackend(CommBackend):
         reload_quantized_base = (
             not self._lora_skip_rollout_base
             and (self.quantization_config or {}).get("quant_method") == "compressed-tensors"
-            and not (external_lifecycle and shard.reload_quantized_weights)
+            and not (shard is not None and shard.reload_quantized_weights)
         )
 
         pause_rollout = not actor_fwd_only and (not managed or not self._lora_sync.base_sync_done)
@@ -956,7 +964,7 @@ class DeviceDirectBackend(CommBackend):
                 for ref in rollout_cache_flushes(self.rollout_engines, topology, self.weight_version):
                     ray.get(ref)
 
-            if not external_lifecycle and not already_paused:
+            if shard is None and not already_paused:
                 if managed:
                     run_on_training_rank_zero(pause_and_flush, phase="initial LoRA base pause")
                 else:
@@ -992,7 +1000,9 @@ class DeviceDirectBackend(CommBackend):
         # non expert params
         pbar = tqdm(desc=f"[{self._group_name}] Update weights") if self._is_pp_src_rank else None
 
-        for name, param in self._named_params_and_buffers(name_filter=lambda n: ".experts." not in n):
+        for name, param in self._named_params_and_buffers(
+            name_filter=lambda n: ".experts." not in n and (shard is None or not shard.skips_native(n))
+        ):
             if not self._should_sync_tensor(name, param):
                 continue
             buffer_size = self._update_weight_from_distributed(
@@ -1004,6 +1014,7 @@ class DeviceDirectBackend(CommBackend):
                 rollout_only,
                 actor_fwd_only,
                 pbar=pbar,
+                shard=shard,
             )
 
         if converted_named_tensors or origin_named_tensors:
@@ -1012,7 +1023,7 @@ class DeviceDirectBackend(CommBackend):
             if converted_named_tensors and not actor_fwd_only:
                 if self._rollout_bucket_splitter is not None:
                     self._rollout_bucket_splitter(converted_named_tensors, require_complete=True)
-                self._update_bucket_weights_from_distributed(converted_named_tensors, pbar=pbar)
+                self._update_bucket_weights_from_distributed(converted_named_tensors, pbar=pbar, shard=shard)
                 converted_named_tensors.clear()
             origin_named_tensors.clear()
         dist.barrier(group=get_gloo_group())
@@ -1030,7 +1041,7 @@ class DeviceDirectBackend(CommBackend):
             if not rollout_only:
                 self._run_expert_pass(rollout_only=False, actor_fwd_only=True, pbar=pbar)
         else:
-            self._run_expert_pass(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, pbar=pbar)
+            self._run_expert_pass(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, pbar=pbar, shard=shard)
         dist.barrier(group=get_gloo_group())
         if not rollout_only and not self._skip_empty_actor_fwd_ref_sync:
 
@@ -1102,7 +1113,7 @@ class DeviceDirectBackend(CommBackend):
                 self._lora_sync.base_sync_done = True
             if reload_quantized_base:
                 self._post_process_rollout_weights(restore=False)
-            if not external_lifecycle:
+            if shard is None:
                 self._rollout_control_request("/continue_generation")
             dist.barrier(group=get_gloo_group())
             # NOTE: rollout proxy actors are intentionally kept alive across weight
@@ -1119,7 +1130,7 @@ class DeviceDirectBackend(CommBackend):
         # allocator keeps large reserved blocks that are internally
         # fragmented, which can cause OOM when the optimizer later tries
         # to allocate contiguous Adam state buffers.
-        if external_lifecycle:
+        if shard is not None:
             shard.release_native_cache()
         else:
             device_module.empty_cache()
@@ -1167,6 +1178,8 @@ class DeviceDirectBackend(CommBackend):
         rollout_only=False,
         actor_fwd_only=False,
         pbar: tqdm | None = None,
+        *,
+        shard: "AsyncShardSync | None" = None,
     ) -> int | None:
         """Gather dense parameters or stream PLE shards into update buckets.
 
@@ -1174,7 +1187,14 @@ class DeviceDirectBackend(CommBackend):
         """
         if self._use_bridge and name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight"):
             return self._update_ple_weight_from_distributed(
-                name, param, converted_named_tensors, origin_named_tensors, rollout_only, actor_fwd_only, pbar
+                name,
+                param,
+                converted_named_tensors,
+                origin_named_tensors,
+                rollout_only,
+                actor_fwd_only,
+                pbar,
+                shard=shard,
             )
         param = self._megatron.all_gather_param(self.args, name, param)
         if not self._is_pp_src_rank:
@@ -1190,7 +1210,7 @@ class DeviceDirectBackend(CommBackend):
                 if not rollout_only:
                     self._update_bucket_weights_from_distributed_for_actor_fwd_ref(origin_named_tensors)
                 if ready and not actor_fwd_only:
-                    self._update_bucket_weights_from_distributed(ready, pbar=pbar)
+                    self._update_bucket_weights_from_distributed(ready, pbar=pbar, shard=shard)
                 if not actor_fwd_only:
                     converted_named_tensors[:] = pending
                 origin_named_tensors.clear()
@@ -1225,6 +1245,8 @@ class DeviceDirectBackend(CommBackend):
         rollout_only: bool,
         actor_fwd_only: bool,
         pbar: tqdm | None,
+        *,
+        shard: "AsyncShardSync | None" = None,
     ) -> int | None:
         """Keep every TP rank in Bridge's shard collectives; only src sends."""
 
@@ -1257,7 +1279,7 @@ class DeviceDirectBackend(CommBackend):
             if self._rollout_bucket_splitter is not None:
                 ready, pending = self._rollout_bucket_splitter(converted_named_tensors)
             if ready:
-                self._update_bucket_weights_from_distributed(ready, pbar=pbar)
+                self._update_bucket_weights_from_distributed(ready, pbar=pbar, shard=shard)
             converted_named_tensors[:] = pending
 
         def flush_previous_weights() -> None:
@@ -1285,8 +1307,8 @@ class DeviceDirectBackend(CommBackend):
                 del gathered
 
         def send_shard(converted: tuple[str, torch.Tensor]) -> None:
-            name, shard = converted
-            converted_named_tensors.append((name, shard.to(self.device)))
+            hf_name, rows = converted
+            converted_named_tensors.append((hf_name, rows.to(self.device)))
             flush_rollout_bucket()
 
         if export_hf:
@@ -1301,7 +1323,14 @@ class DeviceDirectBackend(CommBackend):
             return sum(tensor.numel() * tensor.element_size() for _, tensor in converted_named_tensors)
         return None
 
-    def _run_expert_pass(self, *, rollout_only: bool, actor_fwd_only: bool, pbar: tqdm | None) -> None:
+    def _run_expert_pass(
+        self,
+        *,
+        rollout_only: bool,
+        actor_fwd_only: bool,
+        pbar: tqdm | None,
+        shard: "AsyncShardSync | None" = None,
+    ) -> None:
         """One full pass over the grouped-expert params: gather, (optionally)
         fold, bucket-flush.
 
@@ -1312,15 +1341,17 @@ class DeviceDirectBackend(CommBackend):
         """
         buffer_size = 0
         named_tensors: list[tuple[str, torch.Tensor]] = []
-        for name, param in self._named_params_and_buffers(name_filter=lambda n: ".experts." in n):
+        for name, param in self._named_params_and_buffers(
+            name_filter=lambda n: ".experts." in n and (shard is None or not shard.skips_native(n))
+        ):
             if not self._should_sync_tensor(name, param):
                 continue
             buffer_size = self._update_expert_weight_from_distributed(
-                name, param, named_tensors, buffer_size, rollout_only, actor_fwd_only, pbar=pbar
+                name, param, named_tensors, buffer_size, rollout_only, actor_fwd_only, pbar=pbar, shard=shard
             )
         if named_tensors:
             self._update_expert_bucket_weights_from_distributed(
-                named_tensors, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, pbar=pbar
+                named_tensors, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, pbar=pbar, shard=shard
             )
 
     def _update_expert_weight_from_distributed(
@@ -1332,6 +1363,8 @@ class DeviceDirectBackend(CommBackend):
         rollout_only: bool = False,
         actor_fwd_only: bool = False,
         pbar: tqdm | None = None,
+        *,
+        shard: "AsyncShardSync | None" = None,
     ) -> int:
         """Gather expert parameter across expert-parallel group and buffer it.
 
@@ -1362,7 +1395,7 @@ class DeviceDirectBackend(CommBackend):
         ) * self._megatron.mpu.get_expert_model_parallel_world_size() > self.args.update_weight_buffer_size:
             if named_tensors:
                 self._update_expert_bucket_weights_from_distributed(
-                    named_tensors, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, pbar=pbar
+                    named_tensors, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, pbar=pbar, shard=shard
                 )
                 buffer_size = 0
 
@@ -1437,6 +1470,8 @@ class DeviceDirectBackend(CommBackend):
         rollout_only: bool = False,
         actor_fwd_only: bool = False,
         pbar: tqdm | None = None,
+        *,
+        shard: "AsyncShardSync | None" = None,
     ) -> None:
         """Gather expert partitions, convert to HF format, and broadcast.
 
@@ -1470,12 +1505,16 @@ class DeviceDirectBackend(CommBackend):
                 if all_gathered_params:
                     del param
                 all_gathered_params.clear()
-            self._update_bucket_weights_from_distributed(converted_hf_tensors, pbar)
+            self._update_bucket_weights_from_distributed(converted_hf_tensors, pbar, shard=shard)
             converted_hf_tensors.clear()
         all_gathered_params.clear()
 
     def _update_bucket_weights_from_distributed(
-        self, converted_named_tensors: list[tuple[str, torch.Tensor]], pbar: tqdm | None = None
+        self,
+        converted_named_tensors: list[tuple[str, torch.Tensor]],
+        pbar: tqdm | None = None,
+        *,
+        shard: "AsyncShardSync | None" = None,
     ) -> None:
         """Broadcast a bucket of converted tensors to rollout nodes.
 
@@ -1484,24 +1523,23 @@ class DeviceDirectBackend(CommBackend):
         updates complete.
         """
 
-        shard = getattr(self, "_async_shard_sync", None)
+        initial_seed = getattr(self, "_async_shard_initial_seed", None)
         if shard is not None:
             shard.observe_native(converted_named_tensors)
-        elif getattr(self, "_async_shard_initial_seed", None) is not None:
+        elif initial_seed is not None:
             from relax.backends.megatron.weight_update.async_shard import observe_initial_native
 
             observe_initial_native(self, converted_named_tensors)
         flat = None
-        initial_seed = getattr(self, "_async_shard_initial_seed", None)
         initial_flat = bool(
             initial_seed is not None
             and not initial_seed["ready"]
             and initial_seed["version"] == self.weight_version
             and initial_seed.get("native_flat_bucket") is True
         )
-        if (
-            initial_flat or (shard is not None and shard.native_phase and getattr(shard, "native_flat_bucket", False))
-        ) and not getattr(self, "_async_shard_force_native", False):
+        if (initial_flat or (shard is not None and shard.native_flat_bucket)) and not getattr(
+            self, "_async_shard_force_native", False
+        ):
             from relax.backends.megatron.sglang import FlattenedTensorBucket
             from relax.backends.sglang.native_flat_bucket import aligned_bucket
 
@@ -1524,7 +1562,7 @@ class DeviceDirectBackend(CommBackend):
                 "flush_cache": False,
             }
             # A mixed update publishes its version only after the shard ACKs.
-            if shard is None or not shard.native_phase:
+            if shard is None:
                 weight_payload["weight_version"] = str(self.weight_version)
             if flat is not None:
                 weight_payload["load_format"] = "flattened_bucket"

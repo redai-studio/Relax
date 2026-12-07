@@ -124,7 +124,6 @@ def test_unsupported_receiver_uses_native_sync(monkeypatch, rollout_backend, rol
         sync = object.__new__(async_shard.AsyncShardSync)
         sync.backend, sync.rank, sync.group = backend, 0, "gloo"
         sync.core = sync.cache_future = None
-        sync.native_phase = False
         sync.release_native_cache, sync.pool = Mock(), Mock()
         backend._async_shard_sync = sync
         backend._rollout_topology_signature = "qualified-topology"
@@ -197,8 +196,8 @@ def test_receiver_control_failure_reaches_every_training_rank(rollout_backend, m
         backend._rollout_control_request(endpoint)
 
 
-@pytest.mark.parametrize("native_phase", [False, True])
-def test_dcs_weight_bucket_selects_only_registered_nextn_drafts(monkeypatch, native_phase):
+@pytest.mark.parametrize("mixed_update", [False, True])
+def test_dcs_weight_bucket_selects_only_registered_nextn_drafts(monkeypatch, mixed_update):
     backend = object.__new__(device_direct.DeviceDirectBackend)
     backend._group_name = "pp0"
     backend._model_update_groups = object()
@@ -211,17 +210,18 @@ def test_dcs_weight_bucket_selects_only_registered_nextn_drafts(monkeypatch, nat
         "2": {},
     }
     backend.rollout_engines = {rank: Mock() for rank in range(3)}
-    if native_phase:
-        backend._async_shard_sync = SimpleNamespace(native_phase=True, observe_native=Mock())
+    shard = backend._async_shard_sync = SimpleNamespace(native_flat_bucket=False, observe_native=Mock())
     monkeypatch.setattr(device_direct.ray, "get", lambda value: value)
     monkeypatch.setattr(device_direct.dist, "broadcast", Mock())
 
-    backend._update_bucket_weights_from_distributed([("mtp.layers.0.o_proj.weight_scale_inv", torch.ones(1))])
+    weights = [("mtp.layers.0.o_proj.weight_scale_inv", torch.ones(1))]
+    backend._update_bucket_weights_from_distributed(weights, shard=shard if mixed_update else None)
+    assert shard.observe_native.call_count == int(mixed_update)
 
     for rank, engine in backend.rollout_engines.items():
         endpoint, payload = engine.make_request.remote.call_args.args
         assert endpoint == "/update_weights_from_distributed"
-        if native_phase:
+        if mixed_update:
             assert "weight_version" not in payload
         else:
             assert payload["weight_version"] == "1"

@@ -104,9 +104,9 @@ def test_async_receiver_decline_falls_back_only_before_activation(monkeypatch, a
 
     if active:
         with pytest.raises(RuntimeError, match="lost NIXL receiver capability"):
-            sync.update(rollout_only=True, actor_fwd_only=False)
+            sync.update()
     else:
-        assert sync.update(rollout_only=True, actor_fwd_only=False) is False
+        assert sync.update() is False
         sync.pool.shutdown.assert_called_once_with(wait=False)
     sync.backend._rollout_control_request.assert_called_once_with("/pause_generation")
 
@@ -165,7 +165,6 @@ def test_ep1_experts_stay_native_when_direct_export_is_unqualified(monkeypatch, 
             moe_runner_backend=runner,
         )
     )
-    sync.native_phase = True
     sync.source.native_skip_names = frozenset(("direct",))
     assert not sync.source.has_experts and sync.source.expert is None
     assert not sync.iterator._packed_expert_sync
@@ -213,9 +212,9 @@ def test_stable_session_uses_rebuilt_proxy_without_reseeding(monkeypatch):
         args=None,
         model=None,
     )
-    sync.backend.update_weights_for_rollout = lambda **kwargs: setattr(sync.backend, "weight_version", 4)
+    sync.backend._update_native_weights_for_rollout = lambda **kwargs: setattr(sync.backend, "weight_version", 4)
     monkeypatch.setattr(module.ray, "get", lambda values, **kwargs: values)
-    sync.update(rollout_only=True, actor_fwd_only=False)
+    sync.update()
     sync._initialize.assert_not_called()
     replacements[11].flush_cache.remote.assert_called_once_with(weight_version="4")
     replacements[17].flush_cache.remote.assert_called_once_with()
@@ -332,17 +331,18 @@ def test_seed_selects_native_fallback_and_publishes_only_after_completion(monkey
         sync.source = source
         sync.core = SimpleNamespace(needs_seed=True, prepare=prepare, update=direct)
 
-    def native(**kwargs):
+    def native(*, rollout_only, shard):
+        assert rollout_only and shard is sync
         assert cache_calls == ([] if auditing else ["complete"])
         backend.weight_version += 1
-        values = [(name, value) for name, value in weights.items() if not sync.skips_native(name)]
+        values = [(name, value) for name, value in weights.items() if not shard.skips_native(name)]
         events.append(("native", [name for name, _ in values]))
-        sync.observe_native(values)
-        sync.release_native_cache()
+        shard.observe_native(values)
+        shard.release_native_cache()
 
-    sync._initialize, backend.update_weights_for_rollout = initialize, native
+    sync._initialize, backend._update_native_weights_for_rollout = initialize, native
     with ThreadPoolExecutor(max_workers=1) as sync.pool:
-        sync.update(rollout_only=True, actor_fwd_only=False)
+        sync.update()
     assert sync.cache_future is None and len(cache_calls) == (1 if auditing else 2)
     assert backend.weight_version == version and backend._async_shard_initial_seed is None
     if invalid in (None, "prepared"):
