@@ -2,9 +2,11 @@
 
 """Unit tests for the SFT periodic predict loop."""
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -220,3 +222,73 @@ async def test_run_predict_loop_overwrites_existing_file(tmp_path: Path, monkeyp
     rows = [json.loads(line) for line in out_path.read_text().splitlines()]
     assert len(rows) == 1
     assert rows[0]["prompt"] == "p"
+
+
+@pytest.mark.asyncio
+async def test_predict_writes_completion_and_reports_eval_reward(tmp_path, monkeypatch):
+    from relax.engine.inference.executor import InferenceRequestExecutor
+    from relax.engine.rollout.workload import RolloutWorkload
+    from relax.utils.types import Sample
+
+    sample = Sample(index=0, prompt="question", label="answer", tokens=[1])
+
+    def render(config, *, samples):
+        samples.append(sample)
+        return [(sample.prompt, sample.label, None)]
+
+    async def reward(args, sample, *, evaluation):
+        assert evaluation and sample.response == sample.label
+        assert sample.tokens == [1, 42] and sample.response_length == 1
+        return {"eval_score": 0.75}
+
+    config = SimpleNamespace(
+        save=str(tmp_path),
+        custom_rm_path="judge",
+        eval_reward_key="eval_score",
+        _inference_manager_handle=None,
+        sglang_speculative_algorithm=None,
+    )
+    output = {
+        "text": "answer",
+        "meta_info": {"output_token_logprobs": [[-0.5, 42, None]], "finish_reason": {"type": "stop"}},
+    }
+    monkeypatch.setattr(InferenceRequestExecutor, "generate_json", AsyncMock(return_value=output))
+    monkeypatch.setattr(predict_loop, "render_eval_prompts", render)
+    monkeypatch.setattr("relax.engine.rewards.async_rm", reward)
+    workload = RolloutWorkload.__new__(RolloutWorkload)
+    workload.args = config
+    workload.submit_eval_result = AsyncMock()
+    await workload.run_predict(17)
+
+    step, result, pending = workload.submit_eval_result.await_args.args
+    assert (step, result.data["sft_predict"]["rewards"], pending) == (17, [0.75], [])
+    assert json.loads((tmp_path / "predict/predictions_step_17.jsonl").read_text()) == {
+        "prompt": "question",
+        "reference": "answer",
+        "completion": "answer",
+    }
+
+
+@pytest.mark.asyncio
+async def test_predict_preserves_unconfirmed_dispatch_when_cancelling_batch(monkeypatch):
+    from relax.engine.inference.executor import InferenceRequestExecutor
+    from relax.engine.rollout.workload import RolloutWorkload
+    from relax.utils.http_utils import DistributedPostUnconfirmed
+
+    started = asyncio.Event()
+
+    async def generate(executor, payload):
+        if payload["text"] == "failed":
+            await started.wait()
+            raise ConnectionError("send failed")
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            raise DistributedPostUnconfirmed("pending dispatch")
+
+    monkeypatch.setattr(InferenceRequestExecutor, "generate_json", generate)
+    workload = RolloutWorkload.__new__(RolloutWorkload)
+    workload.args = SimpleNamespace(_inference_manager_handle=None)
+    with pytest.raises(DistributedPostUnconfirmed, match="pending dispatch"):
+        await asyncio.wait_for(workload.generate_predict(["failed", "pending"]), 2)

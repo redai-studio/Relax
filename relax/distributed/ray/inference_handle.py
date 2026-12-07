@@ -9,6 +9,8 @@ from typing import Any
 WORKLOAD_METHODS = frozenset(
     {
         "generate",
+        "drain_eval_judges",
+        "run_predict",
         "eval",
         "save",
         "load",
@@ -72,8 +74,7 @@ def use_managed_rollout(args: Any) -> bool:
         return False
     standard = "relax.engine.rollout.sglang_rollout.generate_rollout"
     return not (
-        is_offline_mode(args)
-        or bool(getattr(args, "use_agentic_rollout", False))
+        (is_offline_mode(args) and getattr(args, "sft_predict_interval", None) is None)
         or bool(getattr(args, "rollout_engine_class_path", None))
         or (
             bool(getattr(args, "custom_reward_post_process_path", None))
@@ -85,8 +86,14 @@ def use_managed_rollout(args: Any) -> bool:
         or bool(getattr(args, "rollout_external", False))
         or bool(getattr(args, "custom_generate_function_path", None))
         or bool(getattr(args, "custom_dataset_class_path", None))
-        or getattr(args, "rollout_function_path", standard) != standard
-        or getattr(args, "eval_function_path", standard) not in (None, standard)
+        or (
+            not getattr(args, "use_agentic_rollout", False)
+            and getattr(args, "rollout_function_path", standard) != standard
+        )
+        or (
+            not getattr(args, "use_agentic_rollout", False)
+            and getattr(args, "eval_function_path", standard) not in (None, standard)
+        )
         or any(
             getattr(dataset, "custom_generate_function_path", None) for dataset in getattr(args, "eval_datasets", [])
         )

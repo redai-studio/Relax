@@ -1522,6 +1522,17 @@ class Controller:
 
                 try:
                     await asyncio.gather(*task_refs)
+                    if ROLES.rollout in self.serve_dict and not getattr(
+                        self.config, "disable_eval_async_judge", False
+                    ):
+                        from relax.distributed.ray.inference_handle import ManagedRolloutHandle
+
+                        manager = await self.serve_dict[ROLES.rollout].get_rollout_manager()
+                        if isinstance(manager, ManagedRolloutHandle):
+                            drain = manager.drain_eval_judges.remote().future()
+                            with self._pending_task_refs_lock:
+                                self._pending_task_refs.append(drain)
+                            await asyncio.wrap_future(drain)
                     logger.info("Service task completed successfully")
                 except asyncio.CancelledError as e:
                     if not self._restarting:

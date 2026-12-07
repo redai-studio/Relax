@@ -1926,6 +1926,9 @@ class EnginePool:
         with self._engine_lifecycle_lock:
             return self._training_weight_updating
 
+    def get_training_weight_updating(self) -> bool:
+        return self.training_weight_updating
+
     @property
     def _is_weight_updating(self) -> bool:
         with self._engine_lifecycle_lock:
@@ -5472,7 +5475,7 @@ class RolloutManager(EnginePool, ReloadableMixin):
 
         if self.args.offload_rollout:
             await self.onload_kv()
-        await run_predict_loop(self, self.args, train_step)
+        await run_predict_loop(self, self.args, train_step, score_rewards=False)
 
     async def generate_predict(
         self,

@@ -29,7 +29,8 @@ async def _transfer_batch_to_data_system(
     data_system_client: Any,
     is_last: bool = False,
     on_put_started: Optional[Callable[[], None]] = None,
-) -> None:
+    operation_id: str | None = None,
+) -> str | None:
     """Convert complete Samples and cross the TQ boundary.
 
     ``partition_id`` is the physical TQ partition, which is not always the
@@ -45,10 +46,28 @@ async def _transfer_batch_to_data_system(
     try:
         batch_samples.sort(key=lambda group: group[0].index)
         samples = [sample for group in batch_samples for sample in group]
-        rollout_batch = convert_samples_to_train_data(args, samples)
+        from relax.engine.inference.phase_plans import manual_genrm_hook_enabled
+
+        if operation_id is not None and manual_genrm_hook_enabled(args):
+            from relax.utils.async_utils import run_sync_to_completion
+
+            rollout_batch = await run_sync_to_completion(convert_samples_to_train_data, args, samples)
+        else:
+            rollout_batch = convert_samples_to_train_data(args, samples)
         custom_meta = build_rollout_custom_meta(rollout_batch)
         if on_put_started is not None:
             on_put_started()
+        if operation_id is not None:
+            from relax.utils.tq.publication import publish_confirmed
+
+            return await publish_confirmed(
+                data_system_client,
+                rollout_batch,
+                partition_id=f"train_{partition_id}",
+                operation_id=operation_id,
+                custom_meta=custom_meta,
+                is_last=is_last,
+            )
         await data_system_client.async_put(
             data=rollout_batch,
             partition_id=f"train_{partition_id}",

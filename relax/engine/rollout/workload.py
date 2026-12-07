@@ -5,8 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
+import ray
+
+from relax.core.node_group_affinity import with_control_plane_affinity
+from relax.engine.rewards.async_eval import DeferredReward, EvalJudgeWorker, call_eval_with_deferred_rewards
 from relax.engine.rollout.base_types import call_rollout_fn
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
@@ -38,6 +43,11 @@ class RolloutWorkload(ReloadableMixin):
 
         self._dynamic_global_batch_size = None
         self._tokenizer = None  # Lazy-initialized tokenizer for debug data saving
+
+        self._eval_judge = None
+        self._eval_judge_init_lock = asyncio.Lock()
+        self._eval_judge_tasks: set[asyncio.Task] = set()
+        self._eval_judge_errors: list[str] = []
 
     # ----------------------------- data source -----------------------------
 
@@ -85,22 +95,165 @@ class RolloutWorkload(ReloadableMixin):
             )
 
     async def eval(self, rollout_id) -> None:
-        from relax.distributed.ray.rollout import _log_eval_rollout_data
 
         # TODO: add fault tolerance to eval
-        result = await asyncio.to_thread(
-            call_rollout_fn,
+        result, pending = await asyncio.to_thread(
+            call_eval_with_deferred_rewards,
             self.eval_generate_rollout,
             self.args,
             rollout_id,
             self.data_source,
             self.data_system_client,
-            evaluation=True,
         )
+        await self.submit_eval_result(rollout_id, result, pending)
+
+    def _record_eval_result(self, rollout_id: int, result: Any) -> None:
+        from relax.distributed.ray.rollout import _log_eval_rollout_data
+
         data = result.data
-        if self.args.save_debug_rollout_data is not None:
+        if getattr(self.args, "save_debug_rollout_data", None):
             save_debug_rollout_data(self.args, data, rollout_id, evaluation=True, tokenizer=self.tokenizer)
-        _log_eval_rollout_data(rollout_id, self.args, data, result.metrics)
+        args = self.args
+        if getattr(args, "loss_type", None) == "sft":
+            from copy import copy
+
+            args = copy(args)
+            args.wandb_always_use_train_step = False
+            args.reward_key = args.eval_reward_key or args.reward_key
+            args.n_samples_per_prompt = 1
+        _log_eval_rollout_data(rollout_id, args, data, result.metrics)
+
+    def _on_custom_reward_reloaded(self, module_path: str) -> None:
+        """Wait for this manager's background judge to refresh as well."""
+        if self._eval_judge is not None:
+            ray.get(self._eval_judge.reload_custom_reward.remote(module_path))
+
+    async def submit_eval_result(self, rollout_id: int, result: Any, pending: list[DeferredReward]) -> None:
+        """Record inline scores or enqueue captured judges from RL or SFT."""
+        if pending:
+            async with self._eval_judge_init_lock:
+                if self._eval_judge is None:
+                    self._eval_judge = await asyncio.to_thread(
+                        lambda: EvalJudgeWorker.options(**with_control_plane_affinity(self.args)).remote(self.args)
+                    )
+            # Ray serializes the snapshot before returning the ObjectRef. Keep
+            # result + pending together to preserve their shared Sample refs.
+            ref = await asyncio.to_thread(self._eval_judge.score.remote, self.args, (result, pending))
+            task = asyncio.create_task(self._finish_eval_judge(rollout_id, ref))
+            self._eval_judge_tasks.add(task)
+            task.add_done_callback(self._eval_judge_tasks.discard)
+            logger.info(
+                "Queued eval judge for rollout %s (%d pending evaluations)", rollout_id, len(self._eval_judge_tasks)
+            )
+            return
+        self._record_eval_result(rollout_id, result)
+
+    async def _finish_eval_judge(self, rollout_id: int, ref: Any) -> None:
+        start = time.monotonic()
+        try:
+            result = await ref
+            result.metrics = dict(result.metrics or {})
+            result.metrics.update({"eval/async_judge": 1, "eval/async_judge_seconds": time.monotonic() - start})
+            await asyncio.to_thread(self._record_eval_result, rollout_id, result)
+        except Exception as exc:
+            self._eval_judge_errors.append(f"rollout {rollout_id}: {exc}")
+            logger.exception("Background eval judge failed for rollout %s", rollout_id)
+
+    async def drain_eval_judges(self) -> None:
+        """Finish scoring and reporting before the normal job shutdown."""
+        while self._eval_judge_tasks:
+            logger.info("Waiting for %d pending eval judges at training completion", len(self._eval_judge_tasks))
+            await asyncio.gather(*tuple(self._eval_judge_tasks))
+        if self._eval_judge_errors:
+            raise RuntimeError("Async eval judge failures: " + "; ".join(self._eval_judge_errors))
+
+    async def close(self) -> None:
+        if self._eval_judge is not None:
+            try:
+                await asyncio.wait_for(self._eval_judge.close.remote(), timeout=10)
+            finally:
+                ray.kill(self._eval_judge)
+                self._eval_judge = None
+
+    async def run_predict(self, train_step: int) -> None:
+        from relax.engine.sft.predict.loop import run_predict_loop
+
+        await run_predict_loop(self, self.args, train_step)
+
+    async def generate_predict(
+        self,
+        prompts: list[str],
+        multimodal_inputs_list: list[dict | None] | None = None,
+        *,
+        samples: list[Any] | None = None,
+    ) -> list[str]:
+        from relax.engine.inference.executor import InferenceRequestExecutor
+        from relax.utils import http_utils
+        from relax.utils.types import Sample
+
+        executor = InferenceRequestExecutor(
+            "rollout",
+            self.args._inference_manager_handle,
+            http_utils._http_client,
+            send_request=http_utils.send_distributed_request
+            if getattr(self.args, "use_distributed_post", False)
+            else None,
+        )
+        params = {
+            "temperature": getattr(self.args, "eval_temperature", None),
+            "max_new_tokens": getattr(self.args, "eval_max_response_len", None),
+            "top_p": getattr(self.args, "eval_top_p", None),
+        }
+        defaults = {"temperature": 0.0, "max_new_tokens": 512, "top_p": 1.0}
+        params = {key: defaults[key] if value is None else value for key, value in params.items()}
+        media = multimodal_inputs_list if multimodal_inputs_list is not None else [None] * len(prompts)
+
+        async def one(index: int, prompt: str, multimodal: dict | None) -> str:
+            payload: dict[str, Any] = {"text": prompt, "sampling_params": params}
+            if getattr(self.args, "lora_rank", 0) > 0 and getattr(self.args, "lora_adapter_mode", False):
+                from relax.utils.megatron_peft_utils import LORA_ADAPTER_NAME
+
+                payload["lora_path"] = LORA_ADAPTER_NAME
+            if samples is not None:
+                payload["return_logprob"] = True
+                payload["logprob_start_len"] = -1
+            if multimodal:
+                from relax.engine.rollout.sglang_rollout import _encode_multimodal_inputs
+
+                encoded, _ = await _encode_multimodal_inputs(multimodal)
+                payload.update(encoded)
+            output = await executor.generate_json(payload)
+            if samples is not None:
+                sample = samples[index]
+                sample.response = output["text"]
+                meta_info = output["meta_info"]
+                token_logprobs = meta_info.get("output_token_logprobs")
+                if token_logprobs is not None:
+                    response_tokens = [item[1] for item in token_logprobs]
+                    sample.rollout_log_probs = [item[0] for item in token_logprobs]
+                else:
+                    response_tokens = output["output_ids"]
+                sample.tokens.extend(response_tokens)
+                sample.rollout_tokens = list(sample.tokens)
+                sample.response_length = len(response_tokens)
+                sample.update_from_meta_info(self.args, meta_info)
+                if sample.status not in (Sample.Status.COMPLETED, Sample.Status.TRUNCATED):
+                    raise RuntimeError(f"SFT predict sample {sample.index} did not complete: {sample.status}")
+            return output["text"] if isinstance(output, dict) and "text" in output else str(output)
+
+        tasks = [
+            asyncio.create_task(one(index, prompt, mm))
+            for index, (prompt, mm) in enumerate(zip(prompts, media, strict=True))
+        ]
+        try:
+            return await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            for outcome in outcomes:
+                if isinstance(outcome, http_utils.DistributedPostUnconfirmed):
+                    raise outcome
 
     # ------------------------------ debug dump -----------------------------
 

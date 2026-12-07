@@ -30,9 +30,20 @@ class RolloutWorker:
         init_tracking(args, primary=False)
         init_http_client(args)
         client = attach_tq_client(args.tq_config, role="rollout_worker")
+        self._agentic_started = False
         try:
+            if getattr(args, "use_agentic_rollout", False):
+                from relax.agentic.rollout import bind_agentic_router, init_agentic_resident_pipeline
+
+                init_agentic_resident_pipeline(args, data_source, client)
+                self._agentic_started = True
+                bind_agentic_router(args.sglang_router_ip, args.sglang_router_port)
             self.workload = RolloutWorkload(args, data_source, client)
         except BaseException:
+            if self._agentic_started:
+                from relax.agentic.rollout import shutdown_agentic_resident_pipeline
+
+                shutdown_agentic_resident_pipeline()
             detach_tq_client()
             raise
 
@@ -89,6 +100,16 @@ class RolloutWorker:
         await self.manager.begin_rollout.remote(rollout_id)
         await self._run("eval", rollout_id)
 
+    async def drain_eval_judges(self) -> None:
+        await self._run("drain_eval_judges")
+
+    async def run_predict(self, train_step: int) -> None:
+        await self.coordinator.switch.remote(PHASE_GENERATE)
+        await self.manager.begin_rollout.remote(train_step)
+        if self.args.offload_rollout:
+            await self.manager.pool_call.remote("onload_kv")
+        await self._run("run_predict", train_step)
+
     async def save(self, rollout_id: int) -> None:
         await self._run("save", rollout_id)
 
@@ -136,4 +157,14 @@ class RolloutWorker:
                 raise RolloutCleanupUnconfirmed(
                     f"Rollout worker cleanup is unconfirmed: {len(pending)} active task(s)"
                 )
-        detach_tq_client()
+        try:
+            try:
+                await self.workload.close()
+            finally:
+                if getattr(self, "_agentic_started", False):
+                    from relax.agentic.rollout import shutdown_agentic_resident_pipeline
+
+                    await asyncio.to_thread(shutdown_agentic_resident_pipeline)
+                    self._agentic_started = False
+        finally:
+            detach_tq_client()

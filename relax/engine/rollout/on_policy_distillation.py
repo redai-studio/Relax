@@ -33,6 +33,28 @@ except ImportError:  # pragma: no cover - orjson is normally available via sglan
 
 logger = get_logger(__name__)
 
+
+async def _acquire_teacher_slot(slots: asyncio.Semaphore, timeout: float) -> None:
+    if timeout <= 0:
+        raise asyncio.TimeoutError
+    if not slots.locked():
+        await slots.acquire()
+        return
+    acquire = asyncio.create_task(slots.acquire())
+    try:
+        # wait_for can swallow an external cancellation racing with completion on Python 3.10/3.11.
+        done, _ = await asyncio.wait((acquire,), timeout=timeout)
+        if not done:
+            raise asyncio.TimeoutError
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        if acquire.cancel():
+            await asyncio.gather(acquire, return_exceptions=True)
+        elif not acquire.cancelled() and acquire.result():
+            slots.release()
+        raise
+    acquire.result()
+
+
 EncodeMultimodalInputs = Callable[[dict], Awaitable[tuple[dict, float]]]
 
 
@@ -416,13 +438,18 @@ class OpdManager:
             cached = InferenceRequestExecutor("teacher", manager, http_utils._http_client, model_id=source)
             self._teacher_executors[source] = cached
 
-        async def generate() -> dict:
-            if self._teacher_slots is None:
-                return await cached.generate_json(payload, replica_cursor=sample.group_index)
-            async with self._teacher_slots:
-                return await cached.generate_json(payload, replica_cursor=sample.group_index)
-
-        return await asyncio.wait_for(generate(), timeout=float(self.args.opd_teacher_timeout_s))
+        timeout = float(self.args.opd_teacher_timeout_s)
+        if self._teacher_slots is None:
+            return await asyncio.wait_for(cached.generate_json(payload, replica_cursor=sample.group_index), timeout)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        await _acquire_teacher_slot(self._teacher_slots, timeout)
+        try:
+            return await asyncio.wait_for(
+                cached.generate_json(payload, replica_cursor=sample.group_index), max(0, deadline - loop.time())
+            )
+        finally:
+            self._teacher_slots.release()
 
     async def _post_managed_student(self, manager: Any, payload: dict, sample: Sample) -> dict:
         from relax.engine.inference.executor import InferenceRequestExecutor

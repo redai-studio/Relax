@@ -654,7 +654,7 @@ def test_cancel_records_exports_while_reward_is_pending(tmp_path, rollout_module
         pipeline = _obs_pipeline(rollout_module, args)
         rm_started = asyncio.Event()
 
-        async def slow_rm(*args):
+        async def slow_rm(*args, evaluation=False):
             rm_started.set()
             await asyncio.Event().wait()
 
@@ -2568,3 +2568,50 @@ def test_backend_timing_omits_missing_invalid_and_unrelated_fields():
         },
     )
     assert attempt["backend_timing"] == {"queue_time": 0.0, "forward_entry_time": 10.0}
+
+
+def test_deferred_agentic_close_scores_before_publishing(tmp_path, rollout_module, monkeypatch):
+    from relax.engine.rollout.deferred_inference import DeferredInferenceSession
+
+    args = _obs_args(tmp_path, use_dynamic_global_batch_size=False, partial_rollout=False, fully_async=False)
+    args._genrm_instances_resolved = {"judge": {}}
+    args._genrm_colocate_with_rollout = True
+    args.defer_reward_to_post_process = True
+    args.custom_reward_post_process_path = "judge.hook"
+    events = []
+    args._inference_phase_coordinator = SimpleNamespace(
+        switch=SimpleNamespace(remote=AsyncMock(side_effect=events.append))
+    )
+
+    def score(args, samples):
+        for sample in samples:
+            sample.reward = 0.75
+        return [0.75] * len(samples)
+
+    monkeypatch.setattr("relax.utils.misc.load_function", lambda path: score)
+
+    async def scenario():
+        pipeline = _obs_pipeline(rollout_module, args)
+        pipeline._changed = asyncio.Event()
+        group = _group("g", export_ids=[1, 2])
+        for sample in group.samples:
+            sample.index = 4  # Multiple exports may share a training index.
+            sample.response_length = 1
+            sample.tokens = [1, 2]
+        context = pipeline._active_step
+
+        async def publish(args, payload, count, partition_id, client, *, is_last, operation_id):
+            assert partition_id == 6 and is_last
+            assert payload == [group.samples]
+            assert [sample.reward for sample in payload[0]] == [0.75, 0.75]
+            events.append("publish")
+            return operation_id
+
+        context.deferred_session = DeferredInferenceSession(args, 7, None, None, publish=publish)
+        pipeline.runtime_domain.pause_generation = AsyncMock(side_effect=lambda: events.append("pause"))
+        pipeline._submit_tq_batch(context, (6, (group,), True))
+        await pipeline._close_rollout_step(context)
+        await pipeline._stage_recorder.aclose()
+
+    asyncio.run(scenario())
+    assert events == ["pause", "genrm", "inference", "publish"]

@@ -2,11 +2,12 @@
 
 """Stage rollout batches and publish them after deferred scoring.
 
-After generation drains, each configured scoring stage processes the whole
-round. Token selections that require student scores get a follow-up pass on the
-student before publication.
+After generation drains, each batch runs its configured GenRM and OPD teacher
+stages. Token selections that require student scores get a follow-up pass on
+the student before publication.
 """
 
+import asyncio
 import copy
 import math
 from typing import Any
@@ -67,8 +68,9 @@ class DeferredInferenceSession:
             self._vocab_size = int(model_config.vocab_size)
             if self._vocab_size <= 0:
                 raise ValueError("Deferred OPD requires a positive vocabulary size")
+        self._flush_task: asyncio.Task | None = None
         self.attempt_id = uuid4().hex
-        self._staged: list[tuple[str, Any, list[Sample], int, int, bool, Any]] = []
+        self._staged: list[tuple[str, Any, list[Sample], int, int, bool]] = []
         fields = opd_manager.schema_opd_transfer_data() if opd_manager is not None else ()
         # Generation already populated rollout_log_probs.
         self._required = tuple(field for field in fields if field != "rollout_log_probs")
@@ -159,7 +161,20 @@ class DeferredInferenceSession:
     # ------------------------------------------------------------------
     # Flush.
     # ------------------------------------------------------------------
+    async def cancel(self) -> None:
+        self._staged.clear()
+        if self._flush_task is not None:
+            self._flush_task.cancel()
+            await asyncio.gather(self._flush_task, return_exceptions=True)
+
     async def flush(self) -> None:
+        self._flush_task = asyncio.create_task(self._flush())
+        try:
+            await self._flush_task
+        finally:
+            self._flush_task = None
+
+    async def _flush(self) -> None:
         """Score and publish every staged batch, in the order it was staged.
 
         Raises when a batch cannot be published: a rollout step that silently
@@ -169,26 +184,28 @@ class DeferredInferenceSession:
         staged, self._staged = self._staged, []
         if not staged:
             return
-        batches = [flat for _, _, flat, *_ in staged]
-        sealed = [seal_batch(flat, scoring_ids) for _, _, flat, _, _, _, scoring_ids in staged]
+        sealed = [seal_batch(batch[2], batch[6]) for batch in staged]
         try:
-            await self._score_round(batches)
-            for batch, refs in zip(staged, sealed, strict=True):
-                batch_id, _, flat, *_ = batch
+            await self._score_round(staged)
+        except Exception as exc:
+            raise RuntimeError(f"Deferred scoring did not publish: {exc}") from exc
+        for batch, refs in zip(staged, sealed, strict=True):
+            batch_id, payload, flat, batch_count, rollout_id, is_last, _ = batch
+            identities = tuple(ref.identity for ref in refs)
+            try:
                 validate_scored_batch(refs, flat)
-                for sample, ref in zip(flat, refs, strict=True):
+                for sample, identity in zip(flat, identities, strict=True):
                     validate_scoring_fields(
                         sample,
                         batch_id=batch_id,
-                        sample_id=ref.identity,
+                        sample_id=identity,
                         required_fields=self._required,
                         vocab_size=self._vocab_size,
                     )
                     normalize_masked_scoring_fields(sample)
-        except Exception as exc:
-            raise RuntimeError(f"Deferred scoring round {self.rollout_id} did not publish: {exc}") from exc
+            except Exception as exc:
+                raise RuntimeError(f"Deferred scoring batch {batch_id} did not publish: {exc}") from exc
 
-        for batch_id, payload, flat, batch_count, rollout_id, is_last, _ in staged:
             operation_id = f"{len(self.attempt_id)}:{self.attempt_id}:deferred-opd:{batch_id}"
             try:
                 confirmed_id = await self._publish(
@@ -206,8 +223,8 @@ class DeferredInferenceSession:
                 raise RuntimeError(f"Deferred batch {batch_id} publication was not confirmed")
             logger.info(f"Deferred batch {batch_id} published {len(flat)} samples after scoring")
 
-    async def _score_round(self, batches: list[list[Sample]]) -> None:
-        """Keep each scoring role resident until it finishes every batch."""
+    async def _score_round(self, staged: list[tuple]) -> None:
+        """Run each shared scorer once, keeping per-batch scoring semantics."""
         from relax.engine.inference.phase_plans import PHASE_GENRM, PHASE_TEACHER
         from relax.engine.rollout.inference_phase import async_inference_phase
 
@@ -221,7 +238,7 @@ class DeferredInferenceSession:
             scoring_args._managed_genrm_scoring_phase = True
             hook = load_function(path)
             async with async_inference_phase(self.args, PHASE_GENRM):
-                for samples in batches:
+                for _, _, samples, *_ in staged:
                     rewards = await run_sync_to_completion(hook, scoring_args, samples)
                     if len(rewards) != len(samples):
                         raise ValueError("Deferred GenRM reward count differs from sealed batch")
@@ -230,22 +247,23 @@ class DeferredInferenceSession:
                             float(sample.get_reward_value(self.args))
                         ):
                             raise ValueError(f"Deferred GenRM sample={sample.index} field=reward is not finite")
-                        if sample.train_metadata is None:
-                            sample.train_metadata = {}
-                        sample.train_metadata["_deferred_genrm_reward"] = reward
+                        # Publication reads the cached reward without exporting it as training metadata.
+                        if sample.metadata is None:
+                            sample.metadata = {}
+                        sample.metadata["_deferred_genrm_reward"] = reward
         if self.opd_manager is None or not deferred_opd_active(self.args):
             return
         async with async_inference_phase(self.args, PHASE_TEACHER):
-            for samples in batches:
+            for batch_id, _, samples, *_ in staged:
                 await self.opd_manager.prepare_teacher_inputs(samples)
                 results = await self.opd_manager.score_teacher(samples)
-                failures = sum(
+                missing = sum(
                     not ok and int(sample.response_length or 0) > 0
                     for sample, ok in zip(samples, results, strict=True)
                 )
-                if failures:
-                    raise ValueError(f"{failures} sample(s) were not scored")
-        for samples in batches:
+                if missing:
+                    raise ValueError(f"Deferred OPD batch {batch_id}: {missing} sample(s) were not scored")
+        for _, _, samples, *_ in staged:
             if self.opd_manager.needs_student_prefill:
                 await self.opd_manager.score_student_at_teacher(samples, None, self._encode_multimodal_inputs)
             self.opd_manager.assemble_transfer(samples)

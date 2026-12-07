@@ -211,7 +211,7 @@ async def test_group_reward_only_runs_for_completed_group(monkeypatch, status, e
 
     rm_calls: list = []
 
-    async def fake_batched_rm(args, group, *, inline_generation):
+    async def fake_batched_rm(args, group, *, inline_generation, evaluation=False):
         rm_calls.append(group)
         return [1.0] * len(group)
 

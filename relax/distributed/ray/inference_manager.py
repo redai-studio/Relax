@@ -285,11 +285,16 @@ def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: An
         worker = RolloutWorker.options(**options).remote(worker_args, data_source, manager)
         ray.get(manager.attach_worker.remote(worker))
         handle = ManagedRolloutHandle(manager, worker)
-        count = ray.get(handle.get_num_rollout_per_epoch.remote())
-        args.num_rollout_per_epoch = count
-        if args.num_epoch is not None:
-            epoch_count = count * args.num_epoch
-            args.num_rollout = min(args.num_rollout, epoch_count) if args.num_rollout is not None else epoch_count
+        from relax.engine.sft.runtime import is_offline_mode
+
+        if is_offline_mode(args):
+            count = args.num_rollout_per_epoch
+        else:
+            count = ray.get(handle.get_num_rollout_per_epoch.remote())
+            args.num_rollout_per_epoch = count
+            if args.num_epoch is not None:
+                epoch_count = count * args.num_epoch
+                args.num_rollout = min(args.num_rollout, epoch_count) if args.num_rollout is not None else epoch_count
         evaluation_only = (
             args.num_rollout == 0
             and args.debug_rollout_only

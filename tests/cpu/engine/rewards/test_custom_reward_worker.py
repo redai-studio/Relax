@@ -14,15 +14,6 @@ import pytest
 try:
     import ray
 
-    if not ray.is_initialized():
-        try:
-            ray.init(num_cpus=8, ignore_reinit_error=True)
-        except ValueError as exc:
-            if "When connecting to an existing cluster" in str(exc):
-                ray.init(ignore_reinit_error=True)
-            else:
-                raise
-
     from relax.engine import rewards as rewards_module
     from relax.engine.rewards import RewardExecutionError, RewardExecutor, async_rm, batched_async_rm
     from relax.utils.reload_utils import ReloadableMixin
@@ -117,8 +108,18 @@ async def _ready_workers(args: SimpleNamespace) -> None:
         pytest.fail(f"Reward worker startup did not complete within {RAY_WORKER_STARTUP_TIMEOUT}s.")
 
 
+@pytest.fixture(scope="module")
+def reward_ray_cluster():
+    started = not ray.is_initialized()
+    if started:
+        ray.init(num_cpus=8, address="local")
+    yield
+    if started:
+        ray.shutdown()
+
+
 @pytest.fixture(autouse=True)
-def _reset_executor() -> Iterator[None]:
+def _reset_executor(reward_ray_cluster: None) -> Iterator[None]:
     _kill_workers(RewardExecutor._instance)
     RewardExecutor._instance = None
     yield
@@ -264,6 +265,46 @@ class TestRewardExecutorConfiguration:
 
 
 class TestCustomRewardLoading:
+    @pytest.mark.asyncio
+    async def test_explicit_reload_refreshes_background_eval_executor_and_workers(self):
+        from relax.engine.rewards.async_eval import DeferredReward, EvalJudgeWorker
+        from relax.engine.rollout.workload import RolloutWorkload
+
+        args = _make_args(reward_num_workers=1, eval_reward_key=None)
+        judge = EvalJudgeWorker.remote(args)
+        owner = object.__new__(RolloutWorkload)
+        owner.args, owner._eval_judge = args, judge
+
+        async def evaluate():
+            sample = _make_sample(index=0)
+            result = SimpleNamespace(data={"eval": {"samples": [sample]}})
+            result = await _wait(
+                judge.score.remote(args, (result, [DeferredReward(sample, {"evaluation": True})])),
+                timeout=RAY_WORKER_STARTUP_TIMEOUT,
+            )
+            return result.data["eval"]["samples"][0].reward
+
+        try:
+            await _wait(judge.__ray_ready__.remote(), timeout=RAY_WORKER_STARTUP_TIMEOUT)
+            # Reuse one owner and one eval worker across both signatures;
+            # the existing reload tests already cover the ordinary pool.
+            for path in (SYNC_RELOAD_COUNT_REWARD, ASYNC_RELOAD_COUNT_REWARD):
+                args.custom_rm_path = path
+                before_eval = await evaluate()
+                reloaded = await _wait(asyncio.to_thread(owner.reload_module, "custom_rm"))
+                after_eval = await evaluate()
+
+                assert reloaded["success"] is True
+                assert before_eval["pid"] != os.getpid()
+                assert after_eval["pid"] == before_eval["pid"]
+                assert after_eval["reload_count"] == before_eval["reload_count"] + 1, path
+
+        finally:
+            try:
+                await _wait(judge.close.remote())
+            finally:
+                ray.kill(judge)
+
     @pytest.mark.asyncio
     async def test_sync_custom_reward_is_loaded_once_per_process(self, loaded_reward_paths):
         args = _make_args(
