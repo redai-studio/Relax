@@ -423,6 +423,7 @@ def test_distributed_tp_admission_preserves_original_fallbacks(tmp_path):
     for change in (
         dict(fully_async=False),
         dict(hybrid=True),
+        dict(use_megatron_fsdp=True),
         dict(sglang_dtype="float16"),
         dict(offload_rollout=True),
         dict(sglang_pp_size=2),

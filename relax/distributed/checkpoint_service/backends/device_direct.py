@@ -728,12 +728,8 @@ class DeviceDirectBackend(CommBackend):
     def init_process_group_for_rollout(
         self, topology_data: Optional[Dict] = None, *, require_retirement: bool = False
     ) -> None:
-        """Initialize PyTorch distributed process group for rollout
-        communication."""
-
-        if self.role_info is None:
-            raise RuntimeError("Role info not set. Cannot initialize process group.")
-
+        """Agree on healthy recipients before any PP source rebuilds its
+        group."""
         delta = getattr(self, "delta_exporter", None)
         if delta is not None and topology_data is not None:
             rollout = topology_data.get("nodes", {}).get("rollout", {})
@@ -749,109 +745,41 @@ class DeviceDirectBackend(CommBackend):
                 delta.disconnect(group=get_gloo_group())
                 self.delta_exporter = None
                 logger.info("Actual SG topology retains original DCS FULL transport: %s", unsupported)
-        self._is_pp_src_rank = (
-            self._megatron.mpu.get_data_parallel_rank(with_context_parallel=True) == 0
-            and self._megatron.mpu.get_tensor_model_parallel_rank() == 0
-        )
-        if self._is_pp_src_rank:
-            pp_rank = self._megatron.mpu.get_pipeline_model_parallel_rank()
-            master_address = ray._private.services.get_node_ip_address()
-            self._group_name = f"slime-pp_{pp_rank}"
-
+        group = get_gloo_group()
+        # This Gloo group spans the training world in global-rank order, so
+        # its rank IDs are also valid global ``src`` IDs for broadcasts below.
+        training_rank = dist.get_rank(group)
+        state = {"rank": training_rank, "source": False, "pp_rank": None, "reuse": False, "error": None}
+        try:
+            if self.role_info is None:
+                raise RuntimeError("Role info not set. Cannot initialize process group.")
             if topology_data is None:
                 raise RuntimeError("topology_data is required for init_process_group_for_rollout")
-
-            self.rollout_topology = topology_data.get("nodes", {}).get("rollout", {})
-
-            # Fast path: when the rollout topology is unchanged and the engines are
-            # still healthy, reuse the existing proxy actors and NCCL weight-update
-            # group. We skip create/destroy/sleep/reinit entirely, and crucially do
-            # NOT send /destroy_weights_update_group or /init_weights_update_group to
-            # the rollout side either, so both ends keep the same persistent group.
-            new_sig = self._rollout_topology_signature_of(self.rollout_topology)
-            if (
-                not require_retirement
-                and (
-                    self._model_update_groups is not None
-                    or (self.delta_exporter is not None and not self.delta_exporter.config.auto_select)
-                )
-                and new_sig == self._rollout_topology_signature
-                and self.rollout_engines
-                and not self._healthcheck_rollout_engines()
-            ):
-                logger.info("Reusing rollout weight-update group (topology unchanged).")
-                return
-
-            # Rebuild path (first update, topology change, or an unhealthy engine):
-            # drop any stale engines/group before recreating, and invalidate the
-            # signature until the new group is successfully established.
-            if require_retirement:
-                # The just-flushed endpoints are paused. A generation health probe would block.
-                if self._model_update_groups is None:
-                    raise RuntimeError("Cannot retire the previous native weight-update group")
-                if self._rollout_topology_signature != new_sig or set(self.rollout_engines) != {r[0] for r in new_sig}:
-                    raise RuntimeError("Rollout endpoints changed during scheduler group replacement")
-            else:
-                if self.rollout_engines:
-                    self._cleanup_rollout_engines()
-            self._rollout_topology_signature = None
-            if not require_retirement:
-                self._create_rollout_engines(self.rollout_topology)
-                self._update_rollout_engines()
-
-            if self.delta_exporter is not None and not self.delta_exporter.config.auto_select:
-                # Keep the existing DCS topology/health owners. The engine's
-                # per-GPU proxy owns the NCCL receive group for delta payloads.
-                self._rollout_topology_signature = self._rollout_topology_signature_of(self.rollout_topology)
-                return
-
-            if self._model_update_groups is not None:
-                try:
-                    logger.info("Destroying old process group...")
-                    destroy_payload = {"group_name": self._group_name}
-                    if require_retirement:
-                        destroy_payload["lookup_rebuild"] = True
-                    futures = self._batch_request("/destroy_weights_update_group", destroy_payload)
-                    dist.destroy_process_group(self._model_update_groups)
-                    ray.get(futures)
-                    self._model_update_groups = None
-                    # Wait for NCCL socket ports to be released by the OS
-                    time.sleep(2.0)
-                except Exception as e:
-                    if require_retirement:
-                        raise
-                    logger.warning(f"Error destroying old process group: {e}")
-                    self._model_update_groups = None
-
-            default_gpus = self.args.rollout_num_gpus_per_engine
-            cumulative_offset = 1
-            rank_offsets: dict[int, int] = {}
-            for rank, role_info in sorted(self.rollout_topology.items(), key=lambda kv: int(kv[0])):
-                metadata = role_info.get("metadata") if isinstance(role_info, dict) else {}
-                gpus_for_node = (metadata or {}).get("num_gpus_per_engine", default_gpus)
-                rank_offsets[int(rank)] = cumulative_offset
-                cumulative_offset += gpus_for_node
-            world_size = cumulative_offset
-
-            max_retries = 3
-            last_error = None
-            for attempt in range(1, max_retries + 1):
-                master_port = self._find_free_port_in_range(self._MASTER_PORT_MIN, self._MASTER_PORT_MAX)
-
-                init_payloads = {}
-                for rank, role_info in self.rollout_topology.items():
-                    init_payloads[int(rank)] = {
-                        "master_address": master_address,
-                        "master_port": master_port,
-                        "rank_offset": rank_offsets[int(rank)],
-                        "world_size": world_size,
-                        "group_name": self._group_name,
-                        "backend": self.backend_type,
-                    }
-
-                logger.info(
-                    f"Sending init_weights_update_group to {len(self.rollout_topology)} rollout nodes "
-                    f"(attempt {attempt}/{max_retries}, port={master_port})..."
+            self._is_pp_src_rank = (
+                self._megatron.mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+                and self._megatron.mpu.get_tensor_model_parallel_rank() == 0
+            )
+            state["source"] = self._is_pp_src_rank
+            if self._is_pp_src_rank:
+                state["pp_rank"] = self._megatron.mpu.get_pipeline_model_parallel_rank()
+                self._group_name = f"slime-pp_{state['pp_rank']}"
+                self.rollout_topology = dict(topology_data.get("nodes", {}).get("rollout", {}))
+                if require_retirement:
+                    # These endpoints were just flushed and are paused; a
+                    # generation health probe would block group replacement.
+                    if self._model_update_groups is None:
+                        raise RuntimeError("Cannot retire the previous native weight-update group")
+                    new_sig = self._rollout_topology_signature_of(self.rollout_topology)
+                    if self._rollout_topology_signature != new_sig or set(self.rollout_engines) != {
+                        r[0] for r in new_sig
+                    }:
+                        raise RuntimeError("Rollout endpoints changed during scheduler group replacement")
+                delta = getattr(self, "delta_exporter", None)
+                state["reuse"] = bool(
+                    not require_retirement
+                    and (self._model_update_groups is not None or (delta is not None and not delta.config.auto_select))
+                    and self._rollout_topology_signature_of(self.rollout_topology) == self._rollout_topology_signature
+                    and self.rollout_engines
                 )
         except Exception as error:
             state["error"] = f"{type(error).__name__}: {error}"
@@ -871,12 +799,14 @@ class DeviceDirectBackend(CommBackend):
         decision = [None]
         if training_rank == health_source:
             try:
-                if not state["reuse"]:
-                    self._cleanup_rollout_engines()
-                    self._create_rollout_engines(self.rollout_topology)
-                initial_failed = self._healthcheck_rollout_engines()
-                if initial_failed:
-                    self._update_rollout_engines()
+                initial_failed = set()
+                if not require_retirement:
+                    if not state["reuse"]:
+                        self._cleanup_rollout_engines()
+                        self._create_rollout_engines(self.rollout_topology)
+                    initial_failed = self._healthcheck_rollout_engines()
+                    if initial_failed:
+                        self._update_rollout_engines()
                 if not self.rollout_engines:
                     raise RuntimeError("No healthy rollout engines available")
                 decision[0] = {
@@ -901,23 +831,31 @@ class DeviceDirectBackend(CommBackend):
             if training_rank == source["rank"]:
                 try:
                     self.rollout_topology = dict(decision[0]["topology"])
-                    self._cleanup_rollout_engines()
+                    if not require_retirement:
+                        self._cleanup_rollout_engines()
+                        self._create_rollout_engines(self.rollout_topology)
                     self._rollout_topology_signature = None
-                    self._create_rollout_engines(self.rollout_topology)
-                    self._rebuild_rollout_process_group()
+                    delta = getattr(self, "delta_exporter", None)
+                    if delta is not None and not delta.config.auto_select:
+                        # The registered per-GPU Delta proxy owns its receive group.
+                        self._rollout_topology_signature = self._rollout_topology_signature_of(self.rollout_topology)
+                    else:
+                        self._rebuild_rollout_process_group(require_retirement=require_retirement)
                 except Exception as error:
                     outcome[0] = f"{type(error).__name__}: {error}"
             dist.broadcast_object_list(outcome, src=source["rank"], group=group)
             if outcome[0] is not None:
                 raise RuntimeError(f"Rollout weight group PP{source['pp_rank']} rebuild failed: {outcome[0]}")
 
-    def _rebuild_rollout_process_group(self) -> None:
+    def _rebuild_rollout_process_group(self, *, require_retirement: bool = False) -> None:
         """Rebuild one PP source's transport after shared health agreement."""
         master_address = ray._private.services.get_node_ip_address()
         if self._model_update_groups is not None:
             try:
                 logger.info("Destroying old process group...")
                 destroy_payload = {"group_name": self._group_name}
+                if require_retirement:
+                    destroy_payload["lookup_rebuild"] = True
                 futures = self._batch_request("/destroy_weights_update_group", destroy_payload)
                 dist.destroy_process_group(self._model_update_groups)
                 ray.get(futures)
@@ -925,6 +863,8 @@ class DeviceDirectBackend(CommBackend):
                 # Wait for NCCL socket ports to be released by the OS
                 time.sleep(2.0)
             except Exception as e:
+                if require_retirement:
+                    raise
                 logger.warning(f"Error destroying old process group: {e}")
                 self._model_update_groups = None
 
@@ -1386,9 +1326,15 @@ class DeviceDirectBackend(CommBackend):
             ray.get(self._batch_request("/pause_generation"))
             logger.info("Flushing cache on all rollout nodes...")
             opts = {"lookup_attempt": lookup["attempt"]} if lookup and lookup["targets"] else {}
-            results = ray.get(
-                [_rollout_rpc(engine, "flush_cache", **opts) for engine in self.rollout_engines.values()]
-            )
+            futures = []
+            topology = getattr(self, "rollout_topology", {})
+            for rank, engine in self.rollout_engines.items():
+                info = topology.get(rank, topology.get(str(rank), {}))
+                kwargs = dict(opts)
+                if (info.get("metadata") or {}).get("weight_versioned_hicache"):
+                    kwargs["weight_version"] = str(self.weight_version)
+                futures.append(_rollout_rpc(engine, "flush_cache", **kwargs))
+            results = ray.get(futures)
             if opts:
                 return self._lookup_members(dict(zip(self.rollout_engines, results, strict=True)), lookup["targets"])
             return None
@@ -1405,8 +1351,16 @@ class DeviceDirectBackend(CommBackend):
                 if managed:
                     phase = "initial LoRA base pause"
                 members = run_on_training_rank_zero(pause_and_flush, phase=phase)
-            elif dist.get_rank() == 0:
-                pause_and_flush()
+            else:
+                error = [None]
+                if dist.get_rank(group=get_gloo_group()) == 0:
+                    try:
+                        pause_and_flush()
+                    except Exception as exc:
+                        error[0] = f"{type(exc).__name__}: {exc}"
+                dist.broadcast_object_list(error, src=0, group=get_gloo_group())
+                if error[0] is not None:
+                    raise RuntimeError(f"Rollout cache preparation failed: {error[0]}")
             dist.barrier(group=get_gloo_group())
             if lookup is not None:
                 group = get_gloo_group()
@@ -1863,7 +1817,11 @@ class DeviceDirectBackend(CommBackend):
 
         send_from_source(flush_previous_weights)
 
-        export_hf = not actor_fwd_only and not self._lora_skip_rollout_base
+        export_hf = (
+            not actor_fwd_only
+            and not self._lora_skip_rollout_base
+            and name not in getattr(self, "_skip_rollout_lookups", ())
+        )
         if export_hf and getattr(self.args, "use_megatron_fsdp", False):
             # Bridge streams TP-local rows. Undo only DP sharding, once for both consumers.
             local_rows = self._megatron.fsdp_gather_local_param(local_rows, name)
@@ -1884,11 +1842,7 @@ class DeviceDirectBackend(CommBackend):
             converted_named_tensors.append((name, shard.to(self.device)))
             flush_rollout_bucket()
 
-        if (
-            not actor_fwd_only
-            and not self._lora_skip_rollout_base
-            and name not in getattr(self, "_skip_rollout_lookups", ())
-        ):
+        if export_hf:
             # PLE mappings expect TP-local rows and perform an all-reduce per
             # HF shard. Neither gather the full table nor filter non-src ranks.
             with closing(self._bridge_converter.iter_ple_shards(name, local_rows)) as shards:
@@ -2446,22 +2400,26 @@ class RolloutEngine:
             raise
         return response.json()
 
-    def flush_cache(self, *, lookup_attempt: str | None = None):
-        """Poll the remote server until its cache is flushed or timeout.
+    def flush_cache(self, weight_version: str | None = None, *, lookup_attempt: str | None = None):
+        """Flush remote caches and prepare the requested weight namespace."""
+        kwargs = dict(getattr(self, "_admin_request_kwargs", {}))
+        namespace = getattr(self, "_hicache_weight_namespace", None)
+        if namespace is not None:
+            kwargs["timeout"] = 5.0
+        members = _flush_dcs_cache(self.base_url, lookup_attempt=lookup_attempt, request_kwargs=kwargs)
+        if namespace is not None:
+            namespace.prepare(weight_version)
+        return members
 
-        Retries for a short period and raises on timeout.
-        """
-        return _flush_dcs_cache(self.base_url, lookup_attempt=lookup_attempt)
 
-
-def _flush_dcs_cache(base_url: str, *, lookup_attempt: str | None = None):
+def _flush_dcs_cache(base_url: str, *, lookup_attempt: str | None = None, request_kwargs: dict | None = None):
     # flush_cache may return non-200 while there are pending requests
     url = f"{base_url}/flush_cache"
     if lookup_attempt:
         url += f"?lookup_attempt={lookup_attempt}"
     for _ in range(60):
         try:
-            response = requests.get(url)
+            response = requests.get(url, **(request_kwargs or {}))
             if response.status_code == 200:
                 if lookup_attempt and "application/json" in response.headers.get("Content-Type", ""):
                     try:

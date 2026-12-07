@@ -92,16 +92,15 @@ def get_hf_quantization_config(config: Any) -> dict | None:
 
     quant_config = field(config, "quantization_config")
     if quant_config is None:
-        text_config = config.get("text_config") or {}
-        quant_config = text_config.get("quantization_config")
-    if quant_config is None:
-        quant_config = config.get("compression_config") or (config.get("text_config") or {}).get("compression_config")
+        quant_config = field(field(config, "text_config"), "quantization_config")
     return quant_config
 
 
 def _get_checkpoint_quantization_config(config: dict) -> dict | None:
     quant_config = get_hf_quantization_config(config)
-    return config.get("compression_config") if quant_config is None else quant_config
+    if quant_config is None:
+        quant_config = config.get("compression_config") or (config.get("text_config") or {}).get("compression_config")
+    return quant_config
 
 
 def _normalize_quantization_format(config: dict | None) -> dict | None:

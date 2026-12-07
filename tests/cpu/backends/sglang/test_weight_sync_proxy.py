@@ -203,6 +203,7 @@ def test_receiver_prewarm_precedes_server_and_rolls_back_only_new_children(
     args = SimpleNamespace(
         fully_async=True,
         bf16=True,
+        train_backend="megatron",
         memory_weight_sync_config=str(sync),
         hf_checkpoint=str(tmp_path),
         rollout_external=False,
@@ -1257,6 +1258,47 @@ def test_cuda_frame_custom_rebuilder_delegates_before_sharing_storage(monkeypatc
     monkeypatch.setattr(wire, "_serialize", native)
     assert wire._serialize_cuda_frame({"frame": 1}, slab, ack, "physical-uuid") is original
     assert calls == [({"frame": 1}, True, True)]
+
+
+@pytest.mark.parametrize("namespace_failure", [False, True])
+def test_borrowed_dcs_flush_prepares_namespace_after_authenticated_flush(
+    monkeypatch, sglang_engine_module, namespace_failure
+):
+    engine = sglang_engine_module.SGLangEngine(SimpleNamespace(rollout_num_gpus_per_engine=2), rank=3)
+    engine.node_rank, engine.server_host, engine.server_port = 0, "host", 1234
+    engine.checkpoint_engine_client = Mock(is_registered=True)
+    engine._dcs_control_registered = True
+    engine.process = Mock()
+    engine._admin_request_kwargs = {"headers": {"Authorization": "Bearer unit-test-admin"}}
+    namespace = engine._hicache_weight_namespace = Mock()
+    response = SimpleNamespace(
+        status_code=200,
+        headers={"Content-Type": "application/json"},
+        json=lambda: {"lookup_members": ["resident"]},
+    )
+    get = Mock(return_value=response)
+    monkeypatch.setattr(device_direct.requests, "get", get)
+
+    def prepare(version):
+        get.assert_called_once_with(
+            "http://host:1234/flush_cache?lookup_attempt=attempt",
+            headers={"Authorization": "Bearer unit-test-admin"},
+            timeout=5.0,
+        )
+        assert version == "2"
+        if namespace_failure:
+            raise RuntimeError("namespace unconfirmed")
+
+    namespace.prepare.side_effect = prepare
+    identity = (3, "host", 1234, 2, "replacement-actor")
+    if namespace_failure:
+        with pytest.raises(RuntimeError, match="namespace unconfirmed"):
+            engine._dcs_control(identity, "flush_cache", weight_version="2", lookup_attempt="attempt")
+    else:
+        assert engine._dcs_control(identity, "flush_cache", weight_version="2", lookup_attempt="attempt") == [
+            "resident"
+        ]
+    namespace.prepare.assert_called_once_with("2")
 
 
 def test_borrowed_dcs_control_checks_generation_before_http_and_preserves_failures(monkeypatch, sglang_engine_module):

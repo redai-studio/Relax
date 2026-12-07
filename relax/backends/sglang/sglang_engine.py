@@ -12,8 +12,9 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import quote, urlsplit
 
 import ray
@@ -336,6 +337,35 @@ def _patched_run_scheduler_process(*args, **kwargs):
     return run_scheduler_process(*args, **kwargs)
 
 
+def _run_scheduler_with_model_loading_timeout(
+    *args: Any, scheduler_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
+) -> Any:
+    """Apply the post-load barrier budget inside the scheduler subprocess."""
+    from sglang.srt.model_executor import model_runner
+
+    # SGLang 0.5.21 moved the barrier out of ModelRunner. Update the module
+    # that consumes the constant, rather than creating an unused attribute.
+    if hasattr(model_runner, "UNBALANCED_MODEL_LOADING_TIMEOUT_S"):
+        loading_module = model_runner
+    else:
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        loading_module = load_model_utils
+    previous = loading_module.UNBALANCED_MODEL_LOADING_TIMEOUT_S
+    loading_module.UNBALANCED_MODEL_LOADING_TIMEOUT_S = Envs.RELAX_MODEL_LOADING_TIMEOUT_S
+    logger.info(
+        "Model loading barrier timeout: %s -> %ss",
+        previous,
+        loading_module.UNBALANCED_MODEL_LOADING_TIMEOUT_S,
+    )
+
+    if scheduler_entrypoint is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        scheduler_entrypoint = run_scheduler_process
+    return scheduler_entrypoint(*args, **kwargs)
+
+
 def _launch_server_with_patches(
     server_args: ServerArgs, parent_pid: int, reference_publication: bool = False, probe_dir=None
 ):
@@ -654,6 +684,11 @@ class SGLangEngine(RayActor):
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6
         self.server_port = server_args_dict["port"]
+        self._hicache_weight_namespace = None
+        if self._weight_versioned_hicache and self.node_rank == 0:
+            from relax.backends.sglang.hicache_weight_namespace import HiCacheWeightNamespace
+
+            self._hicache_weight_namespace = HiCacheWeightNamespace(self.get_url(), admin_api_key=admin_key)
 
         # Start the engine first so the server is healthy before we create the
         # DCS client.  Creating the client before the server is ready can cause
@@ -775,6 +810,7 @@ class SGLangEngine(RayActor):
                         "native_delta_reason": getattr(self, "_weight_sync_server_args", {}).get(
                             "native_delta_reason"
                         ),
+                        "weight_versioned_hicache": getattr(self, "_weight_versioned_hicache", False),
                     },
                 )
             )
@@ -805,7 +841,16 @@ class SGLangEngine(RayActor):
         if method == "flush_cache":
             from relax.distributed.checkpoint_service.backends.device_direct import _flush_dcs_cache
 
-            return _flush_dcs_cache(self.get_url(), **kwargs)
+            request_kwargs = dict(getattr(self, "_admin_request_kwargs", {}))
+            namespace = getattr(self, "_hicache_weight_namespace", None)
+            if namespace is not None:
+                request_kwargs["timeout"] = 5.0
+            members = _flush_dcs_cache(
+                self.get_url(), lookup_attempt=kwargs.get("lookup_attempt"), request_kwargs=request_kwargs
+            )
+            if namespace is not None:
+                namespace.prepare(kwargs.get("weight_version"))
+            return members
         if method == "make_request":
             endpoint, payload = args
             if endpoint in (
@@ -2065,16 +2110,6 @@ class SGLangEngine(RayActor):
         response.raise_for_status()
         return response
 
-    def begin_weight_update(self):
-        """Open a weight-update session; newer SGLang rejects weight loads
-        outside one.
-
-        No-op on older SGLang.
-        """
-        if not _sglang_has_weight_update_session():
-            return
-        return self._make_request("begin_weight_update", {})
-
     def bind_delta_engine_owners(self, owners, *, timeout):
         from .multinode_weight_sync import bind_owners
 
@@ -2139,15 +2174,6 @@ class SGLangEngine(RayActor):
     def _delta_layout_supported(self, gpu_count: int) -> bool:
         layout = getattr(self, "_weight_sync_server_args", {})
         return supports_delta_layout(layout, gpu_count)
-
-    def end_weight_update(self):
-        """Close the session opened by ``begin_weight_update``.
-
-        No-op on older SGLang.
-        """
-        if not _sglang_has_weight_update_session():
-            return
-        return self._make_request("end_weight_update", {})
 
     def post_process_weights(
         self,
@@ -2642,6 +2668,8 @@ def _compute_server_args(
         loaders = list(kwargs.get("custom_weight_loader") or [])
         if EXPERT_SLICE_LOADER not in loaders:
             loaders.append(EXPERT_SLICE_LOADER)
+        if getattr(args, "colocate", False) and NATIVE_SYNC_FENCE_LOADER not in loaders:
+            loaders.append(NATIVE_SYNC_FENCE_LOADER)
         if getattr(args, "memory_weight_sync_config", None):
             from relax.backends.sglang.delta_loader import LOADER
             from relax.backends.sglang.delta_pipeline import PIPELINE_LOADER

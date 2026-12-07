@@ -45,6 +45,7 @@ def delta_sync_config(args: Any, quantization_config: Any) -> DeltaSyncConfig | 
         not path
         or not getattr(args, "fully_async", False)
         or getattr(args, "hybrid", False)
+        or getattr(args, "use_megatron_fsdp", False)
         or not getattr(args, "bf16", False)
         or getattr(args, "sglang_dtype", None) not in (None, "auto", "bfloat16", "bf16")
     ):
