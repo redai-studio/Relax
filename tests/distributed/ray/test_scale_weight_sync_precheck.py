@@ -580,6 +580,8 @@ def test_actor_probe_unreapable_child_does_not_block_actor():
 
 @pytest.mark.asyncio
 async def test_precheck_seed_failure_releases_lock(patch_async_helpers):
+    from relax.distributed.ray.rollout_scale_types import ScaleOutRequest, ScaleOutStatus
+
     seed = make_mock_engine(url="http://seed:1", weight_version="v1")
     new = make_mock_engine()
 
@@ -587,13 +589,17 @@ async def test_precheck_seed_failure_releases_lock(patch_async_helpers):
         raise TimeoutError("independent probe actor timed out")
 
     seed.run_scale_weight_sync_precheck.remote.return_value = _raise_seed_failure()
-    group = make_engine_group(engines=[seed])
-    manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[group])})
+    server = make_rollout_server(engine_groups=[make_engine_group(engines=[seed])])
+    manager = create_test_manager(servers={"default": server})
+    request = ScaleOutRequest(request_id="probe", status=ScaleOutStatus.CREATING)
 
-    ok = await manager._sync_weights_from_seed_engine([new], timeout=60, run_precheck=True)
+    result = await manager._finalize_engine_group_registration(
+        request, server, engines=[new], engine_group=make_engine_group(engines=[new])
+    )
 
-    assert ok is False
-    assert manager._is_weight_updating is False
+    assert result.success is False
+    seed.run_scale_weight_sync_precheck.remote.assert_called_once()
+    assert manager._scale_out_weight_updating is False
     manager._weight_sync_lock.release.remote.assert_called_once()
     new.continue_generation.remote.assert_not_called()
 

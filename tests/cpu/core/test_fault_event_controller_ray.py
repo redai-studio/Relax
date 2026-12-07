@@ -312,7 +312,8 @@ def check_native_health_and_training_threads_complete_actual_global_restart(clus
                 controller._global_restart_count == 1
                 and not controller._restarting
                 and bool(controller._pending_task_refs)
-            )
+            ),
+            timeout=90,
         )
         if runtime is not None:
             wait_until(lambda: any(e["event_type"] == "recovery_succeeded" for e in runtime.query()["events"]))

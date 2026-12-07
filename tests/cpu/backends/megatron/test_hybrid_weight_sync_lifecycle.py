@@ -129,7 +129,7 @@ def test_initial_hybrid_dcs_sync_restores_offloaded_state_and_tp_group(hybrid_ac
     def push(*args, **kwargs):
         assert state.awake and state.tp_group is not None
         assert state.updating, "DCS conversion buffers must be outside TMS tracking"
-        assert args == (0,) and kwargs == {"rollout_only": True}
+        assert args == (0,) and kwargs == {"rollout_only": True, "dcs_token": None}
         state.events.append("push")
         if fail_sync:
             raise RuntimeError("sync failed")

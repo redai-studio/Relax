@@ -2,7 +2,6 @@
 
 import multiprocessing
 import time
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -36,13 +35,13 @@ def test_rollout_manager_dispose_stops_owned_router_even_if_engine_shutdown_fail
         _health_monitors=[],
         _shutdown_all_engines=Mock(side_effect=shutdown_engines),
     )
-    manager = SimpleNamespace(pool=pool, data_system_client=None)
+    pool.data_system_client = None
     try:
         if shutdown_fails:
             with pytest.raises(RuntimeError, match="engine shutdown failed"):
-                rollout.RolloutManager.dispose.__func__(manager)
+                rollout.RolloutManager.dispose.__func__(pool)
         else:
-            rollout.RolloutManager.dispose.__func__(manager)
+            rollout.RolloutManager.dispose.__func__(pool)
 
         assert not process.is_alive()
         assert rollout._LAUNCHED_ROUTER_PROCESSES == []
