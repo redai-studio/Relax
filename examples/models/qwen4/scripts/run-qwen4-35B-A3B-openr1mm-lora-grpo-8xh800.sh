@@ -99,7 +99,7 @@ LORA_ARGS=(
     --lora-dropout 0.0
     --lora-scope language
     --lora-target-modules linear_qkv linear_proj in_proj out_proj linear_fc1 linear_fc2
-    --lora-merge-mode
+    "--lora-${LORA_MODE:-merge}-mode"
     --freeze-vision-model
     --freeze-vision-projection
     --freeze-params-name-list 'self_attention\.indexer\.' '(^|\.)per_layer_embedding\.'

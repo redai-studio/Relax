@@ -1,0 +1,50 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Check Qwen4's LoRA geometry without loading checkpoint weights."""
+
+import pytest
+import torch
+
+
+def test_qwen4_lora_uses_gated_attention_gdn_and_moe_dimensions():
+    pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
+    from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
+    from sglang.srt.lora.utils import get_hidden_dim
+    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration, Qwen4ExpModel
+
+    from relax.backends.sglang.qwen4_patch import apply_patch
+
+    apply_patch()
+    config = Qwen4ExpTextConfig(
+        hidden_size=32,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        attn_output_gate=True,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        shared_expert_intermediate_size=8,
+        moe_intermediate_size=16,
+    )
+    # Only the dimension protocol is under test; no model forward or loading
+    # is substituted. Both methods below are the actual installed model methods.
+    language_model = Qwen4ExpModel.__new__(Qwen4ExpModel)
+    torch.nn.Module.__init__(language_model)
+    language_model.config = config
+    model = Qwen4ExpForConditionalGeneration.__new__(Qwen4ExpForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.model = language_model
+
+    expected = {
+        "qkv_proj": (32, 96),  # Q + output gate: 2*4*8; K/V: 2*2*8.
+        "o_proj": (32, 32),
+        "in_proj_qkvz": (32, 96),  # Q/K: 2*2*8; V/Z: 2*4*8.
+        "out_proj": (32, 32),
+        "gate_up_proj": (32, 16),  # Shared expert, not routed-expert width.
+        "down_proj": (8, 32),
+        "gate_up_proj_moe": (32, 32),
+        "down_proj_moe": (16, 32),
+    }
+    assert {name: get_hidden_dim(name, config, model, 0) for name in expected} == expected

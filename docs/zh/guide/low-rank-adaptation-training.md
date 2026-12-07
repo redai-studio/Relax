@@ -188,6 +188,14 @@ bash scripts/training/text/run-qwen3-4B-lora-adapter-8xgpu-async.sh
 
 ## MoE 与 VL 配方
 
+- **Qwen4-35B-A3B、OpenR1MM、colocate**——现有 8 卡配方默认使用 Merge；设置 `LORA_MODE=adapter` 后，每步通过既有的 adapter 同步路径更新语言主干：
+
+  ```bash
+  LORA_MODE=adapter bash examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-lora-grpo-8xh800.sh
+  ```
+
+  Qwen4 的运行时补丁复用 Qwen3.5 的 LoRA 模块和维度接口，支持带输出门控的 QSA 投影、GDN 的 `in_proj_qkvz` / `out_proj` 和 MoE 投影。沿用 `--lora-scope language` 及 GDN 门控适配器的零增量约束；视觉塔、QSA indexer 和 PLE 继续冻结。同步体积取决于目标模块，包含所有 MoE 专家时可能达到数 GB，不能按普通稠密 attention adapter 的大小估算。
+
 - **MoE、Adapter 模式、2 节点**——`scripts/training/text/run-qwen36-35B-A3B-lora-adapter-16xgpu-async.sh`（Qwen3.6-35B-A3B，16 卡 fully-async）。适配 attention、GDN 和两个 MLP 投影，并限定在语言主干：
 
   ```bash

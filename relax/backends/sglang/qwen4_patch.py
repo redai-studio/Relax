@@ -46,7 +46,8 @@ def apply_patch() -> None:
     from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import rope_tail_fake_quant_fp4
     from sglang.srt.configs import qwen4_exp as qwen4_exp_cfg
     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
-    from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer
+    from sglang.srt.models.qwen3_5 import Qwen3_5ForConditionalGeneration
+    from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer, Qwen4ExpForConditionalGeneration
     from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
     from sglang.srt.utils.hf_transformers.common import _CONFIG_REGISTRY
     from transformers import AutoConfig
@@ -73,6 +74,11 @@ def apply_patch() -> None:
     qwen4_exp_cfg.Qwen4MoeConfig = Qwen4MoeConfig
     _CONFIG_REGISTRY["qwen4_moe"] = Qwen4MoeConfig
     AutoConfig.register("qwen4_moe", Qwen4MoeConfig, exist_ok=True)
+
+    # The language model already implements Qwen3.5's gated QKV, GDN and
+    # MoE LoRA geometry. Expose it on the VLM wrapper for the adapter pool.
+    Qwen4ExpForConditionalGeneration.supported_lora_modules = Qwen3_5ForConditionalGeneration.supported_lora_modules
+    Qwen4ExpForConditionalGeneration.get_hidden_dim = Qwen3_5ForConditionalGeneration.get_hidden_dim
 
     # 2. QSA FP4 K/V fake-quantization for published qwen4_moe checkpoints
     orig_layer_init = Qwen4ExpAttentionDecoderLayer.__init__
