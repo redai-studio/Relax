@@ -23,6 +23,7 @@ except ImportError:  # bridge <= 0.5.x
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.distributed.weight_sync import traffic
+from relax.distributed.weight_sync.source_io import run_collective_steps
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
 from relax.utils.distributed_utils import get_gloo_group
@@ -501,7 +502,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         yield from _chunk_with_mla_pairing(
             self._iter_hf_params(megatron_local_weights, agreement=agreement),
             chunk_size=self.args.update_weight_buffer_size,
-            extra_fused_groups=getattr(self, "_hf_weight_fusion_groups", ()),
+            extra_fused_groups=self._hf_weight_fusion_groups,
         )
 
     def _convert_checked(self, info, gathered, agreement, *, owns=True):
@@ -550,6 +551,8 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         # (on the owning rank), so the rest of the pipeline sees a single merged model.
         merge_fn = self._merge_base_with_adapter if self.lora_merge_mode else None
 
+        fsdp = getattr(self.args, "use_megatron_fsdp", False)
+
         def load_bucket(infos: Sequence[ParamInfo]) -> list[torch.nn.Parameter]:
             error = None
             try:
@@ -583,9 +586,11 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             params = load_bucket(bucket_infos)
             all_converted = []
             for info, param in zip(bucket_infos, params, strict=True):
+                if fsdp and agreement is not None:
+                    param = fsdp_gather_local_param(param, info.name, agreement=agreement)
                 gathered = all_gather_param(self.args, info.name, param, agreement=agreement)
                 all_converted.append(self._convert_checked(info, gathered, agreement, owns=rank == info.src_rank))
-                del gathered
+                del gathered, param
             del params
             t_convert_total += time.monotonic() - t_c0
 
@@ -609,10 +614,11 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 trim_event = None
             t_b0 = time.monotonic()
             params = load_bucket(bucket_infos)
-            if getattr(self.args, "use_megatron_fsdp", False):
-                # PP receivers hold full TP-local buffers. Gather the owning stage's DP shards first.
+            if fsdp:
+                # PP receivers already hold TP-local buffers. They join the same
+                # source checks as the DP owners before the PP broadcast.
                 params = [
-                    fsdp_gather_local_param(param, info.name) if rank == info.src_rank else param
+                    fsdp_gather_local_param(param, info.name, agreement=agreement)
                     for info, param in zip(bucket_infos, params, strict=True)
                 ]
             _pp_broadcast(bucket_infos, params)
@@ -1164,21 +1170,7 @@ def _broadcast_converted_phase(
     3. Fresh data buffers are broadcast from their owners on every call.
     """
     steps = _converted_phase_steps(bucket_infos, all_converted, device, rank, group, plan_cache)
-    while True:
-        request, result, error, done = None, None, None, False
-        try:
-            request = next(steps)
-        except StopIteration as stop:
-            done, result = True, stop.value
-        except Exception as caught:
-            if agreement is None:
-                raise
-            error = f"{type(caught).__name__}: {caught}"
-        if agreement is not None:
-            agreement(error)
-        if done:
-            return result
-        request()
+    return run_collective_steps(steps, agreement)
 
 
 def _converted_phase_steps(bucket_infos, all_converted, device, rank, group, plan_cache):
