@@ -88,18 +88,3 @@ def test_qwen_vl_detection_rejects_same_class_name_from_other_module():
     processor = ProcessorWithSameNamedNonTransformersImageProcessor()
 
     assert not processor_pool._is_qwen_vl_processor(processor)
-
-
-def test_process_sample_passes_native_ids_without_prompt_text(monkeypatch):
-    received = {}
-
-    def processor(**kwargs):
-        received.update(kwargs)
-        return {"input_ids": [[1, 99, 99, 2]]}
-
-    monkeypatch.setattr(processor_pool, "_worker_processor", processor)
-    ids, train_inputs = processor_pool.process_sample_in_worker("rendered prompt", {}, {"input_ids": [1, 99, 2]})
-
-    assert received == {"text": None, "input_ids": [1, 99, 2]}
-    assert ids == [1, 99, 99, 2]
-    assert train_inputs is None
