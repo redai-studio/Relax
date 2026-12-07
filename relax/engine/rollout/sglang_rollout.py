@@ -69,6 +69,12 @@ from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
+from relax.utils.sampling_mask import RolloutSamplingMask
+from relax.utils.sampling_replay import (
+    configure_sampling_replay_request,
+    parse_sampling_replay_response,
+    sampling_replay_prefix,
+)
 from relax.utils.score_centering import (
     append_score_centering_candidates,
     configure_score_centering_request,
@@ -419,6 +425,10 @@ async def _generate(
 
     preencoded_prompt_ids = get_preencoded_text_prompt_ids(sample)
     state = GenerateState(args)
+    sr_enabled = getattr(args, "use_rollout_sampling_replay", False) and not evaluation
+    if sr_enabled and getattr(state, "partial_genrm", None) is not None:
+        raise ValueError("sampling replay does not support Partial GenRM token rewriting")
+    prefix = sampling_replay_prefix(sample) if sr_enabled else None
     opd_enabled = opd.is_opd_enabled(args, evaluation=evaluation)
     url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
 
@@ -435,10 +445,10 @@ async def _generate(
     _has_media = sample.multimodal_inputs is not None and any(
         sample.multimodal_inputs.get(k) for k in ("images", "videos", "audio")
     )
-    image_sc = _has_media and not evaluation and score_centering_enabled(args)
-    if image_sc and (not getattr(args, "multimodal_keys", None) or state.processor is None):
-        raise ValueError("Image Score Centering requires image keys and a training processor")
-    verify_image_prefix = (opd_enabled and _has_media) or image_sc
+    image_policy = _has_media and not evaluation and (sr_enabled or score_centering_enabled(args))
+    if image_policy and (not getattr(args, "multimodal_keys", None) or state.processor is None):
+        raise ValueError("Image policy capture requires image keys and a training processor")
+    verify_image_prefix = (opd_enabled and _has_media) or image_policy
     if verify_image_prefix:
         image_inputs(sample.multimodal_inputs)
     from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
@@ -457,7 +467,7 @@ async def _generate(
         )
     else:
         processor_prompt_ids = tokenizer_prompt_ids
-    if image_sc:
+    if image_policy or sr_enabled:
         validate_image_features(sample.multimodal_inputs, sample.multimodal_train_inputs)
 
     # Generated tokens count even when detokenization produces no text.
@@ -468,6 +478,11 @@ async def _generate(
         f"max_new_tokens: {sampling_params['max_new_tokens']} should not be less than 0"
     )
     if sampling_params["max_new_tokens"] == 0:
+        if sr_enabled:
+            sample.tokens = sample.tokens or processor_prompt_ids
+            sample.rollout_tokens = sample.rollout_tokens or tokenizer_prompt_ids
+            sample.rollout_log_probs = sample.rollout_log_probs or []
+            sample.rollout_sampling_mask = prefix
         sample.status = Sample.Status.TRUNCATED
         return sample
 
@@ -485,6 +500,8 @@ async def _generate(
     if opd_enabled:
         state.opd_manager.before_rollout(payload)
     sc_sampling_mode = configure_score_centering_request(args, payload) if not evaluation else None
+    if sr_enabled:
+        configure_sampling_replay_request(args, payload)
     # LoRA adapter mode: route generation through the trained adapter registered on the engine
     # (see UpdateWeightFromTensor._push_lora_adapter). Without lora_path the engine serves the
     # base model only and rollouts would not reflect the trained policy.
@@ -568,7 +585,12 @@ async def _generate(
 
     captured_replay_tokens = None
     _t_post_generate_start = monotonic()
-    if "output_token_logprobs" in output["meta_info"]:
+    if sr_enabled:
+        sampled_tokens, new_response_log_probs, support = parse_sampling_replay_response(
+            output, top_k=args.rollout_top_k
+        )
+        new_response_tokens = sampled_tokens.copy()
+    elif "output_token_logprobs" in output["meta_info"]:
         new_response_tokens = [item[1] for item in output["meta_info"]["output_token_logprobs"]]
         new_response_log_probs = [item[0] for item in output["meta_info"]["output_token_logprobs"]]
     else:
@@ -641,6 +663,10 @@ async def _generate(
     # Update sample with tokens directly - avoiding re-tokenization
     if sc_result is not None and new_response_tokens != sc_tokens_before_sanitization:
         raise ValueError("Score Centering requires unchanged generated token IDs to preserve behavior probabilities")
+    if sr_enabled:
+        if new_response_tokens != sampled_tokens:
+            raise ValueError("sampling replay requires unchanged generated token IDs")
+        sample.rollout_sampling_mask = RolloutSamplingMask.concatenate([prefix, support]) if len(prefix) else support
     sample.tokens = sample.tokens + new_response_tokens
     sample.rollout_tokens = sample.rollout_tokens + new_response_tokens
     sample.response_length += len(new_response_tokens)
@@ -706,6 +732,8 @@ async def _dispatch_generate(
     unfinished response without failing the group call.
     """
     custom_func_path = getattr(sample, "generate_function_path", None) or args.custom_generate_function_path
+    if custom_func_path and not evaluation and getattr(args, "use_rollout_sampling_replay", False):
+        raise ValueError("sampling replay requires standard SGLang generation")
     custom_generate_func = load_function(custom_func_path) if custom_func_path is not None else None
     manages_permit = bool(getattr(custom_generate_func, "manages_inference_permit", False))
 

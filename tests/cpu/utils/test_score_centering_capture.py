@@ -610,3 +610,40 @@ def test_sc_tensordict_preserves_candidate_bytes_and_dtype(layout):
         row = batch[field].unbind()[0]
         assert row.dtype == dtype
         assert row.numpy().tobytes() == getattr(sample, field).tobytes()
+
+
+def test_sampling_replay_packs_empty_and_generated_rows_without_losing_boundaries():
+    import torch
+
+    from relax.utils.sampling_mask import RolloutSamplingMask
+    from relax.utils.utils import convert_samples_to_train_data
+
+    args = _args(
+        advantage_estimator="grpo",
+        use_rollout_sampling_replay=True,
+        reward_key=None,
+        rewards_normalization=False,
+        agentic_custom_advantage_path=None,
+        custom_reward_post_process_path=None,
+        multimodal_keys=None,
+    )
+    samples = [
+        Sample(
+            index=i,
+            prompt="p",
+            tokens=[1, *tokens],
+            response_length=len(tokens),
+            reward=0.0,
+            rollout_sampling_mask=RolloutSamplingMask.from_rows(rows),
+            rollout_log_probs=q,
+        )
+        for i, (tokens, rows, q) in enumerate([([], [], []), ([2, 3], [[2], [1, 3]], [0.0, math.log(0.5)])])
+    ]
+    batch = convert_samples_to_train_data(args, samples)
+    for field, dtype, expected in (
+        ("rollout_sampling_mask_ids", torch.int32, [[], [2, 1, 3]]),
+        ("rollout_sampling_mask_offsets", torch.int64, [[0], [0, 1, 3]]),
+    ):
+        assert batch[field].dtype == dtype
+        assert [row.tolist() for row in batch[field].unbind()] == expected
+    assert [len(q) for q in batch["rollout_log_probs"].unbind()] == [0, 2]

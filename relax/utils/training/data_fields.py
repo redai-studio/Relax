@@ -8,6 +8,7 @@ from relax.utils.agentic_obs import agentic_obs_enabled
 from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS
 from relax.utils.data.image_refs import sft_multimodal_data_fields
 from relax.utils.env import Envs
+from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
 from relax.utils.score_centering import SCORE_CENTERING_TRAIN_FIELDS
 from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, metadata_metrics_enabled
 
@@ -46,8 +47,8 @@ def base_rollout_fields(args: Namespace) -> list[str]:
 def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
     """Decide which fields to pull from TransferQueue for training.
 
-    ``consumer`` is only meaningful for PPO (``critic``, ``advantages``,
-    ``actor``); other algorithms ignore it and receive the base rollout fields.
+    PPO uses ``consumer`` to select critic, advantages, or actor inputs.
+    Sampling support is requested only by the actor, for every algorithm.
     """
     if is_preference_mode(args):
         return list(PREFERENCE_DATA_FIELDS)
@@ -90,6 +91,8 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
         return replay_fields(fields, kinds=rollout_kinds(args))
 
     fields = base_rollout_fields(args)
+    if consumer == "actor" and getattr(args, "use_rollout_sampling_replay", False):
+        fields.extend(SAMPLING_MASK_FIELDS)
     if args.advantage_estimator == "score_centering":
         fields.extend(SCORE_CENTERING_TRAIN_FIELDS)
     if args.use_rollout_indexer_replay:
@@ -121,6 +124,8 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
 def build_async_train_data_fields(args: Namespace) -> list[str]:
     """Fields consumed by the pure fully-async Megatron training RPC."""
     data_fields = base_rollout_fields(args) + ["advantages", "returns"]
+    if getattr(args, "use_rollout_sampling_replay", False):
+        data_fields.extend(SAMPLING_MASK_FIELDS)
     # In true on-policy mode, actor_fwd is absent and old_log_probs is
     # recomputed inline from the train forward (see policy_loss_function).
     if args.advantage_estimator == "score_centering":

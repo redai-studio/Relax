@@ -149,6 +149,7 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     # Native generative RL emits a lightweight diffusion TQ row (numeric-only)
     # via a declared hook, so the default token converter below is bypassed
     # (design doc 8.3). When unset the standard token path runs unchanged.
+    replay_enabled = getattr(args, "use_rollout_sampling_replay", False)
     custom_convert_path = args.custom_convert_samples_to_train_data_path
     if custom_convert_path is not None:
         custom_convert_func = load_function(custom_convert_path)
@@ -229,6 +230,22 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         "truncated": [1 if sample.status == Sample.Status.TRUNCATED else 0 for sample in samples],
         "sample_indices": sample_indices,
     }
+
+    if replay_enabled:
+        for sample in samples:
+            mask = sample.rollout_sampling_mask
+            if mask is None:
+                raise ValueError(f"Sample {sample.index}: missing rollout_sampling_mask with sampling replay enabled")
+            if len(mask) != sample.response_length:
+                raise ValueError(f"Sample {sample.index}: sampling mask length must match response_length")
+            behavior = np.asarray(sample.rollout_log_probs, dtype=np.float64)
+            if behavior.shape != (len(mask),) or not np.isfinite(behavior).all() or (behavior > 1e-6).any():
+                raise ValueError(f"Sample {sample.index}: expected one finite behavior logprob per response token")
+            singleton = np.diff(mask.offsets.numpy()) == 1
+            if not np.allclose(np.exp(behavior[singleton]), 1.0, rtol=1e-5, atol=1e-5):
+                raise ValueError(f"Sample {sample.index}: singleton support must have unit behavior probability")
+        train_data["rollout_sampling_mask_ids"] = [sample.rollout_sampling_mask.ids for sample in samples]
+        train_data["rollout_sampling_mask_offsets"] = [sample.rollout_sampling_mask.offsets for sample in samples]
 
     # loss mask
     # TODO: compress the loss mask
@@ -406,8 +423,8 @@ def dict_to_tensordict(
         return TensorDict({}, batch_size=0 if batch_size is None else batch_size, device=device)
 
     def _nesting_depth(x):
-        if isinstance(x, list) and x:
-            return 1 + _nesting_depth(x[0])
+        if isinstance(x, list):
+            return 1 + (_nesting_depth(x[0]) if x else 0)
         return 0
 
     def _scalar_dtype(sample) -> Optional[torch.dtype]:
@@ -425,8 +442,13 @@ def dict_to_tensordict(
         return torch.tensor(lst, dtype=dtype, device=device)
 
     def _to_tensor_2d(lst):
-        dtype = _scalar_dtype(lst[0][0])
+        # Empty responses still need the same dtype as nonempty rows.
+        first_row = next((seq for seq in lst if seq), [])
+        dtype = _scalar_dtype(first_row[0]) if first_row else None
         tensors = [torch.tensor(seq, dtype=dtype, device=device) for seq in lst]
+        if dtype is None and first_row and any(not seq for seq in lst):
+            row_dtype = next(t.dtype for t in tensors if t.numel())
+            tensors = [t if t.numel() else t.to(row_dtype) for t in tensors]
         return torch.nested.as_nested_tensor(tensors, layout=torch.jagged)
 
     def _to_nested_tensor_from_tensor_list(lst):
@@ -481,7 +503,7 @@ def dict_to_tensordict(
             continue
 
         depth = _nesting_depth(value)
-        if depth == 0:  # empty list []
+        if not value:
             tensor = torch.empty(0)
         elif depth == 1:
             if key in MULTIMODAL_PAYLOAD_FIELDS:
