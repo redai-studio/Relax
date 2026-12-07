@@ -7,51 +7,33 @@ for this PP/role interleaving; groups have a 15-second timeout and each test
 phase a 45-second process deadline. HTTP serves the actual coordinator bodies.
 """
 
-import ast
 import asyncio
 import json
-import logging
 import multiprocessing
 import queue
 import threading
-import time
 import traceback
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import pytest
 import torch
 import torch.distributed as dist
+from fastapi.encoders import jsonable_encoder
+
+from relax.distributed.checkpoint_service.backends import device_direct
+from relax.distributed.checkpoint_service.coordinator.service import DCSCoordinator, SendWeightMetaRequest
 
 
-ROOT = Path(__file__).resolve().parents[4]
-BACKEND = ROOT / "relax/distributed/checkpoint_service/backends/device_direct.py"
-COORDINATOR = ROOT / "relax/distributed/checkpoint_service/coordinator/service.py"
 CASES = ("slow_reference", "consecutive", "ack_failure", "receiver_ready_failure", "clear_failure", "post_failure")
-
-
-def _actual_functions(path, names, namespace):
-    nodes = [
-        node
-        for node in ast.walk(ast.parse(path.read_text()))
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names
-    ]
-    assert {node.name for node in nodes} == set(names)
-    for node in nodes:
-        node.decorator_list = []
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
-    return namespace
 
 
 def _worker(rank, store, url, phase, af_ack, release_ref, source_done, entries, output):
     torch.set_num_threads(1)
+    patches = pytest.MonkeyPatch()
     try:
         dist.init_process_group(
             "gloo", init_method="file://" + store, rank=rank, world_size=4, timeout=timedelta(seconds=15)
@@ -64,14 +46,8 @@ def _worker(rank, store, url, phase, af_ack, release_ref, source_done, entries, 
         af = dist.new_group([2], timeout=timedelta(seconds=15))
         ref = dist.new_group([3], timeout=timedelta(seconds=15))
         local = sources if rank < 2 else af if rank == 2 else ref
-        namespace = _actual_functions(
-            BACKEND,
-            {"_raw_group_status", "_complete_raw_group", "_finish_actor_fwd_ref_sync", "recv_weight"},
-            dict(
-                torch=torch, dist=dist, httpx=httpx, get_gloo_group=lambda: local, logger=logging.getLogger(__name__)
-            ),
-        )
-        complete = namespace["_complete_raw_group"]
+        patches.setattr(device_direct, "get_gloo_group", lambda: local)
+        complete = device_direct._complete_raw_group
         for case in CASES:
             phase.wait(timeout=45)
 
@@ -79,15 +55,16 @@ def _worker(rank, store, url, phase, af_ack, release_ref, source_done, entries, 
                 if rank == 2:
                     af_ack.set()
                 if case == "receiver_ready_failure" and rank == 3 and group is raw[1]:
-                    namespace["_raw_group_status"](group, device, True, **kwargs)
+                    device_direct._raw_group_status(group, device, True, **kwargs)
                     return "injected receiver device fence failure"
                 result = complete(group, device, **kwargs)
                 if case == "ack_failure" and rank == 1:
                     raise RuntimeError("injected source fence failure")
                 return result
 
-            namespace["_complete_raw_group"] = acknowledge
-            backend = SimpleNamespace(
+            patches.setattr(device_direct, "_complete_raw_group", acknowledge)
+            backend = object.__new__(device_direct.DeviceDirectBackend)
+            backend.__dict__.update(
                 device=torch.device("cpu"),
                 coordinator_url=url,
                 http_client=httpx.Client(timeout=10, trust_env=False),
@@ -101,12 +78,12 @@ def _worker(rank, store, url, phase, af_ack, release_ref, source_done, entries, 
             try:
                 for _publication in range(2 if case == "consecutive" else 1):
                     if rank < 2:
-                        namespace["_finish_actor_fwd_ref_sync"](backend)
+                        backend._finish_actor_fwd_ref_sync()
                     elif case != "post_failure":
                         if case == "slow_reference" and rank == 3:
                             assert release_ref.wait(timeout=20)
                         entries[rank] += 1
-                        namespace["recv_weight"](backend)
+                        backend.recv_weight()
             except Exception as exc:
                 error = str(exc)
             finally:
@@ -119,15 +96,14 @@ def _worker(rank, store, url, phase, af_ack, release_ref, source_done, entries, 
     except BaseException:
         output.put(("WORKER_FATAL", rank, traceback.format_exc()))
         raise
+    finally:
+        patches.undo()
 
 
 def test_all_roles_consume_stop_before_source_clear_and_share_errors(tmp_path):
-    namespace = _actual_functions(
-        COORDINATOR,
-        {"send_weight_meta", "recv_weight_meta", "clear_weight_meta"},
-        dict(asyncio=asyncio, time=time, Response=lambda **values: values),
-    )
-    coordinator = SimpleNamespace(weight_meta_buffer=[], _lock=threading.Lock())
+    # Serve's ingress wrapper owns ASGI startup; use its original service class
+    # while the local HTTP server supplies that external boundary.
+    coordinator = DCSCoordinator.func_or_class.__wrapped__()
     state = dict(case=None, clear_calls=0, post_calls=0)
     context = multiprocessing.get_context("spawn")
     clear_waiting, allow_clear = context.Event(), context.Event()
@@ -142,7 +118,7 @@ def test_all_roles_consume_stop_before_source_clear_and_share_errors(tmp_path):
                 self.send_error(500, "injected stop post failure")
                 return
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            result = asyncio.run(namespace["send_weight_meta"](coordinator, payload))
+            result = asyncio.run(coordinator.send_weight_meta(SendWeightMetaRequest(**payload)))
             self.respond(result)
 
         def do_GET(self):
@@ -155,18 +131,16 @@ def test_all_roles_consume_stop_before_source_clear_and_share_errors(tmp_path):
                 if state["case"] == "consecutive" and state["clear_calls"] == 1:
                     clear_waiting.set()
                     assert allow_clear.wait(timeout=20)
-                result = asyncio.run(namespace["clear_weight_meta"](coordinator))
+                result = asyncio.run(coordinator.clear_weight_meta())
             else:
                 query = parse_qs(parsed.query)
                 result = asyncio.run(
-                    namespace["recv_weight_meta"](
-                        coordinator, int(query["index"][0]), float(query.get("wait_timeout_s", [0])[0])
-                    )
+                    coordinator.recv_weight_meta(int(query["index"][0]), float(query.get("wait_timeout_s", [0])[0]))
                 )
             self.respond(result)
 
         def respond(self, value):
-            data = json.dumps(value).encode()
+            data = json.dumps(jsonable_encoder(value)).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -269,7 +243,7 @@ def test_all_roles_consume_stop_before_source_clear_and_share_errors(tmp_path):
         thread.join(timeout=5)
 
 
-def test_prior_device_fence_failure_is_encoded_before_successful_ready():
+def test_prior_device_fence_failure_is_encoded_before_successful_ready(monkeypatch):
     statuses = []
 
     def fence(device):
@@ -279,12 +253,9 @@ def test_prior_device_fence_failure_is_encoded_before_successful_ready():
         statuses.append(failed)
         return failed
 
-    namespace = _actual_functions(
-        BACKEND,
-        {"_complete_raw_group"},
-        dict(torch=torch, device_module=SimpleNamespace(synchronize=fence), _raw_group_status=status),
-    )
+    monkeypatch.setattr(device_direct, "device_module", SimpleNamespace(synchronize=fence))
+    monkeypatch.setattr(device_direct, "_raw_group_status", status)
     # CUDA is only a device descriptor: no allocation, probe or CUDA call.
-    error = namespace["_complete_raw_group"](None, torch.device("cuda", 0), wait=False)
+    error = device_direct._complete_raw_group(None, torch.device("cuda", 0), wait=False)
     assert statuses == [True]
     assert error == "injected prior device work failure"

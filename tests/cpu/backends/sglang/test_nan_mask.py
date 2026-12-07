@@ -732,14 +732,17 @@ def test_compact_positions_budget_and_default_keep_original_wire(monkeypatch, sm
     from relax.distributed.weight_sync import bitmap_codec
 
     rows = [row("weight", (64,), torch.arange(16, dtype=torch.bfloat16), list(range(16)))]
-    expected = codec.encode(rows, max_bytes=1024)
     monkeypatch.setattr(bitmap_codec, "prepare", lambda *_: pytest.fail("unadmitted sort"))
     for options in (
         {"compact_positions": True, "scratch_budget_bytes": 0},
         {"compact_positions": False, "scratch_budget_bytes": 1 << 20},
     ):
         actual = codec.encode(rows, max_bytes=1024, **options)
-        assert actual[0] == expected[0] and torch.equal(actual[1], expected[1])
+        assert actual[0]["format"] == 2
+        [(spec, positions, values)] = codec.frame_flushes(*actual)
+        assert spec["encoding"] == "indices"
+        assert torch.equal(positions.view(torch.int32), torch.arange(16, dtype=torch.int32))
+        assert torch.equal(values, torch.arange(16, dtype=torch.bfloat16))
 
 
 @pytest.mark.parametrize("tail", [False, True])
