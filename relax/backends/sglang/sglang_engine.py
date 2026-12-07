@@ -388,7 +388,7 @@ def _launch_server_with_patches(
 
     # SGLang uses this address for its inter-node message queues. In containers,
     # HOST_IP can refer to an interface in the host network namespace.
-    if getattr(server_args, "nnodes", 1) > 1 and os.environ.get("HOST_IP") and not os.environ.get("SGLANG_HOST_IP"):
+    if server_args.nnodes > 1 and os.environ.get("HOST_IP") and not os.environ.get("SGLANG_HOST_IP"):
         os.environ["SGLANG_HOST_IP"] = get_host_info()[1]
 
     from sglang.srt.entrypoints.http_server import launch_server

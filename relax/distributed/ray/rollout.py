@@ -2980,7 +2980,7 @@ class RolloutManager(ReloadableMixin):
             reason_sink=sync_reasons,
             publish_weight_version=(
                 engine_group is not None
-                and not getattr(self.args, "rollout_external", False)
+                and not self.args.rollout_external
                 and not getattr(self.args, "rollout_engine_class_path", None)
             ),
         )

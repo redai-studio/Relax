@@ -267,7 +267,7 @@ class GenRMManager(_GenRMEnginePool):
             GenRMElasticPool(
                 len(self.engines),
                 self._baseline_endpoints(),
-                keep_partial=getattr(args, "scale_out_partial_success_policy", "rollback_all") == "keep_partial",
+                keep_partial=args.scale_out_partial_success_policy == "keep_partial",
             )
             if genrm_elastic_enabled(args)
             else None

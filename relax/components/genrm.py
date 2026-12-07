@@ -409,10 +409,8 @@ class GenRM(Base):
                 return resp.json()
             except GenRMUnavailable as e:
                 raise HTTPException(status_code=503, detail=str(e), headers={"Retry-After": "1"}) from e
-            except (HTTPException, asyncio.CancelledError):
-                raise
-            except Exception as e:
-                status = int(getattr(getattr(e, "response", None), "status_code", 0) or 0)
+            except httpx.HTTPError as e:
+                status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else 0
                 if (status == 0 or status >= 500) and attempt < retry_attempts:
                     # A transport error means this engine may be gone and its
                     # replacement will come back on a different port, so drop the

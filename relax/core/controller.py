@@ -323,7 +323,7 @@ class Controller:
                 policies = AutoscalerConfig.deployments_from_yaml(autoscaler_config_path, rollout_service_url)
                 for name, policy in policies.items():
                     if policy.enabled and policy.genrm_model is not None:
-                        models = getattr(config, "_genrm_instances_resolved", {})
+                        models = config._genrm_instances_resolved
                         if policy.genrm_model not in models:
                             raise ValueError(f"Autoscaler '{name}' targets unknown GenRM model '{policy.genrm_model}'")
                     self._deploy_autoscaler_service(name, policy)
@@ -1869,7 +1869,7 @@ class Controller:
         run(dispose())
 
     def _delete_autoscaler_apps(self) -> None:
-        for name in getattr(self, "_autoscaler_apps", ()):
+        for name in self._autoscaler_apps:
             try:
                 serve.delete(name)
             except Exception as e:
@@ -2185,7 +2185,7 @@ class Controller:
 
         # The rollout actor owns router subprocesses; dispose before deleting its handle.
         self._dispose_rollout_manager()
-        if getattr(self, "_autoscaler_apps", ()):
+        if self._autoscaler_apps:
             self._delete_autoscaler_apps()
         if getattr(getattr(self, "config", None), "_relax_elastic_genrm_enabled", False):
             self._dispose_elastic_genrm()
