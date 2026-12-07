@@ -28,9 +28,7 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     monkeypatch.setattr(module.os, "getpid", lambda: 123)
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
-    server_args = SimpleNamespace(
-        model_path="/model", node_rank=node_rank, url=lambda: "http://worker:8000", api_key="api_key"
-    )
+    server_args = SimpleNamespace(node_rank=node_rank, url=lambda: "http://worker:8000", api_key="api_key")
 
     assert module.launch_server_process(server_args) is process
 

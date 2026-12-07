@@ -364,32 +364,12 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _run_scheduler_with_qwen4_patch(
-    *args: Any, scheduler_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
-) -> Any:
-    """Apply the Qwen4 hot-patch inside scheduler subprocesses."""
+def _run_with_qwen4_patch(entrypoint: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    # Spawned SGLang workers do not inherit the server's runtime patch.
     from relax.backends.sglang.qwen4_patch import apply_patch
 
     apply_patch()
-    if scheduler_entrypoint is None:
-        from sglang.srt.managers.scheduler import run_scheduler_process
-
-        scheduler_entrypoint = run_scheduler_process
-    return scheduler_entrypoint(*args, **kwargs)
-
-
-def _run_detokenizer_with_qwen4_patch(
-    *args: Any, detokenizer_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
-) -> Any:
-    """Apply the Qwen4 hot-patch inside detokenizer subprocesses."""
-    from relax.backends.sglang.qwen4_patch import apply_patch
-
-    apply_patch()
-    if detokenizer_entrypoint is None:
-        from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
-
-        detokenizer_entrypoint = run_detokenizer_process
-    return detokenizer_entrypoint(*args, **kwargs)
+    return entrypoint(*args, **kwargs)
 
 
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
@@ -425,14 +405,14 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
     if qwen4_moe:
-        launch_kwargs["run_scheduler_process_func"] = functools.partial(
-            _run_scheduler_with_qwen4_patch,
-            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
-        )
-        launch_kwargs["run_detokenizer_process_func"] = functools.partial(
-            _run_detokenizer_with_qwen4_patch,
-            detokenizer_entrypoint=launch_kwargs.get("run_detokenizer_process_func"),
-        )
+        from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        for key, default in (
+            ("run_scheduler_process_func", run_scheduler_process),
+            ("run_detokenizer_process_func", run_detokenizer_process),
+        ):
+            launch_kwargs[key] = functools.partial(_run_with_qwen4_patch, launch_kwargs.get(key, default))
     launch_server(server_args, **launch_kwargs)
 
 

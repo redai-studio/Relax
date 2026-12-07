@@ -131,11 +131,7 @@ def write_bf16_export_config(path: str | Path) -> None:
     tensors."""
     path = Path(path)
     config = json.loads(path.read_text())
-    ple = (
-        config.get("text_config", config)
-        if config.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text")
-        else None
-    )
+    ple = config.get("text_config", config) if config.get("model_type") in ("qwen4_exp", "qwen4_exp_text") else None
     text = config.get("text_config") or {}
     has_quantization = "quantization_config" in config or "quantization_config" in text
     if not has_quantization and (ple is None or ple.get("ple_embedding_dtype") == "bfloat16"):
