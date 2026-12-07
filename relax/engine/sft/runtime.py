@@ -10,6 +10,7 @@ here keeps the dispatchers in those files to one-line calls.
 import math
 from argparse import Namespace
 from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 
@@ -182,6 +183,17 @@ def validate_lightning_opd_args(args: Namespace) -> None:
     active = [key for key in conflicts if getattr(args, key, None)]
     if active:
         raise ValueError(f"lightning_opd does not support {', '.join(active)}")
+
+
+def validate_lightning_opd_dropout(config: Any) -> None:
+    """The pre-update student forward runs in eval mode, so training dropout
+    would make the clip ratio compare two different policies."""
+    if config.hidden_dropout != 0.0 or config.attention_dropout != 0.0:
+        raise ValueError(
+            "lightning_opd requires hidden_dropout and attention_dropout of 0.0 in the student model, got "
+            f"{config.hidden_dropout} and {config.attention_dropout}. Pass --hidden-dropout 0 --attention-dropout 0; "
+            "with --megatron-to-hf-mode bridge both values come from the checkpoint config."
+        )
 
 
 def validate_preference_args(args: Namespace) -> None:

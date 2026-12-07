@@ -5,7 +5,7 @@ from argparse import Namespace
 import pytest
 import torch
 
-from relax.engine.sft.runtime import validate_lightning_opd_args
+from relax.engine.sft.runtime import validate_lightning_opd_args, validate_lightning_opd_dropout
 
 
 def test_advantage_uses_this_updates_student_forward():
@@ -75,6 +75,19 @@ def test_lightning_opd_rejects_oversize_strategies_it_cannot_honour():
     validate_lightning_opd_args(_lightning_opd_args(sft_oversize_strategy="keep"))
     with pytest.raises(ValueError, match="sft-oversize-strategy"):
         validate_lightning_opd_args(_lightning_opd_args(sft_oversize_strategy="skip"))
+
+
+@pytest.mark.parametrize(("hidden_dropout", "attention_dropout"), [(0.1, 0.0), (0.0, 0.1)])
+def test_lightning_opd_rejects_student_dropout(hidden_dropout, attention_dropout):
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    def config(**dropout):
+        return TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1, **dropout)
+
+    validate_lightning_opd_dropout(config(hidden_dropout=0.0, attention_dropout=0.0))
+    # The old-policy forward runs in eval mode; either dropout makes the train forward a different policy.
+    with pytest.raises(ValueError, match="dropout"):
+        validate_lightning_opd_dropout(config(hidden_dropout=hidden_dropout, attention_dropout=attention_dropout))
 
 
 def test_lightning_opd_loss_averages_clipped_masked_responses(monkeypatch):

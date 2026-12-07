@@ -58,6 +58,7 @@ from relax.engine.sft.runtime import (
     should_run_sft_eval,
     should_run_sft_predict,
     should_skip_sft_weight_management,
+    validate_lightning_opd_dropout,
 )
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
@@ -535,6 +536,11 @@ class MegatronTrainRayActor(TrainRayActor):
         self.model, self.optimizer, self.opt_param_scheduler, loaded_rollout_id = initialize_model_and_optimizer(
             args, role
         )
+        if is_lightning_opd_mode(args):
+            # Raw, bridge and custom providers all resolve dropout into the built model's config.
+            from megatron.core.utils import get_model_config
+
+            validate_lightning_opd_dropout(get_model_config(self.model[0]))
         if role == "actor" and args.use_rollout_mm_embedding_replay:
             from relax.distributed.replay_manager.backend.mm_megatron import initialize_mm_replay_control_groups
 
