@@ -132,12 +132,17 @@ def test_planned_tied_head_binds_under_its_negotiated_name():
 
     model = torch.nn.Module()
     model.first = torch.nn.Linear(2, 3, bias=False, dtype=torch.bfloat16)
-    model.lm_head = model.first
+    model.lm_head = torch.nn.Linear(2, 3, bias=False, dtype=torch.bfloat16)
+    model.lm_head.weight = model.first.weight
     geometry = dict(expert_enabled=False, ordinary_targets={"lm_head.weight": [3, 2]})
 
     parameters = _parameters(model, geometry)
     assert validate_target_layouts(parameters, target_shapes(geometry)) == {"lm_head.weight": {"nbytes": 12}}
-    assert parameters["lm_head.weight"] is model.first.weight
+    expected = torch.full((3, 2), 7, dtype=torch.bfloat16)
+    with torch.no_grad():
+        parameters["lm_head.weight"].copy_(expected)
+    assert torch.equal(model.first.weight, expected)
+    assert torch.equal(model.lm_head.weight, expected)
 
 
 def test_compact_seed_publishes_version_after_apply(transfer, delivery):
