@@ -335,7 +335,7 @@ def test_actual_error_return_flows_through_restart_consume_and_training_loop(run
     observe(runtime, (Roles.actor,))
     controller.runtime_env = {}
     controller.config.use_agentic_rollout = False
-    controller._autoscaler_config = None
+    controller._autoscaler_apps = []
     controller._health_manager.stop = lambda **kwargs: None
     controller._cancel_pending_tasks = lambda: None
     controller._dispose_rollout_manager = lambda: True
