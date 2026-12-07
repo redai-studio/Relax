@@ -289,6 +289,8 @@ def test_glm_packed_batch_matches_unsplit_next_token_loss(monkeypatch, cp_size, 
         global_packed_thd_cp=True,
         sft_chunked_logits=True,
         linear_cp_mode=linear_cp_mode,
+        recompute_loss_function=False,
+        opd_log_prob_top_k=0,
     )
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 2)
