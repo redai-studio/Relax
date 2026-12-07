@@ -75,6 +75,7 @@ from relax.engine.lora_versions.identity import VersionIdentity
 from relax.engine.lora_versions.manager import SessionKey
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.agentic_obs.writers import best_effort
+from relax.utils.data.minimax import MINIMAX_EOS_TOKEN
 from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
 from relax.utils.types import get_spec_token_counts
@@ -235,7 +236,13 @@ def _decode_response_payload(
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
-    text = str(tokenizer.decode(token_ids, skip_special_tokens=False))
+    # MiniMax's end-of-turn token belongs to the training trajectory, not the agent message.
+    message_ids = token_ids
+    if getattr(tokenizer, "eos_token", None) == MINIMAX_EOS_TOKEN and token_ids[-1] == tokenizer.eos_token_id:
+        message_ids = token_ids[:-1]
+        if not message_ids:
+            return [{"role": "assistant", "content": ""}], False
+    text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
     if not text:
         raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")
     reasoning_text: Optional[str] = None

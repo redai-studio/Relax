@@ -177,6 +177,33 @@ async def harness(*, mode="train", **overrides):
         await shard._trajectory_recorder.aclose()
 
 
+async def test_minimax_terminal_eos_is_hidden_only_from_agent_message():
+    async with harness() as h:
+        backend = h.shard._generation_backend
+        backend.tokenizer = SimpleNamespace(
+            eos_token="[e~[",
+            eos_token_id=200020,
+            decode=lambda ids, **kwargs: "".join("[e~[" if i == 200020 else chr(i) for i in ids),
+        )
+        backend.generate = AsyncMock(
+            return_value=BackendGenerateResult([97, 200020], [-0.5, -0.1], "stop", {"prompt_tokens": 1}, 0.01)
+        )
+        stream = await h.prepare()
+        session = next(iter(h.shard._groups[stream.group_id].sessions))
+        await h.runtime.resume_generation(0)
+        await h.runtime.lease_group(stream, 0)
+        response = await h.chat(session)
+        assert response["message"]["content"] == "a"
+        assert response["usage"]["completion_tokens"] == 2
+        sample = session.forest.build_sample(
+            leaf_state_hash=session.resp_state_hash_by_request_id[response["request_id"]],
+            tokenizer=backend.tokenizer,
+        )
+        assert sample.tokens[-2:] == [97, 200020]
+        assert sample.loss_mask == [1, 1]
+        assert sample.rollout_log_probs == pytest.approx([-0.5, -0.1])
+
+
 @pytest.mark.parametrize("mode", ["train", "eval"])
 async def test_leased_member_generates_before_siblings_first_request(mode):
     async with harness(mode=mode) as h:
