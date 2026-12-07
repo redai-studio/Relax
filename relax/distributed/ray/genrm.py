@@ -417,15 +417,15 @@ class GenRMManager(_GenRMEnginePool):
             self._elastic.stop_admission()
 
     @ray.method(concurrency_group="genrm_scale")
-    def shutdown_elastic_replicas(self) -> None:
-        self._elastic.close()
+    def shutdown_elastic_replicas(self, *, force: bool = False) -> None:
+        self._elastic.close(force=force)
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, force: bool = False) -> None:
         self.stop_genrm_admission()
         try:
             if self._elastic is not None:
                 manager = ray.get_runtime_context().current_actor
-                ray.get(manager.shutdown_elastic_replicas.remote())
+                ray.get(manager.shutdown_elastic_replicas.remote(force=force))
         finally:
             super().shutdown()
 

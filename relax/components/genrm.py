@@ -14,7 +14,6 @@ fall back to the sole "__default__" instance (the legacy single-model config).
 import asyncio
 import time
 from argparse import Namespace
-from collections.abc import Mapping
 from itertools import cycle
 from typing import Any, List, Optional, Union
 
@@ -22,7 +21,7 @@ import httpx
 import ray
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 from ray import serve
 from ray.serve.schema import LoggingConfig
 
@@ -110,29 +109,15 @@ class GenerateResponse(BaseModel):
 
 class GenRMScaleRequest(BaseModel):
     model_name: str | None = None
-    num_replicas: int = Field(ge=1, strict=True, validation_alias=AliasChoices("num_replicas", "target_replicas"))
+    num_replicas: int = Field(ge=1, strict=True)
     timeout_secs: float = Field(default=300, gt=0, allow_inf_nan=False)
     wait: bool = True
-
-    @model_validator(mode="before")
-    @classmethod
-    def validate_replica_aliases(cls, data: Any) -> Any:
-        if (
-            isinstance(data, Mapping)
-            and "num_replicas" in data
-            and "target_replicas" in data
-            and data["num_replicas"] != data["target_replicas"]
-        ):
-            raise ValueError("num_replicas and target_replicas must agree")
-        return data
 
 
 class GenRMScaleInRequest(GenRMScaleRequest, ScaleInAPIRequest):
     """Scale in by target count or by elastic engine URL."""
 
-    num_replicas: int = Field(
-        default=0, ge=0, strict=True, validation_alias=AliasChoices("num_replicas", "target_replicas")
-    )
+    num_replicas: int = Field(default=0, ge=0, strict=True)
 
     @model_validator(mode="after")
     def require_target(self) -> "GenRMScaleInRequest":
@@ -611,9 +596,9 @@ class GenRM(Base):
         self._logger.info("GenRM offload requested")
         ray.get([m.offload.remote() for m in self.genrm_managers.values()])
 
-    async def dispose_genrm(self) -> None:
+    async def dispose_genrm(self, *, force: bool = False) -> None:
         await asyncio.gather(*(m.stop_genrm_admission.remote() for m in self.genrm_managers.values()))
-        await asyncio.gather(*(m.shutdown.remote() for m in self.genrm_managers.values()))
+        await asyncio.gather(*(m.shutdown.remote(force=force) for m in self.genrm_managers.values()))
         await self._http_client.aclose()
 
 

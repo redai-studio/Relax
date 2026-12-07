@@ -1858,15 +1858,20 @@ class Controller:
                 logger.warning(f"Failed to tear down data system during controller shutdown: {e}")
         logger.info("Controller shutdown complete.")
 
-    def _dispose_elastic_genrm(self) -> None:
+    def _dispose_elastic_genrm(self, *, force: bool = False) -> Exception | None:
         service = self.serve_dict.get(GENRM_ROLE)
         if service is None or not genrm_elastic_enabled(self.config):
-            return
+            return None
 
         async def dispose() -> None:
-            await asyncio.wait_for(service.handle.dispose_genrm.remote(), timeout=70)
+            await asyncio.wait_for(service.handle.dispose_genrm.remote(force=force), timeout=70)
 
-        run(dispose())
+        try:
+            run(dispose())
+        except Exception as error:
+            logger.warning("GenRM disposal did not complete; resource cleanup is unverified", exc_info=True)
+            return error
+        return None
 
     def _delete_autoscaler_apps(self) -> None:
         for name in self._autoscaler_apps:
@@ -1900,8 +1905,7 @@ class Controller:
         self._dispose_rollout_manager()
         if getattr(self, "_autoscaler_apps", ()):
             self._delete_autoscaler_apps()
-        if getattr(getattr(self, "config", None), "_relax_elastic_genrm_enabled", False):
-            self._dispose_elastic_genrm()
+        genrm_dispose_error = self._dispose_elastic_genrm()
 
         shutdown_managed_opd_teacher(self._teacher_manager)
 
@@ -1922,6 +1926,9 @@ class Controller:
             self._cleanup_s3_model_weights_after_init(force=True)
         except Exception as e:
             logger.warning(f"Failed to clean S3 model SHM cache during shutdown: {e}")
+
+        if genrm_dispose_error is not None:
+            raise genrm_dispose_error
 
     def add_serve(self, role: str) -> None:
         """Placeholder for future dynamic service addition."""
@@ -2187,8 +2194,9 @@ class Controller:
         self._dispose_rollout_manager()
         if self._autoscaler_apps:
             self._delete_autoscaler_apps()
-        if getattr(getattr(self, "config", None), "_relax_elastic_genrm_enabled", False):
-            self._dispose_elastic_genrm()
+        # Training has already been cancelled. A stale scoring lease must not
+        # keep an elastic replica alive during a full restart.
+        genrm_dispose_error = self._dispose_elastic_genrm(force=True)
 
         # --- 1.3 Tear down all service deployments ---
         for svc_role, service in self.serve_dict.items():
@@ -2278,6 +2286,11 @@ class Controller:
             logger.info("[Global Restart] Ray shutdown completed")
         except Exception as e:
             logger.warning(f"[Global Restart] Failed to shutdown Ray: {e}")
+
+        if genrm_dispose_error is not None:
+            raise RuntimeError(
+                "Cannot rebuild services without confirming elastic GenRM cleanup"
+            ) from genrm_dispose_error
 
         # Wait for all processes to fully terminate
         time.sleep(5)

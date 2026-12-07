@@ -85,7 +85,12 @@ async def genrm_request_lease(manager: Any) -> AsyncIterator[GenRMLease]:
             if endpoint is None:
                 raise GenRMUnavailable("GenRM has no ready replica")
             lease = GenRMLease(*endpoint, request_id)
-            yield lease
+            try:
+                yield lease
+            except (httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError):
+                # HTTPX failed before it could send the POST. No drain is needed.
+                lease.dispatched = False
+                raise
         finally:
             # Even cancellation before the actor's response must undo a late admission.
             await asyncio.shield(release())

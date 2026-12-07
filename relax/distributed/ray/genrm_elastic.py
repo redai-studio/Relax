@@ -469,14 +469,17 @@ class GenRMElasticPool:
                     selected[rank] = self._retiring[rank] = replica
             request.selected_engines = [f"engine_{rank}" for rank in ranks]
             if request.force:
-                for replica in selected.values():
-                    replica.force = True
-                self._interrupted.update(rid for rid, rank in self._leases.items() if rank in selected)
+                self._force_retirement(selected)
             else:
                 timed_out = not self._condition.wait_for(
-                    lambda: selected.keys().isdisjoint(self._leases.values()),
+                    lambda: self._closed or selected.keys().isdisjoint(self._leases.values()),
                     timeout=max(0, deadline - time.monotonic()),
                 )
+                if self._closed:
+                    # The shutdown operation owns the remaining replicas.
+                    request.failed_engines = request.selected_engines.copy()
+                    self._complete(operation, ScaleInStatus.FAILED, "GenRM is shutting down")
+                    return
             if not timed_out:
                 request.update_status(ScaleInStatus.REMOVING)
 
@@ -505,6 +508,11 @@ class GenRMElasticPool:
             request.failed_engines = failed
             status = ScaleInStatus.FAILED if failed else ScaleInStatus.COMPLETED
             self._complete(operation, status, f"{len(failed)} GenRM replicas could not be removed" if failed else "")
+
+    def _force_retirement(self, replicas: dict[int, ElasticReplica]) -> None:
+        for replica in replicas.values():
+            replica.force = True
+        self._interrupted.update(rid for rid, rank in self._leases.items() if rank in replicas)
 
     def _retire(self, replica: ElasticReplica, deadline: float) -> None:
         if replica.pool is not None:
@@ -566,13 +574,15 @@ class GenRMElasticPool:
                 if self._retiring.get(replica.rank) is replica:
                     replica.needs_fence = True
 
-    def close(self, timeout: float = 60) -> None:
+    def close(self, timeout: float = 60, *, force: bool = False) -> None:
         deadline = time.monotonic() + timeout
         with self._condition:
             self._closed = True
             self._retiring.update(self._extra)
             self._extra.clear()
-            if not self._condition.wait_for(
+            if force:
+                self._force_retirement(self._retiring)
+            elif not self._condition.wait_for(
                 lambda: all(
                     replica.force or rank not in self._leases.values() for rank, replica in self._retiring.items()
                 ),

@@ -6,6 +6,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from relax.distributed.ray.genrm_elastic import GenRMElasticPool
@@ -342,6 +343,84 @@ def test_force_scale_in_can_release_an_already_fenced_replica():
     pool.execute(shrink_id, bring_up)
     assert pool.status("in", shrink_id)["removed_engines"] == ["engine_1"]
     assert backend.forced and pool.describe()["draining_replicas"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_type", "draining"),
+    [(httpx.PoolTimeout, 0), (httpx.ConnectTimeout, 0), (httpx.ConnectError, 0), (httpx.ReadTimeout, 1)],
+)
+async def test_scoring_transport_error_only_retires_replica_if_request_may_have_arrived(error_type, draining):
+    pool = GenRMElasticPool(1, {0: BASELINE})
+    _, expand_id = pool.reserve("out", 2, 10)
+    pool.execute(expand_id, prepare)
+    assert pool.admit("warmup") == BASELINE
+    pool.finish("warmup")
+
+    async def admit(request_id):
+        return pool.admit(request_id)
+
+    async def finish(request_id, uncertain):
+        return pool.finish(request_id, uncertain=uncertain)
+
+    manager = SimpleNamespace(
+        admit_genrm_request=SimpleNamespace(remote=admit),
+        finish_genrm_request=SimpleNamespace(remote=finish),
+    )
+
+    def fail_before_response(request):
+        raise error_type("injected HTTP failure", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_before_response)) as client:
+        with pytest.raises(error_type):
+            async with genrm_request_lease(manager) as lease:
+                assert (lease.host, lease.port) == EXTRA
+                lease.dispatched = True
+                await client.post(f"{lease.url}/generate")
+
+    result = pool.describe()
+    assert result["active_requests"] == 0
+    assert result["draining_replicas"] == draining
+    assert result["current_replicas"] == 2 - draining
+
+
+def test_forced_shutdown_retires_extra_even_with_an_in_flight_lease(monkeypatch):
+    pool = GenRMElasticPool(1, {0: BASELINE})
+    backend = Backend()
+
+    def bring_up(replica, _deadline):
+        replica.pool = backend
+        replica.endpoint = EXTRA
+
+    _, expand_id = pool.reserve("out", 2, 10)
+    pool.execute(expand_id, bring_up)
+    assert pool.admit("warmup") == BASELINE
+    pool.finish("warmup")
+    assert pool.admit("in-flight") == EXTRA
+
+    waiting = Event()
+    original_wait_for = pool._condition.wait_for
+
+    def wait_for(predicate, *, timeout):
+        waiting.set()
+        return original_wait_for(predicate, timeout=timeout)
+
+    monkeypatch.setattr(pool._condition, "wait_for", wait_for)
+    _, shrink_id = pool.reserve("in", 1, 10)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        active_shrink = executor.submit(pool.execute, shrink_id, bring_up)
+        try:
+            assert waiting.wait(2)
+            pool.stop_admission()
+            active_shrink.result(timeout=2)
+            assert pool.status("in", shrink_id)["status"] == "FAILED"
+
+            pool.close(force=True)
+            assert backend.retired and backend.forced
+            assert pool.describe()["draining_replicas"] == 0
+        finally:
+            interrupted = pool.finish("in-flight")
+    assert interrupted
 
 
 @pytest.mark.asyncio
