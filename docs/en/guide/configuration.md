@@ -68,7 +68,7 @@ For the eight-node recipe, set `MASTER_ADDR` to the head node name, `POD_NAME` t
 Use a distinct image tag for Turbo:
 
 ```bash
-docker build -f docker/Dockerfile.npu_turbo_cann92 -t relax-turbo:cann92 .
+docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
 ```
 
 If selecting this Dockerfile through Makefile, also specify a distinct `ASCEND_DEV_IMAGE` on the command line to avoid reusing the default NPU image tag.

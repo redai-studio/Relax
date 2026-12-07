@@ -1,0 +1,78 @@
+# Base: sgl-kernel-npu 2415c348f5b1dbbd603acc07a42e19c150e2175b (PR #1076
+# head, per the benchmark/qwen38_flash_next repro README; the A3 GBSA
+# operators now ride the ops_transformer profile's sgl_ops_transformer_qsa
+# additional build, and grouped matmul moved to torch.ops.npu, so the
+# old optional ops_transformer_gmm93 profile is gone from this base).
+# The torch_memory_saver entrypoint fix keeps **kwargs passthrough
+# for torch.npu.graph and empty_cache after pool release. The entrypoint.py
+# blob is unchanged from the af22f59 base, so the delta ports as-is.
+# SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1 keeps the bundled standard vendor out of
+# training workers using the CANN Indexer V2 ABI.
+# Apply from the repository root with git apply -p1.
+diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
+index b14c561..53fd91b 100644
+--- a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
++++ b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
+@@ -36,6 +36,7 @@ class TorchMemorySaver:
+         capture_error_mode="global",
+         tag: str = _TAG_DEFAULT,
+         enable_cpu_backup: bool = False,
++        **kwargs,
+     ):
+         """Similar to `torch.cuda.graph`, but ensures memory in it to be pauseable."""
+         self._ensure_initialized()
+@@ -46,6 +47,7 @@ class TorchMemorySaver:
+             capture_error_mode=capture_error_mode,
+             tag=tag,
+             enable_cpu_backup=enable_cpu_backup,
++            **kwargs
+         ):
+             yield
+ 
+@@ -115,12 +117,13 @@ class _TorchMemorySaverImpl:
+         capture_error_mode,
+         tag: str,
+         enable_cpu_backup: bool,
++        **kwargs,
+     ):
+         assert (
+             self._hook_mode == "preload"
+         ), "Only hook_mode=preload supports pauseable CUDA Graph currently"
+         with torch.npu.graph(
+-            cuda_graph, pool=pool, stream=stream, capture_error_mode=capture_error_mode
++            cuda_graph, pool=pool, stream=stream, capture_error_mode=capture_error_mode, **kwargs
+         ):
+             with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
+                 yield
+@@ -159,6 +162,7 @@ class _TorchMemorySaverImpl:
+             # only be released after the memory region is resumed and empty_cache() is invoked.
+             torch_npu._C._npu_releasePool(torch.npu.current_device(), pool.id)
+             del pool
++            torch.npu.empty_cache()
+         finally:
+             self._binary_wrapper.cdll.tms_set_interesting_region(True)
+ 
+diff --git a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+--- a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
++++ b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+@@ -23,7 +23,11 @@
+             )
+         _vendors.append(str(_cann_vendor))
++    _standard_vendor = "vendor_sgl_ops_transformer_transformer"
++    _skip_standard_vendor = os.environ.get("SGL_KERNEL_NPU_SKIP_STANDARD_OPP") == "1"
+     for _dependency in _manifest.get("third_party", []):
+         _name = _dependency["vendor_directory"]
++        if _skip_standard_vendor and _name == _standard_vendor:
++            continue
+         if pathlib.Path(_name).name != _name or _name in (".", ".."):
+             raise RuntimeError("Invalid bundled vendor name: " + _name)
+         _vendor = _cann_vendor.parent / _name
+@@ -31,6 +35,8 @@
+             raise RuntimeError("Missing bundled third-party vendor: " + str(_vendor))
+         _vendors.append(str(_vendor))
+     _opp_paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
++    if _skip_standard_vendor:
++        _opp_paths = [path for path in _opp_paths if pathlib.Path(path).name != _standard_vendor]
+     os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
+         list(dict.fromkeys(_vendors + [path for path in _opp_paths if path]))
+     )
