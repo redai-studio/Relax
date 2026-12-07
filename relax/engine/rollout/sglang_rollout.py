@@ -454,8 +454,9 @@ async def _generate(
     else:
         processor_prompt_ids = tokenizer_prompt_ids
 
-    if len(sample.response) > 0:
-        sampling_params["max_new_tokens"] -= len(sample.tokens) - len(processor_prompt_ids)
+    # Generated tokens count even when detokenization produces no text.
+    prior_response_length = sample.response_length
+    sampling_params["max_new_tokens"] -= prior_response_length
 
     assert sampling_params["max_new_tokens"] >= 0, (
         f"max_new_tokens: {sampling_params['max_new_tokens']} should not be less than 0"
@@ -500,8 +501,8 @@ async def _generate(
             encoded_mm, _t_mm_encode = await _encode_multimodal_inputs(sample.multimodal_inputs)
         payload.update(encoded_mm)
 
-    # Use existing tokens for multi-turn or tokenize the new prompt
-    if len(sample.response) > 0:
+    # Resume with the exact rollout prefix, including any tokens that decoded to empty text.
+    if prior_response_length > 0:
         payload["input_ids"] = sample.rollout_tokens
     else:
         payload["input_ids"] = tokenizer_prompt_ids

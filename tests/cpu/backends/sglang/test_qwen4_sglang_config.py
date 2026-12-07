@@ -20,8 +20,17 @@ def config_module():
     return module
 
 
-@pytest.mark.parametrize("text_only", [False, True])
-def test_sglang_native_qwen4_loads_without_rewriting_checkpoint(config_module, tmp_path, text_only):
+@pytest.mark.parametrize(
+    "text_only,tie_word_embeddings",
+    [
+        pytest.param(False, False, id="multimodal"),
+        pytest.param(True, False, id="text-untied"),
+        pytest.param(True, True, id="text-tied"),
+    ],
+)
+def test_sglang_native_qwen4_loads_without_rewriting_checkpoint(
+    config_module, tmp_path, text_only, tie_word_embeddings
+):
     text = {
         "model_type": "qwen4_moe_text",
         "num_hidden_layers": 40,
@@ -35,7 +44,7 @@ def test_sglang_native_qwen4_loads_without_rewriting_checkpoint(config_module, t
         "rope_parameters": {"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25},
     }
     raw = (
-        {**text, "architectures": ["Qwen4MoeForCausalLM"]}
+        {**text, "architectures": ["Qwen4MoeForCausalLM"], "tie_word_embeddings": tie_word_embeddings}
         if text_only
         else {
             "model_type": "qwen4_moe",
@@ -65,6 +74,8 @@ def test_sglang_native_qwen4_loads_without_rewriting_checkpoint(config_module, t
     assert config.text_config.partial_rotary_factor == 0.25
     if text_only:
         assert config.language_model_only is True
+        assert config.tie_word_embeddings is tie_word_embeddings
+        assert config.text_config.tie_word_embeddings is tie_word_embeddings
     else:
         assert config.vision_config.model_type == "qwen4_exp"
         assert config.vision_config.out_hidden_size == 2048

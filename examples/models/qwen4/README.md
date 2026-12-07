@@ -63,7 +63,7 @@ bash examples/models/qwen4/scripts/run-qwen4-dapo-smoke-16xh800.sh
 
 脚本建立 `ray-job.sh` 环境，用真实解析器校验完整训练参数，并检查原生 HF Config / Bridge、SGLang config parser、tokenizer / processor、R3 router，再通过实际 rollout 数据加载器读取处理后的数据，最后提交。预检会在分配模型内存前拒绝缺少原生适配的旧镜像。默认阻塞跟随日志。`DRY_RUN=1 MEGATRON=<镜像中的路径>` 只打印训练命令，不能证明 GPU 可运行。
 
-默认 ClearML project 为 `Relax/rl/qwen4-dapo`，experiment 为 `qwen4-dapo-bf16kv-smoke-16h800-t2p2c1e8`；两者都可覆盖。日志和预检记录在 `${SAVE_DIR}/logs`。Checkpoint 使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，每 2 个 rollout 保存、保留 1 份。恢复保持 `SAVE_DIR` 和 `EXP_NAME` 不变；更换完整数据或精度模式时使用新的 `EXP_NAME`。`NUM_ROLLOUT=95` 是总目标步数，不能视为无条件追加 95 步。
+默认 ClearML project 为 `Relax/rl/qwen4-dapo`，experiment 为 `qwen4-dapo-bf16kv-smoke-16h800-t2p2c1e8`；两者都可覆盖。日志和预检记录在 `${SAVE_DIR}/logs`。Checkpoint 使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，每 2 个 rollout 保存、最多保留 2 份。恢复保持 `SAVE_DIR` 和 `EXP_NAME` 不变。更换数据或精度模式时，使用新的 `EXP_NAME`，从原始 HF 权重开始，实验目录须尚不存在或为空。`NUM_ROLLOUT=95` 是总目标步数，不能视为无条件追加 95 步。
 
 ### 完整数据长跑
 
@@ -78,7 +78,7 @@ bash examples/models/qwen4/scripts/run-qwen4-dapo-epoch-16xh800.sh
 
 1,087 × 16 = 17,392 个题组，覆盖 17,391 道题；现有固定 batch 跨 epoch 逻辑会在最后一批补入下一轮的 1 道题。`--num-epoch 1` 使用向下取整，少覆盖最后 15 道题，因此这里显式设置总 rollout 数。Miles 报告的 95 步是效果参考，不代表完整数据一轮。本例仍使用 BF16 KV，尚未复现 Miles 的 FP4 KV 配置。
 
-恢复前核对模型 checkpoint 与同一步的数据游标均已完整保存。3 步验收的最终 checkpoint 为 `iter_0000002`，对应 `dataset/global_dataset_state_dict_2.pt`；无重填样本时，游标应为 `epoch_id=0`、`sample_offset=48`、`sample_group_index=48`、`sample_index=384`，恢复后从 step 3 开始。若中断发生在模型 checkpoint 提交与游标保存之间，使用已验证配对的上一份 checkpoint 和已有的 `--ckpt-step`，不要只依据最新 tracker 恢复。
+恢复预检会检查选中的 Megatron checkpoint、优化器、调度器、RNG 以及同一步的数据游标，并核对游标记录的数据指纹。3 步验收的最终 checkpoint 为 `iter_0000002`，对应 `dataset/global_dataset_state_dict_2.pt`；无重填样本时，游标应为 `epoch_id=0`、`sample_offset=48`、`sample_group_index=48`、`sample_index=384`，恢复后从 step 3 开始。若最新模型保存后、游标写入前中断，预检会拒绝提交。可用正整数 `--ckpt-step` 选择上一份完整配对。首次保存中断且没有完整配对时，使用新的 `EXP_NAME` 从原始 HF 权重开始。
 
 完成后使用 `rollout_result/train/<rollout_id>.jsonl` 对题组编号和 prompt hash 做覆盖核对。无丢弃或重填时，预期 17,391 道不同题、17,392 个题组，每组 8 条回复；最终游标为 `epoch_id=1`、`sample_offset=1`、`sample_group_index=17392`、`sample_index=139136`。仅看到计数达到 1,087 不等于已验证数据覆盖。
 

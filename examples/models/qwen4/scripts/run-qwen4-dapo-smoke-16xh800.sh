@@ -64,7 +64,7 @@ CKPT_ARGS=(
     --load "${SAVE_DIR}/${EXP_NAME}"
     --save "${SAVE_DIR}/${EXP_NAME}"
     --save-interval 2
-    --max-actor-ckpt-to-keep 1
+    --max-actor-ckpt-to-keep 2
 )
 ROLLOUT_ARGS=(
     --prompt-data "${DATA_DIR}/dapo-math-native.jsonl"
