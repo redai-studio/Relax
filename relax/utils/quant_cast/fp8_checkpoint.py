@@ -251,7 +251,7 @@ class StreamingFP8Writer(StreamingHFWriter):
         super().__init__(key_to_filename_map, max_shard_size)
         validate_fp8_options(strategy, block_size)
         config = source_config or {}
-        self.expert_only = config.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text")
+        self.expert_only = config.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
         quantization = get_hf_quantization_config(config) or {}
         if quantization.get("quant_method") == "fp8":
             # Bridge yields dequantized model values. Source scales belong to

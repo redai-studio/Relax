@@ -54,8 +54,6 @@ def test_generate_keeps_training_ids_separate_and_resumes_rollout_ids(monkeypatc
     rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
 
     tokenizer = Tokenizer()
-    state = SimpleNamespace(tokenizer=tokenizer, processor=object(), opd_manager=None)
-    monkeypatch.setattr(rollout, "GenerateState", lambda args: state)
     monkeypatch.setattr(kimi_k3, "is_kimi_k3_tokenizer", lambda tok: is_k3)
     original = "question" + ("<|kimi_image_placeholder|>" if has_image else "")
     trained_ids = [80, 900, 900, 900, 81]
@@ -63,10 +61,15 @@ def test_generate_keeps_training_ids_separate_and_resumes_rollout_ids(monkeypatc
 
     native_ids = [7, 900, 8] if native else None
 
-    async def processor(state, args, prompt, images, *, prompt_ids=None):
-        assert prompt == original
-        assert prompt_ids == native_ids
-        return trained_ids.copy(), {"image_grid_thw": [[1, 2, 6]]}, 0.0
+    def processor(*, text, input_ids=None, **kwargs):
+        assert text == (None if native else original)
+        assert input_ids == native_ids
+        return {"input_ids": [trained_ids.copy()], "image_grid_thw": [[1, 2, 6]]}
+
+    state = SimpleNamespace(
+        tokenizer=tokenizer, processor=processor, processor_pool=None, encode_executor=None, opd_manager=None
+    )
+    monkeypatch.setattr(rollout, "GenerateState", lambda args: state)
 
     async def encode(images):
         return {"image_data": ["encoded"]}, 0.0
@@ -76,12 +79,12 @@ def test_generate_keeps_training_ids_separate_and_resumes_rollout_ids(monkeypatc
         payloads.append({**payload, "input_ids": payload["input_ids"].copy()})
         return {"text": "a", "meta_info": {"output_token_logprobs": [(-0.1, 97)], "finish_reason": {"type": "abort"}}}
 
-    monkeypatch.setattr(rollout, "_run_image_processor", processor)
     monkeypatch.setattr(rollout, "_encode_multimodal_inputs", encode)
     monkeypatch.setattr(rollout, "post", post)
     args = SimpleNamespace(
         use_opd=False,
         ci_test=False,
+        use_audio_in_video=False,
         fully_async=False,
         sglang_router_ip="localhost",
         sglang_router_port=1,
