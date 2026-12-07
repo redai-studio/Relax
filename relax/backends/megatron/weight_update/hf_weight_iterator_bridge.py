@@ -20,6 +20,7 @@ except ImportError:  # bridge <= 0.5.x
 
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
+from relax.utils.env import env_flag_enabled
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     is_lora_adapter_mode,
@@ -662,6 +663,15 @@ def _build_param_info_buckets(args, model, buffer_is_mapped: Callable[[str], boo
         adapter_map: dict base_prefix -> {"in": vanilla_key, "out": vanilla_key}
             for LoRA adapters owned by this rank (empty unless collect_adapters)
     """
+    if getattr(args, "rollout_load_frozen_ple_from_hf", False) and env_flag_enabled(
+        "QWEN38_PLE_CPU_OFFLOAD", getattr(args, "train_env_vars", None)
+    ):
+        raise ValueError(
+            "--rollout-load-frozen-ple-from-hf is incompatible with QWEN38_PLE_CPU_OFFLOAD=1: "
+            "the CPU-offloaded PLE table is a persistent buffer, not a Parameter, and cannot be "
+            "excluded from weight sync by the current frozen-PLE filter. Disable one of the two options."
+        )
+
     rank = dist.get_rank()
     pp_size = mpu.get_pipeline_model_parallel_world_size()
     ep_size = mpu.get_expert_model_parallel_world_size()

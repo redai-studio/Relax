@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import logging
 from types import SimpleNamespace
 
 import pytest
 
 from relax.engine.sft.runtime import sft_tq_num_shards
-from relax.utils.env import Envs, known_env_names
+from relax.utils.env import Envs, env_flag_enabled, known_env_names
 from relax.utils.utils import post_process_env
 
 
@@ -128,6 +129,21 @@ def test_post_process_env_keeps_tokenizer_default(monkeypatch):
     monkeypatch.delenv("RELAX_PROPAGATE_ENV_VARS", raising=False)
     monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
     assert post_process_env(_make_args(), {"env_vars": {}})["env_vars"]["TOKENIZERS_PARALLELISM"] == "true"
+
+
+def test_env_flag_enabled_worker_override_takes_precedence(monkeypatch):
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "0")
+    assert env_flag_enabled("QWEN38_PLE_CPU_OFFLOAD", {"QWEN38_PLE_CPU_OFFLOAD": "1"})
+
+
+def test_post_process_env_redacts_credentials_in_log(monkeypatch, caplog):
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    secret = "clearml-secret-value-123"
+    with caplog.at_level(logging.INFO):
+        post_process_env(_make_args(), {"env_vars": {"CLEARML_API_SECRET_KEY": secret}})
+
+    assert secret not in caplog.text
+    assert "CLEARML_API_SECRET_KEY" in caplog.text
 
 
 def test_nonfinite_delivery_policy_reaches_training_workers(monkeypatch):

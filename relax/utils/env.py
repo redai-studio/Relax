@@ -76,6 +76,19 @@ def mask_if_sensitive(env: str, value: Any) -> Any:
     return f"{text[:4]}***" if len(text) > 8 else "***"
 
 
+def env_flag_enabled(env: str, extra_env: Optional[Mapping[str, Any]] = None) -> bool:
+    """Return whether *env* is truthy in ``os.environ`` or *extra_env*.
+
+    ``--train-env-vars`` is merged into Ray worker environments after argument
+    parsing and takes precedence over inherited runtime env, so a driver-side
+    check must inspect both the process environment and the declared overrides.
+    """
+    value = extra_env.get(env) if extra_env is not None else None
+    if value is None:
+        value = os.environ.get(env)
+    return value is not None and str(value).strip().lower() in _TRUE_VALUES
+
+
 def _parse_bool(raw: str, env: str) -> bool:
     """Parse a boolean environment value, rejecting anything ambiguous.
 

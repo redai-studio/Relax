@@ -19,7 +19,7 @@ from relax.backends.sglang.arguments import validate_args as sglang_validate_arg
 from relax.engine.sft.data_pipeline_config import configure_sft_data_pipeline
 from relax.engine.sft.runtime import is_dpo_mode, is_offline_mode, is_sft_mode
 from relax.utils import device as device_utils
-from relax.utils.env import Envs
+from relax.utils.env import Envs, env_flag_enabled
 from relax.utils.logging_utils import get_logger
 from relax.utils.model_source import is_model_source_alias, is_model_uri
 from relax.utils.opd.opd_utils import (
@@ -3256,7 +3256,7 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
             raise ValueError("--rollout-load-frozen-ple-from-hf requires native colocated policy updates without LoRA")
         if os.environ.get("QWEN4_EXP_PLE_TABLE_IN_DCP", "0").strip().lower() not in {"0", "false", "no", "off"}:
             raise ValueError("--rollout-load-frozen-ple-from-hf requires QWEN4_EXP_PLE_TABLE_IN_DCP=0")
-        if os.environ.get("QWEN38_PLE_CPU_OFFLOAD", "").strip().lower() in {"1", "true", "yes", "on"}:
+        if env_flag_enabled("QWEN38_PLE_CPU_OFFLOAD", getattr(args, "train_env_vars", None)):
             raise ValueError(
                 "--rollout-load-frozen-ple-from-hf is incompatible with QWEN38_PLE_CPU_OFFLOAD=1: "
                 "the CPU-offloaded PLE table is a persistent buffer, not a Parameter, and cannot be "

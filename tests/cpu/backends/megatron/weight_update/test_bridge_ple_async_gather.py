@@ -114,6 +114,19 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
     assert sync_calls == ([] if async_mode else dense_names)
 
 
+def test_hf_loaded_ple_rejects_cpu_offload_from_train_env_vars(monkeypatch):
+    pytest.importorskip("megatron.bridge")
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+
+    monkeypatch.delenv("QWEN38_PLE_CPU_OFFLOAD", raising=False)
+    args = SimpleNamespace(
+        rollout_load_frozen_ple_from_hf=True,
+        train_env_vars={"QWEN38_PLE_CPU_OFFLOAD": "1"},
+    )
+    with pytest.raises(ValueError, match="QWEN38_PLE_CPU_OFFLOAD"):
+        bridge._build_param_info_buckets(args, [torch.nn.Module()], buffer_is_mapped=lambda _name: True)
+
+
 @pytest.mark.parametrize("use_hf", [False, True])
 def test_hf_loaded_ple_only_excludes_frozen_ngram_weights(monkeypatch, use_hf):
     from relax.backends.megatron.weight_update import common

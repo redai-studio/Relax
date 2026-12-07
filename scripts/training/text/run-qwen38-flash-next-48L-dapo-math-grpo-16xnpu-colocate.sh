@@ -297,6 +297,9 @@ NPU_COUNT="$(awk -F, '{print NF}' <<< "${ASCEND_RT_VISIBLE_DEVICES}")"
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 # Set the Qwen3.8 training defaults and apply launch overrides.
+# Keep the credential-bearing RUNTIME_ENV_JSON out of xtrace while it is
+# expanded as a Python argument.
+{ set +x; } 2>/dev/null
 TRAIN_ENV_JSON="$(FP32_GRADS="${FP32_GRADS}" python3 - "${RUNTIME_ENV_JSON:-}" <<'PY'
 import json
 import os
@@ -315,6 +318,7 @@ if os.environ["FP32_GRADS"] == "0" and train_env["QWEN38_MEGA_MOE"].strip().lowe
 print(json.dumps(train_env))
 PY
 )"
+{ set -x; } 2>/dev/null
 
 { set +x; } 2>/dev/null
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
