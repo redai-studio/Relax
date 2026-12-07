@@ -33,7 +33,7 @@ logger = get_logger(__name__)
 
 # FSDPTurbo prefixes HF parameter names with ``model.``; SGLang expects plain HF names.
 _TURBO_PARAM_PREFIX = "model."
-_PLE_TABLE_SUFFIX = ".ple.ple_embedding.ngram_embedding.weight"
+_QWEN_PLE_TABLE_SUFFIX = ".ple.ple_embedding.ngram_embedding.weight"
 
 # NPU IPC handles can fault during engine weight loads. FSDPTURBO_SYNC_CPU_SHM=1
 # instead sends host tensors via /dev/shm and lets the engine copy them to device.
@@ -74,7 +74,7 @@ def _iter_weight_chunks(
     chunk_bytes = 0
     for raw_name, param in named_params_getter():
         name = _strip_turbo_param_prefix(raw_name)
-        if name.endswith(_PLE_TABLE_SUFFIX):
+        if name.endswith(_QWEN_PLE_TABLE_SUFFIX):
             continue
         tensor = param.detach()
         if isinstance(tensor, DTensor):
@@ -93,7 +93,7 @@ def _iter_weight_chunks(
         yield chunk
 
 
-def _iter_ple_weight_chunks(
+def _iter_qwen_ple_weight_chunks(
     named_params_getter: Callable[[], Iterable[tuple[str, torch.Tensor]]],
     buffer_size_bytes: int,
     num_shards: int,
@@ -104,7 +104,7 @@ def _iter_ple_weight_chunks(
     overlap."""
     for raw_name, param in named_params_getter():
         name = _strip_turbo_param_prefix(raw_name)
-        if not name.endswith(_PLE_TABLE_SUFFIX):
+        if not name.endswith(_QWEN_PLE_TABLE_SUFFIX):
             continue
         if isinstance(param, DTensor) or param.device.type != "cpu":
             raise ValueError("PLE weight sync currently requires a replicated CPU table; VP tables are unsupported.")
@@ -265,7 +265,7 @@ class FSDPTurboUpdateWeight:
 
         chunks = chain(
             _iter_weight_chunks(named_weights, buffer_size_bytes, device),
-            _iter_ple_weight_chunks(
+            _iter_qwen_ple_weight_chunks(
                 named_weights,
                 buffer_size_bytes,
                 num_ple_shards,

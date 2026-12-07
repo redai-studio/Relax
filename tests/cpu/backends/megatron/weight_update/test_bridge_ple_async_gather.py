@@ -56,7 +56,7 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(
         assert name in dense_names
         return [(name, param)]
 
-    def ple_shards(name: str, param: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
+    def qwen_ple_shards(name: str, param: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
         assert name not in dense_names
         for shard in range(2):
             produced_shards.append((name, shard))
@@ -66,7 +66,7 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(
         init_tasks=lambda: None,
         broadcast_and_apply_configs=lambda: None,
         convert=convert,
-        iter_ple_shards=ple_shards,
+        iter_ple_shards=qwen_ple_shards,
     )
     actor = object.__new__(module.HfWeightIteratorBridge)
     actor.__dict__.update(

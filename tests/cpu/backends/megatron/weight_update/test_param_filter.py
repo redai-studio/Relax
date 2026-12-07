@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
-from relax.backends.megatron.weight_update.ple_filter import frozen_ple_skip_pattern
+from relax.backends.megatron.weight_update.qwen_ple_filter import frozen_qwen_ple_skip_pattern
 from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as _arguments_module_fixture
 
 
@@ -41,7 +41,7 @@ def test_qwen_ple_skip_requires_offloaded_frozen_table(monkeypatch, offload, buf
     process_group = group
     monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1" if offload else "0")
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
-    pattern = frozen_ple_skip_pattern([_table_model(buffer=buffer, frozen=frozen)], group)
+    pattern = frozen_qwen_ple_skip_pattern([_table_model(buffer=buffer, frozen=frozen)], group)
     assert (pattern is not None) is expected
 
 

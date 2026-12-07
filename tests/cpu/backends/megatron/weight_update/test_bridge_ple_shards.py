@@ -8,7 +8,7 @@ import torch
 
 
 @pytest.fixture
-def ple_converter(monkeypatch, request):
+def qwen_ple_converter(monkeypatch, request):
     pytest.importorskip("megatron.bridge.models.qwen.qwen4_exp_bridge")
     from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
     from megatron.bridge.models.conversion.param_mapping import mpu
@@ -40,10 +40,10 @@ def ple_converter(monkeypatch, request):
 
 
 @pytest.mark.parametrize(
-    "ple_converter", [(owner, rank) for owner in (False, True) for rank in range(4)], indirect=True
+    "qwen_ple_converter", [(owner, rank) for owner in (False, True) for rank in range(4)], indirect=True
 )
-def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(ple_converter, monkeypatch):
-    converter, name, mapping, tp_group, pp_group = ple_converter
+def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(qwen_ple_converter, monkeypatch):
+    converter, name, mapping, tp_group, pp_group = qwen_ple_converter
     full_table = torch.arange(24, dtype=torch.float32).reshape(12, 2)
     rank_start = tp_group.rank() * 3
     local_rows = full_table[rank_start : rank_start + 3]
@@ -75,9 +75,9 @@ def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(ple_converter
     assert mapping.tp_group is tp_group
 
 
-@pytest.mark.parametrize("ple_converter", [(False, 0), (True, 0)], indirect=True)
-def test_bridge_ple_shards_restores_pp_group_on_early_close(ple_converter, monkeypatch):
-    converter, name, mapping, tp_group, pp_group = ple_converter
+@pytest.mark.parametrize("qwen_ple_converter", [(False, 0), (True, 0)], indirect=True)
+def test_bridge_ple_shards_restores_pp_group_on_early_close(qwen_ple_converter, monkeypatch):
+    converter, name, mapping, tp_group, pp_group = qwen_ple_converter
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, *, group: None)
     shards = converter.iter_ple_shards(name, torch.ones(3, 2))
     next(shards)

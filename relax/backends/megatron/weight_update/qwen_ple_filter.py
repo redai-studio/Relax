@@ -10,10 +10,10 @@ import torch
 import torch.distributed as dist
 
 
-PLE_TABLE_PATTERN = r"(?:^|\.)(?:per_layer_embedding|ple)\.ple_embedding\.ngram_embedding\.weight$"
+QWEN_PLE_TABLE_PATTERN = r"(?:^|\.)(?:per_layer_embedding|ple)\.ple_embedding\.ngram_embedding\.weight$"
 
 
-def frozen_ple_skip_pattern(
+def frozen_qwen_ple_skip_pattern(
     model: Sequence[torch.nn.Module], process_group: dist.ProcessGroup, *, fsdp_turbo: bool = False
 ) -> str | None:
     found = trainable = False
@@ -21,9 +21,9 @@ def frozen_ple_skip_pattern(
         for chunk in model:
             # Host PLE tables are persistent buffers rather than Parameters.
             for name, tensor in (*chunk.named_parameters(), *chunk.named_buffers()):
-                if re.search(PLE_TABLE_PATTERN, name):
+                if re.search(QWEN_PLE_TABLE_PATTERN, name):
                     found = True
                     trainable |= tensor.requires_grad or tensor.device.type != "cpu"
     status = torch.tensor([found, trainable], dtype=torch.int32)
     dist.all_reduce(status, op=dist.ReduceOp.MAX, group=process_group)
-    return PLE_TABLE_PATTERN if status[0].item() and not status[1].item() else None
+    return QWEN_PLE_TABLE_PATTERN if status[0].item() and not status[1].item() else None

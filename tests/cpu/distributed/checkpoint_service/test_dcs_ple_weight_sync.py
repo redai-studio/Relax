@@ -20,13 +20,13 @@ import torch.distributed as dist
 import torch.multiprocessing as multiprocessing
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
-from relax.backends.megatron.weight_update.ple_filter import frozen_ple_skip_pattern
+from relax.backends.megatron.weight_update.qwen_ple_filter import frozen_qwen_ple_skip_pattern
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
 from relax.models.deepseek_v4.weight_sync import split_fused_weight_pairs
 
 
-PLE_NAME = "module.module.decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+QWEN_PLE_NAME = "module.module.decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
 
 
 def _backend(converter, gather, send_hf, send_raw, *, source=True, skip_base=False, control_group=None):
@@ -71,7 +71,7 @@ def _collective_worker(rank: int, rendezvous: str) -> None:
                 emitted, raw, shard_events, gathered = [], [], [], []
 
                 def gather(args, name, param):
-                    if name == PLE_NAME:
+                    if name == QWEN_PLE_NAME:
                         assert not rollout_only, "Hybrid must not materialize the full PLE table"
                     gathered.append(name)
                     parts = [torch.empty_like(param) for _ in range(2)]
@@ -79,7 +79,7 @@ def _collective_worker(rank: int, rendezvous: str) -> None:
                     return torch.cat(parts)
 
                 def shards(name, param):
-                    assert name == PLE_NAME
+                    assert name == QWEN_PLE_NAME
                     assert param.data_ptr() == local_rows.data_ptr()
                     torch.testing.assert_close(param, table[rank * 6 : (rank + 1) * 6])
                     for index in range(3):
@@ -95,7 +95,7 @@ def _collective_worker(rank: int, rendezvous: str) -> None:
                         yield f"hf.ple.shard_{index}.weight", shard
 
                 def convert(name, param):
-                    assert name != PLE_NAME, "PLE must use the collective shard iterator"
+                    assert name != QWEN_PLE_NAME, "PLE must use the collective shard iterator"
                     return [(f"hf.{name}", param)]
 
                 def send_hf(weights, pbar=None):
@@ -120,7 +120,7 @@ def _collective_worker(rank: int, rendezvous: str) -> None:
                 converted, original, size = [], [], 0
                 for name, param in [
                     ("before", torch.tensor([rank + step], dtype=torch.float32)),
-                    (PLE_NAME, local_rows),
+                    (QWEN_PLE_NAME, local_rows),
                     ("after", torch.tensor([rank + step + 10], dtype=torch.float32)),
                 ]:
                     size = backend._update_weight_from_distributed(
@@ -144,13 +144,13 @@ def _collective_worker(rank: int, rendezvous: str) -> None:
                     else:
                         assert emitted == []
                     if not rollout_only:
-                        assert [name for name, _ in raw] == ["before", PLE_NAME, "after"]
+                        assert [name for name, _ in raw] == ["before", QWEN_PLE_NAME, "after"]
                         torch.testing.assert_close(raw[1][1], table)
                     else:
                         assert raw == []
                 else:
                     assert emitted == raw == []
-                assert gathered.count(PLE_NAME) == int(not rollout_only)
+                assert gathered.count(QWEN_PLE_NAME) == int(not rollout_only)
                 dist.barrier(group=dist.group.WORLD)
     finally:
         dist.destroy_process_group()
@@ -209,7 +209,7 @@ def test_dcs_ple_keeps_pending_fused_weights_across_shards(single_rank_control):
         split_fused_weight_pairs, pair_key=lambda name: "pair" if name == pending[0] else None
     )
     converted, original = [pending], []
-    size = backend._update_weight_from_distributed(PLE_NAME, torch.ones(2), converted, original, 8, True)
+    size = backend._update_weight_from_distributed(QWEN_PLE_NAME, torch.ones(2), converted, original, 8, True)
     assert converted == [pending]
     assert size == 8
     assert sent == ["hf.ple.shard_0.weight", "hf.ple.shard_1.weight"]
@@ -232,7 +232,7 @@ def test_dcs_ple_closes_export_iterator_when_receiver_fails(single_rank_control)
 
     backend = _backend(SimpleNamespace(iter_ple_shards=shards), lambda *args: None, fail_send, lambda weights: None)
     with pytest.raises(RuntimeError, match="receiver failed"):
-        backend._update_weight_from_distributed(PLE_NAME, torch.ones(2), [], [], 0, True)
+        backend._update_weight_from_distributed(QWEN_PLE_NAME, torch.ones(2), [], [], 0, True)
     assert state.pp_group is original_group
 
 
@@ -296,7 +296,7 @@ def _failure_worker(rank: int, rendezvous: str) -> None:
                 # second shard, rather than failing on Gloo's 8-second timeout.
                 with pytest.raises((ValueError, RuntimeError), match=f"injected {phase} receiver failure") as error:
                     backend._update_weight_from_distributed(
-                        PLE_NAME, local_rows, converted, [], 0, rollout_only=phase != "raw"
+                        QWEN_PLE_NAME, local_rows, converted, [], 0, rollout_only=phase != "raw"
                     )
                 if rank == source:
                     assert type(error.value) is ValueError
@@ -330,7 +330,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
             table = getattr(table, name)
         table.register_parameter("weight", torch.nn.Parameter(torch.ones(2, 2), requires_grad=rank == 1))
         with patch.dict("os.environ", {"QWEN38_PLE_CPU_OFFLOAD": "1"}):
-            assert frozen_ple_skip_pattern([model], dist.group.WORLD) is None
+            assert frozen_qwen_ple_skip_pattern([model], dist.group.WORLD) is None
 
         # topology sequence, explicit rollout-only, raw-only, raw expected, HF expected
         cases = [
@@ -354,14 +354,14 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
             fail_send = False
 
             def gather(args, name, param):
-                assert name == PLE_NAME
+                assert name == QWEN_PLE_NAME
                 gathered.append(name)
                 parts = [torch.empty_like(param) for _ in range(2)]
                 dist.all_gather(parts, param, group=dist.group.WORLD)
                 return torch.cat(parts)
 
             def shards(name, param):
-                assert name == PLE_NAME and param.data_ptr() == local_rows.data_ptr()
+                assert name == QWEN_PLE_NAME and param.data_ptr() == local_rows.data_ptr()
                 for index in range(3):
                     if rank == 0:
                         assert len(emitted) == index, "send each shard before materializing its successor"
@@ -413,7 +413,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
             backend._megatron.mpu.get_data_parallel_rank = lambda **kwargs: 0
             backend._megatron.mpu.get_tensor_model_parallel_rank = lambda: rank
             backend._megatron.mpu.get_pipeline_model_parallel_rank = lambda: 0
-            backend._megatron.named_params_and_buffers = lambda *args, **kwargs: iter([(PLE_NAME, local_rows)])
+            backend._megatron.named_params_and_buffers = lambda *args, **kwargs: iter([(QWEN_PLE_NAME, local_rows)])
             backend._weights_getter = None
             backend.model = []
             backend.weight_version = 0
@@ -509,7 +509,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     previous_version = backend.weight_version
                     backend.update_weights_for_rollout(rollout_only, actor_fwd_only)
 
-                    assert gathered == ([PLE_NAME] if expect_raw and not skipped else [])
+                    assert gathered == ([QWEN_PLE_NAME] if expect_raw and not skipped else [])
                     assert exported == (list(range(3)) if expect_hf and not skipped else [])
                     if rank == 0 and expect_hf and not skipped:
                         assert [name for name, _ in emitted] == [f"hf.ple.shard_{i}.weight" for i in range(3)]
@@ -518,7 +518,7 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     else:
                         assert emitted == []
                     if rank == 0 and expect_raw:
-                        assert [name for name, _ in raw] == ([] if skipped else [PLE_NAME])
+                        assert [name for name, _ in raw] == ([] if skipped else [QWEN_PLE_NAME])
                         if not skipped:
                             torch.testing.assert_close(raw[0][1], table)
                         assert metadata == [
@@ -554,12 +554,12 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                 rows = table[rank * 6 : (rank + 1) * 6].clone()
                 if snapshot:
                     rows.tensor_model_parallel = False
-                full = common.all_gather_param(Namespace(), PLE_NAME, rows)
+                full = common.all_gather_param(Namespace(), QWEN_PLE_NAME, rows)
                 torch.testing.assert_close(full, table)
                 target = torch.empty_like(rows)
                 if snapshot:
                     target.tensor_model_parallel = False
-                local = checkpoint_utils.chunk_param(Namespace(), PLE_NAME, target, full)
+                local = checkpoint_utils.chunk_param(Namespace(), QWEN_PLE_NAME, target, full)
                 torch.testing.assert_close(local, table[rank * 6 : (rank + 1) * 6])
 
         # A regex selecting just one EP owner's expert must not remove an EP
