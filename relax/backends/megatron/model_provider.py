@@ -167,6 +167,16 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     is_kimi_k3 = hasattr(provider, "kimi_kda_layers")
     is_dsv4 = getattr(provider, "experimental_attention_variant", None) == "dsv4_hybrid"
     is_split_dsv4 = is_dsv4 and bool(getattr(provider, "hybrid_layer_pattern", None))
+    if is_split_dsv4 and getattr(args, "num_layers", None) is not None:
+        from megatron.core.models.hybrid.hybrid_layer_allocation import get_hybrid_total_layer_count
+
+        # Rollout replay expects one column per attention/MoE pair in the decoder.
+        logical_layers = get_hybrid_total_layer_count(provider.hybrid_layer_pattern) // 2
+        if args.num_layers != logical_layers:
+            raise ValueError(
+                f"DeepSeek-V4 --num-layers={args.num_layers} conflicts with {logical_layers} logical decoder layers "
+                "in the checkpoint. Use the checkpoint's logical layer count for routing replay."
+            )
     architecture_keys = getattr(provider, "relax_architecture_keys", ())
     if is_kimi_k3:
         from relax.models.kimi_k3.configuration import ARCHITECTURE_KEYS, configure_runtime

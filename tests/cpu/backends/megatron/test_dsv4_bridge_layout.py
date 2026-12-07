@@ -6,21 +6,8 @@ import pytest
 from transformers import PretrainedConfig
 
 
-@pytest.mark.parametrize(
-    ("logical_layers", "logical_layout", "mtp_layers", "expected_stage_counts"),
-    [
-        (43, "Ettt|tttt|ttttt|tttttt|tttttt|ttttttt|ttttttt|tttttL", None, [3, 4, 5, 6, 6, 7, 7, 5]),
-        (43, None, 1, [6, 6, 6, 5, 5, 5, 5, 5]),
-        (61, "Et*29|t*32mL", 1, [29, 32]),
-    ],
-)
-def test_dsv4_bridge_preserves_logical_recipe_stages(
-    tmp_path, logical_layers, logical_layout, mtp_layers, expected_stage_counts
-):
+def _dsv4_configs(tmp_path, logical_layers, logical_layout, mtp_layers, pp_size):
     dsv4 = pytest.importorskip("megatron.bridge.models.deepseek.deepseek_v4_bridge")
-    from megatron.core.transformer.enums import LayerType
-
-    from relax.backends.megatron.model_provider import _configure_bridge_provider
 
     class Config(PretrainedConfig):
         model_type = "deepseek_v4"
@@ -63,7 +50,7 @@ def test_dsv4_bridge_preserves_logical_recipe_stages(
     args = SimpleNamespace(
         num_layers=logical_layers,
         hybrid_layer_pattern=None,
-        pipeline_model_parallel_size=len(expected_stage_counts),
+        pipeline_model_parallel_size=pp_size,
         pipeline_model_parallel_layout=logical_layout,
         decoder_first_pipeline_num_layers=6 if logical_layout is None else None,
         moe_layer_freq=[1] * logical_layers,
@@ -79,6 +66,27 @@ def test_dsv4_bridge_preserves_logical_recipe_stages(
         apply_rope_fusion=False,
         save=str(tmp_path),
     )
+
+    return dsv4, args, provider
+
+
+@pytest.mark.parametrize(
+    ("logical_layers", "logical_layout", "mtp_layers", "expected_stage_counts"),
+    [
+        (43, "Ettt|tttt|ttttt|tttttt|tttttt|ttttttt|ttttttt|tttttL", None, [3, 4, 5, 6, 6, 7, 7, 5]),
+        (43, None, 1, [6, 6, 6, 5, 5, 5, 5, 5]),
+        (61, "Et*29|t*32mL", 1, [29, 32]),
+    ],
+)
+def test_dsv4_bridge_preserves_logical_recipe_stages(
+    tmp_path, logical_layers, logical_layout, mtp_layers, expected_stage_counts
+):
+    dsv4, args, provider = _dsv4_configs(
+        tmp_path, logical_layers, logical_layout, mtp_layers, len(expected_stage_counts)
+    )
+    from megatron.core.transformer.enums import LayerType
+
+    from relax.backends.megatron.model_provider import _configure_bridge_provider
 
     _configure_bridge_provider(args, provider)
 
@@ -101,3 +109,16 @@ def test_dsv4_bridge_preserves_logical_recipe_stages(
         assert [len(stage) for stage in main_pattern.split("|")] == expected_decoder_counts
         assert main_pattern.replace("|", "") == ("WECEHE" * logical_layers)[: 2 * logical_layers]
         assert mtp_pattern == ("WE" if mtp_layers else "")
+
+
+def test_dsv4_bridge_rejects_rollout_layer_count_mismatch(tmp_path):
+    dsv4, args, provider = _dsv4_configs(tmp_path, 43, None, 1, 8)
+    if not hasattr(dsv4, "DeepSeekV4HybridModelProvider"):
+        pytest.skip("The legacy DeepSeek-V4 Bridge has no split decoder layout")
+
+    from relax.backends.megatron.model_provider import _configure_bridge_provider
+
+    # The argument parser can bypass HF validation, but replay still uses this width.
+    args.num_layers = 42
+    with pytest.raises(ValueError, match=r"--num-layers=42.*43 logical decoder layers"):
+        _configure_bridge_provider(args, provider)
