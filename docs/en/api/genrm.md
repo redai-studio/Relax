@@ -16,7 +16,7 @@ The GenRM (Generative Reward Model) service provides LLM-based response evaluati
 
 ### Architecture
 
-GenRM serves scoring requests and exposes engine discovery and scaling endpoints.
+GenRM is a **passive HTTP service**. It runs scoring only in response to incoming `/generate` requests. The service also exposes endpoints for engine discovery and elastic replica management.
 
 The service uses SGLang engines to perform preference evaluation:
 
