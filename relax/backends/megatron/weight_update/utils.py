@@ -29,7 +29,7 @@ def validate_actor_weight_retention(args, *, role: str, with_ref: bool, with_tea
     # Required lifecycle: one Actor snapshot, consumed by synchronous rollout.
     if is_offline_mode(args) or args.fully_async or args.hybrid:
         return "requires the synchronous Actor-to-rollout lifecycle"
-    if getattr(args, "weight_version_config", None):
+    if args.weight_version_config:
         return "versioned publication reads the completed actor backup"
     if role != "actor" or with_ref or with_teacher or getattr(args, "keep_old_actor", False):
         return "requires a single actor snapshot"
