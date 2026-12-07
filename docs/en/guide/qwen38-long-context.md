@@ -1,4 +1,4 @@
-# Qwen3.8 128K–1M training
+# Qwen3.8 and Qwen4 128K–1M training
 
 The existing long-context SFT entrypoints now default to MoK BF16/FSDP for 128K–1M training on 32 Blackwell GPUs. The 512K/1M script names remain unchanged; no additional profile selection is needed. The runtime must include MoK/FSDP, HC/head recomputation, PLE chunking and checkpoint-input offload support.
 
@@ -8,7 +8,7 @@ The preflight preserves an explicit GCS or `ray://` address in `RAY_ADDRESS` and
 
 ## Configuration and data
 
-Shared settings: 4 nodes × 8 GPUs, TP1/PP1/CP8/DP4/EP8/ETP1, 48 layers, MTP1, GBS32/MBS1, BF16 Adam, FSDP `optim_grads_params`, and seed9714. Vision, projection, PLE and indexer parameters are frozen. The recipes enable full uniform recompute2, DoSA ordinal-full, CuTe, HC Triton mix and head recomputation.
+Qwen3.8 settings: 4 nodes × 8 GPUs, TP1/PP1/CP8/DP4/EP8/ETP1, 48 layers, MTP1, GBS32/MBS1, BF16 Adam, FSDP `optim_grads_params`, and seed9714. Vision, projection, PLE and indexer parameters are frozen. The recipes enable full uniform recompute2, DoSA ordinal-full, CuTe, HC Triton mix and head recomputation.
 
 | Sequence limit | Packing budget per GPU | PLE chunk rows | Checkpoint-input offload/async prefetch |
 | --- | --- | --- | --- |
@@ -47,6 +47,24 @@ The shared entrypoint accepts `CONTEXT_LENGTH=128k|256k|512k|1m` and defaults to
 
 Explicit CUDA cache clearing and checkpoint saving are disabled by default. `NUM_STEPS` controls optimizer updates; the native iterator reads across data epochs as needed.
 
+## Qwen4
+
+Set `QWEN_LONG_CONTEXT_MODEL=qwen4` and use a Qwen4-35B-A3B model directory. Qwen4 requires the MoK BF16/FSDP profile and uses 40 layers, TP1/PP1/EP8, DoSA boundary mode and CP1/2/4/8 for 128K/256K/512K/1M respectively. Its default context is 128K; the packing budget is 128K per GPU at each length. The default GBS remains 32 and can be overridden independently of context length. PLE chunking and checkpoint-input offload follow the length-dependent settings above.
+
+```bash
+export QWEN_LONG_CONTEXT_MODEL=qwen4
+export MODEL_DIR=/shared/models/Qwen4-35B-A3B
+export SAVE_DIR=/shared/output/qwen4
+
+# Choose one workload; DATA_DIR must contain enough valid samples for its GBS.
+CONTEXT_LENGTH=128k GBS=512 EXP_NAME=qwen4-128k \
+  bash scripts/training/sft/run-qwen38-long-context.sh
+CONTEXT_LENGTH=1m GBS=32 EXP_NAME=qwen4-1m \
+  bash scripts/training/sft/run-qwen38-long-context.sh
+```
+
+Both model routes enable ClearML by default (`USE_CLEARML=1`) through the shared entrypoint. Configure ClearML in the runtime, or set `USE_CLEARML=0` to disable it. The default project is `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`; `PROJECT_NAME` overrides it and `EXP_NAME` names the run. Save and resume use the same contract below, including matching the selected model and training horizon.
+
 ## Save and resume
 
 ```bash
@@ -71,7 +89,7 @@ The 32K MXFP8/Muon entrypoint remains `examples/models/qwen3.8-flash-next/script
 
 ## Existing GPU validation
 
-These are earlier runs of this recipe on 32 Blackwell GPUs. MFU and TPS/card use complete training-step time.
+These are earlier Qwen3.8 runs of this recipe on 32 Blackwell GPUs. MFU and TPS/card use complete training-step time.
 
 | Length | Completed steps | Measurement window | TPS/card | MFU |
 | --- | ---: | --- | ---: | ---: |

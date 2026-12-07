@@ -1,4 +1,4 @@
-# Qwen3.8 128K–1M 训练
+# Qwen3.8 与 Qwen4 128K–1M 训练
 
 现有长上下文 SFT 入口默认使用 MoK BF16/FSDP，在 32 张 Blackwell 上支持 128K–1M。512K/1M 继续使用原脚本名，无需设置额外 profile。运行环境需包含 MoK/FSDP、HC/head 重计算、PLE 分块和 checkpoint 输入卸载实现。
 
@@ -8,7 +8,7 @@
 
 ## 配置与数据
 
-共同配置：4 节点 × 8 GPU，TP1/PP1/CP8/DP4/EP8/ETP1，48 层、MTP1、GBS32/MBS1，BF16 Adam，FSDP `optim_grads_params`，seed9714。冻结 vision、projection、PLE 和 indexer；使用 full uniform recompute2、DoSA ordinal-full、CuTe、HC Triton mix 和 head 重计算。
+Qwen3.8 配置：4 节点 × 8 GPU，TP1/PP1/CP8/DP4/EP8/ETP1，48 层、MTP1、GBS32/MBS1，BF16 Adam，FSDP `optim_grads_params`，seed9714。冻结 vision、projection、PLE 和 indexer；使用 full uniform recompute2、DoSA ordinal-full、CuTe、HC Triton mix 和 head 重计算。
 
 | 序列上限 | 每卡 packing 预算 | PLE 分块行数 | checkpoint 输入卸载/异步预取 |
 | --- | --- | --- | --- |
@@ -46,6 +46,24 @@ CONTEXT_LENGTH=256k bash scripts/training/sft/run-qwen38-long-context.sh
 共享入口支持 `CONTEXT_LENGTH=128k|256k|512k|1m`，默认 512K。默认跟随任务日志并等待结束；`RAY_NO_WAIT=1` 可异步提交。日志和实际参数保存在 `$SAVE_DIR/$EXP_NAME/logs/`。常用变量包括 `NUM_STEPS`、`EXP_NAME`、`SAVE_INTERVAL`、`MAX_TOKENS_PER_GPU`；其他训练参数可追加到命令末尾。
 
 默认不主动清理 CUDA 缓存、不保存 checkpoint。`NUM_STEPS` 控制更新步数，原生数据迭代器按需跨轮读取。
+
+## Qwen4
+
+设置 `QWEN_LONG_CONTEXT_MODEL=qwen4`，并使用 Qwen4-35B-A3B 模型目录。Qwen4 仅支持 MoK BF16/FSDP，使用 40 层、TP1/PP1/EP8、DoSA boundary；128K/256K/512K/1M 分别使用 CP1/2/4/8。默认上下文为 128K，各长度的每卡 packing 预算均为 128K。默认 GBS 仍为 32，可独立于上下文长度覆盖。PLE 分块和 checkpoint 输入卸载沿用上表随长度变化的设置。
+
+```bash
+export QWEN_LONG_CONTEXT_MODEL=qwen4
+export MODEL_DIR=/shared/models/Qwen4-35B-A3B
+export SAVE_DIR=/shared/output/qwen4
+
+# 选择一种负载；DATA_DIR 中的有效样本数需满足对应 GBS。
+CONTEXT_LENGTH=128k GBS=512 EXP_NAME=qwen4-128k \
+  bash scripts/training/sft/run-qwen38-long-context.sh
+CONTEXT_LENGTH=1m GBS=32 EXP_NAME=qwen4-1m \
+  bash scripts/training/sft/run-qwen38-long-context.sh
+```
+
+两个模型入口均通过共享脚本默认启用 ClearML（`USE_CLEARML=1`）。请配置运行环境的 ClearML，或设置 `USE_CLEARML=0` 关闭。默认项目为 `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`，可用 `PROJECT_NAME` 覆盖，`EXP_NAME` 作为运行名称。保存与续训遵循下文同一契约，包括模型选择和训练总步数保持一致。
 
 ## 保存与续训
 
