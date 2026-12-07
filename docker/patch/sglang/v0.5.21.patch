@@ -1141,6 +1141,26 @@ index 21afe7f0..e73fce32 100644
      ] = None
      disable_prefill_cuda_graph: A[
          bool,
+diff --git a/python/sglang/srt/configs/qwen4_exp.py b/python/sglang/srt/configs/qwen4_exp.py
+--- a/python/sglang/srt/configs/qwen4_exp.py
++++ b/python/sglang/srt/configs/qwen4_exp.py
+@@ -35,6 +35,7 @@
+         ple_offload_dir=None,
+         ple_embedding_dtype=None,
+         index_share_for_mtp_iteration=True,
++        kv_fp4_quant=False,
+         rope_parameters=None,
+         layer_types=None,
+         **kwargs,
+@@ -78,6 +79,8 @@
+         self.ple_embedding_dtype = ple_embedding_dtype
+         # Draft decode steps reuse the draft-extend indexer top-k (IndexShare).
+         self.index_share_for_mtp_iteration = index_share_for_mtp_iteration
++        # Match Megatron's unquantized QSA K/V by default, independent of cache dtype.
++        self.kv_fp4_quant = kv_fp4_quant
+
+     @property
+     def layers_block_type(self):
 diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
 index b7d31afa..511e6dea 100644
 --- a/python/sglang/srt/configs/model_config.py
@@ -13413,6 +13433,44 @@ diff --git a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.p
  
      def _batch_exist(
          self, key_strs: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
+diff --git a/test/registered/unit/models/test_qwen4_exp_kv.py b/test/registered/unit/models/test_qwen4_exp_kv.py
+new file mode 100644
+--- /dev/null
++++ b/test/registered/unit/models/test_qwen4_exp_kv.py
+@@ -0,0 +1,33 @@
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
++from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=5, suite="stage-a-test-cpu-intel")
++
++
++@pytest.mark.parametrize("enabled", [None, False, True])
++def test_qsa_kv_round_trip(enabled):
++    kwargs = {} if enabled is None else {"kv_fp4_quant": enabled}
++    # Two blocks with FP4 scales 1 and 0.5. Only K and V should be rounded.
++    x = torch.tensor(
++        [[6, 0.625, -1.875, 3.875] * 4 + [3, 0.4375, -0.9375, 1.9375] * 4],
++        dtype=torch.bfloat16,
++    )
++    layer = SimpleNamespace(
++        is_qsa=True,
++        config=Qwen4ExpTextConfig(**kwargs),
++        alt_stream=None,
++        _prepare_qkv_gate=lambda **kwargs: (x, -x, x, None),
++        _compute_qsa_topk_indices=lambda *args: None,
++        attn=lambda q, k, v, batch, **kwargs: torch.stack((q, k, v)),
++        o_proj=lambda out: (out, None),
++    )
++    out = Qwen4ExpAttentionDecoderLayer.self_attention(layer, None, x, None)
++    rounded = x.new_tensor([[6, 0.5, -2, 4] * 4 + [3, 0.5, -1, 2] * 4])
++    expected = rounded if enabled else x
++    torch.testing.assert_close(out, torch.stack((x, -expected, expected)), rtol=0, atol=0)
 diff --git a/test/registered/unit/mem_cache/test_mooncake_ple_roundtrip.py b/test/registered/unit/mem_cache/test_mooncake_ple_roundtrip.py
 new file mode 100644
 --- /dev/null
@@ -17574,7 +17632,15 @@ new mode 100644
  from contextlib import nullcontext
  from typing import Any, Iterable, Optional, Set, Tuple, Union
  
-@@ -47,6 +48,7 @@
+@@ -12,6 +13,7 @@
+ import triton.language as tl
+ from torch import nn
+
++from sglang.kernels.ops.attention.dsv4.torch_quant import fake_quant_compressed_kv
+ from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+ from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
+ from sglang.srt.distributed import tensor_model_parallel_all_reduce
+@@ -47,6 +49,7 @@
      ModelOptMixedPrecisionConfig,
  )
  from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
@@ -17582,7 +17648,7 @@ new mode 100644
  from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
  from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
  from sglang.srt.model_executor.forward_batch_info import (
-@@ -72,8 +74,8 @@
+@@ -72,8 +75,8 @@
      make_ple_file_prefetcher,
      make_ple_file_rss_trimmer,
  )
@@ -17593,7 +17659,7 @@ new mode 100644
  
  _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
  
-@@ -94,7 +96,7 @@
+@@ -94,7 +97,7 @@
      if quant_config is None:
          return False
      if quant_config.get_name() == "fp8":
@@ -17602,7 +17668,7 @@ new mode 100644
      if isinstance(quant_config, ModelOptMixedPrecisionConfig):
          return quant_config.resolve_quant_algo(prefix) == "FP8"
      return False
-@@ -133,6 +135,7 @@
+@@ -133,6 +136,7 @@
      token_offsets: torch.Tensor
      valid_tokens: torch.Tensor
      state_indices: torch.Tensor
@@ -17610,7 +17676,7 @@ new mode 100644
      ngram_context: Optional[torch.Tensor]
      ngram_eos_token_id: Optional[int]
  
-@@ -171,6 +174,8 @@
+@@ -171,6 +175,8 @@
      processed_tokens = _get_processed_token_count(forward_batch, physical_tokens)
      tokens = input_ids[:processed_tokens]
      positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
@@ -17619,7 +17685,7 @@ new mode 100644
  
      if mode.is_target_verify():
          assert forward_batch.spec_info is not None
-@@ -219,6 +224,11 @@
+@@ -219,6 +225,11 @@
          query_start_loc = torch.cat(
              [lengths.new_zeros(1), torch.cumsum(lengths, dim=0)]
          )
@@ -17631,7 +17697,7 @@ new mode 100644
          sequence_count = lengths.shape[0]
          req_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
          if processed_tokens:
-@@ -296,6 +306,7 @@
+@@ -296,6 +307,7 @@
          token_offsets=token_offsets,
          valid_tokens=valid_tokens,
          state_indices=state_indices,
@@ -17639,7 +17705,7 @@ new mode 100644
          ngram_context=ngram_context,
          ngram_eos_token_id=ngram_eos_token_id,
      )
-@@ -390,6 +401,44 @@
+@@ -390,6 +402,44 @@
      out = x.new_zeros((total_tokens, *x.shape[1:]))
      out[: x.shape[0]] = x
      return out
@@ -17684,7 +17750,7 @@ new mode 100644
  
  
  def _use_attn_tp_ngram() -> bool:
-@@ -1018,6 +1067,37 @@
+@@ -1018,6 +1068,37 @@
          pool = get_req_to_token_pool()
          conv_state = pool.short_conv_layer_cache(self.layer_id)
  
@@ -17722,7 +17788,7 @@ new mode 100644
          if batch.use_decode_fast_path:
              # With row_width=1 the padded/transpose path is x.unsqueeze(-1),
              # and each state boundary is a one-column shift; conv and SiLU stay native.
-@@ -1247,7 +1327,15 @@
+@@ -1247,7 +1328,15 @@
              and batch.mode.is_target_verify()
              and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
          )
@@ -17739,7 +17805,7 @@ new mode 100644
              gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
          else:
              gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
-@@ -1440,7 +1528,13 @@
+@@ -1440,7 +1529,13 @@
              attn_tp_chunks = list(hidden_states.tensor_split(attn_tp_size))
              hidden_states = attn_tp_chunks[get_parallel().attn_tp_rank].contiguous()
  
@@ -17754,7 +17820,18 @@ new mode 100644
          with get_forward().scoped(mlp_reduce_scatter=use_reduce_scatterv):
              hidden_states = self.mlp(hidden_states, forward_batch)
  
-@@ -1626,7 +1720,10 @@
+@@ -1606,6 +1701,10 @@
+             forward_batch=forward_batch,
+         )
+
++        if self.is_qsa and self.config.kv_fp4_quant:
++            k = fake_quant_compressed_kv(k)
++            v = fake_quant_compressed_kv(v)
++
+         if overlap_indexer:
+             with torch.cuda.stream(self.alt_stream):
+                 topk_indices = self._compute_qsa_topk_indices(
+@@ -1626,7 +1725,10 @@
              if attn_output.is_cuda:
                  # The strided 3D gate view feeds the kernel directly, so the
                  # gate reshape copy disappears along with the sigmoid + mul.
@@ -17766,7 +17843,7 @@ new mode 100644
              else:
                  gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                  attn_output = attn_output * torch.sigmoid(gate)
-@@ -2006,11 +2103,15 @@
+@@ -2006,11 +2108,15 @@
                  local_start = ov_start - tp_start
                  src_start = ov_start - row_start
                  n_rows = ov_end - ov_start
@@ -17787,7 +17864,7 @@ new mode 100644
  
          def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
              if ".ngram_embedding.shard_" not in name:
-@@ -2280,11 +2381,30 @@
+@@ -2280,11 +2386,30 @@
                  f"{skipped_visual_count} visual weights"
              )
  
