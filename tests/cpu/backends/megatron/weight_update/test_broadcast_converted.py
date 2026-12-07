@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from relax.distributed.weight_sync import traffic
+from relax.distributed.weight_sync.source_io import run_collective_steps
 from relax.utils.types import ParamInfo
 
 
@@ -41,6 +42,7 @@ _nodes = [
     or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in _CONSTANTS for t in node.targets))
 ]
 _scope = {"torch": torch, "dist": torch.distributed, "mpu": SimpleNamespace(), "traffic": traffic}
+_scope["run_collective_steps"] = run_collective_steps
 exec(compile(ast.Module(body=_nodes, type_ignores=[]), str(_SOURCE), "exec"), _scope)
 _broadcast_converted_bucket = _scope["_broadcast_converted_bucket"]
 _broadcast_converted_phase = _scope["_broadcast_converted_phase"]
