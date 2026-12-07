@@ -2,6 +2,8 @@
 
 The existing long-context SFT entrypoints now default to MoK BF16/FSDP for 128K–1M training on 32 Blackwell GPUs. The 512K/1M script names remain unchanged; no additional profile selection is needed. The runtime must include MoK/FSDP, HC/head recomputation, PLE chunking and checkpoint-input offload support.
 
+The supplied MoK wheel is compiled for **SM103**. SM100 devices and cannot use this wheel. Before submission the recipe checks the GPU capability on every live GPU node; `DRY_RUN=1` skips hardware checks. Use a compatible MoK build or the native profile for other architectures. `RELAX_SKIP_NONFINITE_GRAD=1` is not supported with MoK/FSDP.
+
 ## Configuration and data
 
 Shared settings: 4 nodes × 8 GPUs, TP1/PP1/CP8/DP4/EP8/ETP1, 48 layers, MTP1, GBS32/MBS1, BF16 Adam, FSDP `optim_grads_params`, and seed9714. Vision, projection, PLE and indexer parameters are frozen. The recipes enable full uniform recompute2, DoSA ordinal-full, CuTe, HC Triton mix and head recomputation.

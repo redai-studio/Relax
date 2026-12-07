@@ -44,11 +44,31 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
         SUBMISSION_ID="recipe-test-job",
     )
     env.update(overrides)
+    # These cases exercise recipe/manifest behavior, not the external GPU cluster.
+    # Intercept only the architecture probe; all actual recipe Python still runs.
+    import shlex
+    import sys
+
+    shim = tmp_path / "python-boundary"
+    shim.mkdir(exist_ok=True)
+    executable = shim / "python3"
+    probe = ROOT / "scripts/tools/validate_mok_architecture.py"
+    executable.write_text(
+        f'#!/bin/sh\nif [ "$1" = {shlex.quote(str(probe))} ]; then exit 0; fi\n'
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    executable.chmod(0o755)
+    env["PATH"] = str(shim) + os.pathsep + env["PATH"]
     return subprocess.run(["bash", str(SCRIPTS / script), *extra], env=env, capture_output=True, text=True, timeout=60)
 
 
 def option(argv, name):
-    return argv[len(argv) - 1 - argv[::-1].index(name) + 1]
+    values = [
+        arg.split("=", 1)[1] if arg.startswith(name + "=") else argv[i + 1]
+        for i, arg in enumerate(argv)
+        if arg == name or arg.startswith(name + "=")
+    ]
+    return values[-1]
 
 
 def parse_recipe_args(monkeypatch, payload):
@@ -137,6 +157,7 @@ def test_wrappers_and_argument_forwarding(tmp_path, script, context):
         ({"RESUME": "yes"}, "RESUME must"),
         ({"RESUME": "1"}, "Set EXP_NAME"),
         ({"RESUME": "1", "EXP_NAME": "saved"}, "original checkpoint tracker"),
+        ({"RELAX_SKIP_NONFINITE_GRAD": "1"}, "incompatible with MoK/FSDP"),
     ],
 )
 def test_invalid_recipe_rejected_without_submission(tmp_path, overrides, fragment):
@@ -368,3 +389,63 @@ def test_mok_resume_preserves_training_horizon_and_allows_separate_output(tmp_pa
     ):
         invalid = run_recipe(tmp_path, RESUME="1", EXP_NAME="resumed", LOAD_DIR=str(source), **settings, **changed)
         assert invalid.returncode != 0 and "differs from the saved" in invalid.stderr
+
+
+@pytest.mark.parametrize("profile", ["native", "mok-fsdp-bf16"])
+def test_resume_accepts_symlink_to_existing_output(tmp_path, profile):
+    executable = tmp_path / "bin/ray"
+    executable.parent.mkdir()
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    settings = dict(
+        DRY_RUN="0",
+        EXP_NAME="saved",
+        SAVE_INTERVAL="100",
+        QWEN38_BACKEND_PROFILE=profile,
+        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
+    )
+    created = run_recipe(tmp_path, **settings)
+    assert created.returncode == 0, created.stderr
+    source = tmp_path / "save/saved"
+    (source / "latest_checkpointed_iteration.txt").write_text("99\n")
+    manifest = source / "recipe-config.json"
+    original = manifest.read_bytes()
+    alias = tmp_path / "checkpoint-alias"
+    alias.symlink_to(source, target_is_directory=True)
+    resumed = run_recipe(tmp_path, RESUME="1", LOAD_DIR=str(alias), **settings)
+    assert resumed.returncode == 0, resumed.stderr
+    assert manifest.read_bytes() == original
+
+
+@pytest.mark.parametrize("extra", [("--save-interval", "200"), ("--save-interval=200",)])
+def test_mok_resume_allows_cli_save_interval_change(tmp_path, extra):
+    executable = tmp_path / "bin/ray"
+    executable.parent.mkdir()
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    created = run_recipe(
+        tmp_path,
+        DRY_RUN="0",
+        EXP_NAME="reference",
+        SAVE_INTERVAL="180",
+        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
+        extra=("--save-interval", "180"),
+    )
+    assert created.returncode == 0, created.stderr
+    source = tmp_path / "save/reference"
+    (source / "latest_checkpointed_iteration.txt").write_text("179\n")
+    # Legacy 95d9e9d manifests duplicate CLI extras alongside semantic profile.argv.
+    manifest = source / "recipe-config.json"
+    legacy = json.loads(manifest.read_text())
+    legacy["extra_args"] = ["--save-interval", "180"]
+    manifest.write_text(json.dumps(legacy))
+    settings = dict(RESUME="1", EXP_NAME="resumed", LOAD_DIR=str(source), SAVE_INTERVAL="200")
+    resumed = run_recipe(tmp_path, extra=extra, **settings)
+    assert resumed.returncode == 0, resumed.stderr
+    assert option(json.loads(resumed.stdout)["argv"], "--save-interval") == "200"
+    changed = run_recipe(tmp_path, extra=(*extra, "--lr", "1e-4"), **settings)
+    assert changed.returncode != 0 and "differs from the saved" in changed.stderr
+    worker_env = '{"RELAX_QWEN38_QSA_SELECTOR_BACKEND":"torch"}'
+    for override in (("--train-env-vars", worker_env), (f"--train-env-vars={worker_env}",)):
+        changed = run_recipe(tmp_path, extra=(*extra, *override), **settings)
+        assert changed.returncode != 0 and "differs from the saved" in changed.stderr

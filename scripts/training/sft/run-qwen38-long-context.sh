@@ -22,6 +22,9 @@ case "${QWEN38_BACKEND_PROFILE}" in
     native|mok-fsdp-bf16) ;;
     *) echo 'QWEN38_BACKEND_PROFILE must be native or mok-fsdp-bf16' >&2; exit 2 ;;
 esac
+if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 && "${RELAX_SKIP_NONFINITE_GRAD:-0}" == 1 ]]; then
+    echo 'RELAX_SKIP_NONFINITE_GRAD=1 is incompatible with MoK/FSDP' >&2; exit 2
+fi
 export CONTEXT_LENGTH="${CONTEXT_LENGTH:-512k}"
 case "${CONTEXT_LENGTH}" in
     128k) SEQ_LENGTH=131072; CP_SIZE=8; budget=16384; transport=halo ;;
@@ -460,19 +463,38 @@ for arg in extra:
 profile = json.loads(os.environ["QWEN38_PROFILE_IDENTITY_JSON"])
 if profile:
     identity["profile"] = profile
+    # Keep CLI overrides such as --train-env-vars in the identity, while
+    # allowing save cadence changes just as profile.argv does.
+    def resume_extra_args(argv):
+        result = []
+        extra = iter(argv)
+        for arg in extra:
+            key, separator, _ = arg.partition("=")
+            if key == "--save-interval":
+                if not separator:
+                    next(extra)
+            else:
+                result.append(arg)
+        return result
+
+    identity["extra_args"] = resume_extra_args(identity["extra_args"])
 source = Path(os.environ["LOAD_DIR"])
+same_output = root.resolve() == source.resolve()
 tracker = source / "latest_checkpointed_iteration.txt"
 manifest = source / "recipe-config.json"
 if resume:
     if not tracker.is_file() or not manifest.is_file():
         raise SystemExit("Resume requires the original checkpoint tracker and recipe-config.json")
-    if json.loads(manifest.read_text()) != identity:
+    saved_identity = json.loads(manifest.read_text())
+    if profile and saved_identity.get("profile"):
+        saved_identity["extra_args"] = resume_extra_args(saved_identity.get("extra_args", []))
+    if saved_identity != identity:
         raise SystemExit("Resume recipe differs from the saved configuration; keep context length, data and training settings unchanged")
 elif (root / "latest_checkpointed_iteration.txt").exists():
     raise SystemExit("Checkpoint already exists: use RESUME=1 or choose a new EXP_NAME")
-if resume and root != source and (root / "latest_checkpointed_iteration.txt").exists():
+if resume and not same_output and (root / "latest_checkpointed_iteration.txt").exists():
     raise SystemExit("Resume output already has checkpoints; choose a fresh EXP_NAME")
-if not dry and (not resume or root != source):
+if not dry and (not resume or not same_output):
     root.mkdir(parents=True, exist_ok=True)
     (root / "recipe-config.json").write_text(json.dumps(identity, indent=2) + "\n")
 PYIDENTITY
@@ -504,6 +526,10 @@ PYDRY
 fi
 
 cd "${RELAX}"
+if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
+    RAY_ADDRESS=auto python3 "${RELAX_ROOT}/scripts/tools/validate_mok_architecture.py"
+fi
+
 mkdir -p "${SAVE_DIR}/${EXP_NAME}/logs"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --submission-id "${SUBMISSION_ID}" \

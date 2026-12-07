@@ -2,6 +2,8 @@
 
 现有长上下文 SFT 入口默认使用 MoK BF16/FSDP，在 32 张 Blackwell 上支持 128K–1M。512K/1M 继续使用原脚本名，无需设置额外 profile。运行环境需包含 MoK/FSDP、HC/head 重计算、PLE 分块和 checkpoint 输入卸载实现。
 
+当前镜像的 MoK wheel 仅编译 **SM103**。SM100 设备，不能使用该 wheel。入口在提交前检查所有存活 GPU 节点的计算能力；`DRY_RUN=1` 不做硬件检查。其他架构需使用兼容的 MoK 构建或 native 配置。MoK/FSDP 不支持 `RELAX_SKIP_NONFINITE_GRAD=1`。
+
 ## 配置与数据
 
 共同配置：4 节点 × 8 GPU，TP1/PP1/CP8/DP4/EP8/ETP1，48 层、MTP1、GBS32/MBS1，BF16 Adam，FSDP `optim_grads_params`，seed9714。冻结 vision、projection、PLE 和 indexer；使用 full uniform recompute2、DoSA ordinal-full、CuTe、HC Triton mix 和 head 重计算。
