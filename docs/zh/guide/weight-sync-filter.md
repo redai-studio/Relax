@@ -77,6 +77,27 @@ bash scripts/entrypoint/ray-job.sh scripts/training/text/run-qwen38-flash-next-8
 
 独立对照使用不同的 `EXP_NAME`，避免加载另一组的 checkpoint。脚本将保存和恢复路径设为 `$SAVE_DIR/$EXP_NAME`。取消设置 `RAY_NO_WAIT` 或将其设为空时，提交会阻塞等待 Ray Job 完成；任何非空值（包括 `0`）都会异步提交。
 
+## Qwen4 冻结 PLE 模板
+
+Qwen4-35B-A3B 使用现有 Qwen4 Bridge 和 `scripts/models/qwen4-35B-A3B.sh` 的模型配置。在包含 Rollout 接收方的 Qwen4 训练命令中，可加入以下配置：
+
+```bash
+# 当前 Megatron 依赖与 Qwen3.8 共用此 CPU offload 环境变量。
+export QWEN38_PLE_CPU_OFFLOAD=1
+
+# 合并到已有训练参数；保留其它 train-env-vars 字段和冻结规则。
+--megatron-to-hf-mode bridge \
+--train-env-vars '{"QWEN38_PLE_CPU_OFFLOAD":"1"}' \
+--freeze-params-name-list 'self_attention\.indexer\.' '(^|\.)per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$' \
+--qwen4-skip-frozen-ple-sync
+```
+
+`--qwen4-skip-frozen-ple-sync` 默认关闭，与 Qwen3.8 专用选项复用同一套表名匹配、跨 rank 冻结和 CPU 检查。只省略 `ngram_embedding.weight` 大表，不省略整个 PLE 模块；PLE 投影、卷积等其它权重可以继续训练和同步。无需同时传入 Qwen3.8 专用选项或重复填写通用省传正则。
+
+CPU offload 仍使用 `QWEN38_PLE_CPU_OFFLOAD`，不是 `QWEN4_PLE_CPU_OFFLOAD`。`--train-env-vars` 将其配置到训练 worker；已有 JSON 字段应合并，避免重复声明覆盖其它配置。模型和数据路径、并行方式及资源分配沿用原 Qwen4 训练配置。现有 Qwen4 SFT 脚本没有 Rollout 接收方，不能用它验证权重同步省传。
+
+Qwen4 同样保留首次全量、接收方重建后重新全量以及推理权重卸载的备份要求。此选项不改变模型加载和权重映射，也不提供任意冻结参数的自动省传。
+
 ## 推理端权重卸载
 
 同时使用省传和 `--offload-rollout` 时，推理端必须保留已收到的权重。Relax 会自动启用 SGLang 的**整模 CPU 权重备份**，而非只备份被跳过的 PLE；这会增加主机内存占用。若通过 SGLang 配置将该备份关闭，启动会拒绝此组合。

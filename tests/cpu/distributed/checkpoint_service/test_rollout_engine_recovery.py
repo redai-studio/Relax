@@ -278,6 +278,8 @@ def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology:
         backend = object.__new__(module.DeviceDirectBackend)
         backend.role_info = object()
         backend.args = SimpleNamespace(rollout_num_gpus_per_engine=1, hybrid=False, offload_rollout=False)
+        backend.param_filter = module.WeightSyncFilter(backend.args, [])
+        backend.param_filter.complete(("rollout", "raw"))
         backend.backend_type = "nccl"
         backend._megatron = SimpleNamespace(
             mpu=SimpleNamespace(
@@ -300,6 +302,7 @@ def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology:
         except Exception as error:
             outcome["error"] = f"{type(error).__name__}: {error}"
         outcome["recipients"] = sorted(map(int, backend.rollout_engines)) if rank % 2 == 0 else None
+        outcome["initialized_consumers"] = sorted(backend.param_filter.completed)
         outcome["signature_matches"] = (
             backend._rollout_topology_signature == backend._rollout_topology_signature_of(backend.rollout_topology)
             if rank % 2 == 0
@@ -364,6 +367,8 @@ def test_rollout_recovery_agrees_across_gloo_ranks(case: str, monkeypatch: pytes
             assert "worker_error" not in result, result
             outcomes = result["outcomes"]
             errors = [item["error"] for item in outcomes]
+            initialized = ["raw", "rollout"] if case in ("reuse", "all_unhealthy") else ["raw"]
+            assert all(item["initialized_consumers"] == initialized for item in outcomes), outcomes
             records = list(state.records)
             assert not any(item.get("late") for item in records), "health overlapped serving mutation"
             assert {item["source"] for item in records if item["op"] == "health"} == {0}

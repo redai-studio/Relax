@@ -14,7 +14,9 @@ import torch.distributed as dist
 class WeightSyncFilter:
     def __init__(self, args: Namespace, model: Sequence[torch.nn.Module]) -> None:
         self.patterns = [re.compile(pattern) for pattern in getattr(args, "weight_sync_skip_params", None) or []]
-        self._qwen38 = getattr(args, "qwen38_skip_frozen_ple_sync", False)
+        self._frozen_ple = getattr(args, "qwen38_skip_frozen_ple_sync", False) or getattr(
+            args, "qwen4_skip_frozen_ple_sync", False
+        )
         self._model = model
         self._fsdp_turbo = getattr(args, "train_backend", "megatron") == "fsdp_turbo"
         self.completed: set[str] = set()
@@ -27,13 +29,13 @@ class WeightSyncFilter:
         return self.active and self.matches(name)
 
     def begin(self, consumers: Sequence[str], process_group: dist.ProcessGroup) -> None:
-        if self._qwen38:
-            from relax.models.qwen3_8.weight_sync import frozen_ple_skip_pattern
+        if self._frozen_ple:
+            from .ple_filter import frozen_ple_skip_pattern
 
             pattern = frozen_ple_skip_pattern(self._model, process_group, fsdp_turbo=self._fsdp_turbo)
             if pattern is not None:
                 self.patterns.append(re.compile(pattern))
-            self._qwen38 = False
+            self._frozen_ple = False
         self.active = False
         if self.patterns:
             # A source can discover a replacement independently of its TP peers.

@@ -45,7 +45,9 @@ def test_qwen38_skip_requires_offloaded_frozen_table(monkeypatch, offload, buffe
     assert (pattern is not None) is expected
 
 
-@pytest.mark.parametrize("flag", ["--weight-sync-skip-params", "--qwen38-skip-frozen-ple-sync"])
+@pytest.mark.parametrize(
+    "flag", ["--weight-sync-skip-params", "--qwen38-skip-frozen-ple-sync", "--qwen4-skip-frozen-ple-sync"]
+)
 def test_param_filter_bootstraps_each_consumer(arguments_module, monkeypatch, flag):
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
     arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **kwargs: parser)
@@ -54,8 +56,15 @@ def test_param_filter_bootstraps_each_consumer(arguments_module, monkeypatch, fl
     argv = [flag, r"ngram_embedding\.weight$"] if flag == "--weight-sync-skip-params" else [flag]
     args = parser.parse_args(argv)
     monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
-    policy = WeightSyncFilter(args, [_table_model(buffer=True)])
-    name = "decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    model = _table_model(buffer=True)
+    prefix = ""
+    if flag == "--qwen4-skip-frozen-ple-sync":
+        wrapped = torch.nn.Module()
+        wrapped.add_module("language_model", model)
+        model = wrapped
+        prefix = "language_model."
+    policy = WeightSyncFilter(args, [model])
+    name = prefix + "decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
     policy.begin(("rollout",), object())
     assert not policy.should_skip(name)
     policy.complete(("rollout",))

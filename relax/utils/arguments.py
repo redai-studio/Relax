@@ -1178,6 +1178,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "Rollout weight offload requires a full-model CPU backup on inference workers.",
             )
             parser.add_argument(
+                "--qwen4-skip-frozen-ple-sync",
+                action="store_true",
+                help="Skip frozen, CPU-offloaded Qwen4 PLE tables after the first successful full sync. "
+                "Uses the shared QWEN38_PLE_CPU_OFFLOAD environment setting; "
+                "rollout weight offload requires a full-model CPU backup on inference workers.",
+            )
+            parser.add_argument(
                 "--use-direct-gpu-weight-sync",
                 action="store_true",
                 help=(

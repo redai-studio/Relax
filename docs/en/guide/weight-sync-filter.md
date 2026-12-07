@@ -77,6 +77,27 @@ bash scripts/entrypoint/ray-job.sh scripts/training/text/run-qwen38-flash-next-8
 
 Use separate `EXP_NAME` values for independent comparisons to avoid loading another run's checkpoint. The script saves and resumes from `$SAVE_DIR/$EXP_NAME`. Unset `RAY_NO_WAIT` or set it to an empty value to block until the Ray Job finishes. Any nonempty value, including `0`, submits asynchronously.
 
+## Qwen4 frozen PLE template
+
+Qwen4-35B-A3B uses the existing Qwen4 Bridge and the model configuration in `scripts/models/qwen4-35B-A3B.sh`. Add the following configuration to a Qwen4 training command that has Rollout receivers:
+
+```bash
+# The current Megatron dependency shares this CPU offload variable with Qwen3.8.
+export QWEN38_PLE_CPU_OFFLOAD=1
+
+# Merge into existing arguments, preserving other train-env-vars fields and freeze rules.
+--megatron-to-hf-mode bridge \
+--train-env-vars '{"QWEN38_PLE_CPU_OFFLOAD":"1"}' \
+--freeze-params-name-list 'self_attention\.indexer\.' '(^|\.)per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$' \
+--qwen4-skip-frozen-ple-sync
+```
+
+`--qwen4-skip-frozen-ple-sync` is disabled by default. It reuses the same table-name matching and all-rank frozen/CPU checks as the Qwen3.8 option. It omits only the large `ngram_embedding.weight` table, rather than the entire PLE module. Other PLE weights, including projections and convolutions, can continue to train and synchronize. There is no need to add the Qwen3.8 option or repeat the generic omission pattern.
+
+CPU offload still uses `QWEN38_PLE_CPU_OFFLOAD`, not `QWEN4_PLE_CPU_OFFLOAD`. `--train-env-vars` configures training workers; merge existing JSON fields instead of overwriting them with repeated declarations. Keep the model and dataset paths, parallelism, and resource allocation from the existing Qwen4 training configuration. The existing Qwen4 SFT script has no Rollout receivers and cannot validate weight synchronization omission.
+
+Qwen4 retains the initial full synchronization, full synchronization after receiver replacement, and backup requirements for inference weight offload. This option does not change model loading or weight mappings and does not automatically omit arbitrary frozen parameters.
+
 ## Rollout weight offload
 
 When omission is combined with `--offload-rollout`, inference workers must preserve the weights they have received. Relax automatically enables SGLang's **whole-model CPU weight backup**, rather than backing up only the omitted PLE tables. This increases host memory use. Startup rejects SGLang overrides that disable this backup for the combination.
