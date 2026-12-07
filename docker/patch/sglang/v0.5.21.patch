@@ -18234,19 +18234,23 @@ new mode 100644
 diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
 --- a/python/sglang/srt/managers/tokenizer_control_mixin.py
 +++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
-@@ -334,9 +334,12 @@
-         self: TokenizerManager, timeout_s: Optional[float] = None
+@@ -334,9 +334,16 @@
+         self: TokenizerManager, timeout_s: Optional[float] = None, lookup_attempt: Optional[str] = None
      ) -> FlushCacheReqOutput:
          self.auto_create_handle_loop()
 -        result = (
--            await self.flush_cache_communicator(FlushCacheReqInput(timeout_s=timeout_s))
+-            await self.flush_cache_communicator(FlushCacheReqInput(timeout_s=timeout_s, lookup_attempt=lookup_attempt))
 -        )[0]
 +        results = await self.flush_cache_communicator(
-+            FlushCacheReqInput(timeout_s=timeout_s)
++            FlushCacheReqInput(timeout_s=timeout_s, lookup_attempt=lookup_attempt)
 +        )
 +        # Every Attention-DP cache must be idle before weight/cache mutation.
 +        success, message = FanOutCommunicator.merge_results(results)
-+        result = FlushCacheReqOutput(success=success, message=message)
++        result = FlushCacheReqOutput(
++            success=success,
++            message=message,
++            lookup_members=results[0].lookup_members if success else None,
++        )
          if result.success and self.mm_processor is not None:
              self.mm_processor.clear_preprocess_cache()
          return result

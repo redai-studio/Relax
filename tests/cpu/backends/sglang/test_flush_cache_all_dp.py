@@ -36,9 +36,10 @@ def control(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replies", [(True, True), (True, False), (False, True), (False, False)])
-async def test_flush_requires_every_attention_dp_ack(control, replies):
+@pytest.mark.parametrize("replies", [(True, True), (True, False), (False, True), (False, False), (True,), (False,)])
+async def test_flush_requires_every_attention_dp_ack(control, replies, monkeypatch):
     module = control
+    monkeypatch.setattr(module, "get_parallel", lambda: SimpleNamespace(dp_size=len(replies)))
     manager = module.TokenizerControlMixin()
     request_ready, requests = asyncio.Event(), []
 
@@ -51,16 +52,23 @@ async def test_flush_requires_every_attention_dp_ack(control, replies):
     manager.auto_create_handle_loop = Mock()
     manager.mm_processor = SimpleNamespace(clear_preprocess_cache=Mock())
     manager.init_communicators()
-    task = asyncio.create_task(manager.flush_cache(timeout_s=0.5))
+    lookup_attempt = "lookup" if len(replies) == 1 else None
+    members = [{"uuid": "lookup-gpu"}] if lookup_attempt else None
+    task = asyncio.create_task(manager.flush_cache(timeout_s=0.5, lookup_attempt=lookup_attempt))
     try:
         await asyncio.wait_for(request_ready.wait(), 1)
         assert len(requests) == 1 and requests[0].timeout_s == 0.5
-        manager._result_dispatcher(module.FlushCacheReqOutput(success=replies[0], message="rank0"))
-        await asyncio.sleep(0)
-        assert not task.done(), "flush returned before the second DP reply"
-        manager._result_dispatcher(module.FlushCacheReqOutput(success=replies[1], message="rank1"))
+        assert requests[0].lookup_attempt == lookup_attempt
+        manager._result_dispatcher(
+            module.FlushCacheReqOutput(success=replies[0], message="rank0", lookup_members=members)
+        )
+        if len(replies) == 2:
+            await asyncio.sleep(0)
+            assert not task.done(), "flush returned before the second DP reply"
+            manager._result_dispatcher(module.FlushCacheReqOutput(success=replies[1], message="rank1"))
         result = await asyncio.wait_for(task, 1)
         assert result.success is all(replies)
+        assert result.lookup_members == (members if all(replies) else None)
         assert manager.mm_processor.clear_preprocess_cache.call_count == int(all(replies))
     finally:
         task.cancel()
