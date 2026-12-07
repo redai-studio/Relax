@@ -2337,7 +2337,7 @@ index e9a5b93..bb74ab8 100644
  
          if _shadow_embedding:
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
-index 7ecba79..c0f9d6b 100644
+index 7ecba79..c30b49a 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 @@ -30,6 +30,7 @@ from megatron.core.fp8_utils import get_fp8_context
@@ -2351,7 +2351,7 @@ index 7ecba79..c0f9d6b 100644
 @@ -300,6 +301,13 @@ class Qwen3VLVisionTransformerBlock(TransformerBlock):
          #   is called here to be future-proof and corner-case-proof.
          hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
- 
+
 +        # Hyper connections (e.g. Qwen4-Exp gated residual): expand the single stream to
 +        # n streams at the block start, mirroring megatron.core TransformerBlock.forward.
 +        if self.config.enable_hyper_connections and self.pre_process:
@@ -2362,13 +2362,15 @@ index 7ecba79..c0f9d6b 100644
          if self.config.sequence_parallel:
              rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
          else:
-@@ -510,10 +518,44 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -510,10 +518,46 @@ class Qwen3VLTransformerBlock(TransformerBlock):
          # args for deepstack
          visual_pos_masks: Optional[torch.Tensor] = None,
          deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
 +    ):
 +        from relax.utils.env import Envs
 +        if any(getattr(layer, "_relax_qsa_attention_retained", False) for layer in self.layers):
++            if Envs.RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD:
++                raise ValueError("Checkpoint CPU offload requires native full-layer recomputation")
 +            from relax.models.qwen3_8.qsa_bridge_recompute import qsa_bridge_checkpointed_forward
 +
 +            return qsa_bridge_checkpointed_forward(self, hidden_states, attention_mask, context, context_mask, rotary_pos_emb, attention_bias, packed_seq_params, padding_mask, use_inner_fp8_context, visual_pos_masks, deepstack_visual_embeds)
@@ -2390,7 +2392,7 @@ index 7ecba79..c0f9d6b 100644
 +        deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
      ):
          """Forward method with activation checkpointing."""
- 
+
 +        checkpoint_mask = None
 +        if getattr(self.config, "_relax_qwen35_optimized", False):
 +            checkpoint_mask = tuple(getattr(packed_seq_params, "_qwen_recompute_mask"))
@@ -2407,7 +2409,7 @@ index 7ecba79..c0f9d6b 100644
              def custom_forward(
                  hidden_states,
                  attention_mask,
-@@ -527,32 +569,40 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -527,39 +571,47 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                  deepstack_visual_embeds = list(deepstack_visual_embeds_args) if deepstack_visual_embeds_args else None
                  for index in range(start, end):
                      layer = self._get_layer(index)
@@ -2445,7 +2447,7 @@ index 7ecba79..c0f9d6b 100644
 +                                packed_seq_params=packed_seq_params,
 +                                padding_mask=padding_mask,
 +                            )
- 
+
 -                        if self.pre_process and deepstack_visual_embeds is not None:
 -                            l_no = layer.layer_number - 1
 -                            if l_no in range(len(deepstack_visual_embeds)):
@@ -2466,9 +2468,35 @@ index 7ecba79..c0f9d6b 100644
 +                        if ple is not None:
 +                            ple.restore_checkpoint_state(previous_ple_state)
                  return hidden_states, context
- 
+
              return custom_forward
-@@ -613,7 +663,9 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+
+         deepstack_visual_embeds_tuple = tuple(deepstack_visual_embeds) if deepstack_visual_embeds else ()
+
+-        def checkpoint_handler(forward_func):
++        def native_checkpoint_handler(forward_func):
+             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
+             if self.config.fp8:
+                 return te_checkpoint(
+@@ -590,6 +642,17 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+                     *deepstack_visual_embeds_tuple,
+                 )
+
++        from relax.models.qwen3_8.checkpoint_offload import CheckpointPrefetchState, checkpoint_offload_context
++
++        prefetch_state = CheckpointPrefetchState()
++
++        def checkpoint_handler(forward_func):
++            with checkpoint_offload_context(
++                self, hidden_states, prefetch_state,
++                has_visual_inputs=visual_pos_masks is not None or bool(deepstack_visual_embeds),
++            ):
++                return native_checkpoint_handler(forward_func)
++
+         if self.config.recompute_method == "uniform":
+             # Uniformly divide the total number of Transformer layers and checkpoint
+             # the input activation of each divided chunk.
+@@ -613,7 +676,9 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                  if self.config.fp8 and not hidden_states.requires_grad:
                      recompute_skip_num_layers += 1
                  if (
@@ -2479,10 +2507,10 @@ index 7ecba79..c0f9d6b 100644
                      and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
                  ):
                      hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
-@@ -714,6 +766,13 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -714,6 +779,13 @@ class Qwen3VLTransformerBlock(TransformerBlock):
          #   is called here to be future-proof and corner-case-proof.
          hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
- 
+
 +        # Hyper connections (e.g. Qwen4-Exp gated residual): expand the single stream to
 +        # n streams at the block start, mirroring megatron.core TransformerBlock.forward.
 +        if self.config.enable_hyper_connections and self.pre_process:
@@ -2493,10 +2521,10 @@ index 7ecba79..c0f9d6b 100644
          if self.config.sequence_parallel:
              rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
          else:
-@@ -786,6 +845,11 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -786,6 +858,11 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                      ):
                          hidden_states = self.group_prefetch_offload_commit_async(hidden_states)
- 
+
 +        # MTP's gated-residual branch consumes the full residual-stream tensor;
 +        # the main LM head still consumes the contracted output below.
 +        if self.config.mtp_num_layers and self.post_process and self.config.enable_hyper_connections:
@@ -4114,12 +4142,81 @@ index 35f05a1..da0f02d 100644
                  model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
              ):
 diff --git a/megatron/core/optimizer/optimizer.py b/megatron/core/optimizer/optimizer.py
-index ffab708..8cec16a 100644
+index ffab708..bb714ef 100644
 --- a/megatron/core/optimizer/optimizer.py
 +++ b/megatron/core/optimizer/optimizer.py
-@@ -2334,6 +2334,11 @@ class ChainedOptimizer(MegatronOptimizer):
+@@ -372,6 +372,14 @@ class MegatronOptimizer(ABC):
+         for param in params:
+             if param_filter is not None and not param_filter(param):
+                 continue
++            is_fsdp = getattr(param, "__fsdp_param__", False)
++            if is_fsdp:
++                is_expert = param._megatron_fsdp_is_expert
++                owner_attribute = (
++                    'fsdp_expert_grad_norm_owner' if is_expert else 'fsdp_dense_grad_norm_owner'
++                )
++                if not getattr(self, owner_attribute, True):
++                    continue
+             if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8 or (
+                 # Megatron-FSDP always uses decoupled_grad with FusedAdam.
+                 self.config.use_precision_aware_optimizer
+@@ -392,11 +400,24 @@ class MegatronOptimizer(ABC):
+                 grad = param.grad
+             grad_not_none = grad is not None
+             is_not_shared = param_is_not_shared(param)
+-            is_not_tp_duplicate = tensor_parallel.param_is_not_tensor_parallel_duplicate(
+-                param,
+-                tp_group=getattr(self, 'tp_group', None),
+-                expert_tp_group=getattr(self, 'expert_tp_group', None),
+-            )
++            if is_fsdp:
++                # FSDP placements, not legacy TE flags, identify actual TP shards.
++                norm_tp_group = getattr(self, 'expert_tp_group' if is_expert else 'tp_group', None)
++                is_not_tp_duplicate = (
++                    param._megatron_fsdp_is_tp_sharded
++                    or (is_expert and norm_tp_group is None)
++                    or (
++                        norm_tp_group.rank() == 0
++                        if norm_tp_group is not None
++                        else parallel_state.get_tensor_model_parallel_rank() == 0
++                    )
++                )
++            else:
++                is_not_tp_duplicate = tensor_parallel.param_is_not_tensor_parallel_duplicate(
++                    param,
++                    tp_group=getattr(self, 'tp_group', None),
++                    expert_tp_group=getattr(self, 'expert_tp_group', None),
++                )
+             is_not_gtp_duplicate = tensor_parallel.param_is_not_gtp_duplicate(
+                 param,
+                 gtp_group=getattr(self, 'gtp_group', None),
+@@ -560,7 +581,9 @@ class MegatronOptimizer(ABC):
+         params = self.get_parameters()
+         return count_zeros_fp32(
+             params,
+-            grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
++            grad_stats_parallel_group=getattr(
++                self, 'grad_zero_count_parallel_group', self.get_grad_stats_parallel_group()
++            ),
+             use_decoupled_grad=self._uses_decoupled_grad(params),
+             tp_group=getattr(self, 'tp_group', None),
+             expert_tp_group=getattr(self, 'expert_tp_group', None),
+@@ -2251,7 +2274,11 @@ class ChainedOptimizer(MegatronOptimizer):
+                 params += optimizer.get_parameters()
+             return count_zeros_fp32(
+                 params,
+-                grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
++                grad_stats_parallel_group=getattr(
++                    self.chained_optimizers[0],
++                    'grad_zero_count_parallel_group',
++                    self.get_grad_stats_parallel_group(),
++                ),
+                 use_decoupled_grad=self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+                 or (
+                     # Megatron-FSDP always uses decoupled_grad with FusedAdam.
+@@ -2334,6 +2361,11 @@ class ChainedOptimizer(MegatronOptimizer):
              return False, None, None
- 
+
          grad_norm = self.get_grad_norm()
 +        _relax_threshold_norm = grad_norm
 +        if getattr(self, "_relax_qwen35_optimized", False):
@@ -4127,9 +4224,9 @@ index ffab708..8cec16a 100644
 +
 +            _relax_threshold_norm = finite_norm(grad_norm)
          should_skip_update = False
- 
+
          should_clip = any(
-@@ -2394,7 +2399,7 @@ class ChainedOptimizer(MegatronOptimizer):
+@@ -2394,7 +2426,7 @@ class ChainedOptimizer(MegatronOptimizer):
              if (
                  main_params
                  and math.isfinite(grad_norm_skip_threshold)
@@ -4278,7 +4375,7 @@ index 41fb343..81ac69d 100644
              DSAIndexerLossAutoScaler,
          )
 diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
-index 0ee01f0..f0c38b9 100644
+index 0ee01f0..b0f8e13 100644
 --- a/megatron/core/recompute.py
 +++ b/megatron/core/recompute.py
 @@ -1,5 +1,5 @@
@@ -4286,12 +4383,21 @@ index 0ee01f0..f0c38b9 100644
 -from contextlib import nullcontext
 +from contextlib import ExitStack, nullcontext
  from typing import List, Optional, Set, Tuple, Union
- 
+
  from torch import Tensor
-@@ -61,7 +61,17 @@ def checkpointed_forward(
+@@ -56,12 +56,26 @@ def checkpointed_forward(
+         extract_layer_indices = set()
+     intermediate_hidden_states: List[Tensor] = []
+
++    from relax.models.qwen3_8.checkpoint_offload import CheckpointPrefetchState, checkpoint_offload_context
++
++    prefetch_state = CheckpointPrefetchState()
++
+     # Wrap non-dual RoPE to tuple to unify custom_forward interface.
+     is_dual_rope = isinstance(rotary_pos_emb, (tuple, list))
      assert not is_dual_rope or len(rotary_pos_emb) == 2, "Dual RoPE input length is not equal to 2"
      rotary_pos_emb = rotary_pos_emb if is_dual_rope else (None, rotary_pos_emb)
- 
+
 +    recompute_mask = None
 +    if getattr(self.config, "_relax_qwen35_optimized", False):
 +        recompute_mask = tuple(getattr(packed_seq_params, "_qwen_recompute_mask"))
@@ -4306,7 +4412,7 @@ index 0ee01f0..f0c38b9 100644
          def custom_forward(
              hidden_states,
              attention_mask,
-@@ -133,7 +143,12 @@ def checkpointed_forward(
+@@ -133,7 +147,12 @@ def checkpointed_forward(
                          if input_ids_by_layout is not None
                          else input_ids
                      )
@@ -4320,7 +4426,7 @@ index 0ee01f0..f0c38b9 100644
                      if isinstance(layer, TransformerLayer):
                          hidden_states, context = layer(**layer_kwargs)
                      elif getattr(layer, "supports_hybrid_recompute_kwargs", False):
-@@ -185,6 +200,9 @@ def checkpointed_forward(
+@@ -185,6 +204,9 @@ def checkpointed_forward(
      def chunk_runner(start: int, end: int, use_checkpoint: bool):
          nonlocal hidden_states, context
          cf = custom(start, end)
@@ -4330,7 +4436,29 @@ index 0ee01f0..f0c38b9 100644
          if use_checkpoint and self.config.enable_mhc_connections:
              # mHC expands the block input and its zero-dropout BDA path can return views.
              # Distributed activation checkpointing replaces the first input's .data, which
-@@ -246,6 +264,8 @@ def checkpointed_forward(
+@@ -203,13 +225,14 @@ def checkpointed_forward(
+             input_ids,
+         )
+         if use_checkpoint:
+-            hidden_states, context = precision_aware_checkpoint(
+-                cf,
+-                self.config,
+-                self.pg_collection.tp,
+-                *args,
+-                distribute_saved_activations=self.config.distribute_saved_activations,
+-            )
++            with checkpoint_offload_context(self, hidden_states, prefetch_state):
++                hidden_states, context = precision_aware_checkpoint(
++                    cf,
++                    self.config,
++                    self.pg_collection.tp,
++                    *args,
++                    distribute_saved_activations=self.config.distribute_saved_activations,
++                )
+         else:
+             # Note: original block-branch no-checkpoint path omitted padding_mask
+             # (relied on its default=None); restored here for consistency.
+@@ -246,6 +269,8 @@ def checkpointed_forward(
                  layer_idx >= recompute_skip_num_layers
                  and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
              )
@@ -4575,22 +4703,46 @@ index 38531a0..66dee14 100644
              cu_seqlens_q = None
 
 diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
-index 6c66153..eccf722 100644
+index 6c66153..00f433f 100644
 --- a/megatron/core/ssm/gated_delta_net/gdn.py
 +++ b/megatron/core/ssm/gated_delta_net/gdn.py
-@@ -176,7 +176,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -32,6 +32,7 @@ from megatron.core.ssm.gated_delta_net.common import (
+     get_parameter_local_cp,
+     l2norm,
+ )
++from megatron.core.ssm.gated_delta_net.gate_precision import bf16_exp
+ from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
+ from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
+     causal_conv1d_varlen_carry_states,
+@@ -79,6 +80,9 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+
+     def _setup_variant_attrs(self):
+         """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
++        from relax.utils.env import Envs
++
++        self._gdn_bf16_exp_enabled = Envs.RELAX_QWEN38_GDN_BF16_EXP
+         self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
+         if self.config.deterministic_mode and self.gdn_pre_gated_delta_rule_fusion:
+             raise ValueError(
+@@ -175,8 +179,15 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+         """Compute the per-head log-decay g and the write strength beta."""
          # ``gate_feats`` arrives in ``in_proj_split_names`` order: beta, then alpha.
          beta, alpha = gate_feats
-         g = -A_log_local_cp.exp() * F.softplus(alpha.float() + dt_bias_local_cp)  # In fp32
+-        g = -A_log_local_cp.exp() * F.softplus(alpha.float() + dt_bias_local_cp)  # In fp32
 -        beta = beta.float().sigmoid()
++        if getattr(self, "_gdn_bf16_exp_enabled", False) and alpha.dtype == torch.bfloat16:
++            a_exp = bf16_exp(A_log_local_cp)
++        else:
++            a_exp = A_log_local_cp.exp()
++        g = -a_exp * F.softplus(alpha.float() + dt_bias_local_cp)  # In fp32
 +        # Ordinary Qwen3.5/Next retains FP32 gates and non-saturated gradients.
 +        if self.config.linear_attention_beta_in_fp32:
 +            beta = beta.float()
 +        beta = beta.sigmoid()
          return g, {"beta": beta.contiguous()}
- 
+
      def _apply_gated_norm(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-@@ -201,7 +204,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -201,7 +212,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
          # Output gate. In the fused pre-GDR path, gate is a strided view of
          # qkvzba's Z channels. Keep it 4-D so this pointwise operation reads Z
          # through its strides instead of reshape() materializing a copy.
@@ -4598,8 +4750,8 @@ index 6c66153..eccf722 100644
 +        y = y * self.gate_act_fn(gate.float())
          y = y.to(x_dtype)
          return y
- 
-@@ -766,7 +769,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+
+@@ -766,7 +777,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
          """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
          # Input projection
          nvtx_range_push(suffix="in_proj")
@@ -4610,9 +4762,9 @@ index 6c66153..eccf722 100644
 +        else:
 +            qkvzba, _ = self.in_proj(hidden_states)
          nvtx_range_pop(suffix="in_proj")
- 
+
          qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
-@@ -827,21 +834,29 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -827,21 +842,29 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                      "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. Padding "
                      "chunk-local causal-conv inputs can change later chunk numerics."
                  )
@@ -4643,7 +4795,7 @@ index 6c66153..eccf722 100644
 +                )
              kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
              nvtx_range_pop(suffix="pre_gated_delta_rule")
- 
+
          nvtx_range_push(suffix="gated_delta_rule")
 -        core_attn_out, _ = self.gated_delta_rule(
 +        rule = self.gated_delta_rule
@@ -4653,8 +4805,8 @@ index 6c66153..eccf722 100644
              **kernel_inputs,
              initial_state=None,
              output_final_state=False,
-@@ -883,7 +898,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
- 
+@@ -883,7 +906,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+
          # Output projection
          nvtx_range_push(suffix="out_proj")
 -        out, out_bias = self.out_proj(norm_out)
@@ -4664,12 +4816,12 @@ index 6c66153..eccf722 100644
 +        else:
 +            out, out_bias = self.out_proj(norm_out)
          nvtx_range_pop(suffix="out_proj")
- 
+
          if self.recompute_norm_out and self.training:
-@@ -929,6 +948,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -929,6 +956,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
      ):
          """Prepare QKV, gate, beta, and decay tensors before the gated delta rule."""
- 
+
 +        if getattr(self.config, "_relax_qwen35_optimized", False):
 +            from relax.models.qwen3_5.gdn_preprocessing import pre
 +            return pre(self, qkvzba, batch, seq_len, cp_size_headwise,
@@ -7536,16 +7688,40 @@ index 0000000..580cbd9
 +    )
 +    return reduced * loss_coeff
 diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/transformer/hyper_connection.py
-index 3d88d5d..b9547e2 100644
+index 3d88d5d..396539d 100644
 --- a/megatron/core/transformer/hyper_connection.py
 +++ b/megatron/core/transformer/hyper_connection.py
-@@ -990,6 +990,266 @@ class HyperConnectionModule(MegatronModule):
+@@ -990,6 +990,296 @@ class HyperConnectionModule(MegatronModule):
          return output
 
 
 +# ============================================================================
 +# Gated Residual (Qwen4-Exp / Qwen3.8-Flash-Next hyper-connections)
 +# ============================================================================
++
++
++def _checkpoint_gated_residual_head(module, hidden_states):
++    """Opt-in native head recomputation; replay preserves FSDP module hooks."""
++    from relax.utils.env import Envs
++
++    if (
++        not Envs.RELAX_QWEN38_HC_HEAD_RECOMPUTE
++        or not module.training
++        or not torch.is_grad_enabled()
++        or not hidden_states.requires_grad
++    ):
++        return None
++    from megatron.core.tensor_parallel import checkpoint
++    from megatron.core.tensor_parallel.random import is_checkpointing
++    from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
++
++    if is_checkpointing() or is_graph_warmup() or is_graph_capturing():
++        return None
++    if not module.config.bf16 or module.config.fp8 or module.config.fp4:
++        raise ValueError("HC head recomputation requires BF16")
++    # Re-enter __call__ on replay: invoking forward directly would bypass
++    # the pre-forward parameter-gather hooks on non-unit FSDP modules.
++    return checkpoint(module, False, hidden_states)
 +
 +
 +def gated_residual_group_rmsnorm(x: Tensor, weight: Tensor, n: int, eps: float) -> Tensor:
@@ -7595,6 +7771,9 @@ index 3d88d5d..b9547e2 100644
 +    """Normalize flattened MTP hidden streams, matching the SGLang draft model."""
 +
 +    def forward(self, hidden_states: Tensor) -> Tensor:
++        checkpointed = _checkpoint_gated_residual_head(self, hidden_states)
++        if checkpointed is not None:
++            return checkpointed
 +        shape = hidden_states.shape
 +        assert shape[-2:] == (self.num_streams, self.hidden_size)
 +        # MTP normalizes n*H jointly; backbone HC keeps independent stream norms.
@@ -7799,6 +7978,9 @@ index 3d88d5d..b9547e2 100644
 +
 +    def forward(self, hidden_states: Tensor) -> Tensor:  # type: ignore[override]
 +        """[s, b, n*C] streams -> [s, b, C] mixed output."""
++        checkpointed = _checkpoint_gated_residual_head(self, hidden_states)
++        if checkpointed is not None:
++            return checkpointed
 +        block_input, _ = self._mix(hidden_states)
 +        return block_input
 +
@@ -9301,10 +9483,10 @@ index 0000000..37e3800
 +    return output
 diff --git a/megatron/core/transformer/ple_input_halo_cp.py b/megatron/core/transformer/ple_input_halo_cp.py
 new file mode 100644
-index 0000000..382a117
+index 0000000..f70f7f9
 --- /dev/null
 +++ b/megatron/core/transformer/ple_input_halo_cp.py
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,252 @@
 +# Copyright (c) 2026 Relax Authors. All Rights Reserved.
 +"""Frozen TP1 PLE with input halos and owner-preserving backward.
 +
@@ -9406,16 +9588,20 @@ index 0000000..382a117
 +    else:
 +        raise ValueError("PLE transport must be halo or full")
 +    embeddings = layer.ple_embedding(layer._ngram_ids.index_select(1, indices)).to(x.dtype)
-+    key = norm(layer.key_proj(embeddings), layer.norm_key.weight, layer.n, layer.norm_eps)
++    from relax.utils.env import Envs
++
++    chunk_rows = Envs.RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS
++    if chunk_rows < 0:
++        raise ValueError("PLE pointwise chunk rows must be nonnegative")
++    raw_key = layer.key_proj(embeddings)
 +    value = layer.value_proj(embeddings)
-+    query = norm(x, layer.norm_query.weight, layer.n, layer.norm_eps)
-+    shape = (*x.shape[:2], layer.n, layer.hidden_size)
-+    gate = (key.float().view(shape) * query.float().view(shape)).sum(-1, keepdim=True) / math.sqrt(
-+        layer.hidden_size
-+    )
-+    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-+    gated = (torch.sigmoid(gate) * value.float().unsqueeze(-2)).to(x.dtype).reshape_as(x)
-+    normalized = norm(gated, layer.norm_conv.weight, layer.n, layer.norm_eps)
++    if chunk_rows > 0:
++        gated, normalized = _chunked_pointwise(layer, x, raw_key, value, chunk_rows)
++    else:
++        gated, normalized = _pointwise(
++            x, raw_key, value, layer.norm_key.weight, layer.norm_query.weight,
++            layer.norm_conv.weight, layer.n, layer.hidden_size, layer.norm_eps,
++        )
 +    # Invalid prefix outputs are discarded; each retained output has its complete
 +    # document-bounded halo in the same interval. Document starts retain zero padding.
 +    position_tensor = torch.tensor(positions, device=x.device, dtype=torch.long).view(-1, 1)
@@ -9518,6 +9704,41 @@ index 0000000..382a117
 +    # when a later microbatch is prepared before an earlier one recomputes.
 +    layer._cp_packed_seq_params.ple_input_halo_lengths = lengths
 +    layer._cp_packed_seq_params.ple_input_halo_packed = packed
++
++
++def _chunked_pointwise(layer, x, raw_key, value, rows):
++    """Checkpoint independent rows; convolution and its adjoint stay unpartitioned."""
++    from torch.utils.checkpoint import checkpoint
++
++    # Frozen FSDP views may be released after forward; retain only small owned copies.
++    key_weight = layer.norm_key.weight.detach().clone()
++    query_weight = layer.norm_query.weight.detach().clone()
++    conv_weight = layer.norm_conv.weight.detach().clone()
++    n, channels, eps = layer.n, layer.hidden_size, layer.norm_eps
++
++    def pointwise(hidden, key_raw, values):
++        return _pointwise(hidden, key_raw, values, key_weight, query_weight, conv_weight, n, channels, eps)
++
++    pieces = []
++    # One SplitBackward joins all input gradients instead of zero-filling a
++    # full-sized input gradient for every independent SliceBackward.
++    for inputs in zip(x.split(rows, dim=0), raw_key.split(rows, dim=0), value.split(rows, dim=0)):
++        if torch.is_grad_enabled() and any(t.requires_grad for t in inputs):
++            pieces.append(checkpoint(pointwise, *inputs, use_reentrant=False, preserve_rng_state=False))
++        else:
++            pieces.append(pointwise(*inputs))
++    return tuple(torch.cat([piece[i] for piece in pieces], dim=0) for i in range(2))
++
++
++def _pointwise(hidden, key_raw, values, key_weight, query_weight, conv_weight, n, channels, eps):
++    key = norm(key_raw, key_weight, n, eps)
++    query = norm(hidden, query_weight, n, eps)
++    shape = (*hidden.shape[:2], n, channels)
++    gate = (key.float().view(shape) * query.float().view(shape)).sum(-1, keepdim=True) / math.sqrt(channels)
++    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
++    gated = (torch.sigmoid(gate) * values.float().unsqueeze(-2)).to(hidden.dtype).reshape_as(hidden)
++    normalized = norm(gated, conv_weight, n, eps)
++    return gated, normalized
 diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/transformer/transformer_block.py
 index 7b53fae..9d8e9d5 100755
 --- a/megatron/core/transformer/transformer_block.py
@@ -9564,13 +9785,13 @@ index 7b53fae..9d8e9d5 100755
          """Set input tensor to be used instead of forward()'s input.
  
 diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
-index 6f16f80..725fec3 100644
+index 6f16f80..7c7b8f3 100644
 --- a/megatron/core/transformer/transformer_config.py
 +++ b/megatron/core/transformer/transformer_config.py
 @@ -75,6 +75,8 @@ class TransformerConfig(ModelParallelConfig):
      including those in ModelParallelConfig.
      """
- 
+
 +    _relax_qwen35_optimized: bool = False
 +
      ####################
@@ -9579,7 +9800,7 @@ index 6f16f80..725fec3 100644
 @@ -294,6 +296,10 @@ class TransformerConfig(ModelParallelConfig):
      """Soft clamp scale for the linear (up) half of a gated activation, decoupled from the gate
      scale in activation_func_tanh_clamp_scale. Requires activation_func_tanh_clamp_scale."""
- 
+
 +    activation_func_clamp_shared_expert: bool = True
 +    """If False, skip activation_func_clamp_value inside SharedExpertMLP so only routed MoE
 +    experts get the clamp."""
@@ -9590,13 +9811,13 @@ index 6f16f80..725fec3 100644
 @@ -363,6 +369,9 @@ class TransformerConfig(ModelParallelConfig):
      num_query_groups >= tp, and under fp8/fp4 a per-partition
      linear_qkv_out_dim aligned to 16/32."""
- 
+
 +    post_self_attn_layernorm: bool = False
 +    post_mlp_layernorm: bool = False
 +
      test_mode: bool = False
      """Whether to run real-time tests."""
- 
+
 @@ -657,6 +666,78 @@ class TransformerConfig(ModelParallelConfig):
      gdn_gated_output_norm_fusion: bool = False
      """Fuse GatedDeltaNet output RMSNorm and SiLU gating. Unsupported configurations and
@@ -9673,22 +9894,38 @@ index 6f16f80..725fec3 100644
 +    ple_unigram_vocab_size: Optional[int] = None
 +    """Token vocabulary size the n-gram hash multipliers are derived from (the HF
 +    ``vocab_size``, 248320 for Qwen3.8-Flash-Next). Required with PLE."""
- 
+
      ####################
      # initialization
-@@ -1469,7 +1550,7 @@ class TransformerConfig(ModelParallelConfig):
+@@ -1067,9 +1148,13 @@ class TransformerConfig(ModelParallelConfig):
+     """
+
+     moe_megakernel_backend_config: Optional[dict] = None
+-    """Backend options for moe_megakernel_backend.
++    """MCore-managed common options and backend-specific options for moe_megakernel_backend.
+
+-    For example, ``fwd_num_comm_sms`` is a valid MOK backend option.
++    MCore consumes ``shared_expert_mode``: ``auto`` (default) fuses compatible shared
++    MLPs, ``fused`` requires compatibility, and ``native`` runs shared experts in
++    MCore. Activation selection is independent. Native shared experts retain the
++    model's precision policy; MOK-fused shared experts use BF16.
++    Remaining options, such as MOK's ``fwd_num_comm_sms``, are passed to the backend.
+     """
+
+     moe_layer_freq: Union[int, List[int]] = 1
+@@ -1469,7 +1554,7 @@ class TransformerConfig(ModelParallelConfig):
      and P2P communications in high-level CP groups (e.g., via IBLink).
      """
- 
+
 -    linear_cp_mode: Optional[Literal["headwise", "chunkwise"]] = None
 +    linear_cp_mode: Optional[Literal["headwise", "chunkwise", "all_gather"]] = None
      """Linear-attention CP algorithm. Unset uses chunkwise for dev GDN/KDA and
      legacy HybridModel configurations, and headwise for other layer families.
      Explicit settings take precedence. Layer-specific config views preserve Mamba's
-@@ -1615,6 +1696,18 @@ class TransformerConfig(ModelParallelConfig):
+@@ -1615,6 +1700,18 @@ class TransformerConfig(ModelParallelConfig):
      num_residual_streams: int = 4
      """Number of residual streams (n in paper)."""
- 
+
 +    mhc_variant: Literal["mhc", "gated_residual"] = "mhc"
 +    """Hyper-connection formulation used by the layer specs when ``enable_hyper_connections`` is
 +    set. ``mhc`` is the Manifold-Constrained Hyper-Connection of DeepSeek-V4
@@ -9703,8 +9940,8 @@ index 6f16f80..725fec3 100644
 +
      mhc_sinkhorn_iterations: int = 20
      """Number of Sinkhorn-Knopp iterations for doubly stochastic projection."""
- 
-@@ -2655,11 +2748,15 @@ class TransformerConfig(ModelParallelConfig):
+
+@@ -2655,11 +2752,15 @@ class TransformerConfig(ModelParallelConfig):
                  f"linear_num_value_heads ({self.linear_num_value_heads}) must be a multiple of "
                  f"linear_num_key_heads ({self.linear_num_key_heads})."
              )
@@ -9722,10 +9959,80 @@ index 6f16f80..725fec3 100644
                      f"got {self.linear_cp_mode!r}."
                  )
              if self.gdn_conv_pad_alignment is not None:
-@@ -3983,7 +4080,80 @@ class TransformerConfig(ModelParallelConfig):
+@@ -3497,8 +3598,12 @@ class TransformerConfig(ModelParallelConfig):
+                 raise ValueError("MOK does not support moe_router_dtype='fp64'; use 'fp32' instead")
+             if self.use_transformer_engine_op_fuser:
+                 raise ValueError("MOK requires use_transformer_engine_op_fuser=False")
+-            # TODO: Add a materialized-wgrad adapter for non-fused accumulation.
+-            if not self.gradient_accumulation_fusion:
++            from megatron.core.transformer.moe.megakernel import megakernel_fuses_shared_expert
++
++            fuse_shared = megakernel_fuses_shared_expert(self)
++            mok_options = self.moe_megakernel_backend_config or {}
++            mok_fsdp_bf16 = mok_options.get("fsdp_bf16") is True
++            if not self.gradient_accumulation_fusion and not mok_fsdp_bf16:
+                 raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
+             if not self.moe_grouped_gemm:
+                 raise ValueError("MOK currently requires moe_grouped_gemm=True")
+@@ -3518,6 +3623,12 @@ class TransformerConfig(ModelParallelConfig):
+                 and self.fp4 is None
+                 and not self.fp4_param
+             )
++            if mok_fsdp_bf16 and (
++                not mok_bf16
++                or self.moe_single_grouped_weight
++                or mok_options.get("shared_expert_mode") != "native"
++            ):
++                raise ValueError("MoK FSDP requires split BF16 parameters and native shared experts")
+             mok_mxfp8 = (
+                 self.fp8 is not None and self.fp8_recipe == Fp8Recipe.mxfp8 and self.fp8_param
+             )
+@@ -3542,8 +3653,10 @@ class TransformerConfig(ModelParallelConfig):
+                     "MOK does not support overlap_dispatch_backward_with_experts_wgrad; "
+                     "the megakernel never runs the native dispatch path"
+                 )
+-            if self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1:
+-                raise ValueError("MOK currently requires TP=1 and expert TP=1")
++            if self.expert_tensor_parallel_size != 1:
++                raise ValueError("MOK currently requires expert TP=1")
++            if self.tensor_model_parallel_size > 1 and not self.sequence_parallel:
++                raise ValueError("MOK with TP>1 requires sequence_parallel=True")
+             if self.gtp_weight_remat_size != 1 or self.expert_gtp_weight_remat_size != 1:
+                 raise ValueError(
+                     "MOK does not support GTP weight rematerialization; the megakernel "
+@@ -3551,15 +3664,9 @@ class TransformerConfig(ModelParallelConfig):
+                 )
+             if self.expert_model_parallel_size not in (1, 4, 8, 16, 32, 64):
+                 raise ValueError("MOK requires EP in {1, 4, 8, 16, 32, 64}")
+-            if self.moe_shared_expert_intermediate_size is None:
+-                raise ValueError("MOK requires a shared expert")
+             if self.moe_shared_expert_overlap:
+-                raise ValueError("MOK does not support MCore shared-expert overlap")
+-            if self.moe_latent_size is not None:
+-                # Native latent MoE projects only the routed branch; its shared expert
+-                # stays in the original hidden space. MOK currently fuses both branches.
+-                raise ValueError("MOK does not support latent MoE")
+-            if self.recompute_modules and "shared_experts" in self.recompute_modules:
++                raise ValueError("MOK does not support the MCore shared-expert overlap")
++            if fuse_shared and self.recompute_modules and "shared_experts" in self.recompute_modules:
+                 raise ValueError(
+                     "MOK does not support recompute_modules=['shared_experts']; shared-expert "
+                     "computation is fused into the megakernel. Use whole-MoE recompute "
+@@ -3570,8 +3677,8 @@ class TransformerConfig(ModelParallelConfig):
+                     "MOK does not support log_moe_overload_factor because it bypasses the "
+                     "native token-dispatcher accounting path"
+                 )
+-            if not self.gated_linear_unit or self.activation_func != F.silu:
+-                raise ValueError("MOK currently requires SwiGLU")
++            if not self.gated_linear_unit or self.activation_func not in (F.silu, situlu):
++                raise ValueError("MOK requires SwiGLU or SiTU-GLU")
+
+         if isinstance(self.moe_router_load_balancing_type, list):
+             assert isinstance(self.moe_aux_loss_coeff, list) and len(
+@@ -3983,7 +4090,80 @@ class TransformerConfig(ModelParallelConfig):
          # itself requires is checked further down, under
          # mhc_recompute_attn_cuda_graph_split.
- 
+
 -        if self.enable_hyper_connections and not use_mhc_recompute:
 +        if self.mhc_variant == "gated_residual":
 +            if not self.enable_hyper_connections:
@@ -9804,10 +10111,10 @@ index 6f16f80..725fec3 100644
              warnings.warn(
                  "HyperConnections are enabled but 'mhc' is not in "
                  "recompute_modules with selective recompute. Consider adding 'mhc' to "
-@@ -4249,6 +4419,17 @@ class TransformerConfig(ModelParallelConfig):
+@@ -4249,6 +4429,17 @@ class TransformerConfig(ModelParallelConfig):
              elif detected_vpp_size > 1:
                  self.virtual_pipeline_model_parallel_size = detected_vpp_size
- 
+
 +            if (
 +                self.enable_hyper_connections
 +                and self.mhc_variant == "gated_residual"
@@ -9992,7 +10299,7 @@ index 2941a69..896e2df 100644
      """Return an MCore DDPConfig from the argparse arguments."""
 
 diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py
-index dcdf012..b912398 100644
+index dcdf012..671fdee 100644
 --- a/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py
 +++ b/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py
 @@ -711,11 +711,17 @@ class MegatronFSDP(torch.nn.Module):
@@ -10031,7 +10338,23 @@ index dcdf012..b912398 100644
                          del param.grad
 
              if param.grad_added_to_main_grad and param.grad is not None:
-@@ -1239,7 +1246,7 @@ class MegatronFSDP(torch.nn.Module):
+@@ -834,6 +841,7 @@ class MegatronFSDP(torch.nn.Module):
+                 self.grad_reduce_pipeline.reduce_gradients(
+                     params_to_reduce,
+                     suggested_queue_capacity=self.suggested_RS_queue_capacity,
++                    is_last_microbatch=is_last_microbatch or self.model_auto_sync,
+                     outer_fsdp_group_grad_reduce=(
+                         # HSDP all-reduce or HFSDP reduce-scatter on the DP-Outer PG.
+                         self.dist_index.use_hybrid_fsdp
+@@ -951,6 +959,7 @@ class MegatronFSDP(torch.nn.Module):
+                 self.grad_reduce_pipeline.reduce_gradients(
+                     params_to_reduce,
+                     suggested_queue_capacity=self.suggested_RS_queue_capacity,
++                    is_last_microbatch=is_last_microbatch or self.model_auto_sync,
+                     outer_fsdp_group_grad_reduce=(
+                         self.dist_index.use_hybrid_fsdp
+                         and (is_last_microbatch or self.model_auto_sync)
+@@ -1239,7 +1248,7 @@ class MegatronFSDP(torch.nn.Module):
                  module, _root_pre_backward
              )
          self._root_pre_backward_hook_handle = create_custom_backward_hook(
@@ -10394,10 +10717,27 @@ index 902588e..c5a1637 100644
              full = megatron_weights
          else:
 diff --git a/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py b/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py
-index 36c4fc2..e1e8ae3 100644
+index 36c4fc2..4c4a286 100644
 --- a/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py
 +++ b/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py
-@@ -502,6 +502,13 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
+@@ -216,6 +216,16 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
+         if not HAVE_MEGATRON_FSDP:
+             raise IMPORT_MEGATRON_FSDP_ERROR
+
++        if (
++            config.moe_megakernel_backend == "mok"
++            and (config.moe_megakernel_backend_config or {}).get("fsdp_bf16") is True
++            and any(
++                ".experts." in name and not parameter.requires_grad
++                for name, parameter in module.named_parameters()
++            )
++        ):
++            raise ValueError("MoK FSDP does not support frozen routed expert weights")
++
+         if config.moe_virtual_expert_load_balance:
+             raise ValueError(
+                 "MoonEP is not yet integrated with Megatron-FSDP v1. Supporting it requires "
+@@ -502,6 +512,13 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
              single_rank_group = dist.new_group(ranks=[dist.get_rank()])
              expt_tp_group = single_rank_group
 
@@ -10411,7 +10751,7 @@ index 36c4fc2..e1e8ae3 100644
          # Extract AG groups from pg_collection for explicit passing
          dp_cp_ag = getattr(pg_collection, 'dp_cp_ag', None) if pg_collection is not None else None
          expt_dp_ag = (
-@@ -511,7 +518,11 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
+@@ -511,7 +528,11 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
          if enable_hsdp:
              if self.num_moe_experts is not None:
                  expt_mesh = _get_hsdp_tp_mesh(
@@ -10424,7 +10764,7 @@ index 36c4fc2..e1e8ae3 100644
                  )
                  expt_device_mesh = DeviceMesh.from_group(
                      [outer_fsdp_group, expt_dp_group, expt_tp_group],
-@@ -521,7 +532,9 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
+@@ -521,7 +542,9 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
                  )
              else:
                  expt_device_mesh = None
@@ -10435,7 +10775,7 @@ index 36c4fc2..e1e8ae3 100644
              dist_index = FSDPDistributedIndex(
                  hsdp_outer_dp_shard=self.ddp_config.outer_dp_sharding_strategy != "no_shard",
                  device_mesh=DeviceMesh.from_group(
-@@ -541,7 +554,12 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
+@@ -541,7 +564,12 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
              )
          else:
              if self.num_moe_experts is not None:
@@ -10449,7 +10789,7 @@ index 36c4fc2..e1e8ae3 100644
                  expt_device_mesh = DeviceMesh.from_group(
                      [expt_dp_group, expt_tp_group],
                      device_type="cuda",
-@@ -551,7 +569,7 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
+@@ -551,7 +579,7 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
              else:
                  expt_device_mesh = None
 
@@ -10458,7 +10798,7 @@ index 36c4fc2..e1e8ae3 100644
              dist_index = FSDPDistributedIndex(
                  device_mesh=DeviceMesh.from_group(
                      [dp_cp_group, tp_group],
-@@ -1170,12 +1188,28 @@ def _build_hybrid_dp_mesh(outer_group, inner_group, device_type):
+@@ -1170,12 +1198,28 @@ def _build_hybrid_dp_mesh(outer_group, inner_group, device_type):
      )
 
 
@@ -10490,7 +10830,7 @@ index 36c4fc2..e1e8ae3 100644
          "(outer_fsdp_dp fsdp ep tp) -> ep outer_fsdp_dp fsdp tp",
          outer_fsdp_dp=outer_fsdp_dp_group.size(),
          tp=tp_group.size(),
-@@ -1239,14 +1273,13 @@ def _get_hsdp_tp_mesh(outer_fsdp_dp_group, dp_cp_group, tp_group, ep_size=1):
+@@ -1239,14 +1283,13 @@ def _get_hsdp_tp_mesh(outer_fsdp_dp_group, dp_cp_group, tp_group, ep_size=1):
      return dp_tp_meshes[0]
 
 
@@ -10508,7 +10848,7 @@ index 36c4fc2..e1e8ae3 100644
          dp_cp=dp_cp_group.size(),
          tp=tp_size,
 diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
-index 2241bf9..a713782 100644
+index 2241bf9..0f8f34e 100644
 --- a/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
 +++ b/megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
 @@ -34,6 +34,7 @@ from .mixed_precision import (
@@ -10536,7 +10876,117 @@ index 2241bf9..a713782 100644
 
      def _get_item_slice_in_shard(self, item_id: int) -> Tuple[int, int]:
          """
-@@ -5757,12 +5761,19 @@ def make_fsdp_dtensor(
+@@ -3572,9 +3576,16 @@ class ParamAndGradBuffer:
+                         "or dist main weight."
+                     )
+                 dist_param = torch.nn.Parameter(param_data)
++                is_tp_sharded = any(
++                    name == self.dist_index.tp_dim and placement.is_shard()
++                    for name, placement in zip(param_data.device_mesh.mesh_dim_names, param_data.placements)
++                )
+
+-                def set_param_attribute_closure(param, orig_param):
++                def set_param_attribute_closure(param, orig_param, is_expert, is_tp_sharded):
+                     def set_param_attribute():
++                        # FSDP mesh identity can differ from allreduce when EP=1.
++                        param._megatron_fsdp_is_expert = is_expert
++                        param._megatron_fsdp_is_tp_sharded = is_tp_sharded
+                         for attr_name in [
+                             "requires_grad",
+                             "sequence_parallel",
+@@ -3604,7 +3615,7 @@ class ParamAndGradBuffer:
+                 setattr(
+                     dist_param,
+                     "reset_attribute",
+-                    set_param_attribute_closure(dist_param, orig_param),
++                    set_param_attribute_closure(dist_param, orig_param, pg.is_expert_param, is_tp_sharded),
+                 )
+                 setattr(dist_param, "orig_param", orig_param)
+                 setattr(dist_param, "megatron_fsdp_dist_index", self.dist_index)
+@@ -4262,6 +4273,7 @@ class GradReducePipeline:
+         params: List[torch.Tensor],
+         suggested_queue_capacity: Optional[int] = None,
+         outer_fsdp_group_grad_reduce: bool = False,
++        is_last_microbatch: bool = True,
+     ):
+         """Reduce the gradients for the given parameters.
+         Args:
+@@ -4299,6 +4311,7 @@ class GradReducePipeline:
+                     bucket_group,
+                     async_op=True,
+                     outer_fsdp_group_grad_reduce=outer_fsdp_group_grad_reduce,
++                    is_last_microbatch=is_last_microbatch,
+                 )
+
+     def wait_for_previous_grad_reduce(
+@@ -4399,6 +4412,7 @@ class GradReducePipeline:
+         bucket_group: List[int],
+         async_op: bool = False,
+         outer_fsdp_group_grad_reduce: bool = False,
++        is_last_microbatch: bool = True,
+     ) -> bool:
+         """Mark the bucket ready for reduce-scatter/all-reduce, if all bucket in
+         the bucket group are ready, then do the reduce-scatter/all-reduce.
+@@ -4427,15 +4441,26 @@ class GradReducePipeline:
+         # DP-Shard Gradient Reduction
+         dp_group = self.get_fsdp_buffer(bucket_group[0]).data_parallel_group
+         with torch.cuda.stream(reduce_scatter_stream):
+-            with _coalescing_manager(dp_group):
++            with _coalescing_manager(dp_group) if dp_group.size() > 1 else nullcontext():
+                 # List of gradient accumulation closure tasks.
+-                # (grad_buffer, reduced_grad)
++                # (grad_buffer, reduced_grad, accumulate)
+                 grad_accum_closure = []
+                 for bucket_id in bucket_group:
+                     bucket_strategy = self.buffer.parameter_groups[bucket_id].sharding_strategy
+
+                     # Get the DP-Shard gradient buffer associated with this bucket ID.
+                     gbuf = self.get_fsdp_buffer(bucket_id)
++                    if gbuf.data_parallel_group.size() == 1:
++                        # Singleton buckets retain FP32 sums across microbatches.
++                        # There is no transport to justify casting to the comm dtype.
++                        if (
++                            is_last_microbatch
++                            and gbuf.gradient_scaling_factor is not None
++                            and not ddp_config.average_in_collective
++                        ):
++                            gbuf.data.mul_(gbuf.gradient_scaling_factor)
++                        self.bucket_status[bucket_id] = BucketStatus.COMMUNICATING
++                        continue
+
+                     # Get the unreduced gradients associated with the gradient buffer.
+                     unreduced_grad_bucket = gbuf.fetch_bucket(
+@@ -4468,11 +4493,6 @@ class GradReducePipeline:
+                         group_size=gbuf.data_parallel_group.size(),
+                     )
+
+-                    # Gradients are copied into an unsharded buffer under 'no_shard' and
+-                    # 'optim' (reduced once per optimization cycle), and accumulated into
+-                    # the sharded buffer otherwise.
+-                    accumulate_reduced_grad = bucket_strategy not in ["no_shard", "optim"]
+-
+                     # Reduce-scatter or all-reduce the unsharded gradient.
+                     if bucket_strategy == "no_shard":
+                         # All-reduce un-sharded gradients from every rank.
+@@ -4483,7 +4503,7 @@ class GradReducePipeline:
+                             # Reduction used a temporary communication buffer.
+                             grad_accum_closure.append(
+                                 # Un-sharded buffer data.
+-                                (gbuf.data, unreduced_grad, accumulate_reduced_grad)
++                                (gbuf.data, unreduced_grad, False)
+                             )
+                     else:
+                         # Slice a gradient shard from the communication bucket.
+@@ -4510,7 +4530,7 @@ class GradReducePipeline:
+                                 (
+                                     gbuf.get_shard_from_local_buffer(),
+                                     grad_shard,
+-                                    accumulate_reduced_grad,
++                                    gbuf.is_data_distributed,
+                                 )
+                             )
+
+@@ -5757,12 +5777,19 @@ def make_fsdp_dtensor(
              placements = [Shard(tp_dim)]
              global_shape[tp_dim] *= tp_mesh.mesh.numel()
 
@@ -10753,6 +11203,226 @@ index 13045e1..4b0fd51 100644
 -        self._restore_param_group_scheduler_overrides()
 +        self.restore_param_group_scheduler_overrides()
          self.step(increment=num_steps)
+diff --git a/megatron/core/optimizer/__init__.py b/megatron/core/optimizer/__init__.py
+index 60b7c91..5752fa4 100644
+--- a/megatron/core/optimizer/__init__.py
++++ b/megatron/core/optimizer/__init__.py
+@@ -1200,11 +1200,11 @@ def get_megatron_optimizer(
+     model_chunk_offset = 0
+     ddp_config = model_chunks[0].ddp_config  # Use the first model chunk's DDP config
+     if ddp_config.use_megatron_fsdp:
+-        # For no_shard, gradients are replicated across DP ranks after all-reduce, so grad stats
+-        # should only be reduced over TP/PP (model_parallel_group) to avoid inflating the norm.
+-        if ddp_config.data_parallel_sharding_strategy == 'no_shard':
+-            effective_intra_dist_opt_group = mp_group
+-        elif ddp_config.outer_dp_sharding_strategy != 'no_shard':
++        # Both dense and expert model shards must contribute to the norm. Select one
++        # data-parallel copy for each replicated parameter class in MFSDP v1.
++        dense_no_shard = ddp_config.data_parallel_sharding_strategy == 'no_shard'
++        expert_no_shard = ddp_config.expert_data_parallel_sharding_strategy == 'no_shard'
++        if ddp_config.outer_dp_sharding_strategy != 'no_shard':
+             # Hybrid FSDP that shards the optimizer state over DP-Outer leaves each optimizer
+             # instance with a distinct slice of the gradient instead of a replica of it, so the
+             # stats have to be reduced over every instance to cover the whole gradient.
+@@ -1258,6 +1258,13 @@ def get_megatron_optimizer(
+                 distributed_optimizer_instance_id=distributed_optimizer_instance_id,
+                 pg_collection=pg_collection,
+             )
++            if not is_mfsdp_v2:
++                if dense_no_shard:
++                    optimizer_part.fsdp_dense_grad_norm_owner = get_pg_rank(intra_dp_cp_group) == 0
++                    # Keep the existing zero-count reduction policy.
++                    optimizer_part.grad_zero_count_parallel_group = mp_group
++                if expert_no_shard:
++                    optimizer_part.fsdp_expert_grad_norm_owner = get_pg_rank(intra_expt_dp_group) == 0
+             if (
+                 not USING_PYTORCH_OPTIMIZER
+                 and config.use_precision_aware_optimizer
+diff --git a/megatron/core/ssm/gated_delta_net/gate_precision.py b/megatron/core/ssm/gated_delta_net/gate_precision.py
+new file mode 100644
+index 0000000..719baf8
+--- /dev/null
++++ b/megatron/core/ssm/gated_delta_net/gate_precision.py
+@@ -0,0 +1,44 @@
++# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++"""Explicit BF16 exp boundaries with eager-equivalent first-order gradients."""
++
++import torch
++
++
++@torch.library.custom_op("megatron_gdn::bf16_exp", mutates_args=())
++def bf16_exp(a_log: torch.Tensor) -> torch.Tensor:
++    """Keep FP32 parameter storage while materializing BF16 input and exp output."""
++    if a_log.dtype != torch.float32:
++        raise ValueError("GDN BF16 exp requires FP32 A_log storage")
++    return a_log.to(torch.bfloat16).exp().float()
++
++
++@bf16_exp.register_fake
++def _bf16_exp_fake(a_log: torch.Tensor) -> torch.Tensor:
++    return torch.empty_like(a_log, dtype=torch.float32)
++
++
++@torch.library.custom_op("megatron_gdn::bf16_exp_backward", mutates_args=())
++def _bf16_exp_backward(grad_output: torch.Tensor, exp_output: torch.Tensor) -> torch.Tensor:
++    # Eager cast backward first rounds the incoming gradient to BF16. ExpBackward
++    # multiplies it by the saved BF16 result and rounds that product before the
++    # original FP32 parameter receives it. Keep both boundaries opaque to Inductor.
++    grad_bf16 = grad_output.to(torch.bfloat16)
++    exp_bf16 = exp_output.to(torch.bfloat16)
++    return (grad_bf16 * exp_bf16).float()
++
++
++@_bf16_exp_backward.register_fake
++def _bf16_exp_backward_fake(grad_output: torch.Tensor, exp_output: torch.Tensor) -> torch.Tensor:
++    return torch.empty_like(exp_output, dtype=torch.float32)
++
++
++def _setup_context(ctx, inputs, output) -> None:
++    ctx.save_for_backward(output)
++
++
++def _backward(ctx, grad_output: torch.Tensor):
++    (exp_output,) = ctx.saved_tensors
++    return _bf16_exp_backward(grad_output, exp_output)
++
++
++bf16_exp.register_autograd(_backward, setup_context=_setup_context)
+diff --git a/megatron/core/transformer/moe/megakernel/__init__.py b/megatron/core/transformer/moe/megakernel/__init__.py
+index 51e9343..719b831 100644
+--- a/megatron/core/transformer/moe/megakernel/__init__.py
++++ b/megatron/core/transformer/moe/megakernel/__init__.py
+@@ -3,12 +3,14 @@
+ 
+ from .factory import (
+     build_megakernel_backend,
++    megakernel_fuses_shared_expert,
+     megakernel_shared_expert_init_context,
+     prepare_megakernel_shared_expert_config,
+ )
+ 
+ __all__ = [
+     "build_megakernel_backend",
++    "megakernel_fuses_shared_expert",
+     "megakernel_shared_expert_init_context",
+     "prepare_megakernel_shared_expert_config",
+ ]
+diff --git a/megatron/core/transformer/moe/megakernel/factory.py b/megatron/core/transformer/moe/megakernel/factory.py
+index 27cc607..b3c5731 100644
+--- a/megatron/core/transformer/moe/megakernel/factory.py
++++ b/megatron/core/transformer/moe/megakernel/factory.py
+@@ -15,12 +15,44 @@ if TYPE_CHECKING:
+     from megatron.core.transformer.transformer_config import TransformerConfig
+ 
+ 
++def split_megakernel_backend_config(config: TransformerConfig) -> tuple[str, dict]:
++    """Separate MCore's shared policy from a copy of backend-specific options."""
++    options = dict(config.moe_megakernel_backend_config or {})
++    mode = options.pop("shared_expert_mode", "auto")
++    if mode not in ("auto", "fused", "native"):
++        raise ValueError("shared_expert_mode must be auto, fused, or native")
++    return mode, options
++
++
++def megakernel_fuses_shared_expert(config: TransformerConfig) -> bool:
++    """Resolve shared execution from structural compatibility, independently of activation."""
++    if config.moe_megakernel_backend is None:
++        return False
++    if config.moe_megakernel_backend != "mok":
++        raise ValueError(f"Unsupported MoE megakernel backend: {config.moe_megakernel_backend!r}")
++    mode, _ = split_megakernel_backend_config(config)
++    compatible = (
++        config.moe_shared_expert_intermediate_size is not None
++        and config.tensor_model_parallel_size == 1
++        and config.moe_latent_size is None
++        and config.moe_shared_expert_intermediate_size == config.moe_ffn_hidden_size
++        and not config.use_grouped_gemm_for_shared_expert
++        and config.moe_shared_expert_glu_interleave_size is None
++    )
++    if mode == "fused" and not compatible:
++        raise ValueError(
++            "Fused MOK shared execution requires a dense, non-interleaved shared MLP "
++            "with TP=1, the routed intermediate size, and no latent projection"
++        )
++    return mode != "native" and compatible
++
++
+ def build_megakernel_backend(
+     *,
+     config: TransformerConfig,
+     ep_group: ProcessGroup,
+     routed_experts: nn.Module,
+-    shared_experts: nn.Module,
++    shared_experts: nn.Module | None,
+     num_local_experts: int,
+ ) -> MegakernelBackend:
+     """Build the configured megakernel backend.
+@@ -45,7 +77,7 @@ def build_megakernel_backend(
+ def prepare_megakernel_shared_expert_config(config: TransformerConfig) -> TransformerConfig:
+     """Return the config used to construct backend-compatible shared experts."""
+     backend = config.moe_megakernel_backend
+-    if backend is None:
++    if not megakernel_fuses_shared_expert(config):
+         return config
+     if backend == "mok":
+         from megatron.core.transformer.moe.megakernel.mok.weights import (
+@@ -59,7 +91,7 @@ def prepare_megakernel_shared_expert_config(config: TransformerConfig) -> Transf
+ def megakernel_shared_expert_init_context(config: TransformerConfig):
+     """Return the backend-specific context used to construct shared experts."""
+     backend = config.moe_megakernel_backend
+-    if backend is None:
++    if not megakernel_fuses_shared_expert(config):
+         return nullcontext()
+     if backend == "mok":
+         from megatron.core.fp8_utils import get_fp8_disabled_context
+diff --git a/megatron/training/arguments.py b/megatron/training/arguments.py
+index 4c02fc3..9cb61ea 100644
+--- a/megatron/training/arguments.py
++++ b/megatron/training/arguments.py
+@@ -1189,7 +1189,32 @@ def validate_args(args, defaults={}):
+     ):
+         raise ValueError("MXFP8 with inference optimized layers requires FlashInfer >= 0.6.4")
+
+-    if args.moe_megakernel_backend == "mok" and (args.use_megatron_fsdp or args.use_torch_fsdp2):
++    mok_settings = args.moe_megakernel_backend_config or {}
++    mok_fsdp_bf16 = mok_settings.get("fsdp_bf16") is True
++    if mok_fsdp_bf16:
++        if not (
++            args.moe_megakernel_backend == "mok"
++            and args.use_megatron_fsdp
++            and args.megatron_fsdp_version == 1
++            and not args.use_torch_fsdp2
++            and args.data_parallel_sharding_strategy == "optim_grads_params"
++            and args.bf16
++            and not args.fp8
++            and not args.fp4
++            and not args.fp8_param_gather
++            and not args.fp4_param_gather
++            and not args.moe_single_grouped_weight
++            and mok_settings.get("shared_expert_mode") == "native"
++        ):
++            raise ValueError("MoK FSDP requires fully sharded BF16 split routed weights with native shared experts")
++        if (
++            args.megatron_fsdp_main_grads_dtype not in (None, torch.float32, torch.bfloat16)
++            or args.megatron_fsdp_grad_comm_dtype not in (None, torch.float32, torch.bfloat16)
++        ):
++            raise ValueError("MoK FSDP requires FP32 or BF16 main and communication gradients")
++        if args.megatron_fsdp_enable_fine_grained_param_gather or args.overlap_moe_expert_parallel_comm:
++            raise ValueError("MoK FSDP requires layer-level parameter gathering without expert communication overlap")
++    elif args.moe_megakernel_backend == "mok" and (args.use_megatron_fsdp or args.use_torch_fsdp2):
+         raise ValueError("MOK has not been validated with Megatron-FSDP or Torch FSDP2")
+
+     if args.use_megatron_fsdp:
+@@ -3082,7 +3107,8 @@ def _add_network_size_args(parser):
+         type=json.loads,
+         default=None,
+         metavar='JSON',
+-        help='Backend-specific MoE megakernel options as a JSON object.',
++        help='MCore common options (shared_expert_mode) and backend-specific MoE '
++        'megakernel options as a JSON object.',
+     )
+
+     group = parser.add_argument_group(title='network size')
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
@@ -10887,108 +11557,27 @@ index 7e7b58c..c999430 100644
                      bucket_state = [
 # END cu13
 # BEGIN blackwell
-diff --git a/megatron/core/transformer/moe/megakernel/__init__.py b/megatron/core/transformer/moe/megakernel/__init__.py
-index 51e9343..719b831 100644
---- a/megatron/core/transformer/moe/megakernel/__init__.py
-+++ b/megatron/core/transformer/moe/megakernel/__init__.py
-@@ -3,12 +3,14 @@
- 
- from .factory import (
-     build_megakernel_backend,
-+    megakernel_fuses_shared_expert,
-     megakernel_shared_expert_init_context,
-     prepare_megakernel_shared_expert_config,
- )
- 
- __all__ = [
-     "build_megakernel_backend",
-+    "megakernel_fuses_shared_expert",
-     "megakernel_shared_expert_init_context",
-     "prepare_megakernel_shared_expert_config",
- ]
-diff --git a/megatron/core/transformer/moe/megakernel/factory.py b/megatron/core/transformer/moe/megakernel/factory.py
-index 27cc607..b3c5731 100644
---- a/megatron/core/transformer/moe/megakernel/factory.py
-+++ b/megatron/core/transformer/moe/megakernel/factory.py
-@@ -15,12 +15,44 @@ if TYPE_CHECKING:
-     from megatron.core.transformer.transformer_config import TransformerConfig
- 
- 
-+def split_megakernel_backend_config(config: TransformerConfig) -> tuple[str, dict]:
-+    """Separate MCore's shared policy from a copy of backend-specific options."""
-+    options = dict(config.moe_megakernel_backend_config or {})
-+    mode = options.pop("shared_expert_mode", "auto")
-+    if mode not in ("auto", "fused", "native"):
-+        raise ValueError("shared_expert_mode must be auto, fused, or native")
-+    return mode, options
-+
-+
-+def megakernel_fuses_shared_expert(config: TransformerConfig) -> bool:
-+    """Resolve shared execution from structural compatibility, independently of activation."""
-+    if config.moe_megakernel_backend is None:
-+        return False
-+    if config.moe_megakernel_backend != "mok":
-+        raise ValueError(f"Unsupported MoE megakernel backend: {config.moe_megakernel_backend!r}")
-+    mode, _ = split_megakernel_backend_config(config)
-+    compatible = (
-+        config.moe_shared_expert_intermediate_size is not None
-+        and config.tensor_model_parallel_size == 1
-+        and config.moe_latent_size is None
-+        and config.moe_shared_expert_intermediate_size == config.moe_ffn_hidden_size
-+        and not config.use_grouped_gemm_for_shared_expert
-+        and config.moe_shared_expert_glu_interleave_size is None
-+    )
-+    if mode == "fused" and not compatible:
-+        raise ValueError(
-+            "Fused MOK shared execution requires a dense, non-interleaved shared MLP "
-+            "with TP=1, the routed intermediate size, and no latent projection"
-+        )
-+    return mode != "native" and compatible
-+
-+
- def build_megakernel_backend(
-     *,
-     config: TransformerConfig,
-     ep_group: ProcessGroup,
-     routed_experts: nn.Module,
--    shared_experts: nn.Module,
-+    shared_experts: nn.Module | None,
-     num_local_experts: int,
- ) -> MegakernelBackend:
-     """Build the configured megakernel backend.
-@@ -45,7 +77,7 @@ def build_megakernel_backend(
- def prepare_megakernel_shared_expert_config(config: TransformerConfig) -> TransformerConfig:
-     """Return the config used to construct backend-compatible shared experts."""
-     backend = config.moe_megakernel_backend
--    if backend is None:
-+    if not megakernel_fuses_shared_expert(config):
-         return config
-     if backend == "mok":
-         from megatron.core.transformer.moe.megakernel.mok.weights import (
-@@ -59,7 +91,7 @@ def prepare_megakernel_shared_expert_config(config: TransformerConfig) -> Transf
- def megakernel_shared_expert_init_context(config: TransformerConfig):
-     """Return the backend-specific context used to construct shared experts."""
-     backend = config.moe_megakernel_backend
--    if backend is None:
-+    if not megakernel_fuses_shared_expert(config):
-         return nullcontext()
-     if backend == "mok":
-         from megatron.core.fp8_utils import get_fp8_disabled_context
 diff --git a/megatron/core/transformer/moe/megakernel/mok/backend.py b/megatron/core/transformer/moe/megakernel/mok/backend.py
-index 7dbc30b..0946130 100644
+index 7dbc30b..477c261 100644
 --- a/megatron/core/transformer/moe/megakernel/mok/backend.py
 +++ b/megatron/core/transformer/moe/megakernel/mok/backend.py
-@@ -15,7 +15,9 @@ import torch
+@@ -10,12 +10,15 @@ from __future__ import annotations
+
+ from types import MethodType
+ from typing import TYPE_CHECKING
++from weakref import ref
+
+ import torch
  from torch import nn
  from torch.distributed import ProcessGroup
- 
+
 +from megatron.core.activations import situlu
  from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 +from megatron.core.transformer.moe.megakernel.factory import split_megakernel_backend_config
  from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
  from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
  from megatron.core.transformer.moe.megakernel.mok.weights import (
-@@ -41,7 +43,7 @@ class MoKMegakernel(MegakernelBackend):
+@@ -41,7 +44,7 @@ class MoKMegakernel(MegakernelBackend):
          config: TransformerConfig,
          ep_group: ProcessGroup,
          routed_experts: nn.Module,
@@ -10997,7 +11586,24 @@ index 7dbc30b..0946130 100644
          num_local_experts: int,
      ) -> None:
          super().__init__()
-@@ -61,7 +63,7 @@ class MoKMegakernel(MegakernelBackend):
+@@ -57,11 +60,23 @@ class MoKMegakernel(MegakernelBackend):
+                 "megatron/core/transformer/moe/README.md"
+             ) from exc
+
+-        if not config.gradient_accumulation_fusion:
++        _, backend_options = split_megakernel_backend_config(config)
++        self.fsdp_bf16 = backend_options.pop("fsdp_bf16", False) is True
++        if self.fsdp_bf16 and (
++            not config.bf16
++            or config.fp8
++            or config.fp4
++            or config.fp8_param
++            or config.fp4_param
++            or config.moe_single_grouped_weight
++            or shared_experts is not None
++        ):
++            raise ValueError("MoK FSDP requires split BF16 parameters and native shared experts")
++        if not config.gradient_accumulation_fusion and not self.fsdp_bf16:
              raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
          if config.moe_mlp_glu_interleave_size is not None:
              raise ValueError("MOK requires non-interleaved native MCore routed FC1 weights")
@@ -11006,7 +11612,7 @@ index 7dbc30b..0946130 100644
              raise ValueError("MOK requires non-interleaved native shared FC1 weights")
          if config.moe_pad_expert_input_to_capacity:
              raise ValueError(
-@@ -70,10 +72,10 @@ class MoKMegakernel(MegakernelBackend):
+@@ -70,10 +85,10 @@ class MoKMegakernel(MegakernelBackend):
              )
          self.ep_group = ep_group
          self.num_local_experts = num_local_experts
@@ -11019,7 +11625,7 @@ index 7dbc30b..0946130 100644
              raise ValueError(
                  "MOK requires routed and shared experts to use the same intermediate "
                  f"size, got routed={self.intermediate_size}, "
-@@ -81,12 +83,27 @@ class MoKMegakernel(MegakernelBackend):
+@@ -81,12 +96,26 @@ class MoKMegakernel(MegakernelBackend):
              )
          self.topk = config.moe_router_topk
          self.swiglu_limit = config.activation_func_clamp_value
@@ -11032,7 +11638,6 @@ index 7dbc30b..0946130 100644
              config.fp8 is not None and config.fp8_recipe == "mxfp8" and config.fp8_param
          )
          self.native_single_grouped_weights = bool(config.moe_single_grouped_weight)
-+        _, backend_options = split_megakernel_backend_config(config)
 +        # Adapter-only padding keeps the EP workspace shape fixed without changing
 +        # attention packing. Every EP rank must configure the same local target.
 +        self.fixed_num_local_tokens = backend_options.pop("fixed_num_local_tokens", None)
@@ -11047,11 +11652,25 @@ index 7dbc30b..0946130 100644
 +            self.mok_config = MoKConfig(**backend_options)
          except TypeError as exc:
              raise ValueError(f"Invalid MOK option in moe_megakernel_backend_config: {exc}") from exc
- 
-@@ -131,7 +148,14 @@ class MoKMegakernel(MegakernelBackend):
+
+@@ -105,7 +134,12 @@ class MoKMegakernel(MegakernelBackend):
+                 "MOK routed weight layout does not match config.moe_single_grouped_weight"
+             )
+
+-        if self.native_single_grouped_weights:
++        if self.fsdp_bf16:
++            # FSDP swaps optimizer and model parameters. Resolve the current native owners.
++            self._fsdp_fc1 = ref(fc1)
++            self._fsdp_fc2 = ref(fc2)
++            self._fsdp_weight_names = tuple(f"weight{i}" for i in range(self.num_local_experts))
++        elif self.native_single_grouped_weights:
+             # Register aliases of the same Parameter objects so DDP's MOK forward
+             # pre-hook waits for their overlap-param-gather buckets. named_parameters
+             # deduplicates them; no additional payload storage is allocated.
+@@ -131,7 +165,14 @@ class MoKMegakernel(MegakernelBackend):
              self._routed_fc1_parameter_names = tuple(self._routed_fc1_parameter_names)
              self._routed_fc2_parameter_names = tuple(self._routed_fc2_parameter_names)
- 
+
 -        self._register_shared_weights(shared_experts, use_output_gate=config.moe_shared_expert_gate)
 +        if shared_experts is None:
 +            self.register_parameter("shared_fc1_weight", None)
@@ -11061,15 +11680,35 @@ index 7dbc30b..0946130 100644
 +            self._register_shared_weights(
 +                shared_experts, use_output_gate=config.moe_shared_expert_gate
 +            )
- 
+
          # MegatronModule.set_is_first_microbatch discovers this attribute and resets it
          # once per optimizer iteration, matching TE's weight-cache lifecycle.
-@@ -163,8 +187,16 @@ class MoKMegakernel(MegakernelBackend):
- 
+@@ -145,6 +186,8 @@ class MoKMegakernel(MegakernelBackend):
+     @property
+     def routed_fc1_parameters(self) -> tuple[nn.Parameter, ...]:
+         """Return the MCore-owned routed FC1 parameters."""
++        if self.fsdp_bf16:
++            return tuple(getattr(self._fsdp_fc1(), name) for name in self._fsdp_weight_names)
+         if self.native_single_grouped_weights:
+             return (self.routed_fc1_weight,)
+         return tuple(getattr(self, name) for name in self._routed_fc1_parameter_names)
+@@ -152,6 +195,8 @@ class MoKMegakernel(MegakernelBackend):
+     @property
+     def routed_fc2_parameters(self) -> tuple[nn.Parameter, ...]:
+         """Return the MCore-owned routed FC2 parameters."""
++        if self.fsdp_bf16:
++            return tuple(getattr(self._fsdp_fc2(), name) for name in self._fsdp_weight_names)
+         if self.native_single_grouped_weights:
+             return (self.routed_fc2_weight,)
+         return tuple(getattr(self, name) for name in self._routed_fc2_parameter_names)
+@@ -163,10 +208,34 @@ class MoKMegakernel(MegakernelBackend):
+
      def main_grad_arguments(self):
          """Return MOK logical main grads and optional per-expert descriptors."""
 -        shared_fc1_grad = _main_grad_buffer(self.shared_fc1_weight)
 -        shared_fc2_grad = _main_grad_buffer(self.shared_fc2_weight)
+-        fc1_main_grads = tuple(_main_grad_buffer(param) for param in self.routed_fc1_parameters)
+-        fc2_main_grads = tuple(_main_grad_buffer(param) for param in self.routed_fc2_parameters)
 +        shared_fc1_grad = (
 +            _main_grad_buffer(self.shared_fc1_weight)
 +            if self.shared_fc1_weight is not None
@@ -11080,13 +11719,31 @@ index 7dbc30b..0946130 100644
 +            if self.shared_fc2_weight is not None
 +            else None
 +        )
-         fc1_main_grads = tuple(_main_grad_buffer(param) for param in self.routed_fc1_parameters)
-         fc2_main_grads = tuple(_main_grad_buffer(param) for param in self.routed_fc2_parameters)
++        if self.fsdp_bf16:
++            params = self.autograd_routed_parameters
++            if not all(getattr(p, "__fsdp_param__", False) for p in params):
++                raise RuntimeError("MoK FSDP backward must run after the native backward all-gather")
++            grads = [p.get_main_grad() for p in params]
++            if not all(
++                g.is_contiguous() and g.shape == p.shape and g.dtype in (torch.float32, torch.bfloat16)
++                for p, g in zip(params, grads, strict=True)
++            ):
++                raise RuntimeError("MoK FSDP expected contiguous, unsharded FP32 or BF16 gradient views")
++            # The split MoK backward accumulates. Fresh sharded communication buckets need overwrite.
++            scratch = [g for p, g in zip(params, grads, strict=True) if p.overwrite_main_grad]
++            if scratch:
++                torch._foreach_zero_(scratch)
++            fc1_main_grads, fc2_main_grads = grads[:self.num_local_experts], grads[self.num_local_experts:]
++        else:
++            fc1_main_grads = tuple(_main_grad_buffer(param) for param in self.routed_fc1_parameters)
++            fc2_main_grads = tuple(_main_grad_buffer(param) for param in self.routed_fc2_parameters)
          main_grads = (shared_fc1_grad, fc1_main_grads[0], shared_fc2_grad, fc2_main_grads[0])
-@@ -238,6 +270,13 @@ class MoKMegakernel(MegakernelBackend):
+         if self.native_single_grouped_weights:
+             return main_grads, None
+@@ -238,6 +307,13 @@ class MoKMegakernel(MegakernelBackend):
          # second optimizer parameter or checkpoint entry.
          self.register_parameter("shared_output_gate_weight", output_gate)
- 
+
 +    @torch.no_grad()
 +    def invalidate_storage_cache(self) -> None:
 +        """Discard address-dependent descriptors before native storage is offloaded."""
@@ -11097,17 +11754,32 @@ index 7dbc30b..0946130 100644
      @torch.no_grad()
      def quantized_routed_weights(self):
          """Alias native payloads and refresh the converted scales after parameter sync.
-@@ -358,7 +397,7 @@ class MoKMegakernel(MegakernelBackend):
+@@ -249,6 +325,14 @@ class MoKMegakernel(MegakernelBackend):
+         Scale conversion still needs to run after each optimizer update, in place
+         so descriptors keep their addresses. It does not requantize the weights.
+         """
++        if self.fsdp_bf16:
++            return tuple(
++                self._routed_weight_view(params, rows=rows, columns=cols, cached_view=None)
++                for params, rows, cols in (
++                    (self.routed_fc1_parameters, 2 * self.intermediate_size, self.hidden_size),
++                    (self.routed_fc2_parameters, self.hidden_size, self.intermediate_size),
++                )
++            )
+         needs_weight_view_update = self._routed_weight_view_cache is None or (
+             self.use_mxfp8_weights and self.is_first_microbatch
+         )
+@@ -358,7 +442,7 @@ class MoKMegakernel(MegakernelBackend):
      def forward(
          self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
      ) -> torch.Tensor:
 -        """Run the fused MoE megakernel (dispatch, routed/shared experts, combine).
 +        """Run dispatch, routed experts, optional fused shared experts, and combine.
- 
+
          Args:
              hidden_states: Input activations of shape ``[..., hidden_size]``.
-@@ -367,15 +406,32 @@ class MoKMegakernel(MegakernelBackend):
- 
+@@ -367,15 +451,32 @@ class MoKMegakernel(MegakernelBackend):
+
          Returns:
              MoE output with the same shape as ``hidden_states``.
 +
@@ -11127,7 +11799,7 @@ index 7dbc30b..0946130 100644
 +            )
          probs = probs.reshape(x.shape[0], -1)
          routing_map = routing_map.reshape(x.shape[0], -1)
- 
+
          # Compact the authoritative route set directly into MOK's fixed [tokens, K]
          # representation. Missing routes are encoded as expert -1 with zero weight.
          router_weights, top_experts = routing_map_to_mok_inputs(probs, routing_map, self.topk)
@@ -11136,23 +11808,23 @@ index 7dbc30b..0946130 100644
 +            x = torch.nn.functional.pad(x, padding, value=0)
 +            router_weights = torch.nn.functional.pad(router_weights, padding, value=0)
 +            top_experts = torch.nn.functional.pad(top_experts, padding, value=-1)
- 
+
          output = _MoKAutograd.apply(
              self,
-@@ -387,4 +443,4 @@ class MoKMegakernel(MegakernelBackend):
+@@ -387,4 +488,4 @@ class MoKMegakernel(MegakernelBackend):
              self.shared_fc1_weight,
              self.shared_fc2_weight,
          )
 -        return output.view(original_shape)
 +        return output[:num_local_tokens].view(original_shape)
 diff --git a/megatron/core/transformer/moe/megakernel/mok/runtime.py b/megatron/core/transformer/moe/megakernel/mok/runtime.py
-index 26d2123..a4a6725 100644
+index 26d2123..2de2d44 100644
 --- a/megatron/core/transformer/moe/megakernel/mok/runtime.py
 +++ b/megatron/core/transformer/moe/megakernel/mok/runtime.py
 @@ -18,7 +18,15 @@ if TYPE_CHECKING:
      from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
- 
- 
+
+
 -def _gate_up_weight_arguments(shared_fc1: torch.Tensor, routed_fc1, intermediate_size: int):
 +def _live_ep_group(group):
 +    """Resolve the current registered EP group after colocated sleep/wake."""
@@ -11164,7 +11836,7 @@ index 26d2123..a4a6725 100644
 +
 +def _gate_up_weight_arguments(shared_fc1: torch.Tensor | None, routed_fc1, intermediate_size: int):
      """Adapt MCore-owned combined FC1 weights to MOK's gate/up API.
- 
+
      Shared FC1 is a dense two-dimensional parameter, so gate and up are
 @@ -27,6 +35,8 @@ def _gate_up_weight_arguments(shared_fc1: torch.Tensor, routed_fc1, intermediate
      and up preserves its storage metadata, and MOK applies the existing logical
@@ -11207,18 +11879,55 @@ index 26d2123..a4a6725 100644
          output, forward_context = functional.forward(
              module.mok_config,
              workspace,
-@@ -133,7 +145,7 @@ class _MoKAutograd(torch.autograd.Function):
+@@ -133,17 +145,20 @@ class _MoKAutograd(torch.autograd.Function):
              router_weights,
              *weight_args,
              swiglu_limit=module.swiglu_limit,
 -            **gate_kwargs,
 +            **forward_kwargs,
          )
- 
+
          ctx.module = module
-@@ -194,8 +206,16 @@ class _MoKAutograd(torch.autograd.Function):
+         ctx.workspace = workspace
+         ctx.schedule = schedule
+         ctx.forward_context = forward_context
+-        ctx.routed_weight_views = (fc1_weight_view, fc2_weight_view)
+-        ctx.save_for_backward(
+-            x, router_weights, shared_output_gate_weight, *routed_parameters, shared_fc1, shared_fc2
+-        )
++        if module.fsdp_bf16:
++            ctx.save_for_backward(x, router_weights)
++        else:
++            ctx.routed_weight_views = (fc1_weight_view, fc2_weight_view)
++            ctx.save_for_backward(
++                x, router_weights, shared_output_gate_weight, *routed_parameters, shared_fc1, shared_fc2
++            )
+         return output
+
+     @staticmethod
+@@ -151,10 +166,15 @@ class _MoKAutograd(torch.autograd.Function):
+         """Run MOK backward and return gradients for its autograd inputs."""
+         from mok import functional
+
+-        x, router_weights, shared_output_gate_weight, *parameters = ctx.saved_tensors
+-        num_routed_parameters = len(ctx.module.autograd_routed_parameters)
+-        shared_fc1, shared_fc2 = parameters[num_routed_parameters:]
+-        fc1_weight_view, fc2_weight_view = ctx.routed_weight_views
++        if ctx.module.fsdp_bf16:
++            x, router_weights = ctx.saved_tensors
++            shared_output_gate_weight = shared_fc1 = shared_fc2 = None
++            fc1_weight_view, fc2_weight_view = ctx.module.quantized_routed_weights()
++        else:
++            x, router_weights, shared_output_gate_weight, *parameters = ctx.saved_tensors
++            num_routed_parameters = len(ctx.module.autograd_routed_parameters)
++            shared_fc1, shared_fc2 = parameters[num_routed_parameters:]
++            fc1_weight_view, fc2_weight_view = ctx.routed_weight_views
+         if ctx.module.use_mxfp8_weights and ctx.module.native_single_grouped_weights:
+             # FC1 backward may need rowwise weights for recompute and columnwise weights for
+             # dgrad, while FC2 only needs columnwise weights for dgrad.
+@@ -194,8 +214,16 @@ class _MoKAutograd(torch.autograd.Function):
          )
- 
+
          routed_parameter_grads = ctx.module.finish_routed_weight_gradients()
 -        d_shared_fc1 = _finish_weight_gradient(ctx.module.shared_fc1_weight)
 -        d_shared_fc2 = _finish_weight_gradient(ctx.module.shared_fc2_weight)
@@ -11332,92 +12041,6 @@ index aa7ec93..3283d0c 100644
 
              if self.moe_layer_recompute and self.training:
                  output = precision_aware_checkpoint(
-diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
-index 725fec3..8a378cd 100644
---- a/megatron/core/transformer/transformer_config.py
-+++ b/megatron/core/transformer/transformer_config.py
-@@ -1148,9 +1148,13 @@ class TransformerConfig(ModelParallelConfig):
-     """
- 
-     moe_megakernel_backend_config: Optional[dict] = None
--    """Backend options for moe_megakernel_backend.
-+    """MCore-managed common options and backend-specific options for moe_megakernel_backend.
- 
--    For example, ``fwd_num_comm_sms`` is a valid MOK backend option.
-+    MCore consumes ``shared_expert_mode``: ``auto`` (default) fuses compatible shared
-+    MLPs, ``fused`` requires compatibility, and ``native`` runs shared experts in
-+    MCore. Activation selection is independent. Native shared experts retain the
-+    model's precision policy; MOK-fused shared experts use BF16.
-+    Remaining options, such as MOK's ``fwd_num_comm_sms``, are passed to the backend.
-     """
- 
-     moe_layer_freq: Union[int, List[int]] = 1
-@@ -3594,6 +3598,9 @@ class TransformerConfig(ModelParallelConfig):
-                 raise ValueError("MOK does not support moe_router_dtype='fp64'; use 'fp32' instead")
-             if self.use_transformer_engine_op_fuser:
-                 raise ValueError("MOK requires use_transformer_engine_op_fuser=False")
-+            from megatron.core.transformer.moe.megakernel import megakernel_fuses_shared_expert
-+
-+            fuse_shared = megakernel_fuses_shared_expert(self)
-             # TODO: Add a materialized-wgrad adapter for non-fused accumulation.
-             if not self.gradient_accumulation_fusion:
-                 raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
-@@ -3639,24 +3646,20 @@ class TransformerConfig(ModelParallelConfig):
-                     "MOK does not support overlap_dispatch_backward_with_experts_wgrad; "
-                     "the megakernel never runs the native dispatch path"
-                 )
--            if self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1:
--                raise ValueError("MOK currently requires TP=1 and expert TP=1")
-             if self.gtp_weight_remat_size != 1 or self.expert_gtp_weight_remat_size != 1:
-                 raise ValueError(
-                     "MOK does not support GTP weight rematerialization; the megakernel "
-                     "bypasses native expert weight-gather hooks"
-                 )
-+            if self.expert_tensor_parallel_size != 1:
-+                raise ValueError("MOK currently requires expert TP=1")
-+            if self.tensor_model_parallel_size > 1 and not self.sequence_parallel:
-+                raise ValueError("MOK with TP>1 requires sequence_parallel=True")
-             if self.expert_model_parallel_size not in (1, 4, 8, 16, 32, 64):
-                 raise ValueError("MOK requires EP in {1, 4, 8, 16, 32, 64}")
--            if self.moe_shared_expert_intermediate_size is None:
--                raise ValueError("MOK requires a shared expert")
-             if self.moe_shared_expert_overlap:
--                raise ValueError("MOK does not support MCore shared-expert overlap")
--            if self.moe_latent_size is not None:
--                # Native latent MoE projects only the routed branch; its shared expert
--                # stays in the original hidden space. MOK currently fuses both branches.
--                raise ValueError("MOK does not support latent MoE")
--            if self.recompute_modules and "shared_experts" in self.recompute_modules:
-+                raise ValueError("MOK does not support the MCore shared-expert overlap")
-+            if fuse_shared and self.recompute_modules and "shared_experts" in self.recompute_modules:
-                 raise ValueError(
-                     "MOK does not support recompute_modules=['shared_experts']; shared-expert "
-                     "computation is fused into the megakernel. Use whole-MoE recompute "
-@@ -3667,8 +3670,8 @@ class TransformerConfig(ModelParallelConfig):
-                     "MOK does not support log_moe_overload_factor because it bypasses the "
-                     "native token-dispatcher accounting path"
-                 )
--            if not self.gated_linear_unit or self.activation_func != F.silu:
--                raise ValueError("MOK currently requires SwiGLU")
-+            if not self.gated_linear_unit or self.activation_func not in (F.silu, situlu):
-+                raise ValueError("MOK requires SwiGLU or SiTU-GLU")
- 
-         if isinstance(self.moe_router_load_balancing_type, list):
-             assert isinstance(self.moe_aux_loss_coeff, list) and len(
-diff --git a/megatron/training/arguments.py b/megatron/training/arguments.py
-index 4c02fc3..644bfeb 100644
---- a/megatron/training/arguments.py
-+++ b/megatron/training/arguments.py
-@@ -3082,7 +3082,8 @@ def _add_network_size_args(parser):
-         type=json.loads,
-         default=None,
-         metavar='JSON',
--        help='Backend-specific MoE megakernel options as a JSON object.',
-+        help='MCore common options (shared_expert_mode) and backend-specific MoE '
-+        'megakernel options as a JSON object.',
-     )
- 
-     group = parser.add_argument_group(title='network size')
 diff --git a/megatron/core/ssm/gated_delta_net/common.py b/megatron/core/ssm/gated_delta_net/common.py
 index 30e10ba..d5efa8f 100644
 --- a/megatron/core/ssm/gated_delta_net/common.py
