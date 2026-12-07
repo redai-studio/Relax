@@ -8,7 +8,11 @@ import pytest
 import torch
 
 from relax.backends.sglang import shard_p2p_weight_loader as loader
-from relax.backends.sglang.weight_loader import COLOCATE_NIXL_LOADER, normalize_shard_control_response, shard_probe_commands
+from relax.backends.sglang.weight_loader import (
+    COLOCATE_NIXL_LOADER,
+    normalize_shard_control_response,
+    shard_probe_commands,
+)
 
 
 @pytest.mark.parametrize("persistent_targets", [None, False, True])
