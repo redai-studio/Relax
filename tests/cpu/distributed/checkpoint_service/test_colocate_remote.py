@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -84,6 +85,91 @@ def test_remote_chunks_offsets_tail_and_connection_reuse(capacity):
     expected = torch.zeros(48, dtype=torch.uint8)
     expected[4:20], expected[24:40] = source.view(torch.uint8)[:16], source.view(torch.uint8)[24:40]
     assert torch.equal(target, expected)
+
+
+def test_remote_batch_retains_unconfirmed_handle_and_source(monkeypatch):
+    from relax.distributed.checkpoint_service.backends.shard_p2p.remote import transport
+
+    retained_writers = []
+    monkeypatch.setattr(transport, "_FAILED_WRITERS", retained_writers)
+    writer = object.__new__(BufferedWriter)
+    writer.failed, writer._retained_failure, writer._active_range_batch = False, False, None
+    writer.profile = {}
+    writer.agent = SimpleNamespace(
+        initialize_xfer=lambda op, source, target, peer: peer,
+        transfer=lambda handle: "DONE" if handle == "done" else "PROC",
+        check_xfer_state=Mock(return_value="ERR"),
+        release_xfer_handle=Mock(),
+    )
+    source = torch.zeros(2)
+    with pytest.raises(RuntimeError, match="ERR"):
+        writer._transfer_many([(None, None, "done"), (None, None, "unconfirmed")], source, time.monotonic() + 5)
+    writer.agent.release_xfer_handle.assert_called_once_with("done")
+    assert retained_writers == [writer] and writer.failed
+    assert writer._active_range_batch["sources"] is source
+
+
+def test_missing_nixl_sender_selects_native_before_receiver_seed(monkeypatch):
+    from relax.distributed.checkpoint_service.backends.shard_p2p import synchronizer
+
+    sync = object.__new__(synchronizer.ShardP2PSynchronizer)
+    sync.group, sync.rank, sync.session, sync.engines = "gloo", 0, "session", [object()]
+    sync.completed_version, sync.disabled, sync.needs_seed = None, False, True
+    sync._pending = None
+    sync.geometry = {"source_world_size": 1, "tp_size": 1}
+    sync._agent_future = Future()
+    sync._agent_future.set_exception(RuntimeError("NIXL UCX plugin missing"))
+    write = dict(
+        id="0",
+        source="w",
+        source_rank=0,
+        target="tp-0",
+        param="w",
+        src_offset=0,
+        dst_offset=0,
+        rows=1,
+        row_bytes=8,
+        src_stride=8,
+        dst_stride=8,
+    )
+    sync.source = SimpleNamespace(
+        has_ordinary=False,
+        empty=False,
+        raw_recipe_available=True,
+        reset=lambda: None,
+        local_plan=lambda weights: (weights, [[write]]),
+        complete_geometry=lambda plans, geometry: geometry,
+        target_layouts=lambda geometry: {"w": {"nbytes": 8}},
+    )
+    endpoint = dict(
+        boot_id="00000000-0000-0000-0000-000000000001",
+        hostname="node",
+        pid=1,
+        gpu_uuid="gpu",
+        device_index=0,
+        generation="session",
+    )
+    sync._audit_expert_replicas = lambda _: None
+    sync._actor_endpoint = lambda _: endpoint
+    sync._gather = lambda value: [value]
+    sync._phase = lambda action: action()
+    sync._fanout = Mock()
+    monkeypatch.setattr(synchronizer, "worker_identity", lambda *args: endpoint)
+    monkeypatch.setattr(synchronizer.dist, "broadcast_object_list", lambda *args, **kwargs: None)
+    monkeypatch.setattr(synchronizer.dist, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(synchronizer.dist, "all_gather_object", lambda out, value, **kwargs: out.__setitem__(0, value))
+
+    def negotiate(*_):
+        sync._has_remote = True
+        sync._remote_local_plans = {"receiver": {"writes": [write]}}
+
+    sync._negotiate_delivery = negotiate
+    weights = {"w": torch.zeros(4, dtype=torch.bfloat16)}
+    sync.prepare(weights, version=1, audit_native=False)
+    sync._fanout.assert_not_called()
+    assert sync.disabled and not sync.needs_seed
+    sync.update(weights, version=1)
+    assert sync.completed_version == 1
 
 
 def test_target_validation_waits_for_registration(monkeypatch):

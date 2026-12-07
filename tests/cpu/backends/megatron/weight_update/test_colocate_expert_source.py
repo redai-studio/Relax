@@ -71,7 +71,7 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
         assert events.count("begin_weight_update") == 1
         assert "end_weight_update" not in events
         if phase == "prepare":
-            assert ("ack" in events) != has_initial_specs
+            assert "ack" not in events
             if has_initial_specs:
                 assert helper.source.ordinary.native_specs == specs
             helper.needs_seed = False

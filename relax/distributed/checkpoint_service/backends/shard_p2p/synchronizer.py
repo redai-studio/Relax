@@ -60,6 +60,7 @@ class ShardP2PSynchronizer:
         self._agent_future = agent_future
         self.rank = dist.get_rank(self.group)
         self.needs_seed, self.failed = True, False
+        self.disabled = False
         self.completed_version = None
         self._has_remote = False
         self._pending = None
@@ -252,6 +253,7 @@ class ShardP2PSynchronizer:
 
     def prepare(self, weights: Mapping[str, torch.Tensor], *, version: int, audit_native: bool) -> None:
         """Build the first direct plan inside an active weight update."""
+        active = self.completed_version is not None and not self.disabled
         self._audit_expert_replicas(weights)
         self.source.reset()
         if getattr(self.source, "has_ordinary", False):
@@ -363,8 +365,36 @@ class ShardP2PSynchronizer:
 
         commands = self._phase(prepare)
         self._negotiate_delivery(commands, endpoints, delivery_builders)
-        self._fanout(commands)
+        if self._has_remote and not self._remote_senders_available():
+            if active:
+                raise RuntimeError("Active Colocate Shard P2P lost NIXL sender capability")
+            self.disabled = True
+        if not self.disabled:
+            self._fanout(commands)
         self.needs_seed = False
+
+    def _remote_senders_available(self) -> bool:
+        error = None
+        if self._remote_local_plans:
+            try:
+                if self._agent_future is None:
+                    from .remote.common import create_agent
+
+                    agent = create_agent()
+                    self._agent_future = Future()
+                    self._agent_future.set_result(agent)
+                else:
+                    self._agent_future.result()
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+
+        errors = [None] * dist.get_world_size(self.group)
+        dist.all_gather_object(errors, error, group=self.group)
+        if any(errors):
+            if self.rank == 0:
+                logger.warning("Colocate Shard P2P senders could not initialize NIXL: %s", errors)
+            return False
+        return True
 
     def _actor_endpoint(self, weights: Mapping[str, torch.Tensor]) -> dict:
         device = torch.device("cuda", torch.cuda.current_device())
