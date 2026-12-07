@@ -160,6 +160,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_DASHBOARD}" \
    --max-staleness 0 \
    --num-data-storage-units 1 \
    --colocate \
+   --use-direct-gpu-weight-sync \
    --use-shard-p2p-weight-sync \
    --use-health-check \
    "${MODEL_ARGS[@]}" \
