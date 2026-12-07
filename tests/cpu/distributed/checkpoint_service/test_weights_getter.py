@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 import sys
 from argparse import Namespace
 from types import SimpleNamespace
@@ -71,7 +72,8 @@ def test_weights_getter_none_falls_back_to_live_model():
 def test_skipped_snapshot_is_not_staged_to_gpu():
     name = "module.decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
     backend = _bare_backend(weights_getter=lambda: {name: torch.ones(2, 2)}, device=torch.device("cuda"))
-    backend.param_filter = WeightSyncFilter(Namespace(weight_sync_skip_params=["ngram_embedding"]), [])
+    backend.param_filter = WeightSyncFilter(Namespace(), [])
+    backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
     backend.param_filter.active = True
     # This remains a CPU test: any attempted .to(cuda) would fail with hidden GPUs.
     assert list(backend._named_params_and_buffers()) == []

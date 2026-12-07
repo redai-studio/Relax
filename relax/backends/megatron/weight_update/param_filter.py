@@ -13,18 +13,15 @@ import torch.distributed as dist
 
 class WeightSyncFilter:
     def __init__(self, args: Namespace, model: Sequence[torch.nn.Module]) -> None:
-        self.patterns = [re.compile(pattern) for pattern in getattr(args, "weight_sync_skip_params", None) or []]
+        self.patterns: list[re.Pattern[str]] = []
         self._frozen_qwen_ple = getattr(args, "qwen_ple_skip_frozen_sync", False)
         self._model = model
         self._fsdp_turbo = getattr(args, "train_backend", "megatron") == "fsdp_turbo"
         self.completed: set[str] = set()
         self.active = False
 
-    def matches(self, name: str) -> bool:
-        return any(pattern.search(name) for pattern in self.patterns)
-
     def should_skip(self, name: str) -> bool:
-        return self.active and self.matches(name)
+        return self.active and any(pattern.search(name) for pattern in self.patterns)
 
     def begin(self, consumers: Sequence[str], process_group: dist.ProcessGroup) -> None:
         if self._frozen_qwen_ple:

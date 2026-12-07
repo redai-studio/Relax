@@ -2,6 +2,7 @@
 
 """Keep streamed PLE tables outside ordinary batched TP weight gathers."""
 
+import re
 from collections.abc import Iterator
 from types import SimpleNamespace
 
@@ -71,7 +72,7 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(
     actor = object.__new__(module.HfWeightIteratorBridge)
     actor.__dict__.update(
         args=SimpleNamespace(update_weight_buffer_size=4),
-        param_filter=WeightSyncFilter(SimpleNamespace(weight_sync_skip_params=["ngram_embedding"]), []),
+        param_filter=WeightSyncFilter(SimpleNamespace(), []),
         _bridge_converter=converter,
         lora_merge_mode=False,
         _non_expert_buckets=[infos],
@@ -84,6 +85,7 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(
         _expert_broadcast_caches=[],
         quantization_config=None,
     )
+    actor.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
     monkeypatch.setattr(module.dist, "all_reduce", lambda *args, **kwargs: None)
     monkeypatch.setattr(module.dist, "get_rank", lambda *args, **kwargs: 1)
     monkeypatch.setattr(module.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))

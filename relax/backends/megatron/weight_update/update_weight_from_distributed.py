@@ -254,12 +254,9 @@ class UpdateWeightFromDistributed:
         all_gathered_params = sum(all_gathered_params, [])
         converted_hf_tensors = []
         for name, param in all_gathered_params:
-            if self.param_filter.should_skip(name):
-                continue
             converted_hf_tensors += convert_to_hf(self.args, self.model_name, name, param, self.quantization_config)
 
-        if converted_hf_tensors:
-            self._update_bucket_weights_from_distributed(converted_hf_tensors, pbar)
+        self._update_bucket_weights_from_distributed(converted_hf_tensors, pbar)
 
     def _update_bucket_weights_from_distributed(
         self, converted_named_tensors: list[tuple[str, torch.Tensor]], pbar: tqdm | None = None

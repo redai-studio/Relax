@@ -1165,13 +1165,6 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             # update weight
             parser.add_argument(
-                "--weight-sync-skip-params",
-                nargs="+",
-                default=None,
-                help="Parameter-name regexes to omit after a successful full weight sync. "
-                "Only select frozen weights; replacement receivers are initialized with a full sync.",
-            )
-            parser.add_argument(
                 "--qwen-ple-skip-frozen-sync",
                 action="store_true",
                 help="Skip frozen CPU PLE tables in Qwen3.8 and Qwen4 after the first successful full sync. "

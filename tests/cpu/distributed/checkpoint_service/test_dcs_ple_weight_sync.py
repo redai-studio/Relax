@@ -7,6 +7,7 @@ must keep both TP ranks in its collectives. Model-specific mapping tests live
 in test_bridge_ple_shards.py.
 """
 
+import re
 import time
 from argparse import Namespace
 from datetime import timedelta
@@ -406,7 +407,8 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
             )
             backend = _backend(converter, gather, send_hf, send_raw, source=rank == 0)
             if skip_ple:
-                backend.param_filter = WeightSyncFilter(Namespace(weight_sync_skip_params=["ngram_embedding"]), [])
+                backend.param_filter = WeightSyncFilter(Namespace(), [])
+                backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
             backend.role_info = SimpleNamespace(role_name="actor")
             backend.backend_type = "gloo"
             backend._model_update_groups_for_actor_fwd_ref = None
@@ -562,30 +564,6 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                 local = checkpoint_utils.chunk_param(Namespace(), QWEN_PLE_NAME, target, full)
                 torch.testing.assert_close(local, table[rank * 6 : (rank + 1) * 6])
 
-        # A regex selecting just one EP owner's expert must not remove an EP
-        # gather slot on only that rank. Filter the globally gathered list.
-        raw, hf = [], []
-        backend = _backend(
-            SimpleNamespace(convert=lambda name, tensor: [(name, tensor)]),
-            None,
-            lambda weights, pbar: hf.extend(weights),
-            lambda weights: raw.extend(weights),
-            source=rank == 0,
-        )
-        backend.device = torch.device("cpu")
-        backend._megatron.mpu.get_expert_model_parallel_world_size = lambda: 2
-        backend._megatron.mpu.get_expert_model_parallel_group = lambda: dist.group.WORLD
-        backend.param_filter = WeightSyncFilter(Namespace(weight_sync_skip_params=[r"weight0$"]), [])
-        backend.param_filter.active = True
-        backend._update_expert_bucket_weights_from_distributed(
-            [(f"decoder.layers.0.mlp.experts.linear_fc2.weight{rank}", torch.full((2, 2), float(rank)))],
-        )
-        if rank == 0:
-            assert [name for name, _ in raw] == ["decoder.layers.0.mlp.experts.linear_fc2.weight1"]
-            assert [name for name, _ in hf] == [name for name, _ in raw]
-            torch.testing.assert_close(raw[0][1], torch.ones(2, 2))
-        else:
-            assert raw == hf == []
     finally:
         dist.destroy_process_group()
 

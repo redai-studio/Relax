@@ -318,7 +318,7 @@ class DeviceDirectBackend(CommBackend):
                 vanilla_to_global = getattr(self, "_vanilla_to_global_name", None)
                 if vanilla_to_global is not None:
                     name = vanilla_to_global.get(name, name)
-                if ".experts." not in name and self.param_filter.should_skip(name):
+                if self.param_filter.should_skip(name):
                     continue
                 if name_filter is not None and not name_filter(name):
                     continue
@@ -333,7 +333,7 @@ class DeviceDirectBackend(CommBackend):
         for name, tensor in self._megatron.named_params_and_buffers(
             self.args, self.model, include_persistent_buffers=self._use_bridge
         ):
-            if ".experts." not in name and self.param_filter.should_skip(name):
+            if self.param_filter.should_skip(name):
                 continue
             if name_filter is not None and not name_filter(name):
                 continue
@@ -1366,11 +1366,7 @@ class DeviceDirectBackend(CommBackend):
         if not self._is_pp_src_rank:
             return
 
-        all_gathered_params = [
-            (name, param) for name, param in sum(all_gathered_params, []) if not self.param_filter.should_skip(name)
-        ]
-        if not all_gathered_params:
-            return
+        all_gathered_params = sum(all_gathered_params, [])
         if not rollout_only:
             self._update_bucket_weights_from_distributed_for_actor_fwd_ref(all_gathered_params)
         if not actor_fwd_only:

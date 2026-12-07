@@ -127,10 +127,6 @@ class UpdateWeightFromTensor:
         self._hf_weight_iterator = HfWeightIteratorBase.create(
             args=args, model=model, model_name=model_name, quantization_config=quantization_config
         )
-        if getattr(self._hf_weight_iterator, "skip_experts", False):
-            # Packed/routed schemas assume complete expert projections. Use
-            # standard export only when the user actually selects experts.
-            self._route_experts = self._auto_route_candidate = False
 
         self._direct_expert_layout: DirectExpertLayout | None = None
 

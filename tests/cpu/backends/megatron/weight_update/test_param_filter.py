@@ -45,21 +45,13 @@ def test_qwen_ple_skip_requires_offloaded_frozen_table(monkeypatch, offload, buf
     assert (pattern is not None) is expected
 
 
-@pytest.mark.parametrize(
-    "flag,wrapped",
-    [
-        ("--weight-sync-skip-params", False),
-        ("--qwen-ple-skip-frozen-sync", False),
-        ("--qwen-ple-skip-frozen-sync", True),
-    ],
-)
-def test_param_filter_bootstraps_each_consumer(arguments_module, monkeypatch, flag, wrapped):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_param_filter_bootstraps_each_consumer(arguments_module, monkeypatch, wrapped):
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
     arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **kwargs: parser)
     parser = ArgumentParser()
     arguments_module.get_slime_extra_args_provider()(parser)
-    argv = [flag, r"ngram_embedding\.weight$"] if flag == "--weight-sync-skip-params" else [flag]
-    args = parser.parse_args(argv)
+    args = parser.parse_args(["--qwen-ple-skip-frozen-sync"])
     monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
     model = _table_model(buffer=True)
     prefix = ""
