@@ -18,6 +18,55 @@ def test_config_rejects_staging_larger_than_receiver_budget(tmp_path):
         DeltaSyncConfig.load(path)
 
 
+@pytest.mark.parametrize("capacity,frames", [(7, 1), (15, 2)])
+def test_staged_frames_admit_unaligned_arena_tail(monkeypatch, capacity, frames):
+    from types import SimpleNamespace
+
+    import ray
+
+    from relax.backends.sglang.weight_sync_proxy import _StagingArena
+    from relax.distributed.weight_sync.config import DeltaSyncConfig
+    from relax.distributed.weight_sync.transport import DeltaTransfer
+
+    arena = _StagingArena(capacity, "cpu")
+    received = []
+
+    def remote(action, **kwargs):
+        if action == "receive":
+            view = arena.reserve(kwargs["round_id"], kwargs["batches"][0]["bytes"])
+            assert view.storage_offset() % 8 == 0
+            received.append(view)
+        elif action == "ready":
+            return [dict(retained_payload_bytes=sum(v.numel() for v in received))]
+
+    monkeypatch.setattr(ray, "get", lambda refs, **kwargs: refs)
+    transfer = DeltaTransfer(DeltaSyncConfig(stream="test", staging_budget_bytes=capacity), "cpu")
+    transfer.engines = (SimpleNamespace(delta_weight_sync=SimpleNamespace(remote=remote)),)
+    transfer.ranks = [[1]]
+    transfer.begin(version="1", base=None, seed=True, defer_apply=True)
+    metadata, raw = encode(
+        [("w", (3,), torch.bfloat16, None, torch.ones(3, dtype=torch.bfloat16))], max_bytes=capacity
+    )
+    for _ in range(frames):
+        assert transfer.can_stage(metadata, raw)
+        transfer.stage(metadata, raw)
+    assert [v.numel() for v in received] == [6] * frames
+    assert not transfer.can_stage(metadata, raw)
+    with pytest.raises(ValueError, match="capacity"):
+        transfer.stage(metadata, raw)
+
+
+def test_wire_bucket_zero_workspace_rejects_nonempty_frame():
+    from relax.distributed.weight_sync.codec import WireBucket
+
+    frame = encode([("w", (1,), torch.bfloat16, None, torch.ones(1, dtype=torch.bfloat16))], max_bytes=16)
+    with pytest.raises(ValueError, match="receiver workspace budget"):
+        WireBucket(16, workspace_budget_bytes=0).offer(*frame)
+    bucket = WireBucket(16)
+    bucket.offer(*frame)
+    assert bucket.finish() is not None
+
+
 @pytest.mark.parametrize("peer_capabilities", [[True, True], [True, False], [True, None]])
 def test_compact_transport_requires_all_final_acks_and_forgets_after_close(monkeypatch, peer_capabilities):
     from types import SimpleNamespace

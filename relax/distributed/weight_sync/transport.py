@@ -194,7 +194,6 @@ class DeltaTransfer:
         self.metrics = dict(
             payload_bytes=0,
             logical_delivery_bytes=0,
-            frames=0,
             transfer_apply_s=0.0,
             receive_s=0.0,
             apply_s=0.0,
@@ -260,7 +259,7 @@ class DeltaTransfer:
     def _staged_after(self, sizes: list[int]) -> list[int]:
         used = self._staged_bytes or [0] * len(sizes)
         return [
-            before + (size + WIRE_ALIGNMENT - 1) // WIRE_ALIGNMENT * WIRE_ALIGNMENT
+            (before + WIRE_ALIGNMENT - 1) // WIRE_ALIGNMENT * WIRE_ALIGNMENT + size if size else before
             for before, size in zip(used, sizes, strict=True)
         ]
 
@@ -377,7 +376,6 @@ class DeltaTransfer:
                 self.metrics["nccl_broadcast_input_bytes"] += size
             if self.tcp is not None:
                 self.metrics["tcp_delivery_bytes"] += size * len(self.tcp_members)
-            self.metrics["frames"] += 1
             if not self._applying:
                 self.metrics["prestaged_bytes"] += size
                 self.metrics["prestaged_frames"] += 1
@@ -673,6 +671,7 @@ class DeltaTransfer:
             self.compact_positions_supported = all(r.get("compact_positions_supported") is True for r in replies)
         return dict(
             self.metrics,
+            frames=self.frame,
             finalize_s=monotonic() - final_started,
             final_full_names=sorted(full_names),
             receivers=replies,

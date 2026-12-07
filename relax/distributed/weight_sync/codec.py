@@ -217,7 +217,7 @@ class WireBucket:
     budget."""
 
     def __init__(
-        self, limit: int, *, arena_bytes: int = 0, coalesce: bool = True, workspace_budget_bytes: int = 0
+        self, limit: int, *, arena_bytes: int = 0, coalesce: bool = True, workspace_budget_bytes: int | None = None
     ) -> None:
         self.limit = limit
         self.arena_bytes = arena_bytes
@@ -232,7 +232,7 @@ class WireBucket:
         if raw.numel() > self.limit:
             raise ValueError("Single frame exceeds the wire bucket limit")
         if (
-            self.workspace_budget_bytes
+            self.workspace_budget_bytes is not None
             and receiver_workspace_bytes(directory["tensors"]) > self.workspace_budget_bytes
         ):
             raise ValueError("Single frame exceeds the receiver workspace budget")
@@ -247,7 +247,7 @@ class WireBucket:
         combined = _aligned(self.size) + raw.numel()
         largest = max(self.decode_bytes, decode)
         workspace_exceeded = False
-        if self.frames and self.workspace_budget_bytes:
+        if self.frames and self.workspace_budget_bytes is not None:
             entries = [e for _, old, _ in self.frames for e in old["tensors"]] + directory["tensors"]
             workspace_exceeded = receiver_workspace_bytes(entries) > self.workspace_budget_bytes
         emit = None

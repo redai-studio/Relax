@@ -389,7 +389,7 @@ For a BF16 policy in fully asynchronous mode, Bridge can compare each contributi
 
 Pass `--megatron-to-hf-mode bridge --custom-config-path training.yaml` and add the following entry to the YAML file. Store both configuration files where all training and rollout processes can read them.
 
-Set the absolute path below to your own JSON file. This example uses NCCL for the GPU proxy and sends deltas after the initial full publication.
+Set the absolute path below to your own JSON file. This example uses NCCL Socket and the budgets validated with the complete 64-layer Qwen3.5-27B: 8 training GPUs (TP4/PP2) and 8 rollout GPUs (four TP2 engines). It sends deltas after the initial full publication.
 
 ```yaml
 memory_weight_sync_config: /shared/config/delta.json
@@ -398,20 +398,28 @@ memory_weight_sync_config: /shared/config/delta.json
 ```json
 {
   "stream": "policy",
-  "transport": "nccl",
+  "transport": "nccl_socket",
+  "bucket_bytes": 536870912,
+  "gpu_budget_bytes": 38654705664,
+  "host_budget_bytes": 51539607552,
+  "receiver_gpu_budget_bytes": 25769803776,
+  "staging_budget_bytes": 3221225472,
+  "sync_timeout_s": 600,
+  "sender_pipeline": true,
+  "compact_positions": true,
   "anchor_interval": 0,
   "verify_every": 0,
   "receive_overlap": false
 }
 ```
 
-Budget host memory per training rank for the pending and acknowledged shard snapshots. Size the staging arena for the largest native loader group and allow GPU workspace for the dense NaN input on each receiver. Set `receive_overlap` to `true` to stage eligible immutable deltas during generation. Installation still takes place after generation pauses.
+The example reserves 3 GiB of staging, 24 GiB of receiver GPU memory, 36 GiB of source GPU workspace and 48 GiB of host memory per training rank. These are synchronization budgets in addition to the model and other training/inference allocations. The Qwen3.5-27B BF16 embedding alone is 2,542,796,800 bytes, so the default 512 MiB staging arena cannot hold its initial FULL frame. For other models and layouts, size staging for the largest complete native loader group. Receiver workspace is `receiver_gpu_budget_bytes - staging_budget_bytes`; the host snapshot allowance is `host_budget_bytes - 2 * staging_budget_bytes - 16777216` and must hold both pending and acknowledged local shards (subtract another 16 MiB when `receive_overlap` is enabled). Increasing staging therefore also consumes receiver workspace and host snapshot allowance. Set `receive_overlap` to `true` to stage eligible immutable deltas during generation. Installation still takes place after generation pauses.
 
 Set `auto_select: true` in the JSON to choose between native DCS FULL and Delta once per job. The initial publication uses native FULL and establishes the Delta baseline. The next two updates measure native FULL and then Delta at the complete Actor synchronization call, including snapshot maintenance and publication confirmation. Starting with the third update, all training ranks use the faster path; a tie selects FULL. Failed publications and recovery FULL seeds do not count as Delta samples. A recovery seed during calibration restarts the two probes. Auto keeps the acknowledged CPU snapshots even when FULL wins, so include their memory and copy costs in your budget. `auto_select` defaults to `false` and cannot be combined with `full_only: true`. With auto enabled, `anchor_interval` must be zero or at least 3 to allow both probes to complete.
 
 For a Bridge row-streamed embedding such as the Qwen3.8 PLE table, training ranks compare bounded windows in the native HF shards. They apply the mapping's TP sum to changed words before sending them. If the full stream cannot establish the row partition and one complete TP owner group, subsequent publications use native full weights. The publication report records `unsupported_streamed_layout` and the source ranks' reason.
 
-Both `anchor_interval` and `verify_every` default to zero. An explicit `anchor_interval` of 3 sends full weights on updates 3, 6 and so on. A positive `verify_every` of K appends a native full load to every Kth installed steady-state delta. Each receiver compares the raw bytes of all registered parameters and buffers before acknowledging the version. Empty deltas count. Initial, periodic and recovery full publications leave the delta counter unchanged. When verification is enabled, each receiver needs temporary disk space for one copy of its installed local state. Set `RELAX_DELTA_VERIFY_TMPDIR` to choose the directory. The receiver releases the space when verification ends.
+Both `anchor_interval` and `verify_every` default to zero. An explicit `anchor_interval` of 3 sends full weights on updates 3, 6 and so on. A positive `verify_every` of K appends a native full load to every Kth installed steady-state delta. Each receiver compares the raw bytes of all registered parameters and buffers before acknowledging the version. Empty deltas count. Initial, periodic and recovery full publications leave the delta counter unchanged. When verification is enabled, each receiver needs temporary disk space for one copy of its installed local state. Set `RELAX_DELTA_VERIFY_TMPDIR` to choose the directory. The receiver releases the space when verification ends. If a delta skipped a new or changed real NaN and verification runs before the next full anchor, the appended native FULL writes that NaN, then the byte comparison fails. The publication is not acknowledged and the receiver version remains at the last acknowledged value, although the model has already been modified by the FULL load. This failure requires recovery through a full publication; verification does not silently accept the NaN change.
 
 ---
 

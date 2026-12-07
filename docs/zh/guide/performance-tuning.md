@@ -389,7 +389,7 @@ Partial Rollout 最适合 `max_response_len` 较大（如 8K+）且响应长度�
 
 传入 `--megatron-to-hf-mode bridge --custom-config-path training.yaml`，并在 YAML 中加入以下配置。训练与 Rollout 进程都要能读取这两个文件。
 
-将下方示例路径替换为实际 JSON 文件的绝对路径。该配置通过 NCCL 向 GPU proxy 传输，首发全量，后续默认发送差分。
+将下方示例路径替换为实际 JSON 文件的绝对路径。该配置使用 NCCL Socket，预算来自完整 64 层 Qwen3.5-27B 的已验证布局：8 张训练卡（TP4/PP2）与 8 张 Rollout 卡（4 个 TP2 引擎）。首发全量，后续默认发送差分。
 
 ```yaml
 memory_weight_sync_config: /shared/config/delta.json
@@ -398,20 +398,28 @@ memory_weight_sync_config: /shared/config/delta.json
 ```json
 {
   "stream": "policy",
-  "transport": "nccl",
+  "transport": "nccl_socket",
+  "bucket_bytes": 536870912,
+  "gpu_budget_bytes": 38654705664,
+  "host_budget_bytes": 51539607552,
+  "receiver_gpu_budget_bytes": 25769803776,
+  "staging_budget_bytes": 3221225472,
+  "sync_timeout_s": 600,
+  "sender_pipeline": true,
+  "compact_positions": true,
   "anchor_interval": 0,
   "verify_every": 0,
   "receive_overlap": false
 }
 ```
 
-每个训练 rank 的主存预算需要容纳已确认和待确认的两份本地分片。暂存区至少应容纳最大的原生加载组，接收端 GPU 还需为展开后的稠密 NaN 输入预留显存。将 `receive_overlap` 设为 `true` 可以在生成期间预收满足条件的不可变差分，安装仍在暂停生成后进行。
+示例配置了 3 GiB 暂存区、每个接收 rank 24 GiB GPU 预算、每个训练 rank 36 GiB GPU 工作区预算及 48 GiB 主存预算；这些同步预算不包含模型与其他训推分配。Qwen3.5-27B 的一个 BF16 词嵌入张量就有 2,542,796,800 字节，默认 512 MiB 暂存区无法容纳其首发 FULL 帧。其他模型与布局应按最大的完整原生加载组设置暂存区。接收端工作区为 `receiver_gpu_budget_bytes - staging_budget_bytes`；主存快照可用空间为 `host_budget_bytes - 2 * staging_budget_bytes - 16777216`，必须容纳已确认和待确认的两份本地分片（开启 `receive_overlap` 时再扣除 16 MiB）。因此，增大暂存区也会占用接收端工作区和主存快照额度。将 `receive_overlap` 设为 `true` 可以在生成期间预收满足条件的不可变差分，安装仍在暂停生成后进行。
 
 在 JSON 中设置 `auto_select: true`，可在每个任务内选择一次原生 DCS FULL 或 Delta。首发使用原生 FULL 并建立 Delta 基线；随后两次更新分别测量原生 FULL 和 Delta 的完整 Actor 同步调用耗时，包含快照维护和发布确认。从第三次更新开始，所有训练 rank 统一使用较快的路径，耗时相同则选 FULL。失败发布和恢复用的 FULL 播种不计作 Delta 样本；校准期间发生恢复播种时，重新进行两次探测。即使最终选择 FULL，auto 仍维护已确认的 CPU 快照，预算需包含相应的内存和复制开销。`auto_select` 默认关闭，不能与 `full_only: true` 同时启用。开启 auto 时，`anchor_interval` 须为零或至少为 3，以留出完成两次探测的更新。
 
 对于 Qwen3.8 PLE 等由 Bridge 按行分片导出的嵌入表，训练 rank 按窗口比较原生 HF 分片，并对变化元素执行映射原有的 TP 求和。首发全量无法确认行范围或完整 TP 所有者组时，后续同步继续发送原生全量权重。发布记录给出 `unsupported_streamed_layout` 和训练 rank 判定回退的具体原因。
 
-`anchor_interval` 和 `verify_every` 默认为零。显式设 `anchor_interval: 3` 会在第 3、6 等次更新后直接发送全量。正整数 `verify_every: K` 会在每第 K 次稳态差分安装后追加同一版的原生全量，比较所有已注册参数及 buffer 的原始字节，再返回最终回执。空差分也计一次。首发、周期全量和因重建或恢复触发的全量不占用差分计数。在开启校验时，每个接收进程需要临时磁盘空间存放一份本地已安装状态；可用 `RELAX_DELTA_VERIFY_TMPDIR` 指定目录，校验结束即释放。
+`anchor_interval` 和 `verify_every` 默认为零。显式设 `anchor_interval: 3` 会在第 3、6 等次更新后直接发送全量。正整数 `verify_every: K` 会在每第 K 次稳态差分安装后追加同一版的原生全量，比较所有已注册参数及 buffer 的原始字节，再返回最终回执。空差分也计一次。首发、周期全量和因重建或恢复触发的全量不占用差分计数。在开启校验时，每个接收进程需要临时磁盘空间存放一份本地已安装状态；可用 `RELAX_DELTA_VERIFY_TMPDIR` 指定目录，校验结束即释放。如果差分跳过了新增或改变的真实 NaN，而校验先于下一次全量锚点发生，追加的原生 FULL 会写入该 NaN，随后字节比较失败。该发布不会获得确认，接收端版本仍保留上一次已确认值，但模型已被 FULL 加载修改，需要通过全量发布恢复；校验不会静默接受此次 NaN 变化。
 
 ---
 

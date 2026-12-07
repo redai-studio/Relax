@@ -486,11 +486,8 @@ class ShardDeltaExporter:
             bucket_options = dict(
                 arena_bytes=self.config.staging_budget_bytes,
                 coalesce=seed or verify or self.config.coalesce_delta_frames,
+                workspace_budget_bytes=self.config.receiver_gpu_budget_bytes - self.config.staging_budget_bytes,
             )
-            if rank == 0 and self.config.compact_positions and self.transfer.compact_positions_supported:
-                bucket_options["workspace_budget_bytes"] = (
-                    self.config.receiver_gpu_budget_bytes - self.config.staging_budget_bytes
-                )
             bucket = (
                 WireBucket(
                     min(self.config.staging_budget_bytes, self.config.gpu_budget_bytes // 8),

@@ -473,6 +473,7 @@ def test_requested_delta_admits_single_node_tp_pp_mesh(tmp_path):
     "options,expected",
     [
         ({}, ["delta", "delta", "delta", "delta"]),
+        ({"staging_budget_bytes": 1024, "receiver_gpu_budget_bytes": 1112}, ["delta"] * 4),
         ({"verify_every": 0, "anchor_interval": 0}, ["delta", "delta", "delta", "delta"]),
         ({"verify_every": 2}, ["delta", "delta_verify", "delta", "delta_verify"]),
         ({"verify_every": 2, "coalesce_delta_frames": False}, ["delta", "delta_verify", "delta", "delta_verify"]),
@@ -520,8 +521,8 @@ def test_steady_intervals_and_recovery_run_through_the_receiver(options, expecte
                 base=base,
                 seed=seed,
                 verify=kw.get("verify", False),
-                staging_budget_bytes=1024,
-                receiver_gpu_budget_bytes=4096,
+                staging_budget_bytes=source.config.staging_budget_bytes,
+                receiver_gpu_budget_bytes=source.config.receiver_gpu_budget_bytes,
             )
         )
 
