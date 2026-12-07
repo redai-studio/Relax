@@ -89,6 +89,46 @@ def _gather_on_two_ranks(rank, path):
         else:
             assert not pieces
             assert (traffic.local_padding_index_bytes, traffic.local_padding_value_bytes) == (8, 4)
+
+        # Fail each local preparation boundary while peers use real Gloo.
+        # Every rank must report the same error and then reuse the process group.
+        for failure in ("counts", "values", "padding", "compaction", "consumer"):
+            empty_like, pad, cat = torch.empty_like, torch.nn.functional.pad, torch.cat
+
+            def allocate(tensor, *args, **kwargs):
+                if rank == 0 and (
+                    (failure == "counts" and tensor.dtype == torch.int64)
+                    or (failure == "values" and tensor.dtype == torch.bfloat16)
+                ):
+                    raise RuntimeError(f"injected {failure} OOM")
+                return empty_like(tensor, *args, **kwargs)
+
+            def padding(*args, **kwargs):
+                if rank == 1 and failure == "padding":
+                    raise RuntimeError("injected padding OOM")
+                return pad(*args, **kwargs)
+
+            def compact(*args, **kwargs):
+                if rank == 0 and failure == "compaction":
+                    raise RuntimeError("injected compaction OOM")
+                return cat(*args, **kwargs)
+
+            def consume(*args):
+                if failure == "consumer":
+                    raise RuntimeError("injected consumer failure")
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(torch, "empty_like", allocate)
+                patch.setattr(torch.nn.functional, "pad", padding)
+                patch.setattr(torch, "cat", compact)
+                with pytest.raises(RuntimeError, match=f"injected {failure}"):
+                    gather_slot_entries_to_rank0(
+                        indices, raw_words.view(torch.bfloat16), counts, group, 12, consume=consume
+                    )
+            retry = gather_slot_entries_to_rank0(indices, raw_words.view(torch.bfloat16), counts, group, 12)
+            if rank == 0:
+                assert retry[0][0].tolist() == [0, 5, 8]
+                assert retry[0][1].view(torch.int16).tolist() == [0x7FC2, -32768, 0x4000]
     finally:
         dist.destroy_process_group()
 
@@ -96,4 +136,65 @@ def _gather_on_two_ranks(rank, path):
 def test_sparse_gather_preserves_raw_words_with_empty_slots_and_bounded_subrounds(tmp_path):
     torch.multiprocessing.start_processes(
         _gather_on_two_ranks, args=((tmp_path / "sparse-ranks").as_uri(),), nprocs=2, start_method="fork"
+    )
+
+
+def _gather_overlapping_groups(rank, rendezvous):
+    from collections import defaultdict
+
+    from relax.backends.megatron.weight_update.gather_queue import _GatherQueue
+    from relax.backends.megatron.weight_update.sparse_gather import agree_on_sparse_work
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=3, timeout=timedelta(seconds=15))
+    try:
+        groups = [dist.new_group([0, 1]), dist.new_group([0, 2])]
+        control = torch.zeros(1, dtype=torch.int32)
+        for failure in ("a", "direct", None):
+            received = []
+
+            def consume(name, dtype, shape, idx, val):
+                if name == failure:
+                    raise RuntimeError("injected consumer failure")
+                received.append((name, idx.tolist(), val.tolist()))
+
+            queue = _GatherQueue(16, rank == 0, consume, defaultdict(SparseGatherTraffic))
+            with agree_on_sparse_work(dist.group.WORLD, control):
+                queue.put(
+                    None,
+                    [("direct", (1,))],
+                    "bfloat16",
+                    torch.tensor([1]),
+                    torch.tensor([0], dtype=torch.int32),
+                    torch.tensor([7], dtype=torch.bfloat16),
+                )
+                for peer, group in enumerate(groups, 1):
+                    if rank in (0, peer):
+                        queue.put(
+                            group,
+                            [("ab"[peer - 1], (3,))],
+                            "bfloat16",
+                            torch.tensor([1]),
+                            torch.tensor([rank], dtype=torch.int32),
+                            torch.tensor([rank + 1], dtype=torch.bfloat16),
+                        )
+                queue.prepare()
+
+            def flush():
+                with agree_on_sparse_work(dist.group.WORLD, control):
+                    queue.flush_all()
+
+            if failure:
+                with pytest.raises(RuntimeError, match="injected consumer failure"):
+                    flush()
+            else:
+                flush()
+                if rank == 0:
+                    assert received == [("direct", [0], [7]), ("a", [0, 1], [1, 2]), ("b", [0, 2], [1, 3])]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sparse_gather_failure_drains_other_owner_groups_before_global_vote(tmp_path):
+    torch.multiprocessing.start_processes(
+        _gather_overlapping_groups, args=((tmp_path / "overlap").as_uri(),), nprocs=3, start_method="fork"
     )

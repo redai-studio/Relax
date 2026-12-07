@@ -186,7 +186,7 @@ def _projection_failures(rank, rendezvous):
         missing = dict(current)
         if rank == 1:
             del missing[keys[-1]]
-        with pytest.raises(RuntimeError, match="projection failed before sparse gather.*weight_31"):
+        with pytest.raises(RuntimeError, match="projection before sparse gather failed.*weight_31"):
             publish(missing)
 
         def broken(*args):
@@ -194,7 +194,7 @@ def _projection_failures(rank, rendezvous):
 
         if rank == 1:
             source.index[-1].probe.megatron_to_hf = broken
-        with pytest.raises(RuntimeError, match="projection failed before sparse gather.*rejected native projection"):
+        with pytest.raises(RuntimeError, match="projection before sparse gather failed.*rejected native projection"):
             publish(current)
         if rank == 1:
             source.index[-1].probe.megatron_to_hf = projection(keys[-1])

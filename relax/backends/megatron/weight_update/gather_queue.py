@@ -43,33 +43,54 @@ class _GatherQueue:
             raise ValueError("Sparse gather budget cannot hold one index and value per process-group rank")
         self._queues.setdefault((pg, dtype_str), []).append((slots, counts, idx, val))
 
-    def flush_all(self) -> None:
+    def prepare(self) -> None:
+        # Runs under the source-wide preparation vote, including concatenation
+        # allocations on ranks outside the publishing TP/EP subgroup.
+        self._prepared = {}
         for (pg, dtype_str), batch in self._queues.items():
             if pg is None:
-                if self.is_r0:
-                    for slots, counts, idx, val in batch:
-                        off = 0
-                        for (name, shape), count in zip(slots, counts.tolist(), strict=True):
-                            self._consume(name, dtype_str, shape, idx[off : off + count], val[off : off + count])
-                            off += count
-                batch.clear()
                 continue
             slots = [slot for row, *_ in batch for slot in row]
             counts = torch.cat([row[1] for row in batch])
             idx = torch.cat([row[2] for row in batch])
             val = torch.cat([row[3] for row in batch])
             batch.clear()
+            control = torch.zeros(1, dtype=torch.int32, device=idx.device)
+            self._prepared[pg, dtype_str] = slots, counts, idx, val, control
 
-            def deliver(slot, indices, values):
-                name, shape = slots[slot]
-                self._consume(name, dtype_str, shape, indices, values)
+    def flush_all(self) -> None:
+        error = None
+        for (pg, dtype_str), batch in self._queues.items():
+            try:
+                if pg is None:
+                    if self.is_r0:
+                        for slots, counts, idx, val in batch:
+                            off = 0
+                            for (name, shape), count in zip(slots, counts.tolist(), strict=True):
+                                self._consume(name, dtype_str, shape, idx[off : off + count], val[off : off + count])
+                                off += count
+                    batch.clear()
+                    continue
+                slots, counts, idx, val, control = self._prepared.pop((pg, dtype_str))
 
-            gather_slot_entries_to_rank0(
-                idx,
-                val,
-                counts,
-                group=pg,
-                max_round_bytes=self.max_round_bytes,
-                consume=deliver,
-                traffic=self._traffic[pg],
-            )
+                def deliver(slot, indices, values):
+                    name, shape = slots[slot]
+                    self._consume(name, dtype_str, shape, indices, values)
+
+                gather_slot_entries_to_rank0(
+                    idx,
+                    val,
+                    counts,
+                    group=pg,
+                    max_round_bytes=self.max_round_bytes,
+                    consume=deliver,
+                    traffic=self._traffic[pg],
+                    control=control,
+                )
+            except Exception as exc:
+                # Other TP/EP subgroups may already be waiting for this rank.
+                # Drain their matched collectives before the source-wide vote.
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error

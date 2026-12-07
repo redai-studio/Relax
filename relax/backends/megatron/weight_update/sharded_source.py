@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
 from dataclasses import asdict
 from itertools import islice
 from time import perf_counter
@@ -20,30 +19,8 @@ import torch.distributed as dist
 from .gather_queue import _GatherQueue
 from .projection import build_export_index, mcore_hf_delta_entry
 from .shard_snapshot import CudaShardInputs
-from .sparse_gather import SparseGatherTraffic, shard_delta_indices
+from .sparse_gather import SparseGatherTraffic, agree_on_sparse_work, shard_delta_indices
 from .streamed_row_projection import UnsupportedStreamedLayout
-
-
-@contextmanager
-def _agree_on_projection(metadata_group, flag: torch.Tensor) -> Iterator[None]:
-    """Complete all local probes before any rank enters a payload gather."""
-    error = None
-    try:
-        yield
-    except Exception as exc:
-        error = exc
-    world = dist.get_world_size(metadata_group)
-    if world == 1:
-        if error is not None:
-            raise error
-        return
-    flag.fill_(int(error is not None))
-    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=metadata_group)
-    if flag.item():
-        errors = [None] * world
-        message = f"{type(error).__name__}: {error}" if error is not None else None
-        dist.all_gather_object(errors, message, group=metadata_group)
-        raise RuntimeError(f"Source projection failed before sparse gather: {errors}") from error
 
 
 class BridgeShardSource:
@@ -216,7 +193,7 @@ class BridgeShardSource:
             count_batch = max(1, min(128, window_budget // 32))
             while batch := list(islice(windows, count_batch)):
                 started = perf_counter()
-                with _agree_on_projection(group, control):
+                with agree_on_sparse_work(group, control):
                     counts = table.change_counts(
                         batch,
                         current,
@@ -311,7 +288,7 @@ class BridgeShardSource:
 
             queue = _GatherQueue(max_round_bytes, root, consume, traffic)
             started = perf_counter()
-            with _agree_on_projection(metadata_group, control):
+            with agree_on_sparse_work(metadata_group, control):
                 for i in batch:
                     rec = self.index[i]
                     group = rec.spec.gather_group
@@ -327,7 +304,7 @@ class BridgeShardSource:
                             self.dtypes[i],
                             device,
                             rec.spec.contributes,
-                            lambda: _agree_on_projection(metadata_group, control),
+                            lambda: agree_on_sparse_work(metadata_group, control),
                         )
                         streamed["tp_sum_input_bytes"] += native_bytes
                         streamed["slot_batches"] += 1
@@ -336,9 +313,11 @@ class BridgeShardSource:
                     totals[1] += idx.nbytes
                     totals[2] += val.nbytes
                     queue.put(group, slots, str(wire_dtype).removeprefix("torch."), counts, idx, val)
+                queue.prepare()
                 projection_s += perf_counter() - started
             started = perf_counter()
-            queue.flush_all()
+            with agree_on_sparse_work(metadata_group, control, "sparse gather"):
+                queue.flush_all()
             gather_s += perf_counter() - started
             control.fill_(len(chunks) if root else 0)
             dist.broadcast(control, src=ranks[0], group=metadata_group)

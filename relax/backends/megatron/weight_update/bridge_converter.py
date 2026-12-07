@@ -345,15 +345,17 @@ class BridgeConverter:
         for task in self._bridge_task_map.values():
             if task.megatron_module is not None:
                 prefix = task.global_param_name.split(".")[0]
-                if prefix not in self._config_map:
-                    self._config_map[prefix] = task.megatron_module.config
+                config = task.megatron_module.config
+                self._config_map.setdefault(prefix, config)
+                # Hybrid-attention layers can override the root model geometry.
+                self._config_map[task.global_param_name] = config
 
         # Patch local tasks that have megatron_module=None (Phase 2 tasks
         # from named_params_and_buffers that AutoBridge didn't produce).
         for name, task in list(self._bridge_task_map.items()):
             if task.megatron_module is None:
                 prefix = name.split(".")[0]
-                config = self._config_map.get(prefix)
+                config = self._config_map.get(name, self._config_map.get(prefix))
                 if config is not None:
                     self._bridge_task_map[name] = dataclasses.replace(
                         task, megatron_module=SimpleNamespace(config=config)
@@ -391,9 +393,12 @@ class BridgeConverter:
         if pp_size > 1:
             # Keep live configs local: they can contain process groups that
             # all_gather_object cannot pickle. Clean a copy for PP transfer.
-            local_config_map = {
-                prefix: _picklable_config_snapshot(config) for prefix, config in self._config_map.items()
-            }
+            snapshots = {}
+            local_config_map = {}
+            for name, config in self._config_map.items():
+                if id(config) not in snapshots:
+                    snapshots[id(config)] = _picklable_config_snapshot(config)
+                local_config_map[name] = snapshots[id(config)]
             all_config_maps: list[dict[str, Any] | None] = [None] * pp_size
             dist.all_gather_object(
                 obj=local_config_map,
@@ -408,7 +413,7 @@ class BridgeConverter:
         for name, task in list(self._bridge_task_map.items()):
             if task.megatron_module is None:
                 prefix = name.split(".")[0]
-                config = self._config_map.get(prefix)
+                config = self._config_map.get(name, self._config_map.get(prefix))
                 if config is not None:
                     self._bridge_task_map[name] = dataclasses.replace(
                         task, megatron_module=SimpleNamespace(config=config)
@@ -760,7 +765,7 @@ class BridgeConverter:
                 f"Available task map keys: {list(self._bridge_task_map.keys())[:10]}..."
             )
             prefix = global_name.split(".")[0]
-            config = self._config_map.get(prefix)
+            config = self._config_map.get(global_name, self._config_map.get(prefix))
             if config is None:
                 config = next(iter(self._config_map.values()), None)
             donor = SimpleNamespace(config=config) if config is not None else None

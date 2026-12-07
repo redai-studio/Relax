@@ -18,6 +18,7 @@ delta_sharded."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import groupby
 
@@ -86,6 +87,29 @@ def _gather_rounds(counts: list[list[int]], capacity: int) -> Iterator[tuple[lis
         yield pieces, used
 
 
+@contextmanager
+def agree_on_sparse_work(group, flag: torch.Tensor, phase: str = "projection before sparse gather") -> Iterator[None]:
+    """Keep local allocation/consumer failures out of subsequent
+    collectives."""
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    world = dist.get_world_size(group)
+    if world == 1:
+        if error is not None:
+            raise error
+        return
+    flag.fill_(int(error is not None))
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
+    if flag.item():
+        errors = [None] * world
+        message = f"{type(error).__name__}: {error}" if error is not None else None
+        dist.all_gather_object(errors, message, group=group)
+        raise RuntimeError(f"Source {phase} failed: {errors}") from error
+
+
 def gather_slot_entries_to_rank0(
     idx_concat: torch.Tensor,
     val_concat: torch.Tensor,
@@ -95,6 +119,7 @@ def gather_slot_entries_to_rank0(
     *,
     consume: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
     traffic: SparseGatherTraffic | None = None,
+    control: torch.Tensor | None = None,
 ) -> list | None:
     """Gather final HF coordinates and typed values in deterministic bounded
     rounds.
@@ -107,10 +132,15 @@ def gather_slot_entries_to_rank0(
     rank = dist.get_rank(group)
     world = dist.get_world_size(group)
     dst = dist.get_global_rank(group, 0) if group is not None else 0
-    counts = counts.to(idx_concat.device)
-    counts_all = [torch.empty_like(counts) for _ in range(world)]
+    if control is None:
+        control = torch.zeros(1, dtype=torch.int32, device=idx_concat.device)
+    with agree_on_sparse_work(group, control, "sparse count preparation"):
+        counts = counts.to(idx_concat.device)
+        counts_all = [torch.empty_like(counts) for _ in range(world)]
     dist.all_gather(counts_all, counts, group=group)
-    counts_cpu = torch.stack(counts_all).cpu().tolist()
+    with agree_on_sparse_work(group, control, "sparse count materialization"):
+        counts_cpu = torch.stack(counts_all).cpu().tolist()
+        result = [[] for _ in range(counts.numel())] if rank == 0 and consume is None else None
     if traffic is not None:
         traffic.count_exchanges += 1
         traffic.local_count_input_bytes += counts.nbytes
@@ -122,7 +152,6 @@ def gather_slot_entries_to_rank0(
     if longest and capacity < 1:
         raise ValueError("Sparse gather budget cannot hold one index and value per process-group rank")
 
-    result = [[] for _ in range(counts.numel())] if rank == 0 and consume is None else None
     local_start = 0
     for pieces, sizes in _gather_rounds(counts_cpu, capacity):
         padded = max(sizes)
@@ -135,38 +164,46 @@ def gather_slot_entries_to_rank0(
             traffic.local_padding_value_bytes += (padded - size) * val_concat.element_size()
             traffic.peak_root_padded_bytes = max(traffic.peak_root_padded_bytes, padded * width * world)
 
-        packed = []
-        for data in (idx_concat, val_concat):
-            local = data.narrow(0, local_start, size)
-            if size < padded:
-                local = torch.nn.functional.pad(local, (0, padded - size))
-            outputs = [torch.empty_like(local) for _ in range(world)] if rank == 0 else None
+        # Prepare BOTH payloads before either collective. Otherwise allocation
+        # of values can fail after peers already entered the second gather.
+        prepared = []
+        with agree_on_sparse_work(group, control, "sparse payload preparation"):
+            for data in (idx_concat, val_concat):
+                local = data.narrow(0, local_start, size)
+                if size < padded:
+                    local = torch.nn.functional.pad(local, (0, padded - size))
+                outputs = [torch.empty_like(local) for _ in range(world)] if rank == 0 else None
+                prepared.append((local, outputs))
+        for local, outputs in prepared:
             dist.gather(local, outputs, dst=dst, group=group)
+        with agree_on_sparse_work(group, control, "sparse payload consumption"):
             if rank == 0:
-                # Copy only useful words into a compact slab. Sparse views
-                # crossing a wire frame must not retain padded receive buffers.
-                packed.append(torch.cat([outputs[r].narrow(0, start, n) for _, r, start, n in pieces]))
-            del outputs
+                # Compact views before handing them to consumers so padded
+                # receive buffers do not outlive this round.
+                packed = [
+                    torch.cat([outputs[r].narrow(0, start, n) for _, r, start, n in pieces]) for _, outputs in prepared
+                ]
+                offset = 0
+                for slot, parts in groupby(pieces, key=lambda p: p[0]):
+                    amount = sum(p[3] for p in parts)
+                    idx, values = (tensor.narrow(0, offset, amount) for tensor in packed)
+                    if consume is not None:
+                        consume(slot, idx, values)
+                    else:
+                        result[slot].append((idx, values))
+                    offset += amount
+        del prepared, local, outputs
         local_start += size
-        if rank == 0:
-            offset = 0
-            for slot, parts in groupby(pieces, key=lambda p: p[0]):
-                size = sum(p[3] for p in parts)
-                idx, values = (tensor.narrow(0, offset, size) for tensor in packed)
-                if consume is not None:
-                    consume(slot, idx, values)
-                else:
-                    result[slot].append((idx, values))
-                offset += size
 
-    if result is None:
-        return None
-    merged = []
-    for parts in result:
-        if not parts:
-            merged.append((idx_concat[:0], val_concat[:0]))
-        elif len(parts) == 1:
-            merged.append(parts[0])
-        else:
-            merged.append(tuple(torch.cat(group) for group in zip(*parts, strict=True)))
+    merged = None
+    with agree_on_sparse_work(group, control, "sparse result merge"):
+        if result is not None:
+            merged = []
+            for parts in result:
+                if not parts:
+                    merged.append((idx_concat[:0], val_concat[:0]))
+                elif len(parts) == 1:
+                    merged.append(parts[0])
+                else:
+                    merged.append(tuple(torch.cat(group) for group in zip(*parts, strict=True)))
     return merged
