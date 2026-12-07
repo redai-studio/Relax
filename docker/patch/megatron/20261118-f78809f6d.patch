@@ -11204,7 +11204,7 @@ index 13045e1..4b0fd51 100644
 +        self.restore_param_group_scheduler_overrides()
          self.step(increment=num_steps)
 diff --git a/megatron/core/optimizer/__init__.py b/megatron/core/optimizer/__init__.py
-index 60b7c91..49bea8e 100644
+index 60b7c91..b25cea9 100644
 --- a/megatron/core/optimizer/__init__.py
 +++ b/megatron/core/optimizer/__init__.py
 @@ -707,6 +707,9 @@ def _get_megatron_optimizer_based_on_param_groups(
@@ -11236,9 +11236,9 @@ index 60b7c91..49bea8e 100644
 +        # data-parallel copy for each replicated parameter class in MFSDP v1.
 +        dense_no_shard = ddp_config.data_parallel_sharding_strategy == 'no_shard'
 +        expert_no_shard = ddp_config.expert_data_parallel_sharding_strategy == 'no_shard'
-+        outer_sharded = ddp_config.outer_dp_sharding_strategy != 'no_shard'
-+        effective_intra_dist_opt_group = dp_cp_group if outer_sharded else intra_dist_opt_group
-+        if outer_sharded and not is_mfsdp_v2 and ddp_config.num_distributed_optimizer_instances > 1:
++        outer_requested = ddp_config.outer_dp_sharding_strategy != 'no_shard'
++        effective_intra_dist_opt_group = dp_cp_group if is_mfsdp_v2 and outer_requested else intra_dist_opt_group
++        if outer_requested and not is_mfsdp_v2 and ddp_config.num_distributed_optimizer_instances > 1:
 +            # Shards are independent across optimizer instances and model-parallel ranks.
 +            # Parameter-group alignment already uses the full model scope for this optimizer.
 +            effective_intra_dist_opt_group = (

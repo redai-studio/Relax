@@ -332,15 +332,21 @@ def _check_topology(rank, url):
                         "pass": squared.item() == expected,
                     }
                 )
-        # The older ROCm pin is unchanged. Exercise the upgraded optimizer with
-        # distinct DP-Outer shards on each tensor or pipeline parallel lane.
+        # The older ROCm pin is unchanged. On the newer Core the outer
+        # strategy has no effect unless the adapter creates an outer axis.
         if hasattr(factory, "FullyShardedDataParallelV2"):
-            for layout, tp, dp, pp, mesh_ranks in [
-                ("outer_tp2", pairs, cross, single, torch.arange(4).reshape(2, 1, 2)),
-                ("outer_pp2", single, pairs, cross, torch.tensor(pairs[rank // 2]).reshape(2, 1, 1)),
-                ("outer_subworld", single, pairs, single, torch.tensor(pairs[rank // 2]).reshape(2, 1, 1)),
+            tp_ranks = torch.arange(4).reshape(2, 2)
+            pp_ranks = torch.tensor(pairs[rank // 2]).reshape(2, 1)
+            for layout, tp, dp, pp, ranks, instances in [
+                ("outer_tp2", pairs, cross, single, tp_ranks, 2),
+                ("outer_pp2", single, pairs, cross, pp_ranks, 2),
+                ("outer_subworld", single, pairs, single, pp_ranks, 2),
+                ("single_instance_tp2", pairs, cross, single, tp_ranks, 1),
+                ("single_instance_pp2", single, pairs, cross, pp_ranks, 1),
             ]:
-                model_parallel = tp if layout == "outer_tp2" else pp
+                tp_sharded = tp == pairs
+                model_parallel = tp if tp_sharded else pp
+                hybrid = instances > 1
                 pg = ProcessGroupCollection(
                     tp=group(tp),
                     mp=group(model_parallel),
@@ -350,28 +356,28 @@ def _check_topology(rank, url):
                     expt_tp=group(tp),
                     expt_dp=group(dp),
                     tp_ep_pp=group(model_parallel),
-                    intra_dist_opt=group(model_parallel),
-                    intra_dp_cp=group(single),
-                    intra_expt_dp=group(single),
-                    inter_dist_opt=group(dp),
+                    intra_dist_opt=group(model_parallel if hybrid else allr),
+                    intra_dp_cp=group(single if hybrid else dp),
+                    intra_expt_dp=group(single if hybrid else dp),
+                    inter_dist_opt=group(dp) if hybrid else None,
                 )
                 mesh = DeviceMesh.from_group(
-                    [pg.inter_dist_opt, pg.intra_dp_cp, pg.tp],
+                    ([pg.inter_dist_opt] if hybrid else []) + [pg.intra_dp_cp, pg.tp],
                     "cpu",
-                    mesh=mesh_ranks,
-                    mesh_dim_names=("outer", "dp", "tp"),
+                    mesh=ranks.unsqueeze(1) if hybrid else ranks,
+                    mesh_dim_names=("outer", "dp", "tp") if hybrid else ("dp", "tp"),
                 )
                 index = FSDPDistributedIndex(
                     mesh,
                     dp_shard_dim="dp",
-                    dp_outer_dim="outer",
+                    dp_outer_dim="outer" if hybrid else None,
                     tp_dim="tp",
-                    hybrid_fsdp_group=pg.dp_cp,
-                    hsdp_outer_dp_shard=True,
+                    hybrid_fsdp_group=pg.dp_cp if hybrid else None,
+                    hsdp_outer_dp_shard=hybrid,
                 )
                 raw = torch.nn.Parameter(torch.zeros(2))
                 raw.allreduce = True
-                raw.tensor_model_parallel = layout == "outer_tp2"
+                raw.tensor_model_parallel = tp_sharded
                 raw.partition_dim = 0 if raw.tensor_model_parallel else -1
                 grad = make_fsdp_dtensor(torch.tensor([float(rank + 1)]), raw, index)
                 model = torch.nn.Module()
@@ -392,7 +398,7 @@ def _check_topology(rank, url):
                     use_distributed_optimizer=True,
                     data_parallel_sharding_strategy="optim_grads_params",
                     outer_dp_sharding_strategy="optim",
-                    num_distributed_optimizer_instances=2,
+                    num_distributed_optimizer_instances=instances,
                 )
                 model.config = SimpleNamespace(context_parallel_size=1)
                 options = dict(config_overrides={}, use_gloo_process_groups=False, pg_collection=pg)
