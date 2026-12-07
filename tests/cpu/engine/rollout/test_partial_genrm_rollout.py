@@ -50,6 +50,7 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         defer_reward_to_post_process=False,
         reward_max_concurrency=64,
         reward_num_workers=4,
+        custom_generate_function_path=None,
     )
     state = SimpleNamespace(abort_event=asyncio.Event(), custom_rm_path=None)
     state.partial_genrm = PartialGenRM.from_args(args, state)
@@ -109,7 +110,7 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
     [(RuntimeError("scoring failed"), RuntimeError("close failed")), (asyncio.CancelledError(), None)],
 )
 async def test_partial_genrm_closes_transport_without_hiding_rollout_failure(monkeypatch, error, close_error):
-    helper = PartialGenRM(Namespace(), None)
+    helper = PartialGenRM(Namespace(genrm_sampling_config=None), None)
     client = AsyncMock()
     client.aclose.side_effect = close_error
     helper._client = client

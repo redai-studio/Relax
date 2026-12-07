@@ -144,7 +144,13 @@ def test_cli_reference_enable_generates_storage_identity_before_initialization(m
 
 def test_debug_dump_uses_full_routes_and_rejects_explicit_references(monkeypatch):
     args = SimpleNamespace(
-        train_backend="megatron", colocate=True, use_rollout_routing_replay=True, load_debug_rollout_data="dump.pt"
+        train_backend="megatron",
+        colocate=True,
+        use_rollout_routing_replay=True,
+        load_debug_rollout_data="dump.pt",
+        use_opd=False,
+        fully_async=False,
+        megatron_to_hf_mode="raw",
     )
     monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "0")
     validate_reference_training(args)
@@ -158,11 +164,15 @@ def test_reference_training_rejects_unwired_consumers_before_startup(monkeypatch
     monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "1")
     args = SimpleNamespace(
         train_backend="fsdp" if mode == "fsdp" else "megatron",
+        megatron_to_hf_mode="raw",
         colocate=mode == "colocate",
         hybrid=mode == "hybrid",
         fully_async=mode == "fully_async",
         use_rollout_routing_replay=True,
         use_rollout_indexer_replay=False,
+        use_opd=False,
+        load_debug_rollout_data=None,
+        qkv_format="thd",
     )
     if mode in {"colocate", "hybrid", "fully_async"}:
         validate_reference_training(args)
@@ -180,7 +190,16 @@ def test_reference_training_rejects_unwired_consumers_before_startup(monkeypatch
 )
 def test_reference_r3_rejects_unsupported_router_layout(monkeypatch, field, reason):
     monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "1")
-    args = SimpleNamespace(train_backend="megatron", fully_async=True, use_rollout_routing_replay=True)
+    args = SimpleNamespace(
+        train_backend="megatron",
+        fully_async=True,
+        use_rollout_routing_replay=True,
+        use_opd=False,
+        load_debug_rollout_data=None,
+        hybrid=False,
+        qkv_format="thd",
+        megatron_to_hf_mode="raw",
+    )
     setattr(args, field, True)
     with pytest.raises(ValueError, match=reason):
         validate_reference_training(args)
@@ -213,7 +232,9 @@ async def test_debug_dump_materializes_routes_for_another_run(published, monkeyp
     monkeypatch.setattr(replay_manager, "replay_data_manager", manager)
     sample = Sample(tokens=[10, 11, 12, 13, 14], rollout_replay_refs={"moe": ref.to_dict()})
     path = tmp_path / "replay.pt"
-    args = SimpleNamespace(save_debug_rollout_data=str(path), save_debug_train_data=str(path))
+    args = SimpleNamespace(
+        save_debug_rollout_data=str(path), save_debug_train_data=str(path), megatron_to_hf_mode="raw"
+    )
     if dump_kind == "rollout":
         from relax.utils import utils
 
@@ -308,8 +329,10 @@ def native_write(published, monkeypatch):
     )
     args = SimpleNamespace(
         custom_convert_samples_to_train_data_path=None,
+        megatron_to_hf_mode="raw",
         use_rollout_indexer_replay=False,
         custom_reward_post_process_path=None,
+        agentic_custom_advantage_path=None,
         reward_key=None,
         rewards_normalization=False,
         use_rollout_routing_replay=True,
@@ -317,6 +340,10 @@ def native_write(published, monkeypatch):
         use_opd=False,
         debug_train_only=False,
         save_debug_rollout_data=None,
+        opd_fkl_entropy_gate=False,
+        train_backend="megatron",
+        advantage_estimator="grpo",
+        custom_generate_function_path=None,
     )
     return args, sample, manager.register_producer({"moe"})
 
@@ -626,7 +653,7 @@ async def test_late_route_after_custom_failure_is_reclaimed(published, native_wr
     async def fail(args, row, params):
         candidate = copy(row)
         work = (
-            receive(SimpleNamespace(), candidate, params)
+            receive(SimpleNamespace(custom_generate_function_path=None), candidate, params)
             if late == "native-response"
             else run_custom(receive, candidate)
         )
@@ -1051,6 +1078,7 @@ def r3_batches(published, monkeypatch):
         qkv_format="thd",
         allgather_cp=False,
         data_pad_size_multiplier=1,
+        megatron_to_hf_mode="raw",
     )
     batches = [
         {

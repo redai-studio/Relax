@@ -75,6 +75,9 @@ printf 'Log: %s\n' "${LOG_FILE}"
 printf '%q ' "${CMD[@]}"; printf '\n'
 [[ "${DRY_RUN:-0}" == 1 ]] && exit 0
 
+LD_LIBRARY_PATH=$(python3 "${REPO_ROOT}/scripts/entrypoint/cuda_compat.py")
+export LD_LIBRARY_PATH
+
 [[ "$(python3 -c 'import torch; print(torch.cuda.device_count())')" == 8 ]] || {
     echo "Exactly 8 visible GPUs are required." >&2; exit 1;
 }

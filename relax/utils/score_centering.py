@@ -19,7 +19,7 @@ _PROBABILITY_TOLERANCE = 1e-5
 
 
 def score_centering_enabled(args: Any) -> bool:
-    return getattr(args, "advantage_estimator", None) == "score_centering"
+    return args.advantage_estimator == "score_centering"
 
 
 def resolve_score_centering_vocab_size(args: Any) -> int:
@@ -98,9 +98,7 @@ def configure_score_centering_request(args: Any, payload: dict[str, Any]) -> str
         # The PyTorch sampler captures its actual support. The fused FlashInfer
         # path can reconstruct it, and engine overrides can change the backend.
         if getattr(args, "sglang_sampling_backend", None) == "pytorch" and not (
-            args.rollout_external
-            or getattr(args, "sglang_config", None)
-            or getattr(args, "rollout_engine_class_path", None)
+            args.rollout_external or args.sglang_config or getattr(args, "rollout_engine_class_path", None)
         ):
             payload["sampling_logprobs_mode"] = "support"
             if 0 < top_k <= k:

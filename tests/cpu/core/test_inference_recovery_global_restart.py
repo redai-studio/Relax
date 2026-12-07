@@ -24,7 +24,7 @@ def _controller_shell():
         controller_module, "require_control_plane_resource", side_effect=RuntimeError("stop before runtime startup")
     ):
         with pytest.raises(RuntimeError, match="stop before runtime startup"):
-            controller.__init__(SimpleNamespace(), {})
+            controller.__init__(SimpleNamespace(debug_train_only=False), {})
     controller._restart_done_event = threading.Event()
     controller._restart_lock = threading.Lock()
     controller._training_wait_done = threading.Event()

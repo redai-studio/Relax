@@ -61,6 +61,7 @@ def case(monkeypatch):
     model.vision_model.key_proj = torch.nn.Linear(2, 2)
     args = Namespace(
         lora_target_modules=[*HC_TARGETS, *PLE_TARGETS],
+        megatron_to_hf_mode="raw",
         lora_dropout=0.0,
         lora_rank=2,
         lora_scope="all",

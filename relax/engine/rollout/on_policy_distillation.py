@@ -68,11 +68,11 @@ def _insert_teacher_response_prefix(
 
 
 def is_opd_enabled(args, evaluation: bool = False) -> bool:
-    return not evaluation and getattr(args, "use_opd", False) and getattr(args, "opd_type", None) == "sglang"
+    return not evaluation and args.use_opd and args.opd_type == "sglang"
 
 
 def is_teacher_routing_enabled(args, evaluation: bool = False) -> bool:
-    return is_opd_enabled(args, evaluation=evaluation) and bool(getattr(args, "opd_teacher_routes_map", None))
+    return is_opd_enabled(args, evaluation=evaluation) and bool(args.opd_teacher_routes_map)
 
 
 def _create_teacher_client_session(args) -> aiohttp.ClientSession:
@@ -152,7 +152,7 @@ def bind_teacher(args, sample: Sample) -> None:
 
 
 def _pick_teacher_url(args, sample: Sample) -> str:
-    routes_map = getattr(args, "opd_teacher_routes_map", None)
+    routes_map = args.opd_teacher_routes_map
     if routes_map:
         teacher_id = sample.metadata["teacher_id"]
         return _pick_replica(routes_map[teacher_id], sample, teacher_id)
@@ -198,14 +198,12 @@ class TeacherResponseStats:
 class OpdManager:
     def __init__(self, args):
         self.args = args
-        self.use_shared_teacher = bool(getattr(args, "opd_teacher_delta_dir", None))
+        self.use_shared_teacher = bool(args.opd_teacher_delta_dir)
         routes = args.opd_teacher_routes_map
         self.response_stats = TeacherResponseStats(routes) if routes else None
-        self.student_eos_token_id = getattr(args, "opd_student_eos_token_id", None)
-        self.teacher_eos_token_id = getattr(args, "opd_teacher_eos_token_id", None)
-        self.teacher_response_prefix_token_ids = tuple(
-            getattr(args, "opd_teacher_response_prefix_token_ids", None) or ()
-        )
+        self.student_eos_token_id = args.opd_student_eos_token_id
+        self.teacher_eos_token_id = args.opd_teacher_eos_token_id
+        self.teacher_response_prefix_token_ids = tuple(args.opd_teacher_response_prefix_token_ids or ())
         self.topk_worker: opd_main_worker.TopkWorker | None = None
         self.sampled_worker: opd_main_worker.SampledTokenWorker | None = None  # 仅 student_sampled
         self.opsd_worker: opd_opsd_worker.OpsdWorker | None = None
@@ -213,7 +211,7 @@ class OpdManager:
         token_selection = args.opd_token_selection
         if token_selection != "student_sampled":
             self.topk_worker = opd_main_worker.TopkWorker.from_args(args)
-            if bool(getattr(args, "opd_fkl_entropy_gate", False)):
+            if bool(args.opd_fkl_entropy_gate):
                 # EOPD: sampled-token reverse-KL advantages ride alongside the
                 # entropy-gated top-k forward-KL loss; both workers are active.
                 self.sampled_worker = opd_main_worker.SampledTokenWorker.from_args(args)

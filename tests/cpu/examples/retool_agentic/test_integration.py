@@ -325,6 +325,10 @@ def test_chunked_draws_and_checkpoint_resume_match_original(tokenizer, tmp_path)
         n_samples_per_prompt=2,
         num_rollout=3,
         hybrid=False,
+        partial_rollout=False,
+        dynamic_sampling_filter_path=None,
+        over_sampling_batch_size=None,
+        start_rollout_id=0,
         max_turns=16,
         rollout_max_response_len=8192,
         rollout_max_context_len=10240,
@@ -337,6 +341,8 @@ def test_chunked_draws_and_checkpoint_resume_match_original(tokenizer, tmp_path)
         sglang_enable_deterministic_inference=False,
         save=str(tmp_path / "save"),
         load=None,
+        reward_key=None,
+        dump_agentic_obs_media=False,
     )
     Path(args.save).mkdir()
     source = ReToolAgenticDataSource(args)
@@ -374,6 +380,7 @@ def test_chunked_draws_and_checkpoint_resume_match_original(tokenizer, tmp_path)
     group_prompts = {g["group_id"]: g["prompt_id"] for g in inventories["groups"]}
     assert len(group_prompts) == 4 and len(inventories["sessions"]) == 8
     assert all(s["prompt_id"] == group_prompts[s["group_id"]] for s in inventories["sessions"])
+    assert (obs / "manifest.json").exists()
     source.save(0)
     args.load = args.save
     args.start_rollout_id = 1
@@ -533,6 +540,8 @@ def test_hybrid_draws_cross_batch_boundary_and_refuse_incomplete_resume(tokenize
         save=str(tmp_path / "save"),
         load=None,
         hybrid=True,
+        partial_rollout=False,
+        dynamic_sampling_filter_path=None,
         fully_async=True,
         agentic_prelaunch=True,
         start_rollout_id=0,

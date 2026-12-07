@@ -130,6 +130,7 @@ def _handoff_rank(rank, directory):
                     use_persistent_ckpt_worker=True,
                     async_strategy="nvrx",
                     offload_train=True,
+                    only_load_weight=False,
                 )
             )
             modules = strategy.get_async_strategy("nvrx")[1]
