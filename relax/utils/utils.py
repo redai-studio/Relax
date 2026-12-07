@@ -131,6 +131,12 @@ def _validate_turbo_rollout_payload(args: Any, train_data: Any) -> None:
         raise ValueError("fsdp_turbo supports text GRPO only; multimodal rollout payloads are unsupported")
 
 
+def _flat_sc_tensor(values: np.ndarray) -> torch.Tensor:
+    row = values.ravel()
+    # from_numpy requires a writable buffer; native rollout arrays already are.
+    return torch.from_numpy(row if row.flags.writeable else row.copy())
+
+
 def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[Sample]]):
     """Convert inference generated samples to training data."""
     if args.train_backend == "fsdp_turbo" and getattr(args, "loss_type", None) != "sft":
@@ -265,16 +271,11 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         sc_vocab_size = resolve_score_centering_vocab_size(args)
         for sample in samples:
             validate_score_centering_sample(sample, args.rollout_top_logprobs_num, vocab_size=sc_vocab_size)
+        # Keep candidate IDs int32 in transit. The training reader converts them to torch.long for indexing.
         for field in SCORE_CENTERING_FIELDS:
-            # Keep candidate arrays on the tensor-list path: materializing
-            # R*K Python scalars per row stalls long agentic rollouts. Preserve
-            # the previous wire dtypes and restore [R, K] at training ingestion.
-            dtype = torch.int64 if field == "rollout_topk_token_ids" else torch.float32
-            train_data[field] = [
-                torch.from_numpy(getattr(sample, field).reshape(-1)).to(dtype=dtype) for sample in samples
-            ]
+            train_data[field] = [_flat_sc_tensor(getattr(sample, field)) for sample in samples]
         train_data["rollout_topk_support_complete"] = [
-            torch.from_numpy(sample.rollout_topk_support_complete)
+            _flat_sc_tensor(sample.rollout_topk_support_complete)
             if sample.rollout_topk_support_complete is not None
             else torch.zeros(sample.response_length, dtype=torch.bool)
             for sample in samples
