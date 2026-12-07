@@ -341,3 +341,43 @@ def test_reconcile_skipped_when_the_save_was_strict(monkeypatch, tmp_path):
 
     assert recorded["strict"] is True
     assert calls == []
+
+
+def test_final_hf_resume_preserves_previous_export_and_skips_completed_request(monkeypatch, tmp_path):
+    recorded = {}
+    _install_fakes(monkeypatch, recorded)
+    args = _args(tmp_path)
+    args.hf_checkpoint = str(tmp_path / "reference")
+    native = tmp_path / "native"
+    native_iteration = native / "iter_0000007"
+    native_iteration.mkdir(parents=True)
+    (native_iteration / ".metadata").write_bytes(b"native")
+    output = model_mod._resolve_save_hf_path(args.save_hf, 7)
+    output.mkdir(parents=True)
+    old_shard = output / "model-00001-of-00003.safetensors"
+    old_shard.write_bytes(b"previous generation")
+    marker = output / ".relax-export-complete"
+    marker.write_bytes(b"previous signature")
+
+    def resume():
+        model_mod.save_hf_model(args, 7, [], native_source=str(native), resume_final=True)
+
+    monkeypatch.setattr(model_mod, "is_lora_enabled", lambda _: True)
+
+    def interrupt_sidecar(*args, **kwargs):
+        raise OSError("sidecar interrupted")
+
+    monkeypatch.setattr(model_mod, "_save_lora_to_checkpoint", interrupt_sidecar)
+    with pytest.raises(OSError, match="sidecar interrupted"):
+        resume()
+    assert old_shard.read_bytes() == b"previous generation"
+    assert marker.read_bytes() == b"previous signature"
+
+    monkeypatch.setattr(model_mod, "_save_lora_to_checkpoint", lambda *args, **kwargs: None)
+    resume()
+    assert json.loads(marker.read_bytes())["checkpoint"] == str(native_iteration.resolve())
+    assert (output / "config.json").is_file()
+    assert not old_shard.exists()
+    recorded.clear()
+    resume()
+    assert not recorded
