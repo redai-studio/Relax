@@ -5,6 +5,7 @@
 import json
 import re
 from collections.abc import Callable, Sequence
+from uuid import uuid4
 
 import torch
 
@@ -16,6 +17,18 @@ COLOCATE_NIXL_LOADER = "relax.backends.sglang.shard_p2p_weight_loader.control_re
 NATIVE_SYNC_FENCE_LOADER = "relax.backends.sglang.weight_loader.fence_native_weights"
 _SLICE_PREFIX = "relax.expert_slice.v1:"
 _PARAMETER = re.compile(r"model\.layers\.\d+\.mlp\.experts\.(w13_weight|w2_weight)")
+
+
+def shard_probe_commands(
+    serialize: Callable[..., str], session: str, engine: int, tp_size: int, *, persistent_targets: bool | None = None
+) -> list[str]:
+    base = dict(op="probe_nixl", session=session, engine=engine, version=0, geometry=dict(tp_size=tp_size))
+    if persistent_targets is not None:
+        base["persistent_targets"] = persistent_targets
+    return [
+        serialize([(json.dumps(dict(base, tp_rank=tp, nonce=uuid4().hex)), torch.empty(0))], output_str=True)
+        for tp in range(tp_size)
+    ]
 
 
 def supports_plain_tp_ipc(get: Callable[[str], object]) -> bool:

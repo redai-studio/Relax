@@ -15,7 +15,6 @@ from .common import create_agent, layout_of
 # its agent, registrations and source buffers alive until the process exits.
 _FAILED_WRITERS: list[Any] = []
 _FAILED_TARGETS: list[Any] = []
-_FAILED_PACKS: list[tuple] = []
 _FAILED_REGISTRATIONS: list[Any] = []
 
 
@@ -175,13 +174,13 @@ class PersistentPinnedTargets:
             for name, value in parameters.items()
         }
 
-    def copy_to(self, parameters: dict[str, torch.Tensor], *, verify_native: bool = False) -> None:
+    def copy_to(self, parameters: dict[str, torch.Tensor]) -> None:
         """Restore only remote rectangles; a bounded scratch serves strided GPU
         destinations."""
         from ..rectangle_batch import launch_rectangles, rectangle_metadata
 
         self.validate(parameters)
-        scratch, metadata, checks = None, [], []
+        scratch, metadata = None, []
         device = torch.device("cuda", torch.cuda.current_device())
         capacity = min(64 << 20, self.buffer.numel())
         try:
@@ -191,7 +190,7 @@ class PersistentPinnedTargets:
                 for region in self.regions[name].values():
                     rows, width = region["rows"], region["row_bytes"]
                     origin = self.offsets[name] + region["offset"]
-                    if not verify_native and region["dst_stride"] == width:
+                    if region["dst_stride"] == width:
                         target.view(torch.uint8).view(-1).narrow(0, region["dst_offset"], rows * width).copy_(
                             self.buffer.narrow(0, origin, rows * width), non_blocking=True
                         )
@@ -222,16 +221,13 @@ class PersistentPinnedTargets:
                                 rectangle_metadata({(0, "staging"): scratch}, {name: target}, [write]),
                                 device,
                                 metadata,
-                                native_checks=checks if verify_native else None,
                             )
             torch.cuda.synchronize()
         except BaseException:
             # A failed fence or launch cannot release host or device storage
             # while an earlier H2D copy or rectangle kernel may still read it.
-            _FAILED_TARGETS.append((self, parameters, scratch, metadata, checks))
+            _FAILED_TARGETS.append((self, parameters, scratch, metadata))
             raise
-        if verify_native and (not checks or torch.stack([check.any() for check in checks]).any().item()):
-            raise RuntimeError("Packed pinned copy differs from the native-loader reference or has unverified tiles")
 
 
 class BufferedWriter:
