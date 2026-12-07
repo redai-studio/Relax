@@ -317,15 +317,13 @@ def test_bypass_restores_sequence_parallel_flag_after_chunked_call():
 # ---------------------------------------------------------------------------
 
 
-def test_bypass_sp_gather_passes_output_grad_false(monkeypatch):
-    """With SP-on, ``_passthrough`` must call
-    ``gather_from_sequence_parallel_region`` with
-    ``tensor_parallel_output_grad=False``.
+@pytest.mark.parametrize(("fused_linear_ce", "expected"), [(False, True), (True, False)])
+def test_bypass_sp_gather_matches_tp_grad_owner(monkeypatch, fused_linear_ce, expected):
+    """With SP-on, the gather must follow the configured TP-grad owner.
 
-    Default ``True`` triggers reduce-scatter backward which double-counts the
-    chunked matmul's input-grad AllReduce, scaling every gradient by TP_size
-    (observed as ~2× grad_norm on TP=2 — the 2026-06-17 bug). Functional check:
-    monkeypatch the gather function with a kwarg-capturing spy and assert.
+    The plain chunked head lets the gather's backward perform the single
+    reduce-scatter; fused linear CE performs its own TP all-reduce, so the
+    gather must only split the gradient in that case.
     """
     head = _FakeLmHead(in_features=4, out_features=8)
     head.sequence_parallel = True  # flip SP on so the gather branch fires
@@ -351,12 +349,12 @@ def test_bypass_sp_gather_passes_output_grad_false(monkeypatch):
 
     m = M()
     x = torch.randn(3, 4)
-    with _bypass_output_layer(m):
+    with _bypass_output_layer(m, fused_linear_ce=fused_linear_ce):
         m.output_layer(x)  # routes to patched _passthrough → spy_gather
 
-    assert captured_kwargs.get("tensor_parallel_output_grad") is False, (
-        f"_passthrough must pass tensor_parallel_output_grad=False — got "
-        f"kwargs={captured_kwargs}. Default True scales backward grads by TP_size."
+    assert captured_kwargs.get("tensor_parallel_output_grad") is expected, (
+        f"_passthrough must pass tensor_parallel_output_grad={expected} — got "
+        f"kwargs={captured_kwargs}."
     )
 
 
