@@ -16,6 +16,69 @@ _VISION_END = "]<]end of image[>["
 _IMAGE_PLACEHOLDER = re.compile(re.escape(IMAGE_TOKEN))
 _IMAGE_RUN = re.compile(f"{re.escape(_VISION_START)}(?:{re.escape(IMAGE_TOKEN)})+{re.escape(_VISION_END)}")
 
+_RESPONSE_MARKERS = ("<mm:think>", "</mm:think>", "]<]minimax[>[", "<tool_call>", "</tool_call>", "[e~[")
+
+
+def minimax_answer_spans(tokenizer: Any, token_ids: list[int]) -> list[tuple[int, int]]:
+    """Locate visible prose on the original IDs of one MiniMax completion.
+
+    The adaptive generation prompt opens neither channel. A completion can
+    answer directly, or it can emit a reasoning block before the answer. A
+    namespaced tool block carries calls rather than visible prose.
+    """
+    if not token_ids:
+        return []
+
+    vocab = tokenizer.get_added_vocab()
+    markers = [vocab.get(text) for text in _RESPONSE_MARKERS]
+    if None in markers or len(set(markers)) != len(markers):
+        raise ValueError("The MiniMax tokenizer is missing a reasoning, tool-call, or end-of-turn boundary")
+    think_open, think_close, namespace, tool_open, tool_close, eos = markers
+    end = token_ids.index(eos) if eos in token_ids else len(token_ids)
+    start = 0
+
+    def decode(ids: list[int]) -> str:
+        return tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+
+    # The serving parser removes a bare closer at the start of a non-thinking
+    # turn. A genuine opening tag makes the prefix reasoning until its closer.
+    if think_close in token_ids[:end]:
+        close = token_ids.index(think_close, 0, end)
+        if think_open not in token_ids[:close] and not decode(token_ids[:close]).strip():
+            start = close + 1
+    if think_open in token_ids[start:end]:
+        if think_close not in token_ids[start:end]:
+            return []
+        start = token_ids.index(think_close, start, end) + 1
+
+    spans = []
+    in_tool = False
+    pos = start
+    while pos < end:
+        if token_ids[pos] != namespace:
+            pos += 1
+            continue
+
+        # SGLang allows ASCII whitespace between the namespace and its tag.
+        tag = pos + 1
+        while tag < end and token_ids[tag] not in (tool_open, tool_close):
+            text = decode([token_ids[tag]])
+            if not text or text.strip(" \t\r\n"):
+                break
+            tag += 1
+        if not in_tool and (tag == end or token_ids[tag] == tool_open):
+            if start < pos:
+                spans.append((start, pos))
+            in_tool = True
+        elif in_tool and tag < end and token_ids[tag] == tool_close:
+            start = tag + 1
+            in_tool = False
+        pos = tag + 1 if tag < end and token_ids[tag] in (tool_open, tool_close) else pos + 1
+
+    if not in_tool and start < end:
+        spans.append((start, end))
+    return spans
+
 
 def is_minimax_processor(processor: Any) -> bool:
     return IMAGE_TOKEN in (getattr(processor, "IMAGE_TOKEN", None), getattr(processor, "image_token", None))
