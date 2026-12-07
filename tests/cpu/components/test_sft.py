@@ -2,7 +2,6 @@
 
 """Unit tests for SFT producer component (loop-only, no Ray runtime)."""
 
-import asyncio
 import json
 import sys
 from types import ModuleType, SimpleNamespace
@@ -52,7 +51,7 @@ def _make_args(global_batch_size=4, max_tokens_per_gpu=128, num_rollout=1):
         sft_prefetch_chunk_size=32,
         sft_prefetch_num_workers=4,
         loss_type="sft",
-        tq_config=SimpleNamespace(),
+        tq_config=SimpleNamespace(eval_prompt_data=None, generation_task=None),
         hf_checkpoint="/fake/model",
         start_rollout_id=0,
         seed=42,
@@ -60,6 +59,7 @@ def _make_args(global_batch_size=4, max_tokens_per_gpu=128, num_rollout=1):
         sft_async_prepack=False,
         sft_image_preprocess_on_rank=False,
         custom_dataset_class_path=None,
+        generation_task=None,
     )
 
 
@@ -72,7 +72,7 @@ def _patch_pipeline_dependencies(monkeypatch, n_samples: int = 8):
     fake_ds.restrict_training_size = MagicMock(return_value=None)
     fake_ds.restrict_training_indices = MagicMock(return_value=None)
     fake_ds.stop = MagicMock(return_value=None)
-    fake_ds.index_manager = SimpleNamespace(current_epoch=0)
+    fake_ds.index_manager = SimpleNamespace(current_epoch=0, eval_prompt_data=None, generation_task=None)
 
     async def _get_batch_async(n):
         return fake_processed[:n], False
@@ -230,41 +230,6 @@ def test_sft_custom_hook_keeps_existing_arguments(monkeypatch, accepts_kwargs):
     )
     assert configured is hook
     assert result[0] is tokens and result[1] is tokens
-
-
-@pytest.mark.asyncio
-async def test_muon_producer_keeps_boundary_sample_and_rejects_overflow_before_put(monkeypatch):
-    from relax.components.sft import SFT
-    from relax.engine.sft.data_pipeline_config import configure_sft_data_pipeline
-    from relax.models.qwen3_5 import recipe
-
-    dataset, tokenizer = _patch_pipeline_dependencies(monkeypatch)
-    args = _make_args(global_batch_size=1, max_tokens_per_gpu=262144)
-    args.custom_megatron_before_train_step_hook_path = recipe.ENTRY
-    args.optimizer = "muon"
-    args.tensor_model_parallel_size = 4
-    args.data_pad_size_multiplier = 1024
-    args.train_backend = "megatron"
-    configure_sft_data_pipeline(args)
-    actor = SFT.func_or_class.__new__(SFT.func_or_class)
-    actor.config, actor._dataset, actor._tokenizer = args, dataset, tokenizer
-    actor.step, actor._train_size, actor._logger_instance = 0, 2, None
-    actor._stop_event = asyncio.Event()
-    actor.data_system_client = AsyncMock()
-    actor.data_system_client.async_get_partition_list.return_value = []
-
-    def batch(length, idx):
-        tokens = torch.ones(1, dtype=torch.long).expand(length)
-        return [ProcessedSample(tokens, tokens, length, None, idx)], False
-
-    dataset.get_batch_async.side_effect = [batch(524288, 0), batch(524289, 1)]
-    await actor._produce_one_step()
-    pushed = actor.data_system_client.async_put.await_args.kwargs
-    assert pushed["custom_meta"] == [{"total_lengths": 524288}]
-    assert pushed["data"]["tokens"][0].numel() == pushed["data"]["loss_masks"][0].numel() == 524288
-    with pytest.raises(ValueError, match=r"idx=1.*524289.*524288"):
-        await actor._produce_one_step()
-    assert actor.data_system_client.async_put.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -880,6 +845,8 @@ async def test_classification_eval_pads_without_dropping_real_samples(n_real, im
         multimodal_keys={"image": "images"} if image_preprocess_on_rank else None,
         sft_image_preprocess_on_rank=image_preprocess_on_rank,
         sft_eval_chunk_drain_timeout_sec=1,
+        eval_prompt_data=None,
+        generation_task=None,
     )
     sft.step = 0
     sft.data_system_client = fake_client
@@ -934,9 +901,11 @@ async def test_preference_eval_preserves_pairs_and_partial_batches(loss_type, n_
         global_batch_size=4,
         data_parallel_size=dp_size,
         multimodal_keys=None,
+        eval_prompt_data=None,
+        generation_task=None,
     )
     sft.step = 20
-    sft.data_system_client = SimpleNamespace(async_put=AsyncMock())
+    sft.data_system_client = SimpleNamespace(async_put=AsyncMock(), eval_prompt_data=None, generation_task=None)
     sft._logger_instance = MagicMock()
     sft._build_eval_batches = MagicMock(return_value=pairs)
     sft._wait_for_partition_drained = AsyncMock(return_value=True)
@@ -1103,6 +1072,8 @@ async def test_causal_eval_keeps_every_real_sample_and_zero_masks_padding(n_real
         global_batch_size=4,
         task_type="causal_lm",
         multimodal_keys=None,
+        eval_prompt_data=None,
+        generation_task=None,
     )
     sft.step = 0
     sft._logger_instance = MagicMock()

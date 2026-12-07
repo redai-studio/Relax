@@ -7,15 +7,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import time
 import uuid
-import zlib
 from argparse import Namespace
 from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Tuple, TypeVar, cast
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Tuple, cast
 
 import httpx
 import numpy as np
@@ -35,15 +35,29 @@ from relax.agentic.pipeline import (
     SessionSpec,
     TrainingFieldArtifact,
 )
+from relax.agentic.pipeline.session_capacity import SessionCapacity, SessionReservation
 from relax.agentic.profile import mark_sample_agentic_event
 from relax.agentic.session.state import check_messages
+from relax.agentic.startup_metrics import aggregate_first_request_metrics
+from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
+from relax.distributed.replay_manager.backend.sglang import post_generation_request
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.utils.agentic_obs.records import utc_now
-from relax.utils.http_utils import get, init_http_client, is_expected_sglang_499, post, router_worker_base_urls
+from relax.utils.async_utils import finish_before_cancellation
+from relax.utils.http_utils import (
+    get,
+    init_http_client,
+    is_expected_sglang_499,
+    is_router_no_available_workers,
+    post,
+    router_routing_policies,
+    router_worker_base_urls,
+)
 from relax.utils.logging_utils import get_logger
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.score_centering import (
+    _decode_logprob_arrays,
     configure_score_centering_request,
     parse_score_centering_response,
     resolve_score_centering_vocab_size,
@@ -54,6 +68,30 @@ from relax.utils.types import Sample
 
 logger = get_logger(__name__)
 _CLEANUP_GRACE_S = 5.0
+
+
+def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
+    """Keep only bounded, protocol-owned fields from an untrusted error
+    body."""
+    cleanup = "unknown"
+    code = "unknown"
+    try:
+        if error.response.headers.get("x-sglang-pd-cleanup") == "unconfirmed":
+            cleanup = "unconfirmed"
+        if len(error.response.content) <= 16384:
+            body = error.response.json()
+            detail = body.get("error") if isinstance(body, dict) else None
+            value = detail.get("code") if isinstance(detail, dict) else None
+            if value in ("decode_server_error", "prefill_internal_error", "no_available_workers"):
+                code = value
+            elif error.response.status_code == 424 and value == "pd_cancellation_unconfirmed":
+                # This router response does not carry the cleanup header.
+                code = value
+                cleanup = "unconfirmed"
+    except Exception:
+        # Diagnostics must not replace the original HTTP error.
+        pass
+    return cleanup, code
 
 
 # Compiler calibration messages used to measure the chat-template prefix. Their
@@ -192,6 +230,7 @@ class BackendGenerateResult:
     new_topk_token_ids: np.ndarray | None = None
     new_topk_log_probs: np.ndarray | None = None
     new_topk_support_complete: np.ndarray | None = None
+    raw_output_ids: list[int] | None = None
 
 
 class BackendContextLengthExceededError(RuntimeError):
@@ -517,30 +556,6 @@ class SGLangMessageCompiler:
         )
 
 
-_Result = TypeVar("_Result")
-
-
-async def finish_before_cancellation(work: Awaitable[_Result], task_name: str) -> _Result:
-    """Finish owned cleanup before forwarding caller cancellation."""
-
-    task = asyncio.ensure_future(work)
-    if isinstance(task, asyncio.Task):
-        task.set_name(task_name)
-    cancellation_received = False
-    while True:
-        try:
-            result = await asyncio.shield(task)
-            break
-        except asyncio.CancelledError:
-            if task.done():
-                task.result()
-                raise
-            cancellation_received = True
-    if cancellation_received:
-        raise asyncio.CancelledError
-    return result
-
-
 def _sanitize_output_tokens(tokens: list[int], tokenizer: Any, processor: Any) -> list[int]:
     pad_token_id = getattr(tokenizer, "pad_token_id", None)
     if pad_token_id is None:
@@ -564,20 +579,35 @@ def _is_context_length_error(error: httpx.HTTPStatusError) -> bool:
     return "maximum context length" in response_text or "Requested token count exceeds" in response_text
 
 
+@dataclass
+class _BackendAttempt:
+    wire_id: str
+    targets: set[str]
+    send_done: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 class SGLangBackendAdapter:
     """Shard-owned SGLang compiler and HTTP capability."""
 
     def __init__(self, args: Namespace) -> None:
-        init_http_client(args)
         self._args = args
+        self._session_lifecycle = args.agentic_session_lifecycle
+        if getattr(args, "router_decode_policy", None) == "session_least_load" and not self._session_lifecycle:
+            raise ValueError("session_least_load requires agentic_session_lifecycle for binding cleanup")
+        init_http_client(args)
+        self._native_replay = None
+        if replay_dir := args.agentic_native_replay_dir:
+            from relax.agentic.native_replay import NativeReplayRecorder
+
+            self._native_replay = NativeReplayRecorder(replay_dir)
         self._resources = load_agentic_compiler_resources(args)
         if score_centering_enabled(args):
             resolve_score_centering_vocab_size(args)
-        self._session_lifecycle = args.agentic_session_lifecycle
-        self._request_endpoints: dict[str, str] = {}
+        self._requests: dict[str, _BackendAttempt] = {}
         self._session_endpoints: dict[str, set[str]] = {}
-        self._session_requests: dict[str, set[str]] = {}
-        # The shared request permit already bounds concurrency.
+        self._session_route_seals: set[str] = set()
+        # Worker discovery and cleanup must not queue behind routed generation.
+        # Managed generation also uses this client and is already bounded by request permits.
         self._managed_http = httpx.AsyncClient(timeout=None, limits=httpx.Limits(max_connections=None))
         self.tokenizer = self._resources.tokenizer
         self.compiler = SGLangMessageCompiler(
@@ -606,16 +636,19 @@ class SGLangBackendAdapter:
         video_data: list[str] | None = None,
         return_logprob: bool = True,
         collect_score_centering: bool = True,
+        evaluation: bool = False,
+        routed_experts_start_len: int = 0,
         fail_fast_no_workers: bool = False,
         lora_path: str | None = None,
         engine_url: str | None = None,
     ) -> BackendGenerateResult:
         if (lora_path is None) != (engine_url is None):
             raise ValueError("managed generation requires both a version and an engine endpoint")
+        producer = replay_data_manager.register_producer(rollout_kinds(self._args))
         payload = {
             "input_ids": input_ids,
             "sampling_params": sampling_params,
-            "rid": request_id,
+            **producer.request_options(evaluation=evaluation, request_id=request_id),
             "return_logprob": return_logprob,
         }
         sc_sampling_mode = (
@@ -623,8 +656,8 @@ class SGLangBackendAdapter:
             if return_logprob and collect_score_centering
             else None
         )
-        if self._args.use_rollout_routing_replay:
-            payload["return_routed_experts"] = True
+        if payload.get("return_routed_experts") and routed_experts_start_len:
+            payload["routed_experts_start_len"] = routed_experts_start_len
         if image_data:
             payload["image_data"] = image_data
         if audio_data:
@@ -637,26 +670,66 @@ class SGLangBackendAdapter:
             payload["session_id"] = session_id
         if lora_path is not None:
             payload["lora_path"] = lora_path
-            self._request_endpoints[request_id] = engine_url
             if session_id:
                 self._session_endpoints.setdefault(session_id, set()).add(engine_url)
-                self._session_requests.setdefault(session_id, set()).add(request_id)
         headers = None
-        if session_id and (self._args.sglang_router_policy == "consistent_hashing" or self._args.slime_router_sticky):
+        if session_id and any(
+            policy in ("consistent_hashing", "manual", "session_least_load")
+            for policy in router_routing_policies(self._args)
+        ):
             headers = {"X-SMG-Routing-Key": session_id}
+        recorder = getattr(self, "_native_replay", None)
+        capture_seq = (
+            recorder.record_request(payload, session_id=session_id, routing_key=session_id if headers else None)
+            if recorder is not None
+            else None
+        )
         started = time.monotonic()
+        attempt = _BackendAttempt(payload["rid"], {engine_url} if engine_url else set())
+        self._requests[request_id] = attempt
+
+        async def post_to_router(url: str, payload: dict, **kwargs: Any) -> dict:
+            # A lost response may already have produced tokens on a worker.
+            kwargs["max_retries"] = 1
+            try:
+                return await post(url, payload, **kwargs)
+            except httpx.HTTPStatusError as error:
+                if is_router_no_available_workers(error):
+                    # Pause can race replay cleanup. The router confirmed there is no worker to abort.
+                    self._requests.pop(request_id, None)
+                raise
+
         try:
-            send = self._managed_post if engine_url else post
-            output = await send(
+            output = await post_generation_request(
+                replay_data_manager,
+                self._managed_post if engine_url else post_to_router,
                 f"{engine_url or self._router_url}/generate",
                 payload,
                 headers=headers,
                 fail_fast_no_workers=fail_fast_no_workers,
             )
         except httpx.HTTPStatusError as error:
+            if recorder is not None:
+                recorder.record_exception(capture_seq, error, elapsed_s=time.monotonic() - started)
+            aborted = is_expected_sglang_499(error)
+            if not aborted:
+                pd_cleanup, backend_code = _http_failure_metadata(error)
+                logger.warning(
+                    "Agentic HTTP generation failed session_id=%s backend_request_id=%s wire_rid=%s "
+                    "http_status=%s error_type=%s backend_code=%s pd_cleanup=%s",
+                    session_id,
+                    request_id,
+                    attempt.wire_id,
+                    error.response.status_code,
+                    type(error).__name__,
+                    backend_code,
+                    pd_cleanup,
+                )
+            if aborted or error.response.status_code == 400:
+                self._requests.pop(request_id, None)
             if _is_context_length_error(error):
                 raise BackendContextLengthExceededError(error.response.text) from error
-            if is_expected_sglang_499(error):
+            if aborted:
                 return BackendGenerateResult(
                     new_tokens=[],
                     new_log_probs=[],
@@ -665,23 +738,80 @@ class SGLangBackendAdapter:
                     elapsed=time.monotonic() - started,
                 )
             raise
+        except BaseException as error:
+            if recorder is not None:
+                recorder.record_exception(capture_seq, error, elapsed_s=time.monotonic() - started)
+            raise
+        finally:
+            attempt.send_done.set()
+        self._requests.pop(request_id, None)
         elapsed = time.monotonic() - started
+        if recorder is not None:
+            recorder.record_response(capture_seq, output, elapsed_s=elapsed)
         meta_info = dict(output["meta_info"])
-        token_logprobs = list(meta_info.get("output_token_logprobs") or ())
-        tokens = [int(item[1]) for item in token_logprobs] if token_logprobs else list(output["output_ids"])
-        sampled_logprobs = [float(item[0]) for item in token_logprobs]
+        # A sealed body must survive parsing only if its manifest reaches the Session.
+        with producer.response(meta_info, evaluation=evaluation):
+            return self._parse_result(
+                output,
+                meta_info,
+                elapsed,
+                sc_sampling_mode,
+                has_multimodal_inputs=bool(image_data or audio_data or video_data),
+            )
+
+    def _parse_result(
+        self,
+        output: dict,
+        meta_info: dict,
+        elapsed: float,
+        sc_sampling_mode: str | None,
+        *,
+        has_multimodal_inputs: bool,
+    ) -> BackendGenerateResult:
+        if output.get("output_ids") is None:
+            raise ValueError("SGLang generation response requires independent output_ids")
+        raw_output_ids = list(output["output_ids"])
+        tokens = raw_output_ids.copy()
+        sampled_logprobs = []
         topk_token_ids = topk_log_probs = support_complete = None
         if sc_sampling_mode is not None:
             sc_result = parse_score_centering_response(
                 meta_info,
                 self._args.rollout_top_logprobs_num,
                 sampling_mode=sc_sampling_mode,
-                expected_tokens=tokens,
+                expected_tokens=raw_output_ids,
                 vocab_size=self._args.score_centering_vocab_size,
                 return_support_complete=True,
             )
             tokens, sampled_logprobs, topk_token_ids, topk_log_probs, support_complete = sc_result
-        sanitized_tokens = _sanitize_output_tokens(tokens, self.tokenizer, self.compiler.processor)
+        elif meta_info.get("output_token_logprobs") is not None:
+            token_logprobs = list(meta_info["output_token_logprobs"])
+            if any(
+                not isinstance(row, (list, tuple))
+                or len(row) < 2
+                or not isinstance(row[1], (int, np.integer))
+                or row[1] < 0
+                for row in token_logprobs
+            ):
+                raise ValueError("SGLang output_token_logprobs contains a malformed token row")
+            if [row[1] for row in token_logprobs] != raw_output_ids:
+                raise ValueError("SGLang output_token_logprobs token IDs do not match generated output IDs")
+            sampled_logprobs = [float(row[0]) for row in token_logprobs]
+        elif "output_token_logprobs_val_b64" in meta_info:
+            values, sampled_ids = _decode_logprob_arrays(meta_info, "output_token_logprobs")
+            if sampled_ids.tolist() != raw_output_ids:
+                raise ValueError("SGLang output_token_logprobs token IDs do not match generated output IDs")
+            sampled_logprobs = values.tolist()
+        elif "output_token_logprobs_idx_b64" in meta_info:
+            raise ValueError("SGLang output_token_logprobs is present without probabilities")
+        # Reserved vocabulary IDs are ordinary sampled text tokens when this
+        # request has no media. Keep their behavior probabilities aligned with
+        # the original IDs; processor presence alone does not imply media input.
+        sanitized_tokens = (
+            tokens
+            if sc_sampling_mode is not None and not has_multimodal_inputs
+            else _sanitize_output_tokens(tokens, self.tokenizer, self.compiler.processor)
+        )
         if sc_sampling_mode is not None and sanitized_tokens != tokens:
             raise ValueError(
                 "Score Centering requires the original sampled token IDs; token sanitization changed them."
@@ -695,6 +825,7 @@ class SGLangBackendAdapter:
             new_topk_token_ids=topk_token_ids,
             new_topk_log_probs=topk_log_probs,
             new_topk_support_complete=support_complete,
+            raw_output_ids=raw_output_ids,
         )
 
     async def _managed_post(self, url: str, payload: dict, *, headers: dict | None, **_kwargs: Any) -> dict:
@@ -704,61 +835,264 @@ class SGLangBackendAdapter:
         response.raise_for_status()
         return response.json()
 
-    async def abort_request(self, request_id: str) -> None:
-        endpoint = self._request_endpoints.get(request_id)
-        urls = [endpoint] if endpoint else await self._worker_urls()
-        await asyncio.gather(*(post(f"{url}/abort_request", {"rid": request_id}) for url in urls))
+    async def _abort_control_headers(self, targets: set[str]) -> dict[str, dict[str, str]]:
+        if not os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE"):
+            return {}
+
+        # The admin credential is only for confirmed P control endpoints. The
+        # legacy URL-only discovery cannot establish a worker's role.
+        response = await get(f"{self._router_url}/workers", client=self._managed_http)
+        workers = response.get("workers") if isinstance(response, dict) else None
+        if not isinstance(workers, list):
+            raise RuntimeError("Cannot authenticate backend abort without worker roles")
+        roles: dict[str, str] = {}
+        for worker in workers:
+            if not isinstance(worker, dict) or not isinstance(worker.get("url"), str):
+                raise RuntimeError("Invalid worker identity for authenticated backend abort")
+            role = worker.get("worker_type")
+            if role not in {"prefill", "decode"}:
+                raise RuntimeError("Unknown worker role for authenticated backend abort")
+            url = router_worker_base_urls([worker["url"]])[0]
+            if url in roles and roles[url] != role:
+                raise RuntimeError("Conflicting worker roles for authenticated backend abort")
+            roles[url] = role
+        if any(url not in roles for url in targets):
+            raise RuntimeError("Cannot authenticate backend abort for an unknown worker")
+
+        prefill_targets = {url for url in targets if roles[url] == "prefill"}
+        if not prefill_targets:
+            return {}
+        headers = getattr(self, "_hicache_abort_headers", None)
+        if headers is None:
+            from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
+
+            headers = {"Authorization": f"Bearer {load_hicache_admin_key()}"}
+            self._hicache_abort_headers = headers
+        return {url: headers for url in prefill_targets}
+
+    async def abort_request(self, request_id: str, *, retain_request: bool = False) -> None:
+        attempt = self._requests.get(request_id)
+        if attempt is None:
+            return
+        targets = attempt.targets
+        if not targets:
+            targets.update(await self._worker_urls())
+            if self._requests.get(request_id) is not attempt:
+                return
+            if not targets:
+                raise RuntimeError("Cannot confirm backend abort without any worker targets")
+
+        control_headers = await self._abort_control_headers(targets)
+        if self._requests.get(request_id) is not attempt:
+            return
+
+        async def abort(url: str, *, final: bool) -> None:
+            kwargs: dict[str, Any] = {"client": self._managed_http}
+            if url in control_headers:
+                kwargs["headers"] = control_headers[url]
+            await post(f"{url}/abort_request", {"rid": attempt.wire_id}, **kwargs)
+            if final:
+                targets.discard(url)
+
+        while self._requests.get(request_id) is attempt:
+            # The worker also ACKs an unknown RID. An ACK sent before /generate settled
+            # cannot rule out later dispatch, even when every discovered worker replied.
+            final = attempt.send_done.is_set() and not retain_request
+            outcomes = await asyncio.gather(
+                *(abort(url, final=final) for url in sorted(targets)), return_exceptions=True
+            )
+            if self._requests.get(request_id) is not attempt:
+                return
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+            if retain_request:
+                return
+            if final:
+                self._requests.pop(request_id)
+                return
+            try:
+                await asyncio.wait_for(attempt.send_done.wait(), timeout=0.25)
+            except asyncio.TimeoutError:
+                pass
 
     async def close_session(self, session_id: str, *, timeout_s: float) -> bool:
-        """Release one terminal Session from every engine radix cache."""
+        """Confirm control delivery, retrying unconfirmed targets in three
+        bounded windows.
 
+        Each window includes discovery and POSTs. An HTTP success is not proof
+        that scheduler/cache cleanup has completed.
+        """
         if not self._session_lifecycle:
-            self._forget_session_endpoints(session_id)
+            self._session_endpoints.pop(session_id, None)
+            self._session_route_seals.discard(session_id)
             return True
 
-        async def close_all_workers() -> list[Any]:
-            urls = self._session_endpoints.get(session_id) or await self._worker_urls()
-            return await asyncio.gather(
-                *(post(f"{url}/close_session", {"session_id": session_id}) for url in urls),
-                return_exceptions=True,
-            )
+        targets = self._session_endpoints.get(session_id)
+        pending = set(targets) if targets is not None else None
+        outcomes: dict[str, dict[str, Any]] = {}
+        seal_pending = (
+            getattr(self._args, "router_decode_policy", None) == "session_least_load"
+            and session_id not in self._session_route_seals
+        )
 
+        def endpoint(url: str) -> str:
+            try:
+                parsed = httpx.URL(url)
+                return f"{parsed.scheme}://{parsed.host}:{parsed.port}"
+            except Exception:
+                return "<invalid-worker-url>"
+
+        async def close_target(url: str) -> None:
+            key = endpoint(url)
+            try:
+                await post(
+                    f"{url}/close_session",
+                    {"session_id": session_id},
+                    max_retries=1,
+                    client=self._managed_http,
+                )
+            except Exception as error:
+                outcomes[key] = {
+                    "control_ack": "unknown",
+                    "error_type": type(error).__name__,
+                    "http_status": (error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None),
+                }
+            else:
+                # Save individual ACKs before waiting for slower peers.
+                outcomes[key] = {"control_ack": "http_success"}
+                pending.discard(url)
+
+        async def seal_route() -> None:
+            nonlocal seal_pending
+            # Routing seal is independent of physical worker cleanup. A failed
+            # seal must not prevent workers from receiving their close controls.
+            try:
+                receipt = await post(
+                    f"{self._router_url}/session_routes/close",
+                    {"session_id": session_id},
+                    max_retries=1,
+                    client=self._managed_http,
+                )
+                if not isinstance(receipt, dict) or receipt.get("sealed") is not True:
+                    raise RuntimeError("Router did not confirm the session routing seal")
+            except Exception as error:
+                outcomes["router_seal"] = {"control_ack": "unknown", "error_type": type(error).__name__}
+            else:
+                # 202 is only a seal ACK: uncertain requests stay owned by Router.
+                seal_pending = False
+                self._session_route_seals.add(session_id)
+                outcomes["router_seal"] = {"control_ack": "sealed"}
+
+        async def close_workers() -> None:
+            nonlocal pending
+            if pending is None:
+                urls = await self._worker_urls()
+                if not urls:
+                    raise RuntimeError("Cannot close a backend session without any worker targets")
+                pending = set(urls)
+            for url in pending:
+                outcomes[endpoint(url)] = {"control_ack": "unknown", "error_type": None, "http_status": None}
+            tasks = [asyncio.create_task(close_target(url)) for url in sorted(pending)]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        async def close_window() -> None:
+            if not seal_pending:
+                await close_workers()
+                return
+            # Start the seal first, but allow cleanup to progress independently
+            # if its HTTP response is lost. Both fit the existing window deadline.
+            tasks = [asyncio.create_task(seal_route()), asyncio.create_task(close_workers())]
+            try:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        confirmed = False
         try:
-            outcomes = await asyncio.wait_for(close_all_workers(), timeout=timeout_s)
-        except Exception:
+            for attempt in range(1, 4):
+                started = time.monotonic()
+                stage = "router_seal" if seal_pending else ("discovery" if pending is None else "targets")
+                error_type = None
+                try:
+                    await asyncio.wait_for(close_window(), timeout=timeout_s)
+                except Exception as error:
+                    error_type = type(error).__name__
+                if pending is not None and not seal_pending:
+                    stage = "targets"
+                    for url in pending:
+                        key = endpoint(url)
+                        if error_type is not None and outcomes.get(key, {}).get("error_type") is None:
+                            outcomes[key] = {"control_ack": "unknown", "error_type": error_type, "http_status": None}
+                if not seal_pending and pending is not None and not pending:
+                    if attempt > 1:
+                        logger.info(
+                            "Backend session close control recovered session_id=%s attempt=%d targets=%s",
+                            session_id,
+                            attempt,
+                            outcomes,
+                        )
+                    confirmed = True
+                    self._session_endpoints.pop(session_id, None)
+                    self._session_route_seals.discard(session_id)
+                    return True
+                logger.warning(
+                    "Backend session close control unconfirmed session_id=%s attempt=%d/3 stage=%s "
+                    "elapsed_s=%.3f error_type=%s targets=%s",
+                    session_id,
+                    attempt,
+                    stage,
+                    time.monotonic() - started,
+                    error_type,
+                    outcomes,
+                )
+                if attempt < 3:
+                    await asyncio.sleep(0.25)
             return False
         finally:
-            # Cache cleanup is best effort at Session termination. There is no
-            # later cache-close owner; do not retain per-request routing tables.
-            self._forget_session_endpoints(session_id)
-        return all(not isinstance(outcome, BaseException) for outcome in outcomes)
-
-    def _forget_session_endpoints(self, session_id: str) -> None:
-        self._session_endpoints.pop(session_id, None)
-        for request_id in self._session_requests.pop(session_id, ()):
-            self._request_endpoints.pop(request_id, None)
+            # Lost close controls retain their original endpoints for the next
+            # owned retry, independently of request-abort and process receipts.
+            if pending is not None and not confirmed:
+                self._session_endpoints[session_id] = set(pending)
 
     async def _worker_urls(self) -> list[str]:
+        """Include unhealthy workers: health is not proof that a request
+        ended."""
         try:
-            response = await get(f"{self._router_url}/workers")
-            urls = [worker["url"] for worker in response["workers"] if worker["url"] and worker["is_healthy"]]
-            if urls:
-                return router_worker_base_urls(urls)
-        except Exception as workers_error:
-            try:
-                response = await get(f"{self._router_url}/list_workers")
-            except Exception as list_workers_error:
-                raise RuntimeError("Failed to query SGLang workers") from list_workers_error
+            response = await get(f"{self._router_url}/workers", client=self._managed_http)
+            urls = [worker["url"] for worker in response["workers"] if worker["url"]]
+        except Exception:
+            response = await get(f"{self._router_url}/list_workers", client=self._managed_http)
             urls = response["urls"]
-            if not urls:
-                raise RuntimeError("SGLang returned no workers") from workers_error
-            return router_worker_base_urls(urls)
-        response = await get(f"{self._router_url}/list_workers")
-        return router_worker_base_urls(response["urls"])
+        return router_worker_base_urls(urls)
+
+    def record_session_outcome(self, session_id: str, metadata: dict[str, Any]) -> None:
+        recorder = getattr(self, "_native_replay", None)
+        if recorder is not None:
+            recorder.record_session(session_id, metadata)
 
     async def shutdown(self) -> None:
-        await self._managed_http.aclose()
-        self._resources.shutdown()
+        try:
+            await self._managed_http.aclose()
+        finally:
+            try:
+                self._resources.shutdown()
+            finally:
+                recorder = getattr(self, "_native_replay", None)
+                if recorder is not None:
+                    await asyncio.to_thread(recorder.close)
 
 
 def _normalize_prompt(prompt: Any) -> list[dict[str, Any]]:
@@ -869,11 +1203,13 @@ class _SessionShardBinding:
 
     actor_name: str
     handle: Any
+    node_id: str = ""
     group_streams: Dict[str, "RuntimeGroupStream"] = field(default_factory=dict)
     observed_revision: int = 0
     revision_changed: asyncio.Event = field(default_factory=asyncio.Event)
     observer_task: Optional["asyncio.Task[None]"] = None
     state_change_ref: Optional[Any] = None
+    first_request_cursor: dict[str, Any] | None = None
 
 
 @dataclass(eq=False)
@@ -883,6 +1219,17 @@ class _SessionResultRef:
     session_id: str
     completion: "asyncio.Future[SessionExport | None]"
     take_task: Optional["asyncio.Task[None]"] = None
+
+
+@dataclass(eq=False)
+class _GroupShardReservation:
+    """One pending or resident Group's placement and deferred-Prepare
+    handoff."""
+
+    shard: _SessionShardBinding
+    launch_decision: Optional[asyncio.Future[bool]]
+    released: asyncio.Event = field(default_factory=asyncio.Event)
+    session_capacity: SessionReservation | None = None
 
 
 @dataclass(eq=False)
@@ -901,6 +1248,10 @@ class RuntimeGroupStream:
     protected: bool = False
     dropping: bool = False
     stop_reason: tuple[str, str, str] | None = None
+    eager_session_generation: bool = False
+    preparation_task: Optional["asyncio.Task[None]"] = None
+    closing: bool = False
+    runtime_admitted: bool = False
 
 
 def agentic_eval_concurrency_from_args(args: Namespace, eval_group_size: int) -> int:
@@ -922,18 +1273,64 @@ class RuntimeDomain:
         shards: List[_SessionShardBinding],
         concurrency: int,
         admission_coordinator: Any | None = None,
+        *,
+        standalone_eager_session_generation: bool = False,
     ) -> None:
         self.args = args
+        # This per-agent release contract is independent of SessionCapacity.
+        # Read only explicit command settings, never ambient process environment.
+        release_intent = "0"
+        for setting in getattr(args, "agent_env", ()):
+            key, separator, value = setting.partition("=")
+            if key.strip() == "AGENT_REQUIRE_RESOURCE_RELEASE":
+                if not separator or value not in ("0", "1"):
+                    raise ValueError("AGENT_REQUIRE_RESOURCE_RELEASE must be 0 or 1")
+                release_intent = value
+        self._require_resource_release = release_intent == "1"
         self.rollout_mode = rollout_mode
+        self._startup_metrics_scope = f"{rollout_mode}:{uuid.uuid4().hex}"
+        self._startup_metrics_read_lock = asyncio.Lock()
         self.teacher_routing_enabled = rollout_mode == "train" and opd.is_teacher_routing_enabled(args)
         self._shards = shards
         self.concurrency = concurrency
         self._admission_coordinator = admission_coordinator
         self._resident_group_permits = asyncio.Semaphore(concurrency)
+        per_node = getattr(args, "agentic_session_capacity_per_node", None)
+        incremental = getattr(args, "agentic_incremental_session_start", False)
+        if type(standalone_eager_session_generation) is not bool:
+            raise ValueError("Standalone eager generation must be an explicit boolean")
+        self._standalone_eager_session_generation = standalone_eager_session_generation
+        self._eager_generation_open = False
+        self._eager_closing = False
+        if standalone_eager_session_generation:
+            if (
+                rollout_mode != "train"
+                or getattr(args, "n_samples_per_prompt", None) != 16
+                or per_node not in (64, 68, 72)
+                or incremental is not True
+                or concurrency != 32
+                or any(getattr(args, name, False) for name in ("partial_rollout", "fully_async", "agentic_prelaunch"))
+            ):
+                raise ValueError(
+                    "Standalone eager generation requires fixed-step train n16/R32/host64-or68-or72/incremental"
+                )
+        if incremental and per_node is None:
+            raise ValueError("Incremental startup requires confirmed Session resource accounting")
+        self._session_capacity = (
+            SessionCapacity({shard.node_id for shard in shards}, per_node, incremental=incremental)
+            if per_node is not None
+            else None
+        )
+        # Include Prepare calls that are still building Session specs. Reserve
+        # synchronously so concurrent callers cannot all choose an idle node.
+        self._reserved_group_shards: Dict[str, _GroupShardReservation] = {}
         self._progress_callback: Callable[[], None] = lambda: None
         self._state_changed = asyncio.Event()
         self._inventory = InventoryRecorder(args, rollout_mode)
         self._cleanup_tasks: set[asyncio.Future[Any]] = set()
+        self._pending_capacity_cleanup: dict[str, tuple[RuntimeGroupStream, bool]] = {}
+        self._group_cleanup_tasks: dict[str, asyncio.Future[Any]] = {}
+        self._capacity_cleanup_error: RuntimeGroupError | None = None
 
     def set_progress_callback(self, callback: Callable[[], None]) -> None:
         """Connect actor-local changes to the resident control loop."""
@@ -946,6 +1343,8 @@ class RuntimeDomain:
         args: Namespace,
         rollout_mode: Literal["train", "eval"],
         concurrency: int,
+        *,
+        standalone_eager_session_generation: bool = False,
     ) -> "RuntimeDomain":
         """Borrow Shard handles from the named Ray Serve deployment.
 
@@ -957,12 +1356,22 @@ class RuntimeDomain:
 
         service = serve.get_app_handle(AGENTIC_CHAT_API_SERVICE_NAME)
         shard_entries, admission_coordinator = await service.runtime_resources.remote()
+        node_ids = await asyncio.wait_for(
+            asyncio.gather(*(handle.runtime_node_id.remote() for _name, handle in shard_entries)),
+            timeout=getattr(args, "rollout_engine_init_timeout", 3600.0),
+        )
+        if not shard_entries or any(not isinstance(node_id, str) or not node_id for node_id in node_ids):
+            raise RuntimeGroupError("SessionShard node identity is required before starting groups")
         return cls(
             args,
             rollout_mode,
-            [_SessionShardBinding(actor_name=actor_name, handle=handle) for actor_name, handle in shard_entries],
+            [
+                _SessionShardBinding(actor_name=actor_name, handle=handle, node_id=node_id)
+                for (actor_name, handle), node_id in zip(shard_entries, node_ids, strict=True)
+            ],
             concurrency,
             admission_coordinator,
+            standalone_eager_session_generation=standalone_eager_session_generation,
         )
 
     @property
@@ -971,6 +1380,17 @@ class RuntimeDomain:
 
         return sum(len(shard.group_streams) for shard in self._shards)
 
+    @property
+    def runtime_group_count(self) -> int:
+        """Count admitted unfinished groups, excluding Prepare and Reward."""
+        return sum(
+            stream.runtime_admitted
+            and not stream.closing
+            and not all(result.completion.done() for result in stream.session_results)
+            for shard in self._shards
+            for stream in shard.group_streams.values()
+        )
+
     async def bind_router(self, router_ip: str, router_port: int) -> None:
         """Wait until all Session owners can use the verified endpoint."""
         handles = [shard.handle for shard in self._shards]
@@ -978,7 +1398,7 @@ class RuntimeDomain:
             handles.append(self._admission_coordinator)
         await asyncio.wait_for(
             asyncio.gather(*(handle.set_router_address.remote(router_ip, router_port) for handle in handles)),
-            timeout=getattr(self.args, "rollout_engine_init_timeout", 3600.0),
+            timeout=self.args.rollout_engine_init_timeout,
         )
 
     async def bind_lora_runtime(self, handle: Any) -> None:
@@ -1015,8 +1435,13 @@ class RuntimeDomain:
         prepare_started_at = time.monotonic()
         prepare_started_at_utc = utc_now()
         group_id = group_input.group_id
-        shard = self._shards[zlib.crc32(group_id.encode("utf-8")) % len(self._shards)]
-        session_ids = tuple(f"{shard.actor_name}.session-{uuid.uuid4().hex}" for _ in group_input.samples)
+        session_ids: tuple[str, ...] = ()
+        reservation: _GroupShardReservation | None = None
+        if self._standalone_eager_session_generation:
+            if launch_decision is not None or not self._eager_generation_open or self._eager_closing:
+                raise RuntimeGroupError("Eager preparation requires the open fixed rollout and no Prepare handoff")
+            if len(group_input.samples) != 16:
+                raise RuntimeGroupError("Eager preparation requires every n16 member")
         try:
             if self.teacher_routing_enabled:
                 for sample in group_input.samples:
@@ -1028,7 +1453,14 @@ class RuntimeDomain:
             self._inventory.preparation_failed(group_id, session_ids, error, started_at=prepare_started_at)
             raise
         try:
+            if self._standalone_eager_session_generation and self._eager_closing:
+                raise RuntimeGroupError("Standalone eager Runtime is closing")
+            reservation = await self._reserve_group_shard(group_id, launch_decision, len(group_input.samples))
+            shard = reservation.shard
             self._start_shard_observers()
+            session_ids = tuple(f"{shard.actor_name}.session-{uuid.uuid4().hex}" for _ in group_input.samples)
+            if reservation.session_capacity is not None:
+                self._session_capacity.bind(reservation.session_capacity, session_ids)
             loop = asyncio.get_running_loop()
             session_specs = await loop.run_in_executor(
                 None,
@@ -1039,10 +1471,14 @@ class RuntimeDomain:
                     include_input_payload=self.args.rollout_global_dataset,
                 ),
             )
+            if self._session_capacity is not None or self._require_resource_release:
+                for spec in session_specs:
+                    spec.require_resource_release = True
             if launch_decision is not None:
                 if not launch_decision.done():
                     launch_decision.set_result(True)
                 if not launch_decision.result():
+                    self._release_group_reservation(group_id, reservation)
                     self._resident_group_permits.release()
                     return None
             for sample_position, session_id in enumerate(session_ids):
@@ -1054,12 +1490,14 @@ class RuntimeDomain:
                 session_results=tuple(
                     _SessionResultRef(session_spec.session_id, loop.create_future()) for session_spec in session_specs
                 ),
+                eager_session_generation=self._standalone_eager_session_generation,
             )
-            # Register before the first await so concurrent Prepare calls observe
-            # one Shard binding for this stable Group token.
+            # The reservation above already excludes duplicate pending Groups.
             if group_id in shard.group_streams:
                 raise RuntimeGroupError(f"group token is already resident: {group_id}")
         except BaseException as error:
+            if reservation is not None:
+                self._release_group_reservation(group_id, reservation)
             self._resident_group_permits.release()
             self._inventory.record_group(group_id, group_input.samples, session_ids, started_at=prepare_started_at_utc)
             self._inventory.preparation_failed(group_id, session_ids, error, started_at=prepare_started_at)
@@ -1069,9 +1507,18 @@ class RuntimeDomain:
             spec.observation_stage_id = f"session:{spec.session_id}:rollout"
             spec.observation_started_at = prepare_started_at_utc
         shard.group_streams[group_id] = stream
+        if reservation.session_capacity is not None:
+            reservation.session_capacity.submitted = True
         try:
+            start_options = {"startup_metrics_scope": self._startup_metrics_scope}
+            if stream.eager_session_generation:
+                start_options["standalone_eager_session_generation"] = True
+            if self._session_capacity is not None and self._session_capacity.incremental:
+                start_options["start_session_ids"] = tuple(
+                    sid for sid in session_ids if sid in reservation.session_capacity.allocated_ids
+                )
             registration = asyncio.ensure_future(
-                shard.handle.start_group.remote(self.rollout_mode, group_id, session_specs)
+                shard.handle.start_group.remote(self.rollout_mode, group_id, session_specs, **start_options)
             )
         except BaseException as error:
             self._inventory.preparation_failed(
@@ -1081,6 +1528,7 @@ class RuntimeDomain:
                 self._release_shard_group(stream),
                 f"start-group-submit-cleanup:{group_id}",
             )
+            self._schedule_group_cleanup(stream, drop=True)
             raise
         try:
             await finish_before_cancellation(
@@ -1100,6 +1548,12 @@ class RuntimeDomain:
                 await self._drop_prepared_group(stream, f"prepare-group-cleanup:{group_id}")
             raise
 
+        if self._session_capacity is not None and self._session_capacity.incremental:
+            stream.preparation_task = asyncio.create_task(
+                self._fill_session_capacity(stream, reservation.session_capacity),
+                name=f"capacity-prepare:{group_id}",
+            )
+            stream.preparation_task.add_done_callback(lambda task: self._session_preparation_done(stream, task))
         return stream
 
     def observe_group_input(self, group_input: GroupInput) -> None:
@@ -1107,11 +1561,146 @@ class RuntimeDomain:
         preparation."""
         self._inventory.record_group(group_input.group_id, group_input.samples)
 
+    def _session_preparation_done(self, stream: RuntimeGroupStream, task: "asyncio.Task[None]") -> None:
+        if task.cancelled():
+            error = None if stream.closing else RuntimeGroupError("Session preparation cancelled without its owner")
+        else:
+            error = task.exception()
+        if error is not None:
+            reservation = self._reserved_group_shards.get(stream.group_id)
+            if reservation is not None and reservation.session_capacity is not None:
+                self._session_capacity.close(reservation.session_capacity)
+            for ref in (stream.first_request_barrier, *(result.completion for result in stream.session_results)):
+                if not ref.done():
+                    ref.set_exception(error)
+        self._state_changed.set()
+        self._progress_callback()
+
+    async def _fill_session_capacity(self, stream: RuntimeGroupStream, reservation: SessionReservation) -> None:
+        """Fill the host's one partial Group before admitting another partial
+        owner."""
+        while reservation.pending_ids:
+            self._raise_capacity_cleanup_error()
+            self._state_changed.clear()
+            if reservation.closing:
+                raise RuntimeGroupError("Group closed while waiting for Session startup credits")
+            if stream.first_request_barrier.done():
+                if stream.first_request_barrier.result():
+                    raise RuntimeGroupError("First-IR barrier crossed before all Sessions were granted")
+                return
+            for shard in self._shards:
+                if shard.observer_task is not None and shard.observer_task.done():
+                    shard.observer_task.result()
+            if self._session_capacity.available(reservation.node_id):
+                ids = self._session_capacity.grant(reservation)
+                # The debit precedes the RPC. An unknown response never refunds
+                # it; cleanup must obtain the same identity-bound receipts.
+                started = await finish_before_cancellation(
+                    stream.shard.handle.start_group_sessions.remote(stream.group_id, ids),
+                    f"start-group-sessions:{stream.group_id}",
+                )
+                if started is False:
+                    if not stream.first_request_barrier.done():
+                        stream.first_request_barrier.set_result(False)
+                    return
+                self._state_changed.set()
+            else:
+                await self._state_changed.wait()
+
+    async def _reserve_group_shard(
+        self, group_id: str, launch_decision: Optional[asyncio.Future[bool]], session_count: int = 0
+    ) -> _GroupShardReservation:
+        """Keep one Group owner while balancing pending and resident Groups by
+        node."""
+
+        self._raise_capacity_cleanup_error()
+        while previous := self._reserved_group_shards.get(group_id):
+            decision = previous.launch_decision
+            if (
+                decision is None
+                or not decision.done()
+                or decision.cancelled()
+                or decision.result() is not False
+                or group_id in previous.shard.group_streams
+            ):
+                raise RuntimeGroupError(f"group token is already resident: {group_id}")
+            # close_step can requeue a declined Prepare while its specs executor
+            # is still running. Join only that explicitly deferred predecessor.
+            await previous.released.wait()
+        candidates = self._shards
+        if self._session_capacity is not None:
+            if not 0 < session_count <= self._session_capacity.per_node:
+                raise RuntimeGroupError("A complete Group must fit within one host's Session capacity")
+            while True:
+                self._raise_capacity_cleanup_error()
+                self._state_changed.clear()
+                candidates = [
+                    shard for shard in self._shards if self._session_capacity.can_reserve(shard.node_id, session_count)
+                ]
+                if candidates:
+                    break
+                for shard in self._shards:
+                    if shard.observer_task is not None and shard.observer_task.done():
+                        shard.observer_task.result()
+                await self._state_changed.wait()
+        node_load: Dict[str, int] = {}
+        shard_load: Dict[str, int] = {}
+        for previous in self._reserved_group_shards.values():
+            shard = previous.shard
+            node_id = getattr(shard, "node_id", "") or shard.actor_name
+            node_load[node_id] = node_load.get(node_id, 0) + 1
+            shard_load[shard.actor_name] = shard_load.get(shard.actor_name, 0) + 1
+        shard = min(
+            candidates,
+            key=lambda item: (
+                self._session_capacity.used[item.node_id]
+                if self._session_capacity is not None
+                else node_load.get(getattr(item, "node_id", "") or item.actor_name, 0),
+                shard_load.get(item.actor_name, 0),
+            ),
+        )
+        reservation = _GroupShardReservation(shard, launch_decision)
+        if self._session_capacity is not None:
+            reservation.session_capacity = self._session_capacity.reserve(group_id, shard.node_id, session_count)
+        self._reserved_group_shards[group_id] = reservation
+        return reservation
+
+    def _release_group_reservation(self, group_id: str, reservation: _GroupShardReservation) -> None:
+        if self._reserved_group_shards.get(group_id) is reservation:
+            if reservation.session_capacity is not None:
+                self._session_capacity.retire(reservation.session_capacity)
+            self._reserved_group_shards.pop(group_id)
+            reservation.released.set()
+            self._state_changed.set()
+
+    def _confirm_session_resources(self, stream: RuntimeGroupStream, session_ids: Tuple[str, ...]) -> None:
+        if self._session_capacity is None:
+            return
+        reservation = self._reserved_group_shards.get(stream.group_id)
+        if reservation is None or reservation.shard is not stream.shard:
+            raise RuntimeGroupError("Resource receipt owner differs from the Group reservation")
+        self._session_capacity.confirm(reservation.session_capacity, session_ids)
+        self._state_changed.set()
+
+    def _raise_capacity_cleanup_error(self) -> None:
+        if self._capacity_cleanup_error is not None:
+            raise self._capacity_cleanup_error
+
+    def session_capacity_snapshot(self) -> dict[str, Any] | None:
+        return self._session_capacity.snapshot() if self._session_capacity is not None else None
+
     async def lease_group(self, stream: RuntimeGroupStream, rollout_id: int) -> None:
         """Move one prepared group into Runtime and release its IR gate."""
 
         try:
+            if stream.eager_session_generation:
+                if rollout_id != 0 or stream.closing or self._eager_closing or not self._eager_generation_open:
+                    raise RuntimeGroupError("Eager lease requires the live fixed rollout 0")
+                if stream.preparation_task is not None and stream.preparation_task.done():
+                    stream.preparation_task.result()
             await stream.shard.handle.lease_group.remote(stream.group_id, rollout_id)
+            stream.runtime_admitted = True
+            self._progress_callback()
         except BaseException:
             await finish_before_cancellation(
                 self.drop_group(stream),
@@ -1122,16 +1711,24 @@ class RuntimeDomain:
     async def resume_generation(self, rollout_id: int) -> None:
         """Release the partial-resume gate for the same requests."""
 
+        if self._standalone_eager_session_generation:
+            if rollout_id != 0 or self._eager_closing:
+                raise RuntimeGroupError("Standalone eager generation cannot change step or reopen after shutdown")
+            if self._eager_generation_open:
+                return
         self._start_shard_observers()
         revisions = await asyncio.gather(
             *(shard.handle.resume_generation.remote(rollout_id) for shard in self._shards)
         )
         await self._wait_for_shard_revisions(revisions)
+        self._eager_generation_open = self._standalone_eager_session_generation
 
     async def pause_generation(self) -> None:
         """Seal train IR admission, abort active attempts, and join
         protection."""
 
+        if self._standalone_eager_session_generation:
+            raise RuntimeGroupError("Standalone eager generation supports permanent shutdown, not partial pause")
         await self._wait_for_no_protected_groups()
         revisions = await asyncio.gather(*(shard.handle.pause_generation.remote() for shard in self._shards))
         await self._wait_for_shard_revisions(revisions)
@@ -1191,6 +1788,7 @@ class RuntimeDomain:
             stream = shard.group_streams.get(group_progress.group_id)
             if stream is None:
                 continue
+            self._confirm_session_resources(stream, getattr(group_progress, "resource_released_session_ids", ()))
             # The step close predicate reads interrupted Group IDs as Fully-async credit.
             stream.interrupted = group_progress.interrupted
             stream.protected = group_progress.protected
@@ -1301,8 +1899,16 @@ class RuntimeDomain:
                     cast(SessionExport, session_export_ref.result()) for session_export_ref in session_export_refs
                 ),
             )
-            await self._release_shard_group(stream)
+            try:
+                await self._release_shard_group(stream)
+            except BaseException:
+                # The local slot can disappear before the await returns. The
+                # caller never received the exports, so the shard still owns them.
+                if stream.shard.group_streams.get(stream.group_id) is not stream:
+                    self._schedule_group_cleanup(stream, drop=True)
+                raise
             self._schedule_group_cleanup(stream, drop=False)
+            self._progress_callback()
             return group
         except BaseException:
             await finish_before_cancellation(
@@ -1312,8 +1918,11 @@ class RuntimeDomain:
             raise
 
     async def drop_group(self, stream: RuntimeGroupStream) -> None:
-        """Release Prepare, Runtime, and runner state with one group RPC."""
+        """Retire the logical Group while physical resource cleanup runs
+        separately."""
+        await self._drop_group_once(stream)
 
+    async def _drop_group_once(self, stream: RuntimeGroupStream) -> None:
         if stream.shard.group_streams.get(stream.group_id) is not stream:
             return
         await finish_before_cancellation(self._drop_group_and_release(stream), f"runtime-drop:{stream.group_id}")
@@ -1321,7 +1930,17 @@ class RuntimeDomain:
     async def _drop_group_and_release(self, stream: RuntimeGroupStream) -> None:
         stream.dropping = True
         # Keep announced exports attributable while their logical transfer ends.
-        # Capacity is released before joining these driver-local transfers.
+        # Logical Group capacity is released before joining driver-local transfers.
+        stream.closing = True
+        reservation = self._reserved_group_shards.get(stream.group_id)
+        if reservation is not None:
+            if reservation.session_capacity is None:
+                self._release_group_reservation(stream.group_id, reservation)
+            else:
+                self._session_capacity.close(reservation.session_capacity)
+                self._state_changed.set()
+        if stream.preparation_task is not None and not stream.preparation_task.done():
+            stream.preparation_task.cancel()
         if stream.shard.group_streams.get(stream.group_id) is stream:
             stream.shard.group_streams.pop(stream.group_id)
             self._resident_group_permits.release()
@@ -1337,7 +1956,7 @@ class RuntimeDomain:
         await self._release_shard_group(stream)
         self._schedule_group_cleanup(stream, drop=True)
 
-    def _schedule_cleanup(self, work: Awaitable[Any], name: str) -> None:
+    def _schedule_cleanup(self, work: Awaitable[Any], name: str) -> asyncio.Future[Any]:
         task = asyncio.ensure_future(work)
         if isinstance(task, asyncio.Task):
             task.set_name(name)
@@ -1349,23 +1968,64 @@ class RuntimeDomain:
                 logger.warning("Agentic cleanup failed task=%s: %s", name, error)
 
         task.add_done_callback(completed)
+        return task
 
     def _schedule_group_cleanup(self, stream: RuntimeGroupStream, *, drop: bool) -> None:
-        self._schedule_cleanup(self._cleanup_group_rpc(stream, drop=drop), f"group-cleanup:{stream.group_id}")
+        if self._session_capacity is not None:
+            self._pending_capacity_cleanup[stream.group_id] = (stream, drop)
+        previous = self._group_cleanup_tasks.get(stream.group_id)
+        if previous is not None and not previous.done():
+            return
+        task = self._schedule_cleanup(self._cleanup_group_rpc(stream, drop=drop), f"group-cleanup:{stream.group_id}")
+        self._group_cleanup_tasks[stream.group_id] = task
+        task.add_done_callback(
+            lambda done: (
+                self._group_cleanup_tasks.pop(stream.group_id, None)
+                if self._group_cleanup_tasks.get(stream.group_id) is done
+                else None
+            )
+        )
 
     async def _cleanup_group_rpc(self, stream: RuntimeGroupStream, *, drop: bool) -> None:
-        """Best-effort remote retirement after releasing the local Group
-        slot."""
-
-        try:
-            ref = (
-                stream.shard.handle.drop_group.remote(stream.group_id, reason=stream.stop_reason)
-                if drop
-                else stream.shard.handle.release_group.remote(stream.group_id)
-            )
-            await ref
-        except Exception as error:
-            logger.warning("Remote Group cleanup failed for group_id=%s: %s", stream.group_id, error)
+        """Replay resource receipts on transport failure; never silently lose
+        credits."""
+        attempts = 3 if self._session_capacity is not None else 1
+        for attempt in range(attempts):
+            try:
+                ref = (
+                    stream.shard.handle.drop_group.remote(stream.group_id, reason=stream.stop_reason)
+                    if drop
+                    else stream.shard.handle.release_group.remote(stream.group_id)
+                )
+                # Closing is sent before joining an in-flight capacity grant. Its
+                # debit remains owned until both RPCs and their receipts settle.
+                tasks = (stream.preparation_task, ref) if stream.preparation_task is not None else (ref,)
+                outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                receipt = outcomes[-1]
+                if isinstance(receipt, BaseException):
+                    raise receipt
+                reservation = self._reserved_group_shards.get(stream.group_id)
+                if reservation is not None and reservation.shard is stream.shard:
+                    self._confirm_session_resources(stream, receipt or ())
+                    self._release_group_reservation(stream.group_id, reservation)
+                if self._session_capacity is not None or self._require_resource_release:
+                    # The local credit may already be retired when this ACK is retried.
+                    await stream.shard.handle.forget_resource_receipt.remote(stream.group_id)
+                self._pending_capacity_cleanup.pop(stream.group_id, None)
+                if not self._pending_capacity_cleanup:
+                    self._capacity_cleanup_error = None
+                return
+            except Exception as error:
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.1 * (attempt + 1))
+                    continue
+                if self._session_capacity is not None:
+                    self._capacity_cleanup_error = RuntimeGroupError(
+                        f"Session resource cleanup failed after {attempts} attempts for {stream.group_id}: {error}"
+                    )
+                    self._state_changed.set()
+                    self._progress_callback()
+                logger.warning("Remote Group cleanup failed for group_id=%s: %s", stream.group_id, error)
 
     async def trim_memory(self) -> None:
         """Run allocator maintenance on every borrowed SessionShard."""
@@ -1380,6 +2040,7 @@ class RuntimeDomain:
 
         shard_snapshots = tuple(await asyncio.gather(*(shard.handle.debug_state.remote() for shard in self._shards)))
         return {
+            "session_capacity": self.session_capacity_snapshot(),
             "shards": shard_snapshots,
             "group_count": sum(snapshot["group_count"] for snapshot in shard_snapshots),
             "session_count": sum(snapshot["session_count"] for snapshot in shard_snapshots),
@@ -1388,10 +2049,46 @@ class RuntimeDomain:
             "live_process_count": sum(snapshot["live_process_count"] for snapshot in shard_snapshots),
         }
 
+    async def collect_first_request_metrics(self) -> dict[str, float]:
+        lock = getattr(self, "_startup_metrics_read_lock", None)
+        if lock is None:
+            self._startup_metrics_read_lock = lock = asyncio.Lock()
+        scope = getattr(self, "_startup_metrics_scope", self.rollout_mode)
+
+        async def read(shard: _SessionShardBinding) -> dict[str, Any]:
+            return await asyncio.wait_for(
+                shard.handle.read_first_request_metrics.remote(
+                    scope, after=getattr(shard, "first_request_cursor", None)
+                ),
+                timeout=2.0,
+            )
+
+        async with lock:
+            snapshots = await asyncio.gather(*(read(shard) for shard in self._shards), return_exceptions=True)
+            available = [snapshot for snapshot in snapshots if isinstance(snapshot, dict)]
+            metrics = aggregate_first_request_metrics(available)
+            # A lost/timed-out response never advances that Shard's cursor.
+            for shard, snapshot in zip(self._shards, snapshots, strict=True):
+                if isinstance(snapshot, dict):
+                    shard.first_request_cursor = snapshot["cursor"]
+            metrics["agentic/startup/reporting_shard_count"] = float(len(available))
+            metrics["agentic/startup/missing_shard_count"] = float(len(snapshots) - len(available))
+            return metrics
+
+    async def _retire_first_request_metrics(self, shards: tuple[_SessionShardBinding, ...]) -> None:
+        scope = getattr(self, "_startup_metrics_scope", None)
+        if scope is None:
+            return
+
+        async def retire(shard: _SessionShardBinding) -> None:
+            await asyncio.wait_for(shard.handle.retire_first_request_metrics.remote(scope), timeout=2.0)
+
+        outcomes = await asyncio.gather(*(retire(shard) for shard in shards), return_exceptions=True)
+        if any(isinstance(outcome, BaseException) for outcome in outcomes):
+            logger.warning("Some Shards did not acknowledge startup metrics scope retirement")
+
     async def collect_agentic_kv_metrics(self) -> dict[str, float]:
-        if not getattr(self.args, "agentic_program_admission", False) and not getattr(
-            self.args, "agentic_session_lifecycle", False
-        ):
+        if not self.args.agentic_program_admission and not getattr(self.args, "agentic_session_lifecycle", False):
             return {}
         shard_metrics = await asyncio.gather(
             *(shard.handle.agentic_kv_metrics.remote(reset=True) for shard in self._shards),
@@ -1416,12 +2113,21 @@ class RuntimeDomain:
     async def shutdown(self) -> None:
         """Release local ownership and give remote cleanup a bounded grace."""
 
+        metric_shards = tuple(self._shards)
         try:
             await self._shutdown_runtime()
         finally:
-            await finish_before_cancellation(self._inventory.aclose(), "agentic-inventory-close")
+            try:
+                await self._retire_first_request_metrics(metric_shards)
+            finally:
+                await finish_before_cancellation(self._inventory.aclose(), "agentic-inventory-close")
 
     async def _shutdown_runtime(self) -> None:
+        self._eager_closing = True
+        if self._session_capacity is not None:
+            for reservation in self._reserved_group_shards.values():
+                self._session_capacity.close(reservation.session_capacity)
+            self._state_changed.set()
         self._schedule_cleanup(self._stop_shard_observers(), "shard-observer-stop")
         streams = tuple(stream for shard in self._shards for stream in shard.group_streams.values())
         for stream in streams:
@@ -1431,18 +2137,34 @@ class RuntimeDomain:
             stream.dropping = True
             await self._release_shard_group(stream)
             self._schedule_group_cleanup(stream, drop=True)
+        for stream, drop in tuple(self._pending_capacity_cleanup.values()):
+            self._schedule_group_cleanup(stream, drop=drop)
         self._schedule_cleanup(self.trim_memory(), "shard-trim-memory")
         if self._cleanup_tasks:
-            _, pending = await asyncio.wait(tuple(self._cleanup_tasks), timeout=_CLEANUP_GRACE_S)
+            grace = 300.0 if self._session_capacity is not None else _CLEANUP_GRACE_S
+            _, pending = await asyncio.wait(tuple(self._cleanup_tasks), timeout=grace)
             for task in pending:
                 task.cancel()
             if pending:
                 logger.warning("Runtime shutdown leaving %s unfinished cleanup tasks", len(pending))
+        capacity = self.session_capacity_snapshot()
+        if capacity is not None and capacity["outstanding"]:
+            raise RuntimeGroupError(f"Runtime shutdown has unconfirmed task resources: {capacity}")
         self._shards.clear()
 
     async def _release_shard_group(self, stream: RuntimeGroupStream) -> None:
         """Release driver refs after Shard export/drop commits."""
 
+        stream.closing = True
+        reservation = self._reserved_group_shards.get(stream.group_id)
+        if reservation is not None:
+            if reservation.session_capacity is None:
+                self._release_group_reservation(stream.group_id, reservation)
+            else:
+                self._session_capacity.close(reservation.session_capacity)
+                self._state_changed.set()
+        if stream.preparation_task is not None and not stream.preparation_task.done():
+            stream.preparation_task.cancel()
         if stream.shard.group_streams.get(stream.group_id) is stream:
             stream.shard.group_streams.pop(stream.group_id)
             self._resident_group_permits.release()

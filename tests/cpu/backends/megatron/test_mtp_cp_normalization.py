@@ -61,6 +61,7 @@ def _exercise(cp_group, *, chunked, mode, mask, teacher_mask):
     loss_mask = mask[:, local].contiguous()
     config = SimpleNamespace(
         mtp_num_layers=depths,
+        megatron_to_hf_mode="raw",
         mtp_loss_scaling_factor=0.3,
         calculate_per_token_loss=mode != "microbatch",
         cross_entropy_loss_fusion=False,

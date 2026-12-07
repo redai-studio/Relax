@@ -53,8 +53,10 @@ def test_repetition_real_rollout_metrics_dump_writers_and_cli(tmp_path, evaluati
         reward_key=None,
         log_passrate=False,
         advantage_estimator="ppo",
+        sglang_speculative_algorithm=None,
         save_debug_rollout_data=str(tmp_path / "{rollout_id}.pt"),
         rollout_result_dir=str(tmp_path / "results"),
+        opd_teacher_key=None,
     )
     metric = rollout_metrics_module.compute_metrics_from_samples(args, samples)
     assert metric["repetition_frac"] == 0.5

@@ -80,6 +80,19 @@ def all_gather(tensor_list, tensor, group=None, async_op=False):
     import torch.distributed as dist
 
     work = dist.all_gather(tensor_list, tensor, group=group, async_op=async_op)
+    return _record_gather(work, tensor, group, async_op)
+
+
+def all_gather_into_tensor(output, tensor, group=None, async_op=False):
+    import torch.distributed as dist
+
+    work = dist.all_gather_into_tensor(output, tensor, group=group, async_op=async_op)
+    return _record_gather(work, tensor, group, async_op)
+
+
+def _record_gather(work, tensor, group, async_op):
+    import torch.distributed as dist
+
     if _sink.get() is None:
         return work
     ranks = dist.get_process_group_ranks(group) if group is not None else list(range(dist.get_world_size()))

@@ -4,6 +4,7 @@
 
 import importlib.util
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -92,6 +93,46 @@ def test_valid_group_uses_real_peer_detection(preflight, tp, pp, world):
     logger.info.assert_called_once()
 
 
+@pytest.mark.parametrize("fail_detection", [False, True])
+def test_preflight_releases_allocator_before_restoring_tms(preflight, monkeypatch, fail_detection):
+    from relax.utils import memory_saver
+
+    events = []
+
+    @contextmanager
+    def disable():
+        events.append("disable")
+        try:
+            yield
+        finally:
+            events.append("restore")
+
+    class Allocator:
+        def __init__(self):
+            events.append("allocate")
+            self.detect_accessible_ranks = Mock(
+                return_value=8, side_effect=RuntimeError("detection failed") if fail_detection else None
+            )
+
+        def __del__(self):
+            events.append("release")
+
+    module, _, _, _, _, _ = preflight
+    active = Mock(return_value=True)
+    monkeypatch.setenv("LD_PRELOAD", "libtorch_memory_saver.so")
+    monkeypatch.setattr(memory_saver.ctypes, "CDLL", lambda name: SimpleNamespace(tms_get_interesting_region=active))
+    monkeypatch.setitem(
+        sys.modules, "torch_memory_saver", SimpleNamespace(torch_memory_saver=SimpleNamespace(disable=disable))
+    )
+    monkeypatch.setattr(sys.modules["_relax_hybrid_ep.hybrid_ep_cpp"], "ExtendedMemoryAllocator", Allocator)
+    if fail_detection:
+        with pytest.raises(RuntimeError, match="detection failed"):
+            module.validate_hybridep_worker_group()
+    else:
+        module.validate_hybridep_worker_group()
+    assert events == ["disable", "allocate", "release", "restore"]
+
+
 @pytest.mark.parametrize("tp", [2, 4, 8])
 def test_cross_node_group_is_rejected_before_peer_detection(preflight, tp):
     module, mpu, dist, detect, _, _ = preflight
@@ -124,7 +165,7 @@ def test_bad_group_fails_collectively(preflight, monkeypatch, failure):
         detect.assert_not_called()
 
 
-@pytest.mark.parametrize("tp,pp,cp", [(2, 4, 2), (2, 4, 4), (1, 2, 8), (1, 2, 16)])
+@pytest.mark.parametrize("tp,pp,cp", [(2, 4, 2), (2, 4, 4), (1, 2, 8)])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_qsa_cp_requires_opt_in_and_keeps_physical_peer_checks(preflight, monkeypatch, tp, pp, cp, enabled):
     module, mpu, _, detect, expert, _ = preflight
@@ -146,7 +187,10 @@ def test_qsa_cp_requires_opt_in_and_keeps_physical_peer_checks(preflight, monkey
         detect.assert_not_called()
 
 
-@pytest.mark.parametrize("tp,pp,cp,ep,world", [(1, 2, 4, 4, 16), (2, 1, 1, 8, 8)])
+@pytest.mark.parametrize(
+    "tp,pp,cp,ep,world",
+    [(1, 2, 4, 4, 16), (2, 1, 1, 8, 8), (1, 1, 8, 8, 8), (1, 4, 8, 8, 32), (1, 2, 16, 8, 32)],
+)
 @pytest.mark.parametrize("failure", [None, "cross_node", "detected_peers", "world_size"])
 def test_hybridep_requires_exact_layout_and_accessible_peers(preflight, failure, tp, pp, cp, ep, world):
     module, mpu, dist, detect, expert, logger = preflight
