@@ -90,6 +90,22 @@ def test_async_probe_preserves_expert_slice_capability(monkeypatch, enabled, bac
     assert DirectExpertLayout.from_receiver(reply["layout"]).supports_expert_slices is enabled
 
 
+def test_nextn_probe_reports_unsupported_without_poisoning_native_model(monkeypatch):
+    model = torch.nn.Linear(2, 2)
+    lease = SimpleNamespace(fail=Mock())
+    model._relax_native_weight_guard = SimpleNamespace(models=[model], lease=lease)
+    args = SimpleNamespace(tp_size=1, pp_size=1, enable_lora=False, speculative_algorithm="NEXTN")
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_object", lambda result, value, *, group: result.__setitem__(0, value)
+    )
+    command = dict(op="probe_nixl", geometry=dict(tp_size=1), tp_rank=0)
+    loader._control_tp(model, [(json.dumps(command), torch.empty(0))], args, 0, None)
+    reply = json.loads(model._relax_weight_sync_reply)["shard_p2p_nixl_capabilities"][0]
+    assert reply["supported"] is False
+    lease.fail.assert_not_called()
+
+
 def test_cold_plan_registers_only_remote_span_and_reuses_it(monkeypatch):
     monkeypatch.setenv("RELAX_COLOCATE_PINNED_NIXL_TARGET", "1")
     original_empty = torch.empty

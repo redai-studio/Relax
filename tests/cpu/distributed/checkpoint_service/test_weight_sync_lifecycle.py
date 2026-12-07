@@ -86,6 +86,60 @@ def rollout_backend(monkeypatch):
     return backend, events, awaited
 
 
+@pytest.mark.parametrize("rollout_only, rejection", [(False, "nextn"), (True, "nextn"), (True, "ucx")])
+def test_unsupported_receiver_uses_native_sync(monkeypatch, rollout_backend, rollout_only, rejection):
+    from relax.backends.megatron.weight_update import async_shard
+
+    backend, events, _ = rollout_backend
+    backend.args.fully_async = backend.args.use_shard_p2p_weight_sync = True
+    backend._skip_empty_actor_fwd_ref_sync = True
+    backend.args.rollout_num_gpus_per_engine = 1
+    backend._use_bridge = True
+    backend._bridge_converter = Mock()
+    backend._lora_enabled = False
+    backend._weights_getter = None
+    backend._async_shard_initial_seed = dict(version=1, ready=False)
+    proxy = object.__new__(weight_sync_rpc.RolloutEngine)
+    proxy.base_url = "http://receiver"
+    backend.rollout_engines[0].supports_shard_p2p.remote.side_effect = proxy.supports_shard_p2p
+    response = Mock()
+    response.json.return_value = dict(
+        tp_size=1,
+        pp_size=1,
+        enable_lora=False,
+        speculative_algorithm="NEXTN",
+        custom_weight_loader=[
+            weight_sync_rpc.TP_IPC_LOADER,
+            weight_sync_rpc.EXPERT_IPC_LOADER,
+            weight_sync_rpc.COLOCATE_NIXL_LOADER,
+        ],
+    )
+    monkeypatch.setattr(weight_sync_rpc.requests, "get", lambda *a, **kw: events.append("capability") or response)
+    monkeypatch.setattr(async_shard, "run_with_distributed_error_check", lambda action, group: action())
+    monkeypatch.setattr(device_direct.ray, "get", lambda refs, **kw: refs)
+    expected = ["capability", ("/pause_generation", None), "flush"]
+    if rejection == "ucx":
+        import json
+
+        sync = object.__new__(async_shard.AsyncShardSync)
+        sync.backend, sync.rank, sync.group = backend, 0, "gloo"
+        sync.core = sync.cache_future = None
+        sync.native_phase = False
+        sync.release_native_cache, sync.pool = Mock(), Mock()
+        backend._async_shard_sync = sync
+        backend._rollout_topology_signature = "qualified-topology"
+        backend.rollout_engines[0].flush_cache.remote.side_effect = lambda **kw: events.append("flush")
+        backend.rollout_engines[0].update_weights_from_tensor.remote.return_value = dict(
+            success=True, message=json.dumps(dict(shard_p2p_nixl_capabilities=[dict(supported=False)]))
+        )
+        expected = [("/pause_generation", None), "flush"]
+    backend.update_weights_for_rollout(rollout_only=rollout_only)
+
+    assert events == expected + ["push", ("/continue_generation", None)]
+    assert getattr(backend, "_async_shard_sync", None) is None
+    assert backend.weight_version == 1
+
+
 @pytest.mark.parametrize("quant_method", [None, "compressed-tensors"])
 @pytest.mark.parametrize("actor_fwd_only", [False, True])
 def test_dcs_quantized_rollout_restores_and_repacks_before_resume(rollout_backend, quant_method, actor_fwd_only):

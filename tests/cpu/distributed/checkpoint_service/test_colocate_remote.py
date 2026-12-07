@@ -116,6 +116,7 @@ def test_missing_nixl_sender_selects_native_before_receiver_seed(monkeypatch):
     sync.group, sync.rank, sync.session, sync.engines = "gloo", 0, "session", [object()]
     sync.completed_version, sync.disabled, sync.needs_seed = None, False, True
     sync._pending = None
+    sync.persistent_targets = False
     sync.geometry = {"source_world_size": 1, "tp_size": 1}
     sync._agent_future = Future()
     sync._agent_future.set_exception(RuntimeError("NIXL UCX plugin missing"))

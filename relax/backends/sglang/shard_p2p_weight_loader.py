@@ -720,11 +720,11 @@ def _complete_epoch(model: torch.nn.Module, command: dict, group) -> None:
 
 
 def _decode_command(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]], args) -> dict:
-    if not supports_tp_shard_ipc(lambda name: getattr(args, name)):
-        raise ValueError("Shard receiver requires TP/PP1 without LoRA or speculative decoding")
     if len(weights) != 1 or weights[0][1].numel() != 0:
         raise ValueError("Expert IPC control requires exactly one empty tensor")
     command = json.loads(weights[0][0])
+    if command["op"] != "probe_nixl" and not supports_tp_shard_ipc(lambda name: getattr(args, name)):
+        raise ValueError("Shard receiver requires TP/PP1 without LoRA or speculative decoding")
     if command["op"] == "seed":
         geometry = getattr(model, "_relax_expert_delivery", {}).get("geometry", {})
     elif command["op"] in ("describe_tp", "prepare", "probe_nixl", "retire"):
@@ -952,6 +952,8 @@ def _control_tp(
             from .native_expert_layout import describe_native_fp8_experts
 
             try:
+                if not supports_tp_shard_ipc(lambda name: getattr(args, name)):
+                    raise NotImplementedError("Shard receiver requires TP/PP1 without LoRA or speculative decoding")
                 guard = getattr(model, "_relax_native_weight_guard", None)
                 if guard is None or len(guard.models) != 1 or guard.models[0] is not model:
                     raise NotImplementedError("Colocate NIXL requires one guarded native model")
