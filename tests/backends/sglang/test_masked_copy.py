@@ -7,6 +7,29 @@ from relax.backends.sglang import nan_mask
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="requires CUDA")
+@pytest.mark.parametrize("destination_gap", [0, 4])
+def test_native_cuda_mask_copies_tp_column_slices(destination_gap):
+    from relax.backends.sglang.masked_copy_kernel import copy_present, warmup_copy_present
+
+    words = torch.tensor([0, -32768, 1, -32767, 0x7F80, -128, 0x7F81, -125], dtype=torch.int16)
+    source = words.repeat(155)[: 65 * 19].reshape(65, 19).cuda().view(torch.bfloat16)[:, 1:10]
+    original = torch.full((65, 9 + destination_gap), 0x7FC5, dtype=torch.int16)
+    backing = original.cuda()
+    destination = backing.view(torch.bfloat16)[:, destination_gap : destination_gap + 9]
+    expected = original.clone()
+    expected[:, destination_gap : destination_gap + 9] = torch.where(
+        torch.isnan(source.cpu()), destination.cpu().view(torch.int16), source.cpu().view(torch.int16)
+    )
+    version = destination._version
+    warmup_copy_present(backing.view(torch.bfloat16))
+    assert destination._version == version
+    assert torch.equal(backing.cpu(), original)
+    assert copy_present(destination, source)
+    assert destination._version == version + 1
+    assert torch.equal(backing.cpu(), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="requires CUDA")
 @pytest.mark.parametrize("source_offset", [0, 1])
 @pytest.mark.parametrize(
     ("dtype", "word", "infinity", "sign"),

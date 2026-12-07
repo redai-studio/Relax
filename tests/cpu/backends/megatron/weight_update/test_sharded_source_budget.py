@@ -339,3 +339,100 @@ def test_dependency_groups_replay_only_current_members_across_batches_and_source
     torch.multiprocessing.start_processes(
         _atomic_native_groups, args=((tmp_path / "native-groups").as_uri(),), nprocs=2, start_method="fork"
     )
+
+
+def test_sparse_ack_prefetch_borrows_bounded_views_and_fences_reuse(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    from relax.backends.megatron.weight_update import shard_snapshot
+    from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec
+
+    events = []
+
+    class Stream:
+        def wait_stream(self, other):
+            events.append((self, "wait", other))
+
+        def record_event(self):
+            return object()
+
+        def wait_event(self, event):
+            events.append((self, "ready", event))
+
+    compute, copies = Stream(), Stream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: compute)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **_: copies)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    # CPU tensors exercise real copying/projection; fake streams only record
+    # required ordering, not physical CUDA overlap or DMA correctness.
+    slab = torch.arange(40, dtype=torch.bfloat16)
+    host = {str(i): slab[i * 4 : i * 4 + 4] for i in range(5)}
+    host["large"] = slab[20:40]
+    bank = SimpleNamespace(by_address={slab.data_ptr(): slab.view(torch.uint8)})
+    previous = shard_snapshot.CudaShardInputs(host, torch.device("cpu"), 16, bank=bank)
+    source = BridgeShardSource(None)
+    source.keys = list(host)
+    source.dtypes = source.output_dtypes = [torch.bfloat16] * len(host)
+    source.index = [
+        McoreParamExport(
+            key,
+            value,
+            ShardSpec(tuple(value.shape)),
+            SimpleNamespace(megatron_to_hf=lambda tensor, _, key=key: {key: tensor}),
+            None,
+            [(key, tuple(value.shape))],
+        )
+        for key, value in host.items()
+    ]
+    current = {key: value + 100 for key, value in host.items()}
+    visited, addresses = [], []
+    with source._prefetch_rows(range(len(host)), previous, True) as rows:
+        for i in rows:
+            key = source.keys[i]
+            active = previous.active.get(key)
+            assert (active is None) == (key == "large")
+            if active is not None:
+                assert source._local(previous, key, "cpu").data_ptr() == active.data_ptr()
+                assert torch.equal(active, host[key])
+                addresses.append(active.data_ptr())
+            _, counts, indices, values = source._project_local(i, current, previous, "cpu", True)
+            assert counts.tolist() == [host[key].numel()]
+            assert indices.tolist() == list(range(host[key].numel()))
+            assert torch.equal(values, current[key])
+            visited.append(i)
+    assert visited == list(range(len(host))) and len(set(addresses)) == 2
+    assert not previous.active and all(slot.numel() <= 16 for slot in previous._slots if slot is not None)
+    assert sum(event[:2] == (copies, "wait") for event in events) == 5
+    with pytest.raises(RuntimeError, match="projection failed"):
+        with source._prefetch_rows(range(3), previous, True) as rows:
+            next(rows)
+            raise RuntimeError("projection failed")
+    assert not previous.active and events[-1] == (copies, "wait", compute)
+    previous.join_prefetch(compute)
+    assert events[-1] == (compute, "wait", copies)
+    # Unpinned host inputs and a disabled prefetch slot retain ordinary reads.
+    for limit in (0, 16):
+        fallback = shard_snapshot.CudaShardInputs(host, torch.device("cpu"), limit)
+        with source._prefetch_rows(range(2), fallback, True) as rows:
+            for i in rows:
+                assert not fallback.active
+                assert source._local(fallback, source.keys[i], "cpu").data_ptr() == host[source.keys[i]].data_ptr()
+    dist.init_process_group("gloo", init_method=(tmp_path / "prefetch").as_uri(), rank=0, world_size=1)
+    try:
+        source.schema = {key: (tuple(value.shape), value.dtype) for key, value in host.items()}
+        chunks = list(
+            source.chunks(
+                current,
+                previous,
+                full_names=set(),
+                metadata_group=dist.group.WORLD,
+                device="cpu",
+                max_round_bytes=4096,
+                staging_budget_bytes=4096,
+            )
+        )
+        assert [entry.name for chunk in chunks for entry in chunk] == list(host)
+        assert all(torch.equal(entry.values, current[entry.name]) for chunk in chunks for entry in chunk)
+        assert source.metrics["groups"][0]["rows"] == len(host)
+    finally:
+        dist.destroy_process_group()

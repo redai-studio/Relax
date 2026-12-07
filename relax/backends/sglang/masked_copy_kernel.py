@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Masked writes into contiguous native SGLang weight slices."""
+"""Masked writes into native SGLang weight slices."""
 
 import torch
 import triton
@@ -27,6 +27,30 @@ def _copy_present(
     tl.store(dst.to(tl.pointer_type(WORD)) + offset, bits, mask=present)
 
 
+@triton.jit(
+    do_not_specialize=["size", "columns", "dst_stride", "src_stride"],
+    do_not_specialize_on_alignment=["dst", "src"],
+)
+def _copy_present_rows(
+    dst,
+    src,
+    size,
+    columns,
+    dst_stride,
+    src_stride,
+    WORD: tl.constexpr,
+    MAGNITUDE: tl.constexpr,
+    INFINITY: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offset = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    row, column = offset // columns, offset % columns
+    present = offset < size
+    bits = tl.load(src.to(tl.pointer_type(WORD)) + row * src_stride + column, mask=present, other=0)
+    present &= (bits & MAGNITUDE) <= INFINITY
+    tl.store(dst.to(tl.pointer_type(WORD)) + row * dst_stride + column, bits, mask=present)
+
+
 def warmup_copy_present(tensor: torch.Tensor) -> None:
     """Compile the common copy during seed publication, without launching or
     writing."""
@@ -40,6 +64,7 @@ def warmup_copy_present(tensor: torch.Tensor) -> None:
     ):
         with torch.cuda.device(tensor.device):
             _copy_present.warmup(tensor, tensor, 1, *word_format, BLOCK=256, grid=(1,))
+            _copy_present_rows.warmup(tensor, tensor, 1, 1, 1, 1, *word_format, BLOCK=256, grid=(1,))
 
 
 def copy_present(dst: torch.Tensor, src: torch.Tensor) -> bool:
@@ -56,9 +81,8 @@ def copy_present(dst: torch.Tensor, src: torch.Tensor) -> bool:
         or type(src) not in (torch.Tensor, torch.nn.Parameter)
         or type(dst) not in (torch.Tensor, torch.nn.Parameter)
         or src.layout != torch.strided
+        or dst.layout != torch.strided
         or src.shape != dst.shape
-        or not src.is_contiguous()
-        or not dst.is_contiguous()
         or src.is_neg()
         or dst.is_neg()
         or (_has_names is not None and (_has_names(src) or _has_names(dst)))
@@ -72,10 +96,33 @@ def copy_present(dst: torch.Tensor, src: torch.Tensor) -> bool:
         return False
     size = src.numel()
     dst_ptr, src_ptr = dst.data_ptr(), src.data_ptr()
-    if not size or not dst_ptr or not src_ptr or abs(dst_ptr - src_ptr) < src.nbytes:
+    if not size or not dst_ptr or not src_ptr:
         return False
+    contiguous = src.is_contiguous() and dst.is_contiguous()
+    if contiguous:
+        if abs(dst_ptr - src_ptr) < src.nbytes:
+            return False
+    else:
+        # Native TP column slices retain the full matrix's row stride.
+        if (
+            src.ndim != 2
+            or src.stride(1) != 1
+            or dst.stride(1) != 1
+            or src.stride(0) < src.shape[1]
+            or dst.stride(0) < dst.shape[1]
+        ):
+            return False
+        src_bytes = ((src.shape[0] - 1) * src.stride(0) + src.shape[1]) * src.element_size()
+        dst_bytes = ((dst.shape[0] - 1) * dst.stride(0) + dst.shape[1]) * dst.element_size()
+        if dst_ptr < src_ptr + src_bytes and src_ptr < dst_ptr + dst_bytes:
+            return False
     block = 256
     with torch.cuda.device(dst.device):
-        _copy_present[(triton.cdiv(size, block),)](dst, src, size, *word_format, BLOCK=block)
+        if contiguous:
+            _copy_present[(triton.cdiv(size, block),)](dst, src, size, *word_format, BLOCK=block)
+        else:
+            _copy_present_rows[(triton.cdiv(size, block),)](
+                dst, src, size, src.shape[1], dst.stride(0), src.stride(0), *word_format, BLOCK=block
+            )
     torch.autograd.graph.increment_version(dst)
     return True

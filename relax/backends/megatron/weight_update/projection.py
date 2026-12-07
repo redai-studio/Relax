@@ -54,7 +54,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 
@@ -215,6 +215,7 @@ class McoreParamExport:
     postprocess: Any = None
     local_hf_views: frozenset[str] = frozenset()
     streamed_rows: StreamedRowTable | None = None
+    local_hf_ranges: dict[str, tuple[int, int]] | None = None
 
 
 def _local_hf_views(mapping, name: str) -> frozenset[str]:
@@ -246,6 +247,45 @@ def _local_hf_views(mapping, name: str) -> frozenset[str]:
         return frozenset()
 
 
+def _local_hf_ranges(rec: McoreParamExport, local_slots: list | None, schema: dict) -> dict | None:
+    """Qualify contiguous native BF16 views against the probe and real FULL
+    directory."""
+    from megatron.bridge.models.conversion import param_mapping
+
+    spec_type = getattr(param_mapping, "LocalHFParamSpec", None)
+    if (
+        not rec.local_hf_views
+        or not local_slots
+        or spec_type is None
+        or type(rec.param) not in (torch.Tensor, torch.nn.Parameter)
+        or rec.param.dtype != torch.bfloat16
+        or rec.param.ndim not in (1, 2)
+        or rec.probe.tp_size != 1
+        or getattr(rec.probe, "is_grouped_export", False)
+    ):
+        return None
+    specs = rec.probe.local_hf_param_specs(rec.megatron_name)
+    if {spec.name for spec in specs} != {name for name, _ in local_slots}:
+        return None
+    shapes = dict(local_slots)
+    ranges = {}
+    for spec in specs:
+        if not isinstance(spec, spec_type) or spec.name not in rec.local_hf_views:
+            return None
+        shape = list(rec.param.shape)
+        if spec.split_count > 1:
+            if spec.split_dim % len(shape) != 0 or shape[0] % spec.split_count:
+                return None
+            shape[0] //= spec.split_count
+        shape = tuple(shape)
+        if shapes[spec.name] != shape or schema.get(spec.name) != (shape, torch.bfloat16):
+            return None
+        size = rec.param.numel() // spec.split_count
+        start = spec.split_index * size
+        ranges[spec.name] = (start, start + size)
+    return ranges
+
+
 def build_export_index(
     bridge,
     megatron_model,
@@ -253,7 +293,7 @@ def build_export_index(
     *,
     metadata_group,
     postprocess=None,
-    postprocess_preserves_bits: bool = False,
+    postprocess_preserves_bits: bool | Callable[[str, frozenset[str]], bool] = False,
     native_schema: dict | None = None,
     selected_sources: frozenset[str] | None = None,
 ) -> list[McoreParamExport]:
@@ -381,9 +421,15 @@ def build_export_index(
 
         try:
             probe = make_probe(mapping, module)
-            local_hf_views = (
-                _local_hf_views(mapping, name) if postprocess is None or postprocess_preserves_bits else frozenset()
-            )
+            local_hf_views = _local_hf_views(mapping, name)
+            if local_hf_views and postprocess is not None:
+                preserves_bits = (
+                    postprocess_preserves_bits(name, local_hf_views)
+                    if callable(postprocess_preserves_bits)
+                    else postprocess_preserves_bits
+                )
+                if not preserves_bits:
+                    local_hf_views = frozenset()
         except Exception as exc:
             probe_error = f"{name}: {type(exc).__name__}: {exc}"
             break
@@ -401,6 +447,9 @@ def build_export_index(
     for row in index:
         row.postprocess = postprocess
     _exchange_slot_tables(index, slot_cache, metadata_group, probe_error, tp_group)
+    if native_schema is not None:
+        for rec in index:
+            rec.local_hf_ranges = _local_hf_ranges(rec, slot_cache.get(rec.megatron_name), native_schema)
     # a row with an empty union has no owner on ANY rank: the bridge skipped
     # it everywhere (no mapping / missing HF key), so it is outside the
     # bridge's own export scope -- exactly what PP=1 does by skipping
@@ -573,6 +622,29 @@ def mcore_hf_delta_entry(
             torch.empty(0, dtype=torch.int32, device=lval.device),
             torch.empty(0, dtype=dtype, device=lval.device),
         )
+
+    if (
+        rec.local_hf_ranges is not None
+        and cached is not None
+        and dtype == lval.dtype == rec.param.dtype
+        and tuple(rec.param.shape) == rec.spec.full_shape
+    ):
+        # Native TP1 views preserve flat coordinates within each contiguous
+        # component. Work only on changed words, retaining the probe's NaN holes.
+        counts = torch.zeros(len(cached), dtype=torch.int64)
+        idx_pieces, val_pieces = [], []
+        present = ~torch.isnan(lval)
+        for slot, (name, _) in enumerate(cached):
+            if name not in rec.local_hf_ranges:
+                continue  # another EP rank's slot
+            start, stop = rec.local_hf_ranges[name]
+            selected = ((lidx >= start) & (lidx < stop) & present).nonzero(as_tuple=False).view(-1)
+            counts[slot] = selected.numel()
+            idx_pieces.append((lidx[selected] - start).to(torch.int32))
+            val_pieces.append(lval[selected])
+        hf_idx = idx_pieces[0] if len(idx_pieces) == 1 else torch.cat(idx_pieces)
+        hf_val = val_pieces[0] if len(val_pieces) == 1 else torch.cat(val_pieces)
+        return cached, dtype_str, counts, hf_idx, hf_val
 
     outs = _probe_outputs(rec, lidx, lval)
     key = rec.megatron_name

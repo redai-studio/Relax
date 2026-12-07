@@ -255,6 +255,23 @@ class BridgeConverter:
     def postprocess_preserves_bits(self) -> bool:
         return self._model_export_hook is None
 
+    def local_hf_postprocess_preserves_bits(self, global_name: str, hf_names: frozenset[str]) -> bool:
+        """Use the native hook's explicit per-parameter tensor identity
+        contract."""
+        if self.postprocess_preserves_bits:
+            return True
+        model_bridge = self._model_export_hook.__self__
+        capability = "hf_export_preserves_tensor_bits"
+        for cls in type(model_bridge).__mro__:
+            if capability in vars(cls):
+                break
+            if "maybe_modify_converted_hf_weight" in vars(cls):
+                return False  # A custom export override must redeclare its contract.
+        else:
+            return False
+        _, task = self._lookup_task(_normalize_global_name(global_name))
+        return task is not None and getattr(model_bridge, capability)(task, tuple(hf_names), self._model_export_state)
+
     def init_tasks(self) -> None:
         """Build the bridge task map on first use.
 

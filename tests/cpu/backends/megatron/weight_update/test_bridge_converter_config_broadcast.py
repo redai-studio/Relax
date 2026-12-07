@@ -40,6 +40,7 @@ def test_model_export_hook_preserves_checkpoint_schema(sync_config, preserves_te
     converter._bind_model_export_hook(
         SimpleNamespace(_model_bridge=model_bridge, hf_pretrained=SimpleNamespace(state=state))
     )
+    assert converter.local_hf_postprocess_preserves_bits("decoder.weight", frozenset(state)) is not filtered
     weight = torch.tensor([1.0, -0.0], dtype=torch.bfloat16)
     result = converter.postprocess_hf_outputs(
         "decoder.weight", {"model.weight": weight, "model.synthetic.weight": torch.ones_like(weight)}
@@ -51,6 +52,56 @@ def test_model_export_hook_preserves_checkpoint_schema(sync_config, preserves_te
     assert result[0][1].dtype == torch.bfloat16
     assert result[0][1].shape == (2,)
     assert torch.equal(result[0][1].view(torch.int16), torch.tensor([0x3F80, -32768], dtype=torch.int16))
+
+
+@pytest.mark.parametrize(
+    "scale_name,weight_dtype,expected",
+    [
+        (None, None, True),
+        ("model.scale", None, False),
+        ("model.scale", torch.bfloat16, True),
+        ("other.scale", None, True),
+    ],
+)
+def test_native_dsv4_postprocess_identity_is_qualified_by_checkpoint_scale_keys(scale_name, weight_dtype, expected):
+    from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
+
+    if not hasattr(DeepSeekV4Bridge, "hf_export_preserves_tensor_bits"):
+        pytest.skip("requires the native Megatron export-identity patch")
+    task = SimpleNamespace(weight_dtype=weight_dtype)
+    state = {"model.weight": None}
+    if scale_name is not None:
+        state[scale_name] = None
+    converter = bridge_converter.BridgeConverter(
+        SimpleNamespace(
+            memory_weight_sync_config={"type": "delta_sharded"}, fully_async=True, hybrid=False, bf16=True
+        ),
+        [],
+        None,
+    )
+    converter._bridge_task_map = {"decoder.weight": task}
+    converter._bind_model_export_hook(
+        SimpleNamespace(_model_bridge=DeepSeekV4Bridge(), hf_pretrained=SimpleNamespace(state=state))
+    )
+    assert converter.local_hf_postprocess_preserves_bits("decoder.weight", frozenset({"model.weight"})) is expected
+    if expected:
+        weight = torch.tensor([1.0, -0.0], dtype=torch.bfloat16)
+        assert converter.postprocess_hf_outputs("decoder.weight", {"model.weight": weight})[0][1] is weight
+
+    # The native hook rewrites scorer keys before selecting the scale pair.
+    scorer = "layers.0.indexer.scorer.weights_proj.weight"
+    legacy = "layers.0.indexer.weights_proj.weight"
+    converter._model_export_state = {legacy: None, "layers.0.indexer.weights_proj.scale": None}
+    assert converter.local_hf_postprocess_preserves_bits("decoder.weight", frozenset({scorer})) is (
+        weight_dtype is not None
+    )
+
+    class NumericExport(DeepSeekV4Bridge):
+        def maybe_modify_converted_hf_weight(self, actual_task, weights, actual_state):
+            return {name: value + 1 for name, value in weights.items()}
+
+    converter._model_export_hook = NumericExport().maybe_modify_converted_hf_weight
+    assert not converter.local_hf_postprocess_preserves_bits("decoder.weight", frozenset({"model.weight"}))
 
 
 def test_native_full_gemma4_bridge_filters_synthetic_v_and_preserves_bits(tmp_path):

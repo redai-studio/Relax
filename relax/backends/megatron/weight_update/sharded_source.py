@@ -8,10 +8,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from itertools import islice
 from math import prod
 from time import perf_counter
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -86,7 +88,7 @@ class BridgeShardSource:
                     {},
                     metadata_group=metadata_group,
                     postprocess=self._postprocess,
-                    postprocess_preserves_bits=self.iterator._bridge_converter.postprocess_preserves_bits,
+                    postprocess_preserves_bits=self.iterator._bridge_converter.local_hf_postprocess_preserves_bits,
                     native_schema=self.schema,
                     selected_sources=selected_sources,
                 )
@@ -153,8 +155,35 @@ class BridgeShardSource:
     @staticmethod
     def _local(mapping: Mapping, key: str, device) -> torch.Tensor:
         if isinstance(mapping, CudaShardInputs):
-            mapping = mapping.shards
+            mapping = mapping.active if key in mapping.active else mapping.shards
         return mapping[key].detach().to(device=device, non_blocking=True).contiguous().view(-1)
+
+    @contextmanager
+    def _prefetch_rows(self, batch, previous, root, *, enabled=True):
+        if not enabled or not isinstance(previous, CudaShardInputs) or not previous.slot_bytes:
+            yield iter(batch)
+            return
+        # Local copy sub-buckets do not change the 32-row collective batches.
+        # Two slots charge at most 2 * slot_bytes against the existing CUDA
+        # workspace peak guard. Oversized inputs retain the ordinary H2D path.
+        buckets, pending, size = [], [], 0
+        for i in batch:
+            rec = self.index[i]
+            owns = rec.param is not None and rec.spec.contributes and (rec.spec.gather_group is not None or root)
+            value = previous.shards[self.keys[i]] if owns else None
+            length = value.nbytes + value.element_size() - 1 if value is not None else 0
+            if pending and size + length > previous.slot_bytes:
+                buckets.append(pending)
+                pending, size = [], 0
+            pending.append(SimpleNamespace(name=i, src_rank=0 if owns else -1))
+            size += length
+        if pending:
+            buckets.append(pending)
+        # The sparse projector only reads these ACK views. Keep its old-value
+        # probe on the consumer stream inside prefetch's event-fenced yield;
+        # close on exceptions too, before any copy slot can be reused.
+        with closing(previous.prefetch(buckets, dict(enumerate(self.keys)), 0)) as copies:
+            yield (row.name for group in copies for row in group)
 
     def _project_local(self, i, current, previous, device, root, *, dense=False, nonfinite=None):
         rec, key, dtype = self.index[i], self.keys[i], self.dtypes[i]
@@ -410,8 +439,11 @@ class BridgeShardSource:
 
             queue = _GatherQueue(max_round_bytes, root, consume, traffic)
             started = perf_counter()
-            with agree_on_sparse_work(metadata_group, control):
-                for i in batch:
+            with (
+                agree_on_sparse_work(metadata_group, control),
+                self._prefetch_rows(batch, previous, root, enabled=windows is None) as rows,
+            ):
+                for i in rows:
                     rec = self.index[i]
                     group = rec.spec.gather_group
                     wire_dtype = self.output_dtypes[i]
@@ -496,6 +528,7 @@ class BridgeShardSource:
             directory_rows=len(self.index),
             hf_slots=len(self.schema),
             projection_host_wall_s=projection_s + streamed["prescan_host_wall_s"],
+            canonical_view_rows=sum(getattr(rec, "local_hf_ranges", None) is not None for rec in self.index),
             gather_host_wall_s=gather_s,
             native_group_host_wall_s=native_group_s,
             native_group_count=native_group_count,

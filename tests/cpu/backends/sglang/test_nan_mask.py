@@ -5,12 +5,94 @@ loader."""
 
 import json
 import math
+from contextlib import nullcontext
 
 import pytest
 import torch
 
 from relax.backends.sglang import delta_loader, nan_mask
 from relax.distributed.weight_sync import codec
+
+
+@pytest.mark.parametrize("destination_gap", [0, 4])
+@pytest.mark.parametrize(
+    ("dtype", "word", "infinity", "sign"),
+    [
+        (torch.float16, torch.int16, 0x7C00, -(1 << 15)),
+        (torch.bfloat16, torch.int16, 0x7F80, -(1 << 15)),
+        (torch.float32, torch.int32, 0x7F800000, -(1 << 31)),
+    ],
+)
+def test_masked_row_copy_interpreter(monkeypatch, destination_gap, dtype, word, infinity, sign):
+    pytest.importorskip("triton")
+    from triton.runtime.interpreter import InterpretedFunction
+
+    from relax.backends.sglang import masked_copy_kernel as kernel
+
+    words = torch.tensor(
+        [0, sign, 1, sign + 1, infinity, sign + infinity, infinity + 1, sign + infinity + 3], dtype=word
+    )
+    source = words.repeat(155)[: 65 * 19].reshape(65, 19).view(dtype)[:, 1:10]
+    backing = torch.full((65, 9 + destination_gap), infinity + 7, dtype=word)
+    destination = backing.view(dtype)[:, destination_gap : destination_gap + 9]
+    expected = backing.clone()
+    expected[:, destination_gap : destination_gap + 9] = torch.where(
+        torch.isnan(source), destination.view(word), source.view(word)
+    )
+    # Execute the actual Triton address/mask expressions on CPU, without a CUDA launch.
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda tensor: True))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(kernel, "_copy_present_rows", InterpretedFunction(kernel._copy_present_rows.fn))
+    version, source_version = destination._version, source._version
+    assert kernel.copy_present(destination, source)
+    assert destination._version == version + 1
+    assert source._version == source_version
+    assert torch.equal(backing, expected)
+
+
+def test_masked_row_copy_rejects_general_views_and_overlap(monkeypatch):
+    pytest.importorskip("triton")
+    from relax.backends.sglang import masked_copy_kernel as kernel
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda tensor: True))
+    matrix = torch.zeros(4, 12)
+    pairs = [
+        (torch.empty(4, 6), matrix[:, ::2]),
+        (torch.empty(12, 4), matrix.T),
+        (torch.empty(4, 6), matrix[:1, :6].expand(4, 6)),
+        (matrix[:1, :6].expand(4, 6), torch.empty(4, 6)),
+        (matrix.to_sparse(), matrix),
+        (torch.empty(2, 2, 6), matrix.view(2, 2, 12)[:, :, :6]),
+        (matrix[:, :6], matrix[:, 6:]),  # Disjoint columns, overlapping bounding ranges.
+        (matrix[:, 1:7], matrix[:, :6]),
+        (torch.empty(4, 6), matrix[:1, :6]),  # Broadcasting stays native.
+        (torch.empty(4, 6, requires_grad=True), matrix[:, :6]),
+        (torch.empty(4, 6), torch._neg_view(matrix[:, :6])),
+    ]
+    with torch.inference_mode():
+        pairs.append((torch.empty(4, 6), matrix[:, :6]))
+    for destination, source in pairs:
+        assert not kernel.copy_present(destination, source)
+
+
+def test_masked_row_copy_seed_warmup_is_compile_only(monkeypatch):
+    pytest.importorskip("triton")
+    from relax.backends.sglang import masked_copy_kernel as kernel
+
+    calls = []
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda tensor: True))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    for name in ("_copy_present", "_copy_present_rows"):
+        monkeypatch.setattr(getattr(kernel, name), "warmup", lambda *args, **kwargs: calls.append((args, kwargs)))
+    tensor = torch.ones(4, 8, dtype=torch.bfloat16)
+    version = tensor._version
+    kernel.warmup_copy_present(tensor)
+    assert len(calls) == 2
+    assert calls[0][0][2] == 1
+    assert calls[1][0][2:6] == (1, 1, 1, 1)
+    assert all(kwargs == {"BLOCK": 256, "grid": (1,)} for _, kwargs in calls)
+    assert tensor._version == version
+    assert torch.equal(tensor, torch.ones_like(tensor))
 
 
 class NativeCopyModel(torch.nn.Module):
