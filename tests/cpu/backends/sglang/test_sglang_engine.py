@@ -33,7 +33,9 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     assert module.launch_server_process(server_args) is process
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
-    multiprocessing.Process.assert_called_once_with(target=module._launch_server_with_patches, args=(server_args, 123))
+    multiprocessing.Process.assert_called_once_with(
+        target=module._launch_server_with_patches, args=(server_args, 123, False)
+    )
     process.start.assert_called_once_with()
     if node_rank == 0:
         assert events == ["start", "wait"]
@@ -48,12 +50,25 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
 
 
 @pytest.mark.parametrize(
-    ("routing_replay", "parent_alive"),
-    [(False, True), (True, True), (False, False)],
-    ids=["plain-launch", "patched-launch", "parent-exited"],
+    ("routing_replay", "parent_alive", "references", "reference_publication", "disaggregation_mode"),
+    [
+        (False, True, False, False, "null"),
+        (True, True, False, False, "null"),
+        (False, False, False, False, "null"),
+        (False, True, True, True, "null"),
+        (True, True, True, True, "null"),
+        (False, True, True, False, "prefill"),
+    ],
+    ids=["plain-launch", "patched-launch", "parent-exited", "references", "references-optimized", "pd-native"],
 )
 def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
-    monkeypatch, sglang_engine_module, routing_replay, parent_alive
+    monkeypatch,
+    sglang_engine_module,
+    routing_replay,
+    parent_alive,
+    references,
+    reference_publication,
+    disaggregation_mode,
 ):
     module = sglang_engine_module
     events = []
@@ -73,16 +88,71 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
 
     monkeypatch.setattr(module.os, "getppid", getppid)
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", routing_replay, raising=False)
-    server_args = SimpleNamespace()
-    module._launch_server_with_patches(server_args, 123)
+    monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", references)
+    server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode)
+    module._launch_server_with_patches(server_args, 123, reference_publication)
 
     if parent_alive:
         assert events == ["guard", "parent_check", "launch"]
         kwargs = {"run_scheduler_process_func": module._patched_run_scheduler_process} if routing_replay else {}
+        if reference_publication:
+            from relax.distributed.replay_manager.backend.sglang import (
+                run_reference_detokenizer,
+                run_reference_scheduler,
+            )
+
+            kwargs = {
+                "run_scheduler_process_func": run_reference_scheduler,
+                "run_detokenizer_process_func": run_reference_detokenizer,
+            }
         http_server.launch_server.assert_called_once_with(server_args, **kwargs)
     else:
         assert events == ["guard", "parent_check"]
         http_server.launch_server.assert_not_called()
+
+
+def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    monkeypatch.setattr(
+        module,
+        "_compute_genrm_server_args",
+        Mock(
+            return_value=(
+                {"node_rank": 0, "host": "127.0.0.1", "port": 5000, "dp_size": 1, "disaggregation_mode": "null"},
+                [],
+            )
+        ),
+    )
+
+    http_server = ModuleType("sglang.srt.entrypoints.http_server")
+    http_server.launch_server = Mock()
+    monkeypatch.setitem(sys.modules, http_server.__name__, http_server)
+    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
+    process = SimpleNamespace(pid=123, is_alive=lambda: False)
+
+    def launch(server_args, *, reference_publication=False):
+        module._launch_server_with_patches(server_args, module.os.getppid(), reference_publication)
+        return process
+
+    monkeypatch.setattr(module, "launch_server_process", launch)
+    engine = module.GenRMEngine(
+        SimpleNamespace(
+            rollout_external=False,
+            optimize_routing_replay=False,
+            sglang_external_model_package=None,
+            warm_hf_checkpoint_page_cache=False,
+        ),
+        rank=0,
+    )
+    engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
+    assert engine.process is process
+    http_server.launch_server.assert_called_once_with(
+        SimpleNamespace(node_rank=0, host="127.0.0.1", port=5000, dp_size=1, disaggregation_mode="null")
+    )
 
 
 @pytest.fixture
@@ -94,6 +164,37 @@ def expert_sync_engine_module(monkeypatch, sglang_engine_module):
     monkeypatch.setitem(sys.modules, misc.__name__, misc)
     monkeypatch.setattr(relax.utils, "misc", misc, raising=False)
     return sglang_engine_module
+
+
+@pytest.mark.parametrize(
+    "external, attach_kwargs, disaggregation",
+    [(True, None, "null"), (False, {"server_url": "http://worker"}, "null"), (False, None, "prefill")],
+    ids=["external", "attached", "prefill-decode"],
+)
+def test_engine_rejects_mm_replay_without_local_capture(
+    monkeypatch, sglang_engine_module, external, attach_kwargs, disaggregation
+):
+    module = sglang_engine_module
+    args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
+        rollout_external=external,
+        use_rollout_mm_embedding_replay=True,
+        sglang_router_ip=None,
+        sglang_router_port=None,
+    )
+    engine = module.SGLangEngine(args, rank=0)
+    monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)
+    monkeypatch.setattr(
+        module, "_compute_server_args", lambda *args, **kwargs: ({"disaggregation_mode": disaggregation}, [])
+    )
+    monkeypatch.setattr(engine, "_init_normal", Mock())
+    monkeypatch.setattr(engine, "_init_external", Mock())
+    with pytest.raises(ValueError, match="requires local SGLang capture"):
+        engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1", init_external_kwargs=attach_kwargs)
+    engine._init_normal.assert_not_called()
+    engine._init_external.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -181,6 +282,9 @@ def test_distributed_update_selects_same_checkpoint_nextn_runners(
 ):
     module = sglang_engine_module
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
         rollout_external=external_draft is not None,
         sglang_router_ip=None,
         sglang_router_port=None,
@@ -208,6 +312,8 @@ def test_distributed_update_selects_same_checkpoint_nextn_runners(
         monkeypatch.setattr(module, "_wait_server_healthy", Mock())
         monkeypatch.setattr(module.requests, "get", Mock(return_value=Mock(json=Mock(return_value=actual))))
     engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1", skip_router_registration=True)
+    if external_draft is None:
+        engine._init_normal.assert_called_once_with(server_args, reference_publication=False)
     assert create_client.call_args.kwargs["metadata"]["sync_nextn_draft"] is (selector == "all")
 
     request = Mock(return_value={"success": True})
@@ -348,6 +454,9 @@ def test_genrm_prefill_cuda_graph_respects_memory_saver_and_overrides(
     monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", fields))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
         genrm_num_gpus_per_engine=1,
         num_gpus_per_node=8,
         genrm_model_path="/test/genrm",
@@ -387,6 +496,8 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
     monkeypatch.setattr(module, "ServerArgs", server_args)
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=2,
         num_gpus_per_node=8,
         hf_checkpoint="/test/model",
@@ -399,6 +510,7 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
         fp16=False,
         sglang_disable_shared_experts_fusion=False,
         sglang_enforce_shared_experts_fusion=enforce,
+        use_rollout_indexer_replay=False,
     )
 
     result, _ = module._compute_server_args(
@@ -416,6 +528,8 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
     monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", [("custom_weight_loader", list, None)]))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda value: value)
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=2,
         num_gpus_per_node=8,
         hf_checkpoint="/test/model",
@@ -426,6 +540,8 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
         fp16=False,
+        use_rollout_indexer_replay=False,
+        colocate=True,
     )
     result, _ = module._compute_server_args(
         args,
@@ -437,7 +553,9 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         base_gpu_id=0,
         sglang_overrides={"custom_weight_loader": existing},
     )
-    expected = list(dict.fromkeys([*(existing or []), "relax.backends.sglang.weight_loader.load_expert_slices"]))
+    from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
+
+    expected = list(dict.fromkeys([*(existing or []), EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER]))
     assert result["custom_weight_loader"] == expected
     assert result["custom_weight_loader"] is not existing
 
@@ -454,6 +572,8 @@ def test_policy_pd_routing_replay_accepts_configured_topology(monkeypatch, sglan
     )
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=2,
         num_gpus_per_node=8,
         hf_checkpoint="/test/model",
@@ -465,6 +585,7 @@ def test_policy_pd_routing_replay_accepts_configured_topology(monkeypatch, sglan
         use_rollout_routing_replay=True,
         sglang_disaggregation_mode=None,
         fp16=False,
+        use_rollout_indexer_replay=False,
     )
     result, _ = module._compute_server_args(
         args,
@@ -552,6 +673,9 @@ def _compute_engine_server_args(
     parser = add_sglang_arguments(argparse.ArgumentParser(add_help=False))
     parsed = parser.parse_args(cli)
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=gpus,
         genrm_num_gpus_per_engine=engine_gpus or 2,
         num_gpus_per_node=8,
@@ -566,12 +690,14 @@ def _compute_engine_server_args(
         use_rollout_routing_replay=False,
         fp16=False,
         sglang_mm_feature_transport=parsed.sglang_mm_feature_transport,
+        sglang_device=getattr(parsed, "sglang_device", None),
     )
     module = request.getfixturevalue("sglang_engine_module")
     monkeypatch.setattr(module, "ServerArgs", ServerArgs)
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu: gpu)
     # The fixture stubs relax.utils.device, so the flag may not exist yet.
     monkeypatch.setattr(module.device_utils, "is_rocm", is_rocm, raising=False)
+    monkeypatch.setattr(module.device_utils, "is_npu_available", False, raising=False)
     compute = module._compute_genrm_server_args if engine == "genrm" else module._compute_server_args
     options = {} if engine == "genrm" else {"sglang_overrides": overrides, "num_gpus_per_engine": engine_gpus}
     actual, _ = compute(
@@ -619,3 +745,82 @@ def _check_native_transport_validation(monkeypatch, actual, expected):
     else:
         validate_transport(cfg)
         assert cfg.mm_feature_transport == (expected or native_default)
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sglang_engine_module, caplog, mismatch):
+    module = sglang_engine_module
+    secret, actual_secret = "expected-private-admin-key", "actual-private-api-key"
+    engine = module.SGLangEngine(SimpleNamespace(), 0)
+    engine.server_host, engine.server_port = "worker", 8000
+    engine._skip_router_registration = True
+    expected = {"admin_api_key": secret, "model_path": "expected"}
+    actual = {"api_key": actual_secret, "model_path": "different" if mismatch else "expected"}
+    response = Mock()
+    response.json.return_value = actual
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
+    health = Mock()
+    monkeypatch.setattr(module, "_wait_server_healthy", health)
+    with caplog.at_level("INFO"):
+        if mismatch:
+            with pytest.raises(AssertionError, match="model_path") as caught:
+                engine._init_external(expected, ["model_path"])
+            assert secret not in str(caught.value) and actual_secret not in str(caught.value)
+        else:
+            engine._init_external(expected, ["model_path"])
+    assert secret not in caplog.text and actual_secret not in caplog.text
+    assert health.call_args.kwargs["api_key"] == secret
+    assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {secret}"}
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml", ".toml", ".yaml-date"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_file_hicache_config_enables_versioned_weight_control(
+    monkeypatch, sglang_engine_module, tmp_path, suffix, enabled
+):
+    import json
+
+    module = sglang_engine_module
+    config = tmp_path / ("cache" + (".yaml" if suffix == ".yaml-date" else suffix))
+    contents = {
+        ".json": json.dumps({"relax_weight_versioned_cache": enabled, "extra_backend_tag": "run-layout"}),
+        ".yaml": f"relax_weight_versioned_cache: {str(enabled).lower()}\nextra_backend_tag: run-layout\n",
+        ".toml": f'relax_weight_versioned_cache = {str(enabled).lower()}\nextra_backend_tag = "run-layout"\n',
+        ".yaml-date": f"relax_weight_versioned_cache: {str(enabled).lower()}\nextra_backend_tag: 2026-12-04\n",
+    }
+    config.write_text(contents[suffix])
+    key = tmp_path / "admin.key"
+    key.write_text("shared-test-admin")
+    key.chmod(0o600)
+    monkeypatch.setenv("RELAX_HICACHE_ADMIN_KEY_FILE", str(key))
+    server_args = {
+        "hicache_storage_backend": "mooncake",
+        "hicache_storage_backend_extra_config": "@" + str(config),
+        "node_rank": 0,
+        "host": "worker",
+        "port": 8000,
+    }
+    monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
+    args = SimpleNamespace(
+        fully_async=True, rollout_external=True, sglang_router_ip="router", sglang_router_port=30000
+    )
+    engine = module.SGLangEngine(args, 0, worker_type="prefill")
+    engine._init_external = Mock()
+    engine.get_pid_and_node_id = lambda: {}
+    engine.init("worker:8001", 8000, 8002, host="worker", skip_dcs_registration=True)
+    assert engine._weight_versioned_hicache is enabled
+    effective = engine._init_external.call_args.args[0]
+    assert effective.get("admin_api_key") == ("shared-test-admin" if enabled else None)
+    if enabled:
+        assert json.loads(effective["hicache_storage_backend_extra_config"]) == {
+            "relax_weight_versioned_cache": True,
+            "extra_backend_tag": "2026-12-04" if suffix == ".yaml-date" else "run-layout",
+        }
+    else:
+        assert effective["hicache_storage_backend_extra_config"] == f"@{config}"
+    response = Mock(status_code=200)
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
+    engine.flush_cache(timeout_s=2)
+    assert module.requests.get.call_args.kwargs.get("headers") == (
+        {"Authorization": "Bearer shared-test-admin"} if enabled else None
+    )

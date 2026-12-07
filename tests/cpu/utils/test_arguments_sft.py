@@ -26,21 +26,27 @@ def test_sft_reasoning_mask_is_opt_in(arguments_module):
 
 
 def test_sft_legacy_prepack_allows_single_in_flight_step(arguments_module):
-    args = SimpleNamespace(sft_max_in_flight_steps=1, sft_async_prepack=True, max_staleness=0)
+    args = SimpleNamespace(
+        sft_max_in_flight_steps=1, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+    )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
     assert args.max_staleness == 0
 
 
 def test_sft_legacy_prepack_allows_zero_max_staleness_without_alias(arguments_module):
-    args = SimpleNamespace(sft_max_in_flight_steps=None, sft_async_prepack=True, max_staleness=0)
+    args = SimpleNamespace(
+        sft_max_in_flight_steps=None, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+    )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
     assert args.max_staleness == 0
 
 
 def test_sft_async_prepack_maps_two_in_flight_steps_to_one_stale_step(arguments_module):
-    args = SimpleNamespace(sft_max_in_flight_steps=2, sft_async_prepack=True, max_staleness=0)
+    args = SimpleNamespace(
+        sft_max_in_flight_steps=2, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+    )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
 
@@ -48,7 +54,9 @@ def test_sft_async_prepack_maps_two_in_flight_steps_to_one_stale_step(arguments_
 
 
 def test_sft_without_async_prepack_allows_one_in_flight_step(arguments_module):
-    args = SimpleNamespace(sft_max_in_flight_steps=1, sft_async_prepack=False, max_staleness=0)
+    args = SimpleNamespace(
+        sft_max_in_flight_steps=1, sft_async_prepack=False, max_staleness=0, data_pad_size_multiplier=128
+    )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
 
@@ -56,7 +64,7 @@ def test_sft_without_async_prepack_allows_one_in_flight_step(arguments_module):
 
 
 def test_sft_rejects_zero_in_flight_steps(arguments_module):
-    args = SimpleNamespace(sft_max_in_flight_steps=0, max_staleness=0)
+    args = SimpleNamespace(sft_max_in_flight_steps=0, max_staleness=0, data_pad_size_multiplier=128)
     with pytest.raises(ValueError, match="must be >= 1"):
         arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
 
@@ -206,6 +214,11 @@ def test_sft_epoch_interval_overrides_native_megatron_parser_type(arguments_modu
     arguments_module.get_slime_extra_args_provider()(parser)
     args = parser.parse_args(["--loss-type", "sft", "--save-interval", "epoch", "--eval-interval", "epoch"])
     assert args.save_interval == args.eval_interval == "epoch"
+    # `_parse_args_impl` merges the pre-parsed mode fields into the namespace
+    # before validation; mirror that merge so this test sees the production shape.
+    for key, value in vars(arguments_module._pre_parse_mode()).items():
+        if key not in ("loss_type", "generation_task"):
+            setattr(args, key, value)
     arguments_module._validate_sft_epoch_eval_args(args)
 
 

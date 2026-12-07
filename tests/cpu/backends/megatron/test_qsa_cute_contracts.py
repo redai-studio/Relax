@@ -24,6 +24,7 @@ def operator_imports(monkeypatch):
     monkeypatch.setitem(sys.modules, "relax.backends.megatron", backend)
     existing = set(sys.modules)
     exports = {
+        "cute_qsa_attn": ("cute_tile_queries",),
         "cp": ("rotary_rows", "selector_query_plan", "restore_selected_shards"),
         "layout": ("block_metadata", "validate_bounds"),
         "selector": ("select_ids",),
@@ -109,7 +110,12 @@ def test_cp_selector_tiles_restore_ids_with_empty_owners(operator_imports, bound
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_imports, local):
+@pytest.mark.parametrize("geometry", [(1, 1), (2, 1), (3, 1), (4, 1), (6, 2), (12, 1)])
+def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_imports, local, geometry):
+    from relax.models.qwen3_8.ops.qsa_mixed_ops.geometry import validate_geometry
+
+    validate_geometry("cute", *geometry, 256, 256)
+    tile_queries = operator_imports.cute_tile_queries(*geometry)
     bounds = (0, 0, 1, 8, 12, 23)
     positions = torch.tensor([0, 1, 4, 7, 8, 11, 12, 18, 22]) if local else torch.arange(23)
     cu = torch.tensor(bounds)
@@ -121,7 +127,7 @@ def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_im
     )[None].int()
     meta = operator_imports.block_metadata(ids, bounds, positions)
     superset = operator_imports.build_qsa_supersets(
-        meta.indices, meta.counts, meta.bases, meta.ends, meta.bases.numel(), 3
+        meta.indices, meta.counts, meta.bases, meta.ends, meta.bases.numel(), tile_queries
     )
     csr = operator_imports.build_qsa_kv_tile_csr(meta.indices, meta.counts, meta.bases.numel(), 4)
     for row, (absolute, relative, doc) in enumerate(zip(positions.tolist(), doc_pos.tolist(), docs.tolist())):
@@ -131,9 +137,9 @@ def test_qsa_cute_metadata_preserves_tails_documents_and_inverse_csr(operator_im
                 expected.update(range(bounds[doc] + block * 4, bounds[doc] + block * 4 + 4))
         expected.update(range(bounds[doc] + (relative + 1) // 4 * 4, absolute + 1))
         actual = set()
-        tile = row // 3
+        tile = row // tile_queries
         for entry in range(int(superset.tile_offsets[tile]), int(superset.tile_offsets[tile + 1])):
-            if superset.membership[entry, row % 3]:
+            if superset.membership[entry, row % tile_queries]:
                 actual.update(
                     range(int(superset.entry_base[entry]), min(int(superset.entry_end[entry]), absolute + 1))
                 )
@@ -173,7 +179,13 @@ def test_qsa_rotary_coordinates_distinguish_text_reset_and_absolute_multimodal(o
 
 
 @pytest.mark.parametrize("absolute", [False, True])
-def test_qsa_cp_selector_projects_pools_and_rotates_in_global_document_order(operator_imports, monkeypatch, absolute):
+@pytest.mark.parametrize(
+    "selector_backend,variant,expected_impl",
+    [("radix", "boundary", "auto"), ("dosa", "interval", "dosa"), ("dosa", "boundary", "dosa-set")],
+)
+def test_qsa_cp_selector_projects_pools_and_rotates_in_global_document_order(
+    operator_imports, monkeypatch, absolute, selector_backend, variant, expected_impl
+):
     import importlib
     from types import SimpleNamespace
 
@@ -185,7 +197,16 @@ def test_qsa_cp_selector_projects_pools_and_rotates_in_global_document_order(ope
     # A coordinate-sensitive rotary boundary exposes local/global table mistakes.
     rope = lambda tensor, freqs, **kwargs: tensor + freqs
     monkeypatch.setattr(rope_utils, "_apply_rotary_pos_emb_bshd", rope)
-    monkeypatch.setenv("RELAX_QWEN38_QSA_SELECTOR_BACKEND", "radix")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_SELECTOR_BACKEND", selector_backend)
+    monkeypatch.setenv("QWEN38_DOSA_VARIANT", variant)
+    select_ids = cp.select_ids
+    implementations = []
+
+    def observe_selection(q, keys, positions, budget, impl):
+        implementations.append(impl)
+        return select_ids(q, keys, positions, budget, impl=impl)
+
+    monkeypatch.setattr(cp, "select_ids", observe_selection)
     torch.manual_seed(17)
     hidden = torch.randn(32, 1, 12)
     freqs = torch.arange(32).float().view(32, 1, 1, 1) * 0.01
@@ -229,6 +250,7 @@ def test_qsa_cp_selector_projects_pools_and_rotates_in_global_document_order(ope
         selected = cp.forward(owner, hidden[rows], freqs[rows] if absolute else freqs, packed)
         torch.testing.assert_close(selected.selected_ids, expected[rows])
         torch.testing.assert_close(selected._relax_qsa_query_positions, rows)
+    assert implementations == [expected_impl] * 4
 
 
 def test_qsa_cp_rejects_dynamic_groups_before_collectives(operator_imports):
@@ -240,13 +262,13 @@ def test_qsa_cp_rejects_dynamic_groups_before_collectives(operator_imports):
         cp.producer_bounds(SimpleNamespace(local_cp_size=1), 16, 2)
 
 
-@pytest.mark.parametrize("unsupported_group", [3, 129])
+@pytest.mark.parametrize("unsupported_group", [0, 129])
 def test_qsa_cute_rejects_unsupported_group_before_kernel_import(operator_imports, unsupported_group):
     from relax.models.qwen3_8.ops.qsa_mixed_ops.geometry import validate_geometry
 
     validate_geometry("cute", 12, 1, 256, 256)
     validate_geometry("cute", 6, 1, 256, 256)
-    with pytest.raises(NotImplementedError, match="membership"):
+    with pytest.raises(NotImplementedError, match="positive" if unsupported_group == 0 else "membership"):
         validate_geometry("cute", unsupported_group, 1, 256, 256)
 
 
@@ -310,3 +332,17 @@ def test_mtp_physical_offsets_preserve_qsa_cp_producer_contract(operator_imports
     assert result.cp_partition_mode == "zigzag"
     if bound_layout:
         assert valid_physical_layout(result) == valid_physical_layout(original)
+
+
+@pytest.mark.parametrize("value,expected", [(None, False), (" TrUe ", True), ("off", False)])
+def test_qsa_profile_range_uses_registered_boolean(monkeypatch, value, expected):
+    from relax.models.qwen3_8.ops.qsa_cute.profiling import profile_range
+
+    if value is None:
+        monkeypatch.delenv("RELAX_QWEN38_RECORD_FUNCTION_TAGS", raising=False)
+    else:
+        monkeypatch.setenv("RELAX_QWEN38_RECORD_FUNCTION_TAGS", value)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        with profile_range("boolean-regression"):
+            torch.zeros(1)
+    assert ("QSA/boolean-regression" in {event.key for event in profile.key_averages()}) == expected

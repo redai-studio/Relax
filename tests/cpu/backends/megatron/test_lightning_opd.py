@@ -92,6 +92,10 @@ def test_lightning_opd_loss_averages_clipped_masked_responses(monkeypatch):
         eps_clip=0.2,
         eps_clip_high=0.2,
         opd_token_selection="student_sampled",
+        opd_loss_coef=0.0,
+        mtp_only_training=False,
+        true_on_policy_mode=False,
+        custom_pg_loss_reducer_function_path=None,
     )
     batch = {
         "response_lengths": [1, 3],

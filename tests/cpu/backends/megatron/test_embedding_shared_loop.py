@@ -19,6 +19,8 @@ def _args(**overrides):
     values = dict(
         loss_type="sft",
         task_type="embedding",
+        advantage_estimator=None,
+        hybrid=False,
         train_backend="megatron",
         custom_loss_function_path=None,
         global_batch_size=4,
@@ -35,7 +37,8 @@ def _args(**overrides):
         use_opd=False,
     )
     values.update(overrides)
-    return Namespace(**values)
+    values.setdefault("use_rollout_indexer_replay", False)
+    return Namespace(**values, mtp_only_training=False)
 
 
 @pytest.mark.parametrize("peer", [None, (1, 4, 16, 128), (2, 4, 136, 128)])
