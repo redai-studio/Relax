@@ -73,7 +73,11 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
     modules_to_not_convert = quantization_config.get("modules_to_not_convert", None)
     if modules_to_not_convert:
         return _quantize_params_fp8_by_ignore_list(
-            converted_named_params, set(modules_to_not_convert), weight_block_size, scale_fmt
+            converted_named_params,
+            set(modules_to_not_convert),
+            weight_block_size,
+            scale_fmt,
+            fp8_scale_names=fp8_scale_names,
         )
 
     if fp8_scale_names and any(name in fp8_scale_names for name, _ in converted_named_params):
@@ -188,7 +192,10 @@ def _checkpoint_module_name(hf_name):
     return module
 
 
-def _quantize_params_fp8_by_ignore_list(converted_named_params, modules_to_not_convert, weight_block_size, scale_fmt):
+def _quantize_params_fp8_by_ignore_list(
+    converted_named_params, modules_to_not_convert, weight_block_size, scale_fmt, *, fp8_scale_names=None
+):
+    fp8_scale_names = fp8_scale_names or {}
     quantize_named_params = []
     for name, param in converted_named_params:
         module_name = _checkpoint_module_name(name)
@@ -205,7 +212,11 @@ def _quantize_params_fp8_by_ignore_list(converted_named_params, modules_to_not_c
             and not ignored
         )
         if is_quantizable:
-            quantize_named_params.extend(_quantize_param(name, param, weight_block_size, scale_fmt))
+            quantize_named_params.extend(
+                _quantize_param(
+                    name, param, weight_block_size, scale_fmt, checkpoint_scale_name=fp8_scale_names.get(name)
+                )
+            )
         else:
             quantize_named_params.append((name, param))
     return quantize_named_params
