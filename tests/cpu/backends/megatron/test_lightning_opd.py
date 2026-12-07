@@ -41,6 +41,9 @@ def test_advantage_uses_this_updates_student_forward():
         "offload_train",
         "sft_wholepack",
         "log_multi_turn",
+        "sft_chunked_logits",
+        "apply_chat_template",
+        "sft_mask_reasoning",
     ],
 )
 def test_offline_objective_rejects_incompatible_options(option):
@@ -54,6 +57,13 @@ def test_lightning_opd_requires_gloo_process_groups():
     # Step metrics are gathered over the data-parallel Gloo group.
     with pytest.raises(ValueError, match="Gloo"):
         validate_lightning_opd_args(_lightning_opd_args(use_gloo_process_groups=False))
+
+
+def test_lightning_opd_rejects_continued_pretraining_mode():
+    validate_lightning_opd_args(_lightning_opd_args(sft_training_mode="sft"))
+    # CPT would build loss masks from raw text, while Lightning-OPD reads them from each row.
+    with pytest.raises(ValueError, match="sft-training-mode"):
+        validate_lightning_opd_args(_lightning_opd_args(sft_training_mode="cpt"))
 
 
 def _lightning_opd_args(**overrides):

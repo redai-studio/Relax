@@ -146,6 +146,8 @@ def validate_lightning_opd_args(args: Namespace) -> None:
         )
     if not getattr(args, "use_gloo_process_groups", True):
         raise ValueError("lightning_opd gathers data-parallel metrics over Gloo and requires Gloo process groups")
+    if getattr(args, "sft_training_mode", "sft") != "sft":
+        raise ValueError("lightning_opd trains on cached responses and does not support --sft-training-mode cpt")
     conflicts = (
         "debug_rollout_only",
         "debug_train_only",
@@ -181,6 +183,17 @@ def validate_lightning_opd_args(args: Namespace) -> None:
         # The SFT wholepack sampler and multi-turn rollout metrics do not apply to fixed trajectories.
         "sft_wholepack",
         "log_multi_turn",
+        # Rows carry the rendered prompt, sampled IDs and mask, so SFT rendering, masking and chunked-logit
+        # options would otherwise be ignored without notice.
+        "sft_chunked_logits",
+        "apply_chat_template",
+        "apply_chat_template_kwargs",
+        "system_prompt",
+        "label_key",
+        "conversation_key_map",
+        "sft_mask_reasoning",
+        "sft_loss_last_turn_only",
+        "sft_ignore_empty_think",
         "multimodal_keys",
         "mtp_only_training",
         "enable_mtp_training",
