@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
-from relax.models.qwen3_8.weight_sync import frozen_ple_skip_pattern
+from relax.backends.megatron.weight_update.ple_filter import frozen_ple_skip_pattern
 from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as _arguments_module_fixture
 
 

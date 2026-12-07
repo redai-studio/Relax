@@ -21,11 +21,12 @@ Megatron Qwen3.8 and Qwen4 share `--qwen-ple-skip-frozen-sync`, disabled by defa
 export QWEN38_PLE_CPU_OFFLOAD=1
 
 # Merge into the existing freeze list, preserving its rules; Qwen3.8 indexer shown here.
+--train-env-vars '{"QWEN38_PLE_CPU_OFFLOAD":"1"}' \
 --freeze-params-name-list 'self_attention\.indexer\.' '(^|\.)per_layer_embedding\.' \
 --qwen-ple-skip-frozen-sync
 ```
 
-Do not append a second `--freeze-params-name-list`: repeated declarations replace earlier rules with the last list.
+Merge these settings into the existing Qwen3.8 RL configuration, preserving other `--train-env-vars` JSON fields and freeze rules. Do not repeat either argument: the last declaration replaces the earlier configuration.
 
 `--qwen-ple-skip-frozen-sync` does not freeze or offload weights. It inspects the actual model and creates a PLE omission rule only when it finds the target tables and those tables are on CPU with `requires_grad=False` across training ranks. This includes tables stored as persistent buffers. If eligibility fails, the automatic rule is not enabled; passing the option alone does not establish the required freeze and device state.
 
@@ -37,39 +38,7 @@ The dedicated option selects `ple_embedding.ngram_embedding.weight` tables, rath
 --weight-sync-skip-params '(^|\.)per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$'
 ```
 
-Normally the dedicated option is sufficient; there is no need to add this generic pattern as well.
-
-### Eight-layer, 16-H20 GRPO example
-
-Use a Relax training image with Qwen3.8 support and a dedicated two-node Ray cluster with eight H20 GPUs per node. The paths below are examples. Every node must be able to access the model, dataset, and checkpoint roots.
-
-```bash
-export MODEL_DIR=/shared/models/Qwen3.8-Flash-Next-8L
-export DATA_DIR=/shared/data
-export SAVE_DIR=/shared/checkpoints/qwen38
-export RAY_ADDRESS='<ray-head-ip>:6379'
-export RAY_DASHBOARD_ADDRESS='http://<ray-head-ip>:8265'
-
-export EXP_NAME=qwen38-8l-grpo-ple-skip
-export QWEN_PLE_SKIP_FROZEN_SYNC=1
-unset RAY_NO_WAIT
-bash scripts/entrypoint/ray-job.sh scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
-```
-
-`MODEL_DIR` points directly to the actual eight-layer HF checkpoint, including complete PLE tables. `DATA_DIR` must contain `dapo-math-17k/dapo-math-17k.jsonl`. The script configures PLE freezing, CPU offload, and worker environment propagation, and adds `--qwen-ple-skip-frozen-sync` when the toggle is `1`.
-
-The script uses GRPO and full-async with eight Actor GPUs, four Rollout GPUs, two Reference GPUs, and two ActorFwd GPUs: 16 in total. Actor uses TP8, Rollout TP4, and Reference / ActorFwd TP2. Defaults are three rollout partitions with two optimizer updates each, without evaluation or dynamic reward filtering. This is not a resource template for the complete 48-layer model.
-
-The script defaults `QWEN_PLE_SKIP_FROZEN_SYNC` to `1`, whereas the dedicated CLI option is disabled by default. To disable omission while retaining freezing and CPU offload:
-
-```bash
-export EXP_NAME=qwen38-8l-grpo-full-sync
-export QWEN_PLE_SKIP_FROZEN_SYNC=0
-unset RAY_NO_WAIT
-bash scripts/entrypoint/ray-job.sh scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
-```
-
-Use separate `EXP_NAME` values for independent comparisons to avoid loading another run's checkpoint. The script saves and resumes from `$SAVE_DIR/$EXP_NAME`. Unset `RAY_NO_WAIT` or set it to an empty value to block until the Ray Job finishes. Any nonempty value, including `0`, submits asynchronously.
+Normally the dedicated option is sufficient; there is no need to add this generic pattern as well. To disable omission, remove only `--qwen-ple-skip-frozen-sync` and retain the freezing and CPU offload settings.
 
 ## Qwen4 frozen PLE template
 

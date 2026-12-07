@@ -20,10 +20,10 @@ import torch.distributed as dist
 import torch.multiprocessing as multiprocessing
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
+from relax.backends.megatron.weight_update.ple_filter import frozen_ple_skip_pattern
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
 from relax.models.deepseek_v4.weight_sync import split_fused_weight_pairs
-from relax.models.qwen3_8.weight_sync import frozen_ple_skip_pattern
 
 
 PLE_NAME = "module.module.decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"

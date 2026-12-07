@@ -21,11 +21,12 @@ Megatron 的 Qwen3.8 和 Qwen4 共用 `--qwen-ple-skip-frozen-sync`，默认关�
 export QWEN38_PLE_CPU_OFFLOAD=1
 
 # 合并到已有冻结列表，保留原有规则；这里以 Qwen3.8 的 indexer 为例。
+--train-env-vars '{"QWEN38_PLE_CPU_OFFLOAD":"1"}' \
 --freeze-params-name-list 'self_attention\.indexer\.' '(^|\.)per_layer_embedding\.' \
 --qwen-ple-skip-frozen-sync
 ```
 
-不要重复追加 `--freeze-params-name-list`：重复声明会用最后一组值覆盖已有规则。
+合并到现有 Qwen3.8 RL 启动配置，保留 `--train-env-vars` 的其它 JSON 字段和冻结规则。不要重复追加这两个参数，重复声明会用最后一组值覆盖已有配置。
 
 `--qwen-ple-skip-frozen-sync` 不负责冻结或 offload。它根据实际模型检查 PLE 表：找到目标表，且各训练 rank 上的目标表均位于 CPU、`requires_grad=False` 时，才生成 PLE 省传规则。检查也包括以持久化 buffer 保存的表。不满足条件时不启用该自动规则；不要以“传入了选项”代替检查实际冻结和设备状态。
 
@@ -37,39 +38,7 @@ export QWEN38_PLE_CPU_OFFLOAD=1
 --weight-sync-skip-params '(^|\.)per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$'
 ```
 
-通常选择专用选项即可，无需再添加这条通用规则。
-
-### 使用 8 层、16 张 H20 的 GRPO 示例
-
-准备支持 Qwen3.8 的 Relax 训练镜像和一个独占的两节点 Ray 集群，每节点 8 张 H20。以下路径都是示例，模型、数据和 checkpoint 根目录需要在所有节点可见。
-
-```bash
-export MODEL_DIR=/shared/models/Qwen3.8-Flash-Next-8L
-export DATA_DIR=/shared/data
-export SAVE_DIR=/shared/checkpoints/qwen38
-export RAY_ADDRESS='<ray-head-ip>:6379'
-export RAY_DASHBOARD_ADDRESS='http://<ray-head-ip>:8265'
-
-export EXP_NAME=qwen38-8l-grpo-ple-skip
-export QWEN_PLE_SKIP_FROZEN_SYNC=1
-unset RAY_NO_WAIT
-bash scripts/entrypoint/ray-job.sh scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
-```
-
-`MODEL_DIR` 直接指向实际 8 层 HF checkpoint，包含完整 PLE 表；`DATA_DIR` 下需要有 `dapo-math-17k/dapo-math-17k.jsonl`。脚本会配置 PLE 冻结、CPU offload 和 worker 环境传播，并在开关为 `1` 时添加 `--qwen-ple-skip-frozen-sync`。
-
-此脚本采用 GRPO 和 full-async：Actor 8 卡、Rollout 4 卡、Reference 2 卡、ActorFwd 2 卡，合计 16 卡；Actor TP8、Rollout TP4、Reference / ActorFwd TP2。默认三个 rollout 分区、每分区两次 optimizer update，不执行评测或动态奖励筛选。它不是完整 48 层模型的资源配置模板。
-
-脚本中的 `QWEN_PLE_SKIP_FROZEN_SYNC` 默认值为 `1`，与命令行专用选项默认关闭的行为不同。关闭省传、保留冻结和 CPU offload 的对照配置为：
-
-```bash
-export EXP_NAME=qwen38-8l-grpo-full-sync
-export QWEN_PLE_SKIP_FROZEN_SYNC=0
-unset RAY_NO_WAIT
-bash scripts/entrypoint/ray-job.sh scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
-```
-
-独立对照使用不同的 `EXP_NAME`，避免加载另一组的 checkpoint。脚本将保存和恢复路径设为 `$SAVE_DIR/$EXP_NAME`。取消设置 `RAY_NO_WAIT` 或将其设为空时，提交会阻塞等待 Ray Job 完成；任何非空值（包括 `0`）都会异步提交。
+通常选择专用选项即可，无需再添加这条通用规则。关闭省传时只移除 `--qwen-ple-skip-frozen-sync`，保留冻结和 CPU offload 配置。
 
 ## Qwen4 冻结 PLE 模板
 
