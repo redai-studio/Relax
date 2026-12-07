@@ -131,6 +131,7 @@ RAY_RESOURCE_ARGS=(
    --num-data-storage-units 1
    --num-iters-per-train-update 16
    --fully-async
+   --use-shard-p2p-weight-sync
    --use-health-check
 )
 

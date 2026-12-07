@@ -159,6 +159,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://${HOST_IP}:8265" \
    --num-data-storage-units 1 \
    --num-iters-per-train-update 8 \
    --fully-async \
+   --use-shard-p2p-weight-sync \
     --use-health-check \
     "${MODEL_ARGS[@]}" \
     "${CKPT_ARGS[@]}" \
