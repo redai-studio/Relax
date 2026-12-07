@@ -216,7 +216,7 @@ class TestCheckpointModuleName:
 
 class TestQuantizeByIgnoreList:
     @staticmethod
-    def _stub_quantize_param(name, param, weight_block_size, scale_fmt=None):
+    def _stub_quantize_param(name, param, weight_block_size, scale_fmt=None, **_):
         """Deterministic marker so we can assert *which* params were
         quantized."""
         return [(name, "Q"), (name.replace(".weight", ".weight_scale"), "S")]
@@ -292,33 +292,33 @@ class TestQuantizeByIgnoreList:
 class TestDispatch:
     _BASE_CONFIG = {"quant_method": "fp8", "fmt": "e4m3", "activation_scheme": "dynamic"}
 
-    def test_routes_to_ignore_list_when_present(self, monkeypatch):
-        recorded = {}
-
-        def _recorder(converted, ignore_set, weight_block_size, scale_fmt):
-            recorded["args"] = (converted, ignore_set, weight_block_size, scale_fmt)
-            return "SENTINEL"
-
-        monkeypatch.setattr(qf, "_quantize_params_fp8_by_ignore_list", _recorder)
-
-        converted = [("m.experts.0.gate_proj.weight", torch.zeros(2, 2))]
-        config = {**self._BASE_CONFIG, "modules_to_not_convert": ["a.b", "c.d"], "weight_block_size": [128, 128]}
-
-        result = qf.quantize_params_fp8(
-            args=None, megatron_name="whatever", converted_named_params=converted, quantization_config=config
+    def test_nonempty_ignore_list_preserves_checkpoint_scale_name(self, monkeypatch):
+        name = "model.layers.0.self_attn.wo_a.weight"
+        scale = "model.layers.0.self_attn.wo_a.scale"
+        weight = torch.ones(2, 2, dtype=torch.bfloat16)
+        monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", lambda **_: False)
+        monkeypatch.setattr(
+            qf,
+            "blockwise_cast_to_fp8_triton",
+            lambda value, _: (value.to(torch.float8_e4m3fn), torch.ones(1, 1)),
         )
-
-        assert result == "SENTINEL"
-        got_converted, got_ignore, got_block, got_scale_fmt = recorded["args"]
-        assert got_converted is converted
-        assert got_ignore == {"a.b", "c.d"}  # list -> set
-        assert got_block == [128, 128]
-        assert got_scale_fmt is None
+        result = dict(
+            qf.quantize_params_fp8(
+                None,
+                "unused",
+                [(name, weight), ("lm_head.weight", weight)],
+                {**self._BASE_CONFIG, "modules_to_not_convert": ["lm_head"], "weight_block_size": [2, 2]},
+                fp8_scale_names={name: scale},
+            )
+        )
+        assert set(result) == {name, scale, "lm_head.weight"}
+        assert result[name].dtype == torch.float8_e4m3fn
+        assert result["lm_head.weight"] is weight
 
     def test_blockwise_fp32_scale_policy_reaches_quantizer(self, monkeypatch):
         recorded = {}
 
-        def _recorder(converted, ignore_set, weight_block_size, scale_fmt):
+        def _recorder(converted, ignore_set, weight_block_size, scale_fmt, **_):
             recorded["scale_fmt"] = scale_fmt
             return "SENTINEL"
 
