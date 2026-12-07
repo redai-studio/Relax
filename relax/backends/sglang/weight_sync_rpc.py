@@ -108,6 +108,25 @@ class RolloutEngine:
             raise
         return response.json()
 
+    def supports_shard_p2p(self, tp_size: int) -> bool:
+        from .weight_loader import supports_tp_shard_ipc
+
+        response = requests.get(
+            self.base_url + "/server_info", timeout=30, **getattr(self, "_admin_request_kwargs", {})
+        )
+        response.raise_for_status()
+        info = response.json()
+        loaders = {COLOCATE_NIXL_LOADER, EXPERT_IPC_LOADER, TP_IPC_LOADER}
+        for state in info.get("internal_states") or [{}]:
+            config = {**info, **state}
+            if (
+                config.get("tp_size") != tp_size
+                or not loaders <= set(config.get("custom_weight_loader") or ())
+                or not supports_tp_shard_ipc(config.get)
+            ):
+                return False
+        return True
+
     def update_weights_from_tensor(
         self, serialized_named_tensors: list[str], load_format: str, flush_cache: bool = False
     ) -> dict:

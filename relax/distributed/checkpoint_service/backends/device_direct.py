@@ -652,6 +652,7 @@ class DeviceDirectBackend(CommBackend):
             return
 
         self.param_filter.reset()
+        self._async_shard_receivers_supported = None
         # SGLang schedulers see each PP's destroy/init in the same order. The
         # completion/error broadcast also keeps non-source training ranks aligned.
         for source in sources:
@@ -842,6 +843,7 @@ class DeviceDirectBackend(CommBackend):
         return (
             getattr(self.args, "fully_async", False)
             and self.args.use_shard_p2p_weight_sync
+            and getattr(self, "_async_shard_receivers_supported", None) is not False
             and not getattr(self, "_async_shard_force_native", False)
         )
 
@@ -853,32 +855,41 @@ class DeviceDirectBackend(CommBackend):
         model parameters (non-expert then expert), then resume generation.
         """
         shard = getattr(self, "_async_shard_sync", None)
+        already_paused = False
         if self._use_async_native_export and not (shard is not None and shard.native_phase):
             from relax.backends.megatron.weight_update.async_shard import (
                 AsyncShardSync,
+                async_receivers_supported,
+                prefetch_sender_agent,
                 supports_async_shards,
             )
 
-            if supports_async_shards(self, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only):
-                if shard is None:
-                    self._async_shard_sync = shard = AsyncShardSync(self)
-                shard.update(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only)
-                return
-            if (
-                self.weight_version == 0
-                and supports_async_shards(self, rollout_only=True, actor_fwd_only=actor_fwd_only)
-                and not Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK
-            ):
-                from relax.backends.megatron.weight_update.async_shard import prefetch_sender_agent
-
-                seed = getattr(self, "_async_shard_initial_seed", None)
-                self._async_shard_initial_seed = dict(
-                    specs={},
-                    ready=False,
-                    version=1,
-                    signature=self._rollout_topology_signature,
-                    agent_future=seed["agent_future"] if seed is not None else prefetch_sender_agent(),
-                )
+            eligible = supports_async_shards(self, rollout_only=True, actor_fwd_only=actor_fwd_only)
+            supported = getattr(self, "_async_shard_receivers_supported", None)
+            if eligible and shard is None and supported is None:
+                supported = self._async_shard_receivers_supported = async_receivers_supported(self, get_gloo_group())
+                if not supported:
+                    self._async_shard_initial_seed = None
+            if eligible and supported is not False:
+                if rollout_only:
+                    if shard is None:
+                        self._async_shard_sync = shard = AsyncShardSync(self)
+                    if shard.update(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only):
+                        return
+                    # The worker declined before mutation. Finish natively in the same pause.
+                    already_paused = True
+                    self._async_shard_receivers_supported = False
+                    self._async_shard_sync = shard = None
+                    self._async_shard_initial_seed = None
+                elif self.weight_version == 0 and not Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK:
+                    seed = getattr(self, "_async_shard_initial_seed", None)
+                    self._async_shard_initial_seed = dict(
+                        specs={},
+                        ready=False,
+                        version=1,
+                        signature=self._rollout_topology_signature,
+                        agent_future=seed["agent_future"] if seed is not None else prefetch_sender_agent(),
+                    )
         if self._skip_empty_actor_fwd_ref_sync:
             # The recipient topology is known on all ranks.
             if actor_fwd_only:
@@ -962,7 +973,7 @@ class DeviceDirectBackend(CommBackend):
                 for ref in rollout_cache_flushes(self.rollout_engines, topology, self.weight_version):
                     ray.get(ref)
 
-            if not external_lifecycle:
+            if not external_lifecycle and not already_paused:
                 if managed:
                     run_on_training_rank_zero(pause_and_flush, phase="initial LoRA base pause")
                 else:
@@ -986,7 +997,11 @@ class DeviceDirectBackend(CommBackend):
             probe = probe_receivers(self, get_gloo_group(), persistent_targets=False)
             # PP sender-only topology state is broadcast by the shared probe so
             # every training rank can reuse the same completed native seed.
-            initial_seed.update(signature=probe["signature"], native_flat_bucket=probe["native_flat_bucket"])
+            if probe["supported"]:
+                initial_seed.update(signature=probe["signature"], native_flat_bucket=probe["native_flat_bucket"])
+            else:
+                self._async_shard_receivers_supported = False
+                self._async_shard_initial_seed = None
 
         buffer_size = 0
         converted_named_tensors = []

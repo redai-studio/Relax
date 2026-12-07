@@ -81,10 +81,34 @@ def test_initial_capability_probe_needs_no_layout_and_missing_flat_capability_st
         rollout_engines={0: SimpleNamespace(update_weights_from_tensor=SimpleNamespace(remote=request))},
     )
     result = module.probe_receivers(backend, "group", persistent_targets=False)
-    assert result == dict(signature=backend._rollout_topology_signature, native_flat_bucket=advertised is True)
+    assert result == dict(
+        signature=backend._rollout_topology_signature, supported=True, native_flat_bucket=advertised is True
+    )
     assert all(json.loads(command)["persistent_targets"] is False for command in calls)
     with pytest.raises(RuntimeError, match="native NIXL capability"):
         module.probe_receivers(backend, "group")
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_async_receiver_decline_falls_back_only_before_activation(monkeypatch, active):
+    sync = object.__new__(module.AsyncShardSync)
+    sync.backend = SimpleNamespace(_rollout_control_request=Mock(), rollout_engines={}, weight_version=1)
+    sync.core = object() if active else None
+    sync.rank = 0
+    sync._checked = lambda action: action()
+    sync._probe = lambda: {"supported": False}
+    sync.pool = Mock()
+    sync.release_native_cache = Mock()
+    sync._finish_native_cache = Mock()
+    monkeypatch.setattr(module.ray, "get", lambda refs, **_: refs)
+
+    if active:
+        with pytest.raises(RuntimeError, match="lost NIXL receiver capability"):
+            sync.update(rollout_only=True, actor_fwd_only=False)
+    else:
+        assert sync.update(rollout_only=True, actor_fwd_only=False) is False
+        sync.pool.shutdown.assert_called_once_with(wait=False)
+    sync.backend._rollout_control_request.assert_called_once_with("/pause_generation")
 
 
 @pytest.mark.parametrize(
@@ -178,7 +202,7 @@ def test_stable_session_uses_rebuilt_proxy_without_reseeding(monkeypatch):
     sync.core = core
     sync.source = SimpleNamespace(quantized=None)
     sync._checked = lambda action: action()
-    sync._probe = lambda: dict(signature="topology", sessions=["resident", "resident"], layout={})
+    sync._probe = lambda: dict(signature="topology", supported=True, sessions=["resident", "resident"], layout={})
     sync._initialize = Mock(side_effect=AssertionError("Existing session was reseeded"))
     sync.backend = SimpleNamespace(
         weight_version=3,
@@ -251,7 +275,7 @@ def test_seed_selects_native_fallback_and_publishes_only_after_completion(monkey
     sync.rank, sync.group, sync.core, sync.cache_future = 0, "group", None, None
     sync.iterator = object()
     sync._checked = lambda action: action()
-    sync._probe = lambda: dict(signature="topology", sessions=[None], layout={})
+    sync._probe = lambda: dict(signature="topology", supported=True, sessions=[None], layout={})
     seed = dict(
         specs={},
         ready=False,

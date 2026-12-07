@@ -67,6 +67,24 @@ def supports_async_shards(backend, *, rollout_only: bool, actor_fwd_only: bool) 
     )
 
 
+def async_receivers_supported(backend, group) -> bool:
+    """Check the running server configuration without taking the weight-update
+    lock."""
+    supported = [False]
+
+    def query():
+        if dist.get_rank(group) == 0:
+            tp_size = backend.args.rollout_num_gpus_per_engine
+            replies = ray.get(
+                [engine.supports_shard_p2p.remote(tp_size) for engine in backend.rollout_engines.values()], timeout=60
+            )
+            supported[0] = bool(replies) and all(reply is True for reply in replies)
+
+    run_with_distributed_error_check(query, group)
+    dist.broadcast_object_list(supported, src=0, group=group)
+    return supported[0]
+
+
 def probe_receivers(backend, group, *, persistent_targets: bool = True) -> dict:
     """The actual guarded GPU workers advertise their current session."""
     result = [None]
@@ -103,37 +121,29 @@ def probe_receivers(backend, group, *, persistent_targets: bool = True) -> dict:
             refs.append(handle.update_weights_from_tensor.remote(commands, load_format=COLOCATE_NIXL_LOADER))
         values = ray.get(refs, timeout=600)
         replies = [json.loads(value["message"])["shard_p2p_nixl_capabilities"] for value in values]
-        result[0] = dict(
-            signature=backend._rollout_topology_signature,
-            native_flat_bucket=bool(replies)
-            and all(
-                value.get("success") is True
-                and len(pair) == backend.args.rollout_num_gpus_per_engine
-                and all(
-                    reply.get("supported") is True and reply.get("native_flat_bucket_v1") is True for reply in pair
-                )
-                for value, pair in zip(values, replies, strict=True)
-            ),
-        )
-        if not persistent_targets:
-            # Initial loading needs only capability. Do not cache dummy dtype or
-            # require resident sessions before the first native weight load.
-            return
         if not replies or any(
             value.get("success") is not True
             or len(pair) != backend.args.rollout_num_gpus_per_engine
-            or any(reply.get("supported") is not True or not reply.get("layout") for reply in pair)
+            or any(type(reply.get("supported")) is not bool for reply in pair)
             for value, pair in zip(values, replies, strict=True)
         ):
             raise RuntimeError("Async shard receivers did not prove native NIXL capability")
-        layouts = [reply["layout"] for pair in replies for reply in pair]
+        peers = [reply for pair in replies for reply in pair]
+        supported = all(reply["supported"] for reply in peers)
+        result[0] = dict(
+            signature=backend._rollout_topology_signature,
+            supported=supported,
+            native_flat_bucket=supported and all(reply.get("native_flat_bucket_v1") is True for reply in peers),
+        )
+        if not supported or not persistent_targets:
+            # Dummy weights need no resident layout before the first native load.
+            return
+        layouts = [reply.get("layout") for reply in peers]
+        if not all(layouts):
+            raise RuntimeError("Async shard receivers did not prove native NIXL capability")
         if any(layout != layouts[0] for layout in layouts[1:]):
             raise ValueError("Async receivers disagree on their native weight layout")
-        result[0] = dict(
-            layout=layouts[0],
-            sessions=[reply["session"] for pair in replies for reply in pair],
-            signature=backend._rollout_topology_signature,
-        )
+        result[0].update(layout=layouts[0], sessions=[reply["session"] for reply in peers])
 
     run_with_distributed_error_check(query, group)
     dist.broadcast_object_list(result, src=0, group=group)
@@ -363,7 +373,8 @@ class AsyncShardSync:
 
         return self._checked(merge)
 
-    def update(self, *, rollout_only: bool, actor_fwd_only: bool) -> None:
+    def update(self, *, rollout_only: bool, actor_fwd_only: bool) -> bool:
+        """Return False if a first probe declined before any shard writes."""
         backend = self.backend
         if self.core is None and not Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK:
             # The first optimizer step leaves unused training allocations.
@@ -380,6 +391,12 @@ class AsyncShardSync:
 
         self._checked(flush_cache)
         probe = self._probe()
+        if not probe["supported"]:
+            if self.core is not None:
+                raise RuntimeError("Active Async Shard P2P lost NIXL receiver capability")
+            self._finish_native_cache()
+            self.pool.shutdown(wait=False)
+            return False
         fresh = (
             self.core is None
             or self.signature != probe["signature"]
@@ -458,3 +475,4 @@ class AsyncShardSync:
             "/update_weight_version", {"new_version": str(version), "abort_all_requests": False}
         )
         backend._rollout_control_request("/continue_generation")
+        return True
