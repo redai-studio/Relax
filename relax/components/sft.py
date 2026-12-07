@@ -131,6 +131,19 @@ def _resolve_classification_sentinel_token_id(tokenizer) -> int:
     raise ValueError("--task-type seq_cls requires a tokenizer with a valid EOS or PAD token id.")
 
 
+def _resolve_text_vocab_size(model_path: str) -> int:
+    """Return the language model's vocabulary rows, which may exceed the
+    tokenizer's named tokens."""
+    config_values, _ = PretrainedConfig.get_config_dict(model_path)
+    # Omni checkpoints wrap a thinker and VL checkpoints wrap a text config, as in Megatron argument validation.
+    text_values = config_values.get("thinker_config", config_values)
+    text_values = text_values.get("text_config", text_values)
+    vocab_size = text_values.get("vocab_size", config_values.get("vocab_size"))
+    if not isinstance(vocab_size, int) or vocab_size <= 0:
+        raise ValueError(f"Cannot resolve the language model vocab_size from {model_path}")
+    return vocab_size
+
+
 def _resolve_sft_dataset_options(config: Any, logger: Any | None = None) -> dict[str, Any]:
     oversize_strategy = getattr(config, "sft_oversize_strategy", "keep")
     invalid_multimodal_strategy = getattr(config, "sft_invalid_multimodal_strategy", "error")
@@ -185,6 +198,7 @@ def _create_sft_train_dataset(
         return LightningOPDDataset(
             config.prompt_data,
             tokenizer=tokenizer,
+            vocab_size=_resolve_text_vocab_size(config.hf_checkpoint),
             prompt_key=config.input_key,
             metadata_key=config.metadata_key,
             capacity=capacity if config.use_dynamic_batch_size else config.seq_length,

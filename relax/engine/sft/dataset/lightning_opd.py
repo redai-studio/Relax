@@ -21,6 +21,7 @@ class LightningOPDDataset:
         path: str | list[str],
         *,
         tokenizer=None,
+        vocab_size: int | None = None,
         capacity: int | None = None,
         prompt_key: str = "prompt",
         metadata_key: str = "metadata",
@@ -30,6 +31,7 @@ class LightningOPDDataset:
 
         paths, row_slice = resolve_path_plan(path)
         self.tokenizer = tokenizer
+        self.vocab_size = vocab_size
         self.capacity = capacity
         self.metadata_key = metadata_key
         self.groups = []
@@ -69,6 +71,9 @@ class LightningOPDDataset:
         self._cached_group = None
 
     def get_batch_by_indices(self, indices: Sequence[int]) -> list[ProcessedSample]:
+        if self.vocab_size is None:
+            # Controller sizing only counts rows; loading needs the bound that protects the embedding lookup.
+            raise RuntimeError("LightningOPDDataset needs vocab_size to load trajectories")
         # Keep at most one Arrow row group resident across updates.
         grouped = defaultdict(list)
         for idx in indices:
@@ -100,8 +105,9 @@ class LightningOPDDataset:
         if (saved := metadata.get("prompt_ids")) is not None and saved != prompt_ids:
             raise ValueError("cached prompt_ids differ from the student tokenizer encoding")
         tokens = torch.tensor(prompt_ids + response, dtype=torch.long)
-        if tokens.min() < 0 or tokens.max() >= len(self.tokenizer):
-            raise ValueError("token ID outside the student vocabulary")
+        # Samplers draw from every model vocabulary row, including padding the tokenizer does not name.
+        if tokens.min() < 0 or tokens.max() >= self.vocab_size:
+            raise ValueError(f"token ID outside the student model vocabulary of {self.vocab_size}")
         if self.capacity is not None and tokens.numel() > self.capacity:
             raise ValueError(f"sequence length {tokens.numel()} exceeds training capacity {self.capacity}")
         mask = torch.as_tensor(metadata["loss_mask"])
