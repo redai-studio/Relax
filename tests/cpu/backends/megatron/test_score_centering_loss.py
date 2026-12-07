@@ -74,8 +74,15 @@ def _backend(monkeypatch, *, rank=0, cp_size=1, tp_size=1):
 
 def _args(**overrides):
     values = dict(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
         advantage_estimator="score_centering",
         loss_type="policy_loss",
+        opd_log_prob_top_k=0,
         task_type="causal_lm",
         score_centering_vocab_size=5,
         rollout_temperature=0.7,

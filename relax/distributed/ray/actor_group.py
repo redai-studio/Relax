@@ -115,7 +115,7 @@ class RayTrainGroup:
                 self.args,
                 role=self.role,
                 with_ref=bool(getattr(self.args, "kl_coef", 0) or getattr(self.args, "use_kl_loss", False)),
-                with_teacher=bool(getattr(self.args, "opd_teacher_load", None)),
+                with_teacher=bool(self.args.opd_teacher_load),
             )
             if reason is None:
                 self._selective_offload_for_weight_sync = True

@@ -67,6 +67,7 @@ def actor():
         custom_model_provider_path=None,
         custom_megatron_before_log_prob_hook_path=None,
         custom_megatron_before_train_step_hook_path=None,
+        opd_fkl_entropy_gate=False,
     )
     return SimpleNamespace(
         args=args, weights_backuper=SimpleNamespace(backup_tags=["actor"]), rollout_data_postprocess=None
@@ -175,6 +176,7 @@ def test_zero_kl_uses_sampling_shape_without_sampling_values(monkeypatch):
         qkv_format="thd",
         use_opd=False,
         normalize_advantages=False,
+        opd_fkl_entropy_gate=False,
     )
     for value in (-0.1, -100):
         data = {

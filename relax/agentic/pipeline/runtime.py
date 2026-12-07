@@ -596,7 +596,7 @@ class SGLangBackendAdapter:
             raise ValueError("session_least_load requires agentic_session_lifecycle for binding cleanup")
         init_http_client(args)
         self._native_replay = None
-        if replay_dir := getattr(args, "agentic_native_replay_dir", None):
+        if replay_dir := args.agentic_native_replay_dir:
             from relax.agentic.native_replay import NativeReplayRecorder
 
             self._native_replay = NativeReplayRecorder(replay_dir)
@@ -2088,9 +2088,7 @@ class RuntimeDomain:
             logger.warning("Some Shards did not acknowledge startup metrics scope retirement")
 
     async def collect_agentic_kv_metrics(self) -> dict[str, float]:
-        if not getattr(self.args, "agentic_program_admission", False) and not getattr(
-            self.args, "agentic_session_lifecycle", False
-        ):
+        if not self.args.agentic_program_admission and not getattr(self.args, "agentic_session_lifecycle", False):
             return {}
         shard_metrics = await asyncio.gather(
             *(shard.handle.agentic_kv_metrics.remote(reset=True) for shard in self._shards),

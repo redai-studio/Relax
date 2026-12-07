@@ -56,7 +56,7 @@ def test_compute_sft_eval_step_forwards_dynamic_cp_context(monkeypatch):
 
     _, metrics = compute_sft_eval_step(
         torch.empty(0),
-        args=Namespace(qkv_format="thd"),
+        args=Namespace(qkv_format="thd", opd_log_prob_top_k=0),
         unconcat_tokens=[torch.tensor([1, 2, 3])],
         total_lengths=[3],
         response_lengths=[2],
@@ -87,7 +87,7 @@ def test_zero_mask_padding_preserves_eval_numerator_and_denominator(monkeypatch)
     for masks in ([torch.ones(2)], [torch.ones(2), torch.zeros(2)], [torch.zeros(2)]):
         _, result = compute_sft_eval_step(
             torch.empty(0),
-            args=Namespace(qkv_format="thd"),
+            args=Namespace(qkv_format="thd", opd_log_prob_top_k=0),
             unconcat_tokens=[torch.tensor([1, 2, 3])] * len(masks),
             total_lengths=[3] * len(masks),
             response_lengths=[2] * len(masks),

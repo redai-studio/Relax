@@ -148,6 +148,7 @@ def test_debug_dump_uses_full_routes_and_rejects_explicit_references(monkeypatch
         colocate=True,
         use_rollout_routing_replay=True,
         load_debug_rollout_data="dump.pt",
+        use_opd=False,
         fully_async=False,
         megatron_to_hf_mode="raw",
     )
@@ -169,6 +170,7 @@ def test_reference_training_rejects_unwired_consumers_before_startup(monkeypatch
         fully_async=mode == "fully_async",
         use_rollout_routing_replay=True,
         use_rollout_indexer_replay=False,
+        use_opd=False,
         load_debug_rollout_data=None,
         qkv_format="thd",
     )
@@ -192,6 +194,7 @@ def test_reference_r3_rejects_unsupported_router_layout(monkeypatch, field, reas
         train_backend="megatron",
         fully_async=True,
         use_rollout_routing_replay=True,
+        use_opd=False,
         load_debug_rollout_data=None,
         hybrid=False,
         qkv_format="thd",
@@ -337,6 +340,7 @@ def native_write(published, monkeypatch):
         use_opd=False,
         debug_train_only=False,
         save_debug_rollout_data=None,
+        opd_fkl_entropy_gate=False,
         train_backend="megatron",
         advantage_estimator="grpo",
         custom_generate_function_path=None,

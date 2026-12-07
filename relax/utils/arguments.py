@@ -3685,9 +3685,9 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError(f"--agent-env entry must include a non-empty key, got {item!r}.")
         if key.startswith("RELAX_"):
             raise ValueError(f"--agent-env does not allow reserved key {key!r}.")
-    runtime_groups = getattr(args, "agentic_runtime_groups", None)
+    runtime_groups = args.agentic_runtime_groups
     if runtime_groups is not None:
-        prepare_groups = getattr(args, "agentic_prepare_groups", 16)
+        prepare_groups = args.agentic_prepare_groups
         if runtime_groups <= 0 or prepare_groups <= 0:
             raise ValueError("--agentic-runtime-groups and --agentic-prepare-groups must be > 0.")
         if not args.fully_async or args.use_dynamic_global_batch_size:
@@ -3773,7 +3773,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
             "reinforce_plus_plus_baseline freezes inclusive group-mean centering; "
             "--agentic-custom-advantage-path is not supported."
         )
-    if not getattr(args, "rewards_normalization", True):
+    if not args.rewards_normalization:
         raise ValueError(
             "reinforce_plus_plus_baseline requires group-mean centering; "
             "--disable-rewards-normalization is not supported."
@@ -3919,7 +3919,7 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         raise ValueError(
             "score_centering requires a text token policy-loss backend; the current FSDP backend trains diffusion."
         )
-    if getattr(args, "use_opd", False) or getattr(args, "opd_fkl_entropy_gate", False):
+    if args.use_opd or args.opd_fkl_entropy_gate:
         raise ValueError(
             "score_centering and OPD cannot be enabled together: centering the advantage-injected distillation "
             "signal can cancel its update. This release also excludes standalone OPD loss and EOPD."
@@ -4662,7 +4662,7 @@ def relax_validate_args(args):
             )
 
     if hasattr(args, "rollout_result_dir"):
-        if args.rollout_result_dir is None and getattr(args, "save", None):
+        if args.rollout_result_dir is None and args.save:
             args.rollout_result_dir = f"{args.save}/rollout_result"
         elif args.rollout_result_dir == "":
             args.rollout_result_dir = None

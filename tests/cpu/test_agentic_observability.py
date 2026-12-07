@@ -80,11 +80,15 @@ def _read_stage_ends(path: Path) -> list[dict]:
 
 def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
     args = {
+        "use_opd": False,
         "dump_agentic_obs": str(tmp_path),
         "agentic_obs_run_id": "run_test",
         "agentic_obs_train_generation_id": "generation",
         "dump_agentic_obs_media": False,
         "agentic_prelaunch": False,
+        "agentic_runtime_groups": None,
+        "agentic_native_replay_dir": None,
+        "agentic_program_admission": False,
         "num_rollout": 10,
         "reward_key": None,
         "use_rollout_routing_replay": False,
@@ -338,6 +342,7 @@ def test_export_id_column_is_gated_on_the_flag(tmp_path) -> None:
         "reward_key": None,
         "multimodal_keys": None,
         "use_opd": False,
+        "dump_agentic_obs_media": False,
         "debug_train_only": True,
         "n_samples_per_prompt": 1,
         "loss_type": "grpo",
@@ -481,6 +486,7 @@ def _rollout_data(export_ids: list[int], **overrides: Any) -> dict[str, Any]:
 
 def _train_args(tmp_path: Path, **overrides: Any) -> Namespace:
     args = {
+        "use_opd": False,
         "dump_agentic_obs": str(tmp_path),
         "agentic_obs_run_id": "run_test",
         "agentic_obs_train_generation_id": "generation",

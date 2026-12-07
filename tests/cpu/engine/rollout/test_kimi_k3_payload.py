@@ -75,6 +75,7 @@ def test_generate_keeps_training_ids_separate_and_resumes_rollout_ids(monkeypatc
     monkeypatch.setattr(rollout, "_encode_multimodal_inputs", encode)
     monkeypatch.setattr(rollout, "post", post)
     args = SimpleNamespace(
+        use_opd=False,
         ci_test=False,
         fully_async=False,
         sglang_router_ip="localhost",

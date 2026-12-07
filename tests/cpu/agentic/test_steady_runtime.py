@@ -447,6 +447,7 @@ async def test_steady_runtime_arguments_require_separate_resident_capacity(tmp_p
     from relax.utils.arguments import _validate_agentic_rollout_args
 
     args = SimpleNamespace(
+        use_opd=False,
         use_agentic_rollout=True,
         agent_command="agent",
         agent_cwd=str(tmp_path),
