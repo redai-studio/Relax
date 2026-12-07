@@ -36,15 +36,9 @@ def _load_functions(path, names, namespace, class_name=None):
 @pytest.fixture()
 def weight_sync_functions(monkeypatch):
     namespace = {"re": re, "partial": partial}
-    pairing_path = ROOT / "relax/backends/megatron/weight_update/hf_weight_iterator_bridge.py"
-    tree = ast.parse(pairing_path.read_text())
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id in ("_FUSED_PAIR_FRAGMENTS", "_PAIR_SENTINEL")
-            for target in node.targets
-        ):
-            exec(compile(ast.Module(body=[node], type_ignores=[]), str(pairing_path), "exec"), namespace)
-    _load_functions(pairing_path, {"_fused_pair_key"}, namespace)
+    from relax.distributed.weight_sync.fusion import _fused_pair_key
+
+    namespace["_fused_pair_key"] = _fused_pair_key
     _load_functions(WEIGHT_SYNC, {"split_fused_weight_pairs", "get_dcs_bucket_splitter"}, namespace)
     _load_functions(DEVICE_DIRECT, {"_update_weight_from_distributed"}, namespace, "DeviceDirectBackend")
     original_import = builtins.__import__

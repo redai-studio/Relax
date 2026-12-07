@@ -220,3 +220,122 @@ def test_one_bad_rank_votes_before_any_sparse_gather_and_peers_can_publish_again
     torch.multiprocessing.start_processes(
         _projection_failures, args=((tmp_path / "projection-vote").as_uri(),), nprocs=2, start_method="fork"
     )
+
+
+def _atomic_native_groups(rank, rendezvous):
+    from relax.backends.megatron.weight_update.projection import McoreParamExport, ShardSpec
+
+    timeout = timedelta(seconds=15)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timeout)
+    try:
+        meta = dist.group.WORLD
+        tp = dist.new_group([0, 1], timeout=timeout)
+        q = "model.layers.0.self_attn.q_a_proj.weight"
+        kv = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight"
+        source = BridgeShardSource(None)
+        source.index, source.keys = [], []
+        current, previous, calls = {}, {}, {}
+
+        def projection(key):
+            def project(tensor, _):
+                calls[key] = calls.get(key, 0) + 1
+                if key == "mixed":
+                    first, second = [tensor.new_full((2,), float("nan")) for _ in range(2)]
+                    first[rank], second[rank] = tensor[0], tensor[1]
+                    return {q: first, "ordinary": second}
+                return {kv if key == "peer" else key: tensor}
+
+            return project
+
+        for i in range(34):
+            key = "mixed" if i == 0 else "peer" if i == 33 else f"ordinary_{i}"
+            owned = key != "peer" or rank == 1
+            old = torch.tensor([1 + rank, 0] if key == "mixed" else [7, 9], dtype=torch.bfloat16)
+            new = old.clone()
+            if key == "mixed":
+                new[0], new[1] = 3 if rank == 0 else 2, 11 + rank
+            if owned:
+                current[key], previous[key] = new, old
+            slots = [(q, (2,)), ("ordinary", (2,))] if key == "mixed" else [(kv if key == "peer" else key, (2,))]
+            source.index.append(
+                McoreParamExport(
+                    key,
+                    new if owned else None,
+                    ShardSpec((2,), gather_group=tp if key == "mixed" else meta, contributes=owned),
+                    SimpleNamespace(megatron_to_hf=projection(key)),
+                    None,
+                    slots,
+                )
+            )
+            source.keys.append(key if owned else None)
+            source.schema.update({name: (shape, torch.bfloat16) for name, shape in slots})
+        source.dtypes = source.output_dtypes = [torch.bfloat16] * len(source.index)
+
+        def publish(**options):
+            return list(
+                source.chunks(
+                    current,
+                    previous,
+                    full_names=set(),
+                    metadata_group=meta,
+                    device="cpu",
+                    max_round_bytes=128,
+                    staging_budget_bytes=128,
+                    **options,
+                )
+            )
+
+        chunks = publish()
+        if rank == 0:
+            atomic = [chunk for chunk in chunks if chunk[0].atomic]
+            assert len(atomic) == 1 and {entry.name for entry in atomic[0]} == {q, kv}
+            expected = {q: [3, 2], kv: [7, 9]}
+            for entry in atomic[0]:
+                assert entry.positions is None and entry.shape == (2,)
+                assert torch.equal(
+                    entry.values.view(torch.int16), torch.tensor(expected[entry.name]).bfloat16().view(torch.int16)
+                )
+            sparse = [entry for chunk in chunks for entry in chunk if not entry.atomic]
+            assert {entry.name for entry in sparse} == {"ordinary"}
+            restored = torch.zeros(2, dtype=torch.bfloat16)
+            for entry in sparse:
+                restored[entry.positions.long()] = entry.values
+            assert restored.tolist() == [11, 12]
+        else:
+            assert all(chunk == [] for chunk in chunks)
+        # Mixed has current/confirmed sparse probes and one dense replay;
+        # the unchanged peer is projected once, all ordinary rows stay untouched.
+        assert calls == ({"mixed": 3} if rank == 0 else {"mixed": 3, "peer": 1})
+
+        with pytest.raises(RuntimeError, match="native group admission failed.*wire frame budget"):
+            publish(atomic_group_limit_bytes=7)
+        with pytest.raises(RuntimeError, match="native group admission failed.*GPU workspace budget"):
+            publish(gpu_budget_bytes=32)
+        if rank == 1:
+            current["mixed"][0] = float("nan")
+        with pytest.raises(ValueError, match="Nonfinite changed source"):
+            publish()
+        if rank == 1:
+            current["mixed"][0] = 2
+            current["peer"][0] = previous["peer"][0] = float("nan")
+        with pytest.raises(RuntimeError, match="native group projection failed.*Nonfinite native group source"):
+            publish()
+        if rank == 1:
+            current["peer"][0] = previous["peer"][0] = 7
+
+            def missing_word(tensor, _):
+                return {kv: torch.stack((tensor[0], tensor.new_tensor(float("nan"))))}
+
+            source.index[-1].probe.megatron_to_hf = missing_word
+        with pytest.raises(RuntimeError, match="native group completeness failed.*Incomplete native group member"):
+            publish()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dependency_groups_replay_only_current_members_across_batches_and_source_groups(tmp_path):
+    # Source grouping is under test; the tiny mapping fixture only supplies a
+    # known HF layout. Projection, dirty agreement, gather and replay are real.
+    torch.multiprocessing.start_processes(
+        _atomic_native_groups, args=((tmp_path / "native-groups").as_uri(),), nprocs=2, start_method="fork"
+    )

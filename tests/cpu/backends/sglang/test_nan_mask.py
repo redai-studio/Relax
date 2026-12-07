@@ -911,3 +911,146 @@ def test_bitmap_coalescing_respects_complete_receiver_workspace():
         torch.equal(value.view(torch.uint8), models[1].state_dict()[name].view(torch.uint8))
         for name, value in models[0].state_dict().items()
     )
+
+
+@pytest.fixture
+def native_mla_model():
+    from types import SimpleNamespace
+
+    from sglang.srt.models.deepseek_common.deepseek_weight_loader import DeepseekV2WeightLoaderMixin
+
+    class MinimalMLA(DeepseekV2WeightLoaderMixin, torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(n_routed_experts=0, q_lora_rank=2, num_hidden_layers=1)
+            self.num_fused_shared_experts = 0
+            self.quant_config = None
+            self.pp_group = SimpleNamespace(is_last_rank=True)
+            self.model = torch.nn.Module()
+            self.model.start_layer, self.model.end_layer = 0, 1
+            self.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+            attn = self.model.layers[0].self_attn = torch.nn.Module()
+            attn.fused_qkv_a_proj_with_mqa = torch.nn.Linear(2, 4, bias=False, dtype=torch.bfloat16)
+
+        def load_weights(self, weights):
+            self.do_load_weights(weights)
+
+    return MinimalMLA()
+
+
+def test_atomic_dense_preserves_native_mla_call_boundary(monkeypatch, native_mla_model):
+    model = native_mla_model
+    prefix = "model.layers.0.self_attn."
+    q, kv = prefix + "q_a_proj.weight", prefix + "kv_a_proj_with_mqa.weight"
+    old_q = torch.ones((2, 2), dtype=torch.bfloat16)
+    unchanged_kv = torch.full_like(old_q, 2)
+    model.load_weights([(q, old_q), (kv, unchanged_kv)])
+    new_q = torch.tensor([[-0.0, 3], [4, 5]], dtype=torch.bfloat16)
+    metadata, raw = codec.encode([row(q, new_q.shape, new_q), row(kv, unchanged_kv.shape, unchanged_kv)], max_bytes=64)
+    ((spec, positions, values),) = codec.frame_flushes(metadata, raw)
+    spec["atomic"] = True
+    monkeypatch.setattr(nan_mask, "CHUNK_BYTES", old_q.nbytes)
+    nan_mask.apply_flush(model, spec, positions, values)
+    installed = model.model.layers[0].self_attn.fused_qkv_a_proj_with_mqa.weight
+    expected = torch.tensor([[-32768, 16448], [16512, 16544], [16384, 16384], [16384, 16384]], dtype=torch.int16)
+    assert torch.equal(installed.view(torch.int16), expected)
+
+
+@pytest.mark.parametrize("workspace_slack", [-1, 0])
+def test_atomic_native_mla_seed_and_delta_require_whole_group_workspace(
+    monkeypatch, native_mla_model, workspace_slack
+):
+    model = native_mla_model
+    monkeypatch.setattr(nan_mask, "CHUNK_BYTES", 8)
+    monkeypatch.setattr(delta_loader, "CHUNK_BYTES", 8)
+    prefix = "model.layers.0.self_attn."
+    q, kv = prefix + "q_a_proj.weight", prefix + "kv_a_proj_with_mqa.weight"
+    before = torch.ones((2, 2), dtype=torch.bfloat16)
+    partner = torch.full_like(before, 2)
+    seed = codec.encode([row(q, before.shape, before), row(kv, partner.shape, partner)], max_bytes=64, atomic=True)
+    publish(model, [seed], "1")
+    installed = model.model.layers[0].self_attn.fused_qkv_a_proj_with_mqa.weight
+    assert torch.equal(
+        installed.view(torch.int16), torch.tensor([[16256] * 2] * 2 + [[16384] * 2] * 2, dtype=torch.int16)
+    )
+    changed = torch.tensor([[-0.0, 3], [4, 5]], dtype=torch.bfloat16)
+    metadata, raw = codec.encode(
+        [row(q, changed.shape, changed), row(kv, partner.shape, partner)], max_bytes=64, atomic=True
+    )
+    # Two 8-byte members require scratch for their full 16-byte fusion, not one half.
+    assert delta_loader.workspace_bytes(metadata) == 8 + 4 * 16
+    command(
+        model,
+        dict(
+            op="begin",
+            version="2",
+            base="1",
+            seed=False,
+            staging_budget_bytes=64,
+            receiver_gpu_budget_bytes=64 + 72 + workspace_slack,
+        ),
+    )
+    status = torch.full((2,), 91, dtype=torch.uint8)
+    consume = dict(op="consume", version="2", frame=0, metadata=metadata)
+    if workspace_slack < 0:
+        with pytest.raises(ValueError, match="workspace"):
+            command(model, consume, raw, status)
+        assert status.tolist() == [91, 91]
+        assert model._relax_delta_receiver.failed
+        assert torch.equal(installed[:2], before)
+        with pytest.raises(RuntimeError, match="failed publication"):
+            command(model, dict(op="finalize", version="2", frames=1), status=torch.ones(1, dtype=torch.uint8))
+        assert model._relax_delta_receiver.version == "1"
+    else:
+        command(model, consume, raw, status)
+        assert status.tolist() == [0, 0]
+        assert model._relax_delta_receiver.version == "1"
+        command(model, dict(op="finalize", version="2", frames=1), status=torch.ones(1, dtype=torch.uint8))
+        assert model._relax_delta_receiver.version == "2"
+        expected = torch.tensor([[-32768, 16448], [16512, 16544], [16384, 16384], [16384, 16384]], dtype=torch.int16)
+        assert torch.equal(installed.view(torch.int16), expected)
+
+
+def test_atomic_flush_survives_coalescing_without_widening_ordinary_dense_calls(monkeypatch):
+    values = torch.arange(4, dtype=torch.bfloat16)
+    atomic = codec.encode([row(name, values.shape, values) for name in ("a", "b")], max_bytes=64, atomic=True)
+    ordinary = codec.encode([row(name, values.shape, values) for name in ("c", "d")], max_bytes=64)
+    # The combined frame needs 32 bytes of input allowance plus 64 bytes of native
+    # scratch. Each input frame alone fits 80 bytes; the combination must not.
+    bounded = codec.WireBucket(64, workspace_budget_bytes=80)
+    assert bounded.offer(*ordinary) is None
+    emitted = bounded.offer(*atomic)
+    assert emitted[0] == ordinary[0]
+    assert bounded.finish()[0] == atomic[0]
+    with pytest.raises(ValueError, match="workspace"):
+        codec.WireBucket(64, workspace_budget_bytes=79).offer(*atomic)
+
+    bucket = codec.WireBucket(64, workspace_budget_bytes=96)
+    assert bucket.offer(*ordinary) is None and bucket.offer(*atomic) is None
+    frame = bucket.finish()
+    assert delta_loader.workspace_bytes(frame[0]) == 96
+    monkeypatch.setattr(nan_mask, "CHUNK_BYTES", values.nbytes)
+    model = NativeCopyModel({name: values for name in ("a", "b", "c", "d")})
+    install(model, [frame], budget=64)
+    assert model.calls == [["c"], ["d"], ["a", "b"]]
+    assert all(torch.equal(value.view(torch.int16), values.view(torch.int16)) for value in model.weights.values())
+
+
+def test_atomic_codec_rejects_sparse_mixed_dtype_and_invalid_markers():
+    dense = row("a", (2,), torch.ones(2, dtype=torch.bfloat16))
+    for bad in (
+        row("b", (2,), torch.ones(1, dtype=torch.bfloat16), [0]),
+        row("b", (2,), torch.ones(2, dtype=torch.float32)),
+        dense,
+    ):
+        with pytest.raises(ValueError, match="atomic loader group"):
+            codec.encode([dense, bad], max_bytes=64, atomic=True)
+    for marker in (False, 1, "true"):
+        metadata, _ = codec.encode([dense], max_bytes=64)
+        metadata["flushes"][0]["atomic"] = marker
+        with pytest.raises(ValueError, match="flush metadata"):
+            codec.validate_directory(metadata, max_bytes=64)
+    metadata, _ = codec.encode([row("a", (2,), torch.ones(1, dtype=torch.bfloat16), [0])], max_bytes=64)
+    metadata["flushes"][0]["atomic"] = True
+    with pytest.raises(ValueError, match="flush metadata"):
+        codec.validate_directory(metadata, max_bytes=64)

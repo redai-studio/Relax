@@ -113,14 +113,30 @@ def _weight_flushes(
 
 
 def encode(
-    weights: Iterable, *, max_bytes: int, compact_positions: bool = False, scratch_budget_bytes: int = 0
+    weights: Iterable,
+    *,
+    max_bytes: int,
+    compact_positions: bool = False,
+    scratch_budget_bytes: int = 0,
+    atomic: bool = False,
 ) -> tuple[dict, torch.Tensor]:
-    return encode_flushes(
+    if atomic:
+        weights = list(weights)
+        if (
+            not weights
+            or any(row[3] is not None or row[2] != weights[0][2] for row in weights)
+            or len({row[0] for row in weights}) != len(weights)
+        ):
+            raise ValueError("An atomic loader group requires unique, same-dtype dense weights")
+    directory, raw = encode_flushes(
         _weight_flushes(
             weights, max_bytes, compact_positions=compact_positions, scratch_budget_bytes=scratch_budget_bytes
         ),
         max_bytes=max_bytes,
     )
+    if atomic:
+        directory["flushes"][0]["atomic"] = True
+    return directory, raw
 
 
 def encode_flushes(
@@ -196,9 +212,12 @@ def arena_decode_bytes(entries: list[dict]) -> int:
     return largest if largest > NAN_CHUNK_BYTES else 0
 
 
-def receiver_workspace_bytes(entries: list[dict], *, chunk_bytes: int = NAN_CHUNK_BYTES) -> int:
+def receiver_workspace_bytes(
+    entries: list[dict], *, chunk_bytes: int = NAN_CHUNK_BYTES, flushes: list[dict] | None = None
+) -> int:
     """Use one bound at source coalescing and actual scheduler admission."""
     sizes = [math.prod(e["shape"]) * getattr(torch, e["dtype"]).itemsize for e in entries]
+    atomic_bytes = max((sum(sizes[f["start"] : f["stop"]]) for f in flushes or () if f.get("atomic")), default=0)
     bitmap_scratch = 0
     if any(e.get("pos_width", 4) == 0 for e in entries):
         from .bitmap_codec import decode_workspace_bytes
@@ -206,7 +225,8 @@ def receiver_workspace_bytes(entries: list[dict], *, chunk_bytes: int = NAN_CHUN
         bitmap_scratch = decode_workspace_bytes(entries)
     return (
         min(sum(sizes), chunk_bytes)
-        + 4 * max(sizes, default=0)
+        # Native fusion can materialize the entire dependency group at once.
+        + 4 * max(max(sizes, default=0), atomic_bytes)
         + 8 * max((e["count"] for e in entries if not e["full"]), default=0)
         + bitmap_scratch
     )
@@ -233,7 +253,8 @@ class WireBucket:
             raise ValueError("Single frame exceeds the wire bucket limit")
         if (
             self.workspace_budget_bytes is not None
-            and receiver_workspace_bytes(directory["tensors"]) > self.workspace_budget_bytes
+            and receiver_workspace_bytes(directory["tensors"], flushes=directory["flushes"])
+            > self.workspace_budget_bytes
         ):
             raise ValueError("Single frame exceeds the receiver workspace budget")
         if not self.coalesce:
@@ -248,8 +269,13 @@ class WireBucket:
         largest = max(self.decode_bytes, decode)
         workspace_exceeded = False
         if self.frames and self.workspace_budget_bytes is not None:
-            entries = [e for _, old, _ in self.frames for e in old["tensors"]] + directory["tensors"]
-            workspace_exceeded = receiver_workspace_bytes(entries) > self.workspace_budget_bytes
+            entries, flushes = [], []
+            for current in [old for _, old, _ in self.frames] + [directory]:
+                flushes.extend(
+                    dict(f, start=f["start"] + len(entries), stop=f["stop"] + len(entries)) for f in current["flushes"]
+                )
+                entries.extend(current["tensors"])
+            workspace_exceeded = receiver_workspace_bytes(entries, flushes=flushes) > self.workspace_budget_bytes
         emit = None
         if self.frames and (
             combined > self.limit
@@ -318,7 +344,9 @@ def validate_directory(meta: dict, *, max_bytes: int) -> None:
         raise ValueError("Invalid verl frame bounds")
     cursor = offset = 0
     for group in groups:
-        if set(group) != {"start", "stop", "offset", "value_offset", "end", "encoding", "checksum"}:
+        if set(group) - {"atomic"} != {"start", "stop", "offset", "value_offset", "end", "encoding", "checksum"} or (
+            "atomic" in group and (group["atomic"] is not True or group["encoding"] != "dense")
+        ):
             raise ValueError("Invalid verl flush metadata")
         stop = group["stop"]
         if (
@@ -392,4 +420,6 @@ def frame_flushes(metadata: dict, raw: torch.Tensor) -> Iterator[tuple[dict, tor
         pos = raw[group["offset"] : group["offset"] + params[-1]["pos_end"]]
         vals = raw[group["value_offset"] : group["end"]].view(_DTYPES[params[0]["dtype"]])
         spec = dict(encoding=group["encoding"], checksum=group["checksum"], params=params)
+        if group.get("atomic"):
+            spec["atomic"] = True
         yield spec, pos, vals

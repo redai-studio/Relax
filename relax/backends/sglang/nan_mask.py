@@ -65,7 +65,7 @@ def apply_flush(
 
     load_weights = model.load_weights
     if spec["encoding"] == "dense":
-        _apply_dense(load_weights, spec["params"], values)
+        _apply_dense(load_weights, spec["params"], values, atomic=spec.get("atomic", False))
         return
 
     encoding = spec["encoding"]
@@ -98,7 +98,7 @@ def apply_flush(
             load_weights(chunk)
 
 
-def _apply_dense(load_weights: Callable, params: list[dict], values: torch.Tensor) -> None:
+def _apply_dense(load_weights: Callable, params: list[dict], values: torch.Tensor, *, atomic: bool = False) -> None:
     """Apply a dense (full-coverage) flush: plain chunked load, no masking
     needed."""
     chunk: list[tuple[str, torch.Tensor]] = []
@@ -107,7 +107,7 @@ def _apply_dense(load_weights: Callable, params: list[dict], values: torch.Tenso
         dtype = getattr(torch, p["dtype"])
         t = values[p["val_start"] : p["val_end"]].to(dtype).view(p["shape"])
         nbytes = t.numel() * t.element_size()
-        if chunk and chunk_bytes + nbytes > CHUNK_BYTES:
+        if not atomic and chunk and chunk_bytes + nbytes > CHUNK_BYTES:
             load_weights(chunk)
             chunk, chunk_bytes = [], 0
         chunk.append((p["name"], t))

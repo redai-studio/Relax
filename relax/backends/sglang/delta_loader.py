@@ -79,7 +79,7 @@ def validate_transport_storage(model: Any, io: tuple[torch.Tensor, ...]) -> None
 def workspace_bytes(metadata: dict) -> int:
     """Bound NaN expansion, mask/cast scratch and the int64 index
     conversion."""
-    return receiver_workspace_bytes(metadata["tensors"], chunk_bytes=CHUNK_BYTES)
+    return receiver_workspace_bytes(metadata["tensors"], chunk_bytes=CHUNK_BYTES, flushes=metadata.get("flushes"))
 
 
 class DeltaReceiver:

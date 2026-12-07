@@ -10,11 +10,14 @@ from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict
 from itertools import islice
+from math import prod
 from time import perf_counter
 from typing import Any
 
 import torch
 import torch.distributed as dist
+
+from relax.distributed.weight_sync.fusion import fusion_groups
 
 from .gather_queue import _GatherQueue
 from .projection import build_export_index, mcore_hf_delta_entry
@@ -153,15 +156,24 @@ class BridgeShardSource:
             mapping = mapping.shards
         return mapping[key].detach().to(device=device, non_blocking=True).contiguous().view(-1)
 
-    def _project_local(self, i, current, previous, device, root):
+    def _project_local(self, i, current, previous, device, root, *, dense=False, nonfinite=None):
         rec, key, dtype = self.index[i], self.keys[i], self.dtypes[i]
         base = None
         if rec.param is not None and rec.spec.contributes and (rec.spec.gather_group is not None or root):
             now = self._local(current, key, device)
-            base = self._local(previous, key, device)
-            if now.shape != base.shape or now.dtype != base.dtype or now.numel() != rec.param.numel():
+            base = None if dense else self._local(previous, key, device)
+            if now.numel() != rec.param.numel() or (
+                base is not None and (now.shape != base.shape or now.dtype != base.dtype)
+            ):
                 raise ValueError(f"Local snapshot geometry changed for {rec.megatron_name}")
-            indices, values = shard_delta_indices(now, base, 0)
+            if dense:
+                if not torch.isfinite(now).all():
+                    raise ValueError(f"Nonfinite native group source: {rec.megatron_name}")
+                indices, values = torch.arange(now.numel(), device=device), now
+            else:
+                indices, values = shard_delta_indices(now, base, 0)
+                if nonfinite is not None:
+                    nonfinite.logical_or_(~torch.isfinite(values).all())
         else:
             indices = torch.empty(0, dtype=torch.int64, device=device)
             values = torch.empty(0, dtype=dtype, device=device)
@@ -169,6 +181,105 @@ class BridgeShardSource:
             rec, 0, indices, values, {}, previous_shard=base, wire_dtype=self.output_dtypes[i]
         )
         return slots, counts, idx, val
+
+    @staticmethod
+    def _select_slots(slots, counts, idx, val, names):
+        selected, amounts, positions, values = [], [], [], []
+        offset = 0
+        for slot, count in zip(slots, counts.tolist(), strict=True):
+            if slot[0] in names:
+                selected.append(slot)
+                amounts.append(count)
+                positions.append(idx[offset : offset + count])
+                values.append(val[offset : offset + count])
+            offset += count
+        return (
+            selected,
+            torch.tensor(amounts, dtype=counts.dtype),
+            torch.cat(positions) if positions else idx[:0],
+            torch.cat(values) if values else val[:0],
+        )
+
+    def _dense_group(
+        self,
+        names,
+        rows,
+        current,
+        device,
+        root,
+        metadata_group,
+        control,
+        limit,
+        max_round_bytes,
+        gpu_budget,
+        traffic,
+        group_stats,
+    ):
+        from .delta_export import DeltaWeight
+
+        buffers, covered, received = {}, {}, defaultdict(int)
+        with agree_on_sparse_work(metadata_group, control, "native group admission"):
+            sizes = {name: prod(self.schema[name][0]) for name in names}
+            native_bytes = sum(sizes[name] * self.schema[name][1].itemsize for name in names)
+            if native_bytes > limit:
+                raise ValueError("Complete native group exceeds the admitted wire frame budget")
+            if any(self.index[i].streamed_rows is not None for i in rows):
+                raise ValueError("Streamed row mappings cannot form an atomic native group")
+            # Full local coordinates, probe outputs, gather copies and the root's
+            # dense/coverage storage coexist. Admit this small replay before allocating.
+            projection_bytes = sum(
+                (self.index[i].param.numel() * (self.dtypes[i].itemsize + 8) if self.index[i].param is not None else 0)
+                + sum(prod(shape) for _, shape in self.index[i].slots) * (self.dtypes[i].itemsize + 16)
+                for i in rows
+            )
+            gather_bytes = min(max_round_bytes, sum(sizes.values()) * 6 * dist.get_world_size(metadata_group))
+            workspace = projection_bytes + 3 * gather_bytes + native_bytes + sum(sizes.values())
+            if gpu_budget is not None and workspace > gpu_budget:
+                raise ValueError("Complete native group exceeds the source GPU workspace budget")
+            if root:
+                buffers = {name: torch.empty(sizes[name], dtype=self.schema[name][1], device=device) for name in names}
+                covered = {name: torch.zeros(sizes[name], dtype=torch.bool, device=device) for name in names}
+
+        def consume(name, dtype_str, shape, indices, values):
+            buffers[name].index_copy_(0, indices.long(), values)
+            covered[name][indices.long()] = True
+            received[name] += indices.numel()
+
+        queue = _GatherQueue(max_round_bytes, root, consume, traffic)
+        with agree_on_sparse_work(metadata_group, control, "native group projection"):
+            for i in rows:
+                slots, counts, idx, val = self._project_local(i, current, None, device, root, dense=True)
+                slots, counts, idx, val = self._select_slots(slots, counts, idx, val, names)
+                totals = group_stats.setdefault(self.index[i].spec.gather_group, [0, 0, 0])
+                totals[0] += 1
+                totals[1] += idx.nbytes
+                totals[2] += val.nbytes
+                queue.put(
+                    self.index[i].spec.gather_group,
+                    slots,
+                    str(self.output_dtypes[i]).removeprefix("torch."),
+                    counts,
+                    idx,
+                    val,
+                )
+            queue.prepare()
+        with agree_on_sparse_work(metadata_group, control, "native group gather"):
+            queue.flush_all()
+        with agree_on_sparse_work(metadata_group, control, "native group completeness"):
+            if root:
+                for name in names:
+                    if received[name] != sizes[name] or not covered[name].all():
+                        raise ValueError(f"Incomplete native group member: {name}")
+                    if not torch.isfinite(buffers[name]).all():
+                        raise ValueError(f"Nonfinite native group member: {name}")
+        return (
+            [
+                DeltaWeight(name, self.schema[name][0], self.schema[name][1], None, buffers[name], atomic=True)
+                for name in names
+            ]
+            if root
+            else []
+        )
 
     def _batches(self, window_budget, current, previous, device, group, control, stats):
         start = 0
@@ -238,6 +349,7 @@ class BridgeShardSource:
         max_round_bytes,
         staging_budget_bytes,
         gpu_budget_bytes=None,
+        atomic_group_limit_bytes=None,
     ):
         from .delta_export import DeltaWeight
 
@@ -250,7 +362,17 @@ class BridgeShardSource:
             1, dtype=torch.int32, device=device if dist.get_backend(metadata_group) == "nccl" else "cpu"
         )
         limit = min(max_round_bytes, staging_budget_bytes)
+        groups = fusion_groups(self.schema, getattr(self.iterator, "_hf_weight_fusion_groups", ()))
+        group_slots = {name: g for g, names in enumerate(groups) for name in names}
+        group_rows = [[] for _ in groups]
+        for i, rec in enumerate(self.index):
+            for g in {group_slots[n] for n, _ in rec.slots if n in group_slots}:
+                group_rows[g].append(i)
+        dirty = [False] * len(groups)
+        nonfinite = torch.zeros((), dtype=torch.bool, device=device)
         projection_s = gather_s = 0.0
+        native_group_s = 0.0
+        native_group_count = native_group_bytes = 0
         group_stats = {}
         traffic = defaultdict(SparseGatherTraffic)
         streamed = dict(
@@ -294,7 +416,14 @@ class BridgeShardSource:
                     group = rec.spec.gather_group
                     wire_dtype = self.output_dtypes[i]
                     if windows is None:
-                        slots, counts, idx, val = self._project_local(i, current, previous, device, root)
+                        slots, counts, idx, val = self._project_local(
+                            i,
+                            current,
+                            previous,
+                            device,
+                            root,
+                            nonfinite=nonfinite if any(n in group_slots for n, _ in rec.slots) else None,
+                        )
                     else:
                         slots, counts, idx, val, native_bytes = rec.streamed_rows.native_entry(
                             windows,
@@ -308,6 +437,13 @@ class BridgeShardSource:
                         )
                         streamed["tp_sum_input_bytes"] += native_bytes
                         streamed["slot_batches"] += 1
+                    if any(name in group_slots for name, _ in slots):
+                        for (name, _), count in zip(slots, counts.tolist(), strict=True):
+                            if name in group_slots and count:
+                                dirty[group_slots[name]] = True
+                        slots, counts, idx, val = self._select_slots(
+                            slots, counts, idx, val, {n for n, _ in slots if n not in group_slots}
+                        )
                     totals = group_stats.setdefault(group, [0, 0, 0])
                     totals[0] += 1
                     totals[1] += idx.nbytes
@@ -324,6 +460,36 @@ class BridgeShardSource:
             for j in range(int(control.item())):
                 yield chunks[j] if root else []
             chunks.clear()
+        if groups:
+            with agree_on_sparse_work(metadata_group, control, "native group dirty agreement"):
+                flags = torch.tensor([*dirty, False], dtype=torch.int32, device=device)
+                flags[-1] = nonfinite
+                flags = flags.to(control.device)
+            dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=metadata_group)
+            agreed = flags.cpu().tolist()
+            if agreed[-1]:
+                raise ValueError("Nonfinite changed source in a native dependency group")
+            for g, changed in enumerate(agreed[:-1]):
+                if changed:
+                    started = perf_counter()
+                    chunk = self._dense_group(
+                        groups[g],
+                        group_rows[g],
+                        current,
+                        device,
+                        root,
+                        metadata_group,
+                        control,
+                        min(limit, atomic_group_limit_bytes or limit),
+                        max_round_bytes,
+                        gpu_budget_bytes,
+                        traffic,
+                        group_stats,
+                    )
+                    native_group_s += perf_counter() - started
+                    native_group_count += 1
+                    native_group_bytes += sum(prod(self.schema[n][0]) * self.schema[n][1].itemsize for n in groups[g])
+                    yield chunk
         self.metrics = dict(
             source="delta_sharded",
             source_global_rank=ranks[rank],
@@ -331,6 +497,9 @@ class BridgeShardSource:
             hf_slots=len(self.schema),
             projection_host_wall_s=projection_s + streamed["prescan_host_wall_s"],
             gather_host_wall_s=gather_s,
+            native_group_host_wall_s=native_group_s,
+            native_group_count=native_group_count,
+            native_group_bytes=native_group_bytes,
             streamed_rows=streamed,
             groups=[
                 dict(

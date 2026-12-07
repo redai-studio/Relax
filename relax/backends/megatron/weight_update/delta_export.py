@@ -24,6 +24,7 @@ from relax.distributed.weight_sync.config import (
     RETAINED_DIRECTORY_BYTES,
     DeltaSyncConfig,
 )
+from relax.distributed.weight_sync.fusion import fusion_groups
 from relax.utils.logging_utils import get_logger
 
 from .shard_snapshot import (
@@ -125,6 +126,7 @@ class DeltaWeight:
     positions: torch.Tensor | None
     values: torch.Tensor
     verify: bool = False
+    atomic: bool = False
 
     @property
     def full(self) -> bool:
@@ -258,7 +260,7 @@ class ShardDeltaExporter:
         succeed. An optional owner barrier defers its pause until bounded
         immutable reception finishes; only that owner knows how to pause.
         """
-        from relax.distributed.weight_sync.codec import WireBucket, encode
+        from relax.distributed.weight_sync.codec import WireBucket, encode, receiver_workspace_bytes
         from relax.distributed.weight_sync.transport import DeltaTransfer
 
         if self.config is None or self.failed:
@@ -555,8 +557,14 @@ class ShardDeltaExporter:
                             frame = encode(
                                 ((item.name, item.shape, item.dtype, item.positions, item.values) for item in chunk),
                                 max_bytes=self.config.staging_budget_bytes,
+                                atomic=chunk[0].atomic,
                                 **encoding_options,
                             )
+                            if (
+                                receiver_workspace_bytes(frame[0]["tensors"], flushes=frame[0]["flushes"])
+                                > self.config.receiver_gpu_budget_bytes - self.config.staging_budget_bytes
+                            ):
+                                raise ValueError("Frame exceeds the receiver workspace budget")
                             if chunk[0].verify:
                                 frame[0]["verify"] = True
                             if pack:
@@ -928,6 +936,59 @@ class ShardDeltaExporter:
         )
         return self._stream
 
+    def _native_chunks(self, entries, *, emit, metadata_group, verify=False):
+        # Only the publisher may receive tensors from routed native exports.
+        # Peers must still yield exactly as many wire chunks before advancing
+        # the native iterator to its next collective.
+        chunks, error = [], None
+        if emit or not dist.is_initialized():
+            try:
+                chunks = list(self._dense_chunks(entries, verify=verify))
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+        status = [(len(chunks), error)]
+        if dist.is_initialized():
+            dist.broadcast_object_list(
+                status, src=dist.get_process_group_ranks(metadata_group)[0], group=metadata_group
+            )
+        count, error = status[0]
+        if error is not None:
+            raise RuntimeError(f"Native loader group preparation failed: {error}")
+        for i in range(count):
+            yield chunks[i] if emit else []
+
+    def _dense_chunks(self, entries: list, *, verify: bool = False) -> Iterator[list[DeltaWeight]]:
+        """Keep native loader dependencies atomic in seeds and FULL
+        verification."""
+        values = dict(entries)
+        groups = fusion_groups(values, getattr(self.sharded.iterator, "_hf_weight_fusion_groups", ()))
+        by_name = {name: group for group in groups for name in group}
+        emitted = set()
+        ordinary = []
+
+        def weight(name, *, atomic=False):
+            value = values[name]
+            return DeltaWeight(
+                name, tuple(value.shape), value.dtype, None, value.detach().contiguous().reshape(-1), verify, atomic
+            )
+
+        for name, _ in entries:
+            if name in emitted:
+                continue
+            group = by_name.get(name)
+            if group is None:
+                ordinary.append(weight(name))
+                continue
+            if ordinary:
+                yield ordinary
+                ordinary = []
+            if len({values[member].dtype for member in group}) != 1:
+                raise ValueError(f"Native loader dependency group has mixed dtypes: {group}")
+            yield [weight(member, atomic=True) for member in group]
+            emitted.update(group)
+        if ordinary:
+            yield ordinary
+
     @torch.no_grad()
     def _export_pending(
         self,
@@ -963,17 +1024,17 @@ class ShardDeltaExporter:
                 max_round_bytes=self.config.bucket_bytes,
                 staging_budget_bytes=self.config.staging_budget_bytes,
                 gpu_budget_bytes=self.config.gpu_budget_bytes,
+                atomic_group_limit_bytes=(
+                    min(self.config.staging_budget_bytes, self.config.gpu_budget_bytes // 8)
+                    if self.config.transport == "nccl_socket"
+                    else self.config.staging_budget_bytes
+                ),
             )
         )
         try:
             for entries in stream:
-                if full and emit:
-                    yield [
-                        DeltaWeight(
-                            name, tuple(value.shape), value.dtype, None, value.detach().contiguous().reshape(-1)
-                        )
-                        for name, value in entries
-                    ]
+                if full:
+                    yield from self._native_chunks(entries, emit=emit, metadata_group=metadata_group)
                 else:
                     yield entries if emit else []
             if full:
@@ -982,21 +1043,7 @@ class ShardDeltaExporter:
                 # The native converter reads the same locked version as the
                 # delta. Preserve the sparse byte counters and the FULL schema.
                 for entries in self.sharded.iterator.get_hf_weight_chunks(current):
-                    yield (
-                        [
-                            DeltaWeight(
-                                name,
-                                tuple(value.shape),
-                                value.dtype,
-                                None,
-                                value.detach().contiguous().reshape(-1),
-                                True,
-                            )
-                            for name, value in entries
-                        ]
-                        if emit
-                        else []
-                    )
+                    yield from self._native_chunks(entries, emit=emit, metadata_group=metadata_group, verify=True)
         finally:
             stream.close()
             if self.sender_pipeline_active:

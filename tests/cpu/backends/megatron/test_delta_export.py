@@ -728,3 +728,94 @@ def test_frozen_lookup_flush_after_prestage_replays_only_a_lost_base(monkeypatch
         assert active.connect.call_args.kwargs.get("restarted") == ({"same-actor"} if restart else None)
     finally:
         dist.destroy_process_group()
+
+
+def test_seed_and_verification_preserve_complete_native_loader_groups():
+    prefix = "model.layers.0.self_attn."
+    q, kv = prefix + "wq_a.weight", prefix + "wkv.weight"
+    compressor = [prefix + "compressor." + name + ".weight" for name in ("wkv", "wgate")]
+    declared = ["model.layers.0.custom." + name + ".weight" for name in ("a", "b", "c")]
+    experts = ["model.layers.0.mlp." + name + ".weight" for name in ("gate_proj", "up_proj")]
+    weights = {
+        name: torch.full((2, 2), i + 1, dtype=torch.bfloat16)
+        for i, name in enumerate(
+            [q, experts[0], compressor[0], declared[0], kv, compressor[1], declared[1], experts[1], declared[2]]
+        )
+    }
+
+    class Iterator:
+        _hf_weight_fusion_groups = ((".custom.a.", ".custom.b.", ".custom.c."),)
+
+        def get_hf_weight_chunks(self, shards):
+            yield list(shards.items())
+
+    from relax.distributed.weight_sync.config import DeltaSyncConfig
+
+    source = ShardDeltaExporter(Iterator(), snapshot_budget_bytes=4096)
+    source.config = DeltaSyncConfig(stream="native-groups-regression")
+    source.sharded.prepare = lambda _: None
+    source.begin(weights)
+    chunks = list(source.export(_owner_group=object()))
+
+    def check(groups, *, verify):
+        atomic = {frozenset(row.name for row in group) for group in groups if group[0].atomic}
+        assert atomic == {frozenset([q, kv]), frozenset(compressor), frozenset(declared)}
+        assert {row.name for group in groups if not group[0].atomic for row in group} == set(experts)
+        assert sum(len(group) for group in groups) == len(weights)
+        for group in groups:
+            assert len({row.atomic for row in group}) == 1
+            for row in group:
+                assert row.full and row.verify is verify
+                assert torch.equal(row.values.view(row.shape), weights[row.name])
+
+    check(chunks, verify=False)
+    source.commit()
+    source.begin(weights)
+    source.sharded.chunks = lambda *args, **kwargs: (row for row in ())
+    check(list(source.export(_owner_group=object(), verify=True)), verify=True)
+
+
+def _native_group_yields(rank, rendezvous):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from relax.distributed.weight_sync.config import DeltaSyncConfig
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
+    try:
+        prefix = "model.layers.0.self_attn."
+        shards = {
+            prefix + name: torch.ones(2, 2, dtype=torch.bfloat16)
+            for name in ("q_a_proj.weight", "kv_a_proj_with_mqa.weight", "ordinary.weight")
+        }
+
+        class Iterator:
+            def get_hf_weight_chunks(self, weights):
+                yield list(weights.items()) if rank == 0 else []
+
+        source = ShardDeltaExporter(Iterator(), snapshot_budget_bytes=4096)
+        source.config = DeltaSyncConfig(stream="native-group-ranks")
+        source.sharded.prepare = lambda _: None
+        source.begin(shards)
+        first = list(source.export(_owner_group=dist.group.WORLD, emit=rank == 0))
+        counts = [None, None]
+        dist.all_gather_object(counts, len(first), group=dist.group.WORLD)
+        assert counts == [2, 2]
+        assert all(not chunk for chunk in first) if rank else all(first)
+        source.commit()
+        source.begin(shards)
+        source.sharded.chunks = lambda *args, **kwargs: (row for row in ())
+        verified = list(source.export(_owner_group=dist.group.WORLD, emit=rank == 0, verify=True))
+        dist.all_gather_object(counts, len(verified), group=dist.group.WORLD)
+        assert counts == [2, 2]
+        if rank == 0:
+            assert all(row.verify for chunk in verified for row in chunk)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_native_seed_and_verification_match_publisher_chunk_count_on_empty_peer(tmp_path):
+    torch.multiprocessing.start_processes(
+        _native_group_yields, args=((tmp_path / "native-groups").as_uri(),), nprocs=2, join=True, start_method="fork"
+    )
