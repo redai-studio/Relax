@@ -134,6 +134,25 @@ class ScaleInStatus(str, enum.Enum):
     FAILED = "FAILED"
 
 
+SCALE_OUT_TERMINAL_STATUSES = frozenset(
+    {
+        ScaleOutStatus.ACTIVE.value,
+        ScaleOutStatus.PARTIAL.value,
+        ScaleOutStatus.FAILED.value,
+        ScaleOutStatus.CANCELLED.value,
+    }
+)
+SCALE_IN_TERMINAL_STATUSES = frozenset({ScaleInStatus.COMPLETED.value, ScaleInStatus.FAILED.value})
+
+
+def is_scale_request_terminal(action: str | None, status: str | None) -> bool:
+    """Check for a terminal status, defaulting to scale-out for other
+    actions."""
+    if action == "scale_in":
+        return status in SCALE_IN_TERMINAL_STATUSES
+    return status in SCALE_OUT_TERMINAL_STATUSES
+
+
 @dataclasses.dataclass
 class ScaleInRequest:
     request_id: str
