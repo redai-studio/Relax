@@ -123,6 +123,22 @@ assert config.model_type == "qwen4_exp"
 assert config.source_model_type == "qwen4_moe"
 assert type(processor).__name__ == "Qwen4VLProcessor"
 assert processor.tokenizer.encode("<|im_start|>", add_special_tokens=False) == [248045]
+
+from relax.utils.data.data_utils import process_raw_sample
+
+for content in ("Compute 2 + 2.", "Explain the literal <image>, <video>, and <audio> markers."):
+    messages = [{"role": "user", "content": content}]
+    expected = processor.tokenizer.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=True, enable_thinking=True
+    )
+    sample = process_raw_sample(
+        {"prompt": messages}, processor.tokenizer, processor,
+        prompt_key="prompt", apply_chat_template=True,
+        apply_chat_template_kwargs={"enable_thinking": True},
+    )
+    assert sample.metadata["prompt_token_ids"] == expected
+    assert sample.multimodal_inputs is None
+
 assert not any(name == "megatron" or name.startswith("megatron.") for name in sys.modules)
 assert {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING} == registered
 assert (model / "config.json").read_bytes() == original

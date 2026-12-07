@@ -87,6 +87,7 @@ def test_qwen4_native_megatron_tokenizer_builder_preserves_token_ids(native_conf
         tokenizer_hf_no_use_fast=False,
         trust_remote_code=True,
         tokenizer_hf_no_include_special_tokens=False,
+        use_gigatoken=False,
         metadata_path=None,
         pad_vocab_size=False,
     )

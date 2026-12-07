@@ -428,7 +428,7 @@ def process_raw_sample(
         apply_chat_template
         and qwen4_chat_encoder(tokenizer) is not None
         and not multimodal_keys
-        and not any(count_message_multimodal_items(prompt).values())
+        and not any(count_message_multimodal_items(prompt, literal_modalities=set()).values())
     ):
         # Native Qwen4 template IDs cannot be recovered by re-encoding its display text.
         preencoded_ids = tokenizer.apply_chat_template(

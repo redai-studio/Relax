@@ -156,7 +156,8 @@ def test_dataset_loads_preencoded_text_with_multimodal_processor(tmp_path):
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-def test_dataset_loads_raw_nested_labels_and_native_template_ids(tmp_path, monkeypatch, streaming):
+@pytest.mark.parametrize("prompt", ["Answer: 42", "Explain the literal <image>, <video>, and <audio> markers."])
+def test_dataset_loads_raw_nested_labels_and_native_template_ids(tmp_path, monkeypatch, streaming, prompt):
     """The tokenizer boundary returns IDs that cannot be recovered from display
     text."""
     pa = pytest.importorskip("pyarrow")
@@ -164,7 +165,7 @@ def test_dataset_loads_raw_nested_labels_and_native_template_ids(tmp_path, monke
 
     class NativeTokenizer:
         def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, tools, enable_thinking):
-            assert messages == [{"role": "user", "content": "Answer: 42"}]
+            assert messages == [{"role": "user", "content": prompt}]
             assert tokenize and add_generation_prompt and enable_thinking
             return [21, 22, 23]
 
@@ -177,7 +178,7 @@ def test_dataset_loads_raw_nested_labels_and_native_template_ids(tmp_path, monke
     monkeypatch.setattr(data_utils, "qwen4_chat_encoder", lambda tokenizer: object())
     rows = [
         {
-            "prompt": [{"role": "user", "content": "Answer: 42"}],
+            "prompt": [{"role": "user", "content": prompt}],
             "reward_model": {"ground_truth": label},
             "extra_info": {"index": index},
         }
