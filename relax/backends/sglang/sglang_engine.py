@@ -977,7 +977,14 @@ class SGLangEngine(RayActor):
         )
         model_overrides = json.loads(layout.get("json_model_override_args") or "{}")
         revision = info.get("revision")
-        if model_overrides or revision:
+        config = None
+        if not (model_overrides or revision):
+            try:
+                config = get_hf_config(layout["model_path"])
+            except ValueError:
+                # SGLang supports native configs that are absent from Transformers' registry.
+                pass
+        if config is None:
             from sglang.srt.utils.hf_transformers_utils import get_config as get_sglang_config
 
             config = get_sglang_config(
@@ -986,8 +993,6 @@ class SGLangEngine(RayActor):
                 revision=revision,
                 model_override_args=model_overrides,
             )
-        else:
-            config = get_hf_config(layout["model_path"])
         text_config = (
             getattr(config, "text_config", None)
             or getattr(getattr(config, "thinker_config", None), "text_config", None)

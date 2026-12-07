@@ -265,6 +265,58 @@ def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engi
 
 
 @pytest.mark.parametrize(
+    ("revision", "overrides"),
+    [
+        pytest.param(None, {}, id="native-qwen4-without-overrides"),
+        pytest.param("runtime-commit", {}, id="explicit-revision"),
+        pytest.param(None, {"language_only": True}, id="runtime-overrides"),
+    ],
+)
+def test_expert_sync_layout_uses_sglang_config(monkeypatch, expert_sync_engine_module, revision, overrides):
+    import json
+
+    from relax.utils import misc
+
+    module = expert_sync_engine_module
+    engine = object.__new__(module.SGLangEngine)
+    engine.node_rank, engine.worker_type = 0, "regular"
+    engine.server_host, engine.server_port = "localhost", 1234
+    native_qwen4 = not (revision or overrides)
+    model_path = "/test/native-qwen4" if native_qwen4 else "/test/runtime-model"
+    info = dict(
+        model_path=model_path,
+        tp_size=4,
+        ep_size=4,
+        trust_remote_code=False,
+        revision=revision,
+        json_model_override_args=json.dumps(overrides),
+    )
+    response = Mock()
+    response.json.return_value = info
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
+    if native_qwen4:
+        misc.get_hf_config.side_effect = ValueError("Transformers does not recognize `qwen4_moe`")
+
+    config_module = ModuleType("sglang.srt.utils.hf_transformers_utils")
+    text_config = SimpleNamespace(num_experts=256, hidden_size=2048, moe_intermediate_size=512)
+    config_module.get_config = Mock(return_value=SimpleNamespace(text_config=text_config))
+    monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
+
+    layout = engine.get_expert_weight_sync_layout()
+
+    assert layout["num_experts"] == 256
+    assert layout["hidden_size"] == 2048
+    assert layout["moe_intermediate_size"] == 512
+    config_module.get_config.assert_called_once_with(
+        model_path, trust_remote_code=False, revision=revision, model_override_args=overrides
+    )
+    if native_qwen4:
+        misc.get_hf_config.assert_called_once_with(model_path)
+    else:
+        misc.get_hf_config.assert_not_called()
+
+
+@pytest.mark.parametrize(
     ("algorithm", "draft_model_path", "draft_revision", "external_draft", "selector"),
     [
         ("NEXTN", None, None, None, "all"),
