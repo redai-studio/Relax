@@ -1,11 +1,16 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """CUDA driver selection with versioned library symlinks."""
 
+import json
+import os
+import subprocess
+import sys
 from errno import ELOOP
 from pathlib import Path
 
 import pytest
 
+from scripts.entrypoint import cuda_compat
 from scripts.entrypoint.cuda_compat import select_library_path
 
 
@@ -67,3 +72,38 @@ def test_unresolvable_compat_symlink_reports_link_error(tmp_path: Path) -> None:
 
     assert exc_info.value.errno == ELOOP
     assert exc_info.value.filename == str(libcuda)
+
+
+def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path) -> None:
+    runtime_env = subprocess.run(
+        [sys.executable, cuda_compat.__file__, "--ray-runtime-env"],
+        input="{}",
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=10,
+    )
+    launcher = json.loads(runtime_env.stdout)["py_executable"]
+    env = os.environ.copy()
+    env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env['PATH']}"
+    env["CUDA_HOME"] = str(tmp_path)
+    env["LD_LIBRARY_PATH"] = f"{tmp_path}/torch:{tmp_path}/nvshmem"
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'exec {launcher} "$@"',
+            "ray-worker",
+            "-c",
+            'import json, os, sys; print(json.dumps([os.environ["LD_LIBRARY_PATH"], sys.argv[1:]]))',
+            "--worker-id=42",
+            "argument with spaces",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=10,
+    )
+    assert json.loads(result.stdout) == [env["LD_LIBRARY_PATH"], ["--worker-id=42", "argument with spaces"]]

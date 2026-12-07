@@ -1,8 +1,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Print the CUDA driver search path for a process on this node."""
+"""Select the CUDA driver search path for a process on this node."""
 
+import json
 import os
 import re
+import shlex
 import stat
 import sys
 from pathlib import Path
@@ -41,11 +43,26 @@ def select_library_path(library_path: str, cuda_home: Path, driver_version: Path
     return os.pathsep.join(paths)
 
 
-if __name__ == "__main__":
-    sys.stdout.write(
-        select_library_path(
-            os.environ.get("LD_LIBRARY_PATH", ""),
-            Path(os.environ.get("CUDA_HOME") or "/usr/local/cuda"),
-            Path("/proc/driver/nvidia/version"),
-        )
+def main() -> None:
+    if sys.argv[1:] == ["--ray-runtime-env"]:
+        runtime_env = json.load(sys.stdin)
+        # Send the selector with the job so even new workers can start without
+        # a shared checkout. Ray activates the worker's Python environment first.
+        launcher = shlex.join(["python3", "-c", Path(__file__).read_text(encoding="utf-8"), "--exec"])
+        runtime_env.setdefault("py_executable", launcher)
+        json.dump(runtime_env, sys.stdout)
+        return
+
+    library_path = select_library_path(
+        os.environ.get("LD_LIBRARY_PATH", ""),
+        Path(os.environ.get("CUDA_HOME") or "/usr/local/cuda"),
+        Path("/proc/driver/nvidia/version"),
     )
+    if sys.argv[1:2] == ["--exec"]:
+        os.environ["LD_LIBRARY_PATH"] = library_path
+        os.execv(sys.executable, [sys.executable, *sys.argv[2:]])
+    sys.stdout.write(library_path)
+
+
+if __name__ == "__main__":
+    main()

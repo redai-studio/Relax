@@ -268,6 +268,10 @@ export RUNTIME_ENV_JSON="{
 }
 }"
 
+if [[ -z "${RELAX_RAY_LD_LIBRARY_PATH:-}" ]]; then
+    RUNTIME_ENV_JSON="$(python3 "${DIR}/cuda_compat.py" --ray-runtime-env <<< "${RUNTIME_ENV_JSON}")"
+fi
+
 relax_kernel_cache_inject_runtime_env
 
 if [[ -v RELAX_ELASTIC_NODE_GROUP ]]; then
