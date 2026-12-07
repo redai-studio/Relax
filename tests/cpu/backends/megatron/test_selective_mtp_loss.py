@@ -219,8 +219,6 @@ def test_selective_mtp_gathers_sp_before_selection(monkeypatch):
     "fallback", [None, "disabled", "eval", "teacher", "derived", "cp2", "bad_length", "bad_depth"]
 )
 def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
-    if fallback == "cp2" and not hasattr(patch._mtp_mod, "get_mtp_normalization_counts"):
-        pytest.skip("CP requires the MCore MTP normalization patch")
     cp_group = SimpleNamespace(size=lambda: 2 if fallback == "cp2" else 1)
     reductions = []
 

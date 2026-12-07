@@ -6,6 +6,7 @@ The roll adapter exchanges CPU tensors and removes known packed boundaries;
 production loss, autograd, count collectives and tracker accumulation are used.
 """
 
+import inspect
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -44,7 +45,7 @@ def _roll(tensors, *, cp_group=None, **kwargs):
     return results
 
 
-def _exercise(cp_group, *, chunked, mode, mask, teacher_mask):
+def _exercise(cp_group, *, chunked, mode, mask, teacher_mask, drop_native_normalization=False):
     from megatron.core import parallel_state as mpu
     from megatron.core.transformer import multi_token_prediction as native
 
@@ -67,7 +68,12 @@ def _exercise(cp_group, *, chunked, mode, mask, teacher_mask):
         cross_entropy_fusion_impl="native",
         mtp_detach_lm_head=False,
     )
-    native.roll_tensor = chunked_loss.roll_tensor = _roll
+    def _native_roll(tensor, **kwargs):
+        [rolled] = _roll([tensor], **kwargs)
+        return rolled, rolled.sum()
+
+    native.roll_tensor = _native_roll
+    chunked_loss.roll_tensor = _roll
     chunked_loss._ROLL_TENSOR_PARAMETERS = {"tensors"}
     chunked_loss._chunked_mtp_enabled = lambda: chunked
     chunked_loss._main_update_token_normalization_enabled = lambda: mode == "main_update_tokens"
@@ -77,7 +83,9 @@ def _exercise(cp_group, *, chunked, mode, mask, teacher_mask):
     # on CPU for this Gloo test without changing the production tracker logic.
     torch.cuda.current_device = lambda: "cpu"
     native.MTPLossLoggingHelper.tracker.clear()
-    native.MTPLossLoggingHelper.configure_acceptance_collection(False)
+    configure_acceptance = getattr(native.MTPLossLoggingHelper, "configure_acceptance_collection", None)
+    if configure_acceptance is not None:
+        configure_acceptance(False)
     native.MTPLossAutoScaler.set_loss_scale(torch.tensor(1.0))
 
     def cross_entropy(target, logits):
@@ -88,19 +96,32 @@ def _exercise(cp_group, *, chunked, mode, mask, teacher_mask):
         )
 
     function = chunked_loss.process_mtp_loss if chunked else native.process_mtp_loss
-    result = function(
-        hidden,
-        labels,
-        loss_mask,
-        head,
-        None,
-        False,
-        True,
-        cross_entropy,
-        config,
-        cp_group=cp_group,
-        mtp_input_mask=None if teacher_mask is None else teacher_mask[:, local].contiguous(),
-    )
+    native_helper = getattr(native, "get_mtp_normalization_counts", None)
+    if drop_native_normalization and native_helper is not None:
+        delattr(native, "get_mtp_normalization_counts")
+    call_kwargs = {"cp_group": cp_group}
+    if "mtp_input_mask" in inspect.signature(function).parameters:
+        call_kwargs["mtp_input_mask"] = (
+            None if teacher_mask is None else teacher_mask[:, local].contiguous()
+        )
+    else:
+        assert teacher_mask is None, "Installed MCore does not support mtp_input_mask"
+    try:
+        result = function(
+            hidden,
+            labels,
+            loss_mask,
+            head,
+            None,
+            False,
+            True,
+            cross_entropy,
+            config,
+            **call_kwargs,
+        )
+    finally:
+        if drop_native_normalization and native_helper is not None:
+            native.get_mtp_normalization_counts = native_helper
     # Backward through the genuine MTP auxiliary-loss autograd injection.
     result.sum().backward()
     gradient = head.weight.grad.clone()
@@ -133,29 +154,48 @@ def _worker(rank, store):
         "gloo", init_method=f"file://{store}", rank=rank, world_size=2, timeout=timedelta(seconds=90)
     )
     group = dist.group.WORLD
+    from megatron.core.transformer import multi_token_prediction as native
+
     try:
         masks = [
             torch.tensor([[1, 1, 1, 1, 0, 1, 0, 1]], dtype=torch.float32),
             torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0]], dtype=torch.float32),
             torch.zeros(1, 8),
         ]
-        teacher_masks = [None, torch.tensor([[1, 0, 1, 1, 1, 1, 0, 1]], dtype=torch.bool)]
+        teaches_mtp_input_mask = "mtp_input_mask" in inspect.signature(native.process_mtp_loss).parameters
+        teacher_masks = (
+            [None, torch.tensor([[1, 0, 1, 1, 1, 1, 0, 1]], dtype=torch.bool)]
+            if teaches_mtp_input_mask
+            else [None]
+        )
         for chunked in (False, True):
             modes = ("microbatch", "per_token", "main_update_tokens") if chunked else ("microbatch", "per_token")
-            for mode in modes:
-                for mask in masks:
-                    for teacher_mask in teacher_masks:
-                        expected, expected_hidden, expected_loss = _exercise(
-                            None, chunked=chunked, mode=mode, mask=mask, teacher_mask=teacher_mask
-                        )
-                        actual, actual_hidden, actual_loss = _exercise(
-                            group, chunked=chunked, mode=mode, mask=mask, teacher_mask=teacher_mask
-                        )
-                        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-7)
-                        torch.testing.assert_close(
-                            actual_hidden, expected_hidden[:, 4 * rank : 4 * (rank + 1)], rtol=2e-6, atol=2e-7
-                        )
-                        torch.testing.assert_close(actual_loss, expected_loss, rtol=2e-6, atol=2e-7)
+            fallbacks = (False, True) if chunked else (False,)
+            for fallback in fallbacks:
+                for mode in modes:
+                    for mask in masks:
+                        for teacher_mask in teacher_masks:
+                            expected, expected_hidden, expected_loss = _exercise(
+                                None,
+                                chunked=chunked,
+                                mode=mode,
+                                mask=mask,
+                                teacher_mask=teacher_mask,
+                                drop_native_normalization=fallback,
+                            )
+                            actual, actual_hidden, actual_loss = _exercise(
+                                group,
+                                chunked=chunked,
+                                mode=mode,
+                                mask=mask,
+                                teacher_mask=teacher_mask,
+                                drop_native_normalization=fallback,
+                            )
+                            torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-7)
+                            torch.testing.assert_close(
+                                actual_hidden, expected_hidden[:, 4 * rank : 4 * (rank + 1)], rtol=2e-6, atol=2e-7
+                            )
+                            torch.testing.assert_close(actual_loss, expected_loss, rtol=2e-6, atol=2e-7)
     finally:
         dist.destroy_process_group()
 
@@ -166,13 +206,23 @@ def test_native_and_chunked_cp2_match_unsharded_loss_and_gradients(tmp_path, mon
     mp.spawn(_worker, args=(str(tmp_path / "gloo"),), nprocs=2, join=True)
 
 
-def test_chunked_cp_requires_the_native_normalization_patch(monkeypatch):
+def test_chunked_cp_normalization_falls_back_without_native_helper(monkeypatch):
     from megatron.core.transformer import multi_token_prediction as native
 
     from relax.models.common import chunked_mtp_loss
 
     monkeypatch.delattr(native, "get_mtp_normalization_counts", raising=False)
-    with pytest.raises(RuntimeError, match="latest/megatron.patch"):
-        chunked_mtp_loss._normalization_counts(torch.tensor(1), torch.tensor(2), SimpleNamespace(size=lambda: 2))
+    cp_group = SimpleNamespace(size=lambda: 2)
+    reduced = []
+
+    def all_reduce(counts, *, group):
+        assert group is cp_group
+        reduced.append(counts.clone())
+        counts.mul_(2)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    counts = chunked_mtp_loss._normalization_counts(torch.tensor(1), torch.tensor(2), cp_group)
+    assert tuple(int(value) for value in counts) == (2, 4, 2)
+    assert len(reduced) == 1
     counts = chunked_mtp_loss._normalization_counts(torch.tensor(1), torch.tensor(2), None)
     assert tuple(int(value) for value in counts) == (1, 2, 1)
