@@ -1063,36 +1063,14 @@ class SGLangEngine(RayActor):
             if native_worker_dispatch_supported():
                 from uuid import uuid4
 
-                import torch
                 from sglang.srt.utils import MultiprocessingSerializer
 
-                from .weight_loader import COLOCATE_NIXL_LOADER
+                from .weight_loader import COLOCATE_NIXL_LOADER, shard_probe_commands
 
                 try:
                     tp_size = layout["tp_size"]
                     challenge = uuid4().hex
-                    commands = [
-                        MultiprocessingSerializer.serialize(
-                            [
-                                (
-                                    json.dumps(
-                                        dict(
-                                            op="probe_nixl",
-                                            session=challenge,
-                                            engine=self.rank,
-                                            tp_rank=tp,
-                                            version=0,
-                                            nonce=uuid4().hex,
-                                            geometry=dict(tp_size=tp_size),
-                                        )
-                                    ),
-                                    torch.empty(0),
-                                )
-                            ],
-                            output_str=True,
-                        )
-                        for tp in range(tp_size)
-                    ]
+                    commands = shard_probe_commands(MultiprocessingSerializer.serialize, challenge, self.rank, tp_size)
                     result = self.update_weights_from_tensor(commands, load_format=COLOCATE_NIXL_LOADER)
                     replies = json.loads(result["message"])["shard_p2p_nixl_capabilities"]
                     if (
