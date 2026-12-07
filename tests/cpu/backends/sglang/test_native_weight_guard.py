@@ -226,8 +226,9 @@ def test_real_scheduler_manager_rejects_mutations_after_ipc_failure(monkeypatch)
         is_fully_idle=Mock(),
     )
     _guard_native_weights(manager, "initial")
+    weights = [(json.dumps({"op": "prepare"}), torch.empty(0))]
     with pytest.raises(RuntimeError, match="receiver requires"):
-        _control_tp(target.model, [], SimpleNamespace(tp_size=1, pp_size=2, dp_size=1, ep_size=1), 0, None)
+        _control_tp(target.model, weights, SimpleNamespace(tp_size=1, pp_size=2, dp_size=1, ep_size=1), 0, None)
     for name in operations:
         with pytest.raises(RuntimeError, match="lifetime guard rejected"):
             getattr(manager, name)(*(() if name == "finalize_pending_bf16_weights" else (SimpleNamespace(),)))
