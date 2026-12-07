@@ -32,13 +32,10 @@ upstream, this module reconciles the exported checkpoint on the Relax side:
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
-import shutil
 import struct
 from collections.abc import Callable
-from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -53,42 +50,6 @@ logger = get_logger(__name__)
 
 _INDEX_NAME = "model.safetensors.index.json"
 _SINGLE_NAME = "model.safetensors"
-
-
-def prepare_hf_export_staging(destination: Path, resources: ExitStack) -> Path:
-    """Lock one final export and recover an interrupted directory
-    replacement."""
-    work = destination.with_name(f".{destination.name}.relax-export")
-    work.mkdir(parents=True, exist_ok=True)
-    lock = resources.enter_context((work / "lock").open("a"))
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    previous = work / "previous"
-    if previous.exists():
-        if destination.exists():
-            shutil.rmtree(previous)
-        else:
-            previous.rename(destination)
-    staging = work / "staging"
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir()
-    resources.callback(shutil.rmtree, staging, ignore_errors=True)
-    return staging
-
-
-def publish_hf_export(staging: Path, destination: Path) -> None:
-    """Publish complete weights and sidecars while holding the export lock."""
-    previous = staging.parent / "previous"
-    if destination.exists():
-        destination.rename(previous)
-    try:
-        staging.rename(destination)
-    except OSError:
-        if previous.exists():
-            previous.rename(destination)
-        raise
-    if previous.exists():
-        shutil.rmtree(previous)
 
 
 def _read_safetensors_header(path: str) -> dict[str, int]:
