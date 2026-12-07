@@ -9,7 +9,10 @@
 #   bash scripts/training/sft/run-qwen38-recompute-profile-32xgpu.sh
 # NUM_LAYERS=12 by default; 10 steps, rank 0 profiles step 8 (zero-based).
 # This is a fresh diagnostic baseline, not the private v7/48-layer reproduction.
-# Frozen PLE weights remain on CPU; activation offload and retention are disabled.
+# Frozen PLE weights remain on CPU. Default: full recompute, activation offload disabled.
+# BENCHMARK_MODE=qsa or all_non_moe enables the paired offload diagnosis.
+# Compare qsa with RESIDENT_LAYERS=2 and 4 before increasing the transfer scope.
+# PROFILE=0 disables tracing for subsequent throughput validation.
 set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export RELAX="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
@@ -33,8 +36,24 @@ if (( $# )); then
     echo 'This controlled baseline takes environment settings only, not extra training arguments' >&2
     exit 2
 fi
-export RELAX_QWEN38_ACTIVATION_OFFLOAD=0
-export EXP_NAME="${EXP_NAME:-qwen38-${NUM_LAYERS}l-full-recompute-profile}"
+export BENCHMARK_MODE="${BENCHMARK_MODE:-recompute}"
+export RESIDENT_LAYERS="${RESIDENT_LAYERS:-2}"
+export PROFILE="${PROFILE:-1}"
+case "${BENCHMARK_MODE}" in
+    recompute) export RELAX_QWEN38_ACTIVATION_OFFLOAD=0 ;;
+    qsa|all_non_moe) export RELAX_QWEN38_ACTIVATION_OFFLOAD=1 ;;
+    *) echo 'BENCHMARK_MODE must be recompute, qsa or all_non_moe' >&2; exit 2 ;;
+esac
+if [[ ! "${RESIDENT_LAYERS}" =~ ^[1-9][0-9]*$ ]] ||
+    (( RESIDENT_LAYERS < 2 || RESIDENT_LAYERS >= NUM_LAYERS )); then
+    echo 'Require 2 <= RESIDENT_LAYERS < NUM_LAYERS' >&2
+    exit 2
+fi
+case "${PROFILE}" in
+    0|1) ;;
+    *) echo 'PROFILE must be 0 or 1' >&2; exit 2 ;;
+esac
+export EXP_NAME="${EXP_NAME:-qwen38-${NUM_LAYERS}l-${BENCHMARK_MODE}-r${RESIDENT_LAYERS}-profile${PROFILE}}"
 export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-offload}"
 now=$(date +%Y%m%d-%H%M%S)
 export SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}}"
@@ -137,8 +156,10 @@ ENV_ARGS=(
     RELAX_GDN_PERMUTATION_BACKWARD=1
     "PATH=${PATH}"
     "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
-    RELAX_QWEN38_ACTIVATION_OFFLOAD_TRACE=0
-    RELAX_QWEN38_ACTIVATION_OFFLOAD_SCOPE=qsa
+    "RELAX_QWEN38_ACTIVATION_OFFLOAD_TRACE=${PROFILE}"
+    "RELAX_QWEN38_ACTIVATION_OFFLOAD_SCOPE=${BENCHMARK_MODE/recompute/qsa}"
+    "RELAX_QWEN38_ACTIVATION_OFFLOAD_RESIDENT_LAYERS=${RESIDENT_LAYERS}"
+    NVTE_CPU_OFFLOAD_V1=0
     "PYTHONPATH=${PYTHONPATH}"
     "MEGATRON=${MEGATRON}"
     "RELAX=${RELAX}"
@@ -262,6 +283,7 @@ TRAIN_ARGS=(
     --use-clearml
 )
 # Exactly one active profile step after warmup; stack traces help locate host waits.
+if [[ "${PROFILE}" == 1 ]]; then
 TRAIN_ARGS+=(
     --use-pytorch-profiler
     --profile-target train_overall
@@ -271,6 +293,7 @@ TRAIN_ARGS+=(
     --profile-with-stack
     --profile-output-dir "${QWEN38_RUN_DIR}/profile"
 )
+fi
 # Intentionally no --load/--save: fresh HF initialization and no final checkpoint
 # I/O for this ten-step diagnostic. This script is not a resumable training run.
 python3 - "${QWEN38_RUN_DIR}/logs/${SUBMISSION_ID}-effective-config.json" "${TRAIN_ENV_JSON}" "${TRAIN_ARGS[@]}" <<'PYCONFIG'

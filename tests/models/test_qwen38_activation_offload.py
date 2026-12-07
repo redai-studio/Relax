@@ -47,16 +47,20 @@ class _Layer(torch.nn.Module):
         return hidden, None
 
 
-@pytest.mark.parametrize("offload_layers,checkpoint_layers", [(None, None), ({1, 3}, None), ({1, 3}, {0, 2})])
+@pytest.mark.parametrize(
+    "offload_layers,checkpoint_layers,resident_layers,layer_count",
+    [(None, None, 2, 4), ({1, 3}, None, 2, 4), ({1, 3}, {0, 2}, 2, 4), (None, None, 4, 6)],
+)
 def test_activation_offload_transfers_and_preserves_gradients_across_microbatches(
-    monkeypatch, offload_layers, checkpoint_layers
+    monkeypatch, offload_layers, checkpoint_layers, resident_layers, layer_count
 ):
     monkeypatch.setenv("RELAX_QWEN38_ACTIVATION_OFFLOAD_TRACE", "1")
+    monkeypatch.setenv("RELAX_QWEN38_ACTIVATION_OFFLOAD_RESIDENT_LAYERS", str(resident_layers))
     te = pytest.importorskip("transformer_engine.pytorch.cpu_offload")
     if version("transformer-engine").split(".")[:2] != ["2", "18"] or te.NVTE_CPU_OFFLOAD_V1:
         pytest.skip("Adapter requires the TE 2.18 v2 offload engine")
     torch.manual_seed(812)
-    reference = torch.nn.ModuleList([_Layer() for _ in range(4)])
+    reference = torch.nn.ModuleList([_Layer() for _ in range(layer_count)])
     actual = deepcopy(reference)
     if checkpoint_layers:
         pytest.importorskip("megatron.core.tensor_parallel")
@@ -75,7 +79,7 @@ def test_activation_offload_transfers_and_preserves_gradients_across_microbatche
         # Unselected/resident groups stay empty; weight views never become CPU saves.
         for index, state in adapter.synchronizer.layer_states.items():
             assert all(tensor.shape != (512, 512) for tensor in state.cpu_tensor_group.tensor_list)
-            if offload_layers is not None and index not in offload_layers:
+            if index >= layer_count - resident_layers or (offload_layers is not None and index not in offload_layers):
                 assert not state.cpu_tensor_group.tensor_list
         with pytest.raises(RuntimeError, match="completed backward"):
             actual[0](y)

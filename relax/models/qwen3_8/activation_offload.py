@@ -4,12 +4,15 @@
 
 Scope ``all_non_moe`` transfers eligible saves from QSA, GDN and PLE layers,
 keeping only native MoE checkpoints. The default ``qsa`` policy is unchanged.
-Neither policy transfers the last two layers, MTP or heads. Small and
+Neither policy transfers the resident tail layers, MTP or heads. Small and
 noncontiguous saves may remain resident under TE's eligibility rules.
 
-The last two decoder layers stay resident to give TE a copy/compute overlap
-window. In the default qsa policy, GDN layers use whole-layer MCore checkpoints, except layers containing
-PLE, which retain selective GDN/MoE checkpoints. QSA layers checkpoint MoE; MTP
+By default the last two decoder layers stay resident to give TE a copy/compute
+overlap window. More resident layers delay forward release and prefetch earlier,
+trading GPU memory for overlap through TE's native scheduler.
+
+In the default qsa policy, GDN layers use whole-layer MCore checkpoints, except
+layers containing PLE, which retain selective GDN/MoE checkpoints. QSA layers checkpoint MoE; MTP
 and heads remain resident. There is no second transfer scheduler. Only
 sequential PP=1 training is supported, with each microbatch's backward
 completed before the next forward.
@@ -128,16 +131,17 @@ class _DecoderOffload:
         offload_layers: set[int] | None = None,
         checkpoint_layers: set[int] | None = None,
     ) -> None:
+        resident_layers = Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_RESIDENT_LAYERS
+        if not 2 <= resident_layers < len(layers):
+            raise ValueError("Activation offload requires 2 <= resident layers < decoder layers")
         from transformer_engine.pytorch import cpu_offload
 
         if version("transformer-engine").split(".")[:2] != ["2", "18"] or cpu_offload.NVTE_CPU_OFFLOAD_V1:
             raise RuntimeError(
                 "Qwen3.8 activation offload requires Transformer Engine 2.18 with NVTE_CPU_OFFLOAD_V1=0"
             )
-        if len(layers) < 3:
-            raise ValueError("Qwen3.8 activation offload needs at least three decoder layers")
         self.context, self.commit = cpu_offload.get_cpu_offload_context(
-            enabled=True, num_layers=len(layers) - 2, model_layers=len(layers), offload_weights=False
+            enabled=True, num_layers=len(layers) - resident_layers, model_layers=len(layers), offload_weights=False
         )
         # TE 2.18 exposes this on its context. Keep the version guard above:
         # this adapter relies on the synchronizer's push/pop implementation.
@@ -234,13 +238,16 @@ def install(chunks: list[torch.nn.Module]) -> None:
     if stack.config.recompute_granularity != "selective" or stack.config.recompute_modules != expected_recompute:
         raise ValueError("Activation offload must configure the Bridge provider before model construction")
     layers = list(stack.layers)
+    resident_layers = Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_RESIDENT_LAYERS
+    if not 2 <= resident_layers < len(layers):
+        raise ValueError("Activation offload requires 2 <= resident layers < decoder layers")
     offload_layers = {
         index for index, layer in enumerate(layers) if isinstance(layer.self_attention, QwenSparseSelfAttention)
     }
     if scope == "all_non_moe":
         offload_layers = set(range(len(layers)))
-    if not any(index < len(layers) - 2 for index in offload_layers):
-        raise ValueError("Activation offload requires a QSA layer before the two resident tail layers")
+    if not any(index < len(layers) - resident_layers for index in offload_layers):
+        raise ValueError("Activation offload requires an eligible layer before the resident tail")
     for index, layer in enumerate(layers):
         if index not in offload_layers and not (
             isinstance(layer.self_attention, GatedDeltaNet) and layer.self_attention.recompute_gdn
@@ -279,15 +286,17 @@ def install(chunks: list[torch.nn.Module]) -> None:
     if scope == "all_non_moe":
         logger.info(
             "Qwen3.8 all_non_moe offload: first %d decoder layers eligible; native MoE recomputation retained. "
-            "Last two layers, MTP and heads remain resident; small/noncontiguous saves may remain on GPU.",
-            len(layers) - 2,
+            "Last %d layers, MTP and heads remain resident; small/noncontiguous saves may remain on GPU.",
+            len(layers) - resident_layers,
+            resident_layers,
         )
         return
     logger.info(
         "Qwen3.8 activation offload enabled for %d/%d QSA layers; %d GDN layers use whole-layer checkpoints. "
-        "PLE layers retain selective checkpoints. Last two layers, MTP and heads have no transfers. "
+        "PLE layers retain selective checkpoints. Last %d layers, MTP and heads have no transfers. "
         "TE retains small/noncontiguous saves; parameter storage stays under FSDP ownership.",
-        sum(index < len(layers) - 2 for index in offload_layers),
+        sum(index < len(layers) - resident_layers for index in offload_layers),
         len(offload_layers),
         len(checkpoint_layers),
+        resident_layers,
     )
