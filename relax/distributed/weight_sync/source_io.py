@@ -15,6 +15,26 @@ from .deadline import time_budget, validate_timeout
 logger = get_logger(__name__)
 
 
+def run_collective_steps(steps, agreement):
+    """Agree on local preparation before each device collective."""
+    while True:
+        request, result, error, done = None, None, None, False
+        try:
+            request = next(steps)
+        except StopIteration as stop:
+            done, result = True, stop.value
+        except Exception as caught:
+            if agreement is None:
+                raise
+            error = f"{type(caught).__name__}: {caught}"
+        if agreement is not None:
+            agreement(error)
+        if done:
+            return result
+        if request is not None:
+            request()
+
+
 def agree_errors(error, group):
     """Exchange a small success flag; gather rank diagnostics only on
     failure."""

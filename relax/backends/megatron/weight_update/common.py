@@ -13,12 +13,13 @@ from megatron.core.transformer.transformer_layer import get_transformer_layer_of
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.megatron.weight_update.train_offload import torch_memory_saver_preloaded
 from relax.distributed.weight_sync import traffic
+from relax.distributed.weight_sync.source_io import run_collective_steps
 from relax.utils.device import is_npu_available
 from relax.utils.misc import get_hf_config
 from relax.utils.types import ParamInfo
 
 
-def _allgather_dim0_uneven(local: torch.Tensor, group) -> torch.Tensor:
+def _allgather_dim0_uneven_steps(local: torch.Tensor, group):
     """Eager all-gather of ``local`` along tensor dim 0 over ``group``,
     tolerating unequal per-rank dim-0 sizes (DTensor ``Shard(0)`` gives the
     trailing ranks a smaller shard when dim 0 does not divide evenly).
@@ -32,25 +33,28 @@ def _allgather_dim0_uneven(local: torch.Tensor, group) -> torch.Tensor:
     collectives, which resolve groups by name and deadlock on the reloaded FSDP
     groups.
     """
-    world = dist.get_world_size(group)
+    world = dist.get_world_size(group) if group is not None else 1
     if world == 1:
+        # Plain PP receivers and replicated parameters join both source-wide checks.
+        yield None
+        yield None
         return local
     local = local.contiguous()
     # Exchange each rank's dim-0 size so we can pad to a common length for all_gather.
     n0 = torch.tensor([local.shape[0]], device=local.device, dtype=torch.long)
     size_bufs = [torch.zeros_like(n0) for _ in range(world)]
-    traffic.all_gather(size_bufs, n0, group=group)
+    yield lambda: traffic.all_gather(size_bufs, n0, group=group)
     sizes = [int(s.item()) for s in size_bufs]  # one-shot sync; weight-sync path, not a hot loop
     max_n = max(sizes)
     if local.shape[0] < max_n:
         pad = torch.zeros((max_n - local.shape[0], *local.shape[1:]), dtype=local.dtype, device=local.device)
         local = torch.cat([local, pad], dim=0)
     bufs = [torch.empty_like(local) for _ in range(world)]
-    traffic.all_gather(bufs, local, group=group)
+    yield lambda: traffic.all_gather(bufs, local, group=group)
     return torch.cat([b[: sizes[r]] for r, b in enumerate(bufs)], dim=0)
 
 
-def fsdp_gather_local_param(param, name: str = ""):
+def fsdp_gather_local_param(param, name: str = "", *, agreement=None):
     """Undo Megatron-FSDP parameter sharding, returning the plain per-TP-rank
     tensor.
 
@@ -86,13 +90,20 @@ def fsdp_gather_local_param(param, name: str = ""):
     engine — non-TP params return straight from here, skipping the TP all-gather
     and the bridge shape checks that would otherwise catch it.
     """
-    data = param.data
-    from torch.distributed.tensor import DTensor  # local import: only needed under Megatron-FSDP
+    from torch.distributed.tensor import DTensor
 
-    if not isinstance(data, DTensor):
+    if agreement is None and not isinstance(param.data, DTensor):
         return param
+    return run_collective_steps(_fsdp_param_steps(param, name), agreement)
 
-    from torch.distributed.tensor import Shard
+
+def _fsdp_param_steps(param, name):
+    from torch.distributed.tensor import DTensor, Shard
+
+    data = param.data
+    if not isinstance(data, DTensor):
+        yield from _allgather_dim0_uneven_steps(data, None)
+        return param
 
     mesh = data.device_mesh
     dim_names = getattr(mesh, "mesh_dim_names", None) or ()
@@ -109,6 +120,7 @@ def fsdp_gather_local_param(param, name: str = ""):
         )
 
     local = data.to_local()
+    fsdp_group = None
     if fsdp_shard_dims:
         shard = placements[fsdp_shard_dims[0]]
         if shard.dim != 0:
@@ -116,7 +128,7 @@ def fsdp_gather_local_param(param, name: str = ""):
                 f"[FSDP weight sync] unexpected FSDP shard dim {shard.dim}, only dim 0 supported"
             )
         fsdp_group = mesh.get_group(fsdp_shard_dims[0])
-        local = _allgather_dim0_uneven(local, fsdp_group)
+    local = yield from _allgather_dim0_uneven_steps(local, fsdp_group)
 
     expected = fsdp_tp_local_shape(data)
     if local.shape != expected:
