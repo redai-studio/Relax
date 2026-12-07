@@ -311,7 +311,9 @@ class ProducerPublication:
                 pending.append(future)
         self._futures = pending
         codec = replay_codec(self.codec)
-        snapshot_dtype = np.dtype(np.uint8 if self.codec in {"bf16-raw-v1", "uint8"} else np.int32)
+        snapshot_dtype = np.dtype(
+            {"bf16-raw-v1": np.uint8, "uint8": np.uint8, "int16": np.int16}.get(self.codec, np.int32)
+        )
         if codec.encoded:
             codec.validate_width(encoded_width)
             row_bytes = encoded_width * snapshot_dtype.itemsize
@@ -322,18 +324,20 @@ class ProducerPublication:
 
         def snapshot(layer: int) -> Any:
             values = snapshot_layer(layer)
-            if self.codec == "uint8":
+            if self.codec in {"uint8", "int16"}:
+                label = "Uint8" if self.codec == "uint8" else "Int16"
                 if (
                     not isinstance(values, np.ndarray)
-                    or values.dtype not in (np.uint8, np.int32, np.int64)
+                    or values.dtype not in (np.uint8, np.int16, np.int32, np.int64)
                     or values.shape != (count, snapshot_columns)
                 ):
-                    raise ValueError("Uint8 MoE replay requires an integer routing snapshot")
-                # These are bounded, completed CPU snapshots. Never narrow GPU
-                # tensors or silently wrap negative / >255 expert indices.
-                if values.min() < 0 or values.max() > 255:
-                    raise ValueError("Uint8 MoE replay expert indices must be in [0, 255]")
-                return values.astype(np.uint8, order="C", copy=True)
+                    raise ValueError(f"{label} MoE replay requires an integer routing snapshot")
+                # Narrow completed CPU snapshots only after checking the full
+                # range. Never wrap a negative or overflowing expert index.
+                maximum = np.iinfo(snapshot_dtype).max
+                if values.min() < 0 or values.max() > maximum:
+                    raise ValueError(f"{label} MoE replay expert indices must be in [0, {maximum}]")
+                return values.astype(snapshot_dtype, order="C", copy=True)
             if (
                 not isinstance(values, np.ndarray)
                 or values.dtype != snapshot_dtype
@@ -346,7 +350,7 @@ class ProducerPublication:
         # Admission still happens before snapshots; packing runs on the writer.
         batch_budget = (
             min(self.writer.capacity_bytes, 1 << 20)
-            if self.codec in {"int32", "uint8"}
+            if self.codec in {"int32", "uint8", "int16"}
             else self.writer.capacity_bytes
         )
         layers_per_batch = max(1, batch_budget // layer_bytes)

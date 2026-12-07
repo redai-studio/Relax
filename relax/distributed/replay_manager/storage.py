@@ -874,13 +874,13 @@ class TQReplayStorage:
         def flush() -> None:
             blocks = self._backend.read(list(pending))
             for plan, block in zip(pending.values(), blocks, strict=True):
-                dtype = np.uint8 if plan.codec == "uint8" else np.int32
+                dtype = {"uint8": np.uint8, "int16": np.int16}.get(plan.codec, np.int32)
                 # New TQ bodies use bytes for every codec. Old/in-process raw
                 # bodies can still arrive as typed int32 arrays.
-                if dtype == np.int32 and block.dtype == np.uint8:
+                if dtype != np.uint8 and block.dtype == np.uint8:
                     if block.shape != (plan.rows, plan.topk * replay_codec(plan.codec).element_bytes):
                         raise RuntimeError("TQ replay body shape/dtype differs from manifest")
-                    block = block.view(np.int32)
+                    block = block.view(dtype)
                 if block.dtype != dtype or block.shape != (plan.rows, plan.topk):
                     raise RuntimeError("TQ replay body shape/dtype differs from manifest")
                 for copy in plan.copies:

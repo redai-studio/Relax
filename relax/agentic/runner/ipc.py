@@ -11,6 +11,7 @@ import ctypes
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -406,6 +407,8 @@ class ManagedAgentProcess:
         self._remaining_timeout = spec.timeout_s
         self._process: Optional[_LauncherProcess] = None
         self._launch_finished = asyncio.Event()
+        self._startup_ready_path: Path | None = None
+        self._startup_nonce = secrets.token_hex(24)
         self._timeout_started: Optional[float] = None
         self._timeout_task: Optional["asyncio.Task[None]"] = None
         self._timed_out = False
@@ -449,6 +452,59 @@ class ManagedAgentProcess:
         if self._timeout_started is not None:
             elapsed += time.monotonic() - self._timeout_started
         return max(0.0, elapsed * 1000)
+
+    async def wait_for_first_ir(
+        self,
+        first_ir_ready: asyncio.Event,
+        *,
+        queue_timeout_s: float,
+        startup_timeout_s: float,
+    ) -> None:
+        """Observe executor grants without resetting the total Session
+        deadline.
+
+        Queued adapters publish a per-execution phase marker. Other agents use
+        only the total first-IR budget enforced by the Session watcher.
+        """
+        queue_deadline = time.monotonic() + queue_timeout_s
+        deadline = None
+        phase = None
+        while not first_ir_ready.is_set():
+            if phase != "startup" and self._startup_ready_path is not None:
+                try:
+                    marker = json.loads(self._startup_ready_path.read_text())
+                except FileNotFoundError:
+                    marker = None
+                if marker is not None:
+                    if marker.get("session_id") != self._session_id or marker.get("nonce") != self._startup_nonce:
+                        raise LauncherProtocolError("Agent startup marker identity differs")
+                    if marker.get("phase") == "queued":
+                        phase, deadline = "queue", queue_deadline
+                    elif marker.get("phase") == "acquired":
+                        acquired_at = float(marker["at_monotonic"])
+                        if not math.isfinite(acquired_at) or acquired_at > time.monotonic():
+                            raise LauncherProtocolError("Agent startup marker has an invalid slot grant time")
+                        if acquired_at <= queue_deadline:
+                            phase, deadline = "startup", acquired_at + startup_timeout_s
+                        else:
+                            phase, deadline = "queue", queue_deadline
+                    else:
+                        raise LauncherProtocolError("Agent startup marker has an invalid phase")
+            remaining = deadline - time.monotonic() if deadline is not None else 0.5
+            if remaining <= 0:
+                if phase == "queue":
+                    raise AgentExecutionError(
+                        f"agent did not acquire an executor slot within {queue_timeout_s:g} seconds",
+                        reason_code="agent_slot_queue_timeout",
+                    )
+                raise AgentExecutionError(
+                    f"agent did not create its first IR within {startup_timeout_s:g} seconds after acquiring a slot",
+                    reason_code="agent_startup_timeout",
+                )
+            try:
+                await asyncio.wait_for(first_ir_ready.wait(), timeout=min(remaining, 0.5))
+            except TimeoutError:
+                pass
 
     async def set_timeout_active(self, active: bool) -> None:
         """Start or pause the process active-time budget."""
@@ -525,6 +581,11 @@ class ManagedAgentProcess:
                     "resource_release_v1" if self._require_resource_release else "default"
                 ),
             }
+            self._startup_ready_path = session_path / "startup-phase.json"
+            env.update(
+                RELAX_AGENT_STARTUP_READY_PATH=str(self._startup_ready_path),
+                RELAX_AGENT_STARTUP_NONCE=self._startup_nonce,
+            )
             if self._require_resource_release:
                 env.update(
                     RELAX_RESOURCE_RELEASE_PATH=str(release_path),

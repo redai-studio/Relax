@@ -102,6 +102,8 @@ sysctl -w user.max_user_namespaces=65536
 
 `config.yaml` 的 `claude_code.max_context_tokens` 设为 131072，脚本读取该值并统一设置训练 sequence length、rollout 和 SGLang context length。默认每轮 64 个 prompt group、每组 8 个 session，共 512 个逻辑训练样本；通过 `--dynamic-sampling-filter-path examples.claude_code_harbor.filters.check_outcome_reward_nonzero_std` 过滤零方差组（全成功或全失败），由现有流水线继续补采，直到凑齐 64 个有效组、512 个逻辑 Session；被拒绝的组不占训练批次名额。过滤器读取各导出的 `outcome_reward` metadata，兼容同一 Session 的多个导出。SC advantage 只减组内均值，不除以标准差，也不拒绝组；移除该过滤参数后，零方差组仍会生成 advantage 并进入训练。
 
+R3 路由回放默认使用全局 512 GiB 预算（`RELAX_REPLAY_CAPACITY_MB=524288`），由 24 个 TQ 存储单元分担。该预算由整个实验共享，不是每个存储单元的额度。TQ 按行索引分片并使用 Ray `SPREAD` 放置；启动后应核对 24 个单元的实际宿主和各节点 NUMA 内存余量，因为分片不保证每个单元字节数相等，`SPREAD` 也不是硬性的一节点一单元约束。
+
 默认 `AGENTIC_RUNTIME_GROUPS=128`、`AGENTIC_PREPARE_GROUPS=8`、`AGENTIC_CONCURRENCY=136`。Runtime 只计算已放行且尚未完成的组，Prepare、Reward 和完成缓冲不计入 128 组目标。组完成或受控失败后补位；每个训练 batch 仍收集 64 个完整组、512 个逻辑 Session，未完成组和 FIFO 完成缓冲交给后续 batch。
 
 Runtime、Reward、完成缓冲和在途交付共同使用有界输出预算，默认最多持有 `128 + 64 = 192` 个尚未交付的组；驻留上限仍为 136。普通 batch 边界在 TQ 和 staleness 条件允许时保持生成开启；权重更新、`max_staleness=2`、下游背压和最终收尾仍会限制补位或暂停。最后一个 batch 和 final backfill 只补足训练欠账。未设置 `--agentic-runtime-groups` 的其他 recipe 保持原调度行为。
@@ -160,8 +162,15 @@ bash scripts/entrypoint/ray-job.sh \
 限制每节点最多 56 个物理 Session。任务先在节点本地 FIFO 中等候，获得槽位后才启动原有
 Harbor agent。设为 0 可关闭物理池并使用原入口；逻辑 Group 窗口由上述参数单独控制。
 每个 Session 物理资源释放后即可归还槽位，不等待其同组其他 Session 结束。Train 和 Eval
-共享同一节点池，Prepare 中已启动的 trial 也占物理槽位；排队时间计入 Runtime 现有的
-1800 秒首请求期限。
+共享同一节点池，Prepare 中已启动的 trial 也占物理槽位。启动监视器分别限制
+排队到物理槽位授予为 1800 秒、获得槽位到首个可用 IR 注册为 1800 秒，
+从 Session 启动监视器开始到首个 IR 注册的总上限为 3600 秒。
+这三个预算直接定义在 `relax/agentic/session/service.py` 的常量中，不增加环境变量或命令行参数。
+入口以匹配本次 Session/nonce 的原子凭据报告排队和槽位授予，后者包含单调时钟时间戳；
+首个 IR 注册即解除启动期限，随后等待 Runtime 放行或模型执行不再消耗启动预算。
+没有物理池的 agent 不报告排队阶段，使用总首请求期限。
+`--agent-timeout=10800` 的 agent 活跃时间预算保持不变；暂停可能拉长墙钟时间，仍需结合
+`agentic/startup/first_ir_waiting_max_s`、超时计数和节点 pending 数检查实际等待。
 
 以下显式配置与 8P8D 脚本默认值相同，Runtime 为 128 组、Prepare 为 8 组：
 
@@ -180,7 +189,9 @@ bash scripts/entrypoint/ray-job.sh \
 池状态位于节点本地 `${HARBOR_SIF_CACHE_ROOT}/session-pools/<run-scope-hash>/`，
 作用域由本轮 submission ID 传入；所有参与进程必须使用相同配额。
 槽位复用要求现有 `ResourceReleaseGuard` 对精确 Session/nonce 发布 `released`：
-已确认 supervisor 退出、后代回收且任务 cgroup 为空。根进程退出、超时或逻辑完成不能替代证明。
+已确认独立 supervisor 退出，且其 subreaper 通过 `waitpid` 的 `ECHILD` 确认全部后代已回收。
+清理凭据还须匹配 Session、nonce、启动 attempt 和 supervisor PID；根进程退出、超时或逻辑完成不能替代证明。
+释放链路不读取 cgroup 文件；CPU／内存／PID 限额仍由 Apptainer 执行。
 Agent 入口先持有资源证明，再由唯一 Environment 接管；在 Admission、配置解析等尚未启动
 环境的阶段失败，也会发布未分配资源的释放证明。IPC 收到 owner 校验后的 `release_ack`
 才删除 Session 目录；断连不代表确认，未确认的凭据与诊断保留。该 ACK 使用独立的 v3

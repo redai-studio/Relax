@@ -117,7 +117,9 @@ _AGENT_CLEANUP_TIMEOUT_S = 150.0
 _RESOURCE_CLEANUP_TIMEOUT_S = 300.0
 # Bound startup even while the active-time budget is not running yet. This is
 # per Session execution, and ends when its first usable IR is registered.
-_FIRST_IR_TIMEOUT_S = 1800.0
+_FIRST_IR_TIMEOUT_S = 3600.0
+_AGENT_SLOT_QUEUE_TIMEOUT_S = 1800.0
+_AGENT_STARTUP_TIMEOUT_S = 1800.0
 # One final abort (2s) plus all three close windows (6.5s), with join slack.
 _SHUTDOWN_CLEANUP_GRACE_S = 10.0
 _ADMISSION_SHUTDOWN_TIMEOUT_S = 5.0
@@ -3517,7 +3519,17 @@ class AgenticSessionShard:
     ) -> None:
         """Watch one process and finalize its Session result."""
 
-        first_ir = asyncio.create_task(session.first_ir_ready.wait())
+        process = getattr(session.resources, "process", None)
+        wait_for_first_ir = getattr(process, "wait_for_first_ir", None)
+        first_ir = asyncio.create_task(
+            wait_for_first_ir(
+                session.first_ir_ready,
+                queue_timeout_s=_AGENT_SLOT_QUEUE_TIMEOUT_S,
+                startup_timeout_s=_AGENT_STARTUP_TIMEOUT_S,
+            )
+            if wait_for_first_ir is not None
+            else session.first_ir_ready.wait()
+        )
         try:
             done, _ = await asyncio.wait(
                 (process_wait, first_ir), timeout=_FIRST_IR_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED
@@ -3527,10 +3539,17 @@ class AgenticSessionShard:
             await asyncio.gather(first_ir, return_exceptions=True)
         if session.phase is not SessionPhase.ACTIVE or self._session_records.get(session.session_id) is not session:
             return
-        if not done and not session.first_ir_ready.is_set() and not process_wait.done():
+        startup_error = first_ir.exception() if first_ir in done and not first_ir.cancelled() else None
+        if process_wait in done:
+            process_error = await asyncio.shield(process_wait)
+        elif startup_error is not None:
+            if isinstance(startup_error, AgentExecutionError):
+                self._record_startup_event(session, "timeout")
+            process_error = startup_error
+        elif not done and not session.first_ir_ready.is_set() and not process_wait.done():
             self._record_startup_event(session, "timeout")
             process_error = AgentExecutionError(
-                f"agent did not create its first IR within {_FIRST_IR_TIMEOUT_S:g} seconds",
+                f"agent did not create its first IR within the total budget of {_FIRST_IR_TIMEOUT_S:g} seconds",
                 reason_code="agent_startup_timeout",
             )
         else:

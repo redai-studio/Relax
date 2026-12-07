@@ -136,12 +136,15 @@ export RELAX_HC_MCORE_PRECISION_SCOPE="${RELAX_HC_MCORE_PRECISION_SCOPE:-both}"
 export RELAX_QWEN38_PLE_MCORE_GATE="${RELAX_QWEN38_PLE_MCORE_GATE:-1}"
 export RELAX_QWEN38_HC_FIXED_DOWN="${RELAX_QWEN38_HC_FIXED_DOWN:-1}"
 export RELAX_MOE_MCORE_WEIGHTED_ACTIVATION="${RELAX_MOE_MCORE_WEIGHTED_ACTIVATION:-1}"
-export SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE="${SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE:-1}"
+# Auto-selected MoE runners may not support the Triton-only shared reduction path.
+export SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE="${SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE:-0}"
 # Keep the former, differently rounded experimental paths disabled.
 export RELAX_GDN_MATCH_TRAINING_CONV=0
 export RELAX_HC_MATCH_TRAINING=0
 export RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT=0
 export RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT=0
+# R3 encoded route bodies share one global budget for the run.
+export RELAX_REPLAY_CAPACITY_MB="${RELAX_REPLAY_CAPACITY_MB:-524288}"
 unset MC_FORCE_TCP
 RUNTIME_ENV_JSON="$(python3 - <<'PY'
 import json
@@ -163,6 +166,7 @@ env.update(
 for name in (
     "RELAX", "PYTHONPATH", "PATH", "MCORE_QSA_SPARSE_BACKEND",
     "RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD",
+    "RELAX_REPLAY_CAPACITY_MB",
     "QWEN38_PLE_CPU_OFFLOAD", "NVTE_FLASH_ATTN_V2", "NVTE_FLASH_ATTN_V3",
     "NVTE_FLASH_ATTN_V4", "EP_DISABLE_GIN", "NVSHMEM_DISABLE_NCCL",
     "NCCL_P2P_PXN_LEVEL", "NCCL_NVLS_ENABLE",
@@ -199,7 +203,7 @@ RESOURCE_ARGS=(
     --actor-num-gpus-per-node 8
     --fully-async
     --max-staleness 2
-    --num-data-storage-units 1
+    --num-data-storage-units 24
     --num-iters-per-train-update 1
     --update-weights-interval 1
     --update-weight-buffer-size 268435456
@@ -267,6 +271,7 @@ SCORE_CENTERING_ARGS=(
     --score-centering-is tis
     --score-centering-tis-clip 2
     --use-rollout-logprobs
+    --use-rollout-routing-replay
     --get-mismatch-metrics
     --calculate-per-token-loss
     --entropy-coef 0
@@ -346,13 +351,10 @@ SGLANG_ARGS=(
     --sglang-config "${SGLANG_CONFIG}"
     --sglang-served-model-name relax_model
     --sglang-load-format dummy
-    --sglang-pp-size 1
     --sglang-enable-dp-attention
     --sglang-dp-size 2
     --sglang-ep-size 8
     --sglang-kv-cache-dtype fp8_e4m3
-    --sglang-linear-attn-prefill-backend triton
-    --sglang-moe-runner-backend triton
     --sglang-mem-fraction-static 0.78
     --sglang-context-length "${MAX_CONTEXT_TOKENS}"
     --sglang-max-running-requests 128
