@@ -47,7 +47,7 @@ Rollout 当前配置开启 full decode CUDA Graph，捕获 batch 上限为 64；
 export MODEL_DIR=/path/to/Qwen4-35B-A3B
 export DATA_DIR=/path/to/data
 export SAVE_DIR=/path/to/qwen4-dapo/output
-bash examples/models/qwen4/scripts/run-qwen4-dapo-epoch-16xh800.sh
+bash examples/models/qwen4/scripts/run-qwen4-dapo-16xh800.sh
 ```
 
 脚本建立 `ray-job.sh` 环境并提交训练，由公共训练入口解析参数并加载模型与数据。默认阻塞跟随日志。`DRY_RUN=1 MEGATRON=<镜像中的路径>` 只打印训练命令，不能证明 GPU 可运行。
@@ -61,7 +61,7 @@ bash examples/models/qwen4/scripts/run-qwen4-dapo-epoch-16xh800.sh
 ```bash
 export EXP_NAME=qwen4-dapo-raw-bf16kv-50steps-16h800-t2p2c1e8
 export NUM_ROLLOUT=50
-bash examples/models/qwen4/scripts/run-qwen4-dapo-epoch-16xh800.sh \
+bash examples/models/qwen4/scripts/run-qwen4-dapo-16xh800.sh \
     --load "${MODEL_DIR}" \
     --save-interval 20
 ```

@@ -3,7 +3,7 @@
 # Qwen4 DAPO text RL: native checkpoint, 2x8 H800, frozen PLE, BF16 KV.
 # Requires the native Qwen4 runtime patches; not Miles' FP4 KV reproduction.
 # See ../README.md for launch and acceptance checks.
-# Usage: NUM_ROLLOUT=50 bash examples/models/qwen4/scripts/run-qwen4-dapo-epoch-16xh800.sh
+# Usage: NUM_ROLLOUT=50 bash examples/models/qwen4/scripts/run-qwen4-dapo-16xh800.sh
 set -eo pipefail
 set +x
 
