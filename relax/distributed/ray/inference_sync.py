@@ -150,7 +150,6 @@ def complete_inference_step(
     has_rollout: bool,
     managed: bool,
     settle: Callable[[list], list] = wait_all,
-    weights_updated: bool = False,
 ) -> None:
     """Coordinate the same post-training stages with or without recovery."""
     if is_offline_mode(config):
@@ -171,15 +170,14 @@ def complete_inference_step(
             _end_rollout_update(config, step, managed=managed)
             settle(train_group.async_inference_call("finish_training_metrics", step))
             return
-    if not weights_updated:
-        if config.fully_async and not config.hybrid:
-            refs = train_group.async_update_weights_fully_async(
-                step, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only
-            )
-        else:
-            refs = train_group.async_update_weights()
-        settle_weights = wait_all if getattr(config, "inference_recovery", False) else settle
-        settle_weights(refs)
+    if config.fully_async and not config.hybrid:
+        refs = train_group.async_update_weights_fully_async(
+            step, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only
+        )
+    else:
+        refs = train_group.async_update_weights()
+    settle_weights = wait_all if getattr(config, "inference_recovery", False) else settle
+    settle_weights(refs)
     if not asynchronous:
         settle(train_group.async_inference_call("finish_training_metrics", step))
     _evaluate_rollout(config, step, asynchronous=asynchronous, managed=managed)

@@ -271,6 +271,7 @@ def test_hybrid_training_uses_the_same_stages_with_or_without_recovery(enabled):
     [
         ("colocate", "success"),
         ("shard_p2p", "success"),
+        ("shard_p2p", "training_error"),
         ("colocate", "paused"),
         ("hybrid", "success"),
         ("fully_async", "success"),
@@ -297,9 +298,9 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
     gate = recovery.RecoveryGate(SimpleNamespace(inference_recovery_state=state if enabled else None), "actor")
 
     def settle(refs):
-        (event,) = refs
+        event = refs[0]
         events.append(event)
-        if (event == "tail" and outcome == "tail_error") or (event == "training" and outcome == "training_error"):
+        if "failed_training" in refs or (event == "tail" and outcome == "tail_error"):
             raise RuntimeError("rank failed")
 
     monkeypatch.setattr(recovery.ray, "get", lambda value, **kw: settle(value) if isinstance(value, list) else value)
@@ -310,13 +311,11 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
     monkeypatch.setattr(inference_sync, "check_services_health", Mock(return_value=(True, False)))
     execute = actor_module.Actor.func_or_class._execute_training
     rank = Mock()
-    in_worker = mode == "shard_p2p" and not enabled
     use_shard_p2p = mode == "shard_p2p"
     if use_shard_p2p:
         mode = "colocate"
-    train = {"colocate": rank.train, "hybrid": rank.train_hybrid, "fully_async": rank.train_async}[mode]
-    if in_worker:
-        train = rank.train_and_update_weights
+    train_method = {"colocate": "train", "hybrid": "train_hybrid", "fully_async": "train_async"}[mode]
+    train = getattr(rank, train_method)
     train.remote.return_value = "training"
 
     def send_weights(rollout_id, rollout_only=False, actor_fwd_only=False):
@@ -332,6 +331,10 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
     rank.finish_training_after_skipped_sync.remote.return_value = "skipped_sync"
     group = object.__new__(RayTrainGroup)
     group._actor_handlers = [rank]
+    if outcome == "training_error":
+        failed_rank = Mock()
+        getattr(failed_rank, train_method).remote.return_value = "failed_training"
+        group._actor_handlers.append(failed_rank)
     actor = SimpleNamespace(
         config=SimpleNamespace(
             hybrid=mode == "hybrid",
@@ -364,8 +367,7 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
         if outcome != "paused":
             if mode != "colocate":
                 expected += ["wait_recorded"]
-            if not in_worker:
-                expected += ["tail"]
+            expected += ["tail"]
             if outcome == "success":
                 if mode == "colocate":
                     expected += ["flushed"]
@@ -380,6 +382,10 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
             expected += ["save"]
     assert events == expected
     train.remote.assert_called_once_with(4)
+    if outcome == "training_error":
+        for worker in group._actor_handlers:
+            worker.update_weights.remote.assert_not_called()
+            worker.update_weights_fully_async.remote.assert_not_called()
 
 
 @pytest.mark.parametrize(

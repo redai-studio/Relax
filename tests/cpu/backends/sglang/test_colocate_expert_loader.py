@@ -126,6 +126,20 @@ def _seed(transfer, delivery, *, audit_native=True):
     return confirm
 
 
+def test_planned_tied_head_binds_under_its_negotiated_name():
+    from relax.backends.sglang.shard_p2p_weight_loader import _parameters, target_shapes
+    from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import validate_target_layouts
+
+    model = torch.nn.Module()
+    model.first = torch.nn.Linear(2, 3, bias=False, dtype=torch.bfloat16)
+    model.lm_head = model.first
+    geometry = dict(expert_enabled=False, ordinary_targets={"lm_head.weight": [3, 2]})
+
+    parameters = _parameters(model, geometry)
+    assert validate_target_layouts(parameters, target_shapes(geometry)) == {"lm_head.weight": {"nbytes": 12}}
+    assert parameters["lm_head.weight"] is model.first.weight
+
+
 def test_compact_seed_publishes_version_after_apply(transfer, delivery):
     model, parameters, _, _, update = transfer
     for parameter in parameters.values():

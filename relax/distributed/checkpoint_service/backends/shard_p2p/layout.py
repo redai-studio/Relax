@@ -3,7 +3,6 @@
 """Actual source coordinates and native weight layouts for expert, vocabulary
 and TP shards."""
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -97,14 +96,6 @@ class ExpertGeometry:
             raise ValueError("Unknown native expert projection")
         return count, self.hidden, width
 
-    def canonical_shape(self, projection: str, count: int) -> tuple[int, int, int]:
-        self.native_shape(projection, count)
-        return (
-            (count, 2 * self.intermediate, self.hidden)
-            if projection == "gate_up"
-            else (count, self.hidden, self.intermediate)
-        )
-
     def component_regions(
         self,
         expert: int,
@@ -145,30 +136,3 @@ class ExpertGeometry:
                 (expert * 2 * width + slot * width) * self.hidden,
             )
         return source, target
-
-    def native_block_regions(self, projection: str, begin: int, count: int) -> tuple[TensorRegion, TensorRegion]:
-        tail = self.native_shape(projection, count)[1:]
-        if type(begin) is not int or begin < 0 or begin + count > self.num_experts:
-            raise ValueError("Native expert block exceeds expert ownership")
-        width = math.prod(tail)
-        return (
-            TensorRegion(MatrixShard((begin, 0), (count, width)), width, 2),
-            TensorRegion(MatrixShard((0, 0), (self.num_experts, width)), width, 2),
-        )
-
-    def block_copy_slices(self, projection: str, count: int, target_rank: int) -> tuple:
-        self.native_shape(projection, count)
-        if type(target_rank) is not int or not 0 <= target_rank < self.target_tp:
-            raise ValueError("Invalid target TP rank")
-        width = self.intermediate // self.target_tp
-        begin = target_rank * width
-        all_experts = slice(None)
-        if projection == "down":
-            return (((all_experts, all_experts, slice(begin, begin + width)), (...,)),)
-        return tuple(
-            (
-                (all_experts, slice(part * self.intermediate + begin, part * self.intermediate + begin + width)),
-                (all_experts, slice(slot * width, (slot + 1) * width)),
-            )
-            for part, slot in ((0, int(self.up_proj_first)), (1, int(not self.up_proj_first)))
-        )

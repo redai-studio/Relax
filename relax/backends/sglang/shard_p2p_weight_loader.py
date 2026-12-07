@@ -5,6 +5,7 @@ agreement."""
 import json
 import re
 from collections.abc import Sequence
+from contextlib import suppress
 from uuid import uuid4
 
 import torch
@@ -71,11 +72,16 @@ def target_shapes(geometry: dict) -> dict:
 
 def _parameters(model: torch.nn.Module, geometry: dict) -> dict:
     shapes = target_shapes(geometry)
-    return {
+    parameters = {
         name: value
         for name, value in model.named_parameters()
         if name in shapes or geometry.get("expert_enabled", True) and _NATIVE_EXPERT.fullmatch(name)
     }
+    # The plan can select a name that enumeration deduplicated.
+    for name in shapes.keys() - parameters.keys():
+        with suppress(AttributeError):
+            parameters[name] = model.get_parameter(name)
+    return parameters
 
 
 def refresh_native_metadata(model: torch.nn.Module, geometry: dict) -> None:
