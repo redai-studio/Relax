@@ -456,9 +456,14 @@ def test_score_centering_requires_matching_raw_images_and_training_features():
     with pytest.raises(ValueError, match="pixel_values"):
         validate_score_centering_sample(sample, 2, vocab_size=8)
     sample.multimodal_inputs = {"images": []}
-    sample.multimodal_train_inputs = {"pixel_values": np.zeros((1, 3, 2, 2))}
-    with pytest.raises(ValueError, match="matching rollout images"):
-        validate_score_centering_sample(sample, 2, vocab_size=8)
+    for features in (
+        {"pixel_values": np.zeros((1, 3, 2, 2))},
+        {"image_grid_thw": [[1, 2, 2]]},
+        {"pixel_values": [], "other": [1]},
+    ):
+        sample.multimodal_train_inputs = features
+        with pytest.raises(ValueError, match="matching rollout images"):
+            validate_score_centering_sample(sample, 2, vocab_size=8)
 
 
 def test_score_centering_capture_resolves_real_model_vocab_once(monkeypatch):

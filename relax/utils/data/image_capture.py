@@ -2,24 +2,7 @@
 
 """Token alignment for image-conditioned generation and text policy losses."""
 
-from argparse import Namespace
 from typing import Any
-
-
-def validate_image_capture_args(args: Namespace) -> None:
-    keys = getattr(args, "multimodal_keys", None)
-    if not keys:
-        return
-    if set(keys) != {"image"}:
-        raise ValueError("Image policy capture supports images only")
-    if (
-        getattr(args, "use_agentic_rollout", False)
-        or getattr(args, "custom_generate_function_path", None)
-        or getattr(args, "custom_convert_samples_to_train_data_path", None)
-        or getattr(args, "rollout_function_path", None)
-        not in (None, "relax.engine.rollout.sglang_rollout.generate_rollout")
-    ):
-        raise ValueError("Image policy capture requires the standard SGLang rollout and data conversion")
 
 
 def image_inputs(multimodal_inputs: dict | None) -> list:
@@ -30,14 +13,25 @@ def image_inputs(multimodal_inputs: dict | None) -> list:
     return media.get("images") or []
 
 
+def _has_content(value: Any) -> bool:
+    if value is None:
+        return False
+    if hasattr(value, "numel"):
+        return value.numel() > 0
+    try:
+        return len(value) > 0
+    except TypeError:
+        return True  # An unsized scalar is a feature, even when its value is zero.
+
+
 def validate_image_features(media: dict | None, train_inputs: dict | None) -> None:
     images = image_inputs(media)
     features = train_inputs or {}
-    pixels = features.get("pixel_values")
     if images:
+        pixels = features.get("pixel_values")
         if pixels is None or len(pixels) == 0:
             raise ValueError("Image policy capture requires training pixel_values for the rollout images")
-    elif pixels is not None and len(pixels) > 0:
+    elif any(_has_content(value) for value in features.values()):
         raise ValueError("Image policy capture requires matching rollout images for training features")
 
 
