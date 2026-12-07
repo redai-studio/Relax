@@ -36,12 +36,24 @@ def test_advantage_uses_this_updates_student_forward():
         "calculate_per_token_loss",
         "use_routing_replay",
         "use_rollout_routing_replay",
+        "colocate",
+        "offload",
+        "offload_train",
+        "sft_wholepack",
+        "log_multi_turn",
     ],
 )
 def test_offline_objective_rejects_incompatible_options(option):
     value = "rollout.pt" if option == "load_debug_rollout_data" else True
     with pytest.raises(ValueError, match=option):
         validate_lightning_opd_args(_lightning_opd_args(**{option: value}))
+
+
+def test_lightning_opd_requires_gloo_process_groups():
+    validate_lightning_opd_args(_lightning_opd_args(use_gloo_process_groups=True))
+    # Step metrics are gathered over the data-parallel Gloo group.
+    with pytest.raises(ValueError, match="Gloo"):
+        validate_lightning_opd_args(_lightning_opd_args(use_gloo_process_groups=False))
 
 
 def _lightning_opd_args(**overrides):

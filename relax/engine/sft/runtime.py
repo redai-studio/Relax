@@ -144,6 +144,8 @@ def validate_lightning_opd_args(args: Namespace) -> None:
         raise ValueError(
             "lightning_opd rejects over-length trajectories while loading and does not support --sft-oversize-strategy"
         )
+    if not getattr(args, "use_gloo_process_groups", True):
+        raise ValueError("lightning_opd gathers data-parallel metrics over Gloo and requires Gloo process groups")
     conflicts = (
         "debug_rollout_only",
         "debug_train_only",
@@ -172,6 +174,13 @@ def validate_lightning_opd_args(args: Namespace) -> None:
         "custom_pg_loss_reducer_function_path",
         "fully_async",
         "hybrid",
+        # Without a rollout engine, colocation and offload only snapshot weights to CPU after every step.
+        "colocate",
+        "offload",
+        "offload_train",
+        # The SFT wholepack sampler and multi-turn rollout metrics do not apply to fixed trajectories.
+        "sft_wholepack",
+        "log_multi_turn",
         "multimodal_keys",
         "mtp_only_training",
         "enable_mtp_training",
