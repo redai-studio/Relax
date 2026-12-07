@@ -9,7 +9,7 @@ import string
 import uuid
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -2501,12 +2501,19 @@ def _hf_export_reference(args: Namespace) -> str:
     return reference
 
 
-def _prepare_hf_export_marker(
-    args: Namespace, marker: Path, native_source: str, rollout_id: int, resume_final: bool
-) -> tuple[bytes | None, bool]:
+def _prepare_final_hf_export(
+    args: Namespace, destination: Path, native_source: str, rollout_id: int, resume_final: bool, resources: ExitStack
+) -> tuple[Path, bytes | None, bool]:
+    from relax.utils.hf_export import prepare_hf_export_staging
+
+    destination = destination.resolve()
     root = Path(native_source)
     iteration = f"iter_{rollout_id:07d}"
     native_dir = root if root.name == iteration else root / iteration
+    for protected in (native_dir, args.hf_checkpoint, args.ref_load):
+        if protected and Path(protected).resolve().is_relative_to(destination):
+            raise ValueError(f"HF export directory {destination} contains a checkpoint source: {protected}")
+    staging = prepare_hf_export_staging(destination, resources)
     try:
         mtime = (native_dir / ".metadata").stat().st_mtime_ns
     except FileNotFoundError:
@@ -2518,20 +2525,19 @@ def _prepare_hf_export_marker(
         signature = json.dumps(fields, sort_keys=True).encode()
     if resume_final and signature is not None:
         try:
-            if marker.read_bytes() == signature:
-                return signature, True
+            if (destination / ".relax-export-complete").read_bytes() == signature:
+                return staging, signature, True
         except FileNotFoundError:
             pass
-    marker.unlink(missing_ok=True)
-    return signature, False
+    return staging, signature, False
 
 
-def _run_hf_marker_io(operation: Callable[[], Any]) -> Any:
+def _run_hf_writer_io(operation: Callable[[], Any], phase: str) -> Any:
     if not torch.distributed.is_initialized():
         return operation()
     from relax.engine.lora_versions.training import run_on_training_rank_zero
 
-    return run_on_training_rank_zero(operation, phase="HF export completion marker")
+    return run_on_training_rank_zero(operation, phase=phase)
 
 
 def save_hf_model(
@@ -2553,17 +2559,21 @@ def save_hf_model(
         mpu.get_data_parallel_rank(with_context_parallel=True) == 0 and mpu.get_tensor_model_parallel_rank() == 0
     )
 
+    writer_resources = ExitStack()
     try:
         from megatron.bridge import AutoBridge
 
-        path = _resolve_save_hf_path(args.save_hf, rollout_id)
+        destination = _resolve_save_hf_path(args.save_hf, rollout_id)
+        path = destination
 
         is_export_writer = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
-        completion = path / ".relax-export-complete"
         source = None
         if native_source:
-            source, complete = _run_hf_marker_io(
-                lambda: _prepare_hf_export_marker(args, completion, native_source, rollout_id, resume_final)
+            path, source, complete = _run_hf_writer_io(
+                lambda: _prepare_final_hf_export(
+                    args, destination, native_source, rollout_id, resume_final, writer_resources
+                ),
+                "HF export preparation",
             )
             if complete:
                 return
@@ -2571,7 +2581,7 @@ def save_hf_model(
             logger.info(f"Saving model in HuggingFace format to {path}")
 
         from relax.models.qwen3_8.precision import get_bf16_reference_loader, is_qwen_fp8_source
-        from relax.utils.hf_export import write_bf16_export_config
+        from relax.utils.hf_export import publish_hf_export, write_bf16_export_config
 
         export_reference = _hf_export_reference(args)
         bridge = AutoBridge.from_hf_pretrained(export_reference, trust_remote_code=True)
@@ -2645,38 +2655,50 @@ def save_hf_model(
         # Vision is not supplemented here -- it goes in through the generator above, or
         # not at all. Bridge writes on WORLD rank 0, so reconcile there. FP8 has its own
         # streaming index and is skipped.
-        if (allow_missing_mtp_keys or allow_missing_vision_keys) and is_export_writer and not save_fp8:
-            reconcile_hf_export_index(
-                str(path),
-                reference_hf_dir=export_reference,
-                supplement_mtp=allow_missing_mtp_keys,
-                bf16_reference_weight=bf16_reference,
-            )
+        def finalize_weights():
+            if (allow_missing_mtp_keys or allow_missing_vision_keys) and not save_fp8:
+                reconcile_hf_export_index(
+                    str(path),
+                    reference_hf_dir=export_reference,
+                    supplement_mtp=allow_missing_mtp_keys,
+                    bf16_reference_weight=bf16_reference,
+                )
 
-        if bf16_artifacts and is_export_writer:
-            write_bf16_export_config(path / "config.json")
+            if bf16_artifacts:
+                write_bf16_export_config(path / "config.json")
 
-        if save_fp8 and is_export_writer and fp8_writer is not None:
-            _apply_fp8_quantization_config(
-                str(path / "config.json"),
-                args.save_hf_fp8_quant_mode,
-                args.save_hf_fp8_block_size,
-                fp8_writer.result.modules_to_not_convert,
-            )
+            if save_fp8 and fp8_writer is not None:
+                _apply_fp8_quantization_config(
+                    str(path / "config.json"),
+                    args.save_hf_fp8_quant_mode,
+                    args.save_hf_fp8_block_size,
+                    fp8_writer.result.modules_to_not_convert,
+                )
+
+        _run_hf_writer_io(finalize_weights, "HF export post-processing")
 
         if is_lora_enabled(args):
             _save_lora_to_checkpoint(model, str(path), args, bridge=bridge)
-        if should_log:
-            logger.info(f"Successfully saved HuggingFace model to {path}")
+        if native_source:
 
-        if source:
-            _run_hf_marker_io(lambda: completion.write_bytes(source))
+            def publish():
+                if source is not None:
+                    (path / ".relax-export-complete").write_bytes(source)
+                publish_hf_export(path, destination.resolve())
+
+            _run_hf_writer_io(publish, "HF export publication")
+        if should_log:
+            logger.info(f"Successfully saved HuggingFace model to {destination}")
         if is_export_writer:
-            _invoke_save_hf_post_hook(args, path, rollout_id, is_lora=is_lora_enabled(args), force_sync=force_sync)
+            _invoke_save_hf_post_hook(
+                args, destination, rollout_id, is_lora=is_lora_enabled(args), force_sync=force_sync
+            )
     except Exception as e:
         if should_log:
             logger.error(f"Failed to save HuggingFace format: {e}")
         raise
+    finally:
+        writer_resources.close()
 
 
 def initialize_model_and_optimizer(
