@@ -2,6 +2,7 @@
 """Protect expert contributions to FSDP norms with real CPU DTensors and
 groups."""
 
+from contextlib import ExitStack
 from datetime import timedelta
 from time import monotonic
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ import torch.multiprocessing as mp
 
 def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
     from megatron.core import optimizer as factory
+    from megatron.core import parallel_state, tensor_parallel
     from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import (
         ParamAndGradBuffer,
         make_fsdp_dtensor,
@@ -100,15 +102,32 @@ def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
                     wrapper.config = config
                     return wrapper
 
-                with (
-                    patch.object(factory, "FP32Optimizer", cpu_wrapper),
-                    patch.object(
-                        factory.parallel_state, "get_tensor_model_parallel_group", return_value=dist.group.WORLD
-                    ),
-                    patch.object(factory.parallel_state, "get_expert_tensor_parallel_group", legacy_expert_group),
-                ):
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(factory, "FP32Optimizer", cpu_wrapper))
+                    if hasattr(factory, "parallel_state"):
+                        stack.enter_context(
+                            patch.object(
+                                parallel_state, "get_tensor_model_parallel_group", return_value=dist.group.WORLD
+                            )
+                        )
+                        stack.enter_context(
+                            patch.object(parallel_state, "get_expert_tensor_parallel_group", legacy_expert_group)
+                        )
+                    else:
+                        # New Core resolves default Megatron groups through this
+                        # factory. No distributed training initialization is needed here.
+                        def legacy_collection():
+                            assert collection_kind == "legacy"
+                            return SimpleNamespace(tp=dist.group.WORLD, expt_tp=expert_group)
+
+                        stack.enter_context(
+                            patch.object(factory.ProcessGroupCollection, "use_mpu_process_groups", legacy_collection)
+                        )
                     optimizer = factory._get_megatron_optimizer_based_on_param_groups(
-                        config=factory.OptimizerConfig(), model_chunks=[], param_groups=[], pg_collection=collection
+                        config=factory.OptimizerConfig(),
+                        model_chunks=[torch.nn.Module()],
+                        param_groups=[],
+                        pg_collection=collection,
                     )
                 optimizer.config.use_precision_aware_optimizer = decoupled
                 for name, _, _, _, value in specs:
@@ -137,8 +156,8 @@ def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
                 converted["expert_weight"].allreduce = True
                 converted["expert_weight"].reset_attribute()
                 assert converted["expert_weight"].allreduce is False
-                # Ordinary optimizers retain their existing expert norm policy;
-                # only FSDP parameters opt into the explicit expert TP group.
+                # The newer Core pin also filters ordinary expert replicas using
+                # ETP. Preserve each pin's existing policy outside FSDP.
                 for name, _, _, _, value in specs:
                     originals[name].grad = None if value is None else torch.tensor([value])
                 ordinary_grads = MegatronOptimizer._filter_grads_for_norm(optimizer, list(originals.values()))
@@ -146,7 +165,13 @@ def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
                     (grad.double().square().sum() for grad in ordinary_grads), torch.zeros((), dtype=torch.float64)
                 )
                 dist.all_reduce(ordinary_squared_norm, group=dist.group.WORLD)
-                assert ordinary_squared_norm.item() == (140.0 if expert_tp_size == 1 else 127.0)
+                if hasattr(tensor_parallel, "param_is_not_gtp_duplicate"):
+                    ordinary_expected = (
+                        (66.0 if collection_kind == "missing_expert_group" else 140.0) if expert_tp_size == 1 else 91.0
+                    )
+                else:
+                    ordinary_expected = 140.0 if expert_tp_size == 1 else 127.0
+                assert ordinary_squared_norm.item() == ordinary_expected
     finally:
         dist.destroy_process_group()
 

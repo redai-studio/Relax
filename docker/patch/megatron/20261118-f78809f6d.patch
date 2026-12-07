@@ -4142,7 +4142,7 @@ index 35f05a1..da0f02d 100644
                  model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
              ):
 diff --git a/megatron/core/optimizer/optimizer.py b/megatron/core/optimizer/optimizer.py
-index ffab708..bb714ef 100644
+index ffab708..e477aa3 100644
 --- a/megatron/core/optimizer/optimizer.py
 +++ b/megatron/core/optimizer/optimizer.py
 @@ -372,6 +372,14 @@ class MegatronOptimizer(ABC):
@@ -4171,7 +4171,7 @@ index ffab708..bb714ef 100644
 -            )
 +            if is_fsdp:
 +                # FSDP placements, not legacy TE flags, identify actual TP shards.
-+                norm_tp_group = getattr(self, 'expert_tp_group' if is_expert else 'tp_group', None)
++                norm_tp_group = getattr(self, 'fsdp_expert_tp_group' if is_expert else 'tp_group', None)
 +                is_not_tp_duplicate = (
 +                    param._megatron_fsdp_is_tp_sharded
 +                    or (is_expert and norm_tp_group is None)
@@ -11204,10 +11204,20 @@ index 13045e1..4b0fd51 100644
 +        self.restore_param_group_scheduler_overrides()
          self.step(increment=num_steps)
 diff --git a/megatron/core/optimizer/__init__.py b/megatron/core/optimizer/__init__.py
-index 60b7c91..5752fa4 100644
+index 60b7c91..800078a 100644
 --- a/megatron/core/optimizer/__init__.py
 +++ b/megatron/core/optimizer/__init__.py
-@@ -1200,11 +1200,11 @@ def get_megatron_optimizer(
+@@ -707,6 +707,9 @@ def _get_megatron_optimizer_based_on_param_groups(
+     # TODO(M4): plumb TP groups through optimizer constructors so these setattrs disappear.
+     setattr(optimizer, 'tp_group', tp_group)
+     setattr(optimizer, 'expert_tp_group', expert_tp_group)
++    # MFSDP can identify expert shards from their placements. When an explicit
++    # collection omits ETP, its dense TP group cannot identify expert replicas.
++    setattr(optimizer, 'fsdp_expert_tp_group', getattr(pg_collection, 'expt_tp', None))
+     # The GTP axes this optimizer's params are sharded over. Taken from the collection rather
+     # than MPU because a MIMO module owns its axes through its own grid and leaves the MPU
+     # globals unset, where the duplicate filter would read rank 0 everywhere.
+@@ -1200,11 +1203,11 @@ def get_megatron_optimizer(
      model_chunk_offset = 0
      ddp_config = model_chunks[0].ddp_config  # Use the first model chunk's DDP config
      if ddp_config.use_megatron_fsdp:
@@ -11224,7 +11234,7 @@ index 60b7c91..5752fa4 100644
              # Hybrid FSDP that shards the optimizer state over DP-Outer leaves each optimizer
              # instance with a distinct slice of the gradient instead of a replica of it, so the
              # stats have to be reduced over every instance to cover the whole gradient.
-@@ -1258,6 +1258,13 @@ def get_megatron_optimizer(
+@@ -1258,6 +1261,13 @@ def get_megatron_optimizer(
                  distributed_optimizer_instance_id=distributed_optimizer_instance_id,
                  pg_collection=pg_collection,
              )

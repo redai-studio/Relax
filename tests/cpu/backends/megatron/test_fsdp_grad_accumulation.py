@@ -66,9 +66,20 @@ def _worker(rank, rendezvous, output):
                 container = SimpleNamespace(
                     ddp_config=config,
                     mp_policy=MixedPrecisionPolicy(grad_comm_dtype=comm_dtype),
-                    parameter_groups=[SimpleNamespace(main_grad_buffer=buffer, params=params, hsdp_comm_gbuf=None)],
+                    parameter_groups=[
+                        SimpleNamespace(
+                            main_grad_buffer=buffer,
+                            params=params,
+                            hsdp_comm_gbuf=None,
+                            hfsdp_helper_gbuf=None,
+                            sharding_strategy=config.data_parallel_sharding_strategy,
+                            is_expert_param=False,
+                        )
+                    ],
                     num_buckets=1,
-                    dist_index=SimpleNamespace(use_hybrid_fsdp=outer, get_outer_fsdp_group=lambda: dist.group.WORLD),
+                    dist_index=SimpleNamespace(
+                        use_hybrid_fsdp=outer, get_outer_fsdp_group=lambda **kwargs: dist.group.WORLD
+                    ),
                 )
                 pipeline = fsdp.GradReducePipeline(container)
                 prefixes = []
