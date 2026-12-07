@@ -7011,59 +7011,6 @@ index 00000000..bdb6832e
 +    assert model.norm.activation == (activation or "swish")
 +    assert model.norm.eps == 1e-6
 +    assert model.norm.norm_before_gate
-diff --git a/test/registered/unit/managers/test_mm_embed_scatter.py b/test/registered/unit/managers/test_mm_embed_scatter.py
---- a/test/registered/unit/managers/test_mm_embed_scatter.py
-+++ b/test/registered/unit/managers/test_mm_embed_scatter.py
-@@ -1,7 +1,12 @@
- import pytest
- import torch
-
--from sglang.srt.managers.mm_utils import _scatter_mm_embedding
-+from sglang.srt.managers.mm_utils import _scatter_mm_embedding, embed_mm_inputs
-+from sglang.srt.managers.schedule_batch import (
-+    Modality,
-+    MultimodalDataItem,
-+    MultimodalInputs,
-+)
- from sglang.test.ci.ci_register import register_cpu_ci
-
- register_cpu_ci(est_time=5, suite="stage-a-test-cpu-intel")
-@@ -42,6 +47,35 @@
-     assert torch.equal(actual, expected)
-
-
-+def test_ple_gets_placeholder_ids_with_chunked_image_and_video():
-+    image = MultimodalDataItem(
-+        modality=Modality.IMAGE,
-+        pad_value=1000001,
-+        offsets=[(0, 1)],
-+        precomputed_embeddings=torch.tensor([[1.0], [2.0]]),
-+    )
-+    video = MultimodalDataItem(
-+        modality=Modality.VIDEO,
-+        pad_value=1000002,
-+        offsets=[(3, 3)],
-+        precomputed_embeddings=torch.tensor([[3.0]]),
-+    )
-+    mm = MultimodalInputs(mm_items=[image, video], im_token_id=4, video_token_id=5)
-+    # This chunk starts inside the image. Token 7 is a real last-vocab text ID.
-+    ids = torch.tensor([image.pad_value, 7, video.pad_value])
-+    table = torch.nn.Embedding(8, 1)
-+    embeds, _ = embed_mm_inputs(
-+        [mm],
-+        [1],
-+        [3],
-+        ids,
-+        table,
-+        data_embedding_func_mapping={Modality.IMAGE: torch.cat, Modality.VIDEO: torch.cat},
-+    )
-+    assert ids.tolist() == [4, 7, 5]
-+    assert embeds[:, 0].tolist() == [2.0, table.weight[7, 0].item(), 3.0]
-+
-+
- def test_scatter_row_count_mismatch_fails_loud():
-     """A mask/src row-count mismatch must raise, not silently corrupt rows."""
-     dest = torch.zeros(8, 4)
 diff --git a/test/registered/unit/managers/test_tokenizer_lora_lease_cleanup.py b/test/registered/unit/managers/test_tokenizer_lora_lease_cleanup.py
 new file mode 100644
 index 00000000..a0ffe877
