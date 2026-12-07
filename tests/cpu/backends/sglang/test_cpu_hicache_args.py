@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import dataclasses
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -17,7 +18,7 @@ def test_cpu_cache_is_independent_of_pd_topology(request, monkeypatch, worker_ty
         ("hicache_storage_backend", str, dataclasses.field(default=None)),
         ("disaggregation_mode", str, dataclasses.field(default="null")),
     ]
-    monkeypatch.setattr(module, "ServerArgs", dataclasses.make_dataclass("ServerArgs", fields))
+    monkeypatch.setattr(sys.modules["sglang.srt.server_args"], "ServerArgs", dataclasses.make_dataclass("ServerArgs", fields))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu: gpu)
     args = SimpleNamespace(
         rollout_num_gpus_per_engine=2,

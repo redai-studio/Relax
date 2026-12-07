@@ -116,7 +116,7 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
-    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    monkeypatch.setattr(sys.modules["sglang.srt.server_args"], "ServerArgs", SimpleNamespace)
     monkeypatch.setattr(
         module,
         "_compute_genrm_server_args",
@@ -434,7 +434,7 @@ def test_genrm_prefill_cuda_graph_respects_memory_saver_and_overrides(
     fields = [("enable_memory_saver", bool, False)]
     if supported:
         fields.append(("cuda_graph_backend_prefill", str, None))
-    monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", fields))
+    monkeypatch.setattr(sys.modules["sglang.srt.server_args"], "ServerArgs", make_dataclass("ServerArgs", fields))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
     args = SimpleNamespace(
         genrm_num_gpus_per_engine=1,
@@ -473,7 +473,7 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
         "ServerArgs",
         [("disable_shared_experts_fusion", bool, False), ("enforce_shared_experts_fusion", bool, False)],
     )
-    monkeypatch.setattr(module, "ServerArgs", server_args)
+    monkeypatch.setattr(sys.modules["sglang.srt.server_args"], "ServerArgs", server_args)
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
     args = SimpleNamespace(
         rollout_num_gpus_per_engine=2,
@@ -502,7 +502,7 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
 )
 def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sglang_engine_module, existing):
     module = sglang_engine_module
-    monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", [("custom_weight_loader", list, None)]))
+    monkeypatch.setattr(sys.modules["sglang.srt.server_args"], "ServerArgs", make_dataclass("ServerArgs", [("custom_weight_loader", list, None)]))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda value: value)
     args = SimpleNamespace(
         rollout_num_gpus_per_engine=2,
@@ -535,7 +535,7 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
 def test_policy_pd_routing_replay_accepts_configured_topology(monkeypatch, sglang_engine_module, worker_type):
     module = sglang_engine_module
     monkeypatch.setattr(
-        module,
+        sys.modules["sglang.srt.server_args"],
         "ServerArgs",
         make_dataclass(
             "ServerArgs", [("disaggregation_mode", str, "null"), ("enable_return_routed_experts", bool, False)]
@@ -658,7 +658,7 @@ def _compute_engine_server_args(
         sglang_device=getattr(parsed, "sglang_device", None),
     )
     module = request.getfixturevalue("sglang_engine_module")
-    monkeypatch.setattr(module, "ServerArgs", ServerArgs)
+    monkeypatch.setattr(sys.modules["sglang.srt.server_args"], "ServerArgs", ServerArgs)
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu: gpu)
     # The fixture stubs relax.utils.device, so the flag may not exist yet.
     monkeypatch.setattr(module.device_utils, "is_rocm", is_rocm, raising=False)
