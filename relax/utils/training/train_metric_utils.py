@@ -58,10 +58,12 @@ def log_perf_data_raw(
             has_image_inputs=getattr(timer_instance, "has_image_inputs", False),
             audio_seqlens=audio_seqlens,
             image_grid_thw=getattr(timer_instance, "image_grid_thw", None),
+            image_patch_counts=getattr(timer_instance, "image_patch_counts", None),
             freeze_vision_model=getattr(args, "freeze_vision_model", False),
             freeze_vision_projection=getattr(args, "freeze_vision_projection", False),
             freeze_language_model=getattr(args, "freeze_language_model", False),
             lora_rank=getattr(args, "lora_rank", 0),
+            lora_scope=getattr(args, "lora_scope", "all"),
             freeze_params_name_list=getattr(args, "freeze_params_name_list", None),
             only_train_params_name_list=getattr(args, "only_train_params_name_list", None),
         )

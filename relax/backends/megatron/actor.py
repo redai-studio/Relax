@@ -8,6 +8,7 @@ import time
 from argparse import Namespace
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
+from math import prod
 from threading import Event
 from typing import Any, List
 
@@ -104,7 +105,7 @@ from relax.utils.training.routing_replay import RoutingReplay
 from relax.utils.types import RolloutBatch
 from relax.utils.utils import (
     _extract_audio_seqlens,
-    _extract_image_grids,
+    _extract_image_grids_by_sample,
     _has_image_inputs,
     get_debug_data,
     get_serve_url,
@@ -2109,6 +2110,29 @@ class MegatronTrainRayActor(TrainRayActor):
         if self._per_step_rollout and self.args.offload_train:
             self.sleep()
 
+    @staticmethod
+    def _collect_perf_media_lengths(mm_inputs: Any) -> None:
+        perf_timer = Timer()
+        perf_timer.images_seqlens = []
+        perf_timer.image_grid_thw = []
+        perf_timer.image_patch_counts = []
+        perf_timer.audio_seqlens = []
+        if mm_inputs is None:
+            return
+
+        dp_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
+        dp_group = mpu.get_data_parallel_group(with_context_parallel=False)
+        all_image_grids = [None] * dp_size
+        dist.all_gather_object(all_image_grids, _extract_image_grids_by_sample(mm_inputs), group=dp_group)
+        sample_grids = [sample for rank_grids in all_image_grids for sample in rank_grids]
+        perf_timer.image_grid_thw = [grid for sample in sample_grids for grid in sample]
+        perf_timer.images_seqlens = [h * w for t, h, w in perf_timer.image_grid_thw for _ in range(t)]
+        perf_timer.image_patch_counts = [sum(prod(grid) for grid in sample) for sample in sample_grids]
+
+        all_audio_seqlens = [None] * dp_size
+        dist.all_gather_object(all_audio_seqlens, _extract_audio_seqlens(mm_inputs), group=dp_group)
+        perf_timer.audio_seqlens = [length for rank_lengths in all_audio_seqlens for length in rank_lengths]
+
     def train_actor(
         self,
         rollout_id: int,
@@ -2334,24 +2358,7 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         all_response_token_counts = sum(all_response_token_counts, [])  # flatten
         Timer().response_lens = all_response_token_counts
-        Timer().images_seqlens = []
-        Timer().image_grid_thw = []
-        Timer().audio_seqlens = []
-        mm_inputs = rollout_data.get("multimodal_train_inputs")
-        if mm_inputs is not None:
-            image_grids = _extract_image_grids(mm_inputs)
-            all_image_grids = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_image_grids, image_grids, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().image_grid_thw = sum(all_image_grids, [])
-            Timer().images_seqlens = [h * w for t, h, w in Timer().image_grid_thw for _ in range(t)]
-            audio_seqlens = _extract_audio_seqlens(mm_inputs)
-            all_audio_seqlens = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_audio_seqlens, audio_seqlens, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().audio_seqlens = sum(all_audio_seqlens, [])
+        self._collect_perf_media_lengths(rollout_data.get("multimodal_train_inputs"))
         log_perf_data(rollout_id, self.args, flops_counter=self.flops_counter)
 
         is_train_done = (rollout_id + 1) == self.args.num_rollout
@@ -2803,24 +2810,7 @@ class MegatronTrainRayActor(TrainRayActor):
         Timer().has_image_inputs = any(has_images for _, has_images in all_total_lengths)
         all_total_lengths = [length for lengths, _ in all_total_lengths for length in lengths]
         Timer().seq_lens = all_total_lengths
-        Timer().images_seqlens = []
-        Timer().image_grid_thw = []
-        Timer().audio_seqlens = []
-        mm_inputs = rollout_data.get("multimodal_train_inputs")
-        if mm_inputs is not None:
-            image_grids = _extract_image_grids(mm_inputs)
-            all_image_grids = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_image_grids, image_grids, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().image_grid_thw = sum(all_image_grids, [])
-            Timer().images_seqlens = [h * w for t, h, w in Timer().image_grid_thw for _ in range(t)]
-            audio_seqlens = _extract_audio_seqlens(mm_inputs)
-            all_audio_seqlens = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_audio_seqlens, audio_seqlens, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().audio_seqlens = sum(all_audio_seqlens, [])
+        self._collect_perf_media_lengths(rollout_data.get("multimodal_train_inputs"))
         log_perf_data(rollout_id, self.args, flops_counter=self.flops_counter)
 
         is_train_done = (rollout_id + 1) == self.args.num_rollout
@@ -2990,24 +2980,7 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         all_response_token_counts = sum(all_response_token_counts, [])  # flatten
         Timer().response_lens = all_response_token_counts
-        Timer().images_seqlens = []
-        Timer().image_grid_thw = []
-        Timer().audio_seqlens = []
-        mm_inputs = rollout_data.get("multimodal_train_inputs")
-        if mm_inputs is not None:
-            image_grids = _extract_image_grids(mm_inputs)
-            all_image_grids = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_image_grids, image_grids, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().image_grid_thw = sum(all_image_grids, [])
-            Timer().images_seqlens = [h * w for t, h, w in Timer().image_grid_thw for _ in range(t)]
-            audio_seqlens = _extract_audio_seqlens(mm_inputs)
-            all_audio_seqlens = [None] * mpu.get_data_parallel_world_size(with_context_parallel=False)
-            dist.all_gather_object(
-                all_audio_seqlens, audio_seqlens, group=mpu.get_data_parallel_group(with_context_parallel=False)
-            )
-            Timer().audio_seqlens = sum(all_audio_seqlens, [])
+        self._collect_perf_media_lengths(rollout_data.get("multimodal_train_inputs"))
         log_perf_data(rollout_id, self.args, flops_counter=self.flops_counter)
         tracking_utils.flush_metrics(self.args, compute_rollout_step(self.args, rollout_id))
 

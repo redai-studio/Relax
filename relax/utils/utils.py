@@ -49,11 +49,17 @@ def _extract_image_grids(multimodal_train_inputs) -> list[tuple[int, int, int]]:
     lengths loses this information. Called on rollout metadata, before the
     training batch moves tensors to the accelerator.
     """
+    return [grid for sample in _extract_image_grids_by_sample(multimodal_train_inputs) for grid in sample]
+
+
+def _extract_image_grids_by_sample(multimodal_train_inputs) -> list[list[tuple[int, int, int]]]:
+    """Group host media grids by the sample whose patches attend together."""
     inputs = [multimodal_train_inputs] if isinstance(multimodal_train_inputs, dict) else multimodal_train_inputs
-    grids: list[tuple[int, int, int]] = []
+    sample_grids: list[list[tuple[int, int, int]]] = []
     for mm_input in inputs:
         if mm_input is None:
             continue
+        grids: list[tuple[int, int, int]] = []
         for key in ("image_grid_thw", "video_grid_thw"):
             grid = mm_input.get(key)
             if grid is None:
@@ -61,7 +67,9 @@ def _extract_image_grids(multimodal_train_inputs) -> list[tuple[int, int, int]]:
             if isinstance(grid, torch.Tensor):
                 grid = grid.tolist()
             grids.extend((int(t), int(h), int(w)) for t, h, w in grid)
-    return grids
+        if grids:
+            sample_grids.append(grids)
+    return sample_grids
 
 
 def _extract_images_seqlens(multimodal_train_inputs) -> list[int]:
