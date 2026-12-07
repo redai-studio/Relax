@@ -401,7 +401,7 @@ class OpdManager:
         self._assemble_transfer(sample_list)
 
     async def _post_managed_teacher(
-        self, manager: Any, payload: dict, sample: Sample, source: str = "__single__"
+        self, manager: Any, payload: dict, sample: Sample, source: str = "default"
     ) -> dict:
         from relax.engine.inference.executor import InferenceRequestExecutor
         from relax.utils import http_utils
@@ -413,7 +413,7 @@ class OpdManager:
 
         cached = self._teacher_executors.get(source)
         if cached is None or cached.manager_handle is not manager:
-            cached = InferenceRequestExecutor(manager, http_utils._http_client)
+            cached = InferenceRequestExecutor("teacher", manager, http_utils._http_client, model_id=source)
             self._teacher_executors[source] = cached
 
         async def generate() -> dict:
@@ -430,7 +430,7 @@ class OpdManager:
 
         executor = getattr(self, "_student_executor", None)
         if executor is None or executor.manager_handle is not manager:
-            executor = InferenceRequestExecutor(manager, http_utils._http_client)
+            executor = InferenceRequestExecutor("rollout", manager, http_utils._http_client)
             self._student_executor = executor
         return await asyncio.wait_for(
             executor.generate_json(payload, replica_cursor=sample.group_index),
@@ -448,7 +448,7 @@ class OpdManager:
     ) -> opd_main_worker.LogprobResponse | None:
         try:
             manager = getattr(self.args, "_teacher_inference_manager_handle", None)
-            source = "__single__"
+            source = "default"
             managers = getattr(self.args, "_teacher_inference_managers", None)
             if managers and manager is None and err_tag == "teacher prefill":
                 metadata = sample.metadata or {}

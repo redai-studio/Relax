@@ -1065,6 +1065,7 @@ class Controller:
                 self._teacher_manager = prepare_shared_task(
                     self.config,
                     service_pgs["rollout"],
+                    bindings=service_pgs,
                     runtime_env=self.runtime_env,
                 )
             if getattr(self, "_shared_inference_startup", False):
@@ -1408,13 +1409,20 @@ class Controller:
                 if (
                     GENRM_ROLE in self.serve_dict
                     and not self.config.fully_async
-                    and not getattr(self, "_shared_inference_startup", False)
+                    and not (
+                        getattr(self, "_shared_inference_startup", False)
+                        and self.config.colocate
+                        and not self.config.hybrid
+                    )
                 ):
                     genrm_service = self.serve_dict[GENRM_ROLE]
-                    genrm_managers = [
-                        await genrm_service.get_genrm_manager(route_key)
-                        for route_key in self.config._genrm_instances_resolved
-                    ]
+                    if getattr(self.config, "_rollout_engine_manager", None) is not None:
+                        genrm_managers = [genrm_service.handle]
+                    else:
+                        genrm_managers = [
+                            await genrm_service.get_genrm_manager(route_key)
+                            for route_key in self.config._genrm_instances_resolved
+                        ]
                     await self.serve_dict[ROLES.actor].set_genrm_manager(genrm_managers)
 
                 await set_managed_opd_teacher_on_actor_service(
@@ -1596,7 +1604,6 @@ class Controller:
         )
         for name in (
             "_rollout_engine_manager",
-            "_rollout_worker",
             "_genrm_managers",
             "_teacher_inference_managers",
             "_teacher_inference_manager_handle",

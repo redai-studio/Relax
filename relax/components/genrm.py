@@ -340,7 +340,7 @@ class GenRM(Base):
         if self._managed:
             from relax.engine.inference.executor import InferenceRequestExecutor
 
-            executor = InferenceRequestExecutor(self.genrm_managers[key], self._http_client)
+            executor = InferenceRequestExecutor("genrm", self.genrm_managers[key], self._http_client, model_id=key)
             attempts = max(1, Envs.GENRM_ENGINE_RETRY_ATTEMPTS)
             for attempt in range(attempts):
                 try:
@@ -383,7 +383,10 @@ class GenRM(Base):
         instances = {}
         for key, manager in self.genrm_managers.items():
             try:
-                is_healthy = await manager.health_check.remote()
+                if self._managed:
+                    is_healthy = await manager.dispatch.remote("genrm", key, "health_check")
+                else:
+                    is_healthy = await manager.health_check.remote()
                 instances[key] = {"status": "healthy" if is_healthy else "unhealthy"}
             except Exception as e:
                 self._logger.error(f"GenRM health check failed for instance '{key}': {e}")
@@ -416,7 +419,7 @@ class GenRM(Base):
         if self._closed:
             return
         failures = []
-        if self._managed:
+        if self._managed and getattr(self.config, "_rollout_engine_manager", None) is None:
             for key, manager in tuple(self.genrm_managers.items()):
                 try:
                     await manager.dispose.remote()
@@ -441,12 +444,18 @@ class GenRM(Base):
     def onload(self) -> None:
         """Load genRM model weights to GPU, for every instance."""
         self._logger.info("GenRM onload requested")
-        ray.get([m.onload.remote() for m in self.genrm_managers.values()])
+        if self._managed:
+            ray.get([m.dispatch.remote("genrm", key, "onload") for key, m in self.genrm_managers.items()])
+        else:
+            ray.get([m.onload.remote() for m in self.genrm_managers.values()])
 
     def offload(self) -> None:
         """Offload genRM model weights from GPU, for every instance."""
         self._logger.info("GenRM offload requested")
-        ray.get([m.offload.remote() for m in self.genrm_managers.values()])
+        if self._managed:
+            ray.get([m.dispatch.remote("genrm", key, "offload") for key, m in self.genrm_managers.items()])
+        else:
+            ray.get([m.offload.remote() for m in self.genrm_managers.values()])
 
 
 # ── Compatibility wrapper for old imports ─────────────────────────────────

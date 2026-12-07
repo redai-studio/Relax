@@ -66,7 +66,7 @@ async def test_ray_native_finalizer_failure_rolls_back_precreated_group():
     manager._rollback_engines = AsyncMock()
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("10.0.0.1", 0))
+    info_actor.get_binding.remote.return_value = AwaitableValue(("10.0.0.1", 0, "node", 0))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 
@@ -92,6 +92,61 @@ async def test_ray_native_finalizer_failure_rolls_back_precreated_group():
 
 
 @pytest.mark.asyncio
+async def test_managed_replica_rejects_teacher_gpu_before_start_and_releases_after_scale_in(monkeypatch):
+    from threading import RLock
+
+    from relax.distributed.ray.inference_manager import InferenceManager
+    from relax.distributed.ray.placement_group import InfoActor, sort_key
+    from relax.distributed.ray.rollout import EngineGroup, EnginePool
+    from relax.engine.inference.placement import ProbedPlacementGroup
+    from relax.engine.inference.types import Role
+
+    binding = ProbedPlacementGroup(object(), [0], [5], ("node-a",), (0,))
+    manager = InferenceManager.__ray_metadata__.modified_class(binding, 1)
+    planner = manager.placement
+    monkeypatch.setattr(planner, "plan_rollout", lambda args: None)
+    monkeypatch.setattr(EnginePool, "initialize", AsyncMock())
+    await manager.start(
+        make_mock_args(), binding, static_placements=((Role.TEACHER, "teacher", 0, 1, 1, "teacher", binding),)
+    )
+    pool = manager.models[Role.ROLLOUT, "default"]
+    pool._inference_only = True
+    pool._scale_placement_groups = set()
+    pool.args = make_mock_args()
+    pool._port_cursors = {}
+    server = make_rollout_server()
+    request = ScaleOutRequest(request_id="expand", status=ScaleOutStatus.CREATING)
+    pg = object()
+    probe = MagicMock()
+    probe.get_binding.remote.side_effect = lambda: AwaitableValue(("10.0.0.1", 5, "node-a", 0))
+    monkeypatch.setattr(InfoActor, "options", MagicMock(return_value=SimpleNamespace(remote=lambda: probe)))
+    monkeypatch.setattr("ray.kill", lambda actor: None)
+    monkeypatch.setattr("ray.util.remove_placement_group", lambda pg: None)
+    engine_start = MagicMock(return_value=([AwaitableValue(None)], {}))
+    monkeypatch.setattr(EngineGroup, "start_engines", engine_start)
+
+    async def finalize(*, engine_group, **kwargs):
+        server.engine_groups.append(engine_group)
+        return EngineFinalizeResult(True, group=engine_group)
+
+    pool._finalize_engine_group_registration = finalize
+
+    async def expand():
+        return await pool._bring_up_single_replica(request, server, pg, 0, 1, 1, 1, sort_key, InfoActor)
+
+    assert not (await expand()).success
+    engine_start.assert_not_called()
+    planner.release(binding[0], "teacher")
+    assert (await expand()).success
+    with pytest.raises(ValueError, match="overlap"):
+        planner.plan(Role.TEACHER, "teacher", 0, 1, 1, "teacher")
+    pool._engine_lifecycle_lock = RLock()
+    pool._health_monitors = []
+    pool._cleanup_engine_groups(server)
+    planner.plan(Role.TEACHER, "teacher", 0, 1, 1, "teacher")
+
+
+@pytest.mark.asyncio
 async def test_ray_native_multinode_replica_allocates_one_slot_per_actor():
     args = make_mock_args(num_gpus_per_node=8, rollout_num_gpus_per_engine=16)
     manager = create_test_manager(args=args)
@@ -111,7 +166,7 @@ async def test_ray_native_multinode_replica_allocates_one_slot_per_actor():
     manager._finalize_engine_group_registration = AsyncMock(return_value=EngineFinalizeResult(True, group=group))
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("10.0.0.1", 0))
+    info_actor.get_binding.remote.return_value = AwaitableValue(("10.0.0.1", 0, "node", 0))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 
@@ -163,7 +218,7 @@ async def test_ray_native_scale_out_inherits_canonical_model_override():
     manager._rollback_engines = AsyncMock()
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("192.0.2.2", 0))
+    info_actor.get_binding.remote.return_value = AwaitableValue(("192.0.2.2", 0, "node", 0))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 
@@ -300,7 +355,7 @@ async def test_engine_init_timeout_propagates_as_provision_timeout():
     manager._rollback_engines = AsyncMock()
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("10.0.0.1", 0))
+    info_actor.get_binding.remote.return_value = AwaitableValue(("10.0.0.1", 0, "node", 0))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 

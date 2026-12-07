@@ -34,10 +34,10 @@ class PlacementPlanner:
     """Track physical GPUs assigned across a task’s placement groups and
     phases."""
 
-    def __init__(self, binding: ProbedPlacementGroup, gpus_per_node: int) -> None:
+    def __init__(self, binding: ProbedPlacementGroup | None, gpus_per_node: int) -> None:
         self.binding = binding
         self.gpus_per_node = gpus_per_node
-        self._occupied: dict[str, set[tuple[str, int]]] = {}
+        self._occupied: dict[str, dict[Any, set[tuple[str, int]]]] = {}
 
     def check_borrowed_binding(self, binding: ProbedPlacementGroup, owned: bool) -> None:
         if owned or binding[0] != self.binding[0]:
@@ -86,11 +86,17 @@ class PlacementPlanner:
         devices = set(zip(nodes[offset:end], physical_gpus[offset:end], strict=True))
         if len(devices) != num_gpus or any(
             devices & used
-            for assigned_phase, used in self._occupied.items()
+            for assigned_phase, groups in self._occupied.items()
             if assigned_phase == phase or "resident" in (assigned_phase, phase)
+            for used in groups.values()
         ):
             raise ValueError(f"GPU assignments overlap for {role.value}/{model_id} in phase {phase}")
-        self._occupied.setdefault(phase, set()).update(devices)
+        self._occupied.setdefault(phase, {}).setdefault(binding[0], set()).update(devices)
+
+    def release(self, pg: Any, phase: str) -> None:
+        """Release all GPUs registered to this placement group in the given
+        phase."""
+        self._occupied[phase].pop(pg)
 
     def plan_rollout(self, args: Any) -> None:
         from relax.distributed.ray.rollout import _resolve_sglang_config

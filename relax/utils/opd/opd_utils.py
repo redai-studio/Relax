@@ -185,17 +185,16 @@ def create_managed_opd_teacher_manager(
             create_static_inference_manager,
             rollback_static_inference_manager,
         )
-        from relax.distributed.ray.rollout import TeacherEnginePool
 
         manager = create_static_inference_manager(
             args,
-            TeacherEnginePool,
+            "teacher",
             runtime_env=runtime_env,
             num_replicas=num_replicas,
             gpus_per_replica=gpus_per_replica,
         )
         try:
-            urls = ray.get(manager.get_urls.remote())
+            urls = ray.get(manager.dispatch.remote("teacher", "default", "get_urls"))
         except BaseException:
             rollback_static_inference_manager(manager)
             raise

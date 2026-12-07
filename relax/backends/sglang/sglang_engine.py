@@ -530,6 +530,7 @@ class SGLangEngine(RayActor):
         skip_dcs_registration: bool = False,
         skip_router_registration: bool = False,
         require_router_registration: bool = False,
+        apply_policy_load_plan: bool = True,
     ) -> dict[str, str | int | None]:
         """Initialize the SGLang engine.
 
@@ -588,7 +589,7 @@ class SGLangEngine(RayActor):
                 init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
             self._init_external(server_args_dict, **init_external_kwargs)
         else:
-            self._init_normal(server_args_dict)
+            self._init_normal(server_args_dict, apply_policy_load_plan=apply_policy_load_plan)
 
         # Register to DCS coordinator only if not skipped (e.g., for scaled-out engines)
         # Scaled-out engines use direct weight sync from seed engine instead of DCS.
@@ -1157,6 +1158,56 @@ class SGLangEngine(RayActor):
             pass
         return {"pid": os.getpid(), "node_id": node_id}
 
+    def detach_model_router(self, host: str, port: int) -> None:
+        """Forget a static Router whose owner has confirmed its exit."""
+        if (self.router_ip, self.router_port) != (host, port):
+            return
+        self.router_ip, self.router_port = None, None
+        self._router_worker_id = None
+        self._router_registration_pending = False
+        self._router_unregister_submitted = False
+
+    def configure_model_router(self, host: str, port: int) -> bool:
+        """Attach a static replica head to its model's task-owned Router."""
+        if (self.router_ip, self.router_port) != (host, port):
+            self._router_worker_id = None
+            self._router_registration_pending = False
+            self._router_unregister_submitted = False
+        self.router_ip, self.router_port = host, port
+        self._skip_router_registration = False
+        self._require_router_registration = True
+        return self.register_to_router(strict=True)
+
+    def _wait_for_registered_worker(self) -> None:
+        if self.worker_type != "regular":
+            self._wait_for_registered_pd_worker()
+            return
+        expected = f"http://{self.server_host}:{self.server_port}".rstrip("/")
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            response = requests.get(f"http://{self.router_ip}:{self.router_port}/workers", timeout=5)
+            response.raise_for_status()
+            matches = [
+                worker
+                for worker in response.json().get("workers", [])
+                if worker.get("url", "").rstrip("/") == expected
+            ]
+            if len(matches) > 1:
+                raise RuntimeError("Duplicate static replica in model Router")
+            if len(matches) == 1 and getattr(self.args, "use_slime_router", False):
+                # Its worker registry contains URLs only, and add_worker is synchronous.
+                requests.get(f"{expected}/health", timeout=5).raise_for_status()
+                return
+            if len(matches) == 1 and matches[0].get("is_healthy") is True:
+                worker_id = matches[0].get("id")
+                if self._router_worker_id is not None and worker_id != self._router_worker_id:
+                    raise RuntimeError("Static Router worker identity changed before readiness")
+                if worker_id is not None:
+                    self._router_worker_id = str(worker_id)
+                return
+            time.sleep(0.25)
+        raise TimeoutError("Static replica registration did not become healthy")
+
     def register_to_router(
         self,
         bootstrap_port: int | None = None,
@@ -1186,7 +1237,7 @@ class SGLangEngine(RayActor):
             ):
                 # A POST may be accepted before health registration completes.
                 # Retry its readiness check, not the mutation that creates a worker.
-                self._wait_for_registered_pd_worker()
+                self._wait_for_registered_worker()
                 self._router_registration_pending = False
                 return True
             if deferred_registration:
@@ -1288,7 +1339,7 @@ class SGLangEngine(RayActor):
             self._router_unregister_submitted = False
             if required:
                 self._router_registration_pending = True
-                self._wait_for_registered_pd_worker()
+                self._wait_for_registered_worker()
                 self._router_registration_pending = False
             if deferred_registration and self._router_worker_id is None:
                 return False
@@ -1897,6 +1948,7 @@ class GenRMEngine(SGLangEngine):
 
     def init(self, dist_init_addr, port, nccl_port, host=None, disaggregation_bootstrap_port=None):
         """Initialize the genRM engine with genrm-specific arguments."""
+        self.checkpoint_engine_client = None
         self.router_ip = ""
         self.router_port = 0
         self._skip_router_registration = True
@@ -1937,6 +1989,8 @@ class GenRMEngine(SGLangEngine):
             self._init_external(server_args_dict, external_engine_need_check_fields=external_engine_need_check_fields)
         else:
             self._init_normal(server_args_dict, apply_policy_load_plan=False)
+
+        return {"url": self.get_url(), **self.get_pid_and_node_id()}
 
     def release_memory_occupation(self):
         # GenRM is colocated on the training GPUs, so it must offload at the

@@ -2,17 +2,8 @@
 
 """Serializable compatibility surface for the Rollout manager's consumers."""
 
-import time
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
-
-import ray
-
-from relax.utils.logging_utils import get_logger
-
-
-logger = get_logger(__name__)
 
 
 WORKLOAD_METHODS = frozenset(
@@ -39,7 +30,6 @@ class ManagedRolloutHandle:
 
     inference_manager: Any
     worker: Any
-    phase_coordinator: Any = None
 
     def __getattr__(self, method: str) -> Any:
         if method.startswith("_"):
@@ -55,9 +45,11 @@ class _PoolCall:
     method: str
 
     def remote(self, *args: Any, **kwargs: Any) -> Any:
-        if self.handle.phase_coordinator is not None and self.method in {"offload", "get_status"}:
-            return getattr(self.handle.phase_coordinator, self.method).remote()
+        if self.method in {"offload", "get_status"}:
+            return getattr(self.handle.inference_manager, self.method).remote()
         if self.method == "dispose":
+            from relax.distributed.ray.inference_manager import dispose_managed_rollout
+
             return dispose_managed_rollout.remote(self.handle.inference_manager, self.handle.worker)
         return self.handle.inference_manager.pool_call.remote(self.method, *args, **kwargs)
 
@@ -108,19 +100,14 @@ def use_managed_auxiliary(args: Any) -> bool:
 
 
 def shared_task_enabled(args: Any) -> bool:
-    """Shared-GPU native rollout uses independent owners plus a coordinator."""
+    """Whether managed auxiliary roles start with the task rollout owner."""
     from relax.engine.inference.phase_plans import deferred_opd_enabled
     from relax.engine.sft.runtime import is_offline_mode
     from relax.utils.opd.opd_utils import is_managed_opd_teacher_enabled
 
     if getattr(args, "debug_train_only", False) or is_offline_mode(args):
         return False
-    colocated_auxiliary = (
-        bool(getattr(args, "colocate", False))
-        and not getattr(args, "hybrid", False)
-        and (bool(getattr(args, "_genrm_instances_resolved", None)) or is_managed_opd_teacher_enabled(args))
-    )
-    if not colocated_auxiliary:
+    if not (getattr(args, "_genrm_instances_resolved", None) or is_managed_opd_teacher_enabled(args)):
         return False
 
     managed = use_managed_rollout(args)
@@ -130,100 +117,11 @@ def shared_task_enabled(args: Any) -> bool:
             "Use split Teacher bundles or a managed rollout configuration. For deferred shared GenRM, "
             "use a scoring-only post-process hook with managed_genrm_scoring=True."
         )
-    if getattr(args, "offload_rollout", None) is False and not getattr(args, "debug_rollout_only", False):
+    if (
+        getattr(args, "colocate", False)
+        and not getattr(args, "hybrid", False)
+        and getattr(args, "offload_rollout", None) is False
+        and not getattr(args, "debug_rollout_only", False)
+    ):
         raise ValueError("Training with inference roles on training GPU bundles requires --offload-rollout.")
     return managed
-
-
-@ray.remote(num_cpus=0)
-def dispose_managed_rollout(manager: Any, worker: Any) -> None:
-    """Release the CPU owner after cleanup, including on global restarts."""
-    ray.get(manager.close_managed.remote(worker))
-    ray.kill(manager)
-
-
-def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: Any) -> tuple[Any, Any]:
-    """Create a complete managed task, rolling back every partial startup."""
-    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
-
-    from relax.core.node_group_affinity import require_control_plane_resource_on_node, with_control_plane_affinity
-    from relax.distributed.ray.placement_group import _get_head_node_id
-    from relax.distributed.ray.rollout import RolloutManager
-    from relax.distributed.ray.rollout_worker import RolloutWorker
-    from relax.utils.agentic_obs.startup import record_run_startup
-
-    node = _get_head_node_id()
-    require_control_plane_resource_on_node(args, node)
-    options = with_control_plane_affinity(
-        args,
-        {
-            "num_cpus": 1,
-            "num_gpus": 0,
-            "runtime_env": runtime_env,
-            "scheduling_strategy": NodeAffinitySchedulingStrategy(node_id=node, soft=False),
-        },
-    )
-    manager = getattr(args, "_rollout_engine_manager", None)
-    prepared = manager is not None
-    if manager is None:
-        manager = RolloutManager.options(**options, max_concurrency=4096).remote(args, pg, inference_only=True)
-    worker = None
-    try:
-        address = ray.get(manager.start_managed.remote())
-        worker_args = deepcopy(args)
-        if not prepared:
-            from relax.engine.inference.phase_plans import PHASE_GENERATE
-            from relax.engine.inference.phases import PhaseCoordinator
-
-            worker_args._inference_phase_coordinator = PhaseCoordinator.remote(
-                {PHASE_GENERATE: ()}, PHASE_GENERATE, independent_owner=manager
-            )
-        worker_args.sglang_router_ip = address["router_ip"]
-        worker_args.sglang_router_port = address["router_port"]
-        worker_args._inference_manager_handle = manager
-        worker = RolloutWorker.options(**options).remote(worker_args, data_source, manager)
-        if prepared:
-            ray.get(manager.attach_worker.remote(worker))
-        handle = ManagedRolloutHandle(manager, worker, worker_args._inference_phase_coordinator)
-        count = ray.get(handle.get_num_rollout_per_epoch.remote())
-        args.num_rollout_per_epoch = count
-        if args.num_epoch is not None:
-            epoch_count = count * args.num_epoch
-            args.num_rollout = min(args.num_rollout, epoch_count) if args.num_rollout is not None else epoch_count
-        evaluation_only = (
-            args.num_rollout == 0
-            and args.debug_rollout_only
-            and args.eval_interval is not None
-            and not args.skip_eval_before_train
-        )
-        if args.num_rollout is None or (args.num_rollout <= 0 and not evaluation_only):
-            raise ValueError(f"Invalid resolved num_rollout: {args.num_rollout}")
-        ray.get(worker.configure.remote(args.num_rollout, count))
-        record_run_startup(args)
-        if args.check_weight_update_equal:
-            ray.get(handle.check_weights.remote(action="snapshot"))
-            ray.get(handle.check_weights.remote(action="reset_tensors"))
-        if args.offload_rollout:
-            ray.get(handle.offload.remote())
-        return handle, count
-    except BaseException:
-        if prepared:
-            # Record the worker even when startup fails before attachment. The
-            # Controller retains this manager until cleanup is confirmed.
-            if worker is not None:
-                try:
-                    ray.get(manager.close_managed.remote(worker), timeout=60)
-                except BaseException:
-                    logger.exception("Shared rollout worker cleanup is unconfirmed; owner retained")
-            raise
-        while True:
-            try:
-                ray.get(manager.close_managed.remote(worker))
-                break
-            except ray.exceptions.ActorDiedError:
-                raise
-            except Exception:
-                logger.exception("Retrying unconfirmed rollout startup cleanup")
-                time.sleep(2)
-        ray.kill(manager)
-        raise

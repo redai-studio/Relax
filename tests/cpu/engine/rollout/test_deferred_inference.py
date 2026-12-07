@@ -76,9 +76,7 @@ async def test_sync_scoring_keeps_phase_until_callback_finishes(fail):
     async def call(owner, method):
         events.append((owner, method))
 
-    coordinator = PhaseCoordinator.__ray_metadata__.modified_class(
-        {"inference": ("student",), "genrm": ("judge",)}, "inference", call
-    )
+    coordinator = PhaseCoordinator({"inference": ("student",), "genrm": ("judge",)}, "inference", call)
     args = SimpleNamespace(
         _genrm_instances_resolved={"judge": {}},
         _genrm_colocate_with_rollout=True,

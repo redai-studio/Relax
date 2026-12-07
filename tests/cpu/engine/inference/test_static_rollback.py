@@ -31,48 +31,29 @@ def test_static_rollback_retains_owner_until_confirmed_cleanup(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_partial_static_start_and_failed_dispose_preserve_backend_and_fence(monkeypatch):
-    from relax.distributed.ray.genrm import GenRMManager
-    from relax.distributed.ray.rollout import GenRMEnginePool
+    from relax.distributed.ray.rollout import EngineGroup
+    from relax.engine.inference.placement import ProbedPlacementGroup
 
-    implementation = GenRMManager.__ray_metadata__.modified_class
-    lock = object()
-    shutdowns = []
-    killed = []
-
-    def partial_init(backend, *args, **kwargs):
-        backend.all_engines = []
-        backend.genrm_engine_lock = lock
+    def partial_start(group):
+        group.all_engines[0] = object()
         raise RuntimeError("engine startup failed")
 
-    def failed_shutdown(backend):
-        shutdowns.append(backend)
+    def failed_shutdown(group, indices):
         raise TimeoutError("subprocess exit unconfirmed")
 
-    monkeypatch.setattr(implementation, "__init__", partial_init)
-    monkeypatch.setattr(implementation, "shutdown", failed_shutdown)
-    monkeypatch.setattr(module.ray, "kill", killed.append)
+    monkeypatch.setattr(EngineGroup, "start_engines", partial_start)
+    monkeypatch.setattr(EngineGroup, "shutdown_engines", failed_shutdown)
     args = SimpleNamespace(
-        genrm_model_path="judge-checkpoint",
-        genrm_num_gpus_per_engine=1,
-        genrm_num_gpus=1,
-        genrm_engine_config={},
-        genrm_sampling_config={},
-        num_gpus_per_node=1,
+        genrm_model_path="judge", genrm_num_gpus_per_engine=1, genrm_num_gpus=1, num_gpus_per_node=1
     )
-    owner = GenRMEnginePool()
+    binding = ProbedPlacementGroup("pg", [0], [0], ("node",))
+    owner = module.InferenceManager.__ray_metadata__.modified_class(binding, args.num_gpus_per_node)
     with pytest.raises(TimeoutError, match="exit unconfirmed"):
-        await owner.initialize(args, None, {})
-    backend = owner.static_backend
-    assert shutdowns == [backend]
-    assert backend.genrm_engine_lock is lock
-    with pytest.raises(TimeoutError, match="exit unconfirmed"):
+        await owner.register_static("genrm", args, binding, {})
+    with pytest.raises(RuntimeError, match="Unconfirmed model cleanup"):
         await owner.dispose()
-    assert owner.static_backend is backend
-    assert "shutdown" in owner.ledger.fences
-    assert killed == []
     with pytest.raises(RuntimeError, match="closing"):
-        await owner.wait_ready()
-    monkeypatch.setattr(implementation, "shutdown", lambda backend: None)
+        await owner.dispatch("genrm", "default", "wait_ready")
+    monkeypatch.setattr(EngineGroup, "shutdown_engines", lambda group, indices: None)
     await owner.dispose()
-    assert owner.static_backend is None
-    assert killed == [lock]
+    assert not owner.models

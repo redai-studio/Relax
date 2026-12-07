@@ -192,6 +192,7 @@ async def test_managed_rollout_http_routes_use_admission(handler, path):
     from starlette.requests import Request
 
     from relax.components.inference_gateway import InferenceGateway
+    from relax.engine.inference.types import Role
 
     inflight = set()
 
@@ -202,11 +203,11 @@ async def test_managed_rollout_http_routes_use_admission(handler, path):
     async def complete(permit):
         inflight.remove(permit)
 
+    operations = {"admit_request": admit, "complete_request": complete}
     owner = SimpleNamespace(
-        admit_request=SimpleNamespace(remote=admit),
-        complete_request=SimpleNamespace(remote=complete),
+        dispatch=SimpleNamespace(remote=lambda role, key, method, *args: operations[method](*args))
     )
-    gateway = InferenceGateway(manager_handle=owner)
+    gateway = InferenceGateway(Role.ROLLOUT, manager_handle=owner)
     await gateway._client.aclose()
 
     def upstream(request):

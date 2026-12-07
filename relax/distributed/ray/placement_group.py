@@ -195,7 +195,7 @@ def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
     from .rollout import RolloutManager
 
     if use_managed_rollout(args) and isinstance(pg, ProbedPlacementGroup):
-        from .inference_handle import create_managed_rollout
+        from .inference_manager import create_managed_rollout
 
         return create_managed_rollout(args, pg, data_source, runtime_env)
 
@@ -344,7 +344,6 @@ def create_genrm_managers(args, pg, runtime_env=None):
 
     if use_managed_auxiliary(args):
         from .inference_manager import create_static_inference_manager, rollback_static_inference_manager
-        from .rollout import GenRMEnginePool
 
         managers = {}
         offset = 0
@@ -356,7 +355,7 @@ def create_genrm_managers(args, pg, runtime_env=None):
                 name = "relax_genrm_manager" if key == "__default__" else f"relax_genrm_manager_{key}"
                 managers[key] = create_static_inference_manager(
                     instance_args,
-                    GenRMEnginePool,
+                    "genrm",
                     pg,
                     runtime_env=runtime_env,
                     name=name,

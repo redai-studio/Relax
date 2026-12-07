@@ -10,37 +10,63 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from relax.distributed.ray.multi_engine_manager import MultiEngineManager
-from relax.distributed.ray.rollout import GenRMEnginePool, TeacherEnginePool
+from relax.distributed.ray.model_router import ModelRouter
+from relax.distributed.ray.rollout import EngineGroup, GenRMEnginePool, RolloutServer, TeacherEnginePool
 from relax.engine.inference.types import LifecycleState, Role
 
 
-def _owner(owner):
-    owner.model_id = "judge" if owner.role is Role.GENRM else "default"
-    owner.static_backend = MultiEngineManager(
-        None, num_slots=2, nodes_per_engine=2, engine_actor_cls=object, skip_init=True
-    )
-    owner.static_backend.all_engines = [object(), object()]
-    owner.static_backend._engine_addr_and_ports[0] = {"host": "engine", "port": 16000}
+def _owner(role):
+    owner = pool = {Role.GENRM: GenRMEnginePool, Role.TEACHER: TeacherEnginePool}[role]()
+    pool.model_id = "judge" if role is Role.GENRM else "default"
+    router = ModelRouter()
+    router.ready = True
+    router.endpoint = ("router", 8000)
+    group = EngineGroup(SimpleNamespace(num_gpus_per_node=1), None, [object(), object()], 2, 0)
+    group.engine_init_records[0] = SimpleNamespace(router_url="http://engine:16000")
+    pool.static_server = RolloutServer([group], model_router=router)
+    owner.role = role
     owner.memory_ready = True
     owner.state = LifecycleState.READY
     owner._last_health = float("inf")
-    remote = SimpleNamespace(
-        **{
-            name: SimpleNamespace(remote=getattr(owner, name))
-            for name in ("admit_request", "complete_request", "retain_unfinished_request", "wait_ready")
-        }
-    )
+    from relax.distributed.ray.inference_manager import InferenceManager
+
+    task = InferenceManager.__ray_metadata__.modified_class(None, 1)
+    task.models[role, pool.model_id] = pool
+    remote = SimpleNamespace(dispatch=SimpleNamespace(remote=task.dispatch))
     return owner, remote
 
 
 @pytest.mark.asyncio
-async def test_genrm_managed_request_resolves_current_head_and_preserves_sampling():
+async def test_genrm_managed_request_scores_again_after_replica_replacement(monkeypatch):
+    from unittest.mock import Mock
+
+    import ray
+
     from relax.components.genrm import GenRM
 
-    owner, remote = _owner(GenRMEnginePool())
-    owner.static_backend.nodes_per_engine = 1
-    owner.static_backend._engine_addr_and_ports[1] = {"host": "other", "port": 17000}
+    owner, remote = _owner(Role.GENRM)
+    group = owner.static_server.engine_groups[0]
+    group.num_gpus_per_engine = 1
+    group.all_engines[:] = [Mock()]
+    group.all_engines[0].health_generate.remote.return_value = False
+    router = owner.static_server.model_router
+    registered = []
+
+    def launch(group_args):
+        router.endpoint = ("new-router", 8001)
+
+    def start_replacement():
+        engine = Mock()
+        engine.configure_model_router.remote.side_effect = lambda *endpoint: registered.append(endpoint) or True
+        group.all_engines[0] = engine
+        group.engine_init_records[0] = SimpleNamespace(router_url="http://replacement:16001")
+        return [], {}
+
+    monkeypatch.setattr(ray, "get", lambda ref, **kwargs: ref)
+    monkeypatch.setattr(ray, "kill", lambda actor: None)
+    monkeypatch.setattr(router, "start", launch)
+    monkeypatch.setattr(group, "start_engines", start_replacement)
+    monkeypatch.setattr("relax.distributed.ray.model_router.requests.get", Mock())
     replica = object.__new__(GenRM.func_or_class)
     replica._managed = True
     replica.genrm_managers = {"judge": remote}
@@ -55,10 +81,11 @@ async def test_genrm_managed_request_resolves_current_head_and_preserves_samplin
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         replica._http_client = client
         assert await replica._call_engine("judge", [], {"temperature": 0.7}) == {"text": "score"}
-        owner.static_backend._engine_addr_and_ports[0]["port"] = 16001
-        await replica._call_engine("judge", [])
-        await replica._call_engine("judge", [])
-    assert [request.url.port for request in sent] == [16000, 17000, 16001]
+        await owner.recover_static()
+        assert await replica._call_engine("judge", []) == {"text": "score"}
+    assert [request.url.port for request in sent] == [8000, 8001]
+    assert registered == [("new-router", 8001)]
+    assert owner.static_server.get_engine_hosts_ports() == [("replacement", 16001)]
     assert json.loads(sent[0].content)["sampling_params"]["temperature"] == 0.7
     assert json.loads(sent[1].content)["sampling_params"]["temperature"] == 0.4
     assert not owner.ledger.permits
@@ -70,7 +97,7 @@ async def test_managed_teacher_total_timeout_aborts_and_retains_unfinished_permi
     from relax.utils import http_utils
     from relax.utils.types import Sample
 
-    owner, remote = _owner(TeacherEnginePool())
+    owner, remote = _owner(Role.TEACHER)
     worker = OpdManager.__new__(OpdManager)
     worker.args = SimpleNamespace(_teacher_inference_manager_handle=remote, opd_teacher_timeout_s=0.02)
     requests = []
@@ -78,8 +105,10 @@ async def test_managed_teacher_total_timeout_aborts_and_retains_unfinished_permi
     async def respond(request):
         requests.append(request)
         if request.url.path == "/generate":
-            owner.static_backend._engine_addr_and_ports[0]["host"] = "replacement"
+            owner.static_server.model_router.endpoint = ("replacement", 8001)
             await asyncio.Event().wait()
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": [{"url": "http://engine:16000"}]})
         return httpx.Response(200, json={})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
@@ -91,19 +120,10 @@ async def test_managed_teacher_total_timeout_aborts_and_retains_unfinished_permi
             2,
         )
     assert result is None
-    assert [request.url.path for request in requests] == ["/generate", "/abort_request"]
-    assert all(request.url.host == "engine" for request in requests)
+    assert [request.url.path for request in requests] == ["/generate", "/workers", "/abort_request"]
+    assert [request.url.host for request in requests] == ["router", "router", "engine"]
     assert owner.ledger.permits == set(owner.ledger.unfinished_requests)
     assert len(owner.ledger.permits) == 1
-
-
-@pytest.mark.parametrize("total,tp,per_node", [(0, 1, 4), (3, 2, 4), (6, 6, 4)])
-def test_static_genrm_rejects_incomplete_layout(total, tp, per_node):
-    args = SimpleNamespace(
-        genrm_model_path="judge", genrm_num_gpus=total, genrm_num_gpus_per_engine=tp, num_gpus_per_node=per_node
-    )
-    with pytest.raises(ValueError, match="complete"):
-        GenRMEnginePool().start(args, None, {})
 
 
 def test_genrm_factory_assigns_disjoint_unequal_slices_and_rolls_back(monkeypatch):
@@ -122,9 +142,9 @@ def test_genrm_factory_assigns_disjoint_unequal_slices_and_rolls_back(monkeypatc
     killed = []
     first = SimpleNamespace(dispose=SimpleNamespace(remote=lambda: closed.append("a")))
 
-    def allocate(instance_args, pool, binding, **options):
+    def allocate(instance_args, role, binding, **options):
         launched.append((instance_args.genrm_model_path, options["bundle_offset"]))
-        assert pool is GenRMEnginePool
+        assert role == "genrm"
         if instance_args.genrm_model_path == "b":
             raise RuntimeError("second model cannot start")
         return first
@@ -145,63 +165,20 @@ def test_teacher_factory_injects_public_owner_for_independent_requests(monkeypat
     import relax.distributed.ray.inference_manager as manager_module
     from relax.utils.opd.opd_utils import create_managed_opd_teacher_manager
 
-    teacher = SimpleNamespace(get_urls=SimpleNamespace(remote=lambda: ["http://engine/generate"]))
+    teacher = SimpleNamespace(dispatch=SimpleNamespace(remote=lambda *args: ["http://engine/generate"]))
     captured = []
 
-    def allocate(args, pool, **options):
-        captured.append((pool, options["num_replicas"], options["gpus_per_replica"]))
+    def allocate(args, role, **options):
+        captured.append((role, options["num_replicas"], options["gpus_per_replica"]))
         return teacher
 
     monkeypatch.setattr(manager_module, "create_static_inference_manager", allocate)
     monkeypatch.setattr(ray, "get", lambda ref: ref)
     args = SimpleNamespace(colocate=False)
     handle, urls = create_managed_opd_teacher_manager(args, num_replicas=2, gpus_per_replica=4)
-    assert captured == [(TeacherEnginePool, 2, 4)]
+    assert captured == [("teacher", 2, 4)]
     assert args._teacher_inference_manager_handle is handle is teacher
     assert urls == ["http://engine/generate"]
-
-
-def test_dedicated_genrm_engine_placement_matches_model_slices():
-    from relax.distributed.ray.genrm import GenRMManager
-    from relax.engine.inference.placement import ProbedPlacementGroup
-
-    implementation = GenRMManager.__ray_metadata__.modified_class
-    sizes = (1, 2)
-    total = sum(sizes)
-    binding = ProbedPlacementGroup("dedicated-genrm", list(range(total)), list(range(total)), ("node",) * total)
-    offset = 0
-    selected = []
-    for index, size in enumerate(sizes):
-        args = SimpleNamespace(
-            fully_async=False,
-            rollout_num_gpus=4,
-            num_gpus_per_node=4,
-            genrm_model_path=f"judge-{index}",
-            genrm_num_gpus=size,
-            genrm_num_gpus_per_engine=1,
-            genrm_engine_config={},
-            genrm_sampling_config={},
-        )
-        backend = implementation.__new__(implementation)
-        backend.args = args
-        backend.pg = binding
-        backend.bundle_offset = offset
-        backend.num_gpu_per_engine = 1
-        backend.dedicated_pg = True
-        pool = GenRMEnginePool()
-        pool.static_backend = backend
-        pool.model_id = f"judge-{index}"
-        pool.validate_placement()
-        engine_slots = []
-        for rank in range(size):
-            actual_binding, owned, slot = backend._resolve_placement(rank)
-            assert actual_binding is binding
-            assert not owned
-            engine_slots.append(slot)
-        assert engine_slots == list(range(offset, offset + size))
-        selected.extend(engine_slots)
-        offset += size
-    assert selected == list(range(total))
 
 
 @pytest.mark.asyncio
@@ -210,9 +187,10 @@ async def test_managed_teacher_group_affinity_uses_current_replica(monkeypatch):
     from relax.utils import http_utils
     from relax.utils.types import Sample
 
-    owner, remote = _owner(TeacherEnginePool())
-    owner.static_backend.nodes_per_engine = 1
-    owner.static_backend._engine_addr_and_ports[1] = {"host": "other", "port": 16001}
+    owner, remote = _owner(Role.TEACHER)
+    group = owner.static_server.engine_groups[0]
+    group.num_gpus_per_engine = 1
+    group.engine_init_records[1] = SimpleNamespace(router_url="http://other:16001")
     worker = OpdManager.__new__(OpdManager)
     worker.args = SimpleNamespace(opd_teacher_timeout_s=2)
     sent = []
@@ -234,16 +212,78 @@ async def test_managed_teacher_group_affinity_uses_current_replica(monkeypatch):
 async def test_static_admission_skips_unready_followers_and_partial_replicas():
     from relax.engine.inference.routing import RoutingError
 
-    owner, _ = _owner(TeacherEnginePool())
-    backend = owner.static_backend
+    owner, _ = _owner(Role.TEACHER)
+    backend = owner.static_server.engine_groups[0]
     backend.all_engines.extend([object(), object(), object()])
-    backend._unready_ranks.add(1)
-    backend._engine_addr_and_ports.update({2: {"host": "live", "port": 80}, 4: {"host": "partial", "port": 80}})
-    url, model, via_router, permit = await owner.admit_request()
+    backend.all_engines[1] = None
+    backend.engine_init_records.update(
+        {2: SimpleNamespace(router_url="http://live:80"), 4: SimpleNamespace(router_url="http://partial:80")}
+    )
+    url, model, via_router, permit = await owner.admit_request(replica_cursor=0)
     assert (url, model, via_router) == ("http://live:80", "default", False)
     assert owner.ledger.permits == {permit}
     backend.all_engines[3] = None
     with pytest.raises(RoutingError):
-        await owner.admit_request()
+        await owner.admit_request(replica_cursor=0)
     assert owner.ledger.permits == {permit}
     await owner.complete_request(permit)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("role", "deferred"), [(Role.GENRM, False), (Role.TEACHER, True)])
+async def test_shared_static_pool_borrows_binding_and_records_selected_phase(monkeypatch, role, deferred):
+    from unittest.mock import Mock
+
+    import ray
+
+    from relax.distributed.ray.utils import Lock
+    from relax.engine.inference.placement import ProbedPlacementGroup
+
+    args = SimpleNamespace(
+        num_gpus_per_node=8,
+        rollout_num_gpus=8 if deferred else 4,
+        genrm_model_path="judge",
+        genrm_num_gpus_per_engine=2,
+        genrm_num_gpus=2,
+        genrm_engine_config={},
+        teacher_hf_checkpoint="teacher",
+    )
+    binding = ProbedPlacementGroup(
+        Mock(bundle_count=8), list(range(8)), list(range(8)), ("node",) * 8, tuple(range(8))
+    )
+    releases = []
+    monkeypatch.setattr(EngineGroup, "start_engines", lambda group: ([], {}))
+    monkeypatch.setattr(EngineGroup, "offload", lambda group: releases.append(group) or [])
+    monkeypatch.setattr(ray, "get", lambda refs: refs)
+    monkeypatch.setattr(Lock, "options", Mock())
+    monkeypatch.setattr(ModelRouter, "start", lambda self, args: None)
+    monkeypatch.setattr(ModelRouter, "activate", lambda self, engines: None)
+    offset = 1 if deferred else 5
+    from relax.distributed.ray.inference_manager import InferenceManager
+
+    manager = InferenceManager.__ray_metadata__.modified_class(binding, args.num_gpus_per_node)
+    options = {
+        "num_replicas": 1,
+        "gpus_per_replica": 2,
+        "bundle_offset": offset,
+        "phase": role.value if deferred else "inference",
+        "start_sleeping": deferred,
+    }
+    await manager.register_static(role, args, binding, options)
+    pool = manager.models[role, "default"]
+    with pytest.raises(ValueError, match="GPU assignments overlap"):
+        await manager.register_static(role, args, binding, dict(options, model_id="other"))
+    if deferred:
+        from relax.engine.inference.routing import RoutingError
+
+        await pool.recover_static()
+        with pytest.raises(RoutingError):
+            await pool.admit_request()
+    (group,) = pool.static_server.engine_groups
+    assert group.pg is binding and pool.static_server.owned_binding is None
+    if role is Role.TEACHER and deferred:
+        assert group.sglang_overrides["enable_memory_saver"] and group.args._requires_weights_cpu_backup
+    actual_offset = group.gpu_offset
+    assert actual_offset == (1 if deferred else 5)
+    assert bool(releases) is deferred
+    assert args.rollout_num_gpus == (8 if deferred else 4)

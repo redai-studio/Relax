@@ -219,7 +219,6 @@ def test_tp16_teachers_use_two_distinct_node_slots_in_their_own_slice(monkeypatc
 
 
 def test_dedicated_multinode_replica_creates_one_pg_for_both_slots(monkeypatch):
-    from relax.distributed.ray.rollout import TeacherEnginePool
     from relax.engine.inference.placement import ProbedPlacementGroup
 
     teacher_manager_module, manager = _make_teacher_manager(monkeypatch, num_replicas=2, shared_pg=False)
@@ -233,11 +232,6 @@ def test_dedicated_multinode_replica_creates_one_pg_for_both_slots(monkeypatch):
         placement = manager._resolve_placement(rank)
         placements.append(placement)
         manager._engine_placements[rank] = placement[:2]
-
-    pool = TeacherEnginePool()
-    pool.model_id = "teacher"
-    pool.static_backend = manager
-    pool.validate_placement()
 
     assert placements == [(pg0, True, 0), (pg0, False, 8), (pg1, True, 0), (pg1, False, 8)]
     assert teacher_manager_module.create_placement_group.call_count == 2

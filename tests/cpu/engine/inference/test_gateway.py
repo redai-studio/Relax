@@ -12,6 +12,7 @@ from starlette.requests import Request
 
 from relax.components.inference_gateway import InferenceGateway
 from relax.engine.inference.executor import AdmittedRequest
+from relax.engine.inference.types import Role
 
 
 class _Owner:
@@ -19,7 +20,7 @@ class _Owner:
         self.inflight: set[str] = set()
         permits = itertools.count()
 
-        async def admit_request(model, route_key, replica_cursor=None):
+        async def admit_request(model, route_key, replica_cursor=None, target=None):
             permit = f"permit-{next(permits)}"
             self.inflight.add(permit)
             return "http://router", "model-a", True, permit
@@ -27,6 +28,7 @@ class _Owner:
         async def complete_request(permit):
             self.inflight.discard(permit)
 
+        self.dispatch = SimpleNamespace(remote=lambda role, key, method, *args: getattr(self, method).remote(*args))
         self.admit_request = SimpleNamespace(remote=admit_request)
         self.complete_request = SimpleNamespace(remote=complete_request)
 
@@ -44,7 +46,7 @@ async def test_gateway_refused_admission_returns_retryable_503_without_forwardin
         raise RuntimeError("model offloaded")
 
     owner.admit_request.remote = reject
-    gateway = InferenceGateway(manager_handle=owner)
+    gateway = InferenceGateway(Role.ROLLOUT, manager_handle=owner)
 
     def upstream(_request):
         pytest.fail("rejected requests must not reach the offloaded engine")
@@ -94,7 +96,7 @@ async def test_gateway_stream_disconnect_aborts_backend_request(stream_error) ->
     retain = AsyncMock()
     owner.retain_unfinished_request = SimpleNamespace(remote=retain)
 
-    gateway = InferenceGateway(manager_handle=owner)
+    gateway = InferenceGateway(Role.ROLLOUT, manager_handle=owner)
 
     def transport(request):
         if request.url.path == "/workers":

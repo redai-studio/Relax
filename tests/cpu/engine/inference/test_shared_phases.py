@@ -25,9 +25,7 @@ async def test_shared_rollout_allows_training_only_after_round_and_all_releases(
         if method == "offload":
             await release.wait()
 
-    coordinator = PhaseCoordinator.__ray_metadata__.modified_class(
-        {"inference": ("rollout",), "startup": ()}, "inference", transition
-    )
+    coordinator = PhaseCoordinator({"inference": ("rollout",), "startup": ()}, "inference", transition)
     args = SimpleNamespace(
         _inference_phase_coordinator=SimpleNamespace(
             begin_round=SimpleNamespace(remote=coordinator.begin_round),
@@ -65,7 +63,7 @@ async def test_failed_handoff_allows_teardown_without_reopening_generation():
         if owner == "teacher" and method == "onload" and failed:
             raise TimeoutError("partial onload")
 
-    coordinator = PhaseCoordinator.__ray_metadata__.modified_class(
+    coordinator = PhaseCoordinator(
         {"inference": ("student",), "teacher": ("teacher",), "startup": ()}, "inference", call
     )
     with pytest.raises(TimeoutError):

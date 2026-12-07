@@ -26,13 +26,17 @@ def test_rollout_manager_dispose_stops_owned_router_even_if_engine_shutdown_fail
         if shutdown_fails:
             raise RuntimeError("engine shutdown failed")
 
-    manager = SimpleNamespace(
+    from relax.distributed.ray.rollout import EnginePool
+
+    pool = object.__new__(EnginePool)
+    pool.__dict__.update(
         _inference_only=False,
         _engine_shutdown_confirmed=False,
         _stop_eviction_monitor=Mock(),
         _health_monitors=[],
         _shutdown_all_engines=Mock(side_effect=shutdown_engines),
     )
+    manager = SimpleNamespace(pool=pool, data_system_client=None)
     try:
         if shutdown_fails:
             with pytest.raises(RuntimeError, match="engine shutdown failed"):
@@ -42,7 +46,7 @@ def test_rollout_manager_dispose_stops_owned_router_even_if_engine_shutdown_fail
 
         assert not process.is_alive()
         assert rollout._LAUNCHED_ROUTER_PROCESSES == []
-        manager._shutdown_all_engines.assert_called_once_with()
+        pool._shutdown_all_engines.assert_called_once_with()
     finally:
         if process.is_alive():
             process.terminate()

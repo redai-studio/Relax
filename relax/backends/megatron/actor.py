@@ -416,7 +416,6 @@ class MegatronTrainRayActor(TrainRayActor):
             "_teacher_inference_managers",
             "_shared_startup_pending_owners",
             "_shared_inference_owners",
-            "_rollout_worker",
             "_inference_startup_token",
             "_inference_manager_handle",
         ):

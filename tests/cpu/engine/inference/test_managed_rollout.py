@@ -7,8 +7,8 @@ import pytest
 import ray
 
 from relax.distributed.ray.inference_handle import ManagedRolloutHandle
-from relax.distributed.ray.rollout import RolloutManager
-from relax.engine.inference.types import LifecycleState
+from relax.distributed.ray.rollout import EnginePool
+from relax.engine.inference.types import LifecycleState, Role
 
 
 def test_handle_survives_serialization_and_routes_by_owner():
@@ -16,11 +16,11 @@ def test_handle_survives_serialization_and_routes_by_owner():
         def remote(self, *args, **kwargs):
             return args, kwargs
 
-    manager_handle = SimpleNamespace(pool_call=Remote(), dispose=Remote())
+    manager_handle = SimpleNamespace(pool_call=Remote(), offload=Remote(), dispose=Remote())
     worker = SimpleNamespace(generate=Remote())
     handle = ray.cloudpickle.loads(ray.cloudpickle.dumps(ManagedRolloutHandle(manager_handle, worker)))
     assert handle.generate.remote(3) == ((3,), {})
-    assert handle.offload.remote() == (("offload",), {})
+    assert handle.offload.remote() == ((), {})
     assert handle.set_train_parallel_config.remote({"tp": 2}) == (("set_train_parallel_config", {"tp": 2}), {})
 
 
@@ -44,7 +44,7 @@ def rollout_owner():
         is_scaled_out=False,
         lifecycle_status=EngineGroupLifecycle.ACTIVE,
     )
-    owner = RolloutManager.__ray_metadata__.modified_class(None, None, inference_only=True)
+    owner = EnginePool()
     owner.requires_weight_confirmation = True
     owner.synced_actor_ids = set()
     owner.servers = {"default": SimpleNamespace(engine_groups=[group], router_ip="router", router_port=80)}
@@ -161,19 +161,18 @@ async def test_internal_generation_waits_for_weight_update_then_resumes(rollout_
     owner = rollout_owner
     token = await owner.begin_weight_update()
     await owner.pool_call("get_rollout_engines_and_lock", weight_token=token)
-    remote = SimpleNamespace(
-        **{
-            name: SimpleNamespace(remote=getattr(owner, name))
-            for name in ("admit_request", "complete_request", "wait_ready")
-        }
-    )
     waiting = asyncio.Event()
 
     async def wait_ready(*args):
         waiting.set()
         await owner.wait_ready(*args)
 
-    remote.wait_ready.remote = wait_ready
+    async def dispatch(role, model_id, method, *args):
+        if method == "wait_ready":
+            return await wait_ready(*args)
+        return await getattr(owner, method)(*args)
+
+    remote = SimpleNamespace(dispatch=SimpleNamespace(remote=dispatch))
     sent = []
 
     def upstream(request):
@@ -183,7 +182,7 @@ async def test_internal_generation_waits_for_weight_update_then_resumes(rollout_
         return httpx.Response(200, json={"text": "continued"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
-        executor = InferenceRequestExecutor(remote, client)
+        executor = InferenceRequestExecutor(Role.ROLLOUT, remote, client)
         generation = asyncio.create_task(executor.generate_json({"text": "hello"}, {"x-test": "worker"}))
         await asyncio.wait_for(waiting.wait(), timeout=2)
         assert not generation.done()
@@ -191,6 +190,102 @@ async def test_internal_generation_waits_for_weight_update_then_resumes(rollout_
         await owner.end_weight_update(token, "1")
         assert await asyncio.wait_for(generation, 2) == {"text": "continued"}
     assert not owner.ledger.permits
+
+
+@pytest.mark.asyncio
+async def test_weight_sync_and_generation_handoff_resume_policy_tags_once(rollout_owner):
+    from relax.engine.inference.phases import PhaseCoordinator
+
+    owner = rollout_owner
+    owner.mark_synced({"head", "peer"}, "1")
+    allocated = {"weights", "kv"}
+    events = []
+
+    def resume(tags):
+        assert not allocated.intersection(tags)
+        allocated.update(tags)
+
+    def activate_judge():
+        events.append("judge onload")
+
+    owner._offload_local = allocated.clear
+    owner.onload_weights = lambda: resume({"weights"})
+    owner.onload_kv = lambda: resume({"kv"})
+    owner._onload_local = lambda: resume({"weights", "kv"})
+    judge = SimpleNamespace(onload=activate_judge, offload=lambda: events.append("judge offload"))
+
+    async def call(target, method):
+        if target is owner:
+            await getattr(owner, method)()
+        else:
+            getattr(target, method)()
+
+    coordinator = PhaseCoordinator({"startup": (), "inference": (owner, judge)}, "startup", call)
+    _, _, _, permit = await owner.admit_request()
+    handoff = asyncio.create_task(owner.offload())
+    await asyncio.sleep(0)
+    assert allocated == {"weights", "kv"}
+    assert not handoff.done()
+    await owner.complete_request(permit)
+    await asyncio.wait_for(handoff, 2)
+    for _ in range(2):
+        await owner.pool_call("onload_weights")
+        assert allocated == {"weights"}
+        await owner.pool_call("onload_kv")
+        await coordinator.switch("inference")
+        assert allocated == {"weights", "kv"}
+        await coordinator.switch("startup")
+        assert not allocated
+    assert events == ["judge onload", "judge offload"] * 2
+
+
+@pytest.mark.parametrize("distributed_post", [False, True])
+def test_shared_teacher_rejects_legacy_rollout_before_placement(monkeypatch, distributed_post):
+    from relax.distributed.ray.inference_handle import shared_task_enabled
+    from relax.utils import misc
+
+    def hook(args, samples):
+        return [0.0] * len(samples)
+
+    monkeypatch.setattr(misc, "load_function", lambda path: hook)
+    args = SimpleNamespace(
+        colocate=True,
+        use_opd=True,
+        opd_type="sglang",
+        teacher_hf_checkpoint="teacher",
+        resource={"actor": [1, 2], "rollout": [1, 2], "teacher": [1, 2]},
+        _genrm_instances_resolved={"judge": {}},
+        _genrm_colocate_with_rollout=True,
+        defer_reward_to_post_process=True,
+        custom_reward_post_process_path="test.legacy_hook",
+        use_distributed_post=distributed_post,
+    )
+    with pytest.raises(ValueError, match="Teacher sharing rollout GPUs requires managed rollout"):
+        shared_task_enabled(args)
+    hook.managed_genrm_scoring = True
+    if not distributed_post:
+        assert shared_task_enabled(args)
+
+
+def test_scoring_on_training_bundles_requires_rollout_offload():
+    from relax.distributed.ray.inference_handle import shared_task_enabled
+
+    args = SimpleNamespace(
+        colocate=True,
+        offload_rollout=False,
+        _genrm_instances_resolved={"judge": {}},
+        _genrm_colocate_with_rollout=True,
+    )
+    with pytest.raises(ValueError, match="requires --offload-rollout"):
+        shared_task_enabled(args)
+    args.debug_rollout_only = True
+    assert shared_task_enabled(args)
+    args.debug_rollout_only = False
+    args.offload_rollout = True
+    assert shared_task_enabled(args)
+    args.colocate = False
+    args.offload_rollout = False
+    assert shared_task_enabled(args)
 
 
 @pytest.mark.asyncio
@@ -219,10 +314,10 @@ async def test_error_stream_drain_waits_for_backend_idle(rollout_owner):
 async def test_failed_scale_out_rollback_wakes_fenced_generation():
     from unittest.mock import AsyncMock
 
-    owner = RolloutManager.__ray_metadata__.modified_class(None, None, inference_only=True)
-    owner._start_managed_engines = lambda: setattr(owner, "servers", {"default": object()})
+    owner = EnginePool()
+    owner.start = lambda *args: setattr(owner, "servers", {"default": object()})
     owner.get_router_address = lambda _: {}
-    await owner.start_managed()
+    await owner.initialize(SimpleNamespace(debug_train_only=True), None)
     owner._unconfirmed_rollback_engines = []
     owner.ledger.fences.add("dcs")
     waiting = asyncio.create_task(owner.wait_ready())

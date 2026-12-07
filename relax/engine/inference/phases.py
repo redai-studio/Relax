@@ -6,14 +6,11 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-import ray
-
 
 async def _call_role_owner(owner: Any, method: str) -> None:
     await getattr(owner, method).remote()
 
 
-@ray.remote(num_cpus=0, num_gpus=0)
 class PhaseCoordinator:
     """Coordinate role owners; each Manager retains its admission ledger.
 
@@ -55,7 +52,7 @@ class PhaseCoordinator:
 
     async def offload(self) -> None:
         if self._independent_owner is not None:
-            await self._independent_owner.pool_call.remote("offload")
+            await self._independent_owner.pool_call("offload")
             return
         async with self._round_lock:
             if self._round_completed is False:
@@ -65,7 +62,7 @@ class PhaseCoordinator:
 
     async def get_status(self) -> str:
         if self._independent_owner is not None:
-            return await self._independent_owner.pool_call.remote("get_status")
+            return await self._independent_owner.pool_call("get_status")
         return "offload" if self._training_ready else "onload"
 
     async def switch(self, phase: str) -> None:

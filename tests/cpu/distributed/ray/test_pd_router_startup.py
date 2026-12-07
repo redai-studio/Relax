@@ -361,7 +361,9 @@ def test_router_cleanup_retains_failed_process_for_retry(rollout_module):
 
 @pytest.mark.parametrize("failure", [None, "engine", "detach"])
 def test_rollout_owner_releases_tq_and_router_on_disposal(monkeypatch, rollout_module, failure):
-    manager = create_test_manager()
+    manager = object.__new__(rollout_module.RolloutManager.__ray_metadata__.modified_class)
+    manager._inference_only = False
+    manager._engine_shutdown_confirmed = False
     manager._stop_eviction_monitor = Mock()
     manager._health_monitors = [Mock()]
     manager.data_system_client = Mock()
@@ -551,7 +553,11 @@ def test_owner_signals_all_monitors_before_bounded_join(monkeypatch, rollout_mod
     ]
     manager._shutdown_all_engines = lambda: events.append(("engines", None))
     monkeypatch.setattr(rollout_module, "stop_launched_routers", lambda: events.append(("routers", None)))
-    manager.dispose()
+    manager._inference_only = True
+    manager._eviction_monitor_thread = None
+    for monitor in manager._health_monitors:
+        monitor._thread = None
+    manager.dispose_rollout_engines()
     assert events[:5] == [("eviction", 0.0)] + [(f"health-{i}", 0.0) for i in range(4)]
     assert rollout_module.time.now == 5.0
     assert events[-2:] == [("engines", None), ("routers", None)]

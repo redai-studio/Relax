@@ -23,22 +23,15 @@ try:
 
     from relax.distributed.ray.rollout import (
         EngineGroup,
+        EnginePool,
         RolloutServer,
         _get_engine_actor_states,
     )
 
-    # Extract the original Python class from the Ray actor wrapper so we can
-    # create lightweight instances without calling the heavy __init__.
-    from relax.distributed.ray.rollout import RolloutManager as _RayRM
-
-    # Ray's ActorClass stores the original Python class at
-    # __ray_metadata__.modified_class (Ray 2.x).
-    _meta = getattr(_RayRM, "__ray_metadata__", None)
-    _OriginalRM = getattr(_meta, "modified_class", None) or _RayRM
     HAS_DEPS = True
 except ImportError:
     HAS_DEPS = False
-    _OriginalRM = None
+    EnginePool = None
 
 
 # ---------------------------------------------------------------------------
@@ -214,22 +207,23 @@ def make_rollout_server(
 # Testable RolloutManager factory
 # ---------------------------------------------------------------------------
 def create_test_manager(args=None, servers=None):
-    """Create a ``RolloutManager`` instance for testing.
+    """Create a rollout engine pool for testing.
 
     Bypasses ``__init__`` entirely and sets up the minimal state needed by the
     scaling methods.
     """
-    if _OriginalRM is None:
+    if EnginePool is None:
         pytest.skip("Cannot create test manager: dependencies missing")
     if args is None:
         args = make_mock_args()
 
-    manager = object.__new__(_OriginalRM)
+    manager = object.__new__(EnginePool)
     manager.args = args
     manager._inference_only = False
     manager._engine_shutdown_confirmed = False
     manager._unconfirmed_rollback_engines = []
     manager._unconfirmed_rollback_placement_groups = []
+    manager._scale_placement_groups = set()
     manager._engine_actor_states = _get_engine_actor_states()
     manager.servers = servers if servers is not None else {}
     manager._scale_out_requests = {}
