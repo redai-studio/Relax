@@ -118,7 +118,7 @@ def validate_lightning_opd_args(args: Namespace) -> None:
         raise ValueError("lightning_opd requires the Megatron causal LM backend")
     if args.advantage_estimator != "grpo" or args.rollout_temperature != 1 or args.n_samples_per_prompt != 1:
         raise ValueError("lightning_opd uses the clipped policy loss with temperature 1 and one response per row")
-    steps_per_rollout = getattr(args, "num_steps_per_rollout", None)
+    steps_per_rollout = args.num_steps_per_rollout
     global_batch_size = args.global_batch_size
     if global_batch_size is None and steps_per_rollout and args.rollout_batch_size is not None:
         # This check runs before relax_validate_args derives --global-batch-size from these options.
@@ -138,15 +138,15 @@ def validate_lightning_opd_args(args: Namespace) -> None:
         raise ValueError("lightning_opd requires one global batch per offline update")
     if steps_per_rollout not in (None, 1):
         raise ValueError("lightning_opd requires one optimizer step per offline batch")
-    if getattr(args, "context_parallel_size", 1) != 1 or getattr(args, "dynamic_context_parallel", False):
+    if args.context_parallel_size != 1 or args.dynamic_context_parallel:
         raise ValueError("lightning_opd uses per-sample reduction and requires context parallel size 1")
-    if getattr(args, "sft_oversize_strategy", "keep") != "keep":
+    if args.sft_oversize_strategy != "keep":
         raise ValueError(
             "lightning_opd rejects over-length trajectories while loading and does not support --sft-oversize-strategy"
         )
-    if not getattr(args, "use_gloo_process_groups", True):
+    if not args.use_gloo_process_groups:
         raise ValueError("lightning_opd gathers data-parallel metrics over Gloo and requires Gloo process groups")
-    if getattr(args, "sft_training_mode", "sft") != "sft":
+    if args.sft_training_mode != "sft":
         raise ValueError("lightning_opd trains on cached responses and does not support --sft-training-mode cpt")
     conflicts = (
         "debug_rollout_only",
@@ -178,7 +178,6 @@ def validate_lightning_opd_args(args: Namespace) -> None:
         "hybrid",
         # Without a rollout engine, colocation and offload only snapshot weights to CPU after every step.
         "colocate",
-        "offload",
         "offload_train",
         # The SFT wholepack sampler and multi-turn rollout metrics do not apply to fixed trajectories.
         "sft_wholepack",
@@ -202,7 +201,11 @@ def validate_lightning_opd_args(args: Namespace) -> None:
         "eval_size",
         "sft_predict_interval",
     )
-    active = [key for key in conflicts if getattr(args, key, None)]
+    active = [key for key in conflicts if getattr(args, key)]
+    # relax_validate_args folds --offload into offload_train and deletes it before the --custom-config-path
+    # re-check, so the field exists there only when the YAML sets it again.
+    if getattr(args, "offload", False):
+        active.append("offload")
     if active:
         raise ValueError(f"lightning_opd does not support {', '.join(active)}")
 

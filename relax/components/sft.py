@@ -1050,7 +1050,7 @@ class SFT(Base):
             return
         try:
             loss_mask = s.loss_mask
-            if getattr(s, "teacher_log_probs", None) is not None:
+            if s.teacher_log_probs is not None:
                 loss_mask = F.pad(loss_mask, (s.total_length - loss_mask.numel(), 0))
             if s.classification_label is not None:
                 loss_mask = F.pad(loss_mask, (s.total_length - 2, 1), value=0)

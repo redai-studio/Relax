@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import argparse
+import functools
 from argparse import Namespace
 
 import pytest
@@ -66,10 +68,44 @@ def test_lightning_opd_rejects_continued_pretraining_mode():
         validate_lightning_opd_args(_lightning_opd_args(sft_training_mode="cpt"))
 
 
+@pytest.mark.parametrize(("override", "rejected"), [("seed: 1234\n", False), ("offload: true\n", True)])
+def test_lightning_opd_rechecks_yaml_after_offload_expansion(tmp_path, override, rejected):
+    from relax.utils.arguments import apply_custom_config_overrides
+
+    config = tmp_path / "override.yaml"
+    config.write_text(override)
+    # relax_validate_args disables online advantages and deletes --offload after expanding it,
+    # before the YAML re-check runs.
+    args = _lightning_opd_args(custom_config_path=str(config), compute_advantages_and_returns=False)
+    del args.offload
+    if rejected:
+        with pytest.raises(ValueError, match="offload"):
+            apply_custom_config_overrides(args)
+    else:
+        apply_custom_config_overrides(args)
+
+
+@functools.cache
+def _parser_defaults() -> dict:
+    """Defaults from the Megatron and Relax parsers the training entry point
+    combines."""
+    from megatron.training.arguments import add_megatron_arguments
+
+    from relax.utils.arguments import get_slime_extra_args_provider
+
+    parser = get_slime_extra_args_provider()(add_megatron_arguments(argparse.ArgumentParser(allow_abbrev=False)))
+    return vars(parser.parse_args([]))
+
+
 def _lightning_opd_args(**overrides):
     values = dict(
-        loss_type="lightning_opd",
+        _parser_defaults(),
+        # The pre-parser owns these flags and merges them into args before validation.
         train_backend="megatron",
+        debug_rollout_only=False,
+        debug_train_only=False,
+        load_debug_rollout_data=None,
+        loss_type="lightning_opd",
         task_type="causal_lm",
         advantage_estimator="grpo",
         rollout_temperature=1,
@@ -130,10 +166,6 @@ def test_lightning_opd_loss_averages_clipped_masked_responses(monkeypatch):
         eps_clip=0.2,
         eps_clip_high=0.2,
         opd_token_selection="student_sampled",
-        opd_loss_coef=0.0,
-        mtp_only_training=False,
-        true_on_policy_mode=False,
-        custom_pg_loss_reducer_function_path=None,
     )
     batch = {
         "response_lengths": [1, 3],

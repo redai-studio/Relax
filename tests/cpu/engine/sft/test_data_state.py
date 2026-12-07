@@ -24,7 +24,9 @@ def dataset():
 
 
 def config(tmp_path):
-    return SimpleNamespace(load=str(tmp_path), save=str(tmp_path), seed=42, global_batch_size=4, prompt_data="dataset")
+    return SimpleNamespace(
+        loss_type="sft", load=str(tmp_path), save=str(tmp_path), seed=42, global_batch_size=4, prompt_data="dataset"
+    )
 
 
 def ids(batch):

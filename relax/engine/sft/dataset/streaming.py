@@ -1537,7 +1537,7 @@ def pack_samples_for_tq(
         # assistant/function_call token positions.
         "response_lengths": [1] * len(samples) if is_classification else total_lengths,
     }
-    teachers = [getattr(s, "teacher_log_probs", None) for s in samples]
+    teachers = [s.teacher_log_probs for s in samples]
     if any(t is not None for t in teachers):
         if any(t is None for t in teachers):
             raise ValueError("teacher log probabilities must be present for every Lightning-OPD sample")
