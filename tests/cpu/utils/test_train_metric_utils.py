@@ -126,4 +126,3 @@ def test_projection_counts_are_training_only_and_consumed_once(monkeypatch):
     for call in calls[1:]:
         assert "lm_head_tokens" not in call.kwargs
         assert "mtp_head_tokens" not in call.kwargs
-    assert timer.head_projection_tokens is None

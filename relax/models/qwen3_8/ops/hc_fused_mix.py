@@ -179,15 +179,25 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
         and weights[2].shape == (10240, 320)
         and (inject is None or inject.shape == (4, 10240))
     )
-    qwen4_width = (
-        hidden_states.shape[1:] == (1, 8192)
-        and weights[0].shape == (8192,)
-        and weights[1].shape == (256, 8192)
-        and weights[2].shape == (8192, 256)
+    # The Triton reductions are masked by per-stream width, independent of
+    # model names and projection rank. Bound the reduction block to the range
+    # covered by this path; larger widths retain the compiled fallback.
+    width = hidden_states.shape[-1]
+    rank = weights[1].shape[0]
+    triton_shape = (
+        self.n == 4
+        and hidden_states.shape[1] == 1
+        and width > 0
+        and width % self.n == 0
+        and width // self.n <= 4096
+        and rank > 0
+        and weights[0].shape == (width,)
+        and weights[1].shape == (rank, width)
+        and weights[2].shape == (width, rank)
         and inject is not None
-        and inject.shape == (4, 8192)
+        and inject.shape == (self.n, width)
     )
-    if (fixed_width or qwen4_width) and inject is not None and Envs.RELAX_QWEN38_HC_TRITON_MIX:
+    if triton_shape and Envs.RELAX_QWEN38_HC_TRITON_MIX:
         from relax.models.qwen3_8.ops.hc_triton_mix import triton_mix
 
         fn = triton_mix

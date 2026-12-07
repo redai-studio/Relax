@@ -136,6 +136,10 @@ def test_fused_mtp_preserves_selective_mask_gradients_and_acceptance(monkeypatch
 @pytest.mark.parametrize("chunk_size", [1, 3, 16])
 @pytest.mark.parametrize("teacher_mask", [False, True])
 def test_selective_mtp_masked_loss_and_gradients(rows, chunk_size, teacher_mask, monkeypatch):
+    # Isolate the distributed transport; real multi-rank reduction is covered
+    # by test_packing_metrics. Assert the public metrics consumed by training.
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda _group: 1)
     torch.manual_seed(12)
     hidden = torch.randn(10, 1, 5, requires_grad=True)
     labels = torch.randint(11, (1, 10))
@@ -172,7 +176,9 @@ def test_selective_mtp_masked_loss_and_gradients(rows, chunk_size, teacher_mask,
                 selected_rows=indices,
             )
             grads = torch.autograd.grad((loss * mask).sum(), (hidden, head.weight))
-        assert metrics.head_rows == {"mtp": len(rows) if indices is not None and rows else 10}
+        assert metrics.reduce(None, torch.device("cpu"))["mtp_head_tokens"] == (
+            len(rows) if indices is not None and rows else 10
+        )
         outputs.append(((loss * mask).detach(), correct, total, grads, sum(head.rows)))
     ref, got = outputs
     for actual, expected in zip(got[:3], ref[:3]):

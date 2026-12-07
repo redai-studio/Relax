@@ -44,6 +44,7 @@ def runtime(monkeypatch):
     if "fused_mix" not in inspect.getsource(cls._mix):
         pytest.skip("Requires the image-built static HC dispatch")
     monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_MIX", "1")
+    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "0")
 
     def original(model, x):
         with monkeypatch.context() as context:
@@ -121,11 +122,13 @@ def test_hc_fusion_forward_backward_and_outer_checkpoint(runtime, combine, reent
 
 @gpu
 @pytest.mark.parametrize("recompute", [False, True])
-def test_hc_fusion_publishes_params_and_preserves_hooks(runtime, monkeypatch, recompute):
+@pytest.mark.parametrize("triton", [False, True])
+def test_hc_fusion_publishes_params_and_preserves_hooks(runtime, monkeypatch, recompute, triton):
     make, original = runtime
     from megatron.core import utils
 
     monkeypatch.setenv("RELAX_QWEN38_HC_RECOMPUTE", "1" if recompute else "0")
+    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "1" if triton else "0")
     if not hasattr(utils, "ensure_params_ready"):
         pytest.skip("MCore does not expose parameter publication")
     model = make()
@@ -178,7 +181,7 @@ def test_hc_fusion_fp32_fallback_and_output_mixer(runtime):
 
 
 @gpu
-@pytest.mark.parametrize(("hidden_size", "rank"), [(2560, 320), (2048, 256)])
+@pytest.mark.parametrize(("hidden_size", "rank"), [(2560, 320), (2048, 256), (1536, 192), (4096, 384), (4100, 192)])
 @pytest.mark.parametrize(("combine", "triton"), [(False, False), (True, False), (True, True)])
 def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine, triton, hidden_size, rank):
     make, original = runtime
@@ -213,7 +216,10 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine
         for a, b in zip((*actual, *actual_grads), (*expected, *expected_grads)):
             _close(a, b)
         if triton:
-            triton_spy.assert_called()
+            if hidden_size <= 4096:
+                triton_spy.assert_called()
+            else:
+                triton_spy.assert_not_called()
             triton_spy.reset_mock()
 
 
