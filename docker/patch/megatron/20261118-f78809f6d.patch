@@ -10093,7 +10093,7 @@ index 07be971..1f1c96a 100644
 
      def broadcast_params(self):
 diff --git a/megatron/training/checkpointing.py b/megatron/training/checkpointing.py
-index ed9ed7f..cea1886 100644
+index ed9ed7f..7e2dd7a 100644
 --- a/megatron/training/checkpointing.py
 +++ b/megatron/training/checkpointing.py
 @@ -15,6 +15,7 @@ import types
@@ -10196,30 +10196,16 @@ index ed9ed7f..cea1886 100644
      return state_dict
 
 
-@@ -2641,7 +2694,9 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
+@@ -2641,7 +2694,7 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
      return args, checkpoint_args
 
 
 -def _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model):
-+def _maybe_setup_gpt_to_hybrid_load(
-+    args, ckpt_args, model, checkpoint_hybrid_pattern=None, *, checkpoint_qwen35_fused_layout=False
-+):
++def _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model, checkpoint_hybrid_pattern=None):
      """Detect a GPT (pure transformer) checkpoint being loaded into a HybridModel run.
 
      Returns ``(layer_maps, load_optim)`` where ``layer_maps`` is used to retarget
-@@ -2651,7 +2706,10 @@ def _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model):
-     Returns ``(None, False)`` when checkpoint and runtime already agree. Raises
-     RuntimeError for combinations that cannot be loaded.
-     """
--    from megatron.core.dist_checkpointing.gpt_checkpoint_interop import gpt_compatible_layer_maps
-+    from megatron.core.dist_checkpointing.gpt_checkpoint_interop import (
-+        gpt_compatible_layer_maps,
-+        qwen35_legacy_layer_maps,
-+    )
-     from megatron.core.models.hybrid.hybrid_model import HybridModel
-     from megatron.core.models.mimo.model.base import MimoModel
-
-@@ -2678,8 +2736,10 @@ def _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model):
+@@ -2678,8 +2731,10 @@ def _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model):
          # Checkpoints imported by Megatron Bridge may omit training args entirely.
          # Without explicit source-model metadata, keep the regular loading path.
          return None, False
@@ -10232,28 +10218,17 @@ index ed9ed7f..cea1886 100644
      )
      if runtime_is_hybrid == bool(ckpt_pattern):
          return None, False
-@@ -2699,7 +2759,8 @@ def _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model):
-             'hybrid layer positions.'
-         )
-     try:
--        layer_maps = gpt_compatible_layer_maps(args.hybrid_layer_pattern)
-+        layer_mapping = qwen35_legacy_layer_maps if checkpoint_qwen35_fused_layout else gpt_compatible_layer_maps
-+        layer_maps = layer_mapping(args.hybrid_layer_pattern)
-     except ValueError as exc:
-         raise RuntimeError(f'Cannot load a GPT checkpoint into this hybrid model: {exc}') from exc
-
-@@ -2752,6 +2813,10 @@ def load_checkpoint(
+@@ -2752,6 +2807,9 @@ def load_checkpoint(
      model_sharded_state_dict_modifier: Optional[Callable[[Dict], None]] = None,
      *,
      restore_training_state: bool = False,
 +    preserve_scheduler_progress: bool = False,
 +    checkpoint_hybrid_pattern: Optional[str] = None,
-+    checkpoint_qwen35_fused_layout: bool = False,
 +    validate_rank_local_model_state: Optional[Callable[[Dict], None]] = None,
  ):
      """Load a model checkpoint and return the iteration.
      strict (bool): whether to strictly enforce that the keys in
-@@ -2763,6 +2828,14 @@ def load_checkpoint(
+@@ -2763,6 +2821,12 @@ def load_checkpoint(
      restore_training_state (bool): restore optimizer, scheduler, rerun and data
          progress. Defaults to False; training resume must explicitly opt in.
          RNG loading remains independently controlled.
@@ -10261,66 +10236,21 @@ index ed9ed7f..cea1886 100644
 +        independent of consumed data samples, unless explicitly rewinding the schedule.
 +    checkpoint_hybrid_pattern: fallback for an unmarked checkpoint whose sharded
 +        tensor layout the caller has verified to be Hybrid.
-+    checkpoint_qwen35_fused_layout: use the pre-upgrade numbered Qwen3.5 layout
-+        verified by the caller in the torch_dist checkpoint metadata.
 +    validate_rank_local_model_state: optional validator for the deserialized legacy
 +        torch checkpoint. Runs before checkpoint state is applied to the training run.
      skip_load_to_model_and_opt (bool): whether to call `load_state_dict`
          for :attr:`model` and :attr:`optimizer`. In case of running FSDP2 with mcore distributed
          checkpointing, the tensors are already loaded in-place by `_load_base_checkpoint`.
-@@ -2871,7 +2944,10 @@ def load_checkpoint(
+@@ -2871,7 +2935,7 @@ def load_checkpoint(
      # Both model-space torch_dist and fsdp_dtensor checkpoints carry model-keyed
      # optimizer state that can be retargeted from GPTModel to HybridModel.
      gpt_compat_layer_maps, gpt_compat_load_optim = (
 -        _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model)
-+        _maybe_setup_gpt_to_hybrid_load(
-+            args, ckpt_args, model, checkpoint_hybrid_pattern,
-+            checkpoint_qwen35_fused_layout=checkpoint_qwen35_fused_layout,
-+        )
++        _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model, checkpoint_hybrid_pattern)
          if ckpt_format in ('torch_dist', 'fsdp_dtensor') and state_dict is not None
          else (None, False)
      )
-@@ -3096,8 +3172,14 @@ def load_checkpoint(
-         if gpt_compat_layer_maps is not None:
-             from megatron.core.dist_checkpointing.gpt_checkpoint_interop import (
-                 retarget_sharded_state_dict_to_gpt_checkpoint,
-+                retarget_sharded_state_dict_to_legacy_qwen35_checkpoint,
-             )
-
-+            retarget = (
-+                retarget_sharded_state_dict_to_legacy_qwen35_checkpoint
-+                if checkpoint_qwen35_fused_layout
-+                else retarget_sharded_state_dict_to_gpt_checkpoint
-+            )
-             # The optimizer sharded state dict is built from the (hybrid) model sharded
-             # state dict, so its entries carry the same ``decoder.layers.<i>.`` keys and
-             # sharding; the same retargeting points them at the GPT checkpoint too.
-@@ -3107,7 +3189,7 @@ def load_checkpoint(
-                     sd_key == 'optimizer' or re.fullmatch(r'optimizer\d+', sd_key)
-                 )
-                 if is_model or is_optim:
--                    retarget_sharded_state_dict_to_gpt_checkpoint(sub_sd, gpt_compat_layer_maps)
-+                    retarget(sub_sd, gpt_compat_layer_maps)
-
-         if model_sharded_state_dict_modifier is not None:
-             for model_key in ('model', *(f'model{i}' for i in range(len(model)))):
-@@ -3210,9 +3292,14 @@ def load_checkpoint(
-         state_dict['_model'] = model
-         load_kwargs['sharded_state_dict'] = state_dict
-
-+    load_args = args
-+    if checkpoint_qwen35_fused_layout:
-+        # A missing target tensor must fail before the DCP reader writes any shards.
-+        load_args = copy.copy(args)
-+        load_args.dist_ckpt_strictness = 'raise_unexpected'
-     state_dict, checkpoint_name, release, ckpt_type = _load_base_checkpoint(
-         load_dir,
--        args,
-+        load_args,
-         rank0=False,
-         checkpointing_context=checkpointing_context,
-         dp_cp_group=dp_cp_group,
-@@ -3228,6 +3315,9 @@ def load_checkpoint(
+@@ -3228,6 +3292,9 @@ def load_checkpoint(
          # Iteration and num_floating_point_operations_so_far default to 0.
          return 0, 0
 
@@ -10330,7 +10260,7 @@ index ed9ed7f..cea1886 100644
      # Legacy checkpoints are first read here. Convert the state dict itself so
      # --load-main-params-from-ckpt observes the same rows as model.load_state_dict.
      validate_glu_layout(state_dict, release)
-@@ -3456,52 +3546,39 @@ def load_checkpoint(
+@@ -3456,52 +3523,39 @@ def load_checkpoint(
                  )
 
              # Load scheduler unless --finetune requests a fresh iteration and LR schedule.
@@ -10823,65 +10753,6 @@ index 13045e1..4b0fd51 100644
 -        self._restore_param_group_scheduler_overrides()
 +        self.restore_param_group_scheduler_overrides()
          self.step(increment=num_steps)
-diff --git a/megatron/core/dist_checkpointing/gpt_checkpoint_interop.py b/megatron/core/dist_checkpointing/gpt_checkpoint_interop.py
-index 47baffd..f1a18e8 100644
---- a/megatron/core/dist_checkpointing/gpt_checkpoint_interop.py
-+++ b/megatron/core/dist_checkpointing/gpt_checkpoint_interop.py
-@@ -162,6 +162,20 @@ def gpt_compatible_layer_maps(hybrid_layer_pattern: str) -> GPTCompatLayerMaps:
-     )
-
-
-+def qwen35_legacy_layer_maps(hybrid_layer_pattern: str) -> GPTCompatLayerMaps:
-+    """Map Qwen3.5's split decoder positions to its pre-upgrade numbered blocks."""
-+    parsed = parse_hybrid_pattern(hybrid_layer_pattern)
-+    pattern = (parsed.main_pattern or '').replace(Symbols.PIPE, '')
-+    if parsed.mtp_num_depths or not re.fullmatch(r'(?:[G*][-E])+', pattern):
-+        raise ValueError('Legacy Qwen3.5 torch_dist conversion requires a split decoder without MTP.')
-+    return GPTCompatLayerMaps(
-+        attention_to_gpt={idx: idx // 2 for idx in range(0, len(pattern), 2)},
-+        mlp_to_gpt={idx: idx // 2 for idx in range(1, len(pattern), 2)},
-+        fresh_init=frozenset(),
-+        num_gpt_layers=len(pattern) // 2,
-+    )
-+
-+
- def _prepend_gpt_layer_axis(entry, gpt_layer_idx: int, num_gpt_layers: int):
-     """Add the GPT layer index as the leading sharding axis of an entry.
-
-@@ -267,6 +281,33 @@ def retarget_sharded_state_dict_to_gpt_checkpoint(
-     dict_list_map_inplace(_retarget, sharded_state_dict)
-
-
-+def retarget_sharded_state_dict_to_legacy_qwen35_checkpoint(
-+    sharded_state_dict: ShardedStateDict, layer_maps: GPTCompatLayerMaps
-+) -> None:
-+    """Retarget numbered language weights and model-space optimizer tensors."""
-+    prefix = re.compile(r'^(?:(?:chained_\d+\.)?optimizer\.state\.[^.]+\.)?(?:language_model\.)?')
-+
-+    def retarget(entry):
-+        if not isinstance(entry, ShardedBase):
-+            return entry
-+        start = prefix.match(entry.key).end()
-+        key = entry.key[start:]
-+        if key == 'output_layer._extra_state':
-+            return LocalNonpersistentObject(entry.data)
-+
-+        layer_match = _DECODER_LAYER_KEY_RE.match(key)
-+        if layer_match is not None:
-+            layer_idx = int(layer_match.group(1))
-+            if layer_idx >= 2 * layer_maps.num_gpt_layers:
-+                raise ValueError(f'Checkpoint entry {entry.key!r} is outside the Qwen3.5 decoder pattern.')
-+            entry.key = f'{entry.key[:start]}decoder.layers.{layer_idx // 2}.{key[layer_match.end():]}'
-+        elif key.startswith('decoder.final_norm.'):
-+            entry.key = f'{entry.key[:start]}decoder.final_layernorm.{key[len("decoder.final_norm."):]}'
-+        return entry
-+
-+    dict_list_map_inplace(retarget, sharded_state_dict)
-+
-+
- def _retarget_explicit_key_to_gpt_checkpoint(
-     key: Any, layer_maps: GPTCompatLayerMaps, checkpoint_keys: Iterable[str] | None = None
- ) -> Any | None:
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py

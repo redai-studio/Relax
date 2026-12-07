@@ -238,12 +238,16 @@ def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_
                     source.decoder.layers[index].mlp.linear_fc1.weight.fill_(value)
             args.hybrid_layer_pattern = None
             native.save_checkpoint(6, [source], None, None, 0)
+            directory = Path(native.get_checkpoint_name(str(tmp_path), 6, return_base_dir=True))
+            assert not (directory / "common.pt").exists()  # Exercise packed common metadata.
             restored = make_model()
-            iteration, _ = checkpoint.load_checkpoint([restored], None, None, {}, False)
-            assert iteration == 6
-            for index, value in zip((1, 3), (44, 55), strict=True):
-                weight = restored.decoder.layers[index].mlp.linear_fc1.weight
-                torch.testing.assert_close(weight, torch.full_like(weight, value))
+            with torch.no_grad():
+                for parameter in restored.parameters():
+                    parameter.fill_(-7)
+            with pytest.raises(RuntimeError, match="legacy fused Qwen3.5 decoder layout"):
+                checkpoint.load_checkpoint([restored], None, None, {}, False)
+            for parameter in restored.parameters():
+                torch.testing.assert_close(parameter, torch.full_like(parameter, -7))
 
 
 @pytest.mark.parametrize(
