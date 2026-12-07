@@ -2010,13 +2010,10 @@ def loss_function(
                 if key in log:
                     log[key] = log[key] * num_tokens
 
-    # With allgather-CP, some CP ranks may have no loss-contributing tokens (e.g., all
-    # padding or all-masked). Without this, gradient doesn't flow through their attention
-    # path, so the CP gather's backward (reduce-scatter) is not called, deadlocking other
-    # CP ranks that call it. Adding this zero loss forces autograd to traverse the full
-    # graph on every rank without changing gradient values.
-    if args.allgather_cp and mpu.get_context_parallel_world_size() > 1:
-        loss = loss + 0 * logits.sum(dtype=torch.float32)
+    # Empty response slices can leave a CP rank without a graph edge to its
+    # logits. Its attention backward must still enter the CP collectives.
+    if (args.allgather_cp or args.loss_type == "custom_loss") and mpu.get_context_parallel_world_size() > 1:
+        loss = loss + logits[:0].sum(dtype=torch.float32)
 
     # Fully-async + dynamic-batch path injects per-rollout loss_scale and tags
     # dummy micro-batches (used to align num_microbatches across DPs). Dummy

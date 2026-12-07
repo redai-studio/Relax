@@ -661,7 +661,7 @@ class SGLangEngine(RayActor):
     def _init_normal(self, server_args_dict, *, apply_policy_load_plan: bool = True):
         if apply_policy_load_plan:
             if is_lora_merge_mode(self.args) or (
-                self.args.loss_type == "policy_loss" and not is_lora_enabled(self.args)
+                self.args.loss_type in ("policy_loss", "custom_loss") and not is_lora_enabled(self.args)
             ):
                 # Fusing drops the original MiniMax QKV and indexer parameters needed by full-weight reloads.
                 os.environ["SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX"] = "0"

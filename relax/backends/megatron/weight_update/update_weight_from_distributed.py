@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
 import socket
 import time
 from argparse import Namespace
@@ -16,9 +18,11 @@ from relax.utils import device as device_utils
 from relax.utils.distributed_utils import get_gloo_group, init_process_group
 from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
+from relax.utils.megatron_peft_utils import is_lora_enabled
 
 from ..weight_conversion import convert_to_hf
 from .common import all_gather_param, named_params_and_buffers
+from .hf_weight_iterator_base import HfWeightIteratorBase
 
 
 logger = get_logger(__name__)
@@ -27,8 +31,9 @@ logger = get_logger(__name__)
 class UpdateWeightFromDistributed:
     """Update distributed engines via NCCL.
 
-    Each PP rank: group "slime-pp_{pp_rank}", only DP=TP=0 broadcasts. Non-
-    expert (TP) and expert (EP) params separate.
+    Raw conversion broadcasts each pipeline stage from that stage's DP=TP=0
+    rank. Bridge exports global HF chunks on every training rank and broadcasts
+    them to the rollout engines from rank zero.
     """
 
     def __init__(
@@ -48,6 +53,12 @@ class UpdateWeightFromDistributed:
         self.model = model
         self.model_name = model_name
         self.quantization_config = quantization_config
+        self.weights_getter = weights_getter
+        self._bridge_iterator = (
+            HfWeightIteratorBase.create(args, model, model_name=model_name, quantization_config=quantization_config)
+            if args.megatron_to_hf_mode == "bridge" and not is_lora_enabled(args)
+            else None
+        )
         self.weight_version = 0
         self._model_update_groups = None
 
@@ -69,9 +80,13 @@ class UpdateWeightFromDistributed:
         # For TP:
         #   1. AllGather parameters to rank 0
         #   2. Broadcast parameters from rank 0 to all sglang engines
-        self._is_pp_src_rank = (
-            mpu.get_data_parallel_rank(with_context_parallel=True) == 0 and mpu.get_tensor_model_parallel_rank() == 0
-        )
+        if self._bridge_iterator is None:
+            self._is_pp_src_rank = (
+                mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+                and mpu.get_tensor_model_parallel_rank() == 0
+            )
+        else:
+            self._is_pp_src_rank = dist.get_rank(group=dist.group.WORLD) == 0
         pp_rank = mpu.get_pipeline_model_parallel_rank()
         if self._is_pp_src_rank:
             self._group_name = f"slime-pp_{pp_rank}"
@@ -104,7 +119,7 @@ class UpdateWeightFromDistributed:
         """
         self.weight_version += 1
 
-        if dist.get_rank() == 0:
+        if dist.get_rank(group=dist.group.WORLD) == 0:
             ray.get([engine.pause_generation.remote() for engine in self.rollout_engines])
             ray.get([engine.flush_cache.remote() for engine in self.rollout_engines])
 
@@ -117,11 +132,37 @@ class UpdateWeightFromDistributed:
                 )
         dist.barrier(group=get_gloo_group())
 
+        pbar = tqdm(desc=f"[{self._group_name}] Update weights", total=0) if self._is_pp_src_rank else None
+        try:
+            if self._bridge_iterator is None:
+                self._push_raw_weights(pbar)
+            else:
+                # The iterator performs collectives across the training ranks.
+                for chunk in self._bridge_iterator.get_hf_weight_chunks(self.weights_getter()):
+                    if self._is_pp_src_rank and chunk:
+                        # The rollout receiver allocates contiguous tensors.
+                        tensors = [(name, tensor.contiguous()) for name, tensor in chunk]
+                        self._update_bucket_weights_from_distributed(tensors, pbar=pbar)
+        finally:
+            if pbar is not None:
+                pbar.close()
+
+        dist.barrier(group=get_gloo_group())
+        if dist.get_rank(group=dist.group.WORLD) == 0:
+            # int4/fp4 post_process
+            if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
+                post_process_weights(
+                    restore_weights_before_load=False,
+                    post_process_quantization=True,
+                    rollout_engines=self.rollout_engines,
+                )
+            ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
+        dist.barrier(group=get_gloo_group())
+
+    def _push_raw_weights(self, pbar: tqdm | None) -> None:
         buffer_size = 0
         converted_named_tensors = []
         # non expert params
-        pbar = tqdm(desc=f"[{self._group_name}] Update weights", total=0) if self._is_pp_src_rank else None
-
         for name, param in named_params_and_buffers(self.args, self.model):
             if ".experts." in name:
                 continue
@@ -145,18 +186,6 @@ class UpdateWeightFromDistributed:
 
         if named_tensors:
             self._update_expert_bucket_weights_from_distributed(named_tensors, pbar=pbar)
-
-        dist.barrier(group=get_gloo_group())
-        if dist.get_rank() == 0:
-            # int4/fp4 post_process
-            if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
-                post_process_weights(
-                    restore_weights_before_load=False,
-                    post_process_quantization=True,
-                    rollout_engines=self.rollout_engines,
-                )
-            ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
-        dist.barrier(group=get_gloo_group())
 
     def _update_weight_from_distributed(
         self,
@@ -256,18 +285,20 @@ class UpdateWeightFromDistributed:
         while not ray.get(self.rollout_engine_lock.acquire.remote()):
             time.sleep(0.1)
 
-        refs = update_weights_from_distributed(
-            self._group_name,
-            self._model_update_groups,
-            self.weight_version,
-            self.rollout_engines,
-            converted_named_tensors,
-        )
-
-        ray.get(refs)
+        try:
+            refs = update_weights_from_distributed(
+                self._group_name,
+                self._model_update_groups,
+                self.weight_version,
+                self.rollout_engines,
+                converted_named_tensors,
+            )
+            ray.get(refs)
+        finally:
+            ray.get(self.rollout_engine_lock.release.remote())
         converted_named_tensors.clear()
-        ray.get(self.rollout_engine_lock.release.remote())
-        pbar.update(1)
+        if pbar is not None:
+            pbar.update(1)
 
 
 def connect_rollout_engines_from_distributed(

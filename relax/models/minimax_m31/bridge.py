@@ -53,13 +53,12 @@ class MiniMaxM31ModelProvider(MiniMaxM3VLModelProvider):
         lora = is_lora_enabled(args)
         language_lora = lora and args.lora_scope == "language"
         frozen_vision = self.freeze_vision_model and self.freeze_vision_projection
-        full_text_policy = not lora and not args.multimodal_keys and frozen_vision
-        if args.loss_type != "sft" and not (
-            args.loss_type == "policy_loss" and (full_text_policy or (language_lora and is_lora_merge_mode(args)))
-        ):
+        full_policy = not lora and frozen_vision and args.loss_type in ("policy_loss", "custom_loss")
+        lora_policy = args.loss_type == "policy_loss" and language_lora and is_lora_merge_mode(args)
+        if args.loss_type != "sft" and not (full_policy or lora_policy):
             raise ValueError(
                 "MiniMax-M3.1-Flash supports SFT, policy training with merged language LoRA, "
-                "or full-parameter text policy training with the vision tower and projection frozen."
+                "or full-parameter policy training with the vision tower and projection frozen."
             )
         if set(args.multimodal_keys or ()) - {"image"}:
             raise ValueError("MiniMax-M3.1-Flash supports text and image inputs.")
@@ -69,8 +68,12 @@ class MiniMaxM31ModelProvider(MiniMaxM3VLModelProvider):
         args.multimodal_host_grid_keys = ("image_grid_thw",)
         if args.dynamic_context_parallel:
             raise ValueError("MiniMax-M3.1-Flash requires static context parallelism.")
-        if args.context_parallel_size > 1 and (args.loss_type != "sft" or args.enable_mtp_training):
-            raise ValueError("MiniMax-M3.1-Flash context parallelism requires SFT without MTP.")
+        if args.context_parallel_size > 1 and (
+            args.enable_mtp_training or (args.loss_type != "sft" and not full_policy)
+        ):
+            raise ValueError(
+                "MiniMax-M3.1-Flash context parallelism requires SFT or full-parameter policy training without MTP."
+            )
         if args.qkv_format != "thd" or args.allgather_cp:
             raise ValueError("MiniMax-M3.1-Flash requires regular THD sequence packing.")
         if args.tensor_model_parallel_size not in (1, 2, 4):

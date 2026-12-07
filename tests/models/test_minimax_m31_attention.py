@@ -7,14 +7,13 @@ import torch
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="MiniMax MSA requires CUDA")
-@pytest.mark.parametrize("cp_size", [1, 4])
-def test_packed_minimax_msa_matches_dense_masked_attention_and_gradients(cp_size: int) -> None:
+@pytest.mark.parametrize(("cp_size", "bounds"), [(1, [0, 389, 656]), (4, [0, 392, 664]), (8, [0, 416, 704])])
+def test_packed_minimax_msa_matches_dense_masked_attention_and_gradients(cp_size: int, bounds: list[int]) -> None:
     from relax.models.minimax_m31.attention import MiniMaxM3Indexer, MiniMaxM3SparseCoreAttention
     from relax.models.minimax_m31.packed_layout import PackedBlockLayout
 
     block_size = 128
     head_dim = 128
-    bounds = [0, 389, 656] if cp_size == 1 else [0, 392, 664]
     device = torch.device("cuda")
     generator = torch.Generator(device=device).manual_seed(321)
     indexer = SimpleNamespace(block_size=block_size, topk_blocks=2, local_blocks=1, init_blocks=0)

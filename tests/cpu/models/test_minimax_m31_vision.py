@@ -78,7 +78,8 @@ def test_minimax_forward_returns_tensor_when_labels_are_absent():
         ("policy_loss", {"image": "images"}, 16, "language", True, False, None),
         ("policy_loss", None, 0, "all", False, True, None),
         ("policy_loss", None, 0, "all", False, False, "vision tower and projection frozen"),
-        ("policy_loss", {"image": "images"}, 0, "all", False, True, "full-parameter text"),
+        ("policy_loss", {"image": "images"}, 0, "all", False, True, None),
+        ("custom_loss", {"image": "images"}, 0, "all", False, False, "vision tower and projection frozen"),
         ("policy_loss", None, 16, "all", True, True, "merged language LoRA"),
         ("policy_loss", None, 16, "language", False, True, "merged language LoRA"),
     ],
@@ -108,3 +109,28 @@ def test_minimax_runtime_checks_training_mode_and_trainable_vision(
     else:
         with pytest.raises(ValueError, match=error):
             MiniMaxM31ModelProvider.configure_runtime(provider, args)
+
+
+@pytest.mark.parametrize("enable_mtp_training", [False, True])
+def test_minimax_full_image_custom_loss_runs_with_cp8_without_mtp(enable_mtp_training):
+    provider = SimpleNamespace(freeze_vision_model=True, freeze_vision_projection=True)
+    args = SimpleNamespace(
+        loss_type="custom_loss",
+        lora_rank=0,
+        multimodal_keys={"image": "images"},
+        overlap_grad_reduce=False,
+        context_parallel_size=8,
+        dynamic_context_parallel=False,
+        enable_mtp_training=enable_mtp_training,
+        qkv_format="thd",
+        allgather_cp=False,
+        tensor_model_parallel_size=2,
+        make_vocab_size_divisible_by=64,
+        apply_rope_fusion=False,
+    )
+    if enable_mtp_training:
+        with pytest.raises(ValueError, match="without MTP"):
+            MiniMaxM31ModelProvider.configure_runtime(provider, args)
+    else:
+        MiniMaxM31ModelProvider.configure_runtime(provider, args)
+        assert args.multimodal_host_grid_keys == ("image_grid_thw",)
