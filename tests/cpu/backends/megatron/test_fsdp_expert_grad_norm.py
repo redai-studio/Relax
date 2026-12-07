@@ -170,6 +170,7 @@ def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
                         (66.0 if collection_kind == "missing_expert_group" else 140.0) if expert_tp_size == 1 else 91.0
                     )
                 else:
+                    # ROCm pins Core 4a4de8657 and keeps the legacy ordinary filter.
                     ordinary_expected = 140.0 if expert_tp_size == 1 else 127.0
                 assert ordinary_squared_norm.item() == ordinary_expected
     finally:
