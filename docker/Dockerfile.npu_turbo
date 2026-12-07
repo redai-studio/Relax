@@ -238,9 +238,9 @@ RUN python -m pip install --no-cache-dir --no-deps \
 
 # QHC official + patched QSA AscendC train ops (cann_ops_transformer_qhcofficial
 # and qwen38_fused_train_ops wheels).
-# relax/configure_model binds them only when PerformanceConfig selects the
-# ascendc implementations; ENTRYPOINT sources /opt/fused-ops/env.sh so
-# ASCEND_CUSTOM_OPP_PATH reaches the training workers.
+# Installed for explicit use through qwen38_fused_train_ops; the current
+# Relax training configuration continues to select Triton. ENTRYPOINT loads
+# the custom OPP and runtime library paths for direct operator callers.
 COPY docker/npu_patch/fsdp_turbo/fused_ops/ /root/Relax/docker/npu_patch/fsdp_turbo/fused_ops/
 RUN bash /root/Relax/docker/npu_patch/fsdp_turbo/fused_ops/install.sh
 

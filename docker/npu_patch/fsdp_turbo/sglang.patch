@@ -1043,7 +1043,7 @@ index 4d019af9..cda97d6a 100644
          self,
          expert_data: torch.Tensor,
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 75602c0..c28c6ee 100644
+index 75602c090ef02eb47890a06d71aad4edd78983fd..2a10827881d7aae5de068976a6ec7dba463779ec 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -21,7 +21,6 @@ import msgspec
@@ -1179,7 +1179,7 @@ index 75602c0..c28c6ee 100644
  
          if GPU_MEMORY_TYPE_WEIGHTS in tags:
              self._assert_weight_cache_inactive("release_memory_occupation")
-@@ -554,30 +623,135 @@ class SchedulerWeightUpdaterManager:
+@@ -554,30 +623,140 @@ class SchedulerWeightUpdaterManager:
              )
              control_request_barrier()
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
@@ -1225,6 +1225,9 @@ index 75602c0..c28c6ee 100644
  
      def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
 -        tags = recv_req.tags
+-
+-        if tags is None or len(tags) == 0:
+-            tags = GPU_MEMORY_ALL_TYPES
 +        backend = self._sleep_comm_backend()
 +        backend_tag = backend.tag if backend is not None else None
 +        try:
@@ -1255,7 +1258,9 @@ index 75602c0..c28c6ee 100644
 +                if (comm_released and backend is not None)
 +                else []
 +            )
-+
+ 
+-        # Only released tags; each is cleared once its own resume succeeds.
+-        tags = self.offload_tags.intersection(tags)
 +            if comm_released and backend_tag not in requested:
 +                if pending:
 +                    # A legacy client waking in stages: rebuild the comms on the
@@ -1282,9 +1287,9 @@ index 75602c0..c28c6ee 100644
 +            comm_in_tags = backend_tag is not None and backend_tag in tags
 +        except ValueError as e:
 +            # Request-local: no rank enters the backend, so do not join a world
-+            # collective (that would hang under pp). Log-only, no error channel.
++            # collective (that would hang under pp). Return a request-local failure.
 +            logger.warning("Refusing the resume memory occupation request: %s", e)
-+            return ResumeMemoryOccupationReqOutput()
++            return ResumeMemoryOccupationReqOutput(success=False, message=str(e))
 +
 +        if comm_in_tags:
 +            # Validation passed; align the go decision across the ranks.
@@ -1293,27 +1298,28 @@ index 75602c0..c28c6ee 100644
 +                    "The resume memory occupation request was refused on another "
 +                    "rank of this process set; see that rank's log."
 +                )
-+                return ResumeMemoryOccupationReqOutput()
++                return ResumeMemoryOccupationReqOutput(
++                    success=False, message="Communication resume refused by another rank"
++                )
  
--        if tags is None or len(tags) == 0:
--            tags = GPU_MEMORY_ALL_TYPES
+-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
 +        # Claim each tag as its step completes; a backend failure (logged in
 +        # place) only gates the cuda_graph claim below.
 +        applied = set()
 +        error = None
 +        try:
 +            error = self._resume_tags(tags, comm_in_tags, backend, backend_tag, applied)
++        except Exception as e:
++            logger.exception("Resuming memory occupation failed")
++            error = str(e)
 +        finally:
 +            self.offload_tags -= applied
 +            if error is None and comm_in_tags and backend.handles_cuda_graph:
 +                # Graphs were recaptured, so cuda_graph is no longer offloaded.
 +                self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
- 
--        # Only released tags; each is cleared once its own resume succeeds.
--        tags = self.offload_tags.intersection(tags)
-+        return ResumeMemoryOccupationReqOutput()
- 
--        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
++
++        return ResumeMemoryOccupationReqOutput(success=error is None, message=error or "")
++
 +    def _resume_tags(
 +        self, tags, comm_in_tags, backend, backend_tag, applied
 +    ) -> Optional[str]:
@@ -1328,7 +1334,7 @@ index 75602c0..c28c6ee 100644
  
          if GPU_MEMORY_TYPE_WEIGHTS in tags:
              self._assert_weight_cache_inactive("resume_memory_occupation")
-@@ -588,7 +762,7 @@ class SchedulerWeightUpdaterManager:
+@@ -588,7 +767,7 @@ class SchedulerWeightUpdaterManager:
                  self.stashed_model_static_state,
              )
              del self.stashed_model_static_state
@@ -1337,7 +1343,7 @@ index 75602c0..c28c6ee 100644
  
          if GPU_MEMORY_TYPE_KV_CACHE in tags:
              self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
-@@ -602,9 +776,20 @@ class SchedulerWeightUpdaterManager:
+@@ -602,9 +781,20 @@ class SchedulerWeightUpdaterManager:
                      queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                      if queue is not None:
                          queue.resume_memory_occupation()
@@ -1888,3 +1894,75 @@ index 613fd033..5e716fc3 100644
          yield
  
      @contextmanager
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index 9bf7b02a97330efbd22717b1c6b3f068e3eb9168..c7b310a2a3794018d6d1c5eb970cd680d515658d 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -2421,7 +2421,8 @@ class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):
+ 
+ 
+ class ResumeMemoryOccupationReqOutput(BaseReq, kw_only=True):
+-    pass
++    success: bool = True
++    message: str = ""
+ 
+ 
+ class BeginWeightUpdateReqInput(BaseReq, kw_only=True):
+diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
+index 0298f13fed016c50d13c348d54cc96d877bb55de..313b715a466662845b99667afe4659721c4fdf52 100644
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -442,7 +442,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+ 
+         self._override_weight_loader(
+             self.conv1d.weight,
+-            mamba_v2_sharded_weight_loader(
++            self._conv_weight_loader(mamba_v2_sharded_weight_loader(
+                 [
+                     query_key_settings,
+                     query_key_settings,
+@@ -450,7 +450,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+                 ],
+                 self.attn_tp_size,
+                 self.attn_tp_rank,
+-            ),
++            )),
+         )
+ 
+         # State parameters
+@@ -528,6 +528,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+                 ):
+                     proj.quant_method = AiterMxfp4OnlineLinearMethod()
+ 
++    def _conv_weight_loader(self, loader):
++        def load(param, loaded_weight, *args, **kwargs):
++            result = loader(param, loaded_weight, *args, **kwargs)
++            cached = getattr(self.attn, "_conv_weights_t", None)
++            if cached is not None:
++                transposed = self.conv1d.weight.view(
++                    self.conv1d.weight.size(0), self.conv1d.weight.size(2)
++                ).transpose(0, 1)
++                cached.copy_(transposed)
++            return result
++
++        return load
++
+     @staticmethod
+     def _override_weight_loader(param, loader):
+         """Robustly override loader for:
+diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
+index e5cfb3381b55d5934d7490b00b4e23611ffc0e33..480368b1d3374abc3c47c6e23d7c75c4355b057a 100644
+--- a/python/sglang/srt/managers/tokenizer_control_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -929,7 +929,10 @@ class TokenizerControlMixin:
+         request: Optional[fastapi.Request] = None,
+     ):
+         self.auto_create_handle_loop()
+-        await self.resume_memory_occupation_communicator(obj)
++        results = await self.resume_memory_occupation_communicator(obj)
++        success, message = FanOutCommunicator.merge_results(results)
++        if not success:
++            raise RuntimeError(message)
+ 
+     async def collective_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
+         self.auto_create_handle_loop()

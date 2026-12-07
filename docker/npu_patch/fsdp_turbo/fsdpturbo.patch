@@ -1309,7 +1309,7 @@ index 7baf659..e4ca30a 100644
              self._to_unsharded()
              self._all_gather_result = None
 diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/state.py b/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
-index 30b641a..0c8c4a9 100644
+index 30b641abd8c3de70be3a6a2d8fdba7df10984d34..4aa0081d1fabc1e9bf5076983507b9dbeff601ee 100644
 --- a/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
 +++ b/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
 @@ -22,13 +22,11 @@ from torch.distributed._composable_state import _insert_module_state
@@ -1353,7 +1353,7 @@ index 30b641a..0c8c4a9 100644
  
          # Assign the correct comm_ctx to each state based on its index
          for state in self._state_ctx.all_states:
-@@ -209,7 +218,12 @@ class FSDPState(PyTorchFSDPState):
+@@ -209,7 +218,17 @@ class FSDPState(PyTorchFSDPState):
                  if fsdp_param_group:
                      fsdp_param_group._training_state = TrainingState.IDLE
                  if self._state_ctx.is_last_backward:
@@ -1363,6 +1363,11 @@ index 30b641a..0c8c4a9 100644
 +                        finalize_backward()
 +                    else:
 +                        for param_group in state._fsdp_param_groups:
++                            # Custom post_backward keeps its completion event outside
++                            # torch 2.13's per-stream map. Wait before finalize clears it.
++                            event = param_group._post_reduce_event
++                            if event is not None:
++                                self._device_handle.current_stream().wait_event(event)
 +                            param_group.finalize_backward()
              if self._state_ctx.is_last_backward:
                  self._comm_ctx.post_forward_order.clear()

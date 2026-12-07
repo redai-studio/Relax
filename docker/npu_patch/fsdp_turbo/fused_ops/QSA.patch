@@ -51354,10 +51354,10 @@ index 0000000000000000000000000000000000000000..de6dea6ed3a919bb988481cc14755535
 +#endif // QSA_GROUPED_ATTENTION_GRAD_K_OUT_KERNEL_H
 diff --git a/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_common_arch22.h b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_common_arch22.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..f46b43e3a825db7ab1710651c79527391cb257ce
+index 0000000000000000000000000000000000000000..cbfece3f7320149096c297009942f97e0eacbf23
 --- /dev/null
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_common_arch22.h
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,185 @@
 +/**
 + * Copyright (c) 2026 Huawei Technologies Co., Ltd.
 + * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
@@ -51423,6 +51423,7 @@ index 0000000000000000000000000000000000000000..f46b43e3a825db7ab1710651c7952739
 +    uint32_t querySlot;
 +    uint32_t rows;
 +    uint32_t groupId;
++    uint64_t kvLength = UINT64_MAX; // Union tasks bound all GM reads/writes to their document.
 +};
 +
 +// Tiling 派生出的、kernel 内只读的尺寸参数。
@@ -51941,10 +51942,10 @@ index 0000000000000000000000000000000000000000..c97c69e6bdf426bca26aa6196a3447ae
 +#endif // ATTENTION_QSAG_CUBE_ENGINE_ARCH22_H
 diff --git a/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_orchestrator.h b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_orchestrator.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..efaaf8e73cd0048aadaa948ab6dba5b08cc26311
+index 0000000000000000000000000000000000000000..e3ded006a8610660fba81eeb68377cd3d35b2637
 --- /dev/null
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_orchestrator.h
-@@ -0,0 +1,568 @@
+@@ -0,0 +1,576 @@
 +/**
 + * Copyright (c) 2026 Huawei Technologies Co., Ltd.
 + * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
@@ -52374,6 +52375,7 @@ index 0000000000000000000000000000000000000000..efaaf8e73cd0048aadaa948ab6dba5b0
 +                auto& current = tasks[nextTask % PIPELINE_STAGES];
 +                current = {nextTask, token0, head, sparseBase, first, 0, kbase, kvHead, selected, false, querySlot_,
 +                           rows, static_cast<uint32_t>(gid)};
++                current.kvLength = groupCache_.klen;
 +#ifdef __DAV_C220_CUBE__
 +                cube_.ProcessMm12(context_, current, nextTask == firstTask);
 +#else
@@ -52430,6 +52432,9 @@ index 0000000000000000000000000000000000000000..efaaf8e73cd0048aadaa948ab6dba5b0
 +                batch = cache.batch;
 +                groupInDoc = gid - cache.groupBase;
 +                token0 = cache.qbase + groupInDoc * groupTokens;
++                if (groupInDoc * groupTokens >= cache.qlen) {
++                    return false;
++                }
 +                const uint64_t remaining = cache.qlen - groupInDoc * groupTokens;
 +                size = remaining < groupTokens ? remaining : groupTokens;
 +                kbase = cache.kbase;
@@ -52441,7 +52446,8 @@ index 0000000000000000000000000000000000000000..efaaf8e73cd0048aadaa948ab6dba5b0
 +        while (b < tiling->batchNum) {
 +            const uint64_t qs = static_cast<uint64_t>(context_.cuSeqQ.GetValue(b));
 +            uint64_t qe = static_cast<uint64_t>(context_.cuSeqQ.GetValue(b + 1));
-+            uint64_t qlen = qe > qs ? qe - qs : 0;
++            const uint64_t storedQ = qe > qs ? qe - qs : 0;
++            uint64_t qlen = storedQ;
 +            if (tiling->hasUsedQ) {
 +                const int32_t used = context_.usedQ.GetValue(b);
 +                if (used < 0 || static_cast<uint64_t>(used) > qlen) {
@@ -52449,7 +52455,7 @@ index 0000000000000000000000000000000000000000..efaaf8e73cd0048aadaa948ab6dba5b0
 +                }
 +                qlen = static_cast<uint64_t>(used);
 +            }
-+            const uint64_t groups = (qlen + groupTokens - 1) / groupTokens;
++            const uint64_t groups = (storedQ + groupTokens - 1) / groupTokens;
 +            if (gid >= base && gid < base + groups) {
 +                const uint64_t kvStart = static_cast<uint64_t>(context_.cuSeqKv.GetValue(b));
 +                const uint64_t kvEnd = static_cast<uint64_t>(context_.cuSeqKv.GetValue(b + 1));
@@ -52472,6 +52478,9 @@ index 0000000000000000000000000000000000000000..efaaf8e73cd0048aadaa948ab6dba5b0
 +                batch = b;
 +                groupInDoc = gid - base;
 +                token0 = qs + groupInDoc * groupTokens;
++                if (groupInDoc * groupTokens >= qlen) {
++                    return false;
++                }
 +                const uint64_t remaining = qlen - groupInDoc * groupTokens;
 +                size = remaining < groupTokens ? remaining : groupTokens;
 +                kbase = kvStart;
@@ -52713,10 +52722,10 @@ index 0000000000000000000000000000000000000000..a35bfd117e66673b58af588ebe0ec95e
 +#endif // ATTENTION_QSAG_PROBABILITY_ARCH22_H
 diff --git a/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_vector_engine.h b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_vector_engine.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..553f8661327095ec2c0336a6233ede8f19a88cdc
+index 0000000000000000000000000000000000000000..9d615cc34eb526fc94ecdc83257bff0494aa325f
 --- /dev/null
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_vector_engine.h
-@@ -0,0 +1,1117 @@
+@@ -0,0 +1,1141 @@
 +/**
 + * Copyright (c) 2026 Huawei Technologies Co., Ltd.
 + * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
@@ -52923,7 +52932,7 @@ index 0000000000000000000000000000000000000000..553f8661327095ec2c0336a6233ede8f
 +        // 上一轮同槽的 K/V 已由 Cube 消费完，才允许重新搬入。
 +        AscendC::WaitEvent(KV_FREE);
 +        GatherRows(ctx, params, task.sparseBase, task.first, task.selected, task.tail, task.tailStart, task.kbase,
-+                   task.kvHead, slot);
++                   task.kvHead, slot, task.kvLength);
 +        // 1:2 模式下同 cube 双 AIV 必须发同一 flag（AIC 端该 flag 需两侧都到达才置位）。
 +        CrossCoreSetFlag<2, PIPE_MTE3>(GATHER_READY);
 +    }
@@ -53059,6 +53068,14 @@ index 0000000000000000000000000000000000000000..553f8661327095ec2c0336a6233ede8f
 +                        static_cast<uint64_t>(indicesLocal_.GetValue(BlockIndex(params, position))) *
 +                                params.blockSize +
 +                            BlockOffset(params, position);
++                if (params.unionMode) {
++                    run = Min(run, params.blockSize - BlockOffset(params, position));
++                    if (token >= task.kvLength) {
++                        copied += run;
++                        continue;
++                    }
++                    run = static_cast<uint32_t>(Min(static_cast<uint64_t>(run), task.kvLength - token));
++                }
 +                const uint64_t offset =
 +                    Offset(ctx.tiling, task.kbase + token, task.kvHead, false, params.headDimAligned);
 +                uint64_t stride = ctx.tiling->inputLayout == 1 ?
@@ -53556,7 +53573,7 @@ index 0000000000000000000000000000000000000000..553f8661327095ec2c0336a6233ede8f
 +
 +    __aicore__ inline void GatherRows(QsagContext<T, Tiling>& ctx, const QsagParams& params, uint64_t sparseBase,
 +                                      uint64_t first, uint32_t count, bool tail, uint64_t tailStart, uint64_t kbase,
-+                                      uint64_t head, uint32_t slot)
++                                      uint64_t head, uint32_t slot, uint64_t kvLength)
 +    {
 +        if (!tail) {
 +            const uint32_t entries = count / params.blockSize;
@@ -53580,7 +53597,7 @@ index 0000000000000000000000000000000000000000..553f8661327095ec2c0336a6233ede8f
 +        // from the scattered source (MTE2). The serial path below alternates the
 +        // two pipes per chunk, which measured as the AIV-side bottleneck.
 +        const uint32_t rowsPerChunk = params.transferElements / params.headDimAligned;
-+        if (!tail && count == params.kvTileSize && rowsPerChunk != 0 && (end - begin) % rowsPerChunk == 0) {
++        if ((!params.unionMode || kvLength % params.blockSize == 0) && !tail && count == params.kvTileSize && rowsPerChunk != 0 && (end - begin) % rowsPerChunk == 0) {
 +            LocalTensor<T> chunkBuffers[SLOT_COUNT];
 +            chunkBuffers[0] = gatherStaging0_.template ReinterpretCast<T>();
 +            chunkBuffers[1] = gatherStaging1_.template ReinterpretCast<T>();
@@ -53626,6 +53643,14 @@ index 0000000000000000000000000000000000000000..553f8661327095ec2c0336a6233ede8f
 +            uint32_t rows = Min(params.transferElements / params.headDimAligned, end - row);
 +            if (row < count) {
 +                rows = Min(rows, count - row);
++                if (params.unionMode) {
++                    Duplicate(gatherKey, static_cast<T>(0), rows * params.headDimAligned);
++                    Duplicate(gatherValue, static_cast<T>(0), rows * params.headDimAligned);
++                    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
++                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
++                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
++                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
++                }
 +                for (uint32_t copied = 0; copied < rows;) {
 +                    const uint32_t position = row + copied;
 +                    uint32_t run = tail ? rows - copied :
@@ -53637,6 +53662,14 @@ index 0000000000000000000000000000000000000000..553f8661327095ec2c0336a6233ede8f
 +                               static_cast<uint64_t>(indicesLocal_.GetValue(BlockIndex(params, position))) *
 +                                       params.blockSize +
 +                                   BlockOffset(params, position);
++                    if (params.unionMode) {
++                        run = Min(run, params.blockSize - BlockOffset(params, position));
++                        if (token >= kvLength) {
++                            copied += run;
++                            continue;
++                        }
++                        run = static_cast<uint32_t>(Min(static_cast<uint64_t>(run), kvLength - token));
++                    }
 +                    const uint64_t offset = Offset(ctx.tiling, kbase + token, head, false, params.headDim);
 +                    uint64_t stride =
 +                        ctx.tiling->inputLayout == 1 ? 0 : (ctx.tiling->kvHeadNum - 1) * params.headDim * sizeof(T);
