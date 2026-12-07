@@ -284,26 +284,6 @@ def test_launch_server_process_only_waits_for_ungated_head(monkeypatch, sglang_e
         wait.assert_not_called()
 
 
-def test_launch_server_process_uses_env_admin_key_for_health_flush(monkeypatch, sglang_engine_module):
-    module = sglang_engine_module
-    process = Mock()
-    process.start = Mock()
-    process.is_alive.return_value = True
-    multiprocessing = SimpleNamespace(set_start_method=Mock(), Process=Mock(return_value=process))
-    wait = Mock()
-    monkeypatch.setattr(module, "multiprocessing", multiprocessing)
-    monkeypatch.setattr(module, "_wait_server_healthy", wait)
-    monkeypatch.setattr(module.os, "getpid", lambda: 123)
-    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
-    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
-    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "env-admin-key")
-    server_args = SimpleNamespace(node_rank=0, url=lambda: "http://worker:8000", api_key="api-key")
-
-    module.launch_server_process(server_args)
-
-    assert wait.call_args.kwargs["api_key"] == "env-admin-key"
-
-
 def test_genrm_child_waits_for_ownership_after_isolating_session(monkeypatch, sglang_engine_module):
     module = sglang_engine_module
     events = []
@@ -318,7 +298,7 @@ def test_genrm_child_waits_for_ownership_after_isolating_session(monkeypatch, sg
     monkeypatch.setitem(sys.modules, http_server.__name__, http_server)
     gate = SimpleNamespace(acquire=lambda: events.append("wait for owner"))
 
-    module._launch_server_with_patches(SimpleNamespace(), 123, launch_gate=gate)
+    module._launch_server_with_patches(SimpleNamespace(nnodes=1), 123, launch_gate=gate)
 
     assert events == ["guard", "session", "wait for owner", "launch"]
 
@@ -344,6 +324,26 @@ def test_multinode_server_uses_local_network_address(
     module._launch_server_with_patches(SimpleNamespace(nnodes=nnodes), os.getppid())
 
     assert host_ips == [expected_ip]
+
+
+def test_launch_server_process_uses_env_admin_key_for_health_flush(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    process = Mock()
+    process.start = Mock()
+    process.is_alive.return_value = True
+    multiprocessing = SimpleNamespace(set_start_method=Mock(), Process=Mock(return_value=process))
+    wait = Mock()
+    monkeypatch.setattr(module, "multiprocessing", multiprocessing)
+    monkeypatch.setattr(module, "_wait_server_healthy", wait)
+    monkeypatch.setattr(module.os, "getpid", lambda: 123)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "env-admin-key")
+    server_args = SimpleNamespace(node_rank=0, url=lambda: "http://worker:8000", api_key="api-key")
+
+    module.launch_server_process(server_args)
+
+    assert wait.call_args.kwargs["api_key"] == "env-admin-key"
 
 
 @pytest.mark.parametrize(
@@ -408,7 +408,7 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", routing_replay, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_SGLANG_RECORD_MEMORY_HISTORY", memory_history, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", references)
-    server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode)
+    server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode, nnodes=1)
     module._launch_server_with_patches(server_args, 123, reference_publication)
 
     if parent_alive:
@@ -953,16 +953,15 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
-    monkeypatch.setattr(
-        module,
-        "_compute_genrm_server_args",
-        Mock(
-            return_value=(
-                {"node_rank": 0, "host": "127.0.0.1", "port": 5000, "dp_size": 1, "disaggregation_mode": "null"},
-                [],
-            )
-        ),
-    )
+    server_args = {
+        "node_rank": 0,
+        "host": "127.0.0.1",
+        "port": 5000,
+        "dp_size": 1,
+        "disaggregation_mode": "null",
+        "nnodes": 1,
+    }
+    monkeypatch.setattr(module, "_compute_genrm_server_args", Mock(return_value=(server_args, [])))
 
     http_server = ModuleType("sglang.srt.entrypoints.http_server")
     http_server.launch_server = Mock()
@@ -989,6 +988,7 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
     assert engine.process is process
     effective = http_server.launch_server.call_args.args[0]
+    http_server.launch_server.assert_called_once_with(effective)
     if admin_auth:
         assert effective.admin_api_key == "genrm-test-key"
     else:

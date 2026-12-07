@@ -461,10 +461,8 @@ class GenRM(Base):
                 break
             except GenRMUnavailable as e:
                 raise HTTPException(status_code=503, detail=str(e), headers={"Retry-After": "1"}) from e
-            except (HTTPException, asyncio.CancelledError):
-                raise
-            except Exception as e:
-                status = int(getattr(getattr(e, "response", None), "status_code", 0) or 0)
+            except httpx.HTTPError as e:
+                status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else 0
                 if 400 <= status < 500:
                     # SGLang validation errors can include the original messages or image data.
                     raise HTTPException(status_code=status, detail="GenRM engine rejected the request") from e

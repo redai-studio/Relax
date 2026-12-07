@@ -49,7 +49,7 @@ def genrm_elastic_enabled(args: Any) -> bool:
 
 def maybe_pin_baseline_to_stable(args) -> None:
     """Pin an elastic job's baseline roles to the stable worker group."""
-    config_path = getattr(args, "autoscaler_config", None)
+    config_path = args.autoscaler_config
     policies = _configured_autoscalers(config_path).values() if config_path else ()
     autoscaler_enabled = any(policy.enabled and policy.genrm_model is None for policy in policies)
     genrm_enabled = genrm_elastic_enabled(args) or any(policy.enabled and policy.genrm_model for policy in policies)
