@@ -3461,6 +3461,26 @@ index 9629b7aa..d1f593a4 100644
  class SetInjectDumpMetadataReqOutput(BaseReq, kw_only=True):
      success: bool
  
+diff --git a/python/sglang/srt/managers/mm_schedule.py b/python/sglang/srt/managers/mm_schedule.py
+--- a/python/sglang/srt/managers/mm_schedule.py
++++ b/python/sglang/srt/managers/mm_schedule.py
+@@ -656,7 +656,15 @@
+ def _get_multimodal_mask(
+     input_ids: torch.Tensor, placeholder_tensor: torch.Tensor
+ ) -> torch.Tensor:
+-    return torch.isin(input_ids, placeholder_tensor).unsqueeze(-1)
++    # placeholder_tensor arrives sorted from _sorted_pad_values_tensor. torch.isin
++    # brute-forces only while P < 10 * N**0.145 (P placeholders, N ids); past
++    # that it sorts with unique(), whose count syncs the host. The sorted
++    # lookup never syncs.
++    assert placeholder_tensor.numel() > 0
++    placeholders = placeholder_tensor.to(input_ids.dtype)
++    idx = torch.searchsorted(placeholders, input_ids)
++    idx.clamp_(max=placeholders.numel() - 1)
++    return (placeholders[idx] == input_ids).unsqueeze(-1)
+
+
+ def _count_mm_tokens_in_extend(
 diff --git a/python/sglang/srt/managers/mm_utils.py b/python/sglang/srt/managers/mm_utils.py
 --- a/python/sglang/srt/managers/mm_utils.py
 +++ b/python/sglang/srt/managers/mm_utils.py
