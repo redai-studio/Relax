@@ -755,6 +755,9 @@ class UpdateWeightFromTensor:
                 expert_ipc.source.ordinary.native_specs = specs
                 expert_ipc.prepare(megatron_local_weights, version=self.weight_version, audit_native=False)
                 cold_direct = False
+        elif cold_direct and not check_consistency:
+            # Qualify remote owners before the native pass can omit experts.
+            expert_ipc.prepare(megatron_local_weights, version=self.weight_version, audit_native=False)
         native_seed = cold_direct and (ordinary or check_consistency)
         overlap_direct = (
             expert_ipc is not None
@@ -799,7 +802,7 @@ class UpdateWeightFromTensor:
                 expert_ipc.start(megatron_local_weights, version=self.weight_version)
             with export_ctx:
                 iterator = self._hf_weight_iterator
-                if expert_ipc is not None:
+                if expert_ipc is not None and not expert_ipc.disabled:
                     skip_names = expert_ipc.source.native_skip_names if ordinary and not cold_direct else frozenset()
                     if expert_ipc.source.has_experts and not native_seed:
                         hf_chunks = iterator.get_non_expert_hf_weight_chunks(

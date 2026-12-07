@@ -119,7 +119,7 @@ class PersistentPinnedTargets:
         *,
         sizes: dict[str, int] | None = None,
         spans: dict[str, tuple[int, int]] | None = None,
-        writes: list[dict] | None = None,
+        writes: list[dict],
     ) -> None:
         if (parameters is None) == (sizes is None):
             raise ValueError("Pinned targets require either parameters or byte sizes")
@@ -141,13 +141,13 @@ class PersistentPinnedTargets:
             raise ValueError("Pinned target spans differ from the parameter inventory")
         from .plan import fingerprint, packed_target_regions
 
-        self.regions = packed_target_regions(writes, self.sizes) if writes is not None else None
-        self.regions_hash = fingerprint(self.regions) if self.regions is not None else None
+        self.regions = packed_target_regions(writes, self.sizes)
+        self.regions_hash = fingerprint(self.regions)
         self.offsets = {}
         size = 0
-        for name, (begin, end) in self.spans.items():
+        for name in self.spans:
             self.offsets[name] = size
-            size += self.wire_size(name) if self.regions is not None else end - begin
+            size += self.wire_size(name)
         self.buffer = torch.empty(size, dtype=torch.uint8, pin_memory=True)
         self.registration = RegisteredMemory(agent, {"buffer": self.buffer})
         self.registration.register(batched=True)
@@ -169,36 +169,18 @@ class PersistentPinnedTargets:
         return {
             name: dict(
                 layout_of(value),
-                address=self.buffer.data_ptr()
-                + self.offsets[name]
-                - (0 if self.regions is not None else self.spans[name][0]),
-                **({"wire_nbytes": self.wire_size(name)} if self.regions is not None else {}),
+                address=self.buffer.data_ptr() + self.offsets[name],
+                wire_nbytes=self.wire_size(name),
             )
             for name, value in parameters.items()
         }
 
     def copy_to(self, parameters: dict[str, torch.Tensor], *, verify_native: bool = False) -> None:
-        self.validate(parameters)
-        if self.regions is not None:
-            self._copy_packed(parameters, verify_native=verify_native)
-            return
-        if verify_native:
-            self._copy_verified(parameters)
-            return
-        for name, value in parameters.items():
-            begin, end = self.spans[name]
-            source = self.buffer.narrow(0, self.offsets[name], end - begin)
-            if begin == 0 and end == self.sizes[name]:
-                value.copy_(source.view(value.dtype).view(value.shape), non_blocking=True)
-            else:
-                value.view(torch.uint8).view(-1).narrow(0, begin, end - begin).copy_(source, non_blocking=True)
-        torch.cuda.synchronize()
-
-    def _copy_packed(self, parameters: dict[str, torch.Tensor], *, verify_native: bool) -> None:
         """Restore only remote rectangles; a bounded scratch serves strided GPU
         destinations."""
         from ..rectangle_batch import launch_rectangles, rectangle_metadata
 
+        self.validate(parameters)
         scratch, metadata, checks = None, [], []
         device = torch.device("cuda", torch.cuda.current_device())
         capacity = min(64 << 20, self.buffer.numel())
@@ -250,58 +232,6 @@ class PersistentPinnedTargets:
             raise
         if verify_native and (not checks or torch.stack([check.any() for check in checks]).any().item()):
             raise RuntimeError("Packed pinned copy differs from the native-loader reference or has unverified tiles")
-
-    def _copy_verified(self, parameters: dict[str, torch.Tensor]) -> None:
-        """Cold only: compare intact native bits using bounded GPU staging.
-
-        The caller has proved that each remote span contains no local holes.
-        Reuse one scratch allocation on the receiving stream; keep all audit
-        sentinels alive through the fence so skipped tiles also fail closed.
-        """
-        from ..rectangle_batch import launch_rectangles, rectangle_metadata
-
-        device = torch.device("cuda", torch.cuda.current_device())
-        if any(
-            value.device != device or value.dtype != torch.bfloat16 or not value.is_contiguous()
-            for value in parameters.values()
-        ) or any(begin % 2 or end % 2 for begin, end in self.spans.values()):
-            raise ValueError("Native pinned validation requires aligned contiguous CUDA BF16 targets")
-        capacity = min(64 * 1024**2, max(end - begin for begin, end in self.spans.values()))
-        scratch = torch.empty(capacity // 2, dtype=torch.bfloat16, device=device)
-        metadata, checks = [], []
-        mismatch = None
-        try:
-            for name, target in parameters.items():
-                begin, end = self.spans[name]
-                for offset in range(0, end - begin, capacity):
-                    nbytes = min(capacity, end - begin - offset)
-                    scratch.view(torch.uint8)[:nbytes].copy_(
-                        self.buffer.narrow(0, self.offsets[name] + offset, nbytes), non_blocking=True
-                    )
-                    write = dict(
-                        source_rank=0,
-                        source="staging",
-                        param=name,
-                        rows=1,
-                        row_bytes=nbytes,
-                        src_offset=0,
-                        dst_offset=begin + offset,
-                        src_stride=nbytes,
-                        dst_stride=nbytes,
-                    )
-                    groups = rectangle_metadata({(0, "staging"): scratch}, {name: target}, [write])
-                    launch_rectangles(groups, device, metadata, native_checks=checks)
-            if checks:
-                mismatch = torch.stack([check.any() for check in checks]).any()
-                metadata.append(mismatch)
-        finally:
-            try:
-                torch.cuda.synchronize()
-            except BaseException:
-                _FAILED_TARGETS.append((self, parameters, scratch, metadata, checks))
-                raise
-        if mismatch is None or mismatch.item():
-            raise RuntimeError("Pinned remote copy differs from the native-loader reference or has unverified tiles")
 
 
 class BufferedWriter:
