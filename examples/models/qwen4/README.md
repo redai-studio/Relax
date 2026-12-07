@@ -32,23 +32,19 @@ Rollout 当前配置开启 full decode CUDA Graph，捕获 batch 上限为 64；
 三个根目录通过 `MODEL_DIR`、`DATA_DIR`、`SAVE_DIR` 指定。`MODEL_DIR` 直接指向官方原始模型目录，`DATA_DIR` 指向处理后的 JSONL 目录，`SAVE_DIR` 使用持久化共享盘。下面命令从仓库根目录执行；数据输出目标必须尚不存在。
 
 ```bash
-python3 examples/models/qwen4/scripts/prepare_qwen4_smoke.py \
-    --source /path/to/Qwen4-35B-A3B
-
-python3 examples/models/qwen4/scripts/prepare_dapo_smoke.py \
+python3 examples/models/qwen4/scripts/prepare_dapo.py \
     --model /path/to/Qwen4-35B-A3B \
     --source /path/to/dapo-math-17k.parquet \
-    --output /path/to/qwen4-dapo/data/boxed-clean/dapo-math-native.jsonl \
-    --limit 0
+    --output /path/to/qwen4-dapo/data/boxed-clean/dapo-math-native.jsonl
 ```
 
-第一条命令只检查官方模型名称、架构尺寸、BF16 配置、PLE 分片键和文件完整性，并输出 hash。可选 `--output` 只创建原样软链接，连 `config.json` 也不改写；训练不需要这个目录。旧版改写为 `qwen4_exp` 的配置视图不再作为本 recipe 的输入。
+训练入口会自动校验原始模型目录的官方模型配置和 PLE 分片键，检查索引引用的权重文件是否齐全，并记录配置和索引的 hash。
 
 验证使用的 parquet 有 1,791,700 行。数据工具完整扫描，按原始 prompt 去重，排除同题不同标签的冲突，再筛选长度，直接保存原生 `apply_chat_template(tokenize=True, enable_thinking=True)` 的 ID。排除冲突数量会写入准备结果。显示文本不能经过 encode 后替代这些 ID。遇到不同的 Answer 包装格式会报错，避免误改题意。
 
 该数据副本完整扫描结果为 17,398 道不同题，排除 7 组答案冲突后保留 17,391 题；最长 prompt 为 1,568 tokens。其他数据版本应使用准备工具输出的实际数量重新计算总步数。
 
-默认 `--limit 256` 只用于 smoke；即使限制输出数量，也会先完整扫描源文件以发现后出现的冲突。上面的 `--limit 0` 准备完整去重集，3 步验证和后续 95 步可以复用。不得拿 256 条反复训练的结果对标 DAPO-Math-17K。去重和冲突过滤与 Miles 未公开的实际训练产物仍有差异，效果比较要记录这点。
+默认 `--limit 0` 输出全部合格题目，3 步验证和后续 95 步可以复用。只需准备子集时，可以传入正整数 `--limit`；工具仍完整扫描源文件，排除在文件后部出现的同题标签冲突。与 Miles 对照时使用完整去重集，并记录数据处理规则。
 
 ## 启动与恢复
 

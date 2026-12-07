@@ -33,7 +33,7 @@ def main() -> None:
     parser.add_argument("--model", type=Path, required=True, help="Checkpoint containing the native tokenizer")
     parser.add_argument("--source", type=Path, required=True, help="Original DAPO Math parquet")
     parser.add_argument("--output", type=Path, required=True, help="New JSONL file; existing files are never replaced")
-    parser.add_argument("--limit", type=int, default=256, help="Prompt limit after conflict filtering; 0 keeps all")
+    parser.add_argument("--limit", type=int, default=0, help="Limit eligible prompts; 0 keeps all (default)")
     args = parser.parse_args()
     if args.limit < 0:
         parser.error("--limit must be non-negative")
@@ -48,7 +48,7 @@ def main() -> None:
     unique: dict[str, tuple[list[dict], str]] = {}
     conflicting: set[str] = set()
     scanned = 0
-    # Scan even for a small smoke: a conflicting label may occur much later.
+    # Scan the full source before limiting output because conflicting labels can appear later.
     for batch in source.iter_batches(batch_size=8192, columns=["prompt", "reward_model"]):
         for row in batch.to_pylist():
             scanned += 1
@@ -68,7 +68,11 @@ def main() -> None:
         if key in conflicting:
             continue
         ids = tokenizer.apply_chat_template(
-            boxed_messages(messages), tokenize=True, add_generation_prompt=True, enable_thinking=True
+            boxed_messages(messages),
+            tokenize=True,
+            add_generation_prompt=True,
+            enable_thinking=True,
+            return_dict=False,
         )
         if not isinstance(ids, list) or any(type(token_id) is not int or token_id < 0 for token_id in ids):
             raise ValueError("native chat template must return a list of non-negative integer token IDs")

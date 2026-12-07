@@ -13,6 +13,110 @@ import pickle
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
+
+
+_EXPECTED_TEXT_SHAPE = {
+    "num_hidden_layers": 40,
+    "hidden_size": 2048,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "ple_embed_dim": 2048,
+    "ple_layer_ids": [2],
+    "split_ngram_parts": 128,
+}
+
+
+def inspect_checkpoint(source: Path) -> dict[str, Any]:
+    """Validate the native HF checkpoint without changing its files."""
+    source = source.resolve(strict=True)
+
+    config_bytes = (source / "config.json").read_bytes()
+    config = json.loads(config_bytes)
+    text_config = config["text_config"]
+    vision_config = config["vision_config"]
+    if (
+        config.get("model_type") != "qwen4_moe"
+        or config.get("architectures") != ["Qwen4MoeForConditionalGeneration"]
+        or text_config.get("model_type") != "qwen4_moe_text"
+        or vision_config.get("model_type") != "qwen4_moe_vision"
+        or text_config.get("dtype") != "bfloat16"
+        or config.get("quantization_config")
+        or text_config.get("quantization_config")
+    ):
+        raise ValueError("expected the official BF16 Qwen4-35B-A3B checkpoint configuration")
+    wrong_sizes = {
+        key: (text_config.get(key), expected)
+        for key, expected in _EXPECTED_TEXT_SHAPE.items()
+        if text_config.get(key) != expected
+    }
+    if wrong_sizes:
+        raise ValueError(f"unexpected Qwen4 architecture fields (actual, expected): {wrong_sizes}")
+
+    index_bytes = (source / "model.safetensors.index.json").read_bytes()
+    weight_map = json.loads(index_bytes)["weight_map"]
+    weights = set(weight_map.values())
+    if not weights or any(Path(name).name != name or not (source / name).is_file() for name in weights):
+        raise ValueError("checkpoint index references a missing or non-local weight file")
+    shard_key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{}.weight"
+    if any(shard_key.format(i) not in weight_map for i in range(text_config["split_ngram_parts"])):
+        raise ValueError("checkpoint index is missing PLE shards")
+
+    entries = sorted(
+        entry for entry in source.iterdir() if entry.name != "config.json" and not entry.name.startswith(".")
+    )
+    if any(not entry.exists() for entry in entries):
+        raise ValueError("checkpoint source has dangling entries")
+    tokenizer_bytes = (source / "tokenizer_config.json").read_bytes()
+    processor_bytes = (source / "processor_config.json").read_bytes()
+
+    return {
+        "mode": "native_qwen4_bf16",
+        "source": str(source),
+        "source_config_sha256": hashlib.sha256(config_bytes).hexdigest(),
+        "source_weight_index_sha256": hashlib.sha256(index_bytes).hexdigest(),
+        "source_tokenizer_config_sha256": hashlib.sha256(tokenizer_bytes).hexdigest(),
+        "source_processor_config_sha256": hashlib.sha256(processor_bytes).hexdigest(),
+        "weight_files": len(weights),
+        "text_shape": {key: text_config[key] for key in _EXPECTED_TEXT_SHAPE},
+    }
+
+
+def validate_sglang(model: Path) -> dict[str, Any]:
+    """Check rollout imports in a process without Megatron registration."""
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    names = ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
+    registered = {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING}
+    original_config = (model / "config.json").read_bytes()
+
+    from sglang.srt.utils.hf_transformers.config import get_config
+    from sglang.srt.utils.hf_transformers.processor import get_processor
+
+    config = get_config(str(model), trust_remote_code=True)
+    processor = get_processor(str(model), model_name=str(model), trust_remote_code=True)
+    if config.model_type != "qwen4_exp" or getattr(config, "source_model_type", None) != "qwen4_moe":
+        raise ValueError("SGLang did not dispatch the original Qwen4 configuration")
+    if type(processor).__name__ != "Qwen4VLProcessor":
+        raise ValueError(f"expected native Qwen4VLProcessor, got {type(processor).__name__}")
+    if any(name == "megatron" or name.startswith("megatron.") for name in sys.modules):
+        raise RuntimeError("rollout preflight must not inherit Megatron config registration")
+    if {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING} != registered:
+        raise RuntimeError("SGLang changed the native Transformers config registry")
+    if (model / "config.json").read_bytes() != original_config:
+        raise RuntimeError("rollout preflight must not rewrite the source checkpoint")
+    return {
+        "validation": "isolated SGLang config and processor loading",
+        "processor": type(processor).__name__,
+        "config_sha256": hashlib.sha256(original_config).hexdigest(),
+        "megatron_imported": False,
+        "native_registry_unchanged": True,
+    }
 
 
 def validate_resume(training: argparse.Namespace, model: Path) -> int | None:
@@ -86,18 +190,23 @@ def validate_resume(training: argparse.Namespace, model: Path) -> int | None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--data", type=Path)
+    parser.add_argument("--sglang-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("train_args", nargs=argparse.REMAINDER, help="Optional exact training argv after --")
     args = parser.parse_args()
 
+    if args.sglang_only:
+        print(json.dumps(validate_sglang(args.model), sort_keys=True))
+        return
+    if args.data is None:
+        parser.error("--data is required for the training preflight")
+
     # Rollout subprocesses do not inherit the training backend's config registry.
     subprocess.run(
-        [sys.executable, str(Path(__file__).with_name("preflight_sglang.py")), "--model", str(args.model)],
+        [sys.executable, str(Path(__file__).resolve()), "--model", str(args.model), "--sglang-only"],
         check=True,
         timeout=180,
     )
-
-    from prepare_qwen4_smoke import inspect_checkpoint
 
     checkpoint = inspect_checkpoint(args.model)
     # Use Relax's native registration shared with the Qwen4 SFT recipe.
