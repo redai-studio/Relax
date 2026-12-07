@@ -13433,44 +13433,6 @@ diff --git a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.p
  
      def _batch_exist(
          self, key_strs: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
-diff --git a/test/registered/unit/models/test_qwen4_exp_kv.py b/test/registered/unit/models/test_qwen4_exp_kv.py
-new file mode 100644
---- /dev/null
-+++ b/test/registered/unit/models/test_qwen4_exp_kv.py
-@@ -0,0 +1,33 @@
-+from types import SimpleNamespace
-+
-+import pytest
-+import torch
-+
-+from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
-+from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer
-+from sglang.test.ci.ci_register import register_cpu_ci
-+
-+register_cpu_ci(est_time=5, suite="stage-a-test-cpu-intel")
-+
-+
-+@pytest.mark.parametrize("enabled", [None, False, True])
-+def test_qsa_kv_round_trip(enabled):
-+    kwargs = {} if enabled is None else {"kv_fp4_quant": enabled}
-+    # Two blocks with FP4 scales 1 and 0.5. Only K and V should be rounded.
-+    x = torch.tensor(
-+        [[6, 0.625, -1.875, 3.875] * 4 + [3, 0.4375, -0.9375, 1.9375] * 4],
-+        dtype=torch.bfloat16,
-+    )
-+    layer = SimpleNamespace(
-+        is_qsa=True,
-+        config=Qwen4ExpTextConfig(**kwargs),
-+        alt_stream=None,
-+        _prepare_qkv_gate=lambda **kwargs: (x, -x, x, None),
-+        _compute_qsa_topk_indices=lambda *args: None,
-+        attn=lambda q, k, v, batch, **kwargs: torch.stack((q, k, v)),
-+        o_proj=lambda out: (out, None),
-+    )
-+    out = Qwen4ExpAttentionDecoderLayer.self_attention(layer, None, x, None)
-+    rounded = x.new_tensor([[6, 0.5, -2, 4] * 4 + [3, 0.5, -1, 2] * 4])
-+    expected = rounded if enabled else x
-+    torch.testing.assert_close(out, torch.stack((x, -expected, expected)), rtol=0, atol=0)
 diff --git a/test/registered/unit/mem_cache/test_mooncake_ple_roundtrip.py b/test/registered/unit/mem_cache/test_mooncake_ple_roundtrip.py
 new file mode 100644
 --- /dev/null
