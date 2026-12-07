@@ -19,7 +19,7 @@ Megatron 原生模型注册复用 main 中的 `relax/models/qwen4/bridge.py`（[
 | 并行       | 2 × 8 卡共卡，TP2 / PP2 / CP1 / EP8 / ETP1；4 个 TP4 / EP4 rollout engine   | 单机 4 × H200，TP1 / EP4；2 个 TP2 rollout engine             |
 | PLE        | 只冻结 n-gram 大表，保留 PLE 投影 / norm / conv 的训练；大表留在 owning GPU | 大表是冻结的 CPU tensor；PLE 投影 / norm / conv 继续训练      |
 | KV 数值    | 两侧使用旧 Qwen4-Exp 的 BF16 路径                                           | 正式实验两侧 FP4 往返量化；另有双端关闭 FP4 的对照            |
-| 步数       | 默认 3 步验收；完整数据入口默认 1,087 步，95 步为中途观察点                 | 报告 95 步；launcher 默认 5 步                                |
+| 步数       | 单一训练入口默认 1,087 步，可用 `NUM_ROLLOUT` 指定短跑步数                  | 报告 95 步；launcher 默认 5 步                                |
 
 禁用 MTP、MM replay、dynamic sampling filter 和 TIS；本轮先检查原始 mismatch。冻结 vision、projector 和 QSA indexer，沿用现有 Qwen3.8 的共卡框架路径。模型尺寸脚本与 SFT 共用，RL recipe 显式将 MoE 辅助损失覆盖为 `none / 0.0`。正式效果对照仍需核对 Miles 的完整调用命令和样本顺序，不能只根据 PR 默认脚本声称完全相同。
 
@@ -58,23 +58,28 @@ python3 examples/models/qwen4/scripts/prepare_dapo_smoke.py \
 export MODEL_DIR=/path/to/Qwen4-35B-A3B
 export DATA_DIR=/path/to/qwen4-dapo/data/boxed-clean
 export SAVE_DIR=/path/to/qwen4-dapo/output
-bash examples/models/qwen4/scripts/run-qwen4-dapo-smoke-16xh800.sh
+bash examples/models/qwen4/scripts/run-qwen4-dapo-epoch-16xh800.sh
 ```
 
 脚本建立 `ray-job.sh` 环境，用真实解析器校验完整训练参数，并检查原生 HF Config / Bridge、SGLang config parser、tokenizer / processor、R3 router，再通过实际 rollout 数据加载器读取处理后的数据，最后提交。预检会在分配模型内存前拒绝缺少原生适配的旧镜像。默认阻塞跟随日志。`DRY_RUN=1 MEGATRON=<镜像中的路径>` 只打印训练命令，不能证明 GPU 可运行。
 
-默认 ClearML project 为 `Relax/rl/qwen4-dapo`，experiment 为 `qwen4-dapo-bf16kv-smoke-16h800-t2p2c1e8`；两者都可覆盖。日志和预检记录在 `${SAVE_DIR}/logs`。Checkpoint 使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，每 2 个 rollout 保存、最多保留 2 份。恢复保持 `SAVE_DIR` 和 `EXP_NAME` 不变。更换数据或精度模式时，使用新的 `EXP_NAME`，从原始 HF 权重开始，实验目录须尚不存在或为空。`NUM_ROLLOUT=95` 是总目标步数，不能视为无条件追加 95 步。
+默认 ClearML project 为 `Relax/rl/qwen4-dapo`，experiment 为 `qwen4-dapo-bf16kv-epoch-16h800-t2p2c1e8`；两者都可覆盖。日志和预检记录在 `${SAVE_DIR}/logs`。Checkpoint 使用稳定的 `${SAVE_DIR}/${EXP_NAME}`，默认每 2 个 rollout 保存、最多保留 2 份，可用 `--save-interval` 覆盖保存间隔。恢复保持 `SAVE_DIR` 和 `EXP_NAME` 不变。更换数据或精度模式时，使用新的 `EXP_NAME`，从原始 HF 权重开始，实验目录须尚不存在或为空。`NUM_ROLLOUT=95` 是总目标步数，不能视为无条件追加 95 步。
 
-### 完整数据长跑
+### 控制训练步数
 
-3 步通过后，保持 `MODEL_DIR` 和 `DATA_DIR`，为从原始 HF 权重重新训练选择尚无 checkpoint 的 `EXP_NAME`：
+短跑和完整数据训练共用同一个入口，通过 `NUM_ROLLOUT` 设置总目标步数。例如，从原始 HF 权重开始训练 50 步，每 20 个 rollout 保存：
 
 ```bash
-export EXP_NAME=qwen4-dapo-bf16kv-epoch-16h800-t2p2c1e8
-bash examples/models/qwen4/scripts/run-qwen4-dapo-epoch-16xh800.sh
+export EXP_NAME=qwen4-dapo-bf16kv-50steps-16h800-t2p2c1e8
+export NUM_ROLLOUT=50
+bash examples/models/qwen4/scripts/run-qwen4-dapo-epoch-16xh800.sh \
+    --load "${MODEL_DIR}" \
+    --save-interval 20
 ```
 
-该入口保持训练与采样配置不变，默认启用 ClearML、将总目标设为 1,087 个 rollout，每 2 步保存且保留 2 份 checkpoint。只有要续训时才沿用旧的 `SAVE_DIR` 和 `EXP_NAME`。已有有效 checkpoint 会恢复调度进度、优化器、RNG 和数据游标；`--override-opt-param-scheduler` 允许扩展 constant LR / WD 调度器的目标长度，不重置进度。脚本不使用 `--finetune` 或 `--no-load-optim`。
+`--load "${MODEL_DIR}"` 明确从 HF 权重初始化；恢复训练时去掉这项覆盖，使用默认的 `${SAVE_DIR}/${EXP_NAME}`。若新实验名包含时间戳，恢复时须复用首次运行的完整名字，不要重新生成时间戳。`RAY_NO_WAIT=1` 可仅提交后返回；默认会阻塞跟随日志。`SGLANG_TIMEOUT_KEEP_ALIVE` 和 `USE_CLEARML` 默认分别为 `60` 和 `1`。
+
+不设置 `NUM_ROLLOUT` 时，总目标为 1,087 个 rollout。已有有效 checkpoint 会恢复调度进度、优化器、RNG 和数据游标；`--override-opt-param-scheduler` 允许扩展 constant LR / WD 调度器的目标长度，不重置进度。脚本不使用 `--finetune` 或 `--no-load-optim`。仅做 3 步验证时也使用此入口，设置 `NUM_ROLLOUT=3` 和 `--save-interval 2` 即可，无需独立 smoke 启动脚本。
 
 1,087 × 16 = 17,392 个题组，覆盖 17,391 道题；现有固定 batch 跨 epoch 逻辑会在最后一批补入下一轮的 1 道题。`--num-epoch 1` 使用向下取整，少覆盖最后 15 道题，因此这里显式设置总 rollout 数。Miles 报告的 95 步是效果参考，不代表完整数据一轮。本例仍使用 BF16 KV，尚未复现 Miles 的 FP4 KV 配置。
 
