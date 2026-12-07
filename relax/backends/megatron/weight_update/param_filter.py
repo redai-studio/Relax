@@ -14,9 +14,7 @@ import torch.distributed as dist
 class WeightSyncFilter:
     def __init__(self, args: Namespace, model: Sequence[torch.nn.Module]) -> None:
         self.patterns = [re.compile(pattern) for pattern in getattr(args, "weight_sync_skip_params", None) or []]
-        self._frozen_ple = getattr(args, "qwen38_skip_frozen_ple_sync", False) or getattr(
-            args, "qwen4_skip_frozen_ple_sync", False
-        )
+        self._frozen_ple = getattr(args, "qwen_ple_skip_frozen_sync", False)
         self._model = model
         self._fsdp_turbo = getattr(args, "train_backend", "megatron") == "fsdp_turbo"
         self.completed: set[str] = set()

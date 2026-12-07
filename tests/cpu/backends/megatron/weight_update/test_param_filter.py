@@ -32,7 +32,7 @@ def _table_model(*, buffer: bool, frozen: bool = True) -> torch.nn.Module:
     "offload,buffer,frozen,expected",
     [(False, True, True, False), (True, True, True, True), (True, False, True, True), (True, False, False, False)],
 )
-def test_qwen38_skip_requires_offloaded_frozen_table(monkeypatch, offload, buffer, frozen, expected):
+def test_qwen_ple_skip_requires_offloaded_frozen_table(monkeypatch, offload, buffer, frozen, expected):
     group = object()
 
     def reduce(status, *, op, group):
@@ -46,9 +46,14 @@ def test_qwen38_skip_requires_offloaded_frozen_table(monkeypatch, offload, buffe
 
 
 @pytest.mark.parametrize(
-    "flag", ["--weight-sync-skip-params", "--qwen38-skip-frozen-ple-sync", "--qwen4-skip-frozen-ple-sync"]
+    "flag,wrapped",
+    [
+        ("--weight-sync-skip-params", False),
+        ("--qwen-ple-skip-frozen-sync", False),
+        ("--qwen-ple-skip-frozen-sync", True),
+    ],
 )
-def test_param_filter_bootstraps_each_consumer(arguments_module, monkeypatch, flag):
+def test_param_filter_bootstraps_each_consumer(arguments_module, monkeypatch, flag, wrapped):
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
     arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **kwargs: parser)
     parser = ArgumentParser()
@@ -58,10 +63,10 @@ def test_param_filter_bootstraps_each_consumer(arguments_module, monkeypatch, fl
     monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
     model = _table_model(buffer=True)
     prefix = ""
-    if flag == "--qwen4-skip-frozen-ple-sync":
-        wrapped = torch.nn.Module()
-        wrapped.add_module("language_model", model)
-        model = wrapped
+    if wrapped:
+        wrapper = torch.nn.Module()
+        wrapper.add_module("language_model", model)
+        model = wrapper
         prefix = "language_model."
     policy = WeightSyncFilter(args, [model])
     name = prefix + "decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"

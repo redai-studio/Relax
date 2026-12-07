@@ -2347,9 +2347,7 @@ def _compute_server_args(
     if args.fp16:
         kwargs["dtype"] = "float16"
     skip_weight_sync = bool(
-        getattr(args, "weight_sync_skip_params", None)
-        or getattr(args, "qwen38_skip_frozen_ple_sync", False)
-        or getattr(args, "qwen4_skip_frozen_ple_sync", False)
+        getattr(args, "weight_sync_skip_params", None) or getattr(args, "qwen_ple_skip_frozen_sync", False)
     )
     if args.offload_rollout and skip_weight_sync:
         # Training-only env overrides are not visible here. Preserve weights

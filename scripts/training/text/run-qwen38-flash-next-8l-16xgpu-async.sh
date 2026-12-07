@@ -10,7 +10,7 @@
 #   bash scripts/entrypoint/ray-job.sh scripts/training/text/run-qwen38-flash-next-8l-16xgpu-async.sh
 # Defaults: three rollout partitions, two optimizer updates each, no evaluation
 # or dynamic reward filtering. Keep lengths and batches fixed for sync A/B.
-# QWEN38_SKIP_FROZEN_PLE_SYNC=0 disables omission; 1 enables it after the first
+# QWEN_PLE_SKIP_FROZEN_SYNC=0 disables omission; 1 enables it after the first
 # complete synchronization (rollout starts with dummy weights in both cases).
 # Use distinct EXP_NAME/SAVE_DIR for independent A/B runs. Keep them unchanged
 # to resume; each launch creates a separate ClearML task and local log.
@@ -22,11 +22,11 @@ export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 : "${MODEL_DIR:?Set MODEL_DIR to the complete Qwen3.8-Flash-Next-8L HF checkpoint}"
 : "${DATA_DIR:?Set DATA_DIR to the DAPO Math dataset root}"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
-QWEN38_SKIP_FROZEN_PLE_SYNC="${QWEN38_SKIP_FROZEN_PLE_SYNC:-1}"
-case "${QWEN38_SKIP_FROZEN_PLE_SYNC}" in
+QWEN_PLE_SKIP_FROZEN_SYNC="${QWEN_PLE_SKIP_FROZEN_SYNC:-1}"
+case "${QWEN_PLE_SKIP_FROZEN_SYNC}" in
     0|1) ;;
     *)
-        echo "QWEN38_SKIP_FROZEN_PLE_SYNC must be 0 or 1." >&2
+        echo "QWEN_PLE_SKIP_FROZEN_SYNC must be 0 or 1." >&2
         exit 1
         ;;
 esac
@@ -54,7 +54,7 @@ export SGLANG_VLM_CACHE_SIZE_MB=0
 export SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM=0
 
 PROJECT_NAME="${PROJECT_NAME:-Relax/rl/dapo-math}"
-EXP_NAME="${EXP_NAME:-qwen38-flash-next-8l-dapo-grpo-16xgpu-h20-async-ple-skip${QWEN38_SKIP_FROZEN_PLE_SYNC}}"
+EXP_NAME="${EXP_NAME:-qwen38-flash-next-8l-dapo-grpo-16xgpu-h20-async-ple-skip${QWEN_PLE_SKIP_FROZEN_SYNC}}"
 NUM_ROLLOUT="${NUM_ROLLOUT:-3}"
 SAVE_INTERVAL="${SAVE_INTERVAL:-3}"
 now=$(date "+%Y%m%d-%H%M%S")
@@ -113,8 +113,8 @@ PERF_ARGS=(
     --freeze-params-name-list 'self_attention\.indexer\.' '(^|\.)per_layer_embedding\.'
     --no-rope-fusion
 )
-if [ "${QWEN38_SKIP_FROZEN_PLE_SYNC}" = 1 ]; then
-    PERF_ARGS+=(--qwen38-skip-frozen-ple-sync)
+if [ "${QWEN_PLE_SKIP_FROZEN_SYNC}" = 1 ]; then
+    PERF_ARGS+=(--qwen-ple-skip-frozen-sync)
 fi
 
 GRPO_ARGS=(
