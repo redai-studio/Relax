@@ -43,11 +43,11 @@ def _validate_runtime_layout(provider: Any) -> None:
             )
         if not getattr(provider, "variable_seq_lengths", False):
             raise ValueError("DeepSeek V4.1 PP requires variable_seq_lengths=True to transmit its cross-layer carry.")
-        if getattr(provider, "overlap_moe_expert_parallel_comm", False):
-            raise ValueError(
-                "DeepSeek V4.1 PP does not support overlap_moe_expert_parallel_comm: "
-                "that schedule requires VPP, which this model does not support."
-            )
+    if getattr(provider, "overlap_moe_expert_parallel_comm", False):
+        raise ValueError(
+            "DeepSeek V4.1 does not support overlap_moe_expert_parallel_comm: "
+            "the combined 1F1B schedule bypasses the layer forward that applies Engram and contracts mHC streams."
+        )
 
     if getattr(provider, "recompute_granularity", None) == "selective":
         unsupported = {"core_attn", "mhc"}.intersection(getattr(provider, "recompute_modules", None) or ())

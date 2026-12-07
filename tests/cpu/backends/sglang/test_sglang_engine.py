@@ -110,8 +110,14 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
         http_server.launch_server.assert_not_called()
 
 
-@pytest.mark.parametrize("isolated", [False, True], ids=["legacy", "isolated"])
-def test_genrm_launch_respects_instance_config(monkeypatch, sglang_engine_module, isolated, tmp_path):
+@pytest.mark.parametrize(
+    ("isolated", "offload", "expect_backup"),
+    [(False, False, True), (True, False, False), (True, True, True)],
+    ids=["legacy", "isolated", "isolated-offload"],
+)
+def test_genrm_launch_respects_instance_config(
+    monkeypatch, sglang_engine_module, isolated, offload, expect_backup, tmp_path
+):
     module = sglang_engine_module
     (tmp_path / "config.json").write_text(
         json.dumps(
@@ -124,7 +130,10 @@ def test_genrm_launch_respects_instance_config(monkeypatch, sglang_engine_module
         )
     )
     monkeypatch.setattr(os, "environ", os.environ.copy())
-    fields = "model_path node_rank host port dp_size load_format tokenizer_path enable_return_routed_experts"
+    fields = (
+        "model_path node_rank host port dp_size load_format tokenizer_path enable_return_routed_experts "
+        "enable_memory_saver enable_weights_cpu_backup"
+    )
     server_args_type = make_dataclass("ServerArgs", [(name, object, None) for name in fields.split()])
     monkeypatch.setattr(module, "ServerArgs", server_args_type)
     policy_package = ModuleType("policy.package")
@@ -152,7 +161,7 @@ def test_genrm_launch_respects_instance_config(monkeypatch, sglang_engine_module
         genrm_model_path=str(tmp_path),
         genrm_engine_config=config if isolated else {},
         seed=1,
-        offload_rollout=False,
+        offload_rollout=offload,
         use_rollout_routing_replay=True,
         fp16=False,
         rollout_external=False,
@@ -167,6 +176,8 @@ def test_genrm_launch_respects_instance_config(monkeypatch, sglang_engine_module
     (server_args,) = launch.call_args.args
     assert server_args.model_path == str(tmp_path)
     assert server_args.load_format == "auto"
+    assert server_args.enable_memory_saver is offload
+    assert server_args.enable_weights_cpu_backup is expect_backup
     assert server_args.tokenizer_path == (None if isolated else "/models/policy")
     assert bool(server_args.enable_return_routed_experts) == (not isolated)
     assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == ("judge.package" if isolated else "policy.package")

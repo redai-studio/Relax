@@ -60,11 +60,13 @@ def validate_image_input_ids(
 def validate_prompt_token_ids(response: dict, expected_ids: list[int]) -> None:
     actual_ids = response.get("prompt_token_ids")
     if actual_ids is None:
-        raise ValueError("Native image OPD requires SGLang v0.5.17 return_prompt_token_ids through the router.")
+        raise ValueError(
+            "SGLang omitted prompt_token_ids from an image response with return_prompt_token_ids enabled."
+        )
     if actual_ids != expected_ids:
         mismatch = next((i for i, (a, b) in enumerate(zip(actual_ids, expected_ids)) if a != b), None)
         raise ValueError(
-            "Native image OPD expanded input IDs differ from the client processor: "
+            "SGLang expanded input IDs differ from the client processor: "
             f"actual_length={len(actual_ids)}, expected_length={len(expected_ids)}, first_mismatch={mismatch}. "
             "Check tokenizer/processor compatibility and SGLANG_MM_AVOID_RETOKENIZE=true."
         )

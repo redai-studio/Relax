@@ -11,16 +11,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from relax.models.deepseekv41.assets import NATIVE_VISION_FILES, vision_tensor_shapes
 from relax.models.deepseekv41.checkpoint import validate_bf16_checkpoint
 
 
-def _checkpoint(path: Path, *, dtype: str = "BF16", frozen_dtype: str = "F8_E4M3") -> Path:
+def _checkpoint(path: Path, *, dtype: str = "BF16", frozen_dtype: str = "F8_E4M3", vision: bool = False) -> Path:
     path.mkdir()
     config = {
         "model_type": "deepseek_v41",
         "text_config": {"model_type": "deepseek_v41_text", "num_hidden_layers": 2, "engram_layer_ids": [1]},
     }
-    (path / "config.json").write_text(json.dumps(config))
     header = {
         "embed.weight": {"dtype": "BF16", "shape": [1, 2], "data_offsets": [0, 4]},
         "layers.1.engram.wkv.weight": {"dtype": dtype, "shape": [1, 2], "data_offsets": [4, 8]},
@@ -29,6 +29,23 @@ def _checkpoint(path: Path, *, dtype: str = "BF16", frozen_dtype: str = "F8_E4M3
         "layers.0.ffn.experts.0.w1.weight": {"dtype": dtype, "shape": [1, 2], "data_offsets": [41, 45]},
         "layers.0.hc_attn_fn": {"dtype": "F32", "shape": [1], "data_offsets": [45, 49]},
     }
+    if vision:
+        config["image_token_id"] = 1
+        config["text_config"].update(hidden_size=2, vocab_size=4, n_routed_experts=1)
+        config["vision_config"] = {
+            "num_hidden_layers": 1,
+            "hidden_size": 2,
+            "intermediate_size": 2,
+            "patch_size": 1,
+            "downsample_ratio": 1,
+        }
+        for name, shape in vision_tensor_shapes(config).items():
+            header[name] = {"dtype": "BF16", "shape": shape}
+        for file in ("tokenizer.json", "tokenizer_config.json", *NATIVE_VISION_FILES):
+            asset = path / file
+            asset.parent.mkdir(parents=True, exist_ok=True)
+            asset.touch()
+    (path / "config.json").write_text(json.dumps(config))
     offset = 0
     for metadata in header.values():
         size = prod(metadata["shape"]) * {"BF16": 2, "F16": 2, "F32": 4}.get(metadata["dtype"], 1)
@@ -84,3 +101,18 @@ def test_rollout_offload_preserves_frozen_engram(tmp_path: Path, monkeypatch: py
         configure_policy(args, kwargs, (), [], None)
     kwargs["enable_weights_cpu_backup"] = True
     configure_policy(args, kwargs, (), [], None)
+
+
+def test_cpu_engram_alone_cannot_preserve_offloaded_vision_policy(tmp_path: Path) -> None:
+    from relax.backends.sglang.deepseekv41.launch import configure_policy
+
+    model = str(_checkpoint(tmp_path / "text"))
+    args = SimpleNamespace(hf_checkpoint=model, sglang_engram_config={"placement": "cpu"})
+    kwargs = {"model_path": model, "enable_memory_saver": True}
+    configure_policy(args, kwargs, {"engram_config"}, [], None)
+
+    kwargs["model_path"] = str(_checkpoint(tmp_path / "multimodal", vision=True))
+    with pytest.raises(ValueError, match="--sglang-enable-weights-cpu-backup"):
+        configure_policy(args, kwargs, {"engram_config"}, [], None)
+    kwargs["enable_weights_cpu_backup"] = True
+    configure_policy(args, kwargs, {"engram_config"}, [], None)

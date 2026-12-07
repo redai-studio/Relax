@@ -7,7 +7,7 @@ import json
 from collections.abc import MutableMapping
 
 from relax.utils.logging_utils import get_logger
-from relax.utils.model_assets import load_model_assets
+from relax.utils.model_assets import get_local_model_assets, load_model_assets
 
 
 logger = get_logger(__name__)
@@ -118,6 +118,13 @@ def configure_policy(
     if kwargs.get("load_format") == "dummy":
         raise ValueError("DeepSeek V4.1 cannot use dummy loading: frozen Engram tables are not weight-synced.")
     if kwargs.get("enable_memory_saver") and kwargs.get("enable_weights_cpu_backup") is not True:
+        _, config = get_local_model_assets(kwargs["model_path"])
+        if config.get("vision_config"):
+            raise ValueError(
+                "DeepSeek V4.1 multimodal rollout requires --sglang-enable-weights-cpu-backup "
+                "to preserve frozen vision and aligner weights during offload."
+            )
+
         from sglang.srt.environ import envs
 
         host_table = getattr(envs, "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", None)

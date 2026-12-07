@@ -515,6 +515,7 @@ async def _generate(
             len(image_inputs(sample.multimodal_inputs)),
             get_image_token_id(state.processor, state.tokenizer),
         )
+    if native_image_opd or (_has_media and sc_sampling_mode is not None):
         payload["return_prompt_token_ids"] = True
 
     # Provide a routing key so cache-affinity routers pin related requests to the same
@@ -557,7 +558,7 @@ async def _generate(
                 "Score Centering image prompt length differs between SGLang and the training processor: "
                 f"SGLang={meta_info.get('prompt_tokens')}, training={len(sample.tokens)}"
             )
-    if native_image_opd:
+    if native_image_opd or (_has_media and sc_result is not None and sc_result[0]):
         validate_prompt_token_ids(output, sample.tokens)
 
     captured_replay_tokens = None

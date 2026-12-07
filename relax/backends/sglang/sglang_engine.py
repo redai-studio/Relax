@@ -2207,8 +2207,8 @@ def _compute_genrm_server_args(
         "model_path": hf_model_path if is_s3_uri(hf_model_path) else os.path.normpath(hf_model_path),
         "trust_remote_code": True,
         "random_seed": args.seed + rank,
-        # memory
-        "enable_memory_saver": inherit_rollout_config and args.offload_rollout,
+        # The manager offloads the judge whenever offload_rollout is enabled.
+        "enable_memory_saver": args.offload_rollout,
         # distributed
         "host": host,
         "port": port,
@@ -2236,8 +2236,8 @@ def _compute_genrm_server_args(
         "enable_draft_weights_cpu_backup": (
             inherit_rollout_config and _enable_draft_weights_cpu_backup(args, engine_config)
         ),
-        # GenRM Only
-        "enable_weights_cpu_backup": inherit_rollout_config,
+        # GenRM receives no actor weight updates to restore its weights after offload.
+        "enable_weights_cpu_backup": args.offload_rollout or inherit_rollout_config,
         # The global load format belongs to policy rollout engines. GenRM must
         # load real weights unless its own engine config explicitly overrides it.
         "load_format": "auto",

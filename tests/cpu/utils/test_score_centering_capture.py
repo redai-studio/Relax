@@ -515,9 +515,12 @@ def test_score_centering_native_generation_appends_resume_without_rescoring(monk
             [math.log(0.6 / 0.9), math.log(0.3 / 0.9)],
         ]
         meta["prompt_tokens"] = len(payload["input_ids"]) + len(expanded) - 1
-        if packed:
-            return {"text": "answer", "meta_info": _packed_metadata(meta)}
-        return {"text": "answer", "output_ids": [4, 2], "meta_info": meta}
+        output = {"text": "answer", "meta_info": _packed_metadata(meta) if packed else meta}
+        if not packed:
+            output["output_ids"] = [4, 2]
+        if payload.get("return_prompt_token_ids"):
+            output["prompt_token_ids"] = expanded + payload["input_ids"][1:]
+        return output
 
     monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: state)
     monkeypatch.setattr(sglang_rollout, "_post_generation", post_generation)
@@ -537,6 +540,13 @@ def test_score_centering_native_generation_appends_resume_without_rescoring(monk
         sample.multimodal_inputs = {"images": [object()]}
         sample._pre_encoded_mm = {"image_data": ["encoded"]}
     sampling = {"max_new_tokens": 8, "temperature": 0.7, "top_k": 3}
+    if with_image:
+        stale = copy.deepcopy(sample)
+        stale.tokens = [7, 6, 7]
+        with pytest.raises(ValueError, match="expanded input IDs differ"):
+            asyncio.run(sglang_rollout.generate(args, stale, sampling.copy()))
+        assert stale.response_length == 0
+        calls.clear()
     asyncio.run(sglang_rollout.generate(args, sample, sampling))
     if with_image:
         assert calls[0]["image_data"] == ["encoded"]
@@ -554,11 +564,12 @@ def test_score_centering_native_generation_appends_resume_without_rescoring(monk
     np.testing.assert_array_equal(restored.rollout_topk_support_complete, sample.rollout_topk_support_complete)
     validate_score_centering_sample(sample, 2, vocab_size=8)
     if with_image:
-        # Same generated rows with a stale expanded prefix must fail before they are appended.
-        sample.tokens.insert(0, 7)
+        # The prefix on resume includes the previously sampled response.
+        sample.tokens[-1] = 3
         sample._pre_encoded_mm = {"image_data": ["encoded"]}
-        with pytest.raises(ValueError, match="image prompt length differs"):
+        with pytest.raises(ValueError, match="expanded input IDs differ"):
             asyncio.run(sglang_rollout.generate(args, sample, {**sampling, "max_new_tokens": 12}))
+        assert sample.response_length == 4
 
 
 def test_score_centering_converter_flattens_candidates_and_rejects_missing_fields(monkeypatch):

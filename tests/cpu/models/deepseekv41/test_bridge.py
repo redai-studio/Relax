@@ -6,6 +6,7 @@ dependencies."""
 from __future__ import annotations
 
 import pickle
+from argparse import Namespace
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -270,6 +271,15 @@ def test_quantized_export_restores_source_geometry_and_round_trips(
     if not packed:
         assert exported[name].dtype == torch.float8_e4m3fn
     assert torch.equal(bridge.maybe_modify_loaded_hf_weight(name, exported), weight)
+
+
+def test_provider_rejects_expert_parallel_overlap_at_pp1(checkpoint_config: dict[str, Any]) -> None:
+    config = DeepSeekV41Config(**checkpoint_config)
+    provider = AutoBridge.from_hf_config(config).to_megatron_provider(load_weights=False)
+    provider.pipeline_model_parallel_size = 1
+    provider.expert_model_parallel_size = 2
+    with pytest.raises(ValueError, match="overlap_moe_expert_parallel_comm"):
+        provider.configure_runtime(Namespace(overlap_moe_expert_parallel_comm=True))
 
 
 def test_provider_finalizes_relax_thd_cp_without_core_packing_scheduler() -> None:
