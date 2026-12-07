@@ -10,7 +10,12 @@ import ray
 import torch
 import torch.distributed as dist
 
-from relax.backends.sglang.weight_loader import COLOCATE_NIXL_LOADER, EXPERT_IPC_LOADER, TP_IPC_LOADER
+from relax.backends.sglang.weight_loader import (
+    COLOCATE_NIXL_LOADER,
+    EXPERT_IPC_LOADER,
+    TP_IPC_LOADER,
+    shard_probe_commands,
+)
 from relax.backends.sglang.weight_sync_rpc import rollout_cache_flushes
 from relax.distributed.checkpoint_service.backends.shard_p2p.common import validate_worker_identity
 from relax.distributed.checkpoint_service.backends.shard_p2p.remote.common import create_agent
@@ -94,36 +99,17 @@ def probe_receivers(backend, group, *, persistent_targets: bool = True) -> dict:
             return
         session = uuid4().hex
         refs = []
+        tp_size = backend.args.rollout_num_gpus_per_engine
         for engine, handle in enumerate(backend.rollout_engines.values()):
-            commands = [
-                MultiprocessingSerializer.serialize(
-                    [
-                        (
-                            json.dumps(
-                                dict(
-                                    op="probe_nixl",
-                                    session=session,
-                                    engine=engine,
-                                    tp_rank=tp,
-                                    version=0,
-                                    nonce=uuid4().hex,
-                                    persistent_targets=persistent_targets,
-                                    geometry=dict(tp_size=backend.args.rollout_num_gpus_per_engine),
-                                )
-                            ),
-                            torch.empty(0),
-                        )
-                    ],
-                    output_str=True,
-                )
-                for tp in range(backend.args.rollout_num_gpus_per_engine)
-            ]
+            commands = shard_probe_commands(
+                MultiprocessingSerializer.serialize, session, engine, tp_size, persistent_targets=persistent_targets
+            )
             refs.append(handle.update_weights_from_tensor.remote(commands, load_format=COLOCATE_NIXL_LOADER))
         values = ray.get(refs, timeout=600)
         replies = [json.loads(value["message"])["shard_p2p_nixl_capabilities"] for value in values]
         if not replies or any(
             value.get("success") is not True
-            or len(pair) != backend.args.rollout_num_gpus_per_engine
+            or len(pair) != tp_size
             or any(type(reply.get("supported")) is not bool for reply in pair)
             for value, pair in zip(values, replies, strict=True)
         ):
@@ -212,7 +198,6 @@ class AsyncShardSync:
         self.group = get_gloo_group()
         self.rank = dist.get_rank(self.group)
         self.source = self.core = None
-        self.native_phase = False
         self.signature = None
         self.iterator = self._checked(lambda: prepare_async_shard_iterator(backend))
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shard-sender")
@@ -344,7 +329,7 @@ class AsyncShardSync:
             self.source.observe_native(values)
 
     def skips_native(self, name: str) -> bool:
-        if not self.native_phase or self.source is None or self.core.needs_seed:
+        if self.source is None or self.core.needs_seed:
             return False
         return name in self.source.native_skip_names or self.source.has_experts and ".experts." in name
 
@@ -373,7 +358,7 @@ class AsyncShardSync:
 
         return self._checked(merge)
 
-    def update(self, *, rollout_only: bool, actor_fwd_only: bool) -> bool:
+    def update(self) -> bool:
         """Return False if a first probe declined before any shard writes."""
         backend = self.backend
         if self.core is None and not Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK:
@@ -456,11 +441,7 @@ class AsyncShardSync:
                 self.source.ordinary.native_specs = specs
                 self.core.prepare(weights, version=backend.weight_version + 1, audit_native=False)
         self._finish_native_cache()
-        self.native_phase = True
-        try:
-            backend.update_weights_for_rollout(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only)
-        finally:
-            self.native_phase = False
+        backend._update_native_weights_for_rollout(rollout_only=True, shard=self)
         version = backend.weight_version
         if self.core.needs_seed:
             self.source.ordinary.native_specs = self._gather_native_specs(self.source.ordinary.native_specs) or {}

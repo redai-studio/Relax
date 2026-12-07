@@ -25,6 +25,7 @@ def load_methods(source=None):
         "init_process_groups_for_actor_fwd_ref",
         "_update_bucket_weights_from_distributed_for_actor_fwd_ref",
         "update_weights_for_rollout",
+        "_update_native_weights_for_rollout",
         "_named_params_and_buffers",
         "recv_weight",
     }
@@ -221,6 +222,9 @@ class EmptyActorFwdRefGroupTest(unittest.TestCase):
         actor.weight_version = 0
         actor._use_bridge = actor._lora_merge_mode = actor._lora_adapter_mode = False
         actor._use_async_native_export = False
+        actor._update_native_weights_for_rollout = lambda **kwargs: self.methods["_update_native_weights_for_rollout"](
+            actor, **kwargs
+        )
         actor.managed_lora_publication_enabled = False
         actor._group_name = "slime-pp_0"
         tensor = CpuTensor([1.25, -3.5])

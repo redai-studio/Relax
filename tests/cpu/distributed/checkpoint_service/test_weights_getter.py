@@ -136,7 +136,7 @@ def test_ep1_preserves_etp_reconstruction_and_releases_converted_source(monkeypa
         gathered.append(weakref.ref(full))
         return full
 
-    def send(weights, pbar=None):
+    def send(weights, pbar=None, *, shard=None):
         assert not bucket and gathered[0]() is None
         sent.extend((name, value.clone()) for name, value in weights)
 
