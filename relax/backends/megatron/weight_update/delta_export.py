@@ -743,6 +743,7 @@ class ShardDeltaExporter:
         version: str,
         group: dist.ProcessGroup,
         lookup: dict | None = None,
+        receiver_baseline: bool = True,
     ) -> bool:
         """Capture raw shards and begin receiver coverage before native DCS
         sends."""
@@ -766,7 +767,7 @@ class ShardDeltaExporter:
         reconnected = [False]
         with self._native_phase(group):
             self.begin(shards, live_locked=all(states), frozen=frozen)
-            if dist.get_rank(group) == 0:
+            if receiver_baseline and dist.get_rank(group) == 0:
                 if self.transfer is None:
                     from relax.utils.device import make_current_torch_device
 
@@ -786,14 +787,26 @@ class ShardDeltaExporter:
 
     def complete_native(
         self,
-        local_schema: dict,
+        local_schema: dict | None,
         *,
         version: str,
         group: dist.ProcessGroup,
         preserve_names: Sequence[str] = (),
+        receiver_baseline: bool = True,
     ) -> dict:
         """Adopt actual native bucket metadata without another conversion or
         weight send."""
+        if not receiver_baseline:
+            # Auto selected FULL permanently: retain the CPU snapshot without
+            # maintaining a receiver baseline that will never consume deltas.
+            with self._native_phase(group):
+                if self._backup is not None:
+                    self._finish_live_reads()
+            self._pending_version = version
+            self._pending_delta = False
+            self._seed_after_commit = False
+            self._exported = True
+            return {}
         directories = [None] * dist.get_world_size(group)
         dist.all_gather_object(directories, local_schema, group=group)
         with self._native_phase(group):

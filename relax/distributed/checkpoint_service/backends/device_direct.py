@@ -446,6 +446,7 @@ class DeviceDirectBackend(CommBackend):
             del self.rollout_engines[rank]
         self.rollout_topology = {}
         self._rollout_topology_signature = None
+        self._native_lookup_mesh = None
 
     @staticmethod
     def _rollout_topology_signature_of(rollout_topology: Dict[Any, Dict[str, Any]]) -> frozenset:
@@ -508,7 +509,11 @@ class DeviceDirectBackend(CommBackend):
             engines, _, _, counts, _ = ray.get(
                 self.rollout_manager.get_rollout_engines_and_lock.remote(), timeout=self.args.rollout_http_timeout
             )
-            owners = {(engine._actor_id.hex(), count): engine for engine, count in zip(engines, counts, strict=True)}
+            owners = {
+                (engine._actor_id.hex(), count): engine
+                for engine, count in zip(engines, counts, strict=True)
+                if engine is not None
+            }
             controls = {}
             for rank in topology:
                 identity = identities[int(rank)]
@@ -824,6 +829,7 @@ class DeviceDirectBackend(CommBackend):
                 logger.info("Reusing rollout weight-update group (topology unchanged).")
             return
 
+        self._native_lookup_mesh = None
         # SGLang schedulers see each PP's destroy/init in the same order. The
         # completion/error broadcast also keeps non-source training ranks aligned.
         for source in sources:
@@ -1040,7 +1046,7 @@ class DeviceDirectBackend(CommBackend):
                         self.rollout_manager.get_rollout_engines_and_lock.remote(),
                         timeout=self.args.rollout_http_timeout,
                     )
-                    by_id = {engine._actor_id.hex(): engine for engine in available}
+                    by_id = {engine._actor_id.hex(): engine for engine in available if engine is not None}
                     if not recipients <= by_id.keys():
                         raise ValueError("DCS recipients differ from the current rollout engine owners")
                     ordered = sorted(self.rollout_topology.items(), key=lambda item: int(item[0]))
@@ -1462,7 +1468,8 @@ class DeviceDirectBackend(CommBackend):
             pause_for_apply()
 
         if auto_native:
-            self._native_delta_schema = {}
+            receiver_baseline = not (auto_phase == "selected" and route == "full")
+            self._native_delta_schema = {} if receiver_baseline else None
             native_reseed = self.delta_exporter.prepare_native(
                 weights_getter,
                 engines=delta_engines,
@@ -1470,6 +1477,7 @@ class DeviceDirectBackend(CommBackend):
                 version=str(self.weight_version),
                 group=get_gloo_group(),
                 lookup=lookup,
+                receiver_baseline=receiver_baseline,
             )
 
         if not (delta and rollout_only):
@@ -1531,12 +1539,13 @@ class DeviceDirectBackend(CommBackend):
                 version=str(self.weight_version),
                 group=get_gloo_group(),
                 preserve_names=lookup["names"] if lookup is not None and lookup["skip"] else (),
+                receiver_baseline=receiver_baseline,
             )
             self._native_delta_schema = None
             phase = "seed" if native_reseed and auto_phase != "selected" else auto_phase
             self._auto_sync_delivery = (str(self.weight_version), phase, "full")
             if dist.get_rank(get_gloo_group()) == 0:
-                logger.info("Auto native FULL baseline delivered: version=%s receipts=%s", self.weight_version, result)
+                logger.info("Auto native FULL delivered: version=%s receipts=%s", self.weight_version, result)
         if not rollout_only:
             self._finish_actor_fwd_ref_sync()
 

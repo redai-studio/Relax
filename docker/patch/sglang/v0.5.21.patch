@@ -18254,3 +18254,141 @@ diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sgla
          if result.success and self.mm_processor is not None:
              self.mm_processor.clear_preprocess_cache()
          return result
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -1864,6 +1864,11 @@
+     torch_empty_cache: bool = True
+ 
+ 
++class ContinueGenerationReqOutput(BaseReq, kw_only=True):
++    success: bool
++    message: str = ""
++
++
+ class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
+     """Sent by each TokenizerWorker on startup to register its IPC name with the router."""
+ 
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -134,6 +134,7 @@
+     CloseSessionReqInput,
+     ConfigureLoggingReq,
+     ContinueGenerationReqInput,
++    ContinueGenerationReqOutput,
+     DestroyWeightsUpdateGroupReqInput,
+     DetachHiCacheStorageReqInput,
+     DetachHiCacheStorageReqOutput,
+@@ -5734,15 +5735,31 @@
+             from relax.backends.sglang.native_delta_layout import scheduler_lookup_resume
+ 
+             if not scheduler_lookup_resume(self, publication, lambda: self._prepare_resume_generation(recv_req)):
+-                raise RuntimeError(f"Cannot resume frozen lookup publication {publication.get('attempt')}")
++                return ContinueGenerationReqOutput(
++                    success=False,
++                    message=f"Cannot resume frozen lookup publication {publication.get('attempt')}",
++                )
+         else:
+-            self._prepare_resume_generation(recv_req)
++            self._engine_paused = True
++            success = True
++            try:
++                self._prepare_resume_generation(recv_req)
++            except Exception:
++                logger.exception("Failed to prepare generation resume")
++                success = False
++            if self.tp_group.world_size > 1:
++                common = torch.tensor(int(success), dtype=torch.int32)
++                torch.distributed.all_reduce(common, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
++                success = bool(common.item())
+             state = getattr(self.weight_updater, "_relax_lookup_residency", None)
+             if state is not None:
+                 state.invalidate()
++            if not success:
++                return ContinueGenerationReqOutput(success=False, message="Cannot prepare generation resume")
+         self._engine_paused = False
+         if publication is not None:
+             self.tp_worker.model_runner.model._relax_lookup_residency.resumed_publication(publication)
++        return ContinueGenerationReqOutput(success=True)
+ 
+     def _prepare_resume_generation(self, recv_req):
+         self.weight_updater.finalize_pending_bf16_weights()
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2346,9 +2346,14 @@
+                     await asyncio.sleep(0.01)
+ 
+     async def continue_generation(self, obj: ContinueGenerationReqInput):
++        self.auto_create_handle_loop()
+         async with self.is_pause_cond:
++            results = await self.continue_generation_communicator(obj)
++            success = all(result.success for result in results)
++            if not success:
++                message = " | ".join(result.message for result in results if not result.success)
++                raise fastapi.HTTPException(status_code=400, detail=message)
+             self.is_pause = False
+-            await self._async_dispatch_to_scheduler(obj)
+             self.is_pause_cond.notify_all()
+ 
+     async def update_weights_from_disk(
+diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
+--- a/python/sglang/srt/managers/tokenizer_control_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -24,6 +24,7 @@
+     ClearHiCacheReqInput,
+     ClearHiCacheReqOutput,
+     CloseSessionReqInput,
++    ContinueGenerationReqOutput,
+     DestroyWeightsUpdateGroupReqInput,
+     DestroyWeightsUpdateGroupReqOutput,
+     DetachHiCacheStorageReqInput,
+@@ -130,6 +131,7 @@
+     ("slow_down", SlowDownReqOutput),
+     ("pd_role_switch", PdRoleSwitchReqOutput),
+     ("flush_cache", FlushCacheReqOutput),
++    ("continue_generation", ContinueGenerationReqOutput),
+     ("add_external_corpus", AddExternalCorpusReqOutput),
+     ("remove_external_corpus", RemoveExternalCorpusReqOutput),
+     ("list_external_corpora", ListExternalCorporaReqOutput),
+diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+--- a/python/sglang/srt/managers/multi_tokenizer_mixin.py
++++ b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+@@ -519,14 +519,19 @@
+                     )
+                 continue
+ 
++            if isinstance(recv_obj, PauseContinueBroadcastReq):
++                # The originating worker sends this only after scheduler ACKs.
++                for ipc_name in self.all_worker_ipcs:
++                    self.socket_mapping.send_output(ipc_name, recv_obj)
++                continue
++
+             if isinstance(
+                 recv_obj, (PauseGenerationReqInput, ContinueGenerationReqInput)
+             ):
+-                # Broadcast to ALL workers so every worker's is_pause is set
+-                is_pause = isinstance(recv_obj, PauseGenerationReqInput)
+-                broadcast = PauseContinueBroadcastReq(is_pause=is_pause)
+-                for ipc_name in self.all_worker_ipcs:
+-                    self.socket_mapping.send_output(ipc_name, broadcast)
++                if isinstance(recv_obj, PauseGenerationReqInput):
++                    broadcast = PauseContinueBroadcastReq(is_pause=True)
++                    for ipc_name in self.all_worker_ipcs:
++                        self.socket_mapping.send_output(ipc_name, broadcast)
+                 # Forward to scheduler rank 0 (it broadcasts to all TP/PP/DP
+                 # ranks internally). Skip for abort mode which drains via polling.
+                 if not (
+@@ -708,9 +713,10 @@
+                 await asyncio.sleep(1.0)
+ 
+     async def continue_generation(self, obj: ContinueGenerationReqInput):
++        await super().continue_generation(obj)
+         loop = asyncio.get_event_loop()
+         self._pause_continue_future = loop.create_future()
+-        self._dispatch_to_scheduler(obj)
++        self._dispatch_to_scheduler(PauseContinueBroadcastReq(is_pause=False))
+         await self._pause_continue_future
+ 
+     def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):

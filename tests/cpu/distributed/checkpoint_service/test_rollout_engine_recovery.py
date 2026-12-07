@@ -372,12 +372,14 @@ def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology:
             backend._create_rollout_engines(backend.rollout_topology)
         if case in ("asym_reuse", "rebuild_error") and rank == 2:
             backend._model_update_groups = None
+        backend._native_lookup_mesh = ["old-scheduler"]
         outcome = {"rank": rank, "error": None}
         try:
             backend.init_process_group_for_rollout(topology)
         except Exception as error:
             outcome["error"] = f"{type(error).__name__}: {error}"
         outcome["recipients"] = sorted(map(int, backend.rollout_engines)) if rank % 2 == 0 else None
+        outcome["mesh"] = backend._native_lookup_mesh
         outcome["signature_matches"] = (
             backend._rollout_topology_signature == backend._rollout_topology_signature_of(backend.rollout_topology)
             if rank % 2 == 0
@@ -461,7 +463,9 @@ def test_rollout_recovery_agrees_across_gloo_ranks(case: str, monkeypatch: pytes
                 mutations = [item for item in records if item["op"] != "health"]
                 if case == "reuse":
                     assert not mutations, mutations
+                    assert all(item["mesh"] == ["old-scheduler"] for item in outcomes)
                 else:
+                    assert all(item["mesh"] is None for item in outcomes)
                     sequence = []
                     for item in mutations:
                         if not sequence or sequence[-1] != item["source"]:

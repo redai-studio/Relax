@@ -615,13 +615,15 @@ def _scheduler_lookup_worker(rank: int, rendezvous: str) -> None:
         model._relax_trtllm_bf16_needs_repack = rank == 1
         model.quant_method = SimpleNamespace(process_weights_after_loading=reject_repack)
         publication.update(attempt="next", base="seed", lookups=[])
-        with pytest.raises(RuntimeError, match="Cannot resume frozen lookup publication next"):
-            Scheduler.continue_generation(
-                scheduler, ContinueGenerationReqInput(torch_empty_cache=False, lookup_publication=publication)
-            )
+        result = Scheduler.continue_generation(
+            scheduler, ContinueGenerationReqInput(torch_empty_cache=False, lookup_publication=publication)
+        )
+        assert not result.success and "Cannot resume frozen lookup publication next" in result.message
         assert scheduler._engine_paused
         report = wrapper.handle(FlushCacheReqInput(lookup_attempt="retry"))
         assert all(row["resumed"] is None and row["seed"] is None for row in report.lookup_members)
+        result = Scheduler.continue_generation(scheduler, ContinueGenerationReqInput(torch_empty_cache=False))
+        assert not result.success and scheduler._engine_paused
 
         # A replacement rank lacks the native group but must still observe a surviving peer's retirement failure.
         runner.weight_updater = SimpleNamespace(_model_update_group={"old": object()} if rank == 0 else {})

@@ -268,6 +268,30 @@ def test_auto_failed_publication_keeps_samples_and_acknowledged_snapshot(case, p
         assert case.backend._auto_sync_state["choice"] is None
 
 
+def test_auto_selected_full_keeps_cpu_snapshots_without_receiver_adoption(case):
+    case.publish([1, 1])
+    case.publish([2, 1], 2)
+    case.publish([1, 3], 5)
+    assert case.backend._auto_sync_state["choice"] == "full"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Selected FULL must not update the unused Delta receiver baseline")
+
+    case.wire.connect = case.wire.begin = case.wire.adopt_native = unexpected
+    case.source.sharded.adopt_schema = case.source.sharded.prepare = unexpected
+    case.publish([4, 5])
+    assert len(case.native) == 3
+    assert case.source.acknowledged_version == "4"
+    assert torch.equal(case.model.weight, torch.tensor([4, 5], dtype=torch.bfloat16))
+    assert torch.equal(case.source._acknowledged["weight"], case.model.weight)
+    previous = case.source._acknowledged
+    case.failure["resume"] = True
+    with pytest.raises(RuntimeError, match="injected resume failure"):
+        case.publish([6, 7])
+    assert case.source._acknowledged is previous and case.source.acknowledged_version == "4"
+    assert case.source._pending is None
+
+
 def test_auto_reconnected_native_full_does_not_count_as_the_full_probe(case):
     case.publish([1, 1])
     case.wire.reconnected = True
@@ -371,3 +395,22 @@ def test_auto_config_loads_the_opt_in_and_rejects_ambiguous_modes(tmp_path):
             DeltaSyncConfig.load(path)
     path.write_text(json.dumps(dict(stream="auto", auto_select=True, anchor_interval=3)))
     assert DeltaSyncConfig.load(path).anchor_interval == 3
+
+
+def test_dcs_registered_recipients_ignore_empty_manager_slots(case):
+    backend = case.backend
+    healthy = SimpleNamespace(_actor_id=SimpleNamespace(hex=lambda: "healthy"))
+    backend.args.rollout_num_gpus_per_engine = 1
+    backend.rollout_manager = SimpleNamespace(
+        get_rollout_engines_and_lock=SimpleNamespace(remote=lambda: ([healthy, None], None, None, [1, None], None))
+    )
+    backend.rollout_topology = {
+        0: dict(ip="127.0.0.1", port=80, metadata=dict(actor_id="healthy", num_gpus_per_engine=1))
+    }
+    assert backend._use_registered_rollout_controls(backend.rollout_topology)
+    assert backend.rollout_engines[0].owner is healthy
+    active, engines, counts = device_direct.DeviceDirectBackend._delta_rollout_recipients(backend)
+    assert active and engines == [healthy] and counts == [1]
+    backend.rollout_topology[0]["metadata"]["actor_id"] = "missing-selected"
+    with pytest.raises(RuntimeError, match="DCS recipients differ"):
+        device_direct.DeviceDirectBackend._delta_rollout_recipients(backend)
