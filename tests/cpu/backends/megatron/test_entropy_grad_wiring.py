@@ -318,3 +318,49 @@ def test_allgather_cp_empty_response_keeps_graph_and_topk_shape(monkeypatch, tra
         result.sum().backward()
         assert origin.grad is not None
         assert origin.grad.shape == origin.shape
+
+
+def test_sampling_replay_conditional_logprob_and_gradient(monkeypatch):
+    from relax.utils.sampling_mask import RolloutSamplingMask
+
+    for name, value in (
+        ("get_context_parallel_world_size", 1),
+        ("get_context_parallel_rank", 0),
+        ("get_tensor_model_parallel_rank", 0),
+        ("get_tensor_model_parallel_group", None),
+    ):
+        monkeypatch.setattr(loss_module.mpu, name, lambda v=value: v)
+    args = Namespace(
+        advantage_estimator="grpo",
+        qkv_format="thd",
+        rollout_temperature=0.7,
+        allgather_cp=False,
+        loss_type="policy_loss",
+        entropy_coef=0.0,
+        log_probs_chunk_size=-1,
+        opd_log_prob_top_k=0,
+        sampling_replay_vocab_size=4,
+    )
+    rows = [[1, 3], [2]]
+    mask = RolloutSamplingMask.from_rows(rows)
+    logits = torch.arange(12).reshape(1, 3, 4).float().sin().requires_grad_()
+    ref = logits.detach().clone().requires_grad_()
+    _, result = loss_module.get_log_probs_and_entropy(
+        logits,
+        args=args,
+        unconcat_tokens=[torch.tensor([0, 3, 2])],
+        total_lengths=[3],
+        response_lengths=[2],
+        use_rollout_sampling_replay=True,
+        rollout_sampling_mask_ids=[mask.ids],
+        rollout_sampling_mask_offsets=[mask.offsets],
+    )
+    expected = torch.stack(
+        [(ref[0, t, ids] / 0.7).log_softmax(0)[idx] for t, (ids, idx) in enumerate(zip(rows, [1, 0], strict=True))]
+    )
+    actual = result["log_probs"][0]
+    torch.testing.assert_close(actual, expected)
+    actual.sum().backward()
+    expected.sum().backward()
+    torch.testing.assert_close(logits.grad, ref.grad)
+    assert logits.grad[0, 1].count_nonzero() == 0
