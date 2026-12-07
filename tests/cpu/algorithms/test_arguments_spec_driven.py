@@ -65,6 +65,7 @@ def _args(estimator="grpo", **overrides):
         m2po_kl2_budget=0.01,
         m2po_miniclip_low=0.3,
         m2po_miniclip_high=0.5,
+        rollout_batch_size=None,
     )
     base.update(overrides)
     return SimpleNamespace(**base)

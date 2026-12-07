@@ -258,7 +258,9 @@ def test_routing_replay_postprocess_keeps_full_batch_on_cpu(monkeypatch, use_gpu
         qkv_format="thd",
         use_opd=False,
         optimize_routing_replay=True,
+        train_backend="megatron",
         use_rollout_indexer_replay=False,
+        opd_fkl_entropy_gate=False,
     )
 
     post_process(args, data)

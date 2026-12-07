@@ -24,6 +24,7 @@ from relax.utils.types import Sample
 
 def _args(**overrides):
     values = dict(
+        use_opd=False,
         advantage_estimator="score_centering",
         rollout_temperature=0.7,
         rollout_top_logprobs_num=2,
@@ -34,6 +35,8 @@ def _args(**overrides):
         lora_adapter_mode=False,
         custom_convert_samples_to_train_data_path=None,
         rollout_external=False,
+        debug_train_only=False,
+        train_backend="megatron",
         sglang_config=None,
         prefill_num_servers=None,
     )
@@ -535,9 +538,11 @@ def test_score_centering_converter_flattens_candidates_and_rejects_missing_field
         args = _args(debug_train_only=True, multimodal_keys=None, use_opd=False)
         sample = _sample()
         data = module.convert_samples_to_train_data(args, [sample])
-        assert data["rollout_topk_token_ids"] == [[1, 2, 2, 3]]
+        assert data["rollout_topk_token_ids"][0].tolist() == [1, 2, 2, 3]
         assert data["rollout_topk_support_complete"][0].tolist() == [False, False]
-        np.testing.assert_allclose(np.reshape(data["rollout_topk_log_probs"], (2, 2)), sample.rollout_topk_log_probs)
+        np.testing.assert_allclose(
+            data["rollout_topk_log_probs"][0].reshape(2, 2).numpy(), sample.rollout_topk_log_probs
+        )
         monkeypatch.setattr(module, "post_process_rewards", lambda args, samples: [[0.3, -0.2]] * len(samples))
         assert module.convert_samples_to_train_data(args, [sample])["rewards"] == [[0.3, -0.2]]
         args.custom_convert_samples_to_train_data_path = "custom.converter"

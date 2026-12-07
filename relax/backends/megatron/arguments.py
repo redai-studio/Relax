@@ -268,13 +268,6 @@ def validate_args(args):
             "pipeline_model_parallel_size is 1."
         )
 
-    # Megatron-Bridge requires --calculate-per-token-loss when context parallelism is enabled.
-    # See https://github.com/NVIDIA-NeMo/Megatron-Bridge
-    if args.context_parallel_size > 1 or getattr(args, "dynamic_context_parallel", False):
-        assert args.calculate_per_token_loss, (
-            "--calculate-per-token-loss must be set when context_parallel_size > 1 or dynamic_context_parallel is enabled (required by Megatron-Bridge)."
-        )
-
     _validate_linear_cp_mode(args)
     _validate_qwen38_sft_mok_packing(args)
     return args

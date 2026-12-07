@@ -574,7 +574,7 @@ def install(args: Namespace) -> None:
     """Install with --custom-megatron-init-path on every training rank."""
     global _installed
 
-    if getattr(args, "only_load_weight", False):
+    if args.only_load_weight:
         return
     validate_args(args)
     defer_optimizer = not any(

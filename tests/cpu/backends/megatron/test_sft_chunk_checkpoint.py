@@ -43,6 +43,13 @@ def test_checkpointed_head_disables_fusion_and_restores_state(monkeypatch, fail)
             return self.output_layer(self.hidden)[0]
 
     args = Namespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
+        opd_log_prob_top_k=0,
         loss_type="sft",
         task_type="causal_lm",
         advantage_estimator=None,

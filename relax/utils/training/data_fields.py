@@ -80,7 +80,7 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
             if not args.use_rollout_logprobs and not args.true_on_policy_mode:
                 fields.append("log_probs")
             fields.append("ref_log_probs")
-        if getattr(args, "use_opd", False):
+        if args.use_opd:
             from relax.utils.opd.opd_utils import consume_opd_train_data
 
             consume_opd_train_data(fields, args)
@@ -108,7 +108,7 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
         if args.kl_coef != 0 or args.use_kl_loss:
             if "ref_log_probs" not in fields:
                 fields.append("ref_log_probs")
-    if getattr(args, "use_opd", False):
+    if args.use_opd:
         from relax.utils.opd.opd_utils import consume_opd_train_data
 
         consume_opd_train_data(fields, args)

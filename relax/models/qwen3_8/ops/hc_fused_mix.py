@@ -33,6 +33,8 @@ def gated_residual_mix(
     down = F.silu(F.linear(xn, down_weight).float() / n)
     gate = torch.sigmoid(F.linear(down.to(xn.dtype), up_weight).float())
     block_input = (gate.unflatten(-1, (n, -1)) * xn.float().unflatten(-1, (n, -1))).mean(-2).to(x.dtype)
+    # Match native MCore and the Triton path: project in parameter dtype,
+    # then evaluate the gate in FP32.
     inject = None if inject_weight is None else 2.0 * torch.sigmoid(F.linear(xn, inject_weight).float() / n)
     return block_input, inject
 
@@ -199,7 +201,8 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
             and is_checkpointing()
             and hidden_states.shape[0] <= max_local_rows
         )
-        if not outer_covers_mix:
+        head_covers_mix = inject is None and Envs.RELAX_QWEN38_HC_HEAD_RECOMPUTE and is_checkpointing()
+        if not outer_covers_mix and not head_covers_mix:
             return checkpoint(fn, hidden_states, *weights[:3], inject, self.n, self.norm_eps, use_reentrant=False)
     return fn(hidden_states, *weights[:3], inject, self.n, self.norm_eps)
 

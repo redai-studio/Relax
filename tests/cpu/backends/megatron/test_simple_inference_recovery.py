@@ -69,6 +69,7 @@ def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypat
         wandb_always_use_train_step=False,
         use_opd=False,
         advantage_estimator="grpo",
+        opd_fkl_entropy_gate=False,
     )
     worker = object.__new__(backend.MegatronTrainRayActor)
     worker.args = args

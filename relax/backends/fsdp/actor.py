@@ -1400,7 +1400,7 @@ class FSDPTrainRayActor(TrainRayActor):
         ``components.Actor._maybe_save_model``) still honors ``--save-
         interval``, ``--rotate-ckpt`` and the final step.
         """
-        if getattr(self.args, "save", None) is None:
+        if self.args.save is None:
             return
         is_final = (rollout_id + 1) == self.args.num_rollout
         save_interval = self.args.save_interval
@@ -2690,7 +2690,7 @@ class FSDPTrainRayActor(TrainRayActor):
     def _maybe_resume(self) -> int:
         from relax.backends.fsdp import checkpoint as ckpt
 
-        if not getattr(self.args, "load", None):
+        if not self.args.load:
             return 0
         is_art = self._sampling_cfg().get("algorithm") == "art"
         if is_art:

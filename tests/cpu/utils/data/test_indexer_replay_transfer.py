@@ -57,6 +57,7 @@ def test_indexer_replay_field_is_actor_only():
         use_rollout_logprobs=False,
         use_rollout_indexer_replay=True,
         use_rollout_routing_replay=False,
+        opd_fkl_entropy_gate=False,
     )
 
     assert "rollout_indexer_topk" in build_data_fields(args, consumer="actor")
@@ -91,6 +92,7 @@ def test_indexer_replay_field_is_absent_when_flag_is_false():
         use_opd=False,
         use_rollout_indexer_replay=False,
         use_rollout_routing_replay=False,
+        opd_fkl_entropy_gate=False,
     )
 
     fields = build_data_fields(args, consumer="actor")

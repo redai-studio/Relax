@@ -47,6 +47,8 @@ def _args(**overrides):
         rewards_normalization=True,
         n_samples_per_prompt=2,
         grpo_std_normalization=True,
+        debug_train_only=False,
+        train_backend="megatron",
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)

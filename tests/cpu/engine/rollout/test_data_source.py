@@ -94,6 +94,8 @@ class TestDataSourceIntegration:
             rollout_max_prompt_len=None,
             input_key="text",
             multimodal_keys=None,
+            opd_teacher_prompt_key=None,
+            opd_teacher_image_key=None,
             label_key=None,
             tool_key=None,
             metadata_key="metadata",
@@ -317,6 +319,8 @@ class TestDataSourceIntegration:
             dump_details=None,
             rollout_shuffle=True,
             n_samples_per_prompt=samples_per_prompt,
+            opd_teacher_prompt_key=None,
+            opd_teacher_image_key=None,
             buffer_filter_path=None,
         )
         source = data_source.RolloutDataSourceWithBuffer(args)
