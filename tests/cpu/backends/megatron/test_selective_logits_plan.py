@@ -5,7 +5,11 @@ from argparse import Namespace
 import pytest
 import torch
 
-from relax.backends.megatron.selective_logits import prepare_selective_logits, prepare_selective_logits_zigzag
+from relax.backends.megatron.selective_logits import (
+    prepare_selective_logits,
+    prepare_selective_logits_zigzag,
+    prepare_zigzag_cp_selective_logits,
+)
 
 
 def test_main_selection_preserves_weights_and_empty_rows():
@@ -124,6 +128,42 @@ def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge,
         predictors = hidden_rows[:, 0].long()
         torch.testing.assert_close(rows, dense_masks[predictors].nonzero(as_tuple=True)[0])
         torch.testing.assert_close(target[rows], document[predictors[rows] - start + 1])
+
+
+@pytest.mark.parametrize("sidecar_device", [None, "cpu", "meta"], ids=["missing", "cpu", "non-cpu"])
+def test_global_thd_zigzag_uses_only_cpu_mask_sidecar(sidecar_device):
+    # Meta tensors exercise device placement without reading the training masks.
+    masks = [torch.tensor([0, 0, 1, 0, 1]), torch.zeros(7), torch.ones(1)]
+    batch = dict(
+        tokens=torch.empty(1, 12, device="meta"),
+        total_lengths=[5, 7, 5],
+        response_lengths=[5, 7, 1],
+        padded_total_lengths=[8, 8, 8],
+        loss_masks=[mask.to("meta") for mask in masks],
+    )
+    if sidecar_device is not None:
+        batch["selective_loss_masks_cpu"] = [mask.to(sidecar_device) for mask in masks]
+    args = Namespace(enable_mtp_training=False)
+
+    if sidecar_device == "meta":
+        with pytest.raises(ValueError, match="must be prepared on CPU"):
+            prepare_zigzag_cp_selective_logits(batch, args, cp_size=2, cp_rank=0)
+        return
+
+    prepare_zigzag_cp_selective_logits(batch, args, cp_size=2, cp_rank=0)
+    if sidecar_device is None:
+        assert "selective_logit_rows" not in batch
+        return
+
+    # Rank 0 owns predictors 0 and 1 in the first two documents. Only the
+    # first document supervises predictor 1. The last document's response is
+    # predicted by row 3 on rank 1, so rank 0 has no response rows there.
+    assert [(size, indices.tolist()) for size, indices in batch["selective_logit_rows"]] == [
+        (2, [1]),
+        (2, [0]),
+        (0, []),
+    ]
+    assert batch["selective_logit_rows_cp_size"] == 2
 
 
 @pytest.mark.parametrize("has_image", [False, True])

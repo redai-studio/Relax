@@ -87,6 +87,7 @@ def test_vl_cp_sft_loss_gradients_and_eval_match_unpartitioned(
         allgather_cp=True,
         rollout_temperature=1.0,
         sft_chunked_logits=chunked,
+        enable_mtp_training=False,
         recompute_loss_function=recompute,
         sft_logits_chunk_size=3,
         log_probs_chunk_size=3,
@@ -137,7 +138,7 @@ def test_vl_cp_sft_loss_gradients_and_eval_match_unpartitioned(
                 from relax.backends.megatron.selective_logits import prepare_zigzag_cp_selective_logits
 
                 batch["tokens"] = local_hidden.new_empty((1, local_hidden.size(1)), dtype=torch.long)
-                prepare_zigzag_cp_selective_logits(batch, cp_size, rank)
+                prepare_zigzag_cp_selective_logits(batch, args, cp_size, rank)
             value, _ = loss_module.sft_loss_function_chunked(
                 args, batch, local_hidden, reducer, lm_head_forward=project
             )
@@ -287,6 +288,7 @@ def test_glm_packed_batch_matches_unsplit_next_token_loss(monkeypatch, cp_size, 
         advantage_estimator="grpo",
         rollout_temperature=1.0,
         global_packed_thd_cp=True,
+        enable_mtp_training=False,
         sft_chunked_logits=True,
         linear_cp_mode=linear_cp_mode,
         recompute_loss_function=False,

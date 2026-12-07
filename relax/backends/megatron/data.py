@@ -1026,7 +1026,7 @@ def get_batch(
         cpu_batch = batch_device.type == "cpu"
         cpu_masks = batch.get("selective_loss_masks_cpu") is not None
         if global_packed_thd_cp:
-            prepare_zigzag_cp_selective_logits(batch, cp_size, cp_rank)
+            prepare_zigzag_cp_selective_logits(batch, get_args(), cp_size, cp_rank)
         elif cp_size == 1:
             if (
                 (not any(multimodal_train_inputs or ()) or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)

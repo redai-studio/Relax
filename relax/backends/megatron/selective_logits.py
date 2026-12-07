@@ -18,40 +18,17 @@ def supports_selective_head_rows(output_layer: torch.nn.Module) -> bool:
     return not isinstance(output_layer, TELMHeadColumnParallelLinear)
 
 
-def prepare_zigzag_cp_selective_logits(batch: dict, cp_size: int, cp_rank: int) -> None:
-    """Build selection indices in the same zigzag order as the loss."""
-    from relax.utils.sft_utils import align_loss_mask_for_sft
-
-    from .cp_utils import get_cp_local_loss_masks
-
-    masks = batch["loss_masks"]
-    if batch["tokens"].device.type != "cpu":
-        raw_masks = batch.get("selective_loss_masks_cpu")
-        if raw_masks is None:
-            return
-        if any(mask.device.type != "cpu" for mask in raw_masks):
-            raise ValueError("Selective logits masks must stay on CPU")
-        masks = [
-            align_loss_mask_for_sft(mask) if total == response else mask
-            for mask, total, response in zip(raw_masks, batch["total_lengths"], batch["response_lengths"], strict=True)
-        ]
-    local_masks = get_cp_local_loss_masks(
-        batch["total_lengths"],
-        batch["response_lengths"],
-        masks,
-        padded_total_lengths=batch["padded_total_lengths"],
-        dynamic_cp_size=cp_size,
-        dynamic_cp_rank=cp_rank,
-    )
-    rows = []
-    for mask in local_masks:
-        indices = mask.nonzero(as_tuple=True)[0]
-        # Keep one head row on an all-zero shard for TP collectives.
-        if mask.numel() and not indices.numel():
-            indices = indices.new_zeros(1)
-        rows.append((mask.numel(), indices))
-    batch["selective_logit_rows"] = rows
-    batch["selective_logit_rows_cp_size"] = cp_size
+def prepare_zigzag_cp_selective_logits(batch: dict, args: Namespace, cp_size: int, cp_rank: int) -> None:
+    """Plan global THD rows with a dummy row on unsupervised shards."""
+    masks_aligned = batch["tokens"].device.type == "cpu"
+    if not masks_aligned and batch.get("selective_loss_masks_cpu") is None:
+        return
+    prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, masks_aligned=masks_aligned)
+    # Keep one head row on a non-empty all-zero shard for TP collectives.
+    batch["selective_logit_rows"] = [
+        (size, indices.new_zeros(1) if size and not indices.numel() else indices)
+        for size, indices in batch["selective_logit_rows"]
+    ]
 
 
 def prepare_selective_logits(batch: dict, args: Namespace) -> None:
@@ -132,11 +109,12 @@ def prepare_selective_logits_zigzag(
 
     from .cp_utils import _slice_loss_mask_with_cp
 
-    packed = batch.get("vlm_packed_seq_params", batch["packed_seq_params"])
-    offsets = packed.qsa_select_offsets_cpu
     masks = batch["loss_masks"] if masks_aligned else batch["selective_loss_masks_cpu"]
     padded_lengths = batch.get("padded_total_lengths", [None] * len(masks))
     mtp_depth = args.mtp_num_layers if args.enable_mtp_training else 0
+    if mtp_depth:
+        packed = batch.get("vlm_packed_seq_params", batch["packed_seq_params"])
+        offsets = packed.qsa_select_offsets_cpu
     main_rows = []
     mtp_masks = [[] for _ in range(mtp_depth)]
     for i, (mask, total, response, padded) in enumerate(
