@@ -22,7 +22,9 @@ def _provider():
     )
 
 
-def test_activation_offload_requires_opt_in_and_replaces_outer_replay(monkeypatch):
+@pytest.mark.parametrize("scope,modules", [("qsa", ["moe", "gdn"]), ("all_non_moe", ["moe"])])
+def test_activation_offload_requires_opt_in_and_replaces_outer_replay(monkeypatch, scope, modules):
+    monkeypatch.setenv("RELAX_QWEN38_ACTIVATION_OFFLOAD_SCOPE", scope)
     provider = _provider()
     original = deepcopy(vars(provider))
     monkeypatch.delenv("RELAX_QWEN38_ACTIVATION_OFFLOAD", raising=False)
@@ -32,7 +34,7 @@ def test_activation_offload_requires_opt_in_and_replaces_outer_replay(monkeypatc
     configure_provider(SimpleNamespace(loss_type="sft"), provider)
     # MCore rejects selective recomputation if full-replay chunk size survives.
     assert provider.recompute_granularity == "selective"
-    assert provider.recompute_modules == ["moe", "gdn"]
+    assert provider.recompute_modules == modules
     assert provider.recompute_num_layers is None
     assert provider.recompute_method is None
 

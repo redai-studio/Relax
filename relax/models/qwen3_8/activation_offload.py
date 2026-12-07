@@ -1,9 +1,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Experimental QSA-layer activation offload using Transformer Engine 2.18.
+"""Experimental decoder activation offload using Transformer Engine 2.18.
+
+Scope ``all_non_moe`` transfers eligible saves from QSA, GDN and PLE layers,
+keeping only native MoE checkpoints. The default ``qsa`` policy is unchanged.
+Neither policy transfers the last two layers, MTP or heads. Small and
+noncontiguous saves may remain resident under TE's eligibility rules.
 
 The last two decoder layers stay resident to give TE a copy/compute overlap
-window. GDN layers use whole-layer MCore checkpoints, except layers containing
+window. In the default qsa policy, GDN layers use whole-layer MCore checkpoints, except layers containing
 PLE, which retain selective GDN/MoE checkpoints. QSA layers checkpoint MoE; MTP
 and heads remain resident. There is no second transfer scheduler. Only
 sequential PP=1 training is supported, with each microbatch's backward
@@ -57,11 +62,14 @@ def configure_provider(args: Any, provider: Any) -> None:
         raise ValueError("Qwen3.8 activation offload requires a frozen Stage-1 QSA indexer")
     if getattr(provider, "linear_cp_mode", None) == "all_gather":
         raise ValueError("Qwen3.8 activation offload requires native GDN context parallelism")
+    scope = Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_SCOPE
+    if scope not in ("qsa", "all_non_moe"):
+        raise ValueError("Activation offload scope must be qsa or all_non_moe")
     provider.recompute_granularity = "selective"
-    provider.recompute_modules = ["moe", "gdn"]
+    provider.recompute_modules = ["moe"] if scope == "all_non_moe" else ["moe", "gdn"]
     provider.recompute_method = None
     provider.recompute_num_layers = None
-    logger.info("Qwen3.8 activation offload: selective GDN/MoE recompute with QSA-layer transfers")
+    logger.info("Qwen3.8 activation offload scope=%s, recompute_modules=%s", scope, provider.recompute_modules)
 
 
 def _is_parameter_storage(tensor: torch.Tensor, layer: torch.nn.Module) -> bool:
@@ -99,6 +107,18 @@ def _checkpoint_layer(native_forward: Callable[..., Any], args: tuple[Any, ...],
     return checkpoint(replay, False, *inputs)
 
 
+def _trace_transfer(method: Callable[..., Any], index: int, operation: str) -> Callable[..., Any]:
+    """Label CPU enqueue/wait calls; CUDA correlation identifies actual
+    copies."""
+
+    @wraps(method)
+    def traced(*args: Any, **kwargs: Any) -> Any:
+        with torch.profiler.record_function(f"[Offload]L{index + 1}/{operation}"):
+            return method(*args, **kwargs)
+
+    return traced
+
+
 class _DecoderOffload:
     """Adapt TE's saved tensor hooks without transferring FSDP weight views."""
 
@@ -126,6 +146,10 @@ class _DecoderOffload:
         self.checkpoint_layers = frozenset(checkpoint_layers or ())
         if self.checkpoint_layers & self.offload_layers:
             raise ValueError("Whole-layer checkpoints and offload must select disjoint layers")
+        if Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_TRACE:
+            for index, state in self.synchronizer.layer_states.items():
+                for method in ("start_offload", "release_activation_forward_gpu_memory", "start_reload", "pop_tensor"):
+                    setattr(state, method, _trace_transfer(getattr(state, method), index, method))
         self.next_layer = 0
         self.pending_backward = False
         for index, layer in enumerate(layers):
@@ -203,12 +227,18 @@ def install(chunks: list[torch.nn.Module]) -> None:
     if len(stacks) != 1 or hasattr(stacks[0], "_relax_activation_offload"):
         raise ValueError("Qwen3.8 activation offload requires one unwrapped decoder stack")
     stack = stacks[0]
-    if stack.config.recompute_granularity != "selective" or stack.config.recompute_modules != ["moe", "gdn"]:
+    scope = Envs.RELAX_QWEN38_ACTIVATION_OFFLOAD_SCOPE
+    if scope not in ("qsa", "all_non_moe"):
+        raise ValueError("Activation offload scope must be qsa or all_non_moe")
+    expected_recompute = ["moe"] if scope == "all_non_moe" else ["moe", "gdn"]
+    if stack.config.recompute_granularity != "selective" or stack.config.recompute_modules != expected_recompute:
         raise ValueError("Activation offload must configure the Bridge provider before model construction")
     layers = list(stack.layers)
     offload_layers = {
         index for index, layer in enumerate(layers) if isinstance(layer.self_attention, QwenSparseSelfAttention)
     }
+    if scope == "all_non_moe":
+        offload_layers = set(range(len(layers)))
     if not any(index < len(layers) - 2 for index in offload_layers):
         raise ValueError("Activation offload requires a QSA layer before the two resident tail layers")
     for index, layer in enumerate(layers):
@@ -238,7 +268,7 @@ def install(chunks: list[torch.nn.Module]) -> None:
     checkpoint_layers = {
         index
         for index, layer in enumerate(layers)
-        if index not in offload_layers and getattr(layer, "per_layer_embedding", None) is None
+        if scope == "qsa" and index not in offload_layers and getattr(layer, "per_layer_embedding", None) is None
     }
     for index in checkpoint_layers:
         layers[index].self_attention.recompute_gdn = False
@@ -246,6 +276,13 @@ def install(chunks: list[torch.nn.Module]) -> None:
             if isinstance(module, MoELayer):
                 module.moe_layer_recompute = False
     stack._relax_activation_offload = _DecoderOffload(layers, offload_layers, checkpoint_layers)
+    if scope == "all_non_moe":
+        logger.info(
+            "Qwen3.8 all_non_moe offload: first %d decoder layers eligible; native MoE recomputation retained. "
+            "Last two layers, MTP and heads remain resident; small/noncontiguous saves may remain on GPU.",
+            len(layers) - 2,
+        )
+        return
     logger.info(
         "Qwen3.8 activation offload enabled for %d/%d QSA layers; %d GDN layers use whole-layer checkpoints. "
         "PLE layers retain selective checkpoints. Last two layers, MTP and heads have no transfers. "

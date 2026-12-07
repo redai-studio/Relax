@@ -48,7 +48,10 @@ class _Layer(torch.nn.Module):
 
 
 @pytest.mark.parametrize("offload_layers,checkpoint_layers", [(None, None), ({1, 3}, None), ({1, 3}, {0, 2})])
-def test_activation_offload_transfers_and_preserves_gradients_across_microbatches(offload_layers, checkpoint_layers):
+def test_activation_offload_transfers_and_preserves_gradients_across_microbatches(
+    monkeypatch, offload_layers, checkpoint_layers
+):
+    monkeypatch.setenv("RELAX_QWEN38_ACTIVATION_OFFLOAD_TRACE", "1")
     te = pytest.importorskip("transformer_engine.pytorch.cpu_offload")
     if version("transformer-engine").split(".")[:2] != ["2", "18"] or te.NVTE_CPU_OFFLOAD_V1:
         pytest.skip("Adapter requires the TE 2.18 v2 offload engine")
