@@ -607,7 +607,7 @@ def get_batch(
                 cu_seqlens_q_padded=cu_seqlens_padded,
                 cu_seqlens_kv_padded=cu_seqlens_padded,
             )
-            if getattr(args, "qwen38_sft_mok_packing", False):
+            if args.qwen38_sft_mok_packing:
                 vlm_packed_seq_params.qwen38_sft_document_alignment = align_size
             # Preserve producer-owned physical boundaries for QSA without device synchronization.
             select_offsets = [0]

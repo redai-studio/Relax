@@ -842,6 +842,7 @@ async def test_classification_eval_pads_without_dropping_real_samples(n_real, im
         eval_interval=1,
         global_batch_size=4,
         task_type="seq_cls",
+        sft_async_prepack=False,
         multimodal_keys={"image": "images"} if image_preprocess_on_rank else None,
         sft_image_preprocess_on_rank=image_preprocess_on_rank,
         sft_eval_chunk_drain_timeout_sec=1,
@@ -900,6 +901,7 @@ async def test_preference_eval_preserves_pairs_and_partial_batches(loss_type, n_
         eval_interval=1,
         global_batch_size=4,
         data_parallel_size=dp_size,
+        sft_async_prepack=False,
         multimodal_keys=None,
         eval_prompt_data=None,
         generation_task=None,
@@ -1067,6 +1069,8 @@ async def test_causal_eval_keeps_every_real_sample_and_zero_masks_padding(n_real
     sft = SFT.func_or_class.__new__(SFT.func_or_class)
     sft.config = SimpleNamespace(
         loss_type="sft",
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
         eval_size=n_real,
         eval_interval=1,
         global_batch_size=4,

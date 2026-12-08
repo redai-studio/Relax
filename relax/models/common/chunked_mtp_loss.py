@@ -318,7 +318,7 @@ def _resolve_chunk_size() -> int | None:
     args = _training_args()
     if args is not None and not getattr(args, "sft_chunked_logits", False):
         return None
-    size = int(getattr(args, "sft_logits_chunk_size", 1024) or 1024)
+    size = int(args.sft_logits_chunk_size or 1024) if args is not None else 1024
     return size if size > 0 else 1024
 
 

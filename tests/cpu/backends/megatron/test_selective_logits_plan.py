@@ -71,6 +71,10 @@ def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge,
     if bridge:
         batch.update(vlm_packed_seq_params=packed, padded_total_lengths=widths)
     args = Namespace(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         enable_mtp_training=True,
         mtp_num_layers=2,
         qkv_format="thd",
@@ -127,7 +131,12 @@ def test_zigzag_batch_with_multimodal_slots(monkeypatch, has_image):
     from relax.backends.megatron import data
 
     args = Namespace(
-        loss_type="sft", sft_chunked_logits=True, sft_selective_logits=True, enable_mtp_training=True, mtp_num_layers=1
+        loss_type="sft",
+        sft_chunked_logits=True,
+        sft_selective_logits=True,
+        enable_mtp_training=True,
+        mtp_num_layers=1,
+        qwen38_sft_mok_packing=False,
     )
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2)
@@ -174,6 +183,10 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
     from relax.utils.data import stream_dataloader
 
     args = Namespace(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         loss_type="sft",
         task_type="causal_lm",
         qkv_format="thd",

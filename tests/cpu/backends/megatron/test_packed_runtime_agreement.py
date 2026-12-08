@@ -23,7 +23,7 @@ def _check_rank_agreement(rank, rendezvous):
     )
     try:
         init_gloo_group()
-        args = Namespace()
+        args = Namespace(qwen38_sft_mok_packing=False)
         model = torch.nn.Module()
         if rank == 0:
             model.uses_unsplit_forward = True
