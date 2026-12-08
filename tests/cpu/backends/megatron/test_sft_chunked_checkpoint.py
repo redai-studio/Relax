@@ -278,7 +278,7 @@ def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enable
         actual = -result["log_probs"][0]
         torch.testing.assert_close(actual * mask, expected * mask)
         forward_rows = sum(calls)
-        wanted_rows = indices.numel() if enabled and indices.numel() else 23
+        wanted_rows = max(indices.numel(), 1) if enabled else 23
         assert forward_rows == wanted_rows
         (actual * mask).sum().backward()
         assert sum(calls) == 2 * wanted_rows  # checkpoint recomputes exactly the selected head rows
@@ -312,8 +312,8 @@ def test_sft_projection_metrics_include_dense_and_selective_microbatches(monkeyp
     )
     sparse_batch = dict(
         dense_batch,
-        loss_masks=[torch.tensor([1, 0, 1, 0]), torch.tensor([0, 1, 0])],
-        selective_logit_rows=[(4, torch.tensor([0, 2])), (3, torch.tensor([1]))],
+        loss_masks=[torch.tensor([1, 0, 1, 0]), torch.zeros(3)],
+        selective_logit_rows=[(4, torch.tensor([0, 2])), (3, torch.empty(0, dtype=torch.long))],
     )
     dense_logits = torch.zeros(1, 8, 5, requires_grad=True)  # Includes one projected padding row.
     sparse_hidden = torch.ones(1, 8, 3, requires_grad=True)
@@ -325,9 +325,59 @@ def test_sft_projection_metrics_include_dense_and_selective_microbatches(monkeyp
     metrics = PackingMetrics()
     with metrics.collect_head_rows():
         dense_loss, _, _ = loss_module.loss_function(args, dense_batch, 2, dense_logits)
-        sparse_loss, _, _ = loss_module.loss_function(args, sparse_batch, 2, sparse_hidden, lm_head_forward=head)
+        sparse_loss, sparse_count, _ = loss_module.loss_function(
+            args, sparse_batch, 2, sparse_hidden, lm_head_forward=head
+        )
         (dense_loss + sparse_loss).backward()
 
-    # The dense head projects eight physical rows and the selective head projects three.
+    # The dense head projects eight physical rows and the selective head projects
+    # two supervised rows plus one dummy, which must not count as a loss token.
+    assert sparse_count == 2
     # Neither the backward CE replay nor the recomputed sparse head contributes to the estimate.
     assert metrics.reduce(None, torch.device("cpu"))["lm_head_tokens"] == 11
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_selective_logits_empty_mask_fused_ce_runs_single_dummy_row_per_sample(monkeypatch, batched):
+    torch.manual_seed(73)
+    hidden = torch.randn(17, 9, requires_grad=True)
+    weight = torch.randn(31, 9, requires_grad=True)
+    lengths = [7, 10] if batched else [17]
+    labels = [torch.full((length,), -100, dtype=torch.long) for length in lengths]
+    args = _setup(monkeypatch, 7, 1.0)
+    args.sft_selective_logits = True
+    args.cross_entropy_backend = "fused_linear_ce"
+    args.batched_log_probs = batched
+    fused_calls = []
+
+    def head(values):
+        raise AssertionError("unfused lm_head_forward should not run when fused_ce is active")
+
+    def fused_ce(h, targets, temperature):
+        fused_calls.append((tuple(h.shape), targets.tolist(), temperature))
+        logits = F.linear(h[:, 0], weight)
+        return F.cross_entropy(logits, targets, reduction="none").unsqueeze(-1)
+
+    head._relax_fused_linear_ce = fused_ce
+    _, result = loss_module.get_log_probs_and_entropy(
+        hidden.unsqueeze(0),
+        args=args,
+        unconcat_tokens=labels,
+        pre_shifted_labels=labels,
+        total_lengths=lengths,
+        response_lengths=lengths,
+        with_entropy=False,
+        lm_head_forward=head,
+        selective_logit_rows=[(length, torch.empty(0, dtype=torch.long)) for length in lengths],
+    )
+    assert [values.numel() for values in result["log_probs"]] == lengths
+    log_probs = torch.cat(result["log_probs"])
+    assert torch.count_nonzero(log_probs).item() == 0
+    assert len(fused_calls) == 1
+    hidden_shape, dummy_targets, temperature = fused_calls[0]
+    assert hidden_shape == (len(lengths), 1, 9) and temperature == 1.0
+    assert len(dummy_targets) == len(lengths)
+    assert all(0 <= target < weight.shape[0] for target in dummy_targets)
+    grads = torch.autograd.grad(log_probs.sum(), (hidden, weight))
+    for g in grads:
+        assert torch.count_nonzero(g).item() == 0

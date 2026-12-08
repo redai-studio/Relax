@@ -425,6 +425,8 @@ def _chunked_sft_log_probs(
 def _prepare_response_rows(
     responses: Iterator[tuple[torch.Tensor, torch.Tensor]],
     plans: list[tuple[int, torch.Tensor]] | None,
+    *,
+    use_dummy_projection: bool,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor, int, torch.Tensor | None]]:
     """Select supervised rows before the LM head, retaining the inverse mapping
     for loss masks."""
@@ -435,8 +437,13 @@ def _prepare_response_rows(
             expected, indices = plans[i]
             if expected != full_length:
                 raise ValueError("Selective logits metadata does not match response length")
-            # Keep the head/weight-gradient path when the entire mask is zero.
-            if 0 < indices.numel() < full_length:
+            if use_dummy_projection and full_length > 0 and indices.numel() == 0:
+                # Project one row to keep head gradients and TP collectives active.
+                # The empty selection marks this score for zero-weighted restoration.
+                selected = indices
+                rows = rows[:1]
+                labels = labels.new_zeros(1)
+            elif 0 < indices.numel() < full_length:
                 selected = indices
                 rows = rows.index_select(0, indices)
                 labels = labels.index_select(0, indices)
@@ -670,7 +677,7 @@ def get_log_probs_and_entropy(
                 scores["topk_token_ids"] = features.topk(k, dim=-1).indices
             return scores
 
-        row_plans = _prepare_response_rows(responses, plans)
+        row_plans = _prepare_response_rows(responses, plans, use_dummy_projection=gather_topk_token_ids is None)
         if batched:
             _log_batched_scoring(getattr(args, "cross_entropy_backend", "native"), lm_head_forward is not None)
             rows, labels, full_lengths, selected_rows = zip(*row_plans, strict=True)
@@ -717,10 +724,14 @@ def get_log_probs_and_entropy(
                 for i, features in enumerate(response_features)
             ]
         if plans is not None:
-            res["log_probs"] = [
-                values if selected is None else values.new_zeros(length).index_copy(0, selected, values)
-                for values, length, selected in zip(res["log_probs"], full_lengths, selected_rows, strict=True)
-            ]
+            for i, (values, length, selected) in enumerate(
+                zip(res["log_probs"], full_lengths, selected_rows, strict=True)
+            ):
+                if selected is not None:
+                    full = values.new_zeros(length)
+                    res["log_probs"][i] = (
+                        full.index_copy(0, selected, values) if selected.numel() else full + values.sum() * 0
+                    )
 
     # we need to turn the all gather kv into zigzag ring attn kv. Guard on
     # cp_world_size > 1 (matching the loss_function guard below): at CP=1 each

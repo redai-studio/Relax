@@ -171,6 +171,8 @@ def _chunked_head_ce(
             output_layer.sequence_parallel = False
 
         seq_len = mtp_hidden.shape[0]
+        full_seq_len = seq_len
+        empty_selective = False
         per_chunk_losses = []
         correct = None
         total = None
@@ -187,15 +189,26 @@ def _chunked_head_ce(
             # CPU prepacking supplies identical ordered rows on all TP ranks.
             # Compact only after the existing full-sequence SP gather; its
             # backward must still scatter gradients over the original rows.
-            full_seq_len = seq_len
-            if selected_rows is not None and mtp_hidden.shape[1] == 1 and 0 < selected_rows.numel() < seq_len:
+            empty_selective = (
+                selected_rows is not None and mtp_hidden.shape[1] == 1 and selected_rows.numel() == 0 and seq_len > 0
+            )
+            if empty_selective:
+                # Run a 1-row zero-weighted dummy projection so TP collectives
+                # and FSDP/DDP weight-grad hooks still fire without scoring
+                # every masked-out token.
+                mtp_hidden = mtp_hidden[:1]
+                mtp_labels = mtp_labels[:, :1].new_zeros((1, 1))
+                if loss_mask is not None:
+                    loss_mask = loss_mask[:, :1].new_zeros((1, 1))
+                seq_len = 1
+                selected_rows = None
+            elif selected_rows is not None and mtp_hidden.shape[1] == 1 and 0 < selected_rows.numel() < seq_len:
                 mtp_hidden = mtp_hidden.index_select(0, selected_rows)
                 mtp_labels = mtp_labels.index_select(1, selected_rows)
                 if loss_mask is not None:
                     loss_mask = loss_mask.index_select(1, selected_rows)
                 seq_len = mtp_hidden.shape[0]
             else:
-                # Keep the original head/collective path for all-zero masks.
                 selected_rows = None
 
             record_head_rows("mtp", seq_len * mtp_hidden.shape[1])
@@ -251,7 +264,9 @@ def _chunked_head_ce(
             if sp_enabled:
                 output_layer.sequence_parallel = True
     losses = torch.cat(per_chunk_losses, dim=1)
-    if selected_rows is not None:
+    if empty_selective:
+        losses = losses.new_zeros((1, full_seq_len)) + losses.sum() * 0
+    elif selected_rows is not None:
         losses = losses.new_zeros((1, full_seq_len)).index_copy(1, selected_rows, losses)
     return losses, correct, total
 
