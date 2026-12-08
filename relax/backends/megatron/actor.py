@@ -604,7 +604,11 @@ class MegatronTrainRayActor(TrainRayActor):
         use_tensor_backuper = not skip_weight_management and (not self.args.fully_async or self.args.hybrid)
         if use_tensor_backuper:
             shared_cpu_buffers = ()
-            if is_lora_adapter_mode(args) and not (with_ref or with_opd_teacher or args.keep_old_actor):
+            if (
+                args.enable_weights_backuper
+                and is_lora_adapter_mode(args)
+                and not (with_ref or with_opd_teacher or args.keep_old_actor)
+            ):
                 from megatron.core.transformer.per_layer_embedding import PinnedVocabParallelEmbedding
 
                 # This frozen host table never changes in a single-actor LoRA run.
