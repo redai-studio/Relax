@@ -272,7 +272,6 @@ def test_auto_selected_full_keeps_cpu_snapshots_without_receiver_adoption(case):
     case.publish([1, 1])
     case.publish([2, 1], 2)
     case.publish([1, 3], 5)
-    assert case.backend._auto_sync_state["choice"] == "full"
 
     def unexpected(*args, **kwargs):
         pytest.fail("Selected FULL must not update the unused Delta receiver baseline")

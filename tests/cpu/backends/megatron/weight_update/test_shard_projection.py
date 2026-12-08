@@ -144,7 +144,7 @@ def test_native_gate_up_sparse_projection_matches_probe_with_ep_union_slots(monk
 
     monkeypatch.setattr("relax.backends.megatron.weight_update.projection._probe_outputs", no_dense_probe)
     actual = mcore_hf_delta_entry(rec, 0, indices, changed, {}, previous_shard=before)
-    assert actual[:2] == reference[:2]
+    assert actual[:2] == (rec.slots, "bfloat16")
     for result, expected in zip(actual[2:], reference[2:], strict=True):
         assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
     assert actual[2].tolist() == [0, 2, 2]
