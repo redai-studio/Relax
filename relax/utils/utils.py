@@ -591,14 +591,6 @@ def post_process_env(args, env):
     for name, value in propagated_env_vars().items():
         env["env_vars"].setdefault(name, value)
 
-    # Producer and consumer derive the same TransferQueue partition names from
-    # this value, so it must be identical in every Serve and Megatron actor.
-    if "RELAX_SFT_TQ_SHARDS" not in env["env_vars"]:
-        env["env_vars"]["RELAX_SFT_TQ_SHARDS"] = str(Envs.RELAX_SFT_TQ_SHARDS)
-
-    # Use the same file-scanning concurrency in the driver and SFT replicas.
-    env["env_vars"].setdefault("RELAX_JSONL_INDEX_WORKERS", str(Envs.RELAX_JSONL_INDEX_WORKERS))
-
     # Serve replicas are created before the engine/train worker envs. Carry
     # the replay mode and store identity across this first process boundary.
     from relax.distributed.replay_manager import reference_environment
