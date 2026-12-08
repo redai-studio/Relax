@@ -8,7 +8,6 @@ from megatron.core import parallel_state as mpu
 
 from relax.backends.sglang.shard_p2p_weight_loader import target_shapes
 from relax.distributed.checkpoint_service.backends.shard_p2p.common import snapshot_digests
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 from .tp_shard_source import OrdinaryTPSource
@@ -25,6 +24,7 @@ class CombinedShardSource:
         self.ordinary = OrdinaryTPSource(owner._hf_weight_iterator, process_group=self.group)
         self._tp_size = owner.args.rollout_num_gpus_per_engine
         self._num_layers = owner.args.num_layers
+        self.check_weight_consistency = getattr(owner.args, "check_shard_p2p_weight_consistency", False)
         self.has_experts = expert is not None
         self.has_ordinary = True
         self._plans = None
@@ -74,11 +74,9 @@ class CombinedShardSource:
         self.ordinary.native_specs.clear()
 
     def replica_record(self, weights) -> dict:
-        # DP/CP parameter synchronization is the training contract. Cold native
-        # parity still checks every actual receiver against its original source;
-        # hashing all source replicas is an additional content diagnostic.
+        # Ordinary DP/CP replica hashing is only needed for numerical diagnostics.
         hashes = {}
-        if Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK and len(self.ordinary.replica_ranks) > 1:
+        if self.check_weight_consistency and len(self.ordinary.replica_ranks) > 1:
             tensors, _, _ = self.ordinary._views(weights)
             hashes = snapshot_digests(tensors)
         return dict(

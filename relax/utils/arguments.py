@@ -1190,6 +1190,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "Unsupported weights and modes keep native synchronization.",
             )
             parser.add_argument(
+                "--check-shard-p2p-weight-consistency",
+                action="store_true",
+                help="Compare the first direct update in each Shard P2P session with native weight sync. "
+                "Use with --use-shard-p2p-weight-sync for numerical validation.",
+            )
+            parser.add_argument(
                 "--update-weight-buffer-size",
                 type=int,
                 default=512 * 1024**2,

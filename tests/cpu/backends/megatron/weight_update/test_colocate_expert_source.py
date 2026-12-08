@@ -25,10 +25,12 @@ def module(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("failure", "has_initial_specs"), [(None, False), (None, True), ("prepare", False), ("copy", True)]
+    ("failure", "has_initial_specs", "auditing"),
+    [(None, False, False), (None, True, False), ("prepare", False, False), ("copy", True, False), (None, True, True)],
 )
-def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, failure, has_initial_specs):
-    monkeypatch.delenv("RELAX_P2P_WEIGHT_CONSISTENCY_CHECK", raising=False)
+def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, failure, has_initial_specs, auditing):
+    from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
+
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater.shard_p2p_requested = True
     updater.actor_weight_retention_enabled = True
@@ -39,7 +41,11 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
     updater._route_experts, updater.quantization_config = False, None
     updater.lora_enabled = updater.lora_merge_mode = updater.lora_adapter_mode = updater.use_distribute = False
     updater.rollout_engines, updater.distributed_rollout_engines = [object()], []
-    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, pipeline_model_parallel_size=1)
+    updater.args = SimpleNamespace(
+        rollout_num_gpus_per_engine=1,
+        pipeline_model_parallel_size=1,
+        check_shard_p2p_weight_consistency=auditing,
+    )
     updater.weight_version = 0
     weights = {"expert": torch.ones(1)}
     backup_done = object()
@@ -48,9 +54,12 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
     updater._call_engines_and_wait = lambda engines, method, **kwargs: events.append(method)
     updater._send_hf_params = lambda chunk, **kwargs: (["nonexpert"], chunk)
     updater._wait_for_ipc = lambda refs, **kwargs: events.append("ack") if refs else None
+    native_chunks = Mock(return_value=iter([[("dense", torch.ones(1))]]))
+    unexpected_export = Mock(side_effect=AssertionError("Wrong native export for this audit mode"))
     updater._hf_weight_iterator = SimpleNamespace(
-        get_non_expert_hf_weight_chunks=Mock(return_value=iter([[("dense", torch.ones(1))]])),
-        get_hf_weight_chunks=Mock(side_effect=AssertionError("No full native expert update when audit is off")),
+        param_filter=WeightSyncFilter(updater.args, []),
+        get_non_expert_hf_weight_chunks=unexpected_export if auditing else native_chunks,
+        get_hf_weight_chunks=native_chunks if auditing else unexpected_export,
     )
     from relax.distributed.checkpoint_service.backends.shard_p2p.synchronizer import ShardP2PSynchronizer
 
@@ -61,6 +70,7 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
         has_experts=True,
         has_ordinary=has_initial_specs,
         begin_native_seed=lambda: None,
+        observe_native=Mock(),
         ordinary=SimpleNamespace(),
         native_skip_names=frozenset({"weight"}),
     )
@@ -71,15 +81,15 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
         assert events.count("begin_weight_update") == 1
         assert "end_weight_update" not in events
         if phase == "prepare":
-            assert ("ack" in events) != has_initial_specs
-            if has_initial_specs:
+            assert ("ack" in events) == (auditing or not has_initial_specs)
+            if has_initial_specs and not auditing:
                 assert helper.source.ordinary.native_specs == specs
             helper.needs_seed = False
         events.append(phase)
         if failure == phase:
             raise RuntimeError("expert " + phase + " failed")
 
-    helper.prepare = lambda current, **kwargs: transfer(current, "prepare")
+    helper.prepare = Mock(side_effect=lambda current, **kwargs: transfer(current, "prepare"))
     helper.update = lambda current, **kwargs: transfer(current, "copy")
     helper.start = helper.update
     helper.wait_for_apply = Mock()
@@ -95,13 +105,12 @@ def test_first_direct_update_uses_one_native_transaction(module, monkeypatch, fa
         assert "update_weight_version" not in events
     else:
         updater.update_weights(live_weights=weights, backup_done=backup_done)
-        assert (
-            updater._hf_weight_iterator.get_non_expert_hf_weight_chunks.call_args.kwargs["backup_done"] is backup_done
-        )
+        assert native_chunks.call_args.kwargs["backup_done"] is backup_done
+        helper.prepare.assert_called_once_with(weights, version=1, audit_native=auditing)
         assert events.index("prepare") < events.index("copy") < events.index("end_weight_update")
         assert events.index("end_weight_update") < events.index("update_weight_version")
         assert events.count("update_weights_from_tensor") == 1
-        if has_initial_specs:
+        if has_initial_specs and not auditing:
             assert events.index("copy") < events.index("ack")
             helper.wait_for_apply.assert_called_once_with(version=1)
             helper.finish.assert_called_once_with(version=1)

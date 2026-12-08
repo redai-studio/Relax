@@ -3148,7 +3148,9 @@ class MegatronTrainRayActor(TrainRayActor):
             self.weight_updater.collect_initial_tp_specs(weights)
 
     def _restore_initial_shard_source(self) -> tuple[dict[str, torch.Tensor], torch.cuda.Event] | None:
-        if not self.weight_updater.can_sync_initial_shards or Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK:
+        if not self.weight_updater.can_sync_initial_shards or getattr(
+            self.args, "check_shard_p2p_weight_consistency", False
+        ):
             return None
         from .weight_update.utils import run_with_distributed_error_check
 

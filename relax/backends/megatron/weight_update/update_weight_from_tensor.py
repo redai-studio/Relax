@@ -24,7 +24,6 @@ from relax.utils import device as device_utils
 from relax.utils import megatron_bridge_utils
 from relax.utils.device import make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     LORA_ADAPTER_NAME,
@@ -647,7 +646,7 @@ class UpdateWeightFromTensor:
             helper is not None,
             helper is None or helper.needs_seed,
             self._initial_native_tp_specs is not None,
-            Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK,
+            getattr(self.args, "check_shard_p2p_weight_consistency", False),
             helper is not None and helper.failed,
         )
         group = get_gloo_group()
@@ -723,16 +722,17 @@ class UpdateWeightFromTensor:
         dist.barrier(group=get_gloo_group())
 
         megatron_local_weights = live_weights if retained else self.weights_getter()
+        check_consistency = getattr(self.args, "check_shard_p2p_weight_consistency", False)
         cold_direct = expert_ipc is not None and expert_ipc.needs_seed
         ordinary = expert_ipc is not None and expert_ipc.source.has_ordinary
         if cold_direct and ordinary:
             expert_ipc._phase(expert_ipc.source.begin_native_seed)
             specs, self._initial_native_tp_specs = self._initial_native_tp_specs, None
-            if specs and self.weight_version <= 2 and not Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK:
+            if specs and self.weight_version <= 2 and not check_consistency:
                 expert_ipc.source.ordinary.native_specs = specs
                 expert_ipc.prepare(megatron_local_weights, version=self.weight_version, audit_native=False)
                 cold_direct = False
-        native_seed = cold_direct and (ordinary or Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK)
+        native_seed = cold_direct and (ordinary or check_consistency)
         overlap_direct = (
             expert_ipc is not None
             and not cold_direct
