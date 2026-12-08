@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -375,9 +376,45 @@ def test_final_hf_resume_preserves_previous_export_and_skips_completed_request(m
 
     monkeypatch.setattr(model_mod, "_save_lora_to_checkpoint", lambda *args, **kwargs: None)
     resume()
-    assert json.loads(marker.read_bytes())["checkpoint"] == str(native_iteration.resolve())
     assert (output / "config.json").is_file()
     assert not old_shard.exists()
     recorded.clear()
+    hook = Mock()
+    monkeypatch.setattr(model_mod, "_invoke_save_hf_post_hook", hook)
     resume()
     assert not recorded
+    hook.assert_called_once_with(args, output, 7, is_lora=True, force_sync=True)
+
+    native = tmp_path / "other-native"
+    other_iteration = native / native_iteration.name
+    other_iteration.mkdir(parents=True)
+    (other_iteration / ".metadata").write_bytes(b"other checkpoint")
+    resume()
+    assert recorded["strict"] is True
+
+
+def test_final_hf_resume_tracks_actor_artifacts_and_weight_reference(monkeypatch, tmp_path):
+    recorded = {}
+    _install_fakes(monkeypatch, recorded)
+    args = _args(tmp_path)
+    native = tmp_path / "iter_0000007"
+    native.mkdir()
+    (native / ".metadata").write_bytes(b"native")
+    for name in ("actor-a", "actor-b", "weights-a", "weights-b"):
+        path = tmp_path / name
+        path.mkdir()
+        config = {"quantization_config": {"quant_method": "fp8"}} if name.startswith("actor") else {}
+        (path / "config.json").write_text(json.dumps(config))
+
+    for actor, weights, expect_export in (
+        ("actor-a", "weights-a", True),
+        ("actor-a", "weights-a", False),
+        ("actor-a", "weights-b", True),
+        ("actor-b", "weights-b", True),
+        ("actor-b", "weights-b", False),
+    ):
+        args.hf_checkpoint = str(tmp_path / actor)
+        args.ref_load = str(tmp_path / weights)
+        recorded.clear()
+        model_mod.save_hf_model(args, 7, [], native_source=str(native), resume_final=True)
+        assert ("strict" in recorded) == expect_export

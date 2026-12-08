@@ -10,7 +10,7 @@ import ast
 import json
 import string
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -148,8 +148,9 @@ def test_bf16_export_keeps_actor_artifacts_with_weights_only_reference(monkeypat
     )
     module = _load(
         "relax/backends/megatron/model.py",
-        {"_hf_export_reference", "_resolve_save_hf_path", "save_hf_model"},
+        {"_hf_export_reference", "_resolve_save_hf_path", "_run_hf_writer_io", "save_hf_model"},
         {
+            "ExitStack": ExitStack,
             "Path": Path,
             "json": json,
             "string": string,

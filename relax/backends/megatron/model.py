@@ -2522,7 +2522,13 @@ def _prepare_final_hf_export(
     except FileNotFoundError:
         signature = None
     else:
-        fields = {"checkpoint": str(native_dir.resolve()), "mtime_ns": mtime, "dtype": args.save_hf_dtype}
+        fields = {
+            "checkpoint": str(native_dir.resolve()),
+            "mtime_ns": mtime,
+            "dtype": args.save_hf_dtype,
+            "artifact_source": str(Path(args.hf_checkpoint).resolve()),
+            "weight_reference": str(Path(_hf_export_reference(args)).resolve()),
+        }
         if args.save_hf_dtype == "fp8":
             fields.update(quant_mode=args.save_hf_fp8_quant_mode, block_size=args.save_hf_fp8_block_size)
         signature = json.dumps(fields, sort_keys=True).encode()
@@ -2569,7 +2575,10 @@ def save_hf_model(
         destination = _resolve_save_hf_path(args.save_hf, rollout_id)
         path = destination
 
-        is_export_writer = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+        is_export_writer = (
+            not torch.distributed.is_initialized()
+            or torch.distributed.get_rank(group=torch.distributed.group.WORLD) == 0
+        )
         source = None
         if native_source:
             path, source, complete = _run_hf_writer_io(
@@ -2579,6 +2588,10 @@ def save_hf_model(
                 "HF export preparation",
             )
             if complete:
+                if is_export_writer:
+                    _invoke_save_hf_post_hook(
+                        args, destination, rollout_id, is_lora=is_lora_enabled(args), force_sync=True
+                    )
                 return
         if should_log:
             logger.info(f"Saving model in HuggingFace format to {path}")
