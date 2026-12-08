@@ -58,6 +58,33 @@ def test_post_process_env_propagates_sft_tq_shards(monkeypatch):
     assert runtime_env["env_vars"]["RELAX_SFT_TQ_SHARDS"] == "4"
 
 
+@pytest.mark.parametrize(
+    "configured",
+    [
+        {},
+        {
+            "WDM_MEDIA_BUNDLE_ROOTS": "/worker/bundles",
+            "WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE": "256",
+        },
+    ],
+)
+def test_post_process_env_forwards_wdm_settings(monkeypatch, configured):
+    driver_wdm = {
+        "WDM_MEDIA_BUNDLE_ROOTS": "/driver/bundles",
+        "WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE": "64",
+    }
+    monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "OMP_NUM_THREADS")
+    monkeypatch.setenv("OMP_NUM_THREADS", "2")
+    for name, value in driver_wdm.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+
+    worker_env = post_process_env(_make_args(), {"env_vars": configured.copy()})["env_vars"]
+
+    assert {name: worker_env[name] for name in driver_wdm} == driver_wdm | configured
+    assert worker_env["OMP_NUM_THREADS"] == "2"
+
+
 @pytest.mark.parametrize(("configured_shards", "expected_capacity"), [("2", "4"), ("", "1"), (None, "2")])
 def test_post_process_env_preserves_configured_sft_tq_shards(monkeypatch, configured_shards, expected_capacity):
     monkeypatch.setenv("RELAX_SFT_TQ_SHARDS", "4")
