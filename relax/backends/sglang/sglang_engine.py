@@ -396,11 +396,10 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     launch_server(server_args, **launch_kwargs)
 
 
-def _resolve_external_model_arch(package_name: str, *, policy_server_args: dict | None = None) -> str | None:
+def _resolve_external_model_arch(package_name):
     """Scan an external model package for EntryClass and return architecture
     name.
 
-    Give the package its policy settings before importing its model modules.
     Mirrors SGLang's own import_model_classes() discovery logic: iterates over
     all non-package modules in the given package and looks for an
     ``EntryClass`` attribute.  Returns the ``__name__`` of the first discovered
@@ -410,9 +409,6 @@ def _resolve_external_model_arch(package_name: str, *, policy_server_args: dict 
     import pkgutil
 
     package = importlib.import_module(package_name)
-    configure_policy_environment = getattr(package, "configure_policy_environment", None)
-    if policy_server_args is not None and configure_policy_environment is not None:
-        configure_policy_environment(policy_server_args)
     for _, name, ispkg in pkgutil.iter_modules(package.__path__, package_name + "."):
         if not ispkg:
             try:
@@ -607,7 +603,6 @@ class SGLangEngine(RayActor):
         ip_part, port_part = dist_init_addr.rsplit(":", 1)
         dist_init_addr = f"{_format_v6_uri(ip_part)}:{port_part}"
 
-        engine_env: dict[str, str] = {}
         if not self.is_policy_engine:
             # Extra models in --sglang-config have their own checkpoint and never receive policy weights.
             model_path = self.sglang_overrides.get("model_path", self.args.hf_checkpoint)
@@ -627,7 +622,6 @@ class SGLangEngine(RayActor):
             base_gpu_id=self.base_gpu_id,
             sglang_overrides=self.sglang_overrides,
             num_gpus_per_engine=self.num_gpus_per_engine,
-            engine_env=engine_env,
             is_policy_engine=self.is_policy_engine,
         )
         extra_cache_config = server_args_dict.get("hicache_storage_backend_extra_config")
@@ -699,18 +693,10 @@ class SGLangEngine(RayActor):
         # with the training loop.
         self.checkpoint_engine_client = None
         if self.args.rollout_external or init_external_kwargs:
-            if engine_env:
-                raise ValueError(
-                    f"Set {', '.join(engine_env)} on the external SGLang server "
-                    "and omit the corresponding launch options from the client."
-                )
             if not init_external_kwargs:
                 init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
             self._init_external(server_args_dict, **init_external_kwargs)
         else:
-            # Each Ray actor owns one engine. Its spawned scheduler processes
-            # inherit the settings for this engine's actual topology.
-            os.environ.update(engine_env)
             self._sync_nextn_draft = server_args_dict.get(
                 "speculative_algorithm"
             ) == "NEXTN" and _uses_target_checkpoint_for_draft(server_args_dict)
@@ -758,6 +744,16 @@ class SGLangEngine(RayActor):
             return response.json()
 
         def _sanity_check_server_args(actual_server_args, expect_server_args):
+            for adapter in model_launch_adapters():
+                for name in adapter.MODEL_CONFIG_FIELDS:
+                    expected = expect_server_args.get(name)
+                    if expected is not None:
+                        actual = actual_server_args.get(name)
+                        if isinstance(expected, str):
+                            expected = json.loads(expected)
+                        assert isinstance(actual, dict) and expected.items() <= actual.items(), (
+                            f"External SGLang engine argument differs: {name}"
+                        )
             for name in external_engine_need_check_fields:
                 expect_value = expect_server_args.get(name)
                 actual_value = actual_server_args.get(name)
@@ -820,10 +816,7 @@ class SGLangEngine(RayActor):
         if external_pkg:
             os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = external_pkg
             os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = external_pkg
-            arch = _resolve_external_model_arch(
-                external_pkg,
-                policy_server_args=server_args_dict if apply_policy_load_plan and self.is_policy_engine else None,
-            )
+            arch = _resolve_external_model_arch(external_pkg)
             if arch:
                 os.environ["SGLANG_EXTERNAL_MM_MODEL_ARCH"] = arch
             logger.info(f"Set SGLANG_EXTERNAL_MODEL_PACKAGE={external_pkg}, SGLANG_EXTERNAL_MM_MODEL_ARCH={arch}")
@@ -1991,7 +1984,6 @@ class GenRMEngine(SGLangEngine):
         ip_part, port_part = dist_init_addr.rsplit(":", 1)
         dist_init_addr = f"{_format_v6_uri(ip_part)}:{port_part}"
 
-        engine_env: dict[str, str] = {}
         server_args_dict, external_engine_need_check_fields = _compute_genrm_server_args(
             self.args,
             self.rank,
@@ -2002,7 +1994,6 @@ class GenRMEngine(SGLangEngine):
             self.worker_type,
             disaggregation_bootstrap_port,
             base_gpu_id=self.base_gpu_id,
-            engine_env=engine_env,
         )
 
         self.node_rank = server_args_dict["node_rank"]
@@ -2010,14 +2001,8 @@ class GenRMEngine(SGLangEngine):
         self.server_port = server_args_dict["port"]
 
         if self.args.rollout_external:
-            if engine_env:
-                raise ValueError(
-                    f"Set {', '.join(engine_env)} on the external GenRM server "
-                    "and omit the corresponding options from the judge configuration."
-                )
             self._init_external(server_args_dict, external_engine_need_check_fields=external_engine_need_check_fields)
         else:
-            os.environ.update(engine_env)
             self._init_normal(server_args_dict, apply_policy_load_plan=False)
 
     def _isolate_policy_config(self) -> None:
@@ -2184,7 +2169,6 @@ def _compute_genrm_server_args(
     worker_type: str = "regular",
     disaggregation_bootstrap_port: int | None = None,
     base_gpu_id: int | None = None,
-    engine_env: dict[str, str] | None = None,
 ):
     """Compute server arguments for genRM engine.
 
@@ -2274,18 +2258,23 @@ def _compute_genrm_server_args(
             kwargs[name] = getattr(args, f"sglang_{name}")
         unused_keys.discard(name)
 
+    # A judge with a different architecture cannot consume the policy's model-specific options.
+    if inherit_rollout_config:
+        policy_adapters = model_launch_adapters(getattr(args, "hf_checkpoint", None))
+        judge_adapters = model_launch_adapters(hf_model_path)
+        for adapter in set(policy_adapters).difference(judge_adapters):
+            for name in adapter.MODEL_CONFIG_FIELDS:
+                kwargs.pop(name, None)
+
     # Per-genrm overrides from --genrm-engine-config. Applied after base args
     # and sglang_* defaults so user-supplied keys take highest priority. Keys
     # not recognized by the installed SGLang ServerArgs are dropped with a
     # warning rather than causing a TypeError at ServerArgs(**kwargs).
     server_arg_fields = set(_server_arg_field_names())
-    adapters = [adapter for adapter in model_launch_adapters() if adapter.GENRM_OPTIONS & engine_config.keys()]
     for key, value in engine_config.items():
         if key in ("env_vars", "inherit_rollout_config"):
             continue
         if key not in server_arg_fields:
-            if any(key in adapter.GENRM_OPTIONS for adapter in adapters):
-                continue
             logger.info(
                 f"Warning: --genrm-engine-config key {key!r} is not a ServerArgs field in the "
                 f"installed SGLang; dropping."
@@ -2295,11 +2284,6 @@ def _compute_genrm_server_args(
             logger.info(f"genrm_engine_config: overriding {key}={kwargs[key]} -> {value} (rank={rank})")
         kwargs[key] = value
         unused_keys.discard(key)
-
-    for adapter in adapters:
-        adapter.configure_inference(
-            engine_config, kwargs, server_arg_fields, external_engine_need_check_fields, engine_env
-        )
 
     # CUDA IPC cannot cross nodes, and SGLang rejects it on ROCm. Resolve the default
     # after GenRM's own topology and overrides; an explicit None retains SGLang's
@@ -2343,11 +2327,8 @@ def _compute_server_args(
     base_gpu_id: int | None = None,
     sglang_overrides: dict | None = None,
     num_gpus_per_engine: int | None = None,
-    engine_env: dict[str, str] | None = None,
     is_policy_engine: bool = True,
 ):
-    """Build ServerArgs and collect any legacy settings for this engine's
-    worker environment."""
     _gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
     nnodes = max(1, _gpus_per_engine // args.num_gpus_per_node)
     node_rank = rank % nnodes
@@ -2488,14 +2469,7 @@ def _compute_server_args(
 
     if is_policy_engine:
         for adapter in model_launch_adapters(args.hf_checkpoint, kwargs["model_path"]):
-            adapter.configure_policy(
-                args, kwargs, server_arg_field_names, external_engine_need_check_fields, engine_env
-            )
-    elif sglang_overrides:
-        for adapter in model_launch_adapters(kwargs["model_path"]):
-            adapter.configure_inference(
-                sglang_overrides, kwargs, server_arg_field_names, external_engine_need_check_fields, engine_env
-            )
+            adapter.configure_policy(args, kwargs)
 
     return kwargs, external_engine_need_check_fields
 

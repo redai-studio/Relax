@@ -120,7 +120,6 @@ SGL_ARGS=(
     --sglang-enable-dp-attention
     --sglang-server-concurrency 64
     --sglang-chunked-prefill-size 16384
-    --sglang-external-model-package relax.backends.sglang.deepseekv41
     --sglang-engram-config '{"placement":"cpu"}'
     --sglang-context-length 4096
     --sglang-attention-backend dsv4
@@ -180,9 +179,7 @@ env = runtime.setdefault("env_vars", {})
 env.update({
     "TENSORBOARD_DIR": sys.argv[1],
     "CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_CUMEM_ENABLE": "1", "NCCL_NVLS_ENABLE": "0",
-    "SGLANG_DSV4_FP4_EXPERTS": "0", "SGLANG_OPT_FP8_WO_A_GEMM": "0",
     "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "0", "SGLANG_OPT_FUSE_WQA_WKV": "0",
-    "SGLANG_DISABLE_MULTIMEM_AG": "1", "SGLANG_DG_CACHE_DIR_PER_PROCESS": "1",
     "SGLANG_HEALTH_CHECK_TIMEOUT": "900", "TORCHINDUCTOR_COMPILE_THREADS": "1",
     "MEGATRON_SYNC_SAVE_BOUNDED_STAGING": "1",
 })

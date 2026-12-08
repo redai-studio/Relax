@@ -111,15 +111,22 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
 
 
 @pytest.mark.parametrize(
-    ("isolated", "offload", "expect_backup"),
-    [(False, False, True), (True, False, False), (True, True, True)],
-    ids=["legacy", "isolated", "isolated-offload"],
+    ("isolated", "offload", "expect_backup", "judge_type"),
+    [
+        (False, False, True, "deepseek_v41"),
+        (True, False, False, "deepseek_v41"),
+        (True, True, True, "deepseek_v41"),
+        (False, False, True, "qwen3"),
+    ],
+    ids=["legacy", "isolated", "isolated-offload", "different-architecture"],
 )
 def test_genrm_launch_respects_instance_config(
-    monkeypatch, sglang_engine_module, isolated, offload, expect_backup, tmp_path
+    monkeypatch, sglang_engine_module, isolated, offload, expect_backup, judge_type, tmp_path
 ):
     module = sglang_engine_module
-    (tmp_path / "config.json").write_text(
+    policy = tmp_path / "policy"
+    policy.mkdir()
+    (policy / "config.json").write_text(
         json.dumps(
             {
                 "model_type": "deepseek_v41",
@@ -129,10 +136,15 @@ def test_genrm_launch_respects_instance_config(
             }
         )
     )
+    judge = policy
+    if judge_type != "deepseek_v41":
+        judge = tmp_path / "judge"
+        judge.mkdir()
+        (judge / "config.json").write_text(json.dumps({"model_type": judge_type}))
     monkeypatch.setattr(os, "environ", os.environ.copy())
     fields = (
         "model_path node_rank host port dp_size load_format tokenizer_path enable_return_routed_experts "
-        "enable_memory_saver enable_weights_cpu_backup"
+        "enable_memory_saver enable_weights_cpu_backup engram_config"
     )
     server_args_type = make_dataclass("ServerArgs", [(name, object, None) for name in fields.split()])
     monkeypatch.setattr(module, "ServerArgs", server_args_type)
@@ -142,13 +154,14 @@ def test_genrm_launch_respects_instance_config(
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     monkeypatch.setenv("SGLANG_EXTERNAL_MODEL_PACKAGE", "judge.package")
     monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", "policy.package")
-    monkeypatch.setenv("RELAX_DSV41_CAPTURE_VISION_ROUTES", "1")
+    monkeypatch.setenv("SGLANG_DSV4_FP4_DEQUANT", "1")
     monkeypatch.setenv("SGLANG_DSV4_FP4_EXPERTS", "1")
     launch = Mock()
     monkeypatch.setattr(module, "launch_server_process", launch)
 
     config = {
         "inherit_rollout_config": False,
+        "engram_config": {"placement": "gpu"},
         "env_vars": {"SGLANG_EXTERNAL_MODEL_PACKAGE": "judge.package", "SGLANG_DSV4_FP4_EXPERTS": "1"},
     }
     engine = object.__new__(module.GenRMEngine)
@@ -158,7 +171,8 @@ def test_genrm_launch_respects_instance_config(
         warm_hf_checkpoint_page_cache=False,
         optimize_routing_replay=False,
         num_gpus_per_node=8,
-        genrm_model_path=str(tmp_path),
+        hf_checkpoint=str(policy),
+        genrm_model_path=str(judge),
         genrm_engine_config=config if isolated else {},
         seed=1,
         offload_rollout=offload,
@@ -166,6 +180,7 @@ def test_genrm_launch_respects_instance_config(
         fp16=False,
         rollout_external=False,
         sglang_tokenizer_path="/models/policy",
+        sglang_engram_config={"placement": "cpu"},
         sglang_external_model_package="policy.package",
         sglang_load_format="dummy",
     )
@@ -174,15 +189,17 @@ def test_genrm_launch_respects_instance_config(
     engine.init("127.0.0.1:1234", 1235, 1236, host="127.0.0.1")
 
     (server_args,) = launch.call_args.args
-    assert server_args.model_path == str(tmp_path)
+    assert server_args.model_path == str(judge)
     assert server_args.load_format == "auto"
     assert server_args.enable_memory_saver is offload
     assert server_args.enable_weights_cpu_backup is expect_backup
     assert server_args.tokenizer_path == (None if isolated else "/models/policy")
+    expected_engram = {"placement": "gpu" if isolated else "cpu"} if judge_type == "deepseek_v41" else None
+    assert server_args.engram_config == expected_engram
     assert bool(server_args.enable_return_routed_experts) == (not isolated)
     assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == ("judge.package" if isolated else "policy.package")
     assert os.environ.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE") == (None if isolated else "policy.package")
-    assert (os.environ.get("RELAX_DSV41_CAPTURE_VISION_ROUTES") == "1") == (not isolated)
+    assert (os.environ.get("SGLANG_DSV4_FP4_DEQUANT") == "1") == (not isolated)
     assert os.environ["SGLANG_DSV4_FP4_EXPERTS"] == "1"
 
 
@@ -209,7 +226,6 @@ def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_mod
     monkeypatch.setattr(os, "environ", os.environ.copy())
     monkeypatch.setenv("SGLANG_EXTERNAL_MODEL_PACKAGE", package)
     monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", package)
-    monkeypatch.setenv("RELAX_DSV41_CAPTURE_VISION_ROUTES", "1")
     monkeypatch.setenv("SGLANG_DSV4_FP4_EXPERTS", "0")
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     fields = "model_path node_rank host port dp_size load_format engram_config"
@@ -259,7 +275,6 @@ def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_mod
     expected_package = package if reward_type == "deepseek_v41" else None
     assert os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE") == expected_package
     assert os.environ.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE") == expected_package
-    assert "RELAX_DSV41_CAPTURE_VISION_ROUTES" not in os.environ
     assert "SGLANG_DSV4_FP4_EXPERTS" not in os.environ
 
 

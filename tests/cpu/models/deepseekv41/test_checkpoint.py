@@ -5,6 +5,8 @@ dependencies."""
 
 import json
 import struct
+import subprocess
+import sys
 from math import prod
 from pathlib import Path
 from types import SimpleNamespace
@@ -90,6 +92,22 @@ def test_bf16_checkpoint_requires_indexed_tensor_to_exist_in_shard(tmp_path: Pat
         validate_bf16_checkpoint(str(path))
 
 
+def test_sglang_launch_adapter_does_not_import_training_extensions() -> None:
+    # The training and inference FlashMLA extensions export conflicting native symbols.
+    source = """
+import sys
+from argparse import Namespace
+from relax.backends.sglang import model_launch_adapters
+
+for adapter in model_launch_adapters():
+    adapter.configure_policy(Namespace(hf_checkpoint=None), {"model_path": None})
+
+assert not {"sglang.srt.models.deepseek_v4", "relax.models", "megatron.core", "flash_mla"} & sys.modules.keys()
+"""
+    result = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_rollout_offload_preserves_frozen_engram(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from relax.backends.sglang.deepseekv41.launch import configure_policy
 
@@ -98,21 +116,21 @@ def test_rollout_offload_preserves_frozen_engram(tmp_path: Path, monkeypatch: py
     kwargs = {"model_path": model, "enable_memory_saver": True, "enable_weights_cpu_backup": False}
     monkeypatch.setenv("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", "0")
     with pytest.raises(ValueError, match="preserve frozen Engram"):
-        configure_policy(args, kwargs, (), [], None)
+        configure_policy(args, kwargs)
     kwargs["enable_weights_cpu_backup"] = True
-    configure_policy(args, kwargs, (), [], None)
+    configure_policy(args, kwargs)
 
 
 def test_cpu_engram_alone_cannot_preserve_offloaded_vision_policy(tmp_path: Path) -> None:
     from relax.backends.sglang.deepseekv41.launch import configure_policy
 
     model = str(_checkpoint(tmp_path / "text"))
-    args = SimpleNamespace(hf_checkpoint=model, sglang_engram_config={"placement": "cpu"})
-    kwargs = {"model_path": model, "enable_memory_saver": True}
-    configure_policy(args, kwargs, {"engram_config"}, [], None)
+    args = SimpleNamespace(hf_checkpoint=model)
+    kwargs = {"model_path": model, "enable_memory_saver": True, "engram_config": {"placement": "cpu"}}
+    configure_policy(args, kwargs)
 
     kwargs["model_path"] = str(_checkpoint(tmp_path / "multimodal", vision=True))
     with pytest.raises(ValueError, match="--sglang-enable-weights-cpu-backup"):
-        configure_policy(args, kwargs, {"engram_config"}, [], None)
+        configure_policy(args, kwargs)
     kwargs["enable_weights_cpu_backup"] = True
-    configure_policy(args, kwargs, {"engram_config"}, [], None)
+    configure_policy(args, kwargs)

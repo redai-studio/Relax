@@ -3,39 +3,10 @@
 """Exercise the real SGLang V4.1 source entry without allocating model
 weights."""
 
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
-
-from relax.backends.sglang.deepseekv41.patch import apply_dp_prefill_padding_patch, apply_engram_idle_patch
-
-
-def test_sglang_v41_hook_does_not_import_training_extensions():
-    # Import order matters: the training and bundled inference FlashMLA
-    # extensions export conflicting native symbols in the current image.
-    source = """
-import sys
-from argparse import Namespace
-from relax.backends.sglang import model_launch_adapters
-
-for adapter in model_launch_adapters():
-    adapter.configure_policy(Namespace(hf_checkpoint=None), {"model_path": None}, (), [], {})
-
-assert "sglang.srt.models.deepseek_v4" not in sys.modules
-from relax.backends.sglang.deepseekv41 import model
-assert model.EntryClass[0].__name__ == "DeepseekV4ForCausalLM"
-assert not {"relax.models", "megatron.core", "flash_mla"} & sys.modules.keys()
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", source],
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
@@ -45,7 +16,6 @@ def test_sglang_v41_idle_engram_preserves_padding_and_history(num_tokens):
     from sglang.srt.layers.engram import EngramHasher
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    apply_engram_idle_patch()
     history = torch.arange(20, dtype=torch.int32, device=device).reshape(5, 4)
     hasher = SimpleNamespace(
         primes=torch.empty(2, 4, 8, device=device),
@@ -68,7 +38,6 @@ def test_sglang_v41_dp_prefill_sources_ignore_padding(monkeypatch, lengths, padd
     from sglang.srt.layers.attention import deepseek_v4_backend as backend
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    apply_dp_prefill_padding_patch()
     monkeypatch.setattr(backend, "get_parallel", lambda: SimpleNamespace(attn_dp_size=4))
     monkeypatch.setattr(backend, "dsa_use_prefill_cp", lambda batch: False)
     req = torch.tensor([11, 17][: len(lengths)], device=device)
