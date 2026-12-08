@@ -2,6 +2,7 @@
 
 import os
 import re
+from hashlib import sha256
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -69,4 +70,6 @@ def read_bundle_image_bytes(uri: str) -> bytes:
         raw = os.pread(fd, length, offset)
     if len(raw) != length:
         raise OSError(f"{label}: short read at offset {offset}: expected {length} bytes, got {len(raw)}")
+    if sha256(raw).hexdigest() != query["sha256"]:
+        raise ValueError(f"{label}: SHA-256 mismatch at offset {offset}, length={length}")
     return raw

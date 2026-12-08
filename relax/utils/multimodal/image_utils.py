@@ -175,9 +175,6 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
     Returns
     - A `PIL.Image` instance opened from the provided path/URL.
     """
-    if image.startswith("wdm-bundle://"):
-        return load_image_from_bytes(read_bundle_image_bytes(image), **kwargs)
-
     if image.startswith("data:image/"):
         header, _, encoded = image.partition(",")
         if ";base64" not in header or not encoded:
@@ -209,12 +206,15 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
         else:
             raise last_exc
     else:
+        is_bundle = image.startswith("wdm-bundle://")
         if image.startswith("file://"):
             image = image[7:]
         # Open directly so a failing filesystem stat cannot hide its errno.
         for attempt in range(_LOCAL_IMAGE_READ_ATTEMPTS):
             image_obj = None
             try:
+                if is_bundle:
+                    return load_image_from_bytes(read_bundle_image_bytes(image), **kwargs)
                 try:
                     f = open(image, "rb")
                 except (FileNotFoundError, NotADirectoryError) as exc:

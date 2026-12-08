@@ -90,6 +90,34 @@ def test_load_image_rejects_invalid_wdm_bundle_references(
         load_image(uri.replace(old, new, 1))
 
 
+def test_load_image_rejects_wdm_bundle_checksum_mismatch(bundle_images: list[tuple[str, bytes]]) -> None:
+    uri, payload = bundle_images[0]
+    wrong_digest = sha256(bundle_images[1][1]).hexdigest()
+
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_image(uri.replace(sha256(payload).hexdigest(), wrong_digest))
+
+
+def test_load_image_retries_transient_wdm_bundle_read(
+    bundle_images: list[tuple[str, bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri, payload = bundle_images[0]
+    pread = media_bundle.os.pread
+
+    def read_shard(fd: int, length: int, offset: int) -> bytes:
+        if read.call_count == 1:
+            raise OSError(errno.EIO, "transient read")
+        return pread(fd, length, offset)
+
+    read = Mock(side_effect=read_shard)
+    monkeypatch.setattr(media_bundle.os, "pread", read)
+    monkeypatch.setattr(image_utils.time, "sleep", Mock())
+
+    with Image.open(BytesIO(payload)) as expected:
+        assert load_image(uri).tobytes() == expected.tobytes()
+    assert read.call_count == 2
+
+
 def test_load_image_rejects_short_wdm_bundle_read(
     bundle_images: list[tuple[str, bytes]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
