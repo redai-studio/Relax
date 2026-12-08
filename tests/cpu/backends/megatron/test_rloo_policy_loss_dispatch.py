@@ -505,10 +505,12 @@ def test_custom_tis_mask_rewrite_keeps_the_final_mask_unknown(monkeypatch, tmp_p
     loaded = BundleReader(tmp_path / "b-tis").load()
     assert "final_loss_masks" not in loaded.tensors
     assert "final_loss_masks" not in loaded.manifest.payloads
-    # The input masks travel in the index samples (all ones here), and the
-    # custom tis rewrite still drives the training objective: the rejected
+    # The index must carry exactly this fixture's two samples with their full
+    # input masks — an empty sample list or an emptied mask would also satisfy
+    # an all() check and hide a writer that dropped the masks entirely.
+    assert [sample.loss_mask for sample in loaded.index.samples] == [[1, 1], [1, 1, 1, 1]]
+    # The custom tis rewrite still drives the training objective: the rejected
     # sample's gradient is zero.
-    assert all(value == 1 for sample in loaded.index.samples for value in sample.loss_mask)
     torch.testing.assert_close(log_probs.grad[2:], torch.zeros(4, dtype=torch.float64), rtol=0, atol=0)
 
 

@@ -217,7 +217,8 @@ async def test_completion_stamp_reads_the_release_ledger_at_the_event(tmp_path):
 
     shard, session = _completion_version_shard()
     shard._trajectory_recorder = ShardTrajectoryRecorder(
-        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
+        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test", dump_agentic_obs_media=False),
+        shard_ordinal=0,
     )
     assert shard._trajectory_recorder.enabled
     # Real capture path: one attempt that generated at v3 (the last attempt;
@@ -256,7 +257,8 @@ async def test_completion_stamp_carries_a_commit_that_races_the_marker(tmp_path)
 
     shard, session = _completion_version_shard()
     shard._trajectory_recorder = ShardTrajectoryRecorder(
-        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
+        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test", dump_agentic_obs_media=False),
+        shard_ordinal=0,
     )
     assert shard._trajectory_recorder.enabled
     # One attempt generated at v3; the ledger holds v4 when finalize enters.
@@ -302,7 +304,8 @@ async def test_completion_stamp_is_unknown_when_the_status_has_no_default(tmp_pa
     # leaves the boundary unknown; nothing else may stand in for the ledger.
     shard, session = _completion_version_shard()
     shard._trajectory_recorder = ShardTrajectoryRecorder(
-        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
+        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test", dump_agentic_obs_media=False),
+        shard_ordinal=0,
     )
     assert shard._trajectory_recorder.enabled
     shard._lora_runtime = SimpleNamespace(status=SimpleNamespace(remote=AsyncMock(return_value={})))
@@ -320,7 +323,8 @@ async def test_completion_stamp_is_unknown_on_ordinary_paths(tmp_path):
 
     shard, session = _completion_version_shard()
     shard._trajectory_recorder = ShardTrajectoryRecorder(
-        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
+        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test", dump_agentic_obs_media=False),
+        shard_ordinal=0,
     )
     assert shard._trajectory_recorder.enabled
     shard._lora_runtime = None
@@ -337,7 +341,8 @@ async def test_engine_probe_failure_leaves_both_slots_unknown(tmp_path, monkeypa
     monkeypatch.setattr(service_module, "_COMPLETION_VERSION_TIMEOUT_S", 0.05)
     shard, session = _completion_version_shard()
     shard._trajectory_recorder = ShardTrajectoryRecorder(
-        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"), shard_ordinal=0
+        SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test", dump_agentic_obs_media=False),
+        shard_ordinal=0,
     )
     assert shard._trajectory_recorder.enabled
     shard._lora_runtime = None
