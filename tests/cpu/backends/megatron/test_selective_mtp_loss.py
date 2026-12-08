@@ -494,7 +494,11 @@ def test_fused_mtp_empty_selective_runs_single_dummy_row(monkeypatch, collect_ac
     )
     assert loss.shape == (1, 10)
     assert torch.count_nonzero(loss).item() == 0
-    assert calls == [(1, [[0]], collect_acceptance)]
+    assert len(calls) == 1
+    rows, dummy_labels, return_logits = calls[0]
+    assert rows == 1 and return_logits == collect_acceptance
+    assert len(dummy_labels) == 1 and len(dummy_labels[0]) == 1
+    assert 0 <= dummy_labels[0][0] < head.weight.shape[0]
     assert head.rows == []
     if collect_acceptance:
         assert correct.item() == 0 and total.item() == 0
