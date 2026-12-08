@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
 import dataclasses
 from argparse import Namespace
 from collections.abc import Sequence
@@ -32,6 +34,11 @@ class HfWeightIteratorDirect(HfWeightIteratorBase):
         for megatron_local_param_infos in tqdm(
             self.megatron_local_param_info_buckets, disable=rank != 0, desc="Update weights"
         ):
+            megatron_local_param_infos = [
+                info for info in megatron_local_param_infos if not self.param_filter.should_skip(info.name)
+            ]
+            if not megatron_local_param_infos:
+                continue
             megatron_full_params = _get_megatron_full_params(megatron_local_param_infos, megatron_local_weights)
             hf_named_tensors = self._convert_to_hf_named_tensors(megatron_full_params, megatron_local_param_infos)
             yield hf_named_tensors

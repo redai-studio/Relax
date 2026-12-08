@@ -141,6 +141,128 @@ def tokenize_characters(text, **kwargs):
     return {"input_ids": list(range(len(text)))}
 
 
+def test_dataset_loads_preencoded_text_with_multimodal_processor(tmp_path):
+    row = {"prompt": "rendered native prompt", "label": "42", "metadata": {"prompt_token_ids": [21, 22, 23]}}
+    path = tmp_path / "native.jsonl"
+    path.write_text(json.dumps(row) + "\n")
+    dataset = Dataset(str(path), object(), object(), max_length=3, prompt_key="prompt", label_key="label")
+
+    assert len(dataset) == 1
+    sample = dataset[0]
+    assert sample.prompt == row["prompt"]
+    assert sample.label == "42"
+    assert sample.metadata == row["metadata"]
+    assert sample.multimodal_inputs is None
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("prompt", ["Answer: 42", "Explain the literal <image>, <video>, and <audio> markers."])
+def test_dataset_loads_raw_nested_labels_and_native_template_ids(tmp_path, monkeypatch, streaming, prompt):
+    """The tokenizer boundary returns IDs that cannot be recovered from display
+    text."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    class NativeTokenizer:
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, tools, enable_thinking):
+            assert messages == [{"role": "user", "content": prompt}]
+            assert tokenize and add_generation_prompt and enable_thinking
+            return [21, 22, 23]
+
+        def decode(self, ids, **kwargs):
+            return "display text"
+
+        def __call__(self, text, **kwargs):
+            raise AssertionError("Native template IDs must not be replaced by re-encoding display text")
+
+    monkeypatch.setattr(data_utils, "qwen4_chat_encoder", lambda tokenizer: object())
+    rows = [
+        {
+            "prompt": [{"role": "user", "content": prompt}],
+            "reward_model": {"ground_truth": label},
+            "extra_info": {"index": index},
+        }
+        for index, label in enumerate(["42", "42", "7"])
+    ]
+    path = tmp_path / "raw.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    kwargs = dict(
+        tokenizer=NativeTokenizer(),
+        processor=object(),
+        max_length=3,
+        prompt_key="prompt",
+        label_key="reward_model.ground_truth",
+        metadata_key="extra_info",
+        apply_chat_template=True,
+        apply_chat_template_kwargs={"enable_thinking": True},
+    )
+    if streaming:
+        from relax.utils.data.streaming_dataset import StreamingDataset
+
+        dataset = StreamingDataset(str(path), **kwargs)
+        samples, _ = dataset.get_batch(3)
+    else:
+        dataset = Dataset(str(path), **kwargs)
+        samples = dataset.samples
+    assert len(dataset) == len(samples) == 3
+    assert {sample.metadata["index"]: sample.label for sample in samples} == {0: "42", 1: "42", 2: "7"}
+    assert all(sample.metadata["prompt_token_ids"] == [21, 22, 23] for sample in samples)
+    assert all(sample.multimodal_inputs is None for sample in samples)
+    assert all(sample.prompt == "display text" for sample in samples)
+
+
+def test_process_raw_sample_preserves_literal_dotted_label_column():
+    row = {"text": "question", "a.b": "literal", "a": {"b": "nested"}}
+    sample = data_utils.process_raw_sample(row, object(), None, label_key="a.b")
+    assert sample.label == "literal"
+
+
+def test_process_raw_sample_rejects_missing_nested_label():
+    with pytest.raises(KeyError, match="ground_truth"):
+        data_utils.process_raw_sample(
+            {"text": "question", "reward_model": {}}, object(), None, label_key="reward_model.ground_truth"
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"apply_chat_template": True},
+        {"system_prompt": "changed system"},
+        {"custom_prompt_func": lambda prompt, row: "changed prompt"},
+        {"multimodal_keys": {"image": "images"}},
+    ],
+)
+def test_process_raw_sample_rejects_preencoded_prompt_transforms(kwargs):
+    row = {"text": "native text", "images": ["image.png"], "metadata": {"prompt_token_ids": [21]}}
+    with pytest.raises(ValueError, match="preencoded prompts"):
+        data_utils.process_raw_sample(row, object(), object(), **kwargs)
+
+
+def test_filter_long_prompts_uses_preencoded_ids_and_accepts_nullable_metadata():
+    short_ids = Sample(prompt="a much longer text prompt", metadata={"prompt_token_ids": [21, 22, 23]})
+    long_ids = Sample(prompt="a", metadata={"prompt_token_ids": [21, 22, 23, 24]})
+    plain = Sample(prompt="yes", metadata={"prompt_token_ids": None})
+
+    def tokenizer(text, **kwargs):
+        if isinstance(text, list):
+            return {"input_ids": [tokenize_characters(prompt)["input_ids"] for prompt in text]}
+        return tokenize_characters(text)
+
+    assert data_utils.filter_long_prompts([short_ids, long_ids, plain], tokenizer, None, 3) == [short_ids, plain]
+
+
+@pytest.mark.parametrize(
+    "token_ids,media",
+    [([], None), ([-1], None), ([True], None), ([21], {"images": [object()]})],
+)
+def test_check_sample_length_rejects_invalid_preencoded_prompts(token_ids, media):
+    sample = Sample(prompt="text", metadata={"prompt_token_ids": token_ids}, multimodal_inputs=media)
+
+    with pytest.raises(ValueError, match="metadata.prompt_token_ids"):
+        data_utils.check_sample_length(sample, tokenize_characters, None, max_length=10)
+
+
 @pytest.mark.parametrize("max_length", [1, 20])
 def test_filter_long_prompts_preserves_input_order(complete_prompt_first, max_length):
     samples = [Sample(prompt=prompt) for prompt in ["a", "too long", "c"]]
@@ -178,14 +300,14 @@ def test_process_raw_sample_keeps_native_ids_after_custom_prompt(monkeypatch):
             text = messages[-1]["content"] + ("<think>" if enable_thinking else "")
             return [*text.encode(), 256] if tokenize and add_generation_prompt else text
 
-        def decode(self, ids):
+        def decode(self, ids, **kwargs):
             return bytes(ids[:-1]).decode()
 
     monkeypatch.setattr(data_utils, "qwen4_chat_encoder", lambda tokenizer: object())
     sample = data_utils.process_raw_sample(
         {
             "text": "question",
-            "metadata": {"prompt_token_ids": [999], "apply_chat_template_kwargs": {"enable_thinking": False}},
+            "metadata": {"apply_chat_template_kwargs": {"enable_thinking": False}},
         },
         Tokenizer(),
         None,
@@ -200,7 +322,7 @@ def test_process_raw_sample_keeps_native_ids_after_custom_prompt(monkeypatch):
 
 def test_length_filters_use_native_ids_instead_of_rendered_text():
     native = Sample(prompt="short", prompt_token_ids=list(range(31)))
-    plain = Sample(prompt="ok", metadata={"prompt_token_ids": list(range(99))})
+    plain = Sample(prompt="ok", metadata={"prompt_token_ids": None})
 
     assert not data_utils.check_sample_length(native, tokenize_characters, None, 30)
     assert data_utils.check_sample_length(native, tokenize_characters, None, 31)

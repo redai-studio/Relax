@@ -44,6 +44,7 @@ def runtime(monkeypatch):
     if "fused_mix" not in inspect.getsource(cls._mix):
         pytest.skip("Requires the image-built static HC dispatch")
     monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_MIX", "1")
+    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "0")
 
     def original(model, x):
         with monkeypatch.context() as context:
@@ -121,11 +122,13 @@ def test_hc_fusion_forward_backward_and_outer_checkpoint(runtime, combine, reent
 
 @gpu
 @pytest.mark.parametrize("recompute", [False, True])
-def test_hc_fusion_publishes_params_and_preserves_hooks(runtime, monkeypatch, recompute):
+@pytest.mark.parametrize("triton", [False, True])
+def test_hc_fusion_publishes_params_and_preserves_hooks(runtime, monkeypatch, recompute, triton):
     make, original = runtime
     from megatron.core import utils
 
     monkeypatch.setenv("RELAX_QWEN38_HC_RECOMPUTE", "1" if recompute else "0")
+    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "1" if triton else "0")
     if not hasattr(utils, "ensure_params_ready"):
         pytest.skip("MCore does not expose parameter publication")
     model = make()
@@ -178,8 +181,9 @@ def test_hc_fusion_fp32_fallback_and_output_mixer(runtime):
 
 
 @gpu
+@pytest.mark.parametrize(("hidden_size", "rank"), [(2560, 320), (2048, 256), (1536, 192), (4096, 384), (4100, 192)])
 @pytest.mark.parametrize(("combine", "triton"), [(False, False), (True, False), (True, True)])
-def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine, triton):
+def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine, triton, hidden_size, rank):
     make, original = runtime
     monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "true" if triton else "0")
     if triton:
@@ -188,7 +192,7 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine
         triton_spy = Mock(wraps=hc_triton_mix.triton_mix)
         monkeypatch.setattr(hc_triton_mix, "triton_mix", triton_spy)
     torch.manual_seed(42)
-    model = make(combine, hidden_size=2560, rank=320)
+    model = make(combine, hidden_size=hidden_size, rank=rank)
     # With 513 rows, the 256 RMSNorm splits must accumulate across rows.
     republished_rows = 513 if triton else 19
     for rows in (11, republished_rows):
@@ -199,7 +203,7 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine
             with torch.no_grad():
                 norm.set_(flat[1:].copy_(norm))
             assert norm.data_ptr() % 16 == norm.element_size()
-        x = torch.randn(rows, 1, 10240, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        x = torch.randn(rows, 1, 4 * hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         expected = tuple(t for t in original(model, x) if t is not None)
         outputs = (
             checkpoint(model._mix, x, use_reentrant=False) if triton and rows == republished_rows else model._mix(x)
@@ -212,7 +216,10 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine
         for a, b in zip((*actual, *actual_grads), (*expected, *expected_grads)):
             _close(a, b)
         if triton:
-            triton_spy.assert_called()
+            if hidden_size <= 4096:
+                triton_spy.assert_called()
+            else:
+                triton_spy.assert_not_called()
             triton_spy.reset_mock()
 
 

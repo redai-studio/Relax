@@ -149,6 +149,17 @@ def _is_kimi_k25_style_processor(processor: object) -> bool:
     return name.startswith("KimiK2") and name.endswith("Processor")
 
 
+def image_pixels_for_ipc(processor: object, pixels: torch.Tensor) -> torch.Tensor:
+    """Choose image transport precision for producer and rank-side rebuild.
+
+    Processors with FP32 image stems opt in with
+    ``_relax_keep_fp32_image_pixels = True``. Others retain BF16 transport.
+    """
+    if pixels.dtype == torch.float32 and not getattr(processor, "_relax_keep_fp32_image_pixels", False):
+        return pixels.to(torch.bfloat16)
+    return pixels
+
+
 def adapt_processor_kwargs(
     processor: object,
     multimodal_inputs: dict | None,

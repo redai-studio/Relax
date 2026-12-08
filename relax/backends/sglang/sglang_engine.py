@@ -1004,7 +1004,14 @@ class SGLangEngine(RayActor):
         )
         model_overrides = json.loads(layout.get("json_model_override_args") or "{}")
         revision = info.get("revision")
-        if model_overrides or revision:
+        config = None
+        if not (model_overrides or revision):
+            try:
+                config = get_hf_config(layout["model_path"])
+            except ValueError:
+                # SGLang supports native configs that are absent from Transformers' registry.
+                pass
+        if config is None:
             from sglang.srt.utils.hf_transformers_utils import get_config as get_sglang_config
 
             config = get_sglang_config(
@@ -1013,8 +1020,6 @@ class SGLangEngine(RayActor):
                 revision=revision,
                 model_override_args=model_overrides,
             )
-        else:
-            config = get_hf_config(layout["model_path"])
         text_config = (
             getattr(config, "text_config", None)
             or getattr(getattr(config, "thinker_config", None), "text_config", None)
@@ -1229,7 +1234,17 @@ class SGLangEngine(RayActor):
         root = psutil.Process(process.pid)
         processes = [root, *root.children(recursive=True)]
         self.shutdown()
-        _, alive = psutil.wait_procs(processes, timeout=timeout)
+
+        def still_running(child: psutil.Process) -> bool:
+            try:
+                return child.is_running() and child.status() != psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                return False
+
+        # Orphaned zombies cannot execute or retain GPU resources, but only
+        # their new parent can reap them. Do not wait for that unrelated parent.
+        _, alive = psutil.wait_procs([child for child in processes if still_running(child)], timeout=timeout)
+        alive = [child for child in alive if still_running(child)]
         if alive:
             raise RuntimeError(f"SGLang server processes did not exit: {[child.pid for child in alive]}")
 
@@ -2347,6 +2362,11 @@ def _compute_server_args(
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"
+    skip_weight_sync = getattr(args, "qwen_ple_skip_frozen_sync", False)
+    if args.offload_rollout and skip_weight_sync:
+        # Training-only env overrides are not visible here. Preserve weights
+        # whenever skipping is requested so they survive release/resume.
+        kwargs["enable_weights_cpu_backup"] = True
     external_engine_need_check_fields = [k for k in kwargs.keys() if k not in _EXTERNAL_ENGINE_SKIP_CHECK_FIELDS]
 
     server_arg_field_names = _server_arg_field_names()
@@ -2366,6 +2386,17 @@ def _compute_server_args(
                 logger.info(f"sglang_overrides: overriding {key}={kwargs[key]} -> {value} (rank={rank})")
             kwargs[key] = value
             unused_keys.discard(key)
+
+    if skip_weight_sync and kwargs.get("enable_memory_saver") and not kwargs.get("enable_weights_cpu_backup"):
+        raise ValueError("Weight-sync parameter skipping with rollout offload requires enable_weights_cpu_backup")
+
+    if is_lora_enabled(args) and args.lora_adapter_mode:
+        # The tensor RPC is indexed by TP rank; each allocated GPU consumes one payload.
+        # Validate the effective topology, including per-engine YAML overrides.
+        if kwargs["pp_size"] != 1 or kwargs["dp_size"] != 1:
+            raise ValueError("LoRA adapter tensor sync requires inference pp_size=1 and dp_size=1.")
+        if kwargs["tp_size"] != _gpus_per_engine:
+            raise ValueError("LoRA adapter tensor sync requires tp_size to equal num_gpus_per_engine.")
 
     # Use CUDA IPC only for engines confined to one node; multi-node engines
     # retain SGLang's auto policy, including CUDA VMM where supported. SGLang

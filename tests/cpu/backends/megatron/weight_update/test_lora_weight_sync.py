@@ -462,8 +462,31 @@ def _consume_lora_tensor_payload(payload, result):
     result.put({name: tensor.tolist() for name, tensor in tensors.items()})
 
 
-@pytest.mark.parametrize("tp_size", [1, 4])
-def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tp_size):
+@pytest.fixture
+def adapter_server_args():
+    return SimpleNamespace(
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
+        rollout_num_gpus_per_engine=8,
+        num_gpus_per_node=8,
+        hf_checkpoint="/test/model",
+        sglang_hf_checkpoint=None,
+        seed=42,
+        offload_rollout=True,
+        sglang_pp_size=1,
+        sglang_dp_size=1,
+        sglang_ep_size=1,
+        use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        fp16=False,
+        lora_rank=4,
+        lora_adapter_mode=True,
+        lora_target_modules=["linear_qkv"],
+    )
+
+
+@pytest.mark.parametrize("tp_size,global_pp_size", [(1, 1), (4, 1), (4, 2)])
+def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tmp_path, adapter_server_args, tp_size, global_pp_size):
     """Exercise the producer, HTTP body, installed schema, and independent TP
     consumers."""
     import multiprocessing
@@ -473,7 +496,39 @@ def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tp_size):
     from torch.multiprocessing import get_sharing_strategy
 
     from relax.backends.megatron.weight_update import update_weight_from_tensor as sync_module
-    from relax.backends.sglang.sglang_engine import SGLangEngine
+    from relax.backends.sglang.sglang_engine import SGLangEngine, _compute_server_args
+    from relax.distributed.ray.rollout import SglangConfig
+
+    args = adapter_server_args
+    args.sglang_pp_size = global_pp_size
+    yaml_path = tmp_path / "sglang.yaml"
+    yaml_path.write_text(
+        f"""sglang:
+  - name: actor
+    engine_groups:
+      - worker_type: regular
+        num_gpus: {tp_size}
+        num_gpus_per_engine: {tp_size}
+        overrides:
+          tp_size: {tp_size}
+          pp_size: 1
+          dp_size: 1
+"""
+    )
+    model = SglangConfig.from_yaml(str(yaml_path)).models[0]
+    model.resolve(args)
+    group = model.engine_groups[0]
+    server_args, _ = _compute_server_args(
+        args,
+        0,
+        "localhost:8000",
+        8001,
+        "localhost",
+        8002,
+        base_gpu_id=0,
+        sglang_overrides=group.overrides,
+        num_gpus_per_engine=group.num_gpus_per_engine,
+    )
 
     adapter = {
         "base_model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.arange(16, dtype=torch.bfloat16).reshape(
@@ -490,7 +545,7 @@ def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tp_size):
         assert endpoint == "load_lora_adapter_from_tensors"
         req = TypeAdapter(LoadLoRAAdapterFromTensorsReqInput).validate_python(json.loads(json.dumps(body)))
         assert req.config_dict == config
-        assert len(req.serialized_named_tensors) == tp_size
+        assert len(req.serialized_named_tensors) == server_args["tp_size"] == tp_size
         context = multiprocessing.get_context("spawn")
         results = context.Queue()
         processes = [
@@ -520,7 +575,7 @@ def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tp_size):
     engine._make_request = request
     unload = MagicMock(return_value={"success": True})
     updater = object.__new__(sync_module.UpdateWeightFromTensor)
-    updater.args = SimpleNamespace(sglang_pp_size=1)
+    updater.args = args
     updater._ipc_gather_group = object()
     updater._ipc_gather_src = 0
     updater._ipc_engine = SimpleNamespace(
@@ -533,7 +588,7 @@ def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tp_size):
         config_dict=lambda: config,
     )
     monkeypatch.setattr(sync_module.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(sync_module.dist, "get_world_size", lambda group: tp_size)
+    monkeypatch.setattr(sync_module.dist, "get_world_size", lambda _: group.num_gpus_per_engine)
     monkeypatch.setattr(sync_module.ray, "get", lambda value: value)
     strategy = get_sharing_strategy()
     updater._push_lora_adapter({}, first_sync=True)
@@ -542,3 +597,29 @@ def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tp_size):
     assert len(calls) == 2
     unload.assert_called_once()
     assert get_sharing_strategy() == strategy
+
+
+@pytest.mark.parametrize(
+    "overrides,adapter_mode,error",
+    [
+        ({"tp_size": 2, "pp_size": 2}, True, "pp_size=1"),
+        ({"tp_size": 4, "dp_size": 2}, True, "dp_size=1"),
+        ({"tp_size": 2}, True, "tp_size to equal num_gpus_per_engine"),
+        ({"tp_size": 2, "pp_size": 2}, False, None),
+    ],
+    ids=["pipeline-parallel", "data-parallel", "tp-allocation-mismatch", "merge-pp2"],
+)
+def test_lora_engine_effective_topology(adapter_server_args, overrides, adapter_mode, error):
+    from relax.backends.sglang.sglang_engine import _compute_server_args
+
+    args = adapter_server_args
+    args.lora_adapter_mode = adapter_mode
+    positional = (args, 0, "localhost:8000", 8001, "localhost", 8002)
+    kwargs = dict(base_gpu_id=0, sglang_overrides=overrides, num_gpus_per_engine=4)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            _compute_server_args(*positional, **kwargs)
+    else:
+        server_args, _ = _compute_server_args(*positional, **kwargs)
+        assert server_args["tp_size"] == 2
+        assert server_args["pp_size"] == 2

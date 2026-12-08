@@ -104,7 +104,7 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
 
     args._relax_qwen35_optimized = optimized_recipe(args)
     if args._relax_qwen35_optimized:
-        assert not getattr(args, "sft_async_prepack", False), "Qwen optimization recipe requires foreground packing"
+        assert not args.sft_async_prepack, "Qwen optimization recipe requires foreground packing"
         from relax.models.qwen3_5.deepep_backend import ensure_backend
 
         ensure_backend(args)
@@ -522,7 +522,7 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
     to route those through the forward.
     """
     chunks = model if isinstance(model, (list, tuple)) else [model]
-    if getattr(args, "qwen38_sft_mok_packing", False) and not all(
+    if args.qwen38_sft_mok_packing and not all(
         getattr(chunk, "supports_qwen38_sft_mok_packing", False) for chunk in chunks
     ):
         raise ValueError("--qwen38-sft-mok-packing needs a Bridge model that consumes qwen38_sft_document_alignment")

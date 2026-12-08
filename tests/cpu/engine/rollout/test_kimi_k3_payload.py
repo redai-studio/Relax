@@ -100,7 +100,6 @@ def test_generate_keeps_training_ids_separate_and_resumes_rollout_ids(monkeypatc
     sample = Sample(
         prompt=original,
         prompt_token_ids=native_ids.copy() if native else None,
-        metadata={"prompt_token_ids": [999]},
         multimodal_inputs={"images": [object()] if has_image else [], "videos": [], "audio": []},
     )
     raw_ids = tokenizer.encode(original)
