@@ -946,7 +946,7 @@ def get_batch(
         cpu_masks = batch.get("selective_loss_masks_cpu") is not None
         if cp_size == 1:
             if (
-                (not has_mm_inputs or getattr(args, "sft_selective_multimodal_logits", False))
+                (not any(multimodal_train_inputs or ()) or getattr(args, "sft_selective_multimodal_logits", False))
                 and "unsplit_tokens" not in batch
                 and "vlm_packed_seq_params" not in batch
             ):

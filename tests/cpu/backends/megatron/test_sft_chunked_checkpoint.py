@@ -8,6 +8,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from relax.utils.training.packing_metrics import PackingMetrics
+
 
 try:
     from relax.backends.megatron import loss as loss_module
@@ -230,6 +232,10 @@ def test_sft_chunk_checkpoint_rejects_unsupported_backward_mode(monkeypatch, fla
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("frozen_hidden", [False, True])
 def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enabled, frozen_hidden):
+    # Isolate the distributed transport; real multi-rank reduction is covered
+    # by test_packing_metrics. Assert the public metrics consumed by training.
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda _group: 1)
     torch.manual_seed(71)
     hidden = torch.randn(23, 9, requires_grad=not frozen_hidden)
     weight = torch.randn(31, 9, requires_grad=True)
@@ -256,24 +262,72 @@ def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enable
         calls.append(values.shape[0])
         return _MainGradLinear.apply(values, weight), None
 
-    _, result = loss_module.get_log_probs_and_entropy(
-        hidden.unsqueeze(0),
-        args=args,
-        unconcat_tokens=[labels],
-        pre_shifted_labels=[labels],
-        total_lengths=[23],
-        response_lengths=[23],
-        with_entropy=False,
-        lm_head_forward=head,
-        selective_logit_rows=[(23, indices)],
-    )
-    actual = -result["log_probs"][0]
-    torch.testing.assert_close(actual * mask, expected * mask)
-    forward_rows = sum(calls)
-    wanted_rows = indices.numel() if enabled and indices.numel() else 23
-    assert forward_rows == wanted_rows
-    (actual * mask).sum().backward()
-    assert sum(calls) == 2 * wanted_rows  # checkpoint recomputes exactly the selected head rows
+    metrics = PackingMetrics()
+    with metrics.collect_head_rows():
+        _, result = loss_module.get_log_probs_and_entropy(
+            hidden.unsqueeze(0),
+            args=args,
+            unconcat_tokens=[labels],
+            pre_shifted_labels=[labels],
+            total_lengths=[23],
+            response_lengths=[23],
+            with_entropy=False,
+            lm_head_forward=head,
+            selective_logit_rows=[(23, indices)],
+        )
+        actual = -result["log_probs"][0]
+        torch.testing.assert_close(actual * mask, expected * mask)
+        forward_rows = sum(calls)
+        wanted_rows = indices.numel() if enabled and indices.numel() else 23
+        assert forward_rows == wanted_rows
+        (actual * mask).sum().backward()
+        assert sum(calls) == 2 * wanted_rows  # checkpoint recomputes exactly the selected head rows
+    assert metrics.reduce(None, torch.device("cpu"))["lm_head_tokens"] == wanted_rows
     torch.testing.assert_close(weight.main_grad, expected_grads[-1], atol=3e-6, rtol=3e-5)
     if not frozen_hidden:
         torch.testing.assert_close(hidden.grad, expected_grads[0], atol=3e-6, rtol=3e-5)
+
+
+def test_sft_projection_metrics_include_dense_and_selective_microbatches(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda _group: 1)
+    args = _setup(monkeypatch, 2, 1.0)
+    args.loss_type = "sft"
+    args.task_type = "causal_lm"
+    args.mtp_only_training = False
+    args.calculate_per_token_loss = True
+    args.global_batch_size = 4
+    args.sft_chunked_logits = False
+    args.sft_selective_logits = True
+    args.batched_log_probs = True
+    args.log_probs_chunk_size = 2
+
+    labels = [torch.tensor([1, 0, 2, 0]), torch.tensor([3, 2, 0])]
+    dense_batch = dict(
+        unconcat_tokens=labels,
+        unconcat_pre_shifted_labels=labels,
+        total_lengths=[4, 3],
+        response_lengths=[4, 3],
+        loss_masks=[torch.ones(4), torch.ones(3)],
+    )
+    sparse_batch = dict(
+        dense_batch,
+        loss_masks=[torch.tensor([1, 0, 1, 0]), torch.tensor([0, 1, 0])],
+        selective_logit_rows=[(4, torch.tensor([0, 2])), (3, torch.tensor([1]))],
+    )
+    dense_logits = torch.zeros(1, 8, 5, requires_grad=True)  # Includes one projected padding row.
+    sparse_hidden = torch.ones(1, 8, 3, requires_grad=True)
+    weight = torch.ones(5, 3, requires_grad=True)
+
+    def head(rows):
+        return F.linear(rows, weight), None
+
+    metrics = PackingMetrics()
+    with metrics.collect_head_rows():
+        dense_loss, _, _ = loss_module.loss_function(args, dense_batch, 2, dense_logits)
+        sparse_loss, _, _ = loss_module.loss_function(args, sparse_batch, 2, sparse_hidden, lm_head_forward=head)
+        (dense_loss + sparse_loss).backward()
+
+    # The dense head projects eight physical rows and the selective head projects three.
+    # Neither the backward CE replay nor the recomputed sparse head contributes to the estimate.
+    assert metrics.reduce(None, torch.device("cpu"))["lm_head_tokens"] == 11

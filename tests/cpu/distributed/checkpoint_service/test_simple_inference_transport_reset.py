@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
 from relax.distributed.checkpoint_service.client.engine import CheckpointEngineClient
@@ -16,6 +17,8 @@ from relax.distributed.checkpoint_service.client.engine import CheckpointEngineC
 
 def _backend() -> DeviceDirectBackend:
     backend = object.__new__(DeviceDirectBackend)
+    backend.param_filter = WeightSyncFilter(SimpleNamespace(), [])
+    backend._raw_sync_world_size = 1
     backend.role_info = SimpleNamespace(role_name="actor")
     backend._model_update_groups = object()
     backend._model_update_groups_for_actor_fwd_ref = object()

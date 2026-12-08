@@ -23,6 +23,7 @@ from relax.engine.sft.runtime import (
     should_skip_sft_weight_management,
 )
 from relax.utils.env import Envs
+from relax.utils.timer import Timer
 
 
 _ROOT = Path(__file__).resolve().parents[4]
@@ -119,6 +120,7 @@ def test_resident_sft_preserves_hooks_across_single_step_calls(monkeypatch, enab
 
     namespace = dict(
         Envs=Envs,
+        Timer=Timer,
         get_args=lambda: args,
         get_model_config=lambda _: config,
         DDP=DDP,

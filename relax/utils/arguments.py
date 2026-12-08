@@ -1193,6 +1193,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             # update weight
             parser.add_argument(
+                "--qwen-ple-skip-frozen-sync",
+                action="store_true",
+                help="Skip frozen CPU PLE tables in Qwen3.8 and Qwen4 after the first successful full sync. "
+                "Uses the shared QWEN38_PLE_CPU_OFFLOAD environment setting; "
+                "rollout weight offload requires a full-model CPU backup on inference workers.",
+            )
+            parser.add_argument(
                 "--use-direct-gpu-weight-sync",
                 action="store_true",
                 help=(

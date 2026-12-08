@@ -29,6 +29,7 @@ from relax.utils.opd.opd_utils import (
 )
 from relax.utils.replay import capture_hooks
 from relax.utils.training.dataset_metrics import dataset_loss_sums, finalize_dataset_loss_metrics
+from relax.utils.training.packing_metrics import record_head_rows
 from relax.utils.training.ppo_utils import (
     calculate_log_probs_and_entropy,
     compute_approx_kl,
@@ -378,6 +379,8 @@ def _chunked_sft_log_probs(
         )
         return chunk_log_prob.squeeze(-1)
 
+    # Count projected rows outside the checkpointed computation.
+    record_head_rows("lm", hidden_states.size(0))
     # Keep empty shards connected for CP collective backward, in fp32
     # to match the non-empty log-probabilities.
     if hidden_states.size(0) == 0:
@@ -1994,6 +1997,9 @@ def _compute_loss_and_metrics(
                     args, batch, logits, sum_of_sample_mean, lm_head_forward=lm_head_forward
                 )
             case "sft":
+                if getattr(args, "sft_selective_logits", False):
+                    # Count dense fallback rows alongside selectively projected microbatches.
+                    record_head_rows("lm", logits.size(0) * logits.size(1))
                 func = sft_loss_function
             case "custom_loss":
                 func = load_function(args.custom_loss_function_path)
