@@ -300,6 +300,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_MTP_CE_IMPL = EnvProperty("RELAX_MTP_CE_IMPL", str, "native")
     RELAX_SFT_MTP_ACCEPTANCE_METRICS = EnvProperty("RELAX_SFT_MTP_ACCEPTANCE_METRICS", bool, True)
     RELAX_SFT_PRE_SHIFTED_LABELS = EnvProperty("RELAX_SFT_PRE_SHIFTED_LABELS", bool, False)
+    RELAX_SFT_METADATA_METRICS = EnvProperty("RELAX_SFT_METADATA_METRICS", str, "")
     RELAX_MEGATRON_WEIGHT_DECAY_ALL_PARAMS = EnvProperty("RELAX_MEGATRON_WEIGHT_DECAY_ALL_PARAMS", bool, False)
 
     # ------------- Telemetry / Log -------------

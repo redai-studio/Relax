@@ -422,6 +422,10 @@ def test_streaming_tq_iterator_per_round_dummy_then_end(monkeypatch):
 
 @pytest.mark.parametrize("dense_ids", [False, True])
 def test_get_data_from_transfer_queue_converts_nested_length_and_reward_fields(monkeypatch, dense_ids):
+    from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, encode_metadata_groups
+
+    monkeypatch.setenv("RELAX_SFT_METADATA_METRICS", "domain,channel")
+    labels = [{"domain": "数学", "channel": "think"}, {}]
     stream_module = _load_stream_module(monkeypatch)
     monkeypatch.setattr(stream_module.mpu, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(stream_module.mpu, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
@@ -439,6 +443,9 @@ def test_get_data_from_transfer_queue_converts_nested_length_and_reward_fields(m
 
         def get_data(self, batch_meta):
             return {
+                METADATA_GROUP_FIELD: torch.nested.nested_tensor(
+                    [encode_metadata_groups(row) for row in labels], layout=torch.jagged
+                ),
                 "dataset_ids": torch.tensor([0, 1])
                 if dense_ids
                 else torch.nested.nested_tensor([torch.tensor([0]), torch.tensor([1])], layout=torch.jagged),
@@ -468,7 +475,7 @@ def test_get_data_from_transfer_queue_converts_nested_length_and_reward_fields(m
     rollout_data, batch_meta = stream_module.get_data_from_transfer_queue(
         args=Namespace(use_rollout_indexer_replay=False),
         tq_client=_TQClient(),
-        data_fields=["response_lengths", "total_lengths", "rewards", "dataset_ids"],
+        data_fields=["response_lengths", "total_lengths", "rewards", "dataset_ids", METADATA_GROUP_FIELD],
         batch_size=2,
         partition_id="train_0",
         task_name="ref_log_probs",
@@ -482,6 +489,7 @@ def test_get_data_from_transfer_queue_converts_nested_length_and_reward_fields(m
     assert rollout_data["total_lengths"] == [1309, 842]
     assert rollout_data["rewards"] == [1.5, 2.5]
     assert rollout_data["dataset_ids"] == [0, 1]
+    assert rollout_data[METADATA_GROUP_FIELD] == labels
     assert all(type(value) is int for value in rollout_data["dataset_ids"])
 
 

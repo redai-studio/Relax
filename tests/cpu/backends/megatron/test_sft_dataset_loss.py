@@ -3,13 +3,24 @@
 """Source metrics must survive masking, CP and accumulation without changing
 gradients."""
 
+import json
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from relax.utils.training.dataset_metrics import dataset_loss_sums, finalize_dataset_loss_metrics
+from relax.utils.training.metadata_metrics import (
+    GROUP_METRIC_PREFIX,
+    METADATA_GROUP_FIELD,
+    align_metadata_step_metrics,
+    finalize_metadata_loss_metrics,
+    metadata_loss_sums,
+)
 from tests.cpu.backends.megatron.test_score_centering_loss import _backend
 
 
@@ -88,6 +99,11 @@ def test_source_metrics_preserve_training_loss_and_gradients(monkeypatch, path, 
 
     def run(enabled):
         args._sft_dataset_names = ("general", "code/a", "unused") if enabled else ()
+        batch[METADATA_GROUP_FIELD] = (
+            [{"domain": "general", "channel": "think"}, {"domain": "code/a"}, {"domain": "general"}]
+            if enabled
+            else None
+        )
         hidden = base.clone().requires_grad_()
         head_weight = weight.clone().requires_grad_()
 
@@ -115,6 +131,10 @@ def test_source_metrics_preserve_training_loss_and_gradients(monkeypatch, path, 
     assert metrics["dataset/general/tokens"] == 2
     assert metrics["dataset/unused/tokens"] == 0
     assert "dataset/unused/loss" not in metrics
+    assert metrics["group/domain/general/loss"] == metrics["dataset/general/loss"]
+    assert metrics["group/domain/general/tokens"] == metrics["dataset/general/tokens"]
+    assert metrics["group/domain/code%2Fa/loss"] == metrics["dataset/code%2Fa/loss"]
+    assert metrics["group/channel/think/tokens"] == 2
 
 
 def test_dummy_and_fully_masked_source_statistics(monkeypatch):
@@ -126,6 +146,7 @@ def test_dummy_and_fully_masked_source_statistics(monkeypatch):
         response_lengths=[2],
         loss_masks=[torch.zeros(2)],
         dataset_ids=[0],
+        sft_metric_groups=[{"domain": "general"}],
     )
     for dummy in (False, True):
         batch["__is_dummy__"] = dummy
@@ -140,6 +161,9 @@ def test_dummy_and_fully_masked_source_statistics(monkeypatch):
         assert metrics["dataset/general/token_fraction"] == 0
         assert metrics["dataset/general/sample_fraction"] == (0 if dummy else 1)
         assert "dataset/general/loss" not in metrics
+        assert metrics["group/domain/general/tokens"] == 0
+        assert metrics["group/domain/general/samples"] == (0 if dummy else 1)
+        assert "group/domain/general/loss" not in metrics
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
@@ -160,6 +184,7 @@ def test_masked_nonfinite_source_does_not_abort_step_metrics(monkeypatch, bad):
 
     def run(enabled):
         args._sft_dataset_names = ("general", "code/a", "unused") if enabled else ()
+        batch[METADATA_GROUP_FIELD] = [{"domain": "general"}, {"domain": "code/a"}] if enabled else None
         logits = base.clone().requires_grad_()
         loss, count, log = loss_module.loss_function(args, batch, 1, logits)
         loss.backward()
@@ -187,6 +212,9 @@ def test_masked_nonfinite_source_does_not_abort_step_metrics(monkeypatch, bad):
     assert not torch.isfinite(torch.tensor(before_metrics["loss"]))
     assert metrics["dataset/general/tokens"] == 0
     assert "dataset/general/loss" not in metrics
+    assert metrics["group/domain/general/tokens"] == 0
+    assert "group/domain/general/loss" not in metrics
+    assert metrics["group/domain/code%2Fa/loss"] == metrics["dataset/code%2Fa/loss"]
     assert metrics["dataset/code%2Fa/loss"] == pytest.approx(torch.log(torch.tensor(4.0)).item())
     # A nonfinite supervised token must remain visible; do not sanitize it.
     sums = dataset_loss_sums(("active",), [0], torch.tensor([bad]), [torch.ones(1)], count_samples=True)
@@ -211,6 +239,7 @@ def test_cp_statistics_count_each_source_once(monkeypatch, cp_size):
             dataset_ids=ids.copy(),
             loss_masks=masks.copy(),
             row_ids=list(range(4)),
+            sft_metric_groups=[{"domain": "general"}] * 3 + [{"domain": "code/a"}],
         )
         cp_kwargs = {}
         if cp_size is not None:
@@ -227,7 +256,7 @@ def test_cp_statistics_count_each_source_once(monkeypatch, cp_size):
             for row, n in zip(batch["row_ids"], batch["total_lengths"], strict=True)
         ]
         logs.append(loss_module._sft_loss_metrics(args, batch, torch.tensor(0.0), torch.cat(local)))
-    summed = {key: sum(log[key] for log in logs).item() for key in logs[0]}
+    summed = {key: sum(log.get(key, 0) for log in logs).item() for key in set().union(*logs)}
     metrics = loss_module.normalize_reduced_loss_metrics(list(summed), [22, *summed.values()])
     assert metrics["dataset/general/samples"] == 3
     assert metrics["dataset/code%2Fa/samples"] == 1
@@ -235,3 +264,79 @@ def test_cp_statistics_count_each_source_once(monkeypatch, cp_size):
     assert metrics["dataset/code%2Fa/tokens"] == 4
     assert metrics["dataset/general/loss"] == pytest.approx((7 + 2 * 6 + 3 * 5) / 18)
     assert metrics["dataset/code%2Fa/loss"] == 4
+    for source in ("general", "code%2Fa"):
+        for stat in ("loss", "tokens", "samples"):
+            assert metrics[f"group/domain/{source}/{stat}"] == metrics[f"dataset/{source}/{stat}"]
+
+
+def test_metadata_only_groups_use_supervised_token_weights_and_ignore_missing_labels(monkeypatch):
+    loss_module, _ = _backend(monkeypatch)
+    args = _args(_sft_dataset_names=())
+    batch = dict(
+        total_lengths=[2, 3, 1],
+        response_lengths=[2, 3, 1],
+        loss_masks=[torch.tensor([1, 0]), torch.ones(3), torch.zeros(1)],
+        sft_metric_groups=[{"domain": "数学/代数", "channel": "think"}, {"domain": "数学/代数"}, {}],
+    )
+    raw = loss_module._sft_loss_metrics(
+        args, batch, torch.tensor(123.0), torch.tensor([1.0, 90.0, 3.0, 5.0, 7.0, float("nan")])
+    )
+    metrics = loss_module.normalize_reduced_loss_metrics(list(raw), [4, *[v.item() for v in raw.values()]])
+    assert metrics["loss"] == 123 / 4
+    from urllib.parse import quote
+
+    domain = quote("数学/代数", safe="")
+    assert metrics[f"group/domain/{domain}/loss"] == 4
+    assert metrics[f"group/domain/{domain}/tokens"] == 4
+    assert metrics[f"group/domain/{domain}/samples"] == 2
+    assert metrics["group/channel/think/loss"] == 1
+    assert metrics["group/channel/think/tokens"] == 1
+    assert not any(key.startswith("dataset/") for key in metrics)
+
+
+def _metadata_reduction_worker(rank, directory):
+    from pathlib import Path
+
+    root = Path(directory)
+    dist.init_process_group(
+        "gloo", init_method=(root / "rendezvous").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=25)
+    )
+    try:
+        known_keys = ()
+        results = []
+        for step in range(2):
+            labels = (
+                ([{"domain": "math"}, {"channel": "think"}] if rank == 0 else [{"domain": "code"}])
+                if step == 0
+                else [{}]
+            )
+            batches = []
+            for label in labels:
+                sums = metadata_loss_sums(
+                    [label], torch.tensor([2.0 if rank == 0 else 5.0]), [torch.ones(1)], count_samples=True
+                )
+                batches.append({"keys": ["loss", *sums], "values": torch.tensor([1.0, 7.0, *sums.values()])})
+            keys, values = align_metadata_step_metrics(batches, process_group=dist.group.WORLD, known_keys=known_keys)
+            known_keys = tuple(key for key in keys if key.startswith(GROUP_METRIC_PREFIX))
+            dist.all_reduce(values, group=dist.group.WORLD)
+            raw = dict(zip(keys, values.tolist()[1:], strict=True))
+            results.append({"denominator": values[0].item(), **finalize_metadata_loss_metrics(raw), **raw})
+        (root / f"rank-{rank}.json").write_text(json.dumps(results))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_metadata_step_reduction_aligns_disjoint_rank_labels_and_resets_counts(tmp_path):
+    # Two real Gloo ranks catch length/order mismatches that a mocked collective
+    # cannot. Only the detached statistics helper is distributed; no GPU needed.
+    mp.spawn(_metadata_reduction_worker, args=(str(tmp_path),), nprocs=2, join=True)
+    first, second = json.loads((tmp_path / "rank-0.json").read_text())
+    assert json.loads((tmp_path / "rank-1.json").read_text()) == [first, second]
+    assert first["denominator"] == 3 and first["loss"] == 21
+    assert first["group/domain/math/loss"] == 2
+    assert first["group/domain/code/loss"] == 5
+    assert first["group/channel/think/loss"] == 2
+    assert first["group/domain/math/tokens"] == first["group/domain/code/tokens"] == 1
+    assert second["denominator"] == 2 and second["loss"] == 14
+    assert second["group/domain/math/tokens"] == second["group/domain/code/tokens"] == 0
+    assert "group/domain/math/loss" not in second

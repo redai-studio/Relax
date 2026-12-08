@@ -35,7 +35,7 @@ def _mk_actor_args(loss_type: str):
     )
 
 
-def test_sft_data_fields_excludes_rl_only_keys():
+def test_sft_data_fields_excludes_rl_only_keys(monkeypatch):
     """In SFT mode, data_fields must NOT include rollout_log_probs / rewards /
     raw_reward."""
     from relax.utils.training.data_fields import build_data_fields
@@ -53,6 +53,10 @@ def test_sft_data_fields_excludes_rl_only_keys():
     assert "dataset_ids" not in fields
     args._sft_dataset_names = ("general", "code")
     assert "dataset_ids" in build_data_fields(args)
+    monkeypatch.setenv("RELAX_SFT_METADATA_METRICS", "domain,channel")
+    assert "sft_metric_groups" in build_data_fields(args)
+    args.task_type = "seq_cls"
+    assert "sft_metric_groups" not in build_data_fields(args)
 
 
 @pytest.mark.parametrize("loss_type", ["dpo", "rm"])

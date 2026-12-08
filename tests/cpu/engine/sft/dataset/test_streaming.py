@@ -320,6 +320,49 @@ def test_pack_samples_for_tq_marks_samples_as_sft(tmp_path: Path):
     ds.stop()
 
 
+@pytest.mark.parametrize("training_mode", ["sft", "cpt"])
+def test_metadata_groups_survive_mixed_shard_processing_and_compact_transport(tmp_path, monkeypatch, training_mode):
+    from relax.engine.sft.dataset.tq_payload import compact_sft_text_payload, restore_sft_text_rows
+    from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, decode_metadata_groups
+    from tests.cpu.engine.sft.dataset.test_cpt import TextTokenizer
+
+    monkeypatch.setenv("RELAX_SFT_METADATA_METRICS", "domain,channel")
+    path = tmp_path / "mixed.jsonl"
+    metadata = [{"domain": "数学/代数", "channel": "think"}, {"domain": "code"}, {}]
+    rows = [
+        dict(
+            messages=[{"role": "user", "content": "Q"}, {"role": "assistant", "content": "Answer"}],
+            text="Training text",
+            tags=labels,
+        )
+        for labels in metadata
+    ]
+    _write_jsonl(path, rows)
+    ds = SFTStreamingDataset(
+        path=str(path),
+        tokenizer=TextTokenizer() if training_mode == "cpt" else _FakeTokenizer(),
+        prompt_key="text" if training_mode == "cpt" else "messages",
+        metadata_key="tags",
+        training_mode=training_mode,
+        prefetch_max_cached=0,
+    )
+    try:
+        samples = [ds._process_one(i) for i in range(3)]
+        batch = pack_samples_for_tq(samples)
+        compact = compact_sft_text_payload(batch)
+        assert compact is not None  # Group metadata must keep the text fast path.
+        restored = restore_sft_text_rows(dict(compact.items()))
+        assert decode_metadata_groups(list(restored[METADATA_GROUP_FIELD].unbind(0))) == metadata
+        monkeypatch.delenv("RELAX_SFT_METADATA_METRICS")
+        ungrouped = [ds._process_one(i) for i in range(3)]
+        assert METADATA_GROUP_FIELD not in pack_samples_for_tq(ungrouped)
+        for before, after in zip(ungrouped, samples, strict=True):
+            torch.testing.assert_close(before.tokens, after.tokens, rtol=0, atol=0)
+            torch.testing.assert_close(before.loss_mask, after.loss_mask, rtol=0, atol=0)
+    finally:
+        ds.stop()
+
+
 def _make_classification_dataset(
     path: Path,
     *,

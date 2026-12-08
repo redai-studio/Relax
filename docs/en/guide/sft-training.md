@@ -119,6 +119,27 @@ Mixture weights allocate sample quotas over a complete logical epoch, rather tha
 
 With `--use-clearml --use-metrics-service`, ClearML uses the single SDK title `train`: the aggregate loss has series `loss`, and each dataset has series `loss/<name>` and `tokens/<name>`. The token series shows the current step's effective supervised-token count, including zero for a source with no supervised tokens. In the task-list Scalars comparison view, expand `train` to see a separate plot named after each series, alongside the existing training plots. Per-source sample counts and fractions remain in the canonical training metrics without additional ClearML plots. CPT uses the same mapping. Historical tasks retain previously reported titles; start a new task to use this layout.
 
+### Group a mixed file by row metadata
+
+Megatron generative SFT/CPT can group rows by metadata without splitting domains into YAML sources:
+
+```json
+{"messages": [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}], "metadata": {"domain": "math", "channel": "think"}}
+```
+
+Keep `--metadata-key metadata` and add the following entry to the existing `env_vars` in `configs/env.yaml`, so the producer and every training rank share the setting:
+
+```yaml
+env_vars:
+  RELAX_SFT_METADATA_METRICS: "domain,channel"
+```
+
+This is disabled by default. Comma-separated metadata fields are independent grouping dimensions, without an automatic domain × channel cross product. Use `"domain"` to group only by domain. Values must be nonempty strings. Missing or null labels omit that group contribution without filtering the training sample. Labels apply to the whole sample: `channel=think` does not select reasoning tokens within a sample.
+
+Canonical metrics use `train/group/domain/math/loss`, `tokens` and `samples`. ClearML keeps title `train`, with series `loss/domain/math` and `tokens/domain/math`; channel uses the same layout. Loss is supervised-token NLL sum divided by effective token count; tokens are global counts for the current optimizer step, not cumulative. Groups already seen in this process report zero tokens when absent from later steps and omit undefined loss. A resumed process rebuilds this set as labels reappear.
+
+Metadata and YAML-source diagnostics can coexist. Both reuse detached main-language-model token losses, without changing sampling, aggregate loss, gradients, MTP or evaluation metrics. Once per step, the static DP+CP group synchronizes label keys before reducing statistics, so disjoint labels across microbatches and ranks are aligned. Runs without this setting retain the existing reduction path.
+
 ## Data Preparation
 
 The SFT scripts default to `DATA_DIR=${SCRIPT_DIR}/data` unless you override `DATA_DIR`. For reusable jobs, put datasets on persistent storage and export `DATA_DIR` explicitly.

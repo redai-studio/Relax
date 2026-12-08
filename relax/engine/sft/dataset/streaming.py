@@ -46,6 +46,7 @@ from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, encode_metadata_groups, metadata_metric_keys
 from relax.utils.types import MultimodalTypes
 
 
@@ -108,6 +109,7 @@ class ProcessedSample:
     image_refs_descriptor: dict[str, Any] | None = None
     pre_shifted_labels: torch.Tensor | None = None
     dataset_id: int | None = None
+    metric_groups: torch.Tensor | None = None
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -1230,6 +1232,11 @@ class SFTStreamingDataset:
             processor_kwargs=processor_kwargs,
             image_refs=image_refs,
             image_fallback=image_fallback,
+            metric_groups=(
+                encode_metadata_groups(row.get(self.metadata_key) or {})
+                if metadata_metric_keys() and self.task_type == "causal_lm"
+                else None
+            ),
         )
 
     async def _finalize_async(self, rendered: "_RenderedSample") -> ProcessedSample | None:
@@ -1349,6 +1356,7 @@ class SFTStreamingDataset:
             multimodal_train_inputs=mm_inputs,
             source_idx=rendered.idx,
             dataset_id=self.reader.dataset_id(rendered.idx) if hasattr(self.reader, "dataset_id") else None,
+            metric_groups=rendered.metric_groups,
             image_refs_descriptor=image_refs_descriptor,
         )
 
@@ -1411,6 +1419,7 @@ class _RenderedSample:
     # Inline payload could not be expressed as file references and the
     # pixel_payload fallback is enabled: this sample ships its pixels.
     image_fallback: bool = False
+    metric_groups: torch.Tensor | None = None
 
 
 def _to_long_tensor(ids: Any) -> torch.Tensor:
@@ -1540,6 +1549,10 @@ def pack_samples_for_tq(
         if not all(s.dataset_id is not None for s in samples):
             raise ValueError("dataset ids must be present for every sample in a mixture batch")
         batch["dataset_ids"] = [s.dataset_id for s in samples]
+    if any(s.metric_groups is not None for s in samples):
+        if not all(s.metric_groups is not None for s in samples):
+            raise ValueError("metadata group payloads must be present for every sample when enabled")
+        batch[METADATA_GROUP_FIELD] = [s.metric_groups for s in samples]
     if is_classification:
         batch["classification_labels"] = [s.classification_label.tolist() for s in samples]
     if has_pre_shifted_labels:

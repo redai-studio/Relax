@@ -9,6 +9,7 @@ from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS
 from relax.utils.data.image_refs import sft_multimodal_data_fields
 from relax.utils.env import Envs
 from relax.utils.score_centering import SCORE_CENTERING_TRAIN_FIELDS
+from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, metadata_metric_keys
 
 
 PREFERENCE_DATA_FIELDS = (
@@ -54,6 +55,8 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
         fields = ["tokens", "total_lengths", "response_lengths", "loss_masks"]
         if getattr(args, "_sft_dataset_names", ()) and args.task_type == "causal_lm":
             fields.append("dataset_ids")
+        if metadata_metric_keys() and args.task_type == "causal_lm":
+            fields.append(METADATA_GROUP_FIELD)
         if Envs.RELAX_SFT_PRE_SHIFTED_LABELS:
             fields.append("pre_shifted_labels")
         if args.task_type == "seq_cls":
