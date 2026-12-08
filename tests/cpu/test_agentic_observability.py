@@ -44,21 +44,8 @@ from relax.utils.agentic_obs import agentic_obs_enabled, merge_train_updates, re
 from relax.utils.agentic_obs.writers import close_observation_writers
 from relax.utils.training.data_fields import build_data_fields
 from relax.utils.types import Sample
+from tests.utils.agentic_obs import helpers
 from tests.utils.agentic_obs.helpers import read_jsonl
-
-
-class _FakeTokenizer:
-    def encode(self, text, add_special_tokens=False):
-        del add_special_tokens
-        return [ord(ch) for ch in str(text)]
-
-    def decode(self, token_ids, skip_special_tokens=False):
-        del skip_special_tokens
-        return "".join(chr(token_id) for token_id in token_ids)
-
-
-def _chars(text: str) -> list[int]:
-    return [ord(ch) for ch in text]
 
 
 def _read_stage_ends(path: Path) -> list[dict]:
@@ -127,15 +114,15 @@ def _two_turn_forest() -> tuple[SessionForest, str]:
         rollout_id=7,
         abort_count=0,
         messages_delta=check_messages([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]),
-        train_token_delta=_chars("hi"),
-        rollout_token_delta=_chars("hi"),
+        train_token_delta=helpers.chars("hi"),
+        rollout_token_delta=helpers.chars("hi"),
     )
     first_resp = forest.append_resp(
         parent_state_hash=first_obs.state_hash,
         rollout_id=7,
         abort_count=0,
         messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "a"}]}],
-        token_delta=_chars("a"),
+        token_delta=helpers.chars("a"),
         logprob_delta=[-0.1],
         status="completed",
         export_metadata_patch={"request_id": "req-1"},
@@ -145,15 +132,15 @@ def _two_turn_forest() -> tuple[SessionForest, str]:
         rollout_id=8,
         abort_count=0,
         messages_delta=check_messages([{"role": "user", "content": [{"type": "text", "text": "more"}]}]),
-        train_token_delta=_chars("more"),
-        rollout_token_delta=_chars("more"),
+        train_token_delta=helpers.chars("more"),
+        rollout_token_delta=helpers.chars("more"),
     )
     leaf = forest.append_resp(
         parent_state_hash=second_obs.state_hash,
         rollout_id=8,
         abort_count=0,
         messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "bb"}]}],
-        token_delta=_chars("bb"),
+        token_delta=helpers.chars("bb"),
         logprob_delta=[-0.2, -0.3],
         status="completed",
         export_metadata_patch={"request_id": "req-2"},
@@ -175,7 +162,7 @@ def test_trajectory_media_respects_sidecar_switch(tmp_path, dump_media) -> None:
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDRA=="}},
         {"type": "image_url", "image_url": {"url": "https://example/a.png"}},
     ]
-    sample = forest.build_sample(leaf_state_hash=leaf_hash, tokenizer=_FakeTokenizer())
+    sample = forest.build_sample(leaf_state_hash=leaf_hash, tokenizer=helpers.FakeTokenizer())
     args = _obs_args(tmp_path, dump_agentic_obs_media=dump_media)
     config = resolve_agentic_obs_config(args)
     recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
@@ -599,7 +586,7 @@ def test_trajectory_media_write_leaves_event_loop_free(tmp_path, monkeypatch):
         {"type": "text", "text": message["content"]},
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDRA=="}},
     ]
-    sample = forest.build_sample(leaf_state_hash=leaf_hash, tokenizer=_FakeTokenizer())
+    sample = forest.build_sample(leaf_state_hash=leaf_hash, tokenizer=helpers.FakeTokenizer())
     sample.sample_export_id = 42
     entered = threading.Event()
     release = threading.Event()
@@ -967,7 +954,7 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     shard = object.__new__(shard_type)
     shard.args = args
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=3)
-    shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
+    shard._generation_backend = SimpleNamespace(tokenizer=helpers.FakeTokenizer())
     group_id = f"{rollout_mode}:dataset_a:7:prepare_group_0"
     session = SimpleNamespace(
         forest=forest, group=SimpleNamespace(group_id=group_id, rollout_mode=rollout_mode), observation=None
@@ -1407,7 +1394,7 @@ def test_multiple_exports_publish_only_after_all_payloads_succeed(
     shard.args = args
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=3)
     shard._generation_backend = SimpleNamespace(
-        tokenizer=_FakeTokenizer(), compiler=SimpleNamespace(apply_chat_template_kwargs={})
+        tokenizer=helpers.FakeTokenizer(), compiler=SimpleNamespace(apply_chat_template_kwargs={})
     )
     session = SimpleNamespace(forest=forest, group=SimpleNamespace(group_id="g", rollout_mode="train"))
     hashes = iter([leaf_hash, "missing" if failure_phase == "validation" else leaf_hash])
@@ -1869,7 +1856,7 @@ def _session_observation_fixture(tmp_path):
         fully_async=False,
     )
     shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
-    shard._generation_backend = SimpleNamespace(abort_request=AsyncMock(), tokenizer=_FakeTokenizer())
+    shard._generation_backend = SimpleNamespace(abort_request=AsyncMock(), tokenizer=helpers.FakeTokenizer())
     shard._notify_state_change = lambda group=None: None
     shard._train_generation_open = True
     shard._generation_gate_lock = asyncio.Lock()
@@ -2703,7 +2690,7 @@ def test_first_request_group_boundaries_preserve_gating_and_cleanup(tmp_path, ro
             before = dict(events)
             await shard._open_group(group)
             assert events == before  # resume must not overwrite first-start boundaries
-            sample = forest.build_sample(leaf_state_hash=leaf, tokenizer=_FakeTokenizer())
+            sample = forest.build_sample(leaf_state_hash=leaf, tokenizer=helpers.FakeTokenizer())
             assert all(sample.metadata["agentic_trace"]["events"][key] == value for key, value in before.items())
         else:
             assert not events

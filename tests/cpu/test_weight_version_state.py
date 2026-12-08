@@ -8,10 +8,7 @@ import asyncio
 
 from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest, check_messages
 from relax.utils.types import WeightVersionSpan
-
-
-def _chars(text: str) -> list[int]:
-    return [ord(ch) for ch in text]
+from tests.utils.agentic_obs import helpers
 
 
 def test_ir_defaults_and_attempt_counter():
@@ -50,8 +47,8 @@ def test_append_resp_commits_spans_to_resp_node():
         rollout_id=7,
         abort_count=0,
         messages_delta=check_messages([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]),
-        train_token_delta=_chars("hi"),
-        rollout_token_delta=_chars("hi"),
+        train_token_delta=helpers.chars("hi"),
+        rollout_token_delta=helpers.chars("hi"),
     )
     spans = [
         WeightVersionSpan(version="1", token_start=0, token_end=1, attempt_seq=0),
@@ -62,7 +59,7 @@ def test_append_resp_commits_spans_to_resp_node():
         rollout_id=7,
         abort_count=0,
         messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "ab"}]}],
-        token_delta=_chars("ab"),
+        token_delta=helpers.chars("ab"),
         logprob_delta=[-0.1, -0.2],
         weight_version_delta=["1"],
         weight_version_spans=spans,
@@ -79,15 +76,15 @@ def test_append_resp_spans_default_empty():
         rollout_id=7,
         abort_count=0,
         messages_delta=check_messages([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]),
-        train_token_delta=_chars("hi"),
-        rollout_token_delta=_chars("hi"),
+        train_token_delta=helpers.chars("hi"),
+        rollout_token_delta=helpers.chars("hi"),
     )
     resp = forest.append_resp(
         parent_state_hash=obs.state_hash,
         rollout_id=7,
         abort_count=0,
         messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "ab"}]}],
-        token_delta=_chars("ab"),
+        token_delta=helpers.chars("ab"),
         logprob_delta=[-0.1, -0.2],
     )
     assert forest.nodes_by_hash[resp.state_hash].weight_version_spans == []
@@ -101,15 +98,15 @@ def _two_resp_forest():
         rollout_id=7,
         abort_count=0,
         messages_delta=check_messages([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]),
-        train_token_delta=_chars("hi"),
-        rollout_token_delta=_chars("hi"),
+        train_token_delta=helpers.chars("hi"),
+        rollout_token_delta=helpers.chars("hi"),
     )
     resp1 = forest.append_resp(
         parent_state_hash=obs1.state_hash,
         rollout_id=7,
         abort_count=0,
         messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "ab"}]}],
-        token_delta=_chars("ab"),
+        token_delta=helpers.chars("ab"),
         logprob_delta=[-0.1, -0.2],
         weight_version_delta=["1"],
         weight_version_spans=[WeightVersionSpan("1", 0, 2, 0)],
@@ -119,15 +116,15 @@ def _two_resp_forest():
         rollout_id=8,
         abort_count=0,
         messages_delta=check_messages([{"role": "user", "content": [{"type": "text", "text": "tool"}]}]),
-        train_token_delta=_chars("tool"),
-        rollout_token_delta=_chars("tool"),
+        train_token_delta=helpers.chars("tool"),
+        rollout_token_delta=helpers.chars("tool"),
     )
     resp2 = forest.append_resp(
         parent_state_hash=obs2.state_hash,
         rollout_id=8,
         abort_count=0,
         messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "cd"}]}],
-        token_delta=_chars("cd"),
+        token_delta=helpers.chars("cd"),
         logprob_delta=[-0.3, -0.4],
         weight_version_delta=["3"],
         weight_version_spans=[WeightVersionSpan("3", 0, 2, 1)],

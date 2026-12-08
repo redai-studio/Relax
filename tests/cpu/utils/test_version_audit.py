@@ -28,6 +28,21 @@ def _full_mask(length):
     return [(0, length)] if length else []
 
 
+@pytest.fixture
+def audit_warnings(monkeypatch):
+    """Collect the audit module's own log records (its logger does not
+    propagate)."""
+
+    records = []
+
+    handler = logging.Handler()
+    handler.emit = records.append
+    module_logger = logging.getLogger("relax.utils.agentic_obs.version_audit")
+    monkeypatch.setattr(module_logger, "handlers", [handler])
+    monkeypatch.setattr(module_logger, "propagate", False)
+    return records
+
+
 class TestSampleStats:
     def test_known_versions_full_metrics(self):
         # Two generation turns: v1 produced 2 tokens, v3 produced 2; consumed at v7.
@@ -360,44 +375,24 @@ class TestVersionOrdinals:
         assert stats["oldest_version"] is None
         assert stats["span_missing_rate"] == 1.0
 
-    def test_cli_warns_when_the_required_mapping_is_unreadable(self, tmp_path, monkeypatch):
+    def test_cli_warns_when_the_required_mapping_is_unreadable(self, tmp_path, audit_warnings):
         # End to end through main(): the CLI must say why every age reads as
         # unknown instead of silently differencing raw ids.
-        records = []
-
-        def _collect(record):
-            records.append(record)
-
-        handler = logging.Handler()
-        handler.emit = _collect
-        module_logger = logging.getLogger("relax.utils.agentic_obs.version_audit")
-        monkeypatch.setattr(module_logger, "handlers", [handler])
-        monkeypatch.setattr(module_logger, "propagate", False)
-
         root = tmp_path / "run-1"
         root.mkdir()
         artifacts = tmp_path / "artifacts"
         artifacts.mkdir()
         main([str(root), "--lora-artifact-dir", str(artifacts), "--jsonl"])
-        warnings = [r for r in records if r.levelno == logging.WARNING and "published-ordinals.json" in r.getMessage()]
+        warnings = [
+            r for r in audit_warnings if r.levelno == logging.WARNING and "published-ordinals.json" in r.getMessage()
+        ]
         assert len(warnings) == 1
         assert "unknown" in warnings[0].getMessage()
 
-    def test_cli_reports_unknown_ages_when_the_mapping_is_empty(self, tmp_path, capsys, monkeypatch):
+    def test_cli_reports_unknown_ages_when_the_mapping_is_empty(self, tmp_path, capsys, audit_warnings):
         # An empty mapping file still says "managed LoRA run" (the dir was
         # given), so no ordinal is known: the raw ids must not be differenced
         # through their capacity-skip holes as if every attempt had published.
-        records = []
-
-        def _collect(record):
-            records.append(record)
-
-        handler = logging.Handler()
-        handler.emit = _collect
-        module_logger = logging.getLogger("relax.utils.agentic_obs.version_audit")
-        monkeypatch.setattr(module_logger, "handlers", [handler])
-        monkeypatch.setattr(module_logger, "propagate", False)
-
         root = tmp_path / "run-1"
         _write_jsonl(root / "trajectories" / "shard_00.jsonl", [TRAJECTORY_ROW])
         _write_jsonl(
@@ -415,7 +410,9 @@ class TestVersionOrdinals:
         assert row["oldest_lag"] is None
         assert row["newest_lag"] is None
         assert row["token_weighted_lag"] is None
-        warnings = [r for r in records if r.levelno == logging.WARNING and "published-ordinals.json" in r.getMessage()]
+        warnings = [
+            r for r in audit_warnings if r.levelno == logging.WARNING and "published-ordinals.json" in r.getMessage()
+        ]
         assert len(warnings) == 1
 
 

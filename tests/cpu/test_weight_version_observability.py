@@ -13,11 +13,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from argparse import Namespace
 from collections import deque
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -25,136 +22,23 @@ import torch
 
 from relax.agentic.observability import ShardTrajectoryRecorder
 from relax.agentic.pipeline import GroupExport, SampleExport, SessionExport, TrainingFieldArtifact
-from relax.agentic.session.state import SessionForest, check_messages
 from relax.agentic.stage_recorder import STATUS_QUEUED, StageRecorder
 from relax.utils.agentic_obs import merge_train_updates, resolve_agentic_obs_config
 from relax.utils.agentic_obs.writers import close_observation_writers
 from relax.utils.types import Sample, WeightVersionSpan
+from tests.utils.agentic_obs import helpers
 from tests.utils.agentic_obs.helpers import read_jsonl
-
-
-class _FakeTokenizer:
-    def encode(self, text, add_special_tokens=False):
-        del add_special_tokens
-        return [ord(ch) for ch in str(text)]
-
-    def decode(self, token_ids, skip_special_tokens=False):
-        del skip_special_tokens
-        return "".join(chr(token_id) for token_id in token_ids)
-
-
-def _chars(text: str) -> list[int]:
-    return [ord(ch) for ch in text]
-
-
-def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
-    args = {
-        "dump_agentic_obs": str(tmp_path),
-        "agentic_obs_run_id": "run_test",
-        "agentic_obs_train_generation_id": "generation",
-        "dump_agentic_obs_media": False,
-        "agentic_native_replay_dir": None,
-        "reward_key": None,
-        "use_rollout_routing_replay": False,
-    }
-    args.update(overrides)
-    return Namespace(**args)
-
-
-def _two_turn_forest() -> tuple[SessionForest, str]:
-    """Build a forest whose export lineage is root -> obs -> resp -> obs ->
-    resp."""
-
-    forest = SessionForest.create_empty(
-        session_id="shard_3.session-abcdef",
-        group_index=2,
-        index=5,
-        label="gold",
-        train_metadata={"loss": "grpo"},
-        metadata={},
-    )
-    first_obs = forest.append_obs(
-        parent_state_hash=forest.root_state_hash,
-        rollout_id=7,
-        abort_count=0,
-        messages_delta=check_messages([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]),
-        train_token_delta=_chars("hi"),
-        rollout_token_delta=_chars("hi"),
-    )
-    first_resp = forest.append_resp(
-        parent_state_hash=first_obs.state_hash,
-        rollout_id=7,
-        abort_count=0,
-        messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "a"}]}],
-        token_delta=_chars("a"),
-        logprob_delta=[-0.1],
-        status="completed",
-        export_metadata_patch={"request_id": "req-1"},
-    )
-    second_obs = forest.append_obs(
-        parent_state_hash=first_resp.state_hash,
-        rollout_id=8,
-        abort_count=0,
-        messages_delta=check_messages([{"role": "user", "content": [{"type": "text", "text": "more"}]}]),
-        train_token_delta=_chars("more"),
-        rollout_token_delta=_chars("more"),
-    )
-    leaf = forest.append_resp(
-        parent_state_hash=second_obs.state_hash,
-        rollout_id=8,
-        abort_count=0,
-        messages_delta=[{"role": "assistant", "content": [{"type": "text", "text": "bb"}]}],
-        token_delta=_chars("bb"),
-        logprob_delta=[-0.2, -0.3],
-        status="completed",
-        export_metadata_patch={"request_id": "req-2"},
-    )
-    return forest, leaf.state_hash
-
-
-class _FakeMpu:
-    """Minimal megatron.core.mpu stand-in for the emit path."""
-
-    def __init__(
-        self, *, tp_rank: int = 0, last_stage: bool = True, cp_size: int = 1, cp_rank: int = 0, dp_rank: int = 0
-    ) -> None:
-        self._tp_rank = tp_rank
-        self._last_stage = last_stage
-        self._cp_size = cp_size
-        self._cp_rank = cp_rank
-        self._dp_rank = dp_rank
-
-    def get_tensor_model_parallel_rank(self) -> int:
-        return self._tp_rank
-
-    def is_pipeline_last_stage(self, ignore_virtual=False) -> bool:
-        return self._last_stage
-
-    def get_context_parallel_world_size(self) -> int:
-        return self._cp_size
-
-    def get_context_parallel_rank(self) -> int:
-        return self._cp_rank
-
-    def get_data_parallel_rank(self, with_context_parallel=False) -> int:
-        return self._dp_rank
-
-    def get_data_parallel_world_size(self, with_context_parallel=False) -> int:
-        return 1
 
 
 @pytest.fixture
 def fake_mpu(monkeypatch):
-    """Install a fake ``megatron.core`` so the emit path runs off-GPU."""
+    """Install the shared fake ``megatron.core`` so the emit path runs off-
+    GPU."""
 
-    def install(**kwargs) -> _FakeMpu:
-        mpu = _FakeMpu(**kwargs)
-        megatron = sys.modules.get("megatron") or SimpleNamespace()
-        core = SimpleNamespace(mpu=mpu)
-        monkeypatch.setitem(sys.modules, "megatron", megatron)
-        monkeypatch.setitem(sys.modules, "megatron.core", core)
-        monkeypatch.setattr(megatron, "core", core, raising=False)
-        return mpu
+    def install(**kwargs):
+        from tests.utils.agentic_obs.helpers import install_fake_mpu
+
+        return install_fake_mpu(monkeypatch, **kwargs)
 
     from relax.utils.agentic_obs import train_hooks
 
@@ -164,48 +48,6 @@ def fake_mpu(monkeypatch):
     yield install
     train_hooks.close_train_appenders()
     close_observation_writers()
-
-
-def _train_args(tmp_path: Path, **overrides: Any) -> Namespace:
-    args = {
-        "dump_agentic_obs": str(tmp_path),
-        "agentic_obs_run_id": "run_test",
-        "agentic_obs_train_generation_id": "generation",
-        "dump_agentic_obs_media": False,
-        "dynamic_context_parallel": False,
-        "context_parallel_size": 1,
-        "n_samples_per_prompt": 1,
-        "rollout_batch_size": 1,
-        "advantage_estimator": "grpo",
-        "agentic_custom_advantage_path": None,
-        "reward_key": None,
-        "rollout_temperature": 1.0,
-        "rollout_top_p": 1.0,
-        "rollout_top_k": -1,
-        "rollout_max_response_len": None,
-        "rollout_stop": None,
-        "rollout_stop_token_ids": None,
-        "rollout_skip_special_tokens": False,
-        "eval_reward_key": None,
-        "sglang_enable_deterministic_inference": False,
-    }
-    args.update(overrides)
-    return Namespace(**args)
-
-
-def _rollout_data(export_ids: list[int], **overrides: Any) -> dict[str, Any]:
-    count = len(export_ids)
-    data = {
-        "sample_export_ids": [torch.tensor(export_id) for export_id in export_ids],
-        "agentic_group_ids": [f"group-{export_id}" for export_id in export_ids],
-        "response_lengths": [4] * count,
-        "total_lengths": [6] * count,
-        "loss_masks": [torch.ones(4, dtype=torch.int) for _ in range(count)],
-        "advantages": [torch.full((4,), 0.5) for _ in range(count)],
-        "returns": [torch.full((4,), 2.0) for _ in range(count)],
-    }
-    data.update(overrides)
-    return data
 
 
 def _emit_update(args, rollout_id, data, step_id=0, successful=True):
@@ -277,7 +119,7 @@ def _session_observation_fixture(tmp_path):
     from relax.agentic.session import service
 
     shard = object.__new__(service.AgenticSessionShard.__ray_metadata__.modified_class)
-    shard.args = _obs_args(
+    shard.args = helpers.obs_args(
         tmp_path,
         agentic_session_lifecycle=False,
         partial_rollout=True,
@@ -286,7 +128,7 @@ def _session_observation_fixture(tmp_path):
         use_slime_router=False,
     )
     shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
-    shard._generation_backend = SimpleNamespace(abort_request=AsyncMock(), tokenizer=_FakeTokenizer())
+    shard._generation_backend = SimpleNamespace(abort_request=AsyncMock(), tokenizer=helpers.FakeTokenizer())
     shard._notify_state_change = lambda group=None: None
     shard._train_generation_open = True
     shard._agent_cleanup_tasks = set()
@@ -310,10 +152,10 @@ def test_session_export_to_audit_cli_carries_the_completion_version(tmp_path, ro
     # The implicit export path hashes the template state through the compiler.
     shard._generation_backend = SimpleNamespace(
         abort_request=AsyncMock(),
-        tokenizer=_FakeTokenizer(),
+        tokenizer=helpers.FakeTokenizer(),
         compiler=SimpleNamespace(apply_chat_template_kwargs={}),
     )
-    forest, leaf_hash = _two_turn_forest()
+    forest, leaf_hash = helpers.two_turn_forest()
     forest.session_id = session.session_id
     session.forest = forest
     # forest.lineage includes the synthetic root at index 0, so the two resp
@@ -418,14 +260,14 @@ def test_trajectory_stream_carries_weight_version_spans(tmp_path, rollout_module
     from relax.utils.agentic_obs import train_hooks
 
     fake_mpu()
-    args = _train_args(tmp_path, group_rm=False, reward_key="score")
+    args = helpers.train_args(tmp_path, group_rm=False, reward_key="score")
 
     async def scenario():
         inventory = InventoryRecorder(args, "train")
         shard, session = _session_observation_fixture(tmp_path)
         shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=15)
         shard._trajectory_recorder.next_sample_export_id()  # Exercise a nonzero low bit across the artifact boundary.
-        forest, leaf_hash = _two_turn_forest()
+        forest, leaf_hash = helpers.two_turn_forest()
         forest.lineage(leaf_hash)[2].weight_version_delta.append("v1")
         # forest.lineage includes the synthetic root at index 0, so the two resp
         # nodes sit at forest-side indices 2 and 4.
@@ -478,7 +320,7 @@ def test_trajectory_stream_carries_weight_version_spans(tmp_path, rollout_module
     _emit_update(
         args,
         7,
-        _rollout_data(
+        helpers.rollout_data(
             [sample.sample_export_id],
             agentic_group_ids=["g"],
             response_lengths=[response_length],

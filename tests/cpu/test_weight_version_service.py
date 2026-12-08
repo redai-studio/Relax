@@ -9,7 +9,6 @@ import dataclasses
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
@@ -24,54 +23,13 @@ from relax.agentic.session.service import (
     _SessionRecord,
     _SessionResultCell,
 )
-from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest, check_messages
+from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest
 from relax.engine.lora_versions.manager import LoRAVersionManager
 from relax.engine.lora_versions.runtime import LoRAVersionRuntime
 from relax.utils.agentic_obs.version_audit import compute_sample_stats
 from relax.utils.types import WeightVersionSpan
 from tests.cpu.engine.lora_versions.test_manager import ENGINES, publish
-
-
-class _FakeTokenizer:
-    def encode(self, text, add_special_tokens=False):
-        del add_special_tokens
-        return [ord(ch) for ch in str(text)]
-
-    def decode(self, token_ids, skip_special_tokens=False):
-        del skip_special_tokens
-        return "".join(chr(token_id) for token_id in token_ids)
-
-
-def _forest_with_initial_obs(
-    *,
-    session_id: str,
-    messages: list[dict[str, Any]],
-    train_token_delta: list[int],
-    rollout_token_delta: list[int],
-    rollout_id: int = 0,
-    metadata: dict[str, Any] | None = None,
-    group_index: int | None = None,
-    index: int | None = None,
-    label: str | None = None,
-    train_metadata: dict[str, Any] | None = None,
-):
-    forest = SessionForest.create_empty(
-        session_id=session_id,
-        group_index=group_index,
-        index=index,
-        label=label,
-        train_metadata=train_metadata,
-        metadata=metadata,
-    )
-    initial_obs = forest.append_obs(
-        parent_state_hash=forest.root_state_hash,
-        rollout_id=rollout_id,
-        abort_count=0,
-        messages_delta=check_messages(messages),
-        train_token_delta=list(train_token_delta),
-        rollout_token_delta=list(rollout_token_delta),
-    )
-    return forest, initial_obs
+from tests.utils.agentic_obs import helpers
 
 
 def _shard_new():
@@ -149,7 +107,7 @@ def _committed(shard, session, ir):
     """Commit the terminal state and return (resp_node, sample)."""
     leaf = session.resp_state_hash_by_request_id[ir.request_id]
     return session.forest.nodes_by_hash[leaf], session.forest.build_sample(
-        leaf_state_hash=leaf, tokenizer=_FakeTokenizer()
+        leaf_state_hash=leaf, tokenizer=helpers.FakeTokenizer()
     )
 
 
@@ -400,8 +358,8 @@ async def test_spans_survive_abort_requeue_and_commit():
     shard, _group, session, ir = _router_recovery_shard()
     shard.args.agentic_reasoning_parser = None
     shard.args.agentic_tool_call_parser = None
-    shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
-    forest, observation = _forest_with_initial_obs(
+    shard._generation_backend = SimpleNamespace(tokenizer=helpers.FakeTokenizer())
+    forest, observation = helpers.forest_with_initial_obs(
         session_id=session.session_id,
         messages=[{"role": "user", "content": "p"}],
         train_token_delta=[112],
@@ -436,8 +394,8 @@ async def test_committed_sample_keeps_attempt_ordinals_after_an_empty_attempt():
     shard, _group, session, ir = _router_recovery_shard()
     shard.args.agentic_reasoning_parser = None
     shard.args.agentic_tool_call_parser = None
-    shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
-    forest, observation = _forest_with_initial_obs(
+    shard._generation_backend = SimpleNamespace(tokenizer=helpers.FakeTokenizer())
+    forest, observation = helpers.forest_with_initial_obs(
         session_id=session.session_id,
         messages=[{"role": "user", "content": "p"}],
         train_token_delta=[112],
@@ -469,8 +427,8 @@ async def test_committed_sample_keeps_an_unknown_terminal_attempt_unknown():
     shard, _group, session, ir = _router_recovery_shard()
     shard.args.agentic_reasoning_parser = None
     shard.args.agentic_tool_call_parser = None
-    shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
-    forest, observation = _forest_with_initial_obs(
+    shard._generation_backend = SimpleNamespace(tokenizer=helpers.FakeTokenizer())
+    forest, observation = helpers.forest_with_initial_obs(
         session_id=session.session_id,
         messages=[{"role": "user", "content": "p"}],
         train_token_delta=[112],

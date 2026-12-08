@@ -9,7 +9,6 @@ import asyncio
 import dataclasses
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import AsyncMock
 
 import numpy as np
@@ -22,51 +21,10 @@ from relax.agentic.session.service import (
     _SessionRecord,
     _SessionResultCell,
 )
-from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest, check_messages
+from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest
 from relax.utils.agentic_obs.version_audit import compute_sample_stats
 from relax.utils.types import WeightVersionSpan
-
-
-class _FakeTokenizer:
-    def encode(self, text, add_special_tokens=False):
-        del add_special_tokens
-        return [ord(ch) for ch in str(text)]
-
-    def decode(self, token_ids, skip_special_tokens=False):
-        del skip_special_tokens
-        return "".join(chr(token_id) for token_id in token_ids)
-
-
-def _forest_with_initial_obs(
-    *,
-    session_id: str,
-    messages: list[dict[str, Any]],
-    train_token_delta: list[int],
-    rollout_token_delta: list[int],
-    rollout_id: int = 0,
-    metadata: dict[str, Any] | None = None,
-    group_index: int | None = None,
-    index: int | None = None,
-    label: str | None = None,
-    train_metadata: dict[str, Any] | None = None,
-):
-    forest = SessionForest.create_empty(
-        session_id=session_id,
-        group_index=group_index,
-        index=index,
-        label=label,
-        train_metadata=train_metadata,
-        metadata=metadata,
-    )
-    initial_obs = forest.append_obs(
-        parent_state_hash=forest.root_state_hash,
-        rollout_id=rollout_id,
-        abort_count=0,
-        messages_delta=check_messages(messages),
-        train_token_delta=list(train_token_delta),
-        rollout_token_delta=list(rollout_token_delta),
-    )
-    return forest, initial_obs
+from tests.utils.agentic_obs import helpers
 
 
 def _shard_new():
@@ -198,8 +156,8 @@ async def test_cancelled_ir_spans_never_reach_any_stream():
     # Control IR: commits normally, spans land on the resp node.
     shard.args.agentic_reasoning_parser = None
     shard.args.agentic_tool_call_parser = None
-    shard._generation_backend = SimpleNamespace(tokenizer=_FakeTokenizer())
-    forest, observation = _forest_with_initial_obs(
+    shard._generation_backend = SimpleNamespace(tokenizer=helpers.FakeTokenizer())
+    forest, observation = helpers.forest_with_initial_obs(
         session_id=session.session_id,
         messages=[{"role": "user", "content": "p"}],
         train_token_delta=[112],
