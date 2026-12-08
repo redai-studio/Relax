@@ -72,11 +72,12 @@ def _compare(rank: int, store: str) -> None:
                     )
                 if packed is thd:
                     split_sections = (4, 1, 1, 1)
+                    expected_for_split, _ = common.a2a_cp_to_hp(x, sections, 2, group, cu, 24, packed)
                     split_actual, split_inv = gdn.a2a_cp_to_hp(
                         x, sections, 2, group, cu, 24, packed, split_sections=split_sections
                     )
                     torch.testing.assert_close(split_inv, inv, atol=0, rtol=0)
-                    expected_parts = torch.split(expected.transpose(0, 1), split_sections, dim=-1)
+                    expected_parts = torch.split(expected_for_split.transpose(0, 1), split_sections, dim=-1)
                     assert isinstance(split_actual, tuple) and len(split_actual) == 4
                     for got, want in zip(split_actual, expected_parts, strict=True):
                         assert got.is_contiguous()
