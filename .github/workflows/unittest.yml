@@ -99,6 +99,7 @@ jobs:
               -v "$jit_cache_dir:/jit-cache"
               --env TILELANG_CACHE_DIR=/jit-cache/tilelang
               --env TRITON_CACHE_DIR=/jit-cache/triton
+              --env TORCHINDUCTOR_CACHE_DIR=/jit-cache/inductor
             )
           else
             runtime_args=(
