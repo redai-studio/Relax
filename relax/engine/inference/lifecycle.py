@@ -79,12 +79,9 @@ def managed_weight_update(fn: Callable[..., Any]) -> Callable[..., Any]:
 
     @wraps(fn)
     def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
-        from relax.distributed.ray.inference_handle import ManagedRolloutHandle
-
-        handle = getattr(self, "rollout_manager", None)
-        if not isinstance(handle, ManagedRolloutHandle):
+        manager = getattr(self, "inference_manager", None)
+        if manager is None:
             return fn(self, *args, **kwargs)
-        manager = handle.inference_manager
         import ray
         import torch.distributed as dist
 
