@@ -15,6 +15,7 @@ from relax.utils.data.image_refs import (
     validate_image_ref_descriptor,
 )
 from relax.utils.data.kimi_k3 import build_kimi_k3_image_features
+from relax.utils.data.processing_utils import image_pixels_for_ipc
 from relax.utils.logging_utils import get_logger
 from relax.utils.multimodal.image_utils import load_image
 
@@ -69,10 +70,7 @@ def build_hf_image_features(processor: Any, images: list[Image.Image]) -> dict[s
     pixel_values = features["pixel_values"]
     if isinstance(pixel_values, np.ndarray):
         pixel_values = torch.from_numpy(pixel_values)
-    if pixel_values.dtype == torch.float32:
-        # Same rule as _BF16_DOWNCAST_KEYS and the K3 rebuild: downstream casts
-        # the encoder input to the vision tower's weight dtype.
-        pixel_values = pixel_values.to(torch.bfloat16)
+    pixel_values = image_pixels_for_ipc(processor, pixel_values)
     return {
         "pixel_values": pixel_values.contiguous(),
         "image_grid_thw": features["image_grid_thw"],

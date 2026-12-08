@@ -47,16 +47,27 @@ class RolloutWorker:
         # close() must still see the work if its caller is cancelled.
         return await asyncio.shield(task)
 
-    async def generate(self, rollout_id: int) -> None:
+    async def generate(self, rollout_id: int) -> bool | None:
         await self.coordinator.begin_round.remote()
         await self.manager.begin_rollout.remote(rollout_id)
-        await self._run("generate", rollout_id)
+        complete = await self._run("generate", rollout_id)
         await self.coordinator.complete_round.remote()
+        return complete
 
     async def eval(self, rollout_id: int) -> None:
         await self.coordinator.switch.remote(PHASE_GENERATE)
         await self.manager.begin_rollout.remote(rollout_id)
         await self._run("eval", rollout_id)
+
+    async def drain_eval_judges(self, *args, **kwargs) -> None:
+        await self._run("drain_eval_judges", *args, **kwargs)
+
+    def reset_data_window(self, timeout: float = 30.0) -> None:
+        from relax.engine.rollout.sglang_rollout import reset_data_window
+
+        if self._active:
+            raise RuntimeError("Rollout worker must be idle before resetting its data window")
+        reset_data_window(timeout)
 
     async def save(self, rollout_id: int) -> None:
         await self._run("save", rollout_id)
@@ -89,4 +100,7 @@ class RolloutWorker:
         self._closed = True
         if self._active:
             await asyncio.gather(*tuple(self._active), return_exceptions=True)
-        detach_tq_client()
+        try:
+            await self.workload.close()
+        finally:
+            detach_tq_client()

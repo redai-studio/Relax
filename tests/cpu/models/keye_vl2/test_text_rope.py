@@ -39,6 +39,10 @@ def _provider(provider_type: type, cp_size: int, position_type: str = "rope") ->
 def test_keye_runtime_rope_contract(provider_type: type, cp_size: int, mode: str) -> None:
     provider = _provider(provider_type, cp_size, "mrope" if mode == "explicit_mrope" else "rope")
     args = SimpleNamespace(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         multimodal_keys=["image"] if mode == "multimodal" else None,
         cp_partition_mode="zigzag",
         is_vl_model=True,
@@ -138,7 +142,14 @@ def test_text_runtime_uses_real_packed_batch(
     config = _provider(provider_type, 2)
     # Actor's HF processor detection sets this even for a pure-text run.
     args = SimpleNamespace(
-        multimodal_keys=None, cp_partition_mode="zigzag", is_vl_model=True, uses_unsplit_forward=True
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
+        multimodal_keys=None,
+        cp_partition_mode="zigzag",
+        is_vl_model=True,
+        uses_unsplit_forward=True,
     )
     config.configure_runtime(args)
     monkeypatch.setattr(data, "get_args", lambda: args)

@@ -24,16 +24,6 @@ _HAS_FULL_PIPELINE = False
 try:
     import ray
 
-    if not ray.is_initialized():
-        try:
-            ray.init(num_cpus=8, ignore_reinit_error=True)
-        except ValueError as e:
-            if "When connecting to an existing cluster" in str(e):
-                # Already connected to an existing cluster
-                ray.init(ignore_reinit_error=True)
-            else:
-                raise
-
     from relax.engine.rewards import RewardExecutor, async_rm, batched_async_rm
     from relax.engine.rewards import registry as reward_registry
     from relax.utils.types import Sample
@@ -46,11 +36,8 @@ pytestmark = pytest.mark.skipif(not _HAS_FULL_PIPELINE, reason="Full pipeline re
 
 
 def _make_args(**overrides) -> SimpleNamespace:
-    """Mock args namespace with the same six keys existing tests use.
-
-    New router flags are intentionally absent from the defaults so these tests
-    double as a guard that the executor reads them with getattr.
-    """
+    """Mock args namespace with the reward fields the executor reads
+    directly."""
     defaults = {
         "rm_type": "openr1mm",
         "custom_rm_path": None,
@@ -58,6 +45,10 @@ def _make_args(**overrides) -> SimpleNamespace:
         "reward_num_workers": 4,
         "rm_url": None,
         "reward_key": None,
+        "rm_type_infer": False,
+        "rm_type_fallback": None,
+        "disable_eval_async_judge": False,
+        "defer_reward_to_post_process": False,
     }
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
@@ -97,7 +88,7 @@ def _preconfigure_logging():
 
 
 @pytest.fixture(autouse=True)
-def _reset_state():
+def _reset_state(reward_ray_cluster: None):
     """Fresh executor singleton, clean warn/counter state, and a registry
     snapshot so in-test registrations do not leak across tests."""
     _kill_executor_workers()
