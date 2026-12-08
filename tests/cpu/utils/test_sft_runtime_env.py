@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from relax.engine.sft.runtime import sft_tq_num_shards
-from relax.utils.env import Envs, known_env_names
+from relax.utils.env import EnvProperty, Envs, known_env_names
 from relax.utils.utils import post_process_env
 
 
@@ -94,6 +94,19 @@ def test_post_process_env_preserves_elastic_node_group(monkeypatch, driver_group
     runtime_env = post_process_env(_make_args(), {"env_vars": env_vars})
 
     assert runtime_env["env_vars"].get("RELAX_ELASTIC_NODE_GROUP") == expected_group
+
+
+def test_post_process_env_forwards_only_opted_in_bindings(monkeypatch):
+    monkeypatch.setattr(Envs, "TEST_FLAG", EnvProperty("TEST_DRIVER_FLAG", bool, propagate=True), raising=False)
+    monkeypatch.setenv("TEST_DRIVER_FLAG", "off")
+    monkeypatch.setenv("LOCAL_RANK", "3")
+    monkeypatch.delenv("RELAX_PROPAGATE_ENV_VARS", raising=False)
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+
+    env = post_process_env(_make_args(), {})["env_vars"]
+
+    assert env["TEST_DRIVER_FLAG"] == "off"
+    assert "LOCAL_RANK" not in env
 
 
 def test_post_process_env_propagates_kernel_cache_session(monkeypatch):
