@@ -55,15 +55,16 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
         self._task.set_user_properties(relax_repo_root=str(repo_root))
 
         # ClearML falls back to JSON for keys containing characters such as "." or "#".
-        config_json = json.dumps(vars(args), ensure_ascii=False, indent=2, default=str)
-        self._task.connect_configuration(json.loads(config_json), name="Hyperparameters")
-        self._task.connect_configuration(
-            {
-                "repo_root": str(repo_root),
-                "config json": config_json,
-            },
-            name="config",
-        )
+        config_json = self._safe_json(vars(args))
+        if config_json is not None:
+            self._task.connect_configuration(json.loads(config_json), name="Hyperparameters")
+            self._task.connect_configuration(
+                {
+                    "repo_root": str(repo_root),
+                    "config json": config_json,
+                },
+                name="config",
+            )
         self._task.connect_configuration(
             {"git log": self._run_git_command(["git", "--no-pager", "log", "-8"], repo_root)},
             name="git log",
@@ -72,6 +73,14 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
             {"git status": self._run_git_command(["git", "status"], repo_root)},
             name="git status",
         )
+
+    @staticmethod
+    def _safe_json(value: dict) -> str | None:
+        try:
+            return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+        except (TypeError, ValueError, RecursionError) as error:
+            logger.warning("Skipping ClearML configuration after serialization failed (%s).", type(error).__name__)
+            return None
 
     def __init__(self, args):
         assert args.use_clearml, f"{args.use_clearml=}"

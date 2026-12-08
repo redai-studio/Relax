@@ -91,10 +91,12 @@ def test_clearml_serializes_nested_runtime_values_without_mutating_args(args, mo
     assert args.sources["model.py"]["path"] == Path("model.py")
 
 
-@pytest.mark.parametrize("failure", ["url", "enqueue", "queue_full", "configuration"])
+@pytest.mark.parametrize("failure", ["url", "enqueue", "queue_full", "configuration", "serialization"])
 def test_metadata_failure_preserves_metrics(args, monkeypatch, adapter_class, failure):
     task = install_task(monkeypatch)
-    if failure == "configuration":
+    if failure == "serialization":
+        args.sources = {("model", 0): "model.py"}
+    elif failure == "configuration":
         task.connect_configuration.side_effect = ValueError("configuration rejected")
     elif failure == "url":
         task.get_output_log_web_page.side_effect = OSError("unavailable")
@@ -105,6 +107,8 @@ def test_metadata_failure_preserves_metrics(args, monkeypatch, adapter_class, fa
     monkeypatch.setitem(sys.modules, "numpy", SimpleNamespace(floating=float, integer=int))
     monkeypatch.setitem(sys.modules, "pandas", SimpleNamespace(DataFrame=type("DataFrame", (), {})))
     adapter = adapter_class(args)
+    if failure == "serialization":
+        assert {call.kwargs["name"] for call in task.connect_configuration.call_args_list} == {"git log", "git status"}
     adapter.log({"train/loss": 0.5}, step=7)
     task.get_logger.return_value.report_scalar.assert_called_once_with(
         title="train", series="loss", value=0.5, iteration=7
