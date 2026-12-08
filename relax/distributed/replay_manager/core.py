@@ -471,8 +471,43 @@ class ReplayManager:
         if unknown:
             raise KeyError(f"Unsupported replay fields: {sorted(unknown)}")
         fields = {}
-        if samples[0].rollout_routed_experts is not None:
-            fields["rollout_routed_experts"] = [sample.rollout_routed_experts for sample in samples]
+        moe_required = FIELDS["moe"] in required_fields
+        if moe_required or samples[0].rollout_routed_experts is not None:
+            template = next(
+                (sample.rollout_routed_experts for sample in samples if sample.rollout_routed_experts is not None),
+                None,
+            )
+            if template is None:
+                if moe_required:
+                    raise RuntimeError(
+                        "rollout routing replay is enabled but no sample carries rollout_routed_experts; "
+                        "verify SGLang's enable_return_routed_experts and that the samples reached TQ."
+                    )
+                return fields
+            import numpy as np
+
+            # Keep the TQ column rectangular. A missing capture on a sample that
+            # still contributes to the loss is an error. A sample with no
+            # supervised token may use a zero placeholder, but it must span the
+            # same seq_len - 1 rows the consumer expects (total_lengths is
+            # len(sample.tokens)); a single row makes strict replay abort the
+            # whole mixed batch.
+            width = int(np.prod(template.shape[1:])) if template.ndim > 1 else 1
+            fields["rollout_routed_experts"] = []
+            for index, sample in enumerate(samples):
+                routes = sample.rollout_routed_experts
+                if routes is None:
+                    if sample.effective_response_length > 0:
+                        raise RuntimeError(
+                            f"rollout routing replay is enabled but sample {index} has no "
+                            "rollout_routed_experts while it still contributes to the loss "
+                            f"(status={getattr(sample, 'status', None)!r}, "
+                            f"response_length={getattr(sample, 'response_length', 0)}); "
+                            "the SGLang routed-experts capture failed. Refusing to replay expert 0."
+                        )
+                    rows = max(len(sample.tokens) - 1, 0)
+                    routes = np.zeros((rows, width), dtype=template.dtype)
+                fields["rollout_routed_experts"].append(routes)
         return fields
 
     def handles(self, field: str) -> bool:
@@ -498,8 +533,14 @@ class ReplayManager:
             raise KeyError(field)
         # Preserve the original CPU/int32 jagged wire format, including when
         # other TensorDict fields are being packed onto a requested device.
+        # Derive the flattened width from the trailing dims instead of
+        # reshape(rows, -1): a legitimate zero-row capture (a completed
+        # prompt-only sample with no response) has no elements to infer -1
+        # from and would otherwise abort the whole batch before replay.
         tensors = [
-            torch.from_numpy(np.ascontiguousarray(value.reshape(value.shape[0], -1))).to(torch.int32)
+            torch.from_numpy(
+                np.ascontiguousarray(value.reshape(value.shape[0], int(np.prod(value.shape[1:], dtype=np.int64))))
+            ).to(torch.int32)
             for value in values
         ]
         return torch.nested.as_nested_tensor(tensors, layout=torch.jagged)

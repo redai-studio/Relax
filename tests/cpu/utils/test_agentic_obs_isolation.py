@@ -45,6 +45,10 @@ def test_session_export_compacts_incrementally_before_publishing(observe, failur
         if isinstance(node, ast.FunctionDef) and node.name == "_build_session_export_transport"
     ]
     cls.bases, cls.decorator_list = [], []
+    # The extracted method calls these module-level helpers for the inline R3
+    # export shape check; bind them alongside the isolated class.
+    helper_names = {"_allows_routing_replay_mismatch", "_validate_inline_r3_export_shape"}
+    helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in helper_names]
     hashes = iter(["leaf", "missing" if failure == "validation" else "leaf", "leaf", "leaf"])
     scope = {
         "copy": copy,
@@ -57,7 +61,8 @@ def test_session_export_compacts_incrementally_before_publishing(observe, failur
         "normalize_template_kwargs": lambda value: value,
         "replay_manager": NS(replay_data_manager=NS(uses_references=False)),
     }
-    exec("from __future__ import annotations\n" + ast.unparse(cls), scope)
+    source = ast.unparse(cls) + "".join("\n\n" + ast.unparse(node) for node in helpers)
+    exec("from __future__ import annotations\n" + source, scope)
     shard = scope["AgenticSessionShard"]()
     shard.args = NS(use_rollout_routing_replay=failure == "routing", num_layers=1, moe_router_topk=1)
     shard._generation_backend = NS(compiler=NS(apply_chat_template_kwargs={}))

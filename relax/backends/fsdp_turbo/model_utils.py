@@ -8,6 +8,8 @@ local sequence shards, and SFT statistics are reduced over the CP group.
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 import types
@@ -309,18 +311,34 @@ def compute_rollout_log_probs(
     microbatches: Sequence[Sequence[int]],
     device: torch.device,
     temperature: float = 1.0,
+    routing_replay: Any | None = None,
+    rollout_id: int | None = None,
 ) -> list[torch.Tensor]:
     """Recompute response log-probs when rollout log-probs are not reused."""
     model.eval()
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     response_lengths = rollout_data["response_lengths"]
+    _, _, ulysses_size = _ulysses_cp_context()
     log_probs: list[torch.Tensor | None] = [None] * len(tokens)
     # Retained eval graphs can exhaust HBM and hang the NPU at the next HCCL collective.
     with torch.no_grad():
         for microbatch in microbatches:
             input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-            token_log_probs = _forward_token_log_probs(model, input_ids, attention_mask, temperature=temperature)
+            if routing_replay is not None:
+                routing_replay.begin_padded(
+                    rollout_data,
+                    microbatch,
+                    input_ids.shape[1],
+                    device,
+                    rollout_id=rollout_id,
+                    cp_size=ulysses_size,
+                )
+            try:
+                token_log_probs = _forward_token_log_probs(model, input_ids, attention_mask, temperature=temperature)
+            finally:
+                if routing_replay is not None:
+                    routing_replay.clear()
             for row, sample_index in enumerate(microbatch):
                 log_probs[sample_index] = _slice_response_log_probs(
                     token_log_probs,
@@ -332,6 +350,315 @@ def compute_rollout_log_probs(
     return [lp for lp in log_probs if lp is not None]
 
 
+_CONSISTENCY_BUCKETS = (1, 4, 16, 64)
+_CONSISTENCY_BUCKET_NAMES = ("0", "1_3", "4_15", "16_63", "64p")
+
+
+def _empty_consistency_metrics() -> dict[str, float]:
+    """Uniform zero-valued key set for ranks with no supervised tokens.
+
+    The actor all-reduces one flat tensor built from this key set, so every
+    data-group rank must contribute the same keys even when its local
+    microbatch is empty.
+    """
+    metrics: dict[str, float] = {
+        "train_rollout_prob_count": 0.0,
+        "train_rollout_prob_abs_max": 0.0,
+        "train_rollout_logprob_abs_max": 0.0,
+        "train_rollout_prob_max_microbatch_abs_p99": 0.0,
+        "train_rollout_logprob_max_microbatch_abs_p99": 0.0,
+    }
+    for prefix in ("prob", "logprob"):
+        for suffix in ("sum_x", "sum_y", "sum_xy", "sum_x2", "sum_y2"):
+            metrics[f"train_rollout_{prefix}_{suffix}"] = 0.0
+    for name in _CONSISTENCY_BUCKET_NAMES:
+        metrics[f"train_rollout_bucket_count_{name}"] = 0.0
+        metrics[f"train_rollout_prob_abs_sum_{name}"] = 0.0
+        metrics[f"train_rollout_logprob_abs_sum_{name}"] = 0.0
+    return metrics
+
+
+def _masked_cat(values: Sequence[torch.Tensor], masks: Sequence[torch.Tensor]) -> torch.Tensor | None:
+    """Concatenate the valid entries of per-sample tensors."""
+    parts: list[torch.Tensor] = []
+    for value, mask in zip(values, masks):
+        flat_mask = mask.reshape(-1).to(dtype=torch.bool)
+        if flat_mask.any():
+            parts.append(value.reshape(-1)[flat_mask])
+    if not parts:
+        return None
+    return torch.cat(parts)
+
+
+def _pearson_from_sums(
+    n: float,
+    sx: float,
+    sy: float,
+    sxy: float,
+    sx2: float,
+    sy2: float,
+    *,
+    minimum_n: float = 2.0,
+) -> float:
+    # Step-level sums are scaled by the data-group denominator, so their n is a
+    # scaled count rather than an integer; Pearson is invariant under that
+    # uniform scaling. The caller passes minimum_n=0 there and relies on the
+    # variance denominator, while a per-microbatch n=1 stays undefined. The
+    # accumulators are centered by a shared reference (see
+    # consistency_reference_stats) so this raw-moment formula stays stable.
+    if n < minimum_n:
+        return float("nan")
+    numerator = n * sxy - sx * sy
+    variance_x = n * sx2 - sx * sx
+    variance_y = n * sy2 - sy * sy
+    denominator = math.sqrt(max(variance_x, 0.0) * max(variance_y, 0.0))
+    if denominator <= 0.0:
+        return float("nan")
+    return numerator / denominator
+
+
+def consistency_reference_stats(
+    rollout_data: Mapping[str, Any], device: torch.device, group: Any
+) -> dict[str, float] | None:
+    """Data-group means used to center the Pearson accumulators.
+
+    FP32 raw moments of log-probs near -1 lose the tiny variance to
+    cancellation in ``n*sum(x^2) - sum(x)^2``. Centering every microbatch and
+    rank by the same global means keeps the second moments representable while
+    the reduction stays in FP32 (NPU collectives reject float64).
+    """
+    train = rollout_data.get("log_probs")
+    rollout = rollout_data.get("rollout_log_probs")
+    masks = rollout_data.get("loss_masks") or []
+    sums = torch.zeros(5, dtype=torch.float32, device=device)
+    if train is not None and rollout is not None:
+        for index, mask in enumerate(masks):
+            if index >= len(train) or index >= len(rollout):
+                continue
+            mask = mask.to(device=device, dtype=torch.bool).reshape(-1)
+            x = train[index].to(device=device, dtype=torch.float32).reshape(-1)
+            y = rollout[index].to(device=device, dtype=torch.float32).reshape(-1)
+            if mask.numel() != x.numel() or mask.numel() != y.numel() or not mask.any():
+                continue
+            x = x[mask]
+            y = y[mask]
+            sums[0] += x.numel()
+            sums[1] += x.sum()
+            sums[2] += y.sum()
+            sums[3] += x.exp().sum()
+            sums[4] += y.exp().sum()
+    dist.all_reduce(sums, group=group)
+    count = float(sums[0])
+    if count <= 0:
+        return None
+    return {
+        "logprob_x": float(sums[1]) / count,
+        "logprob_y": float(sums[2]) / count,
+        "prob_x": float(sums[3]) / count,
+        "prob_y": float(sums[4]) / count,
+    }
+
+
+def _moment_sums(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    ref_x: float,
+    ref_y: float,
+) -> tuple[float, float, float, float, float]:
+    """Raw sums of one centered pair ``(sx, sy, sxy, sx2, sy2)``."""
+    centered_x = x - ref_x
+    centered_y = y - ref_y
+    return (
+        float(centered_x.sum()),
+        float(centered_y.sum()),
+        float((centered_x * centered_y).sum()),
+        float((centered_x * centered_x).sum()),
+        float((centered_y * centered_y).sum()),
+    )
+
+
+def _consistency_micro_metrics(
+    train_side: Sequence[torch.Tensor],
+    rollout_side: Sequence[torch.Tensor],
+    masks: Sequence[torch.Tensor],
+    *,
+    microbatch: Sequence[int],
+    rollout_id: int | None,
+    shifts: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    """Centered sums for step-level Pearson/bucket stats plus a per-microbatch
+    log.
+
+    Sums and counts share the caller's metric_scale, so mean and Pearson ratios
+    are unchanged. ``shifts`` holds the data-group means used to center both
+    sides for the step-level accumulators; per-microbatch diagnostic pearsons
+    re-center on the microbatch itself. Without shifts each microbatch centers
+    by its own mean. Max keys and the max-over-microbatches p99 keys are
+    reduced with MAX by the caller. The p99 key is the largest per-microbatch
+    p99, not the step-level p99 over all tokens, so it is named
+    ``max_microbatch_abs_p99``; per-microbatch values are also logged for the
+    first few rollouts so a long-response run exposes where the error
+    accumulates.
+    """
+    if not train_side or not rollout_side or len(train_side) != len(masks) or len(rollout_side) != len(masks):
+        return _empty_consistency_metrics()
+    train_logprobs = _masked_cat(train_side, masks)
+    rollout_logprobs = _masked_cat(rollout_side, masks)
+    if train_logprobs is None or rollout_logprobs is None or train_logprobs.numel() == 0:
+        return _empty_consistency_metrics()
+    device = train_logprobs.device
+    train_logprobs = train_logprobs.float()
+    rollout_logprobs = rollout_logprobs.float()
+    train_probs = train_logprobs.exp()
+    rollout_probs = rollout_logprobs.exp()
+
+    positions = []
+    for mask in masks:
+        flat_mask = mask.reshape(-1).to(dtype=torch.bool)
+        if flat_mask.any():
+            positions.append(torch.arange(flat_mask.numel(), device=device)[flat_mask])
+    position = torch.cat(positions) if positions else torch.empty(0, dtype=torch.long, device=device)
+
+    prob_abs = (train_probs - rollout_probs).abs()
+    lp_abs = (train_logprobs - rollout_logprobs).abs()
+
+    n = float(train_probs.numel())
+    if shifts is None:
+        # Center each side by its own mean so the FP32 second moments keep the
+        # (possibly tiny) variance instead of cancelling against ~1 values.
+        prob_ref_x = float(train_probs.double().mean())
+        prob_ref_y = float(rollout_probs.double().mean())
+        lp_ref_x = float(train_logprobs.double().mean())
+        lp_ref_y = float(rollout_logprobs.double().mean())
+    else:
+        prob_ref_x = float(shifts["prob_x"])
+        prob_ref_y = float(shifts["prob_y"])
+        lp_ref_x = float(shifts["logprob_x"])
+        lp_ref_y = float(shifts["logprob_y"])
+    prob_sx, prob_sy, prob_sxy, prob_sx2, prob_sy2 = _moment_sums(train_probs, rollout_probs, prob_ref_x, prob_ref_y)
+    lp_sx, lp_sy, lp_sxy, lp_sx2, lp_sy2 = _moment_sums(train_logprobs, rollout_logprobs, lp_ref_x, lp_ref_y)
+
+    metrics = {
+        "train_rollout_prob_count": n,
+        "train_rollout_prob_sum_x": prob_sx,
+        "train_rollout_prob_sum_y": prob_sy,
+        "train_rollout_prob_sum_xy": prob_sxy,
+        "train_rollout_prob_sum_x2": prob_sx2,
+        "train_rollout_prob_sum_y2": prob_sy2,
+        "train_rollout_logprob_sum_x": lp_sx,
+        "train_rollout_logprob_sum_y": lp_sy,
+        "train_rollout_logprob_sum_xy": lp_sxy,
+        "train_rollout_logprob_sum_x2": lp_sx2,
+        "train_rollout_logprob_sum_y2": lp_sy2,
+        "train_rollout_prob_abs_max": float(prob_abs.max()),
+        "train_rollout_logprob_abs_max": float(lp_abs.max()),
+        "train_rollout_prob_max_microbatch_abs_p99": float(torch.quantile(prob_abs.cpu(), 0.99)),
+        "train_rollout_logprob_max_microbatch_abs_p99": float(torch.quantile(lp_abs.cpu(), 0.99)),
+    }
+
+    # right=True puts values equal to a boundary into the bucket named by that
+    # boundary (position 1 -> "1_3", 4 -> "4_15", 16 -> "16_63", 64 -> "64p").
+    bucket_ids = torch.bucketize(position, torch.tensor(_CONSISTENCY_BUCKETS, device=device), right=True)
+    bucket_summary: dict[str, dict[str, float]] = {}
+    for index, name in enumerate(_CONSISTENCY_BUCKET_NAMES):
+        selected = bucket_ids == index
+        count = int(selected.sum())
+        metrics[f"train_rollout_bucket_count_{name}"] = float(count)
+        if count:
+            prob_selected = prob_abs[selected]
+            lp_selected = lp_abs[selected]
+            metrics[f"train_rollout_prob_abs_sum_{name}"] = float(prob_selected.sum())
+            metrics[f"train_rollout_logprob_abs_sum_{name}"] = float(lp_selected.sum())
+            bucket_summary[name] = {
+                "count": count,
+                "prob_abs_mean": float(prob_selected.mean()),
+                "prob_abs_max": float(prob_selected.max()),
+                "logprob_abs_mean": float(lp_selected.mean()),
+                "logprob_abs_max": float(lp_selected.max()),
+            }
+        else:
+            metrics[f"train_rollout_prob_abs_sum_{name}"] = 0.0
+            metrics[f"train_rollout_logprob_abs_sum_{name}"] = 0.0
+
+    if rollout_id is None or int(rollout_id) < 3:
+        # Diagnose each microbatch against its own means: the shared step-level
+        # center can sit far from a rank's microbatch, which re-introduces the
+        # FP32 cancellation the accumulators were centered to avoid.
+        local_prob_sums = _moment_sums(
+            train_probs,
+            rollout_probs,
+            float(train_probs.double().mean()),
+            float(rollout_probs.double().mean()),
+        )
+        local_lp_sums = _moment_sums(
+            train_logprobs,
+            rollout_logprobs,
+            float(train_logprobs.double().mean()),
+            float(rollout_logprobs.double().mean()),
+        )
+        summary = {
+            "rollout": None if rollout_id is None else int(rollout_id),
+            "mb": [int(index) for index in microbatch],
+            "n": int(n),
+            "train_logprob_mean": lp_ref_x + lp_sx / n,
+            "rollout_logprob_mean": lp_ref_y + lp_sy / n,
+            "train_prob_mean": prob_ref_x + prob_sx / n,
+            "rollout_prob_mean": prob_ref_y + prob_sy / n,
+            "prob_pearson": _pearson_from_sums(n, *local_prob_sums),
+            "prob_abs_max": metrics["train_rollout_prob_abs_max"],
+            "prob_abs_p99": metrics["train_rollout_prob_max_microbatch_abs_p99"],
+            "logprob_pearson": _pearson_from_sums(n, *local_lp_sums),
+            "logprob_abs_max": metrics["train_rollout_logprob_abs_max"],
+            "logprob_abs_p99": metrics["train_rollout_logprob_max_microbatch_abs_p99"],
+            "buckets": bucket_summary,
+        }
+        logger.info("[fsdp_turbo] consistency %s", json.dumps(summary, sort_keys=True))
+    return metrics
+
+
+def finalize_consistency_metrics(metrics: dict[str, float]) -> None:
+    """Convert accumulated centered sums into step-level ratios in place.
+
+    Called after the data-group all-reduce. The centered sums and counts are
+    removed so the step log keeps only interpretable values.
+    """
+    count = metrics.pop("train_rollout_prob_count", None)
+    if count is None:
+        return
+    n = float(count)
+    keys = {
+        "prob": (
+            "train_rollout_prob_sum_x",
+            "train_rollout_prob_sum_y",
+            "train_rollout_prob_sum_xy",
+            "train_rollout_prob_sum_x2",
+            "train_rollout_prob_sum_y2",
+        ),
+        "logprob": (
+            "train_rollout_logprob_sum_x",
+            "train_rollout_logprob_sum_y",
+            "train_rollout_logprob_sum_xy",
+            "train_rollout_logprob_sum_x2",
+            "train_rollout_logprob_sum_y2",
+        ),
+    }
+    for label, names in keys.items():
+        values = [metrics.pop(name, None) for name in names]
+        if any(value is None for value in values):
+            continue
+        metrics[f"train_rollout_{label}_pearson"] = _pearson_from_sums(n, *values, minimum_n=0.0)
+    for name in _CONSISTENCY_BUCKET_NAMES:
+        bucket_count = metrics.pop(f"train_rollout_bucket_count_{name}", None)
+        prob_sum = metrics.pop(f"train_rollout_prob_abs_sum_{name}", None)
+        lp_sum = metrics.pop(f"train_rollout_logprob_abs_sum_{name}", None)
+        if bucket_count is None or bucket_count <= 0.0:
+            continue
+        if prob_sum is not None:
+            metrics[f"train_rollout_prob_abs_diff_{name}"] = prob_sum / bucket_count
+        if lp_sum is not None:
+            metrics[f"train_rollout_logprob_abs_diff_{name}"] = lp_sum / bucket_count
+
+
 def grpo_microbatch_loss(
     model: torch.nn.Module,
     args,
@@ -341,6 +668,9 @@ def grpo_microbatch_loss(
     *,
     step_sample_count: float | None = None,
     step_token_count: float | None = None,
+    routing_replay: Any | None = None,
+    rollout_id: int | None = None,
+    consistency_shifts: Mapping[str, float] | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute GRPO clipped-surrogate loss for one microbatch.
 
@@ -355,11 +685,31 @@ def grpo_microbatch_loss(
     advantages = rollout_data["advantages"]
     old_log_probs = rollout_data["rollout_log_probs" if args.use_rollout_logprobs else "log_probs"]
 
+    if routing_replay is not None:
+        # Drop any payload left by a previous microbatch; the forward below
+        # installs the current one. The actor clears it again after backward.
+        routing_replay.clear()
+
     input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+    if routing_replay is not None:
+        _, _, ulysses_size = _ulysses_cp_context()
+        routing_replay.begin_padded(
+            rollout_data,
+            microbatch,
+            input_ids.shape[1],
+            device,
+            rollout_id=rollout_id,
+            cp_size=ulysses_size,
+        )
     token_log_probs = _forward_token_log_probs(
         model, input_ids, attention_mask, temperature=float(args.rollout_temperature)
     )
 
+    train_side_log_probs = rollout_data.get("log_probs")
+    rollout_log_probs = rollout_data.get("rollout_log_probs")
+    train_side: list[torch.Tensor] = []
+    rollout_side: list[torch.Tensor] = []
+    consistency_masks: list[torch.Tensor] = []
     ratio_clipped_frac = 0.0
     pg_losses: list[torch.Tensor] = []
     sampled_nlls: list[torch.Tensor] = []
@@ -370,6 +720,22 @@ def grpo_microbatch_loss(
         old_logp = old_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype)
         adv = advantages[sample_index].to(device=new_logp.device, dtype=torch.float32)
         mask = loss_masks[sample_index].to(device=new_logp.device, dtype=torch.float32)
+
+        if train_side_log_probs is not None:
+            train_side.append(train_side_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype))
+        else:
+            # --use-rollout-logprobs without the mismatch recompute: the fresh
+            # training forward is the train-side reference.
+            train_side.append(new_logp.detach())
+        if rollout_log_probs is not None:
+            rollout_row = rollout_log_probs[sample_index]
+            if rollout_row.numel() != response_length:
+                raise ValueError(
+                    f"rollout_log_probs[{sample_index}] has {rollout_row.numel()} entries "
+                    f"but the response has {response_length} tokens"
+                )
+            rollout_side.append(rollout_row.to(device=new_logp.device, dtype=new_logp.dtype))
+        consistency_masks.append(mask)
 
         clip_eps = float(args.eps_clip)
         high = args.eps_clip_high
@@ -417,6 +783,18 @@ def grpo_microbatch_loss(
         "ratio_clipped_frac": ratio_clipped_frac,
         "sampled_nll": float(torch.stack(sampled_nlls).mean().item()),
     }
+    if args.get_mismatch_metrics:
+        with torch.no_grad():
+            metrics.update(
+                _consistency_micro_metrics(
+                    train_side,
+                    rollout_side,
+                    consistency_masks,
+                    microbatch=microbatch,
+                    rollout_id=rollout_id,
+                    shifts=consistency_shifts,
+                )
+            )
     return loss, metrics
 
 
@@ -1747,7 +2125,9 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     # peak, especially with fp32 master weights.
     with torch.device("meta"):
         model = Qwen4ExpForConditionalGeneration(model_config)
-    if is_sft_mode(args):
+    # GRPO needs the patched FP32 router when rollout routing replay feeds the
+    # controller into the router forward; SFT already uses it for parity.
+    if is_sft_mode(args) or getattr(args, "use_rollout_routing_replay", False):
         router_fp32 = Envs.RELAX_SFT_ROUTER_FP32
         patched_routers = enable_qwen4_router_fp32(model) if router_fp32 else 0
         logger.info(f"[qwen4_exp] router precision: fp32={router_fp32} patched_modules={patched_routers}")

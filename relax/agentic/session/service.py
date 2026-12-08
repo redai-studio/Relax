@@ -62,6 +62,7 @@ from relax.agentic.session.replay import ReplayHoldings, validate_reference_expo
 from relax.agentic.session.state import (
     InflightRequest,
     MsgNode,
+    ReplaySkip,
     RequestKind,
     SessionForest,
     _merge_export_metadata,
@@ -302,6 +303,14 @@ def _decode_response_payload(
     return check_messages([message]), bool(tool_calls)
 
 
+def _allows_routing_replay_mismatch(args: Namespace) -> bool:
+    """Whether this run opted into router top-k fallback on capture
+    mismatch."""
+    return getattr(args, "train_backend", None) == "fsdp_turbo" and bool(
+        getattr(args, "routing_replay_allow_mismatch", False)
+    )
+
+
 def _decode_routed_experts(
     *,
     args: Namespace,
@@ -314,14 +323,24 @@ def _decode_routed_experts(
     import numpy as np
     import pybase64
 
-    return np.frombuffer(
+    values = np.frombuffer(
         pybase64.b64decode(str(encoded).encode("ascii")),
         dtype=np.int32,
-    ).reshape(
-        token_count - 1,
-        args.num_layers,
-        args.moe_router_topk,
     )
+    rows = max(token_count - 1, 0)
+    expected_shape = (rows, args.num_layers, args.moe_router_topk)
+    if values.size != rows * args.num_layers * args.moe_router_topk:
+        message = f"Routed-expert alignment mismatch: values.size={values.size} expected_shape={expected_shape}"
+        if not _allows_routing_replay_mismatch(args):
+            raise ValueError(message)
+        # A dedicated marker survives the forest merge and makes the
+        # training-side non-strict controller use the router's own top-k for
+        # the whole microbatch. A real zero-row capture (history length one
+        # before any token is generated) stays an ndarray and can still be
+        # extended by a later complete capture.
+        logger.warning("%s; marking routing replay skipped for this sample", message)
+        return ReplaySkip(layers=args.num_layers, topk=args.moe_router_topk)
+    return values.reshape(expected_shape)
 
 
 class AgenticChatRequestError(HTTPException):
@@ -1361,6 +1380,35 @@ async def _buffered_sse_events(
 
 class _NonFinalizableExportError(AgentExecutionError):
     """Controlled Session exit without an exportable committed response."""
+
+
+def _accept_inline_routed_experts(args: Namespace, ir: Any, result: Any) -> None:
+    """Decode and merge one full-delivery attempt into the IR lineage."""
+    token_count = len(ir.history_train_token_prefix) + len(ir.pending_token_delta)
+    routed_experts = _decode_routed_experts(args=args, meta_info=result.meta_info, token_count=token_count)
+    if getattr(args, "use_rollout_routing_replay", False) and result.new_tokens and routed_experts is None:
+        raise ValueError("Backend omitted routed experts for newly accepted tokens")
+    ir.pending_routed_experts = merge_routed_experts(
+        ir.pending_routed_experts,
+        routed_experts,
+        expected_rows=max(0, token_count - 1),
+    )
+
+
+def _validate_inline_r3_export_shape(
+    args: Namespace,
+    *,
+    expected_shape: tuple[int, ...],
+    actual_shape: tuple[int, ...] | None,
+) -> None:
+    """Allow a zero-row skip marker through non-strict inline R3 exports."""
+    if actual_shape == expected_shape:
+        return
+    if _allows_routing_replay_mismatch(args) and actual_shape is not None and actual_shape[0] == 0:
+        return
+    raise _NonFinalizableExportError(
+        f"R3 export routed-experts shape {actual_shape} does not match expected {expected_shape}"
+    )
 
 
 class SessionPhase(Enum):
@@ -3381,18 +3429,7 @@ class AgenticSessionShard:
             if session is not None and session.group.rollout_mode == "train":
                 session.replay.apply_response(self.args, ir, result)
             return
-        routed_experts = _decode_routed_experts(
-            args=self.args,
-            meta_info=result.meta_info,
-            token_count=len(ir.history_train_token_prefix) + len(ir.pending_token_delta),
-        )
-        if getattr(self.args, "use_rollout_routing_replay", False) and result.new_tokens and routed_experts is None:
-            raise ValueError("Backend omitted routed experts for newly accepted tokens")
-        ir.pending_routed_experts = merge_routed_experts(
-            ir.pending_routed_experts,
-            routed_experts,
-            expected_rows=max(0, len(ir.history_train_token_prefix) + len(ir.pending_token_delta) - 1),
-        )
+        _accept_inline_routed_experts(self.args, ir, result)
 
     def _context_exhausted_response_locked(
         self,
@@ -3717,10 +3754,11 @@ class AgenticSessionShard:
                 expected_shape = (len(sample_payload["tokens"]) - 1, self.args.num_layers, self.args.moe_router_topk)
                 routed_experts = sample_payload["rollout_routed_experts"]
                 actual_shape = None if routed_experts is None else routed_experts.shape
-                if actual_shape != expected_shape:
-                    raise _NonFinalizableExportError(
-                        f"R3 export routed-experts shape {actual_shape} does not match expected {expected_shape}"
-                    )
+                _validate_inline_r3_export_shape(
+                    self.args,
+                    expected_shape=expected_shape,
+                    actual_shape=actual_shape,
+                )
         # Publish trajectories only after every export has passed validation.
         for state_hash, export_payload in prepared:
             sample_payload = export_payload["sample_payload"]

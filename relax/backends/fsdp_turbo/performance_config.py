@@ -24,11 +24,16 @@ class PerformanceConfig:
 
 
 def optimizer_options(config):
+    result = {}
     options = config.relax_performance
-    if not options.adamw_fused:
-        return {}
-    if config.optimizer.optimizer_type.lower() != "adamw":
-        raise ValueError("relax_performance optimizer options require AdamW")
-    # Torch 2.10 supports fused AdamW on CPU as well as accelerator devices.
-    # Keep this opt-in: the old Torch 2.9 NPU environment is not validated.
-    return {"fused": True}
+    if options.adamw_fused:
+        if config.optimizer.optimizer_type.lower() != "adamw":
+            raise ValueError("relax_performance optimizer options require AdamW")
+        # Torch 2.10 supports fused AdamW on CPU as well as accelerator devices.
+        # Keep this opt-in: the old Torch 2.9 NPU environment is not validated.
+        result["fused"] = True
+    if config.optimizer.optimizer_type == "AdamWSwap":
+        state_keys = getattr(config.optimizer, "state_keys", None)
+        if state_keys is not None:
+            result["state_keys"] = state_keys
+    return result

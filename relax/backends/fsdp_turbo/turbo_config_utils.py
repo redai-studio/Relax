@@ -220,6 +220,19 @@ def validate_fsdp_turbo_args(args) -> None:
     is_sft = args.loss_type == "sft"
 
     problems: list[str] = []
+    if getattr(args, "use_routing_replay", False) and not getattr(args, "use_rollout_routing_replay", False):
+        problems.append(
+            "--use-routing-replay (train-side record/replay) is not implemented for fsdp_turbo; "
+            "use --use-rollout-routing-replay to replay the rollout engine's MoE top-k ids"
+        )
+    if getattr(args, "use_rollout_routing_replay", False):
+        from relax.utils.env import Envs
+
+        if not Envs.RELAX_SFT_ROUTER_FP32:
+            problems.append(
+                "--use-rollout-routing-replay requires RELAX_SFT_ROUTER_FP32=1 "
+                "(the replay-aware router implementation lives in router_precision.py)"
+            )
     save_interval = args.save_interval
     if isinstance(save_interval, (int, float)) and save_interval <= 0:
         problems.append("--save-interval must be positive")

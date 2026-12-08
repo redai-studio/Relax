@@ -2337,6 +2337,43 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="The rollout routing replay technique from https://arxiv.org/abs/2510.11370",
             )
             parser.add_argument(
+                "--routing-replay-allow-mismatch",
+                action="store_true",
+                default=False,
+                help="fsdp_turbo rollout routing replay: when the recorded and training "
+                "token layouts disagree, log a warning and fall back to the router's own "
+                "top-k instead of raising. Default is strict.",
+            )
+            parser.add_argument(
+                "--routing-replay-log-steps",
+                type=int,
+                default=0,
+                help="fsdp_turbo rollout routing replay: log the replay shape for the "
+                "first N replay setups/microbatches (0 disables).",
+            )
+            parser.add_argument(
+                "--routing-replay-dump-dir",
+                type=str,
+                default=None,
+                help="fsdp_turbo rollout routing replay: dump the first microbatch's "
+                "per-layer routing ids to this directory for debugging.",
+            )
+            parser.add_argument(
+                "--routing-replay-num-layers",
+                type=int,
+                default=None,
+                help="fsdp_turbo rollout routing replay: override the decoder layer "
+                "count used to validate routed-expert shapes (default: read the "
+                "HF text_config; set this for layer-reduced smoke runs).",
+            )
+            parser.add_argument(
+                "--routing-replay-topk",
+                type=int,
+                default=None,
+                help="fsdp_turbo rollout routing replay: override the MoE top-k used "
+                "to validate routed-expert shapes (default: read the HF text_config).",
+            )
+            parser.add_argument(
                 "--use-rollout-indexer-replay",
                 action="store_true",
                 default=False,
@@ -3457,6 +3494,46 @@ def _supports_mtp_repeated_layer(args) -> bool:
     return hasattr(TransformerConfig, "mtp_use_repeated_layer") and (
         build_layers_code is not None and "mtp_use_repeated_layer" in build_layers_code.co_names
     )
+
+
+def _normalize_routing_replay_model_shape(args) -> None:
+    """Fill ``num_layers``/``moe_router_topk`` for backends whose parser lacks
+    them.
+
+    SGLang's routed-experts decoder (``sglang_rollout.py``) needs the model
+    shape to validate ``meta_info["routed_experts"]``.  The Megatron parser
+    defines these flags; fsdp_turbo does not, so read them from the HF config
+    when rollout routing replay is enabled.  Layer-reduced smoke runs can pass
+    ``--routing-replay-num-layers``/``--routing-replay-topk`` explicitly.
+    """
+    if not getattr(args, "use_rollout_routing_replay", False):
+        return
+    num_layers = getattr(args, "routing_replay_num_layers", None) or getattr(args, "num_layers", None)
+    topk = getattr(args, "routing_replay_topk", None) or getattr(args, "moe_router_topk", None)
+    if num_layers and topk:
+        # Megatron already parsed both; keep the CLI values (and honor explicit
+        # routing-replay overrides) instead of replacing them from the config.
+        args.num_layers = int(num_layers)
+        args.moe_router_topk = int(topk)
+        return
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+    text_config = getattr(config, "text_config", config)
+    if not num_layers:
+        num_layers = getattr(text_config, "num_hidden_layers", None)
+    if not topk:
+        topk = getattr(text_config, "num_experts_per_tok", None)
+        if topk is None:
+            topk = getattr(text_config, "moe_router_topk", None)
+    if not num_layers or not topk:
+        raise ValueError(
+            "--use-rollout-routing-replay needs num_layers and moe_router_topk; "
+            f"cannot infer them from {args.hf_checkpoint} text_config. "
+            "Pass --routing-replay-num-layers/--routing-replay-topk explicitly."
+        )
+    args.num_layers = int(num_layers)
+    args.moe_router_topk = int(topk)
 
 
 def _normalize_mtp_only_training_args(args) -> None:
@@ -4591,9 +4668,13 @@ def relax_validate_args(args):
             assert not args.use_tis, "use_rollout_logprobs and use_tis cannot be set at the same time."
 
         if args.get_mismatch_metrics and args.advantage_estimator != "score_centering":
-            assert args.custom_tis_function_path is not None, (
-                "custom_tis_function_path must be set when get_mismatch_metrics is set"
-            )
+            # Only the Megatron loss computes mismatch/TIS metrics through the
+            # TIS callback path. fsdp_turbo compares train and rollout
+            # log-probs directly in grpo_microbatch_loss and needs no callback.
+            if args.train_backend == "megatron":
+                assert args.custom_tis_function_path is not None, (
+                    "custom_tis_function_path must be set when get_mismatch_metrics is set"
+                )
 
             if args.use_rollout_logprobs:
                 logger.info(
@@ -5012,6 +5093,8 @@ def relax_validate_args(args):
             raise ValueError(
                 "sft_metric_groups requires the built-in dataset. Remove --custom-dataset-class or disable grouping."
             )
+    if args.use_rollout_routing_replay:
+        _normalize_routing_replay_model_shape(args)
     if args.task_type == "embedding":
         from relax.utils.training.embedding import validate_embedding_args
 
