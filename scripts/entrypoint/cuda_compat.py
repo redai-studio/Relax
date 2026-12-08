@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Select the CUDA driver search path for a process on this node."""
 
+import argparse
 import json
 import os
 import re
@@ -54,7 +55,13 @@ def worker_python() -> str:
 
 
 def main() -> None:
-    if sys.argv[1:] == ["--ray-runtime-env"]:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ray-runtime-env", action="store_true", help="Update Ray runtime env JSON from stdin.")
+    mode.add_argument("--exec", dest="worker_args", nargs=argparse.REMAINDER, help="Forward all arguments to Python.")
+    args = parser.parse_args()
+
+    if args.ray_runtime_env:
         runtime_env = json.load(sys.stdin)
         # Send the selector with the job so even new workers can start without
         # a shared checkout. Ray activates the worker's Python environment first.
@@ -68,10 +75,10 @@ def main() -> None:
         Path(os.environ.get("CUDA_HOME") or "/usr/local/cuda"),
         Path("/proc/driver/nvidia/version"),
     )
-    if sys.argv[1:2] == ["--exec"]:
+    if args.worker_args is not None:
         os.environ["LD_LIBRARY_PATH"] = library_path
         python = worker_python()
-        os.execv(python, [python, *sys.argv[2:]])
+        os.execv(python, [python, *args.worker_args])
     sys.stdout.write(library_path)
 
 
