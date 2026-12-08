@@ -1,9 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import argparse
+import ctypes
 import json
+import multiprocessing
 import os
+import signal
 import sys
+import time
 from dataclasses import make_dataclass
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -14,6 +18,114 @@ from relax.distributed.replay_manager.backend.sglang import run_reference_detoke
 
 
 pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
+
+
+def _shutdown_process_case(module, zombie):
+    import psutil
+
+    # A separate subreaper owns adopted descendants; pytest and PID 1 never
+    # acquire the deliberately unreaped zombie used by this regression.
+    assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    subreaper_pid = os.getpid()
+    context = multiprocessing.get_context("fork")
+
+    def interrupted(*_args):
+        raise TimeoutError("Subreaper interrupted; cleaning up descendants")
+
+    signal.signal(signal.SIGTERM, interrupted)
+
+    def exercise():
+        receiver, sender = context.Pipe(duplex=False)
+
+        def server():
+            child = os.fork()
+            if child == 0:
+                while True:
+                    signal.pause()
+            sender.send(child)
+            while True:
+                signal.pause()
+
+        process = context.Process(target=server)
+        process.start()
+        assert receiver.poll(2), "Server did not publish its child"
+        child = psutil.Process(receiver.recv())
+
+        def terminate_owned_tree(pid):
+            assert pid == process.pid
+            if zombie:
+                child.kill()
+            process.kill()
+            process.join(timeout=2)
+            assert not process.is_alive()
+            deadline = time.monotonic() + 2
+            expected = psutil.STATUS_ZOMBIE if zombie else psutil.STATUS_SLEEPING
+            while child.ppid() != subreaper_pid or child.status() != expected:
+                assert time.monotonic() < deadline, "Descendant was not adopted in the expected state"
+                time.sleep(0.01)
+            assert child.is_running()  # psutil also reports this for real zombies.
+
+        engine = module.SGLangEngine.__new__(module.SGLangEngine)
+        engine.args = SimpleNamespace(rollout_external=False)
+        engine.process = process
+        engine.server_host, engine.server_port = "127.0.0.1", 0
+        engine.unregister_from_router = lambda **_kwargs: None
+        # Isolate the vendor kill boundary using actual signals and ownership;
+        # process discovery, status, wait_procs and the product method are real.
+        module.kill_process_tree = terminate_owned_tree
+        try:
+            if zombie:
+                engine.shutdown_for_recovery(timeout=0.1)
+            else:
+                with pytest.raises(RuntimeError, match="SGLang server processes did not exit"):
+                    engine.shutdown_for_recovery(timeout=0.1)
+                assert child.status() == psutil.STATUS_SLEEPING
+        finally:
+            engine.process = None
+
+    caller = context.Process(target=exercise)
+    try:
+        caller.start()
+        caller.join(timeout=6)
+        assert not caller.is_alive(), "Shutdown subprocess timed out"
+        assert caller.exitcode == 0
+    finally:
+        # This disposable subreaper owns all descendants even if an assertion
+        # failed before publishing their PIDs. Kill, then reap every child.
+        deadline = time.monotonic() + 3
+        while True:
+            descendants = psutil.Process().children(recursive=True)
+            for process in descendants:
+                try:
+                    process.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            assert time.monotonic() < deadline, "Experiment children were not reaped"
+            if not pid:
+                time.sleep(0.01)
+        assert not any(process.is_running() for process in descendants)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux child subreaper and fork")
+@pytest.mark.parametrize("zombie", [True, False], ids=["exited-zombie", "live-orphan"])
+def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglang_engine_module, zombie):
+    process = multiprocessing.get_context("fork").Process(
+        target=_shutdown_process_case, args=(sglang_engine_module, zombie)
+    )
+    process.start()
+    try:
+        process.join(timeout=12)
+        assert not process.is_alive(), "Isolated subreaper timed out"
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=3)
+        process.close()
 
 
 @pytest.mark.parametrize("node_rank", [0, 1])
@@ -388,6 +500,49 @@ def test_draft_weights_cpu_backup_follows_mtp_and_speculative_config(
     )
 
     assert _enable_draft_weights_cpu_backup(args, overrides) is expected
+
+
+@pytest.mark.parametrize("kind", ["qwen_ple", "disabled", "reject_override"])
+def test_skipped_weights_survive_rollout_offload_configuration(monkeypatch, sglang_engine_module, kind):
+    module = sglang_engine_module
+    # Offload may be configured only in the training actor's environment.
+    monkeypatch.delenv("QWEN38_PLE_CPU_OFFLOAD", raising=False)
+    monkeypatch.setattr(
+        module,
+        "ServerArgs",
+        make_dataclass("ServerArgs", [("model_path", str), ("enable_weights_cpu_backup", bool, False)]),
+    )
+    monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
+    args = SimpleNamespace(
+        rollout_num_gpus_per_engine=2,
+        num_gpus_per_node=8,
+        hf_checkpoint="/test/model",
+        seed=42,
+        offload_rollout=True,
+        sglang_pp_size=1,
+        sglang_dp_size=1,
+        sglang_ep_size=1,
+        use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
+        fp16=False,
+        qwen_ple_skip_frozen_sync=kind != "disabled",
+    )
+    overrides = {"enable_weights_cpu_backup": False} if kind == "reject_override" else None
+    if kind == "reject_override":
+        with pytest.raises(ValueError, match="requires enable_weights_cpu_backup"):
+            module._compute_server_args(
+                args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0, sglang_overrides=overrides
+            )
+    else:
+        result, checked = module._compute_server_args(
+            args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0
+        )
+        if kind == "disabled":
+            assert "enable_weights_cpu_backup" not in result
+        else:
+            assert result["enable_weights_cpu_backup"] is True
+        assert ("enable_weights_cpu_backup" in checked) is (kind != "disabled")
 
 
 @pytest.mark.parametrize("omni", [False, True])

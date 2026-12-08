@@ -9,6 +9,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
+
 
 @pytest.fixture
 def backend(monkeypatch):
@@ -169,6 +171,7 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
     updater = Mock(spec=backend.UpdateWeightFromTensor)
     updater.weights_getter = getter
     updater.args = SimpleNamespace(offload_rollout=True)
+    updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(updater.args, []))
     updater.prepare_for_recovery.side_effect = lambda *topology: backend.UpdateWeightFromTensor.prepare_for_recovery(
         updater, *topology
     )

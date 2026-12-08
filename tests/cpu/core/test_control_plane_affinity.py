@@ -210,6 +210,7 @@ def test_rollout_manager_records_startup_after_resolving_epoch_cap(
         offload_rollout=False,
         dump_agentic_obs=str(tmp_path),
         agentic_obs_run_id="run-1",
+        dump_agentic_obs_media=False,
         rollout_batch_size=16,
         n_samples_per_prompt=4,
         global_batch_size=32,

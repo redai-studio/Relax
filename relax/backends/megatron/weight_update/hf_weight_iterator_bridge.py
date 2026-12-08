@@ -545,6 +545,9 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             backup_done if native_expert_export and (self._async_weight_gather or self.quantization_config) else None
         )
         for bucket_infos in self._non_expert_buckets:
+            bucket_infos = [info for info in bucket_infos if not self.param_filter.should_skip(info.name)]
+            if not bucket_infos:
+                continue
             if trim_event is not None and any(_is_lm_head(info.name) for info in bucket_infos):
                 if torch.cuda.memory.get_allocator_backend() == "native" and trim_event.query():
                     torch.cuda.empty_cache()

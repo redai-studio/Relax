@@ -1165,6 +1165,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             # update weight
             parser.add_argument(
+                "--qwen-ple-skip-frozen-sync",
+                action="store_true",
+                help="Skip frozen CPU PLE tables in Qwen3.8 and Qwen4 after the first successful full sync. "
+                "Uses the shared QWEN38_PLE_CPU_OFFLOAD environment setting; "
+                "rollout weight offload requires a full-model CPU backup on inference workers.",
+            )
+            parser.add_argument(
                 "--use-direct-gpu-weight-sync",
                 action="store_true",
                 help=(
@@ -3903,8 +3910,18 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         return
     if args.loss_type != "policy_loss":
         raise ValueError("score_centering requires --loss-type policy_loss.")
-    if getattr(args, "multimodal_keys", None):
-        raise ValueError("score_centering currently accepts text-only training inputs.")
+    keys = getattr(args, "multimodal_keys", None)
+    if keys:
+        if set(keys) != {"image"}:
+            raise ValueError("Image policy capture supports images only")
+        if (
+            getattr(args, "use_agentic_rollout", False)
+            or getattr(args, "custom_generate_function_path", None)
+            or getattr(args, "custom_convert_samples_to_train_data_path", None)
+            or getattr(args, "rollout_function_path", None)
+            not in (None, "relax.engine.rollout.sglang_rollout.generate_rollout")
+        ):
+            raise ValueError("Image policy capture requires the standard SGLang rollout and data conversion")
     if args.train_backend == "fsdp":
         raise ValueError(
             "score_centering requires a text token policy-loss backend; the current FSDP backend trains diffusion."
@@ -4652,7 +4669,7 @@ def relax_validate_args(args):
             )
 
     if hasattr(args, "rollout_result_dir"):
-        if args.rollout_result_dir is None and getattr(args, "save", None):
+        if args.rollout_result_dir is None and args.save:
             args.rollout_result_dir = f"{args.save}/rollout_result"
         elif args.rollout_result_dir == "":
             args.rollout_result_dir = None

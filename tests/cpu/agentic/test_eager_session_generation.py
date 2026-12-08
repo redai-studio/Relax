@@ -48,6 +48,7 @@ async def harness(*, mode="train", **overrides):
         partial_rollout_max_aborted_count=None,
         rollout_global_dataset=False,
         agentic_program_admission=False,
+        agentic_native_replay_dir=None,
         agentic_runtime_groups=None,
         agentic_prepare_groups=16,
         agentic_admission_scope="all",
@@ -414,6 +415,8 @@ async def test_first_ir_timeout_drops_group_and_releases_capacity(monkeypatch, m
         assert await asyncio.wait_for(h.runtime.collect_group(stream), 2) is None
         assert any(s.observation.failure[0] == "agent_startup_timeout" for s in sessions if s.observation.failure)
         assert h.runtime.resident_group_count == 0
+        # Group capacity is released before the shard finishes discarding sibling sessions.
+        await eventually(lambda: not h.shard._session_records)
         metrics = await h.runtime.collect_first_request_metrics()
         assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
         assert metrics["agentic/startup/first_ir_waiting_count"] == 0

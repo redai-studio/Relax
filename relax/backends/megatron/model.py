@@ -55,7 +55,7 @@ from relax.utils.memory_utils import available_memory, clear_memory, collect_man
 from relax.utils.opd.opd_utils import consume_opd_train_data
 from relax.utils.replay import capture_hooks
 from relax.utils.straggler import note_microbatch_tokens, straggler_timers
-from relax.utils.timer import timer
+from relax.utils.timer import Timer, timer
 from relax.utils.training.nonfinite_grad import (
     NonFiniteGradientNormError,
     configure_nonfinite_guard,
@@ -168,12 +168,13 @@ def _bypass_output_layer(
         yield None
         return
 
-    if recompute_chunks and getattr(getattr(output_layer, "config", None), "defer_embedding_wgrad_compute", False):
+    base_head = getattr(output_layer, "to_wrap", output_layer)
+    if recompute_chunks and getattr(getattr(base_head, "config", None), "defer_embedding_wgrad_compute", False):
         raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off in the model config")
 
     original_forward = output_layer.forward
-    sp_enabled = bool(getattr(output_layer, "sequence_parallel", False))
-    tp_group = getattr(output_layer, "tp_group", None) or mpu.get_tensor_model_parallel_group()
+    sp_enabled = bool(getattr(base_head, "sequence_parallel", False))
+    tp_group = getattr(base_head, "tp_group", None) or mpu.get_tensor_model_parallel_group()
     remaining_mtp_calls = mtp_output_layer_calls
     deferred_weight = None
     main_head_deferred = False
@@ -194,7 +195,7 @@ def _bypass_output_layer(
         if main_head_deferred:
             raise RuntimeError("output_layer was called more than once after all MTP head calls")
         if getattr(output_layer, "_relax_chunked_grad_overlap_safe", False) and weight is not None:
-            if weight is not output_layer.weight:
+            if weight is not base_head.weight:
                 raise ValueError("Chunked gradient overlap does not support an external head weight")
         main_head_deferred = True
         deferred_weight = weight
@@ -261,10 +262,36 @@ def _bypass_output_layer(
         )
         return loss
 
-    _chunked_call._relax_fused_linear_ce = _fused_ce
+    if base_head is not output_layer:
+        # Bridge adapters own a second parallel projection. Replay the original
+        # head on sequence-local chunks so both branches keep their TP dgrad
+        # reductions. Reading LoRALinear.weight would merge the full vocabulary.
+        def _adapter_chunk(input_, weight=None, runtime_gather_output=None):
+            call_weight = weight if weight is not None else deferred_weight
+            dtype = (base_head.weight if call_weight is None else call_weight).dtype
+            hidden = input_.to(dtype=dtype)
+            rows = hidden.size(0)
+            if sp_enabled:
+                from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
+
+                padding = -rows % tp_group.size()
+                if padding:
+                    hidden = torch.cat((hidden, hidden.new_zeros((padding, *hidden.shape[1:]))))
+                hidden = scatter_to_sequence_parallel_region(hidden, group=tp_group)
+            logits, bias = original_forward(hidden, weight=call_weight, runtime_gather_output=runtime_gather_output)
+            return logits[:rows], bias
+
+        _chunked_call = _adapter_chunk
+        _chunked_call._relax_supports_fused_head = False
+        # Fused adapter linears need reentrant recomputation to preserve main_grad.
+        unfused_head_wgrad = unfused_head_wgrad and not any(
+            getattr(module, "gradient_accumulation_fusion", False) for module in output_layer.modules()
+        )
+    else:
+        _chunked_call._relax_fused_linear_ce = _fused_ce
     _chunked_call._relax_unfused_head_wgrad = unfused_head_wgrad
     _chunked_call._relax_chunked_grad_overlap_safe = getattr(output_layer, "_relax_chunked_grad_overlap_safe", False)
-    _chunked_call._relax_supports_selective_rows = supports_selective_head_rows(output_layer)
+    _chunked_call._relax_supports_selective_rows = supports_selective_head_rows(base_head)
     output_layer.forward = _passthrough
     try:
         yield _chunked_call
@@ -535,9 +562,10 @@ def _configure_chunked_head_grad_sync(args: Namespace, model: Sequence[DDP]) -> 
         output_layer = _find_lm_output_layer(model_chunk)
         if output_layer is None:
             continue
-        if getattr(output_layer, "weight", None) is None:
+        base_head = getattr(output_layer, "to_wrap", output_layer)
+        if getattr(base_head, "weight", None) is None:
             raise ValueError("Chunked gradient overlap requires the head's own weight")
-        head_params = [param for param in output_layer.parameters(recurse=False) if param.requires_grad]
+        head_params = [param for param in output_layer.parameters() if param.requires_grad]
         mapping = getattr(model_chunk, "param_to_bucket_group", {})
         if any(param not in mapping for param in head_params):
             raise RuntimeError("Trainable chunked head parameter has no DDP bucket")
@@ -593,6 +621,11 @@ def setup_model_and_optimizer(
         )
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
+    if args.enable_mtp_training and args.sft_chunked_logits:
+        for chunk in model:
+            head = _find_lm_output_layer(chunk)
+            if getattr(getattr(head, "to_wrap", None), "sequence_parallel", False):
+                raise ValueError("Chunked MTP with sequence parallelism requires an output head without LoRA")
     validate_mtp_only_trainable_params(args, model)
     _configure_chunked_head_grad_sync(args, model)
     for model_chunk in model:
@@ -1700,16 +1733,17 @@ def train_one_step(
         get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
-    losses_reduced = forward_backward_func(
-        forward_step_func=forward_step,
-        data_iterator=data_iterator,
-        model=model,
-        num_microbatches=num_microbatches,
-        seq_length=args.seq_length,
-        micro_batch_size=args.micro_batch_size,
-        decoder_seq_length=args.decoder_seq_length,
-        forward_only=False,
-    )
+    with packing_metrics.collect_head_rows():
+        losses_reduced = forward_backward_func(
+            forward_step_func=forward_step,
+            data_iterator=data_iterator,
+            model=model,
+            num_microbatches=num_microbatches,
+            seq_length=args.seq_length,
+            micro_batch_size=args.micro_batch_size,
+            decoder_seq_length=args.decoder_seq_length,
+            forward_only=False,
+        )
     if bind_routing_replay is not None:
         RoutingReplay.clear_all()
 
@@ -1907,6 +1941,7 @@ def train(
         num_microbatches (Sequence[int]): Microbatches per step in the rollout.
     """
     args = get_args()
+    Timer().head_projection_tokens = {}
     is_data_iterator = isinstance(data_iterator[0], DataIterator)
     if is_data_iterator:
         for iterator in data_iterator:
@@ -2087,6 +2122,11 @@ def train(
                     step_num_microbatches = step_data_iterator[0].mb_count
             if keep_forward_pre_hook_disabled:
                 force_param_sync(model)
+
+        for name in ("lm_head_tokens", "mtp_head_tokens"):
+            if name in loss_dict:
+                counts = Timer().head_projection_tokens
+                counts[name] = counts.get(name, 0) + loss_dict[name]
 
         if step_id == 0:
             # Enable forward pre-hook after training step has successfully run. All subsequent

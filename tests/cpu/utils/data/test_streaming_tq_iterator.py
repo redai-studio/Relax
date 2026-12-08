@@ -94,7 +94,11 @@ def test_micro_batch_list_iterator_observability_excludes_vpp_padding(monkeypatc
         "advantages": [torch.ones(2), torch.ones(2)],
     }
     iterator = stream_module.MicroBatchListIterator([(batch, None), (batch, None)], dummy_after=1)
-    args = Namespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test")
+    args = Namespace(
+        dump_agentic_obs=str(tmp_path),
+        agentic_obs_run_id="run_test",
+        dump_agentic_obs_media=False,
+    )
     with observe_train_step(args, 1, 0):
         actual, _ = next(iterator)
         capture_training_input(actual)
