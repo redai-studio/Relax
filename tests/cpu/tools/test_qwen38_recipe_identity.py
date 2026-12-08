@@ -2,7 +2,9 @@
 """Exercise persisted recipe compatibility through the production identity
 builder."""
 
+import argparse
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +13,18 @@ from scripts.tools.qwen38_recipe_identity import (
     build_recipe_identity,
     validate_recipe_identity,
 )
+from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as _arguments_module_fixture
+
+
+arguments_module = _arguments_module_fixture
+
+
+@pytest.fixture
+def training_parser(arguments_module):
+    arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser)
+    parser = arguments_module.get_slime_extra_args_provider()(argparse.ArgumentParser())
+    parser.set_defaults(sft_selective_logits=True)
+    return parser
 
 
 def identity(*, extra=(), steps=200, feature="1", profile=True, settings=None):
@@ -176,7 +190,9 @@ def test_native_identity_keeps_legacy_horizon_contract(tmp_path):
         ({"RELAX_LOGPROB_CE_IMPL": "te"}, None),
     ],
 )
-def test_resume_inherits_legacy_worker_ce_and_selective_overrides(tmp_path, extra_ce, expected_backend):
+def test_resume_inherits_legacy_worker_ce_and_selective_overrides(
+    tmp_path, extra_ce, expected_backend, training_parser
+):
     legacy = identity()
     recipe_env = {"RELAX_SFT_SELECTIVE_LOGITS": "1", "RELAX_SFT_FUSED_LINEAR_CE": "1"}
     legacy["profile"]["features"].update(recipe_env)
@@ -205,7 +221,9 @@ def test_resume_inherits_legacy_worker_ce_and_selective_overrides(tmp_path, extr
         assert not target.exists()
     else:
         effective = validate_recipe_identity(target, source, identity(extra=worker_args), resume=True, dry_run=False)
-        assert effective == ["--cross-entropy-backend", expected_backend, "--no-sft-selective-logits"]
+        args = training_parser.parse_args(effective)
+        assert args.cross_entropy_backend == expected_backend
+        assert args.sft_selective_logits is False
         value = json.loads((target / "recipe-config.json").read_text())
         assert value["profile"]["cross_entropy_backend"] == expected_backend
         assert value["sft_selective_logits"] is False
@@ -218,7 +236,7 @@ def test_resume_inherits_legacy_worker_ce_and_selective_overrides(tmp_path, extr
     assert json.loads(manifest.read_text()) == legacy
 
 
-def test_legacy_selective_logits_with_unreadable_log_requires_confirmation(tmp_path):
+def test_legacy_selective_logits_with_unreadable_log_requires_confirmation(tmp_path, training_parser):
     source = saved(tmp_path, identity(profile=False))
     manifest = source / "recipe-config.json"
     legacy = identity(profile=False)
@@ -228,7 +246,10 @@ def test_legacy_selective_logits_with_unreadable_log_requires_confirmation(tmp_p
     (logs / "effective-config.json").write_text('{"argv": [')
     with pytest.raises(ValueError, match="Confirm the original setting"):
         validate_recipe_identity(source, source, legacy, resume=True, dry_run=False)
-    value = identity(profile=False, extra=("--no-sft-selective-logits",))
+    extra = ("--no-sft-selective-logits",)
+    value = identity(profile=False, extra=extra)
     effective = validate_recipe_identity(source, source, value, resume=True, dry_run=False)
-    assert effective == ["--cross-entropy-backend", "fused_linear_ce"]
+    args = training_parser.parse_args([*extra, *effective])
+    assert args.cross_entropy_backend == "fused_linear_ce"
+    assert args.sft_selective_logits is False
     assert json.loads(manifest.read_text()) == legacy
