@@ -40,7 +40,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOBS_ADDRESS:-http://1
     --resource '{"sft":[1,0],"actor":[1,16]}' --actor-num-nodes 2 --actor-num-gpus-per-node 8 \
     --loss-type sft --prompt-data "$DATA_PATH" --input-key messages --tool-key tools \
     --apply-chat-template --apply-chat-template-kwargs '{"add_generation_prompt":false,"preserve_thinking":true}' \
-    --multimodal-keys '{"image":"images"}' --image-max-token-num 16384 --sft-image-preprocess-on-rank \
+    --multimodal-keys '{"image":"images"}' --image-max-token-num 16384 \
     --sft-invalid-multimodal-strategy error --sft-oversize-strategy skip \
     --num-epoch 1 --global-batch-size "${GLOBAL_BATCH_SIZE:-1024}" --micro-batch-size 1 \
     --seq-length "$seq_length" --rollout-max-context-len "$seq_length" --max-tokens-per-gpu "$seq_length" \
