@@ -38,7 +38,7 @@ OWNED_ENV_PREFIXES: Tuple[str, ...] = (
 IGNORED_ENV_PREFIXES: Tuple[str, ...] = ("SLIME_SCRIPT_",)
 
 # Third-party settings and their worker defaults when the driver omits them.
-PROPAGATE_OUTSIDE_ENVS: Mapping[str, str] = {
+EXTERNAL_ENV_DEFAULTS: Mapping[str, str] = {
     "TOKENIZERS_PARALLELISM": "true",
 }
 
@@ -554,7 +554,7 @@ def propagated_env_vars() -> Dict[str, str]:
         for _, prop in iter_env_properties()
         if prop.propagate and (value := os.environ.get(prop.env)) is not None
     }
-    for name, default in PROPAGATE_OUTSIDE_ENVS.items():
+    for name, default in EXTERNAL_ENV_DEFAULTS.items():
         env_vars[name] = os.environ.get(name, default)
     return env_vars
 
