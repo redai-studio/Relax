@@ -178,6 +178,7 @@ def _create_sft_train_dataset(
     task_type: str,
     classification_sentinel_token_id: int | None,
     image_preprocess_on_rank: bool = False,
+    collect_metric_groups: bool = True,
 ) -> Any:
     if is_preference_mode(config):
         return PreferenceStreamingDataset(
@@ -212,6 +213,7 @@ def _create_sft_train_dataset(
             conversation_key_map=getattr(config, "conversation_key_map", None),
             metadata_key=config.metadata_key,
             tool_key=config.tool_key,
+            metric_groups=getattr(config, "sft_metric_groups", None) if collect_metric_groups else None,
             system_prompt=config.system_prompt,
             seed=getattr(config, "seed", 42),
             prefetch_max_cached=prefetch_buffer_size,
@@ -713,6 +715,7 @@ class SFT(Base):
                 pad_token_ids=pad_token_ids,
                 task_type=task_type,
                 classification_sentinel_token_id=classification_sentinel_token_id,
+                collect_metric_groups=False,
                 image_preprocess_on_rank=getattr(self.config, "sft_image_preprocess_on_rank", False),
                 **dataset_options,
             )
@@ -1121,6 +1124,8 @@ class SFT(Base):
         """
         if self._eval_indices is not None:
             assert self._dataset is not None
+            if type(self._dataset) is streaming_dataset.SFTStreamingDataset:
+                return self._dataset.get_batch_by_indices(self._eval_indices, collect_metric_groups=False)
             return self._dataset.get_batch_by_indices(self._eval_indices)
         if self._eval_dataset is not None:
             return self._eval_dataset.get_batch_in_order(0, len(self._eval_dataset))

@@ -136,6 +136,10 @@ def test_fused_mtp_preserves_selective_mask_gradients_and_acceptance(monkeypatch
 @pytest.mark.parametrize("chunk_size", [1, 3, 16])
 @pytest.mark.parametrize("teacher_mask", [False, True])
 def test_selective_mtp_masked_loss_and_gradients(rows, chunk_size, teacher_mask, monkeypatch):
+    # Isolate the distributed transport; real multi-rank reduction is covered
+    # by test_packing_metrics. Assert the public metrics consumed by training.
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda _group: 1)
     torch.manual_seed(12)
     hidden = torch.randn(10, 1, 5, requires_grad=True)
     labels = torch.randint(11, (1, 10))
@@ -152,29 +156,36 @@ def test_selective_mtp_masked_loss_and_gradients(rows, chunk_size, teacher_mask,
         return ((logits[:, 0].argmax(-1) == labels[0]) & mask[0].bool()).sum(), mask.bool().sum()
 
     monkeypatch.setattr(patch, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", acceptance)
+    from relax.utils.training.packing_metrics import PackingMetrics
+
     outputs = []
     for indices in (None, torch.tensor(rows, dtype=torch.long)):
         head.rows.clear()
-        loss, correct, total = patch._chunked_head_ce(
-            hidden,
-            labels,
-            head,
-            None,
-            None,
-            ce,
-            lambda logits: logits * 0.7,
-            chunk_size,
-            loss_mask=mask,
-            selected_rows=indices,
+        metrics = PackingMetrics()
+        with metrics.collect_head_rows():
+            loss, correct, total = patch._chunked_head_ce(
+                hidden,
+                labels,
+                head,
+                None,
+                None,
+                ce,
+                lambda logits: logits * 0.7,
+                chunk_size,
+                loss_mask=mask,
+                selected_rows=indices,
+            )
+            grads = torch.autograd.grad((loss * mask).sum(), (hidden, head.weight))
+        assert metrics.reduce(None, torch.device("cpu"))["mtp_head_tokens"] == (
+            max(len(rows), 1) if indices is not None else 10
         )
-        grads = torch.autograd.grad((loss * mask).sum(), (hidden, head.weight))
         outputs.append(((loss * mask).detach(), correct, total, grads, sum(head.rows)))
     ref, got = outputs
     for actual, expected in zip(got[:3], ref[:3]):
         torch.testing.assert_close(actual, expected)
     for actual, expected in zip(got[3], ref[3]):
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
-    assert got[4] == (len(rows) if rows else 10)
+    assert got[4] == (len(rows) if rows else 1)
 
 
 def test_selective_mtp_gathers_sp_before_selection(monkeypatch):
@@ -452,3 +463,58 @@ def test_teacher_mask_multi_depth_loss_gradients_and_acceptance(monkeypatch, all
             torch.testing.assert_close(got, ref)
     assert dense[3] == 16
     assert selected[3] == 10
+
+
+@pytest.mark.parametrize("collect_acceptance", [False, True])
+def test_fused_mtp_empty_selective_runs_single_dummy_row(monkeypatch, collect_acceptance):
+    from relax.backends.megatron import fused_linear_ce as fused
+
+    torch.manual_seed(19)
+    hidden = torch.randn(10, 1, 5, requires_grad=True)
+    head = Head()
+    head.gradient_accumulation_fusion = False
+    head.tp_group = object()
+    labels = torch.full((1, 10), -100, dtype=torch.long)
+    mask = torch.zeros(1, 10)
+    calls = []
+
+    def linear(h, weight, lbls, group, **kwargs):
+        calls.append((len(h), lbls.tolist(), kwargs["return_logits"]))
+        logits = F.linear(h, weight)
+        losses = F.cross_entropy(logits[:, 0], lbls[:, 0], reduction="none").unsqueeze(1)
+        return losses, logits[:, 0].detach() if kwargs["return_logits"] else None
+
+    monkeypatch.setattr(fused, "supported", lambda *_args: True)
+    monkeypatch.setattr(fused, "linear_cross_entropy", linear)
+
+    def acceptance(logits, lbls, m, *_args):
+        return ((logits[:, 0].argmax(-1) == lbls[0]) & m[0].bool()).sum(), m.bool().sum()
+
+    monkeypatch.setattr(patch, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", acceptance if collect_acceptance else None)
+    loss, correct, total = patch._chunked_head_ce(
+        hidden,
+        labels,
+        head,
+        None,
+        None,
+        ce,
+        None,
+        4,
+        loss_mask=mask,
+        selected_rows=torch.empty(0, dtype=torch.long),
+    )
+    assert loss.shape == (1, 10)
+    assert torch.count_nonzero(loss).item() == 0
+    assert len(calls) == 1
+    rows, dummy_labels, return_logits = calls[0]
+    assert rows == 1 and return_logits == collect_acceptance
+    assert len(dummy_labels) == 1 and len(dummy_labels[0]) == 1
+    assert 0 <= dummy_labels[0][0] < head.weight.shape[0]
+    assert head.rows == []
+    if collect_acceptance:
+        assert correct.item() == 0 and total.item() == 0
+    else:
+        assert correct is None and total is None
+    grads = torch.autograd.grad(loss.sum(), (hidden, head.weight))
+    for g in grads:
+        assert torch.count_nonzero(g).item() == 0

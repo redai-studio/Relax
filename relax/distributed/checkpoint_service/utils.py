@@ -73,6 +73,14 @@ def chunk_param(
     if "expert_bias" in name:
         return full_param
 
+    if name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight") and not getattr(
+        target_param, "tensor_model_parallel", False
+    ):
+        # Symmetric to the host-buffer row gather in all_gather_param.
+        return full_param.chunk(mpu.get_tensor_model_parallel_world_size(), dim=0)[
+            mpu.get_tensor_model_parallel_rank()
+        ]
+
     # 2. If the parameter is not tensor-parallel, return full tensor
     if (
         not getattr(target_param, "tensor_model_parallel", False)
