@@ -258,7 +258,6 @@ PARALLEL_ARGS=(
     --moe-grouped-gemm
     --colocate
     --no-rope-fusion
-    --cross-entropy-backend fused_linear_ce
     --sft-chunked-logits
     --sft-logits-chunk-size 2048
     --recompute-granularity full
@@ -416,17 +415,14 @@ import json
 import sys
 
 skip_values = {"--load", "--save", "--save-interval", "--ckpt-step", "--tb-project-name",
-               "--tb-experiment-name", "--train-env-vars"}
+               "--tb-experiment-name", "--train-env-vars", "--cross-entropy-backend"}
 skip_flags = {"--use-checkpoint-opt_param-scheduler", "--use-clearml",
               "--sft-selective-logits", "--no-sft-selective-logits"}
 args = iter(sys.argv[2:])
 semantic = []
-ce_backend = None
 for arg in args:
-    key, separator, value = arg.partition("=")
-    if key == "--cross-entropy-backend":
-        ce_backend = value if separator else next(args)
-    elif key in skip_values:
+    key, separator, _ = arg.partition("=")
+    if key in skip_values:
         if not separator:
             next(args)
     elif key not in skip_flags:
@@ -434,8 +430,7 @@ for arg in args:
 env = json.loads(sys.argv[1])
 features = {k: v for k, v in env.items() if k.startswith(("RELAX_QWEN38_", "RELAX_SFT_", "QWEN38_PLE_", "QWEN38_DOSA_"))
             or k in {"RELAX_QSA_EXACT_FRESH_MODE", "MCORE_QSA_SPARSE_BACKEND"}}
-print(json.dumps({"backend_profile": "mok-fsdp-bf16", "argv": semantic, "features": features,
-                  "cross_entropy_backend": ce_backend}))
+print(json.dumps({"backend_profile": "mok-fsdp-bf16", "argv": semantic, "features": features}))
 PYPROFILE
 )
     export QWEN38_PROFILE_IDENTITY_JSON
@@ -443,7 +438,7 @@ fi
 
 # Keep data semantics and parallel/optimizer settings consistent on resume.
 # This is a recipe check; checkpoint loading and data-position recovery remain native.
-SELECTIVE_LOGITS_ARG=$(python3 - "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
+RECIPE_CLI_DEFAULTS=$(RUNTIME_ENV_JSON="${RUNTIME_ENV_JSON}" python3 - "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
     "${CONTEXT_LENGTH}" "${MODEL_DIR}" "${DATA_DIR}" "${SEQ_LENGTH}" "${CP_SIZE}" \
     "${MAX_TOKENS_PER_GPU}" "${GBS:-32}" "${SEED:-9714}" \
     "${QWEN38_PLE_INPUT_HALO_TRANSPORT}" "${LR:-2e-5}" "${MIN_LR:-2e-6}" \
@@ -453,17 +448,41 @@ import os
 import sys
 from pathlib import Path
 
+from relax.utils.env import EnvProperty
+
 selective_options = {"--sft-selective-logits": True, "--no-sft-selective-logits": False}
 legacy_env = "RELAX_SFT_SELECTIVE_LOGITS"
+legacy_ce_env = ("RELAX_SFT_FUSED_LINEAR_CE", "RELAX_LOGPROB_CE_IMPL", "RELAX_MTP_CE_IMPL")
 
 
 def selective_logits_override(argv):
     return next((selective_options[arg] for arg in reversed(argv) if arg in selective_options), None)
 
 
+def remove_ce_backend(argv):
+    kept = []
+    backend = None
+    args = iter(argv)
+    for arg in args:
+        option, equals, value = arg.partition("=")
+        if option == "--cross-entropy-backend":
+            backend = value if equals else next(args)
+        else:
+            kept.append(arg)
+    return kept, backend
+
+
+def reject_legacy_keys(env, source):
+    if legacy_env in env:
+        raise SystemExit(f"Remove {legacy_env} from {source} and use a selective logits CLI switch")
+    for key in legacy_ce_env:
+        if key in env:
+            raise SystemExit(f"Remove {key} from {source} and use --cross-entropy-backend")
+
+
 def normalize_worker_overrides(argv, *, legacy=False):
     normalized = []
-    last_value = None
+    last_settings = {}
     args = iter(argv)
     for arg in args:
         option, equals, value = arg.partition("=")
@@ -471,37 +490,37 @@ def normalize_worker_overrides(argv, *, legacy=False):
             normalized.append(arg)
             continue
         worker_env = json.loads(value if equals else next(args))
-        if legacy_env in worker_env and not legacy:
-            raise SystemExit(f"Remove {legacy_env} from --train-env-vars and use a selective logits CLI switch")
-        last_value = worker_env.pop(legacy_env, None)
+        if not legacy:
+            reject_legacy_keys(worker_env, "--train-env-vars")
+        last_settings = {key: worker_env.pop(key) for key in (legacy_env, *legacy_ce_env) if key in worker_env}
         # Keep an empty override: the last --train-env-vars replaces the built-in one.
         normalized.extend((option, json.dumps(worker_env, sort_keys=True)))
-    return normalized, last_value
+    return normalized, last_settings
 
 
-def saved_selective_logits(root, extra_args, worker_value, profile_value):
-    effective_path = root / "logs/effective-config.json"
+def saved_effective_config(root):
     try:
-        effective = json.loads(effective_path.read_text())
+        return json.loads((root / "logs/effective-config.json").read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         # An older run may have been interrupted while writing its effective config.
-        effective = {}
-    effective_argv = effective.get("argv", [])
-    requested = selective_logits_override(effective_argv)
-    if requested is not None:
-        return requested  # A prior resume may have replaced the legacy runtime record.
-    requested = selective_logits_override(extra_args)
-    if requested is not None:
-        return requested
-    if worker_value is None:
-        _, worker_value = normalize_worker_overrides(effective_argv, legacy=True)
-        if worker_value is None:
-            worker_value = effective.get("env_vars", {}).get(legacy_env, profile_value)
-    if worker_value is None:
-        return None
-    from relax.utils.env import EnvProperty
+        return {}
 
-    return EnvProperty(legacy_env, bool, False).parse(worker_value)
+
+def legacy_ce_backend(env):
+    fused_key, logprob_key, mtp_key = legacy_ce_env
+    # The original recipe enabled fused LM head + CE. A worker override may
+    # disable it and select independent CE implementations for main and MTP.
+    fused = EnvProperty(fused_key, bool, False).parse(env.get(fused_key, "1"))
+    logprob = EnvProperty(logprob_key, str, "native").parse(env.get(logprob_key))
+    mtp = EnvProperty(mtp_key, str, "native").parse(env.get(mtp_key))
+    if fused and (not (logprob_key in env or mtp_key in env) or logprob == mtp == "te"):
+        return "fused_linear_ce"
+    if not fused and logprob == mtp and logprob in ("native", "te"):
+        return logprob
+    raise SystemExit(
+        "Saved main and MTP CE settings cannot be reproduced by one --cross-entropy-backend. "
+        "Resume this checkpoint with the original Relax revision."
+    )
 
 
 root, resume, dry = Path(sys.argv[1]), sys.argv[2] == "1", sys.argv[3] == "1"
@@ -517,7 +536,10 @@ for arg in extra:
         identity["extra_args"].append(arg)
 requested = selective_logits_override(identity["extra_args"])
 identity["extra_args"] = [arg for arg in identity["extra_args"] if arg not in selective_options]
+identity["extra_args"], requested_backend = remove_ce_backend(identity["extra_args"])
 identity["extra_args"], _ = normalize_worker_overrides(identity["extra_args"])
+reject_legacy_keys(os.environ, "the launcher environment")
+reject_legacy_keys(json.loads(os.environ["RUNTIME_ENV_JSON"]).get("env_vars", {}), "RUNTIME_ENV_JSON")
 
 profile = json.loads(os.environ["QWEN38_PROFILE_IDENTITY_JSON"])
 if profile:
@@ -544,37 +566,56 @@ same_output = root.resolve() == source.resolve()
 tracker = source / "latest_checkpointed_iteration.txt"
 manifest = source / "recipe-config.json"
 saved = None
+saved_backend = "fused_linear_ce"
 if resume:
     if not tracker.is_file() or not manifest.is_file():
         raise SystemExit("Resume requires the original checkpoint tracker and recipe-config.json")
     saved = json.loads(manifest.read_text())
     migrate = "sft_selective_logits" not in saved
-    saved["extra_args"], worker_value = normalize_worker_overrides(saved["extra_args"], legacy=migrate)
+    saved["extra_args"], saved_extra_backend = remove_ce_backend(saved["extra_args"])
+    saved["extra_args"], saved_worker = normalize_worker_overrides(saved["extra_args"], legacy=migrate)
     saved_profile = saved.get("profile")
-    profile_value = None
+    legacy_profile_env = {}
     if profile and saved_profile:
         saved["extra_args"] = resume_extra_args(saved["extra_args"])
         if migrate:
             features = saved_profile["features"]
-            profile_value = features.pop(legacy_env, None)
-            # The original MoK recipe recorded fused linear CE in its worker
-            # features. Move that setting into the CLI-based profile identity.
-            if features.pop("RELAX_SFT_FUSED_LINEAR_CE", None) == "1":
-                saved_profile["cross_entropy_backend"] = "fused_linear_ce"
+            legacy_profile_env = {key: features.pop(key) for key in (legacy_env, *legacy_ce_env) if key in features}
+    saved_backend_record = saved_profile if saved_profile else saved
+    saved_backend = saved_backend_record.get("cross_entropy_backend", saved_extra_backend or saved_backend)
     if migrate:
-        enabled = saved_selective_logits(source, saved["extra_args"], worker_value, profile_value)
+        effective = saved_effective_config(source)
+        effective_argv = effective.get("argv", [])
+        _, effective_worker = normalize_worker_overrides(effective_argv, legacy=True)
+        legacy_settings = {**legacy_profile_env, **effective.get("env_vars", {}), **effective_worker, **saved_worker}
+        enabled = selective_logits_override(effective_argv)
+        if enabled is None:
+            enabled = selective_logits_override(saved["extra_args"])
+        if enabled is None and legacy_settings.get(legacy_env) is not None:
+            enabled = EnvProperty(legacy_env, bool, False).parse(legacy_settings[legacy_env])
         if enabled is None:
             if requested is None:
                 raise SystemExit("Cannot determine the saved selective logits setting. Confirm the original setting with --sft-selective-logits or --no-sft-selective-logits")
             enabled = requested
         saved["sft_selective_logits"] = enabled
         saved["extra_args"] = [arg for arg in saved["extra_args"] if arg not in selective_options]
+        _, effective_backend = remove_ce_backend(effective_argv)
+        # An old manifest's explicit worker setting is authoritative even when
+        # a newer launch has overwritten the effective-config log.
+        if saved_worker.keys() & legacy_ce_env:
+            saved_backend = legacy_ce_backend(legacy_settings)
+        else:
+            saved_backend = effective_backend or saved_extra_backend or legacy_ce_backend(legacy_settings)
+    saved_backend_record["cross_entropy_backend"] = saved_backend
 elif (root / "latest_checkpointed_iteration.txt").exists():
     raise SystemExit("Checkpoint already exists: use RESUME=1 or choose a new EXP_NAME")
 enabled = True if saved is None else saved["sft_selective_logits"]
 if requested is not None:
     enabled = requested
 identity["sft_selective_logits"] = enabled
+backend = requested_backend or saved_backend
+backend_record = profile if profile else identity
+backend_record["cross_entropy_backend"] = backend
 if saved is not None and (type(saved["sft_selective_logits"]) is not bool or saved != identity):
     raise SystemExit("Resume recipe differs from the saved configuration; keep context length, data and training settings unchanged")
 if resume and not same_output and (root / "latest_checkpointed_iteration.txt").exists():
@@ -582,11 +623,16 @@ if resume and not same_output and (root / "latest_checkpointed_iteration.txt").e
 if not dry and (not resume or not same_output):
     root.mkdir(parents=True, exist_ok=True)
     (root / "recipe-config.json").write_text(json.dumps(identity, indent=2) + "\n")
+inherited_args = []
+if requested_backend is None:
+    inherited_args.extend(("--cross-entropy-backend", backend))
 if requested is None:
-    print("--sft-selective-logits" if enabled else "--no-sft-selective-logits")
+    inherited_args.append("--sft-selective-logits" if enabled else "--no-sft-selective-logits")
+print(" ".join(inherited_args))
 PYIDENTITY
 )
-if [[ -n "${SELECTIVE_LOGITS_ARG}" ]]; then TRAIN_ARGS+=("${SELECTIVE_LOGITS_ARG}"); fi
+read -r -a RECIPE_DEFAULT_ARGS <<< "${RECIPE_CLI_DEFAULTS}"
+TRAIN_ARGS+=("${RECIPE_DEFAULT_ARGS[@]}")
 
 # Record the effective argv and worker environment for reproducibility.
 if [[ "${DRY_RUN:-0}" != 1 ]]; then

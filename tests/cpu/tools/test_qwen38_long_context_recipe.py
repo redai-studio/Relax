@@ -571,3 +571,62 @@ def test_mok_resume_allows_cli_save_interval_change(tmp_path, extra):
     for override in (("--train-env-vars", worker_env), (f"--train-env-vars={worker_env}",)):
         changed = run_recipe(tmp_path, extra=(*extra, *override), **settings)
         assert changed.returncode != 0 and "differs from the saved" in changed.stderr
+
+
+@pytest.mark.parametrize(
+    "overrides,expected_backend",
+    [
+        ({}, "native"),
+        ({"RELAX_LOGPROB_CE_IMPL": "te", "RELAX_MTP_CE_IMPL": "te"}, "te"),
+        ({"RELAX_LOGPROB_CE_IMPL": "te"}, None),
+    ],
+)
+def test_mok_resume_preserves_legacy_worker_ce_backend(tmp_path, overrides, expected_backend):
+    ray = tmp_path / "bin/ray"
+    ray.parent.mkdir()
+    ray.write_text("#!/bin/sh\nexit 0\n")
+    ray.chmod(0o755)
+    created = run_recipe(
+        tmp_path,
+        DRY_RUN="0",
+        EXP_NAME="reference",
+        SAVE_INTERVAL="100",
+        PATH=str(ray.parent) + os.pathsep + os.environ["PATH"],
+    )
+    assert created.returncode == 0, created.stderr
+    source = tmp_path / "save/reference"
+    (source / "latest_checkpointed_iteration.txt").write_text("99\n")
+    manifest = source / "recipe-config.json"
+    # Before #868 the MoK profile recorded recipe defaults. Ray merged the last
+    # worker override after the job environment, so the effective fused flag was off.
+    legacy = json.loads(manifest.read_text())
+    legacy.pop("sft_selective_logits")
+    legacy["profile"].pop("cross_entropy_backend")
+    recipe_env = {"RELAX_SFT_SELECTIVE_LOGITS": "1", "RELAX_SFT_FUSED_LINEAR_CE": "1"}
+    legacy["profile"]["features"].update(recipe_env)
+    worker_env = {"RELAX_SFT_FUSED_LINEAR_CE": "0", **overrides}
+    legacy["extra_args"] = ["--train-env-vars", json.dumps(worker_env)]
+    manifest.write_text(json.dumps(legacy))
+    (source / "logs/effective-config.json").write_text(
+        json.dumps(
+            {"argv": ["--train-env-vars", json.dumps(recipe_env), *legacy["extra_args"]], "env_vars": recipe_env}
+        )
+    )
+    settings = dict(RESUME="1", EXP_NAME="resumed", LOAD_DIR=str(source))
+    retired = run_recipe(tmp_path, extra=legacy["extra_args"], **settings)
+    assert retired.returncode != 0 and "Remove RELAX_SFT_FUSED_LINEAR_CE from --train-env-vars" in retired.stderr
+
+    worker_args = ("--train-env-vars={}",)
+    resumed = run_recipe(tmp_path, extra=worker_args, **settings)
+    if expected_backend is None:
+        assert resumed.returncode != 0 and "Resume this checkpoint with the original Relax revision" in resumed.stderr
+    else:
+        assert resumed.returncode == 0, resumed.stderr
+        argv = json.loads(resumed.stdout)["argv"]
+        assert option(argv, "--cross-entropy-backend") == expected_backend
+        assert json.loads(option(argv, "--train-env-vars")) == {}
+        explicit = run_recipe(tmp_path, extra=(*worker_args, "--cross-entropy-backend", expected_backend), **settings)
+        assert explicit.returncode == 0, explicit.stderr
+        switched = run_recipe(tmp_path, extra=(*worker_args, "--cross-entropy-backend=fused_linear_ce"), **settings)
+        assert switched.returncode != 0 and "differs from the saved" in switched.stderr
+    assert json.loads(manifest.read_text()) == legacy

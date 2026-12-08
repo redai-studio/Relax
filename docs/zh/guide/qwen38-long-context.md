@@ -63,7 +63,7 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
 
 长上下文配方在新训练中开启选择性 logits，可追加 `--no-sft-selective-logits` 关闭。续训会继承 checkpoint 目录中保存的设置。如果旧 checkpoint 的记录无法确定该设置，追加 `--sft-selective-logits` 或 `--no-sft-selective-logits`，以匹配原训练。
 
-如果原命令通过 `--train-env-vars` 设置了 `RELAX_SFT_SELECTIVE_LOGITS`，从 JSON 中移除该键并保留其他条目。如果 JSON 只有这一个键，保留 `--train-env-vars '{}'`，以延续原命令对 worker 环境变量的覆盖。
+如果原命令通过 `--train-env-vars` 设置了 `RELAX_SFT_SELECTIVE_LOGITS`、`RELAX_SFT_FUSED_LINEAR_CE`、`RELAX_LOGPROB_CE_IMPL` 或 `RELAX_MTP_CE_IMPL`，从 JSON 中移除这些键并保留其他条目。如果 JSON 已空，保留 `--train-env-vars '{}'`，以延续对 worker 环境变量的显式覆盖。只要旧设置能映射到一个 CE 后端，配方就会继承记录中的设置。如果主头和 MTP 的 CE 设置无法统一，请使用原 Relax 版本续训。
 
 恢复自动启用 `--use-checkpoint-opt_param-scheduler`，模型、优化器、LR/WD 计划和数据位置使用原生 checkpoint 恢复。
 
