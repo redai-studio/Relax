@@ -124,6 +124,9 @@ class TrainRayActor(RayActor):
 
     def set_rollout_manager(self, rollout_manager):
         self.rollout_manager = rollout_manager
+        worker = ray.get(rollout_manager.get_rollout_worker.remote())
+        self.inference_manager = rollout_manager if worker is not None else None
+        self.rollout_worker = worker or rollout_manager
         if not self.args.debug_rollout_only and self.args.rank == 0:
             ray.get(self.rollout_manager.set_train_parallel_config.remote(self.train_parallel_config))
         # Retrieve the distributed lock that serialises DCS weight sync with

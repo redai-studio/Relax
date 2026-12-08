@@ -106,7 +106,12 @@ def _raise_dead(*_args, **_kwargs):
 class _ManagerStub:
     def __init__(self, set_weight_updating_fn=None, health_monitoring_pause_fn=None):
         self.health_monitoring_pause = _RemoteStub(health_monitoring_pause_fn or (lambda *a, **k: _ok()))
-        self.set_weight_updating = _RemoteStub(set_weight_updating_fn or (lambda *a, **k: _prepared()))
+
+        async def pool_call(method, value):
+            assert method == "set_weight_updating"
+            return await (set_weight_updating_fn or _prepared)(value)
+
+        self.pool_call = _RemoteStub(pool_call)
 
 
 def _make_rollout(*, can_update: bool, manager: _ManagerStub) -> "Rollout":
@@ -118,6 +123,7 @@ def _make_rollout(*, can_update: bool, manager: _ManagerStub) -> "Rollout":
     shell._weight_update_ready = asyncio.Event()
     shell._weight_update_ready.set()
     shell.rollout_manager = manager
+    shell.rollout_worker = manager
     shell._resume_data_source = False
 
     async def _check(_step):
