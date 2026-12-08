@@ -53,15 +53,9 @@ def main() -> None:
 
     if args.ray_runtime_env:
         runtime_env = json.load(sys.stdin)
-        # Ray runs this command in Bash on the worker. Its activated environment
-        # takes precedence over the PATH forwarded by the submitter.
-        python = (
-            '"$(command -v "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}" || '
-            'command -v "${CONDA_PREFIX:+$CONDA_PREFIX/bin/python}" || '
-            'command -v python3 || command -v python)"'
-        )
-        worker_args = shlex.join(["-c", Path(__file__).read_text(encoding="utf-8"), "--exec"])
-        runtime_env.setdefault("py_executable", f"{python} {worker_args}")
+        # Ray activates the worker environment before running this command.
+        launcher = shlex.join(["python", "-c", Path(__file__).read_text(encoding="utf-8"), "--exec"])
+        runtime_env.setdefault("py_executable", launcher)
         json.dump(runtime_env, sys.stdout)
         return
 

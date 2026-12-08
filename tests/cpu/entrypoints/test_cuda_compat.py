@@ -90,9 +90,9 @@ def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path, 
     worker_env = tmp_path / "worker-env"
     venv.create(worker_env, with_pip=False)
     env = os.environ.copy()
+    command = f'exec {launcher} "$@"'
     if activated:
-        env["PATH"] = str(Path(sys.executable).parent)
-        env["VIRTUAL_ENV"] = str(worker_env)
+        command = f"source worker-env/bin/activate && {command}"
     else:
         env.pop("VIRTUAL_ENV", None)
         env.pop("CONDA_PREFIX", None)
@@ -104,7 +104,7 @@ def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path, 
         [
             shutil.which("bash"),
             "-c",
-            f'exec {launcher} "$@"',
+            command,
             "ray-worker",
             "-c",
             'import json, os, sys; print(json.dumps([sys.prefix, os.environ["LD_LIBRARY_PATH"], sys.argv[1:]]))',
