@@ -364,22 +364,8 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _run_with_qwen4_patch(entrypoint: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    # Spawned SGLang workers do not inherit the server's runtime patch.
-    from relax.backends.sglang.qwen4_patch import apply_patch
-
-    apply_patch()
-    return entrypoint(*args, **kwargs)
-
-
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
     """Launch the server with the capture hooks configured by its engine."""
-    from relax.backends.sglang.qwen4_patch import apply_patch, is_qwen4_moe_model
-
-    qwen4_moe = is_qwen4_moe_model(server_args.model_path)
-    if qwen4_moe:
-        apply_patch()
-
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
 
@@ -404,15 +390,6 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
             _run_scheduler_with_model_loading_timeout,
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
-    if qwen4_moe:
-        from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
-        from sglang.srt.managers.scheduler import run_scheduler_process
-
-        for key, default in (
-            ("run_scheduler_process_func", run_scheduler_process),
-            ("run_detokenizer_process_func", run_detokenizer_process),
-        ):
-            launch_kwargs[key] = functools.partial(_run_with_qwen4_patch, launch_kwargs.get(key, default))
     launch_server(server_args, **launch_kwargs)
 
 
@@ -833,10 +810,6 @@ class SGLangEngine(RayActor):
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
-        from relax.backends.sglang.qwen4_patch import apply_patch, is_qwen4_moe_model
-
-        if is_qwen4_moe_model(server_args_dict.get("model_path")):
-            apply_patch()
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None

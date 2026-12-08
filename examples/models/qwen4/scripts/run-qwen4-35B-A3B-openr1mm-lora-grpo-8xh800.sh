@@ -2,7 +2,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 #
 # Qwen4-35B-A3B LoRA GRPO on multimodal-open-r1-8k (1 node x 8 H800 80GB, colocate, merge mode).
-# Tuned for high colocate throughput on 8x80GB H800:
+# Requires the repository's SGLang v0.5.21 patch for native Qwen4 support.
+# Colocate layout on 8x80GB H800:
 #   - Rollout: 2 x (TP4/EP4) SGLang engines, full decode CUDA Graph (max bs 64),
 #              mem_fraction_static=0.65, max_mamba_cache_size=64, PLE CPU offload
 #   - Actor:   TP1/PP1/EP8/ETP1 (DP8, zero TP comm), fused QSA/HC/PLE, CUTLASS grouped GEMM,
@@ -32,7 +33,9 @@ source "${RELAX_ROOT}/scripts/models/qwen4-35B-A3B.sh"
 : "${MODEL_DIR:?Set MODEL_DIR to the Qwen4-35B-A3B HF checkpoint directory}"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
 PROMPT_SET="${PROMPT_SET:-${DATA_DIR:?Set PROMPT_SET or DATA_DIR}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet}"
-MEGATRON="${MEGATRON:-/root/Megatron-LM}"
+if [[ -z "${MEGATRON:-}" ]]; then
+    MEGATRON=$(python3 -c 'import importlib.util; from pathlib import Path; print(Path(importlib.util.find_spec("megatron.core").origin).resolve().parents[2])')
+fi
 
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export PROJECT_NAME="${PROJECT_NAME:-Relax/rl/qwen4-35B-A3B-lora-openr1mm}"
@@ -58,7 +61,6 @@ export RELAX_QWEN38_QSA_SELECTOR_BACKEND="${RELAX_QWEN38_QSA_SELECTOR_BACKEND:-t
 export RELAX_QWEN38_QSA_CP="${RELAX_QWEN38_QSA_CP:-0}"
 export MCORE_QSA_SPARSE_BACKEND="${MCORE_QSA_SPARSE_BACKEND:-flex}"
 export RELAX_QWEN38_FLA_CONV_CACHE_REUSE="${RELAX_QWEN38_FLA_CONV_CACHE_REUSE:-1}"
-export RELAX_QWEN38_HC_FUSED_MIX="${RELAX_QWEN38_HC_FUSED_MIX:-1}"
 export RELAX_QWEN38_HC_FUSED_COMBINE="${RELAX_QWEN38_HC_FUSED_COMBINE:-1}"
 export RELAX_QWEN38_PLE_FUSED_CONV="${RELAX_QWEN38_PLE_FUSED_CONV:-1}"
 export NVTE_FLASH_ATTN_V2="${NVTE_FLASH_ATTN_V2:-1}"
@@ -196,7 +198,7 @@ if [[ "${CPU_OFFLOAD}" == 1 ]]; then
     )
 fi
 
-# 2 x (TP4/EP4) engines on 8xH800 for ~2x rollout throughput
+# Two TP4/EP4 engines share the eight GPUs with the actor.
 ROLLOUT_GPUS_PER_ENGINE="${ROLLOUT_GPUS_PER_ENGINE:-4}"
 SGLANG_ARGS=(
     --rollout-num-gpus-per-engine "${ROLLOUT_GPUS_PER_ENGINE}"
