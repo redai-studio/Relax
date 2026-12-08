@@ -42,6 +42,7 @@ async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, 
     scheduler = SimpleNamespace(
         tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=model)),
         tp_group=SimpleNamespace(world_size=1),
+        _pp_resumes=None,
         weight_updater=SimpleNamespace(finalize_pending_bf16_weights=finalize, _relax_lookup_residency=state),
         disaggregation_mode=None,
         _engine_paused=True,
@@ -124,3 +125,133 @@ async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, 
             if router_task is not None:
                 router_task.cancel()
                 await asyncio.gather(router_task, return_exceptions=True)
+
+
+def _pipeline_resume_rank(rank, rendezvous):
+    import time
+    from collections import deque
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    from sglang.srt.managers import scheduler as native
+    from sglang.srt.managers.io_struct import ContinueGenerationReqInput, PauseGenerationReqInput
+    from sglang.srt.managers.scheduler_components.output_sender import SenderWrapper
+
+    dist.init_process_group("gloo", init_method=rendezvous, world_size=4, rank=rank, timeout=timedelta(seconds=10))
+    try:
+        scheduler = object.__new__(native.Scheduler)
+        scheduler.pp_group = SimpleNamespace(world_size=2)
+        scheduler.world_group = SimpleNamespace(cpu_group=dist.group.WORLD)
+        scheduler._pp_resumes = deque()
+        scheduler._pp_pause_epoch = 0
+        scheduler._engine_paused = True
+        scheduler.session_controller = SimpleNamespace(maybe_reap=lambda _: None)
+        scheduler.flush_wrapper = SimpleNamespace(check_pending=lambda: None)
+        scheduler.external_corpus_manager = None
+        scheduler.scheduler_stage_metrics = None
+        paused = PauseGenerationReqInput(mode="in_place")
+
+        for case in ("failure", "retry", "pause", "queued"):
+            replies = []
+            first = ContinueGenerationReqInput(torch_empty_cache=False, http_worker_ipc="first")
+            second = ContinueGenerationReqInput(torch_empty_cache=False, http_worker_ipc="second")
+            scheduler.rust_server = None
+            if case == "queued" and rank == 0:
+                scheduler.rust_server = SimpleNamespace(
+                    push_control_output=lambda req, out: replies.append((out.success, req.http_worker_ipc))
+                )
+            scheduler.ipc_channels = SimpleNamespace(send_to_tokenizer=SenderWrapper(replies if rank == 0 else None))
+
+            def prepare(_):
+                if case == "failure" and rank == 3:
+                    raise RuntimeError("injected non-leading TP/PP failure")
+
+            scheduler._prepare_resume_generation = prepare
+            scheduler._request_dispatcher = lambda req: (
+                scheduler.pause_generation(req)
+                if isinstance(req, PauseGenerationReqInput)
+                else scheduler.continue_generation(req)
+            )
+            with (
+                patch.object(native, "get_mm", return_value=SimpleNamespace(mm_feature_transport=None)),
+                patch.object(native, "get_disagg", return_value=SimpleNamespace(enable_pd_role_switch=False)),
+                patch(
+                    "sglang.srt.managers.scheduler_components.output_sender.sock_send",
+                    lambda sock, obj: sock.append((obj.success, obj.http_worker_ipc)),
+                ),
+            ):
+                if rank >= 2:
+                    # PP1 cannot see the request until PP0 returns from dispatch.
+                    token = torch.zeros(1, dtype=torch.int32)
+                    dist.recv(token, src=rank - 2)
+                scheduler.process_input_requests([first])
+                if rank < 2:
+                    assert scheduler._engine_paused and not replies
+                    token = torch.ones(1, dtype=torch.int32)
+                    send = dist.isend(token, dst=rank + 2)
+                if case == "pause":
+                    scheduler.process_input_requests([paused])
+                if case == "queued":
+                    scheduler.process_input_requests([second])
+                deadline = time.monotonic() + 10
+                while scheduler._pp_resumes:
+                    assert time.monotonic() < deadline
+                    scheduler.process_input_requests([])
+                    time.sleep(0.001)
+                if rank < 2:
+                    send.wait()
+            success = case in ("retry", "queued")
+            assert scheduler._engine_paused is not success
+            if rank == 0:
+                expected = [(success, "first")]
+                if case == "queued":
+                    expected.append((True, "second"))
+                assert replies == expected
+            else:
+                assert not replies
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_pipeline_resume_waits_for_all_stage_preparations(monkeypatch, tmp_path):
+    with monkeypatch.context() as imports:
+        imports.setattr(asyncio, "set_event_loop_policy", lambda _: None)
+        pytest.importorskip("sglang.srt.managers.scheduler")
+    torch.multiprocessing.start_processes(
+        _pipeline_resume_rank,
+        args=((tmp_path / "resume-rendezvous").as_uri(),),
+        nprocs=4,
+        join=True,
+        start_method="fork",
+    )
+
+
+def test_pipeline_resume_completion_timeout_keeps_scheduler_paused(monkeypatch):
+    with monkeypatch.context() as imports:
+        imports.setattr(asyncio, "set_event_loop_policy", lambda _: None)
+        native = pytest.importorskip("sglang.srt.managers.scheduler")
+    scheduler = object.__new__(native.Scheduler)
+    scheduler._pp_pause_epoch = 1
+    scheduler._engine_paused = True
+    scheduler.world_group = SimpleNamespace(cpu_group=object())
+    scheduler._prepare_resume_generation = lambda req: None
+    replies = []
+    scheduler._send_control_output = lambda out, req: replies.append(out)
+
+    def timeout():
+        assert not scheduler._engine_paused  # The first vote succeeded and the completion fence was posted.
+        raise TimeoutError("injected completion timeout")
+
+    work = iter(
+        (
+            SimpleNamespace(is_completed=lambda: True, wait=lambda: None),
+            SimpleNamespace(is_completed=lambda: True, wait=timeout),
+        )
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: next(work))
+    pending = scheduler._resume_pipeline(SimpleNamespace(lookup_publication=None), scheduler._pp_pause_epoch)
+    with pytest.raises(TimeoutError, match="injected completion timeout"):
+        next(pending)
+    assert scheduler._engine_paused and not replies

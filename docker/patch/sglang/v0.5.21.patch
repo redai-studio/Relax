@@ -18411,3 +18411,145 @@ diff --git a/python/sglang/srt/layers/attention/dsv4/compressor.py b/python/sgla
 
      def get_state_pool(self, attn_backend: AttentionBackend) -> CompressStatePool:
          token_to_kv_pool = attn_backend.token_to_kv_pool
+
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -448,6 +448,8 @@
+ ):
+     """A scheduler that manages a tensor parallel GPU worker."""
+
++    _pp_resumes: Optional[Deque] = None
++
+     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
+     kv_shard_widening: int = 1
+
+@@ -1307,6 +1309,9 @@
+         self.session_controller = SessionController(self.tree_cache)
+         self.forward_sleep_time = None
+         self._engine_paused = False
++        if self.pp_group.world_size > 1:
++            self._pp_resumes = deque()
++            self._pp_pause_epoch = 0
+
+     def init_chunked_prefill(self):
+         self.chunked_prefill_size = get_schedule().chunked_prefill_size
+@@ -2118,16 +2123,13 @@
+
+             output = self._request_dispatcher(recv_req)
+             if output is not None:
+-                if self.rust_server is not None:
+-                    # Embedded Rust server: every control-request response goes
+-                    # back through the egress ring (the zmq tokenizer socket is
+-                    # not consumed); the Rust api_server shapes it per-endpoint.
+-                    self.rust_server.push_control_output(recv_req, output)
+-                elif isinstance(output, RpcReqOutput):
+-                    if self.ipc_channels.recv_from_rpc is not None:
+-                        sock_send(self.ipc_channels.recv_from_rpc, output)
+-                else:
+-                    self.ipc_channels.send_to_tokenizer.send_output(output, recv_req)
++                self._send_control_output(output, recv_req)
++
++        if self._pp_resumes:
++            try:
++                next(self._pp_resumes[0])
++            except StopIteration:
++                self._pp_resumes.popleft()
+
+         self.flush_wrapper.check_pending()
+         if self.external_corpus_manager is not None:
+@@ -2139,6 +2141,18 @@
+         if get_disagg().enable_pd_role_switch and self._event_loop_should_restart:
+             self._event_loop_should_restart = False
+             raise role_switch.PdRoleSwitchRestart()
++
++    def _send_control_output(self, output, recv_req):
++        if self.rust_server is not None:
++            # Embedded Rust server: every control-request response goes
++            # back through the egress ring (the zmq tokenizer socket is
++            # not consumed); the Rust api_server shapes it per-endpoint.
++            self.rust_server.push_control_output(recv_req, output)
++        elif isinstance(output, RpcReqOutput):
++            if self.ipc_channels.recv_from_rpc is not None:
++                sock_send(self.ipc_channels.recv_from_rpc, output)
++        else:
++            self.ipc_channels.send_to_tokenizer.send_output(output, recv_req)
+
+     @staticmethod
+     def _tokenized_requests(recv_req):
+@@ -5634,6 +5648,8 @@
+
+     def pause_generation(self, recv_req: PauseGenerationReqInput):
+         assert recv_req.mode in ("in_place", "retract")
++        if self._pp_resumes:
++            self._pp_pause_epoch += 1
+         self._engine_paused = True
+
+         if recv_req.mode == "in_place":
+@@ -5730,6 +5746,10 @@
+         return scheduler_lookup_flush(self, attempt, success)
+
+     def continue_generation(self, recv_req: ContinueGenerationReqInput):
++        if self._pp_resumes is not None:
++            # The PP loops forward this request only after dispatch returns.
++            self._pp_resumes.append(self._resume_pipeline(recv_req, self._pp_pause_epoch))
++            return None
+         publication = recv_req.lookup_publication
+         if publication is not None:
+             from relax.backends.sglang.native_delta_layout import scheduler_lookup_resume
+@@ -5760,6 +5780,55 @@
+         if publication is not None:
+             self.tp_worker.model_runner.model._relax_lookup_residency.resumed_publication(publication)
+         return ContinueGenerationReqOutput(success=True)
++
++    def _resume_pipeline(self, req, epoch):
++        """Poll on the scheduler thread so PP can keep forwarding requests."""
++
++        def vote(success):
++            common = torch.tensor(int(success), dtype=torch.int32)
++            work = torch.distributed.all_reduce(
++                common,
++                op=torch.distributed.ReduceOp.MIN,
++                group=self.world_group.cpu_group,
++                async_op=True,
++            )
++            while not work.is_completed():
++                yield
++            work.wait()
++            return bool(common.item())
++
++        self._engine_paused = True
++        # Frozen lookup proofs cover PP1 only.
++        success = epoch == self._pp_pause_epoch and req.lookup_publication is None
++        if success:
++            try:
++                self._prepare_resume_generation(req)
++            except Exception:
++                logger.exception("Failed to prepare pipeline generation resume")
++                success = False
++        try:
++            success = yield from vote(success)
++            if success:
++                # Always post the same second collective, even if a newer pause
++                # reached this rank while the preparation vote was pending.
++                current = epoch == self._pp_pause_epoch
++                self._engine_paused = not current
++                success = yield from vote(current)
++        except Exception:
++            # A failed communicator cannot authorize another collective on just
++            # the surviving ranks. Keep this stage paused for engine recovery.
++            self._engine_paused = True
++            raise
++        success = success and epoch == self._pp_pause_epoch
++        if not success:
++            self._engine_paused = True
++        self._send_control_output(
++            ContinueGenerationReqOutput(
++                success=success,
++                message="" if success else "Cannot resume pipeline generation",
++            ),
++            req,
++        )
+
+     def _prepare_resume_generation(self, recv_req):
+         self.weight_updater.finalize_pending_bf16_weights()
