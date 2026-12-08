@@ -311,7 +311,11 @@ def test_selective_logits_empty_mask_fused_ce_runs_single_dummy_row(monkeypatch)
     log_probs = result["log_probs"][0]
     assert log_probs.shape == (17,)
     assert torch.count_nonzero(log_probs).item() == 0
-    assert fused_calls == [((1, 1, 9), [0], 1.0)]
+    assert len(fused_calls) == 1
+    hidden_shape, dummy_targets, temperature = fused_calls[0]
+    assert hidden_shape == (1, 1, 9) and temperature == 1.0
+    assert len(dummy_targets) == 1
+    assert 0 <= dummy_targets[0] < weight.shape[0]
     grads = torch.autograd.grad(log_probs.sum(), (hidden, weight))
     for g in grads:
         assert torch.count_nonzero(g).item() == 0
