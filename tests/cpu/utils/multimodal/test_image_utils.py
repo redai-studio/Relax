@@ -93,21 +93,15 @@ def test_load_image_rejects_invalid_wdm_bundle_references(
         load_image(uri.replace(old, new, 1))
 
 
-def test_load_image_honors_wdm_bundle_checksum_policy(
-    bundle_images: list[tuple[str, bytes]], monkeypatch: pytest.MonkeyPatch
+def test_load_image_reads_wdm_bundle_byte_range_with_a_different_digest(
+    bundle_images: list[tuple[str, bytes]],
 ) -> None:
     uri, payload = bundle_images[0]
     wrong_digest = sha256(bundle_images[1][1]).hexdigest()
 
     changed_uri = uri.replace(sha256(payload).hexdigest(), wrong_digest)
-    monkeypatch.delenv("WDM_MEDIA_BUNDLE_VERIFY_SHA256", raising=False)
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        load_image(changed_uri)
-
-    monkeypatch.setenv("WDM_MEDIA_BUNDLE_VERIFY_SHA256", "0")
-    assert load_image(changed_uri).tobytes() == load_image(uri).tobytes()
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        load_image(changed_uri, verify_bundle_sha256=True)
+    with Image.open(BytesIO(payload)) as expected, load_image(changed_uri) as loaded:
+        assert loaded.tobytes() == expected.tobytes()
 
 
 def test_load_image_retries_transient_wdm_bundle_read(
@@ -137,8 +131,7 @@ def test_load_image_completes_short_wdm_bundle_read(
     pread = media_bundle.os.pread
     monkeypatch.setattr(media_bundle.os, "pread", lambda fd, length, offset: pread(fd, min(length, 17), offset))
 
-    with Image.open(BytesIO(payload)) as expected:
-        assert load_image(uri, verify_bundle_sha256=True).tobytes() == expected.tobytes()
+    assert media_bundle.read_bundle_image_bytes(uri) == payload
 
 
 def test_load_image_rejects_unexpected_wdm_bundle_eof(

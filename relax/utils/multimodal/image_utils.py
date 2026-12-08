@@ -163,14 +163,13 @@ def to_rgb(pil_image: Image.Image) -> Image.Image:
         return pil_image.convert("RGB")
 
 
-def load_image_from_path(image: str, *, verify_bundle_sha256: bool | None = None, **kwargs: Any) -> Image.Image:
+def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
     """Load an image from a file, URL, or mounted WDM media bundle.
 
     Retry transient local filesystem errors while opening or decoding an image.
 
     Parameters
     - image: Local filesystem path, `file://` URI, HTTP(S) URL, or `wdm-bundle://` URI.
-    - verify_bundle_sha256: Override the environment's digest verification policy for WDM images.
     - **kwargs: Ignored, present for forward compatibility.
 
     Returns
@@ -215,8 +214,7 @@ def load_image_from_path(image: str, *, verify_bundle_sha256: bool | None = None
             image_obj = None
             try:
                 if is_bundle:
-                    raw = read_bundle_image_bytes(image, verify_sha256=verify_bundle_sha256)
-                    return load_image_from_bytes(raw, **kwargs)
+                    return load_image_from_bytes(read_bundle_image_bytes(image), **kwargs)
                 try:
                     f = open(image, "rb")
                 except (FileNotFoundError, NotADirectoryError) as exc:

@@ -627,7 +627,7 @@ def post_process_env(args, env):
     # silently skipped.
     propagate_names = Envs.RELAX_PROPAGATE_ENV_VARS.split(",")
     # Both the SFT producer and vision ranks consume the WDM settings.
-    propagate_names.extend(("WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE", "WDM_MEDIA_BUNDLE_VERIFY_SHA256"))
+    propagate_names.append("WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE")
     if Envs.WDM_MEDIA_BUNDLE_ROOTS is not None:
         propagate_names.append("WDM_MEDIA_BUNDLE_ROOTS")
     # Training scripts may replace the generic passthrough list. Preserve the

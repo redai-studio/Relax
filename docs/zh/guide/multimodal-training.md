@@ -96,7 +96,7 @@ Relax 按顺序查找 `<root>/<bundle_id>/shards/<shard>.tar`，仅在分片缺�
 
 每个进程默认缓存 128 个分片条目。启动前导出 `WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE`，或将它写入 Ray 运行时环境的 `env_vars`，即可用正整数调整上限。
 
-Producer 和 vision rank 默认检查字节范围并校验图片内容的 SHA-256。启动前导出 `WDM_MEDIA_BUNDLE_VERIFY_SHA256=0`，或将它写入 Ray 运行时环境的 `env_vars`，可以跳过摘要计算。关闭前，在每个参与节点使用训练时的目录列表，对每个唯一 URI 调用 `relax.utils.multimodal.media_bundle.read_bundle_image_bytes(uri, verify_sha256=True)` 做预检。
+Producer 和 vision rank 检查读图的字节范围并解码图片。URI 中的 `sha256` 字段作为离线完整性校验的元数据。
 
 ### 性能观察与排查
 

@@ -5,7 +5,6 @@ import os
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
-from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -126,7 +125,7 @@ def _read_uint(query: dict[str, str], key: str, label: str) -> int:
     return int(value)
 
 
-def read_bundle_image_bytes(uri: str, *, verify_sha256: bool | None = None) -> bytes:
+def read_bundle_image_bytes(uri: str) -> bytes:
     """Read one image from a mounted, uncompressed WDM tar shard."""
     parsed = urlsplit(uri)
     bundle_id = parsed.netloc
@@ -169,15 +168,9 @@ def read_bundle_image_bytes(uri: str, *, verify_sha256: bool | None = None) -> b
     try:
         if offset + length > opened.size:
             raise ValueError(f"{label}: range offset={offset}, length={length} exceeds shard size {opened.size}")
-        raw = _pread_exact(opened.fd, offset, length, label)
+        return _pread_exact(opened.fd, offset, length, label)
     except OSError as exc:
         stale = exc.errno == errno.ESTALE
         raise
     finally:
         _SHARDS.release(key, opened, stale=stale)
-
-    if verify_sha256 is None:
-        verify_sha256 = Envs.WDM_MEDIA_BUNDLE_VERIFY_SHA256
-    if verify_sha256 and sha256(raw).hexdigest() != query["sha256"]:
-        raise ValueError(f"{label}: SHA-256 mismatch at offset {offset}, length={length}")
-    return raw

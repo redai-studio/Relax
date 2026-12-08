@@ -96,7 +96,7 @@ Relax looks for `<root>/<bundle_id>/shards/<shard>.tar` in order and moves to th
 
 Each process caches up to 128 shard entries by default. Set `WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE` to a positive integer before training or in Ray's runtime `env_vars` to adjust that limit.
 
-The producer and vision ranks verify the byte range and payload SHA-256 by default. Set `WDM_MEDIA_BUNDLE_VERIFY_SHA256=0` before training or in Ray's runtime `env_vars` to skip payload hashing. Before disabling it, verify each unique URI on every participating node with the training root list by calling `relax.utils.multimodal.media_bundle.read_bundle_image_bytes(uri, verify_sha256=True)`.
+The producer and vision ranks check the requested byte range and decode the image. The URI's `sha256` field carries metadata for offline integrity checks.
 
 ### Performance Observation and Troubleshooting
 
