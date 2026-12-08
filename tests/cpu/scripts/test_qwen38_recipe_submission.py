@@ -145,3 +145,38 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address)
     assert [call["argv"][:2] for call in calls] == [["list", "nodes"], ["job", "submit"]]
     assert all(call["address"] == address for call in calls)
     assert json.loads(probe_capture.read_text())["address"] == core_address
+
+
+def test_recipe_resume_rejects_changed_horizon_before_submission(tmp_path):
+    executable = tmp_path / "bin/ray"
+    executable.parent.mkdir()
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport os\nfrom pathlib import Path\n"
+        "with Path(os.environ['CAPTURE_RAY']).open('a') as stream: stream.write('submitted\\n')\n"
+    )
+    executable.chmod(0o755)
+    capture = tmp_path / "submitted.txt"
+    settings = dict(
+        DRY_RUN="0",
+        NUM_STEPS="200",
+        SAVE_INTERVAL="100",
+        CAPTURE_RAY=str(capture),
+        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
+    )
+    created = run_recipe(tmp_path, EXP_NAME="source", **settings)
+    assert created.returncode == 0, created.stderr
+    source = tmp_path / "save/source"
+    # Only a recipe identity fixture: no model checkpoint is created or loaded.
+    manifest = source / "recipe-config.json"
+    original = manifest.read_bytes()
+    (source / "latest_checkpointed_iteration.txt").write_text("99\n")
+    resumed = run_recipe(tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="resumed", **settings)
+    assert resumed.returncode == 0, resumed.stderr
+    assert capture.read_text().splitlines() == ["submitted", "submitted"]
+    changed = run_recipe(
+        tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="rejected", **dict(settings, NUM_STEPS="210")
+    )
+    assert changed.returncode != 0 and "differs from the saved" in changed.stderr
+    assert capture.read_text().splitlines() == ["submitted", "submitted"]
+    assert not (tmp_path / "save/rejected").exists()
+    assert manifest.read_bytes() == original
