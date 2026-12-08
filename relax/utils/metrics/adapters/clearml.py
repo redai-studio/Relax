@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from relax.utils.env import Envs, is_env_set
@@ -49,27 +50,34 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
         except Exception as exc:  # pragma: no cover - defensive logging path
             return f"error: unexpected failure: {exc}"
 
+    @staticmethod
+    def _upload_metadata(write: Callable[..., object], *args: object, **kwargs: object) -> None:
+        try:
+            write(*args, **kwargs)
+        except Exception as error:
+            # SDK errors can include the entire training configuration.
+            logger.warning(
+                "Skipping ClearML metadata %s (%s).", kwargs.get("name", "repository"), type(error).__name__
+            )
+
     def _connect_git_metadata(self, args) -> None:
         repo_root = self._repo_root()
-        self._task.set_repo(str(repo_root))
-        self._task.set_user_properties(relax_repo_root=str(repo_root))
+        self._upload_metadata(self._task.set_repo, str(repo_root))
+        self._upload_metadata(self._task.set_user_properties, relax_repo_root=str(repo_root))
 
         # ClearML falls back to JSON for keys containing characters such as "." or "#".
+        connect = self._task.connect_configuration
         config_json = self._safe_json(vars(args))
         if config_json is not None:
-            self._task.connect_configuration(json.loads(config_json), name="Hyperparameters")
-            self._task.connect_configuration(
-                {
-                    "repo_root": str(repo_root),
-                    "config json": config_json,
-                },
-                name="config",
-            )
-        self._task.connect_configuration(
+            self._upload_metadata(connect, json.loads(config_json), name="Hyperparameters")
+            self._upload_metadata(connect, {"repo_root": str(repo_root), "config json": config_json}, name="config")
+        self._upload_metadata(
+            connect,
             {"git log": self._run_git_command(["git", "--no-pager", "log", "-8"], repo_root)},
             name="git log",
         )
-        self._task.connect_configuration(
+        self._upload_metadata(
+            connect,
             {"git status": self._run_git_command(["git", "status"], repo_root)},
             name="git status",
         )
@@ -78,7 +86,7 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
     def _safe_json(value: dict) -> str | None:
         try:
             return json.dumps(value, ensure_ascii=False, indent=2, default=str)
-        except (TypeError, ValueError, RecursionError) as error:
+        except Exception as error:
             logger.warning("Skipping ClearML configuration after serialization failed (%s).", type(error).__name__)
             return None
 
@@ -103,11 +111,7 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
             record_clearml_task(args, self._task)
         except Exception as error:
             logger.warning("agentic_obs: ClearML task binding unavailable: %s", error)
-        try:
-            self._connect_git_metadata(args)
-        except Exception as error:
-            # ClearML serialization errors can include the entire training configuration.
-            logger.warning("ClearML metadata upload failed (%s). Continuing metric reporting.", type(error).__name__)
+        self._connect_git_metadata(args)
         logger.info(
             f"Saving clearml log to project: {self.project_name}, experiment: {self.experiment_name}, tags: {self.tags}"
         )
