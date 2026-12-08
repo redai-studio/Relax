@@ -16,6 +16,7 @@ from relax.distributed.replay_manager import ReplayManager, rollout_kinds
 from relax.distributed.replay_manager.backend.megatron import reference_execution
 from relax.engine.sft.runtime import (
     is_dpo_mode,
+    is_lightning_opd_mode,
     is_offline_mode,
     is_preference_mode,
     resident_sft_param_overlap_enabled,
@@ -283,6 +284,7 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
         rollout_kinds=rollout_kinds,
         sft_partition_id=sft_partition_id,
         is_preference_mode=is_preference_mode,
+        is_lightning_opd_mode=is_lightning_opd_mode,
         is_offline_mode=is_offline_mode,
         is_dpo_mode=is_dpo_mode,
         algorithm_needs_critic=lambda _: False,

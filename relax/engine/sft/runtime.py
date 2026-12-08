@@ -10,6 +10,7 @@ here keeps the dispatchers in those files to one-line calls.
 import math
 from argparse import Namespace
 from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 
@@ -91,17 +92,133 @@ def is_rm_mode(args: Namespace) -> bool:
     return getattr(args, "loss_type", None) == "rm"
 
 
+def is_lightning_opd_mode(args: Namespace) -> bool:
+    return getattr(args, "loss_type", None) == "lightning_opd"
+
+
 def is_offline_mode(args: Namespace) -> bool:
     """Return whether training consumes offline datasets instead of rollouts.
 
     Shared by argparse, controller wiring, components, and the Megatron
     backend.
     """
-    return getattr(args, "loss_type", None) in {"sft", "dpo", "rm"}
+    return getattr(args, "loss_type", None) in {"sft", "dpo", "rm", "lightning_opd"}
 
 
 def is_preference_mode(args: Namespace) -> bool:
     return getattr(args, "loss_type", None) in {"dpo", "rm"}
+
+
+def validate_lightning_opd_args(args: Namespace) -> None:
+    """The offline batch supplies fixed trajectories; the live actor supplies
+    the old policy."""
+    if not is_lightning_opd_mode(args):
+        return
+    if args.train_backend != "megatron" or args.task_type != "causal_lm":
+        raise ValueError("lightning_opd requires the Megatron causal LM backend")
+    if args.advantage_estimator != "grpo" or args.rollout_temperature != 1 or args.n_samples_per_prompt != 1:
+        raise ValueError("lightning_opd uses the clipped policy loss with temperature 1 and one response per row")
+    steps_per_rollout = args.num_steps_per_rollout
+    global_batch_size = args.global_batch_size
+    if global_batch_size is None and steps_per_rollout and args.rollout_batch_size is not None:
+        # This check runs before relax_validate_args derives --global-batch-size from these options.
+        global_batch_size = args.rollout_batch_size * args.n_samples_per_prompt // steps_per_rollout
+    if global_batch_size is None and args.rollout_batch_size is not None:
+        # Megatron would fill the gap with micro_batch_size * data_parallel_size, so each update would
+        # train on part of the offline batch while step counts and metrics still follow the rollout size.
+        raise ValueError(
+            "lightning_opd requires --global-batch-size to equal --rollout-batch-size; "
+            f"pass --global-batch-size {args.rollout_batch_size}"
+        )
+    if (
+        args.rollout_batch_size is not None
+        and global_batch_size is not None
+        and args.rollout_batch_size != global_batch_size
+    ):
+        raise ValueError("lightning_opd requires one global batch per offline update")
+    if steps_per_rollout not in (None, 1):
+        raise ValueError("lightning_opd requires one optimizer step per offline batch")
+    if args.context_parallel_size != 1 or args.dynamic_context_parallel:
+        raise ValueError("lightning_opd uses per-sample reduction and requires context parallel size 1")
+    if args.sft_oversize_strategy != "keep":
+        raise ValueError(
+            "lightning_opd rejects over-length trajectories while loading and does not support --sft-oversize-strategy"
+        )
+    if not args.use_gloo_process_groups:
+        raise ValueError("lightning_opd gathers data-parallel metrics over Gloo and requires Gloo process groups")
+    if args.sft_training_mode != "sft":
+        raise ValueError("lightning_opd trains on cached responses and does not support --sft-training-mode cpt")
+    conflicts = (
+        "debug_rollout_only",
+        "debug_train_only",
+        "load_debug_rollout_data",
+        "use_opd",
+        "opd_type",
+        "opd_teacher_url",
+        "teacher_hf_checkpoint",
+        "opd_teacher_load",
+        "opd_teacher_routes",
+        "opd_loss_coef",
+        "use_rollout_logprobs",
+        "true_on_policy_mode",
+        "keep_old_actor",
+        "normalize_advantages",
+        "use_tis",
+        "use_opsm",
+        "get_mismatch_metrics",
+        "use_kl_loss",
+        "use_routing_replay",
+        "use_rollout_routing_replay",
+        "kl_coef",
+        "kl_loss_coef",
+        "entropy_coef",
+        "calculate_per_token_loss",
+        "custom_pg_loss_reducer_function_path",
+        "fully_async",
+        "hybrid",
+        # Without a rollout engine, colocation and offload only snapshot weights to CPU after every step.
+        "colocate",
+        "offload_train",
+        # The SFT wholepack sampler and multi-turn rollout metrics do not apply to fixed trajectories.
+        "sft_wholepack",
+        "log_multi_turn",
+        # Rows carry the rendered prompt, sampled IDs and mask, so SFT rendering, masking and chunked-logit
+        # options would otherwise be ignored without notice.
+        "sft_chunked_logits",
+        "apply_chat_template",
+        "apply_chat_template_kwargs",
+        "system_prompt",
+        "label_key",
+        "conversation_key_map",
+        "sft_mask_reasoning",
+        "sft_loss_last_turn_only",
+        "sft_ignore_empty_think",
+        "multimodal_keys",
+        "mtp_only_training",
+        "enable_mtp_training",
+        "custom_dataset_class_path",
+        "eval_prompt_data",
+        "eval_size",
+        "sft_predict_interval",
+    )
+    active = [key for key in conflicts if getattr(args, key)]
+    # relax_validate_args folds --offload into offload_train and deletes it before the --custom-config-path
+    # re-check, so the field exists there only when the YAML sets it again.
+    if getattr(args, "offload", False):
+        active.append("offload")
+    if active:
+        raise ValueError(f"lightning_opd does not support {', '.join(active)}")
+
+
+def validate_lightning_opd_dropout(config: Any) -> None:
+    """The pre-update student forward runs in eval mode, so training dropout
+    would make the clip ratio compare two different policies."""
+    if config.hidden_dropout != 0.0 or config.attention_dropout != 0.0:
+        raise ValueError(
+            "lightning_opd requires hidden_dropout and attention_dropout of 0.0 in the student model, got "
+            f"{config.hidden_dropout} and {config.attention_dropout}. Pass --hidden-dropout 0 --attention-dropout 0; "
+            "with --megatron-to-hf-mode bridge both values come from the checkpoint config."
+        )
 
 
 def validate_preference_args(args: Namespace) -> None:
@@ -185,14 +302,15 @@ def should_skip_sft_weight_management(
     with_ref: bool = False,
     with_opd_teacher: bool = False,
 ) -> bool:
-    """Skip snapshots and rollout sync when offline SFT has no consumer.
+    """Skip snapshots and rollout sync for offline objectives that train only
+    the live actor.
 
     Checkpoint saves and local loss evaluation read the live model. Generation
     prediction, reference/teacher forwards, and offload still retain their
     existing weight-management paths.
     """
     return bool(
-        is_sft_mode(args)
+        (is_sft_mode(args) or is_lightning_opd_mode(args))
         and args.sft_predict_interval is None
         and not args.offload_train
         and not with_ref

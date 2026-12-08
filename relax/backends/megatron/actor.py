@@ -45,6 +45,7 @@ from relax.engine.sft.predict.runner import run_sft_predict
 from relax.engine.sft.runtime import (
     evaluation_step_for_rollout,
     is_dpo_mode,
+    is_lightning_opd_mode,
     is_offline_mode,
     is_preference_mode,
     is_sft_mode,
@@ -57,6 +58,7 @@ from relax.engine.sft.runtime import (
     should_run_sft_eval,
     should_run_sft_predict,
     should_skip_sft_weight_management,
+    validate_lightning_opd_dropout,
 )
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
@@ -150,7 +152,7 @@ from .data import (
 )
 from .fsdp_pp_patch import check_fsdp_pp_checkpoint_support
 from .initialize import init, is_megatron_main_rank
-from .loss import compute_advantages_and_returns, get_log_probs_and_entropy, get_values
+from .loss import compute_advantages_and_returns, get_log_probs_and_entropy, get_values, set_lightning_opd_advantages
 from .model import flush_resident_sft_param_sync, forward_only, initialize_model_and_optimizer, save, train
 from .reference_integrity import (
     DPOReferenceIdentity,
@@ -534,6 +536,11 @@ class MegatronTrainRayActor(TrainRayActor):
         self.model, self.optimizer, self.opt_param_scheduler, loaded_rollout_id = initialize_model_and_optimizer(
             args, role
         )
+        if is_lightning_opd_mode(args):
+            # Raw, bridge and custom providers all resolve dropout into the built model's config.
+            from megatron.core.utils import get_model_config
+
+            validate_lightning_opd_dropout(get_model_config(self.model[0]))
         if role == "actor" and args.use_rollout_mm_embedding_replay:
             from relax.distributed.replay_manager.backend.mm_megatron import initialize_mm_replay_control_groups
 
@@ -688,7 +695,7 @@ class MegatronTrainRayActor(TrainRayActor):
         elif not skip_weight_management:
             self.checkpoint_engine_client = self._create_checkpoint_engine_client(role)
         else:
-            logger.info("Offline SFT: skipping weight snapshots, rollout updater, and DCS client")
+            logger.info("Offline training: skipping weight snapshots, rollout updater, and DCS client")
         # empty cache after initialization
         clear_memory()
 
@@ -2172,7 +2179,11 @@ class MegatronTrainRayActor(TrainRayActor):
                 algorithm_needs_critic(self.args) and self.args.fully_async and not self.args.hybrid
             )
 
-            if should_compute_old_log_probs:
+            if is_lightning_opd_mode(self.args):
+                rollout_data.update(self.compute_log_prob(data_iterator, num_microbatches))
+                if mpu.is_pipeline_last_stage():
+                    set_lightning_opd_advantages(rollout_data)
+            elif should_compute_old_log_probs:
                 if "ref" in self.weights_backuper.backup_tags:
                     if self.args.use_routing_replay:
                         os.environ["ROUTING_REPLAY_STAGE"] = "fallthrough"
