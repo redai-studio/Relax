@@ -29,9 +29,9 @@ def _attach_tp_attrs(snapshot: torch.Tensor, param: torch.Tensor, backfill_defau
 
 class TensorBackuper(ABC):
     @staticmethod
-    def create(source_getter, single_tag):
+    def create(source_getter, single_tag, *, shared_cpu_buffers: Iterable[torch.Tensor] = ()):
         if single_tag is None:
-            return _TensorBackuperNormal(source_getter=source_getter)
+            return _TensorBackuperNormal(source_getter=source_getter, shared_cpu_buffers=shared_cpu_buffers)
         else:
             return _TensorBackuperNoop(source_getter=source_getter, single_tag=single_tag)
 
@@ -60,8 +60,10 @@ class TensorBackuper(ABC):
 
 
 class _TensorBackuperNormal(TensorBackuper):
-    def __init__(self, source_getter):
+    def __init__(self, source_getter, *, shared_cpu_buffers: Iterable[torch.Tensor] = ()):
         super().__init__(source_getter=source_getter)
+        # The caller owns these immutable host buffers for every snapshot's lifetime.
+        self._shared_cpu_buffer_ids = {id(tensor) for tensor in shared_cpu_buffers}
         self._backups: dict[str, dict[str, torch.Tensor]] = defaultdict(dict)
         self._actor_backup_pending = False
 
@@ -106,7 +108,16 @@ class _TensorBackuperNormal(TensorBackuper):
         from torch.distributed.tensor import DTensor
 
         backup_dict = self._backups[tag]
-        missing = [(name, param) for name, param in self._source_getter() if name not in backup_dict]
+        missing = []
+        for name, param in self._source_getter():
+            if name in backup_dict:
+                continue
+            if id(param) in self._shared_cpu_buffer_ids:
+                snapshot = param.detach()
+                _attach_tp_attrs(snapshot, param, set_defaults_if_not_set_tensor_model_parallel_attributes)
+                backup_dict[name] = snapshot
+            else:
+                missing.append((name, param))
         if on_device and missing:
             # Share storage per device/dtype to avoid per-parameter allocation fragmentation.
             by_device_dtype: dict[tuple[torch.device, torch.dtype], list[tuple[str, torch.Tensor]]] = defaultdict(list)
@@ -135,7 +146,8 @@ class _TensorBackuperNormal(TensorBackuper):
                 backup_dict[name] = snapshot
 
         for name, param in self._source_getter():
-            backup_dict[name].copy_(param.detach(), non_blocking=_NON_BLOCKING)
+            if id(param) not in self._shared_cpu_buffer_ids:
+                backup_dict[name].copy_(param.detach(), non_blocking=_NON_BLOCKING)
         device_module.synchronize()
         if tag == "actor":
             self._actor_backup_pending = False

@@ -603,6 +603,17 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         use_tensor_backuper = not skip_weight_management and (not self.args.fully_async or self.args.hybrid)
         if use_tensor_backuper:
+            shared_cpu_buffers = ()
+            if is_lora_adapter_mode(args) and not (with_ref or with_opd_teacher or args.keep_old_actor):
+                from megatron.core.transformer.per_layer_embedding import PinnedVocabParallelEmbedding
+
+                # This frozen host table never changes in a single-actor LoRA run.
+                shared_cpu_buffers = tuple(
+                    module.weight
+                    for chunk in self.model
+                    for module in chunk.modules()
+                    if isinstance(module, PinnedVocabParallelEmbedding)
+                )
             self.weights_backuper = TensorBackuper.create(
                 source_getter=lambda: named_params_and_buffers(
                     self.args,
@@ -615,6 +626,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     include_persistent_buffers=args.megatron_to_hf_mode == "bridge",
                 ),
                 single_tag=None if args.enable_weights_backuper else "actor",
+                shared_cpu_buffers=shared_cpu_buffers,
             )
             self._active_model_tag: str | None = "actor"
             # Only the DCS actor snapshot may stay on device; other roles stay on host.

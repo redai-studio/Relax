@@ -190,3 +190,30 @@ def test_backup_on_device_preserves_each_source_device(monkeypatch, devices):
         for name, param in params.items():
             assert first[name].device == param.device
             assert backuper.get("actor")[name] is first[name]
+
+
+@pytest.mark.parametrize("on_device", [False, True])
+def test_backup_reuses_only_explicit_immutable_cpu_buffers(on_device):
+    table = _mark_tp(torch.arange(12, dtype=torch.bfloat16).reshape(4, 3).pin_memory())
+    mutable = torch.tensor([2.0, 3.0])
+    weight = torch.nn.Parameter(torch.tensor([4.0, 5.0], device="cuda"))
+    params = {"table": table, "mutable": mutable, "weight": weight}
+    backuper = TensorBackuper.create(_source_of(params), single_tag=None, shared_cpu_buffers=(table,))
+    backuper.backup("actor", on_device=on_device)
+    snapshot = backuper.get("actor")
+    assert snapshot["table"].data_ptr() == table.data_ptr()
+    assert snapshot["table"].is_pinned() and snapshot["table"].dtype == torch.bfloat16
+    assert snapshot["table"].parallel_mode == "column"
+    assert snapshot["mutable"].data_ptr() != mutable.data_ptr()
+    with torch.no_grad():
+        mutable.add_(10)
+        weight.add_(20)
+    backuper.restore("actor")
+    torch.testing.assert_close(mutable, torch.tensor([2.0, 3.0]))
+    torch.testing.assert_close(weight, torch.tensor([4.0, 5.0], device="cuda"))
+    torch.testing.assert_close(table, torch.arange(12, dtype=torch.bfloat16).reshape(4, 3))
+    with torch.no_grad():
+        weight.add_(1)
+    backuper.backup("actor", on_device=on_device)
+    assert backuper.get("actor")["table"].data_ptr() == table.data_ptr()
+    torch.testing.assert_close(backuper.get("actor")["weight"].cpu(), torch.tensor([5.0, 6.0]))
