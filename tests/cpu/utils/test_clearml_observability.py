@@ -37,7 +37,9 @@ def args(tmp_path):
         use_clearml=True,
         dump_agentic_obs=str(tmp_path),
         agentic_obs_run_id="run-1",
+        dump_agentic_obs_media=False,
         reward_key=None,
+        start_rollout_id=None,
     )
 
 

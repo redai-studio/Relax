@@ -38,6 +38,7 @@ def _args(**overrides) -> Namespace:
         "eval_interval": None,
         "dpo_beta": 0.1,
         "rollout_temperature": 1.0,
+        "sft_async_prepack": False,
         "dpo_reference_free": False,
         "ref_load": None,
         "ref_update_interval": None,
@@ -47,6 +48,7 @@ def _args(**overrides) -> Namespace:
         "seq_length": 2048,
     }
     values.update(overrides)
+    values.setdefault("enable_mtp_training", False)
     return Namespace(**values)
 
 

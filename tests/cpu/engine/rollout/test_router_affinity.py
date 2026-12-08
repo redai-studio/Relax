@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +11,70 @@ from relax.utils.types import Sample
 
 
 sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
+
+
+async def test_generate_resumes_preencoded_prompt_after_tokens_decode_to_empty_text(monkeypatch: pytest.MonkeyPatch):
+    args = SimpleNamespace(
+        use_opd=False,
+        ci_test=False,
+        fully_async=False,
+        sglang_router_ip="localhost",
+        sglang_router_port=1,
+        sglang_router_policy="round_robin",
+        prefill_num_servers=None,
+        sglang_speculative_algorithm=None,
+        advantage_estimator="grpo",
+        use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        lora_rank=0,
+        lora_adapter_mode=False,
+        partial_rollout=True,
+        mask_offpolicy_in_partial_rollout=True,
+        custom_generate_function_path=None,
+        group_rm=True,
+    )
+    state = SimpleNamespace(
+        tokenizer=SimpleNamespace(encode=lambda *_args, **_kwargs: [10]),
+        processor=None,
+        aborted=False,
+        dp_rank_context=nullcontext,
+        semaphore=asyncio.Semaphore(1),
+    )
+    requests: list[tuple[list[int], int]] = []
+
+    async def post(url: str, payload: dict, **kwargs: object) -> dict:
+        requests.append((list(payload["input_ids"]), payload["sampling_params"]["max_new_tokens"]))
+        if len(requests) == 1:
+            # The engine can report a token and logprob even if detokenization skips its text.
+            return {
+                "text": "",
+                "meta_info": {"output_token_logprobs": [[-0.1, 11]], "finish_reason": {"type": "abort"}},
+            }
+        return {
+            "text": "answer",
+            "meta_info": {"output_token_logprobs": [[-0.2, 12]], "finish_reason": {"type": "stop"}},
+        }
+
+    monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: state)
+    monkeypatch.setattr(sglang_rollout, "post", post)
+    sample = Sample(prompt="readable prompt", metadata={"prompt_token_ids": [20, 21]}, tokens=[10])
+    params = {"max_new_tokens": 2, "skip_special_tokens": True}
+
+    partial = await sglang_rollout.generate_and_rm(args, sample, params.copy())
+    assert partial.status is Sample.Status.ABORTED
+    assert partial.response == ""
+    assert partial.response_length == 1
+    assert partial.tokens == partial.rollout_tokens == [20, 21, 11]
+
+    result = await sglang_rollout.generate_and_rm(args, partial, params.copy())
+
+    assert requests == [([20, 21], 2), ([20, 21, 11], 1)]
+    assert result.status is Sample.Status.COMPLETED
+    assert result.tokens == result.rollout_tokens == [20, 21, 11, 12]
+    assert result.response_length == 2
+    assert result.rollout_log_probs == [-0.1, -0.2]
+    assert result.loss_mask == [0, 1]
+    assert result.metadata["prompt_token_ids"] == [20, 21]
 
 
 @pytest.mark.parametrize(
@@ -57,6 +123,7 @@ async def test_generate_routes_prompt_groups_and_sessions(monkeypatch, router_ar
     """Exercise request construction; only tokenizer loading and HTTP transport
     are isolated."""
     args = SimpleNamespace(
+        use_opd=False,
         ci_test=False,
         fully_async=False,
         sglang_router_ip="localhost",
@@ -64,10 +131,12 @@ async def test_generate_routes_prompt_groups_and_sessions(monkeypatch, router_ar
         sglang_router_policy=None,
         router_policy="cache_aware",
         sglang_speculative_algorithm=None,
+        advantage_estimator="grpo",
         use_rollout_routing_replay=False,
         use_rollout_indexer_replay=False,
         lora_rank=0,
         lora_adapter_mode=False,
+        prefill_num_servers=None,
     )
     vars(args).update(router_args)
     await _assert_generation_routing(monkeypatch, args, expected_keys)
@@ -83,6 +152,7 @@ async def test_generate_uses_primary_yaml_model_topology(monkeypatch, tmp_path, 
     config = tmp_path / "engines.yaml"
     config.write_text(yaml.safe_dump({"sglang": [{"name": str(i), "engine_groups": g} for i, g in enumerate(groups)]}))
     args = SimpleNamespace(
+        use_opd=False,
         ci_test=False,
         fully_async=False,
         sglang_config=str(config),
@@ -93,10 +163,12 @@ async def test_generate_uses_primary_yaml_model_topology(monkeypatch, tmp_path, 
         router_prefill_policy="cache_aware",
         router_decode_policy="consistent_hashing",
         sglang_speculative_algorithm=None,
+        advantage_estimator="grpo",
         use_rollout_routing_replay=False,
         use_rollout_indexer_replay=False,
         lora_rank=0,
         lora_adapter_mode=False,
+        prefill_num_servers=None,
     )
     _resolve_sglang_config(args)
     expected_keys = ["first", "second", "third", "ungrouped"] if first_model_pd else ["0", "0", "1", "ungrouped"]

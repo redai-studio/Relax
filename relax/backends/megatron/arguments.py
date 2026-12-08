@@ -2,6 +2,7 @@
 
 import ast
 import math
+import os
 from argparse import Namespace
 from typing import Optional
 
@@ -169,7 +170,7 @@ def _validate_linear_cp_mode(args: Namespace, config: Optional[object] = None) -
 
 
 def _validate_qwen38_sft_mok_packing(args: Namespace) -> None:
-    if not getattr(args, "qwen38_sft_mok_packing", False):
+    if not args.qwen38_sft_mok_packing:
         return
     from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
 
@@ -211,6 +212,15 @@ def _validate_qwen38_sft_mok_packing(args: Namespace) -> None:
 def validate_args(args):
     """Run megatron's own validate_args plus slime-specific megatron
     validations."""
+
+    if getattr(args, "use_megatron_fsdp", False):
+        # Generic launchers use 1 for DDP. MCore checks the driver before Ray starts training actors.
+        key = "CUDA_DEVICE_MAX_CONNECTIONS"
+        inherited = os.environ.get(key)
+        default = "32" if inherited in (None, "1") else inherited
+        connections = str(args.train_env_vars.get(key, default))
+        os.environ[key] = connections
+        args.train_env_vars[key] = connections
 
     if getattr(args, "dynamic_context_parallel", False):
         _validate_dynamic_context_parallel(args)
@@ -256,13 +266,6 @@ def validate_args(args):
         assert args.decoder_first_pipeline_num_layers is None and args.decoder_last_pipeline_num_layers is None, (
             "decoder_first_pipeline_num_layers and decoder_last_pipeline_num_layers should be None when "
             "pipeline_model_parallel_size is 1."
-        )
-
-    # Megatron-Bridge requires --calculate-per-token-loss when context parallelism is enabled.
-    # See https://github.com/NVIDIA-NeMo/Megatron-Bridge
-    if args.context_parallel_size > 1 or getattr(args, "dynamic_context_parallel", False):
-        assert args.calculate_per_token_loss, (
-            "--calculate-per-token-loss must be set when context_parallel_size > 1 or dynamic_context_parallel is enabled (required by Megatron-Bridge)."
         )
 
     _validate_linear_cp_mode(args)
@@ -398,7 +401,7 @@ def _derive_cluster_args_from_resource(args):
     if args.resource is None:
         return
 
-    num_gpus_per_node = getattr(args, "num_gpus_per_node", 8)
+    num_gpus_per_node = args.num_gpus_per_node
 
     # --- actor ---
     if "actor" in args.resource:
@@ -439,7 +442,7 @@ def _derive_cluster_args_from_resource(args):
     # --- genrm ---
     if "genrm" in args.resource:
         _, genrm_total_gpus = args.resource["genrm"]
-        if getattr(args, "genrm_num_gpus", 1) == 1 and genrm_total_gpus != 1:
+        if args.genrm_num_gpus == 1 and genrm_total_gpus != 1:
             args.genrm_num_gpus = genrm_total_gpus
             logger.info(f"Derived genrm_num_gpus={args.genrm_num_gpus} from --resource")
 

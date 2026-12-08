@@ -27,7 +27,7 @@ def validate_actor_weight_retention(args, *, role: str, with_ref: bool, with_tea
     and sync path. This check does not enable retention or change offloading.
     """
     # Required lifecycle: one Actor snapshot, consumed by synchronous rollout.
-    if is_offline_mode(args) or getattr(args, "fully_async", False) or getattr(args, "hybrid", False):
+    if is_offline_mode(args) or args.fully_async or args.hybrid:
         return "requires the synchronous Actor-to-rollout lifecycle"
     if role != "actor" or with_ref or with_teacher or getattr(args, "keep_old_actor", False):
         return "requires a single actor snapshot"
@@ -52,6 +52,8 @@ def validate_actor_weight_retention(args, *, role: str, with_ref: bool, with_tea
     from relax.utils.megatron_peft_utils import is_lora_adapter_mode, is_lora_enabled
     from relax.utils.opd.opd_utils import is_managed_opd_teacher_enabled
 
+    if getattr(args, "use_megatron_fsdp", False):
+        return "selective offload releases Megatron-FSDP shard storage before GPU weight sync"
     if getattr(args, "megatron_to_hf_mode", None) != "bridge":
         return "raw export uses different snapshot keys from the retained-weight getter"
     if (is_lora_enabled(args) and is_lora_adapter_mode(args)) or getattr(

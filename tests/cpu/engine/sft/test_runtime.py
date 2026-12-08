@@ -48,6 +48,10 @@ def test_resolve_sft_split_indices_matches_ms_swift_rng_order():
 )
 def test_pure_sft_does_not_need_snapshots_for_saving_or_local_eval(task_type, mtp_only_training):
     args = Namespace(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         loss_type="sft",
         task_type=task_type,
         mtp_only_training=mtp_only_training,
@@ -58,6 +62,7 @@ def test_pure_sft_does_not_need_snapshots_for_saving_or_local_eval(task_type, mt
         eval_interval=5,
         eval_prompt_data=["validation"],
         keep_old_actor=False,
+        offload_train=False,
     )
 
     assert should_skip_sft_weight_management(args)
@@ -79,10 +84,15 @@ def test_pure_sft_does_not_need_snapshots_for_saving_or_local_eval(task_type, mt
 @pytest.mark.parametrize("mtp_only_training", [False, True])
 def test_sft_keeps_weight_management_for_consumers_and_other_losses(overrides, consumers, mtp_only_training):
     args = Namespace(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         **{
             "loss_type": "sft",
             "mtp_only_training": mtp_only_training,
             "keep_old_actor": False,
+            "offload_train": False,
             "sft_predict_interval": None,
             **overrides,
         },
@@ -93,6 +103,10 @@ def test_sft_keeps_weight_management_for_consumers_and_other_losses(overrides, c
 
 def test_image_sft_attempt_is_shared_with_workers_and_changes_on_restore():
     args = Namespace(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         loss_type="sft",
         generation_task="i2i",
         i2i_sft_config={"dataset_size": 19},

@@ -83,7 +83,7 @@ def test_mtp_detach_paths_defaults_to_all_paths(arguments_module):
     ],
 )
 def test_normalize_mtp_detach_paths(arguments_module, values, expected):
-    args = SimpleNamespace(mtp_detach_paths=values)
+    args = SimpleNamespace(mtp_detach_paths=values, data_pad_size_multiplier=128)
 
     arguments_module._normalize_mtp_detach_paths(args)
 
@@ -103,12 +103,17 @@ def test_removed_mtp_detach_flags_fail_fast_even_when_unknown_args_are_ignored(a
 
 def _args(arguments_module, **overrides) -> SimpleNamespace:
     defaults = {
+        "train_backend": "megatron",
         "mtp_only_training": True,
         "loss_type": "sft",
         "only_train_params_name_list": None,
         "freeze_params_name_list": None,
         "lora_rank": 0,
         "sft_chunked_logits": False,
+        "qwen38_sft_mok_packing": False,
+        "sft_async_prepack": False,
+        "sft_train_data_prefetch": False,
+        "sft_logits_chunk_size": 1024,
         "overlap_moe_expert_parallel_comm": False,
         "fully_async": False,
         "hybrid": False,
@@ -119,6 +124,7 @@ def _args(arguments_module, **overrides) -> SimpleNamespace:
         "mtp_detach_paths": arguments_module._MTP_DETACH_PATHS,
     }
     defaults.update(overrides)
+    defaults.setdefault("enable_mtp_training", False)
     return SimpleNamespace(**defaults)
 
 

@@ -64,6 +64,7 @@ def _install_fakes(monkeypatch, recorded):
 
 def _args(tmp_path):
     return SimpleNamespace(
+        ref_load=None,
         save_hf=str(tmp_path / "hf_out/iter_{rollout_id}"),
         save_hf_dtype="bf16",
         save_hf_post_hook_path=None,

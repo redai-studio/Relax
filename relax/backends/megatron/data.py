@@ -607,7 +607,7 @@ def get_batch(
                 cu_seqlens_q_padded=cu_seqlens_padded,
                 cu_seqlens_kv_padded=cu_seqlens_padded,
             )
-            if getattr(args, "qwen38_sft_mok_packing", False):
+            if args.qwen38_sft_mok_packing:
                 vlm_packed_seq_params.qwen38_sft_document_alignment = align_size
             # Preserve producer-owned physical boundaries for QSA without device synchronization.
             select_offsets = [0]
@@ -927,20 +927,37 @@ def get_batch(
 
     if (
         Envs.RELAX_SFT_SELECTIVE_LOGITS
-        and cp_size == 1
         and qkv_format == "thd"
-        and (not has_mm_inputs or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
-        and "unsplit_tokens" not in batch
-        and "vlm_packed_seq_params" not in batch
         and getattr(get_args(), "loss_type", None) == "sft"
-        and getattr(get_args(), "sft_chunked_logits", False)
+        and get_args().sft_chunked_logits
     ):
-        from .selective_logits import prepare_selective_logits, prepare_selective_logits_from_cpu_masks
+        from .selective_logits import (
+            prepare_selective_logits,
+            prepare_selective_logits_from_cpu_masks,
+            prepare_selective_logits_zigzag,
+        )
 
-        if batch_device.type == "cpu":
-            prepare_selective_logits(batch, get_args())
-        elif batch.get("selective_loss_masks_cpu") is not None:
-            prepare_selective_logits_from_cpu_masks(batch, get_args())
+        cpu_batch = batch_device.type == "cpu"
+        cpu_masks = batch.get("selective_loss_masks_cpu") is not None
+        if cp_size == 1:
+            if (
+                (not any(multimodal_train_inputs or ()) or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
+                and "unsplit_tokens" not in batch
+                and "vlm_packed_seq_params" not in batch
+            ):
+                if cpu_batch:
+                    prepare_selective_logits(batch, get_args())
+                elif cpu_masks:
+                    prepare_selective_logits_from_cpu_masks(batch, get_args())
+        elif (
+            (cpu_batch or cpu_masks)
+            # Text-only SFT samples can carry empty multimodal slots.
+            and not any(multimodal_train_inputs or ())
+            and not replay_mm
+            and not allgather_cp
+            and getattr(packed_seq_params, "cp_partition_mode", None) != "contiguous"
+        ):
+            prepare_selective_logits_zigzag(batch, get_args(), cp_size, cp_rank, masks_aligned=cpu_batch)
 
     if (
         batch.get("selective_logit_rows") is not None
@@ -951,7 +968,12 @@ def get_batch(
         logger.info(
             "Selective logits first microbatch: main selected/full=%s, MTP selected=%s",
             [(rows.numel(), full) for full, rows in batch["selective_logit_rows"]],
-            [rows.numel() for rows in getattr(packed_seq_params, "relax_sft_selective_mtp_rows", ())],
+            [
+                rows.numel()
+                for rows in getattr(
+                    batch.get("vlm_packed_seq_params", packed_seq_params), "relax_sft_selective_mtp_rows", ()
+                )
+            ],
         )
     batch.pop("selective_loss_masks_cpu", None)
     for packed_key in ("packed_seq_params", "vlm_packed_seq_params"):
@@ -963,7 +985,10 @@ def get_batch(
                     total - response
                     for total, response in zip(batch["total_lengths"], batch["response_lengths"], strict=True)
                 ]
+    # SC candidate tables stay on the host until the loss stage consumes them.
+    host_topk = {key: batch.pop(key) for key in ("rollout_topk_token_ids", "rollout_topk_log_probs") if key in batch}
     batch = move_tensors_to_device(batch, batch["tokens"].device)
+    batch.update(host_topk)
     if pack_device is not None:
         batch = PrepackedBatch(batch)
     if getattr(get_args(), "_relax_qwen35_optimized", False):
@@ -1589,6 +1614,7 @@ def log_rollout_data(
                 "loss_masks",
                 "sample_indices",
                 "dataset_ids",
+                "sft_metric_groups",
                 "sample_index_mask_sums",
                 # An opaque join key, not a measurement: averaging it would put a
                 # meaningless ~1e18 scalar on the metrics dashboard.

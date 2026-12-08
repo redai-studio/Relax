@@ -15,7 +15,12 @@ from relax.utils.agentic_obs.writers import JsonlAppender
 
 
 def _args(tmp_path, **kwargs):
-    return Namespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test", **kwargs)
+    return Namespace(
+        dump_agentic_obs=str(tmp_path),
+        agentic_obs_run_id="run_test",
+        dump_agentic_obs_media=False,
+        **kwargs,
+    )
 
 
 def _records(tmp_path):

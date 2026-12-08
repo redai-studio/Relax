@@ -138,3 +138,22 @@ def test_epoch_intervals_cover_nondivisible_training_without_changing_step_inter
     assert [s for s in range(steps + 1) if should_save_checkpoint(args, s)] == expected_saves
     # A checkpoint at completed step 11 resumes with step 12, without replaying the boundary.
     assert [s for s in range(12, steps + 1) if should_save_checkpoint(args, s)] == expected_saves[1:]
+
+
+def test_sft_explicit_steps_are_not_limited_to_one_dataset_epoch(tmp_path):
+    import json
+
+    data = tmp_path / "data.jsonl"
+    data.write_text((json.dumps({"messages": [{"role": "user", "content": "hello"}]}) + "\n") * 32)
+    args = Namespace(
+        loss_type="sft",
+        prompt_data=str(data),
+        rollout_batch_size=32,
+        num_epoch=None,
+        num_rollout=200,
+        generation_task=None,
+    )
+    resolve_sft_num_rollout(args)
+
+    assert args.num_rollout == 200
+    assert args.num_rollout_per_epoch == 1

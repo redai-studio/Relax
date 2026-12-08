@@ -130,6 +130,12 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
             title, series = k.split("/", 1)
 
             if isinstance(v, int | float | np.floating | np.integer):
+                if title == "train" and series.startswith("group/"):
+                    parts = series.split("/")
+                    if len(parts) == 4 and parts[-1] in {"loss", "tokens", "samples"}:
+                        if parts[-1] == "samples":
+                            continue
+                        series = f"{parts[-1]}/{parts[1]}/{parts[2]}"
                 if title == "train" and series.startswith("dataset/"):
                     source, separator, metric = series[len("dataset/") :].rpartition("/")
                     if (

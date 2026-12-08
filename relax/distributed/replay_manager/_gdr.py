@@ -9,6 +9,8 @@ the controller's resolved connection and its CPU/sample clients stay unchanged.
 from collections.abc import Callable
 from typing import Any
 
+from relax.utils.memory_saver import unmanaged_tms_allocations
+
 
 # Bound persistent registered HBM independently of codec and chunk shape.
 # TQ splits larger batches to fit, instead of using its 1 GiB default.
@@ -104,26 +106,13 @@ class GdrBodyReader:
 
     @staticmethod
     def _receive(storage: Any, keys: Any, shapes: Any, dtypes: Any, custom: Any) -> list[Any]:
-        import os
-        from contextlib import nullcontext
-
         import torch
 
         staging = storage._gdr_staging
         if not staging._initialized:
-            allocation_context = nullcontext()
-            if "torch_memory_saver" in os.environ.get("LD_PRELOAD", ""):
-                import ctypes
-
-                active = ctypes.CDLL(None).tms_get_interesting_region
-                active.restype = ctypes.c_bool
-                if active():
-                    from torch_memory_saver import torch_memory_saver
-
-                    allocation_context = torch_memory_saver.disable()
             # Registered physical pages must survive colocate pause/resume.
             # Only the persistent MR is excluded; received tensors stay managed.
-            with allocation_context:
+            with unmanaged_tms_allocations():
                 staging.lazy_init(storage._store)
         consumer_stream = torch.cuda.current_stream()
         # Allocate on the stream that performs TQ's raw CUDA D2D unpack.

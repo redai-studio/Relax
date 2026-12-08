@@ -97,7 +97,7 @@ def test_vpp_microbatch_rounding_uses_ceil_multiple(monkeypatch):
 @pytest.mark.parametrize("cp_rank, expected_rows", [(0, [6, 7]), (1, [0, 1, 2, 3, 4, 5])])
 def test_dynamic_cp_microbatch_slices_score_centering_heads_with_sampled_probs(monkeypatch, cp_rank, expected_rows):
     data_module = _load_data_module(monkeypatch)
-    args = Namespace(dynamic_context_parallel=True, max_tokens_per_gpu=6)
+    args = Namespace(dynamic_context_parallel=True, max_tokens_per_gpu=6, qwen38_sft_mok_packing=False)
     monkeypatch.setattr(data_module, "get_args", lambda: args)
     monkeypatch.setattr(data_module, "dynamic_cp_split_data", lambda batch, budget: 2)
     monkeypatch.setattr(data_module, "PackedSeqParams", types.SimpleNamespace)
@@ -285,6 +285,7 @@ def test_log_rollout_data_creates_collective_stats_on_training_device(monkeypatc
         ci_test=False,
         log_multi_turn=False,
         log_correct_samples=False,
+        opd_fkl_entropy_gate=False,
     )
     rollout_data = {
         "total_lengths": [4, 6],
@@ -408,12 +409,14 @@ def test_sft_multimodal_metrics_include_text_samples(monkeypatch, cp_size, text_
     monkeypatch.setattr(data_module, "gather_log_data", capture)
     args = Namespace(
         loss_type="sft",
+        sft_chunked_logits=False,
         qkv_format="thd",
         use_opd=False,
         rollout_batch_size=3,
         n_samples_per_prompt=1,
         ci_test=False,
         log_multi_turn=False,
+        opd_fkl_entropy_gate=False,
     )
     batch = {
         "total_lengths": [10, 100, 80],

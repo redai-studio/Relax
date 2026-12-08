@@ -10,6 +10,7 @@ from itertools import chain
 import torch
 import torch.distributed as dist
 from megatron.core import mpu
+from megatron.core.utils import unwrap_model
 
 
 try:
@@ -22,6 +23,7 @@ except ImportError:  # bridge <= 0.5.x
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
+from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     is_lora_adapter_mode,
@@ -33,7 +35,14 @@ from relax.utils.misc import get_hf_config
 from relax.utils.types import ParamInfo
 
 from .bridge_converter import BridgeConverter
-from .common import all_gather_param, all_gather_params_async, gdn_component_sizes, named_params_and_buffers
+from .common import (
+    all_gather_param,
+    all_gather_params_async,
+    fsdp_gather_local_param,
+    fsdp_tp_local_shape,
+    gdn_component_sizes,
+    named_params_and_buffers,
+)
 from .expert_gather import Bf16ExpertGather, PackedExpertGather, bucket_expert_projections, bucket_experts_by_owner
 from .expert_layout import DirectExpertLayout
 from .expert_routing import ExpertLayout, ExpertRouter
@@ -96,6 +105,12 @@ def _fused_pair_key(name: str) -> str | None:
 class HfWeightIteratorBridge(HfWeightIteratorBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        local_fusion_groups = [
+            group
+            for chunk in unwrap_model(list(self.model))
+            for group in getattr(chunk, "hf_weight_fusion_groups", ())
+        ]
+        self._hf_weight_fusion_groups = _synchronize_fusion_groups(local_fusion_groups)
         self._bridge_converter = BridgeConverter(
             args=self.args, model=self.model, quantization_config=self.quantization_config
         )
@@ -138,10 +153,12 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         self._bf16_expert_gathers = []
         self._packed_expert_sync = False
         self._direct_expert_layout = None
-        # Complete BF16 experts are owned locally at ETP1/PP1. Other layouts
-        # continue through Bridge's existing PP/TP/quantization/LoRA path.
+        # Complete BF16 experts are owned locally at ETP1/PP1. FSDP experts
+        # must first gather their EDP shards through the ordinary export path.
+        # Other layouts retain Bridge's PP/TP/quantization/LoRA path.
         if (
-            torch.cuda.is_available()
+            not getattr(self.args, "use_megatron_fsdp", False)
+            and torch.cuda.is_available()
             and not self.quantization_config
             and not self.lora_merge_mode
             and not self.lora_adapter_mode
@@ -365,6 +382,9 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         tensor = megatron_local_weights[self._vanilla_key_map[info.name]].to(
                             device=device, non_blocking=_NON_BLOCKING
                         )
+                        # Routing requires ETP=1 and EP*PP=world, hence EDP=1.
+                        # Unwrap FSDP DTensors without cross-owner collectives.
+                        tensor = fsdp_gather_local_param(tensor, info.name)
                         converted.extend(self._bridge_converter.convert(info.name, tensor))
                         del tensor
                 raw_bytes = sum(info.size for info in bucket_infos if info.src_rank == router.rank)
@@ -412,11 +432,17 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             megatron_local_weights, native_expert_export=native_expert_export, backup_done=backup_done
         )
         chunk_size = self.args.update_weight_buffer_size
+        fusion_groups = getattr(self, "_hf_weight_fusion_groups", ())
         if self._bf16_expert_buckets is not None:
             expert_chunks = self._iter_bf16_expert_chunks(megatron_local_weights)
             if self._packed_expert_sync:
-                yield from _chunk_with_mla_pairing(params, chunk_size)
-                # Packed projections are already split into native IPC chunks.
+                yield from _chunk_with_mla_pairing(
+                    params,
+                    chunk_size,
+                    extra_fused_groups=fusion_groups,
+                )
+                # Yield each native projection/range immediately
+                # instead of materializing the next layer through chunk lookahead.
                 yield from expert_chunks
                 return
             params = chain(params, chain.from_iterable(expert_chunks))
@@ -425,6 +451,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         yield from _chunk_with_mla_pairing(
             params,
             chunk_size,
+            extra_fused_groups=fusion_groups,
             yield_large_singletons=native_expert_export and backup_done is not None and bool(self.quantization_config),
         )
 
@@ -460,8 +487,8 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
         Expert weights: load → TP gather + convert (src_rank only) →
         PP+EP broadcast via _broadcast_converted_bucket.
 
-        Non-expert weights: PP/EP broadcast (BF16) → TP all-gather →
-        bridge convert.
+        Non-expert weights: FSDP ungather (src_rank only) → PP/EP broadcast
+        (BF16) → TP all-gather → bridge convert.
         """
         param_count = 0
         t_bcast_total = 0.0
@@ -524,12 +551,21 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             backup_done if native_expert_export and (self._async_weight_gather or self.quantization_config) else None
         )
         for bucket_infos in self._non_expert_buckets:
+            bucket_infos = [info for info in bucket_infos if not self.param_filter.should_skip(info.name)]
+            if not bucket_infos:
+                continue
             if trim_event is not None and any(_is_lm_head(info.name) for info in bucket_infos):
                 if torch.cuda.memory.get_allocator_backend() == "native" and trim_event.query():
                     torch.cuda.empty_cache()
                 trim_event = None
             t_b0 = time.monotonic()
             params = load_bucket(bucket_infos)
+            if getattr(self.args, "use_megatron_fsdp", False):
+                # PP receivers hold full TP-local buffers. Gather the owning stage's DP shards first.
+                params = [
+                    fsdp_gather_local_param(param, info.name) if rank == info.src_rank else param
+                    for info, param in zip(bucket_infos, params, strict=True)
+                ]
             _pp_broadcast(bucket_infos, params)
             _ep_broadcast(bucket_infos, params)
             t_b1 = time.monotonic()
@@ -564,6 +600,8 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         t_convert_total += time.monotonic() - t_g0
                         param_count += 1
                         yield converted
+                        del converted
+                    del param
                     continue
 
                 t_g0 = time.monotonic()
@@ -681,6 +719,16 @@ def _build_param_info_buckets(args, model, buffer_is_mapped: Callable[[str], boo
             params owned by this PP rank)
         adapter_map: dict base_prefix -> {"in": vanilla_key, "out": vanilla_key}
             for LoRA adapters owned by this rank (empty unless collect_adapters)
+
+    Under Megatron-FSDP a TP-sharded param's raw ``.shape`` is the fully
+    TP-*and*-FSDP-unsharded logical shape: ``make_fsdp_dtensor`` re-wraps the
+    already-TP-sharded local tensor as a DTensor whose declared global shape has
+    the TP dim multiplied back in (``global_shape[tp_dim] *= tp_mesh.mesh.numel()``),
+    on top of the FSDP dim it actually shards. ``ParamInfo.shape`` must instead be
+    the Megatron-native, still-TP-sharded per-rank shape — the wire format
+    ``_pp_broadcast``/``_ep_broadcast`` place on the wire and non-owning ranks
+    allocate receive buffers for. Derive this from the mesh placements without
+    gathering any weights during bucket construction.
     """
     rank = dist.get_rank()
     pp_size = mpu.get_pipeline_model_parallel_world_size()
@@ -704,17 +752,18 @@ def _build_param_info_buckets(args, model, buffer_is_mapped: Callable[[str], boo
             elif ".linear_out." in g_name:
                 slot["out"] = v_name
             continue
+        wire_shape = fsdp_tp_local_shape(v_param)
         local_infos[g_name] = ParamInfo(
             name=g_name,
             dtype=v_param.dtype,
-            shape=v_param.shape,
+            shape=wire_shape,
             attrs={
                 "tensor_model_parallel": getattr(v_param, "tensor_model_parallel", False),
                 "partition_dim": getattr(v_param, "partition_dim", -1),
                 "partition_stride": getattr(v_param, "partition_stride", 1),
                 "parallel_mode": getattr(v_param, "parallel_mode", None),
             },
-            size=v_param.numel() * v_param.element_size(),
+            size=wire_shape.numel() * v_param.element_size(),
             src_rank=rank,
         )
         vanilla_key_map[g_name] = v_name
@@ -1131,14 +1180,33 @@ def _broadcast_converted_phase(bucket_infos, all_converted, device, rank, group,
     return result
 
 
-def _chunk_with_mla_pairing(named_params, chunk_size, *, yield_large_singletons=False):
+def _synchronize_fusion_groups(local_groups: list[tuple[str, ...]]) -> tuple[tuple[str, ...], ...]:
+    # A group may be declared on just the stage that owns its weights. Every
+    # sender needs the same bucket boundaries to execute collectives in order.
+    rank_groups = [local_groups]
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        group = get_gloo_group()
+        rank_groups = [None] * dist.get_world_size(group)
+        dist.all_gather_object(rank_groups, local_groups, group=group)
+
+    groups = sorted({tuple(sorted(group)) for rank in rank_groups for group in rank})
+    fragments = [fragment for group in groups for fragment in group]
+    if len(fragments) != len(set(fragments)):
+        raise ValueError("A weight name fragment can only appear once across declared fused weight groups")
+    return tuple(groups)
+
+
+def _chunk_with_mla_pairing(
+    named_params, chunk_size, *, extra_fused_groups: tuple[tuple[str, ...], ...], yield_large_singletons=False
+):
     """Chunk weights by size while keeping fused weight pairs together.
 
     SGLang fuses ``q_a_proj`` + ``kv_a_proj_with_mqa`` into
     ``fused_qkv_a_proj_with_mqa``, and the DSv4 compressor's ``wkv`` + ``wgate``
     into one param, each via a per-call cache dict. Every chunk triggers a
     separate ``load_weights`` call, so both halves **must** be in the same chunk
-    -- DSv4 even asserts its cache is empty when the call ends.
+    -- DSv4 even asserts its cache is empty when the call ends. Models can
+    declare additional fused groups that must be complete in each update.
 
     Strategy: buffer any unpaired half and flush it together with its partner
     when the partner arrives.  All other weights pass through to the normal
@@ -1146,19 +1214,38 @@ def _chunk_with_mla_pairing(named_params, chunk_size, *, yield_large_singletons=
     """
     bucket: list[tuple[str, torch.Tensor]] = []
     bucket_size = 0
-    pending_pairs: OrderedDict[str, tuple[str, torch.Tensor]] = OrderedDict()
+    pending_pairs: OrderedDict[str, list[tuple[str, torch.Tensor]]] = OrderedDict()
+    pending_members: dict[str, set[str]] = {}
 
     for name, tensor in named_params:
         pair_key = _fused_pair_key(name)
+        required_parts = 2
+        matches = [
+            (len(fragment), index, fragment)
+            for index, group in enumerate(extra_fused_groups)
+            for fragment in group
+            if fragment in name
+        ]
+        if matches:
+            _, index, fragment = max(matches)
+            pair_key = name.replace(fragment, f"{_PAIR_SENTINEL}declared:{index}{_PAIR_SENTINEL}", 1)
+            required_parts = len(extra_fused_groups[index])
+            members = pending_members.setdefault(pair_key, set())
+            if fragment in members:
+                raise ValueError(f"Duplicate member of a declared fused weight group: {name}")
+            members.add(fragment)
 
-        if pair_key is None:
-            items = ((name, tensor),)
-        elif pair_key in pending_pairs:
-            items = (pending_pairs.pop(pair_key), (name, tensor))
+        if pair_key is not None:
+            parts = pending_pairs.setdefault(pair_key, [])
+            parts.append((name, tensor))
+            if len(parts) < required_parts:
+                del parts, tensor
+                continue
+            items = pending_pairs.pop(pair_key)
+            pending_members.pop(pair_key, None)
+            del parts
         else:
-            pending_pairs[pair_key] = (name, tensor)
-            del tensor
-            continue
+            items = [(name, tensor)]
 
         item_bytes = sum(weight.nbytes for _, weight in items)
         if bucket and bucket_size + item_bytes >= chunk_size:
@@ -1183,16 +1270,19 @@ def _chunk_with_mla_pairing(named_params, chunk_size, *, yield_large_singletons=
             bucket = []
             bucket_size = 0
 
-    for pair_key, (name, tensor) in pending_pairs.items():
-        if dist.get_rank() == 0:
-            logger.warning("[Bridge Export] Unpaired fused weight: %s (pair_key=%r)", name, pair_key)
-        obj_size = tensor.nbytes
-        if bucket and (bucket_size + obj_size) >= chunk_size:
-            yield bucket
-            bucket = []
-            bucket_size = 0
-        bucket.append((name, tensor))
-        bucket_size += obj_size
+    for pair_key, parts in pending_pairs.items():
+        if pair_key in pending_members:
+            raise ValueError(f"Incomplete declared fused weight group: {[name for name, _ in parts]}")
+        for name, tensor in parts:
+            if dist.get_rank() == 0:
+                logger.warning("[Bridge Export] Unpaired fused weight: %s (pair_key=%r)", name, pair_key)
+            obj_size = tensor.nbytes
+            if bucket and (bucket_size + obj_size) >= chunk_size:
+                yield bucket
+                bucket = []
+                bucket_size = 0
+            bucket.append((name, tensor))
+            bucket_size += obj_size
 
     if bucket:
         yield bucket

@@ -33,6 +33,7 @@ def test_common_validation_rejects_incompatible_packing_providers(backend, mode,
         eval_prompt_data=None,
         eval_size=None,
         sft_predict_interval=None,
+        use_opd=False,
     )
     with pytest.raises(ValueError, match="built-in patched Qwen3.8 Megatron Bridge"):
         relax_validate_args(args)

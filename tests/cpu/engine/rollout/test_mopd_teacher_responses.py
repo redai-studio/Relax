@@ -18,8 +18,14 @@ from relax.utils.types import Sample
 
 def _args(**overrides) -> Namespace:
     args = Namespace(
+        opd_teacher_prompt_key=None,
+        opd_teacher_image_key=None,
         use_opd=True,
         opd_type="sglang",
+        opd_student_eos_token_id=None,
+        opd_teacher_delta_dir=None,
+        opd_teacher_eos_token_id=None,
+        opd_teacher_response_prefix_token_ids=None,
         group_rm=False,
         partial_rollout=False,
         custom_generate_function_path=None,
@@ -28,6 +34,7 @@ def _args(**overrides) -> Namespace:
         opd_teacher_key="data_source",
         opd_teacher_routes_map={"A": ["http://a/generate"], "B": ["http://b/generate"]},
         sglang_enable_deterministic_inference=False,
+        opd_fkl_entropy_gate=False,
     )
     vars(args).update(overrides)
     return args

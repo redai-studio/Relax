@@ -482,12 +482,17 @@ def test_mok_primary_weights_support_layer_wise_muon(precision):
         precision.configure_fp8(model, args)
 
 
-@pytest.mark.parametrize("source", ["bf16", "other_model", "fp8_patched", "fp8_unpatched", "fp8_nested_unpatched"])
+@pytest.mark.parametrize(
+    "source",
+    ["bf16", "other_model", "fp8_patched", "fp8_unpatched", "fp8_nested_unpatched", "qwen4_moe", "qwen4_moe_text"],
+)
 def test_fp8_source_guard_requires_scale_aware_bridge(precision, source):
     config = SimpleNamespace(
         model_type="unrelated" if source == "other_model" else "qwen4_exp",
         quantization_config=None if source == "bf16" else {"quant_method": "fp8"},
     )
+    if source in {"qwen4_moe", "qwen4_moe_text"}:
+        config.model_type = source
     bridge = SimpleNamespace(
         hf_pretrained=SimpleNamespace(config=config),
         _model_bridge=SimpleNamespace(supports_fp8_hf_import=source == "fp8_patched"),
@@ -495,7 +500,7 @@ def test_fp8_source_guard_requires_scale_aware_bridge(precision, source):
     if source == "fp8_nested_unpatched":
         config.text_config = SimpleNamespace(quantization_config=config.quantization_config)
         config.quantization_config = None
-    if source in {"fp8_unpatched", "fp8_nested_unpatched"}:
+    if source in {"fp8_unpatched", "fp8_nested_unpatched", "qwen4_moe", "qwen4_moe_text"}:
         with pytest.raises(RuntimeError, match="scale-aware Megatron Bridge"):
             precision.validate_fp8_hf_import(bridge)
     else:
@@ -633,6 +638,7 @@ def test_hf_loader_passes_original_values_to_optimizer_and_releases_capture(chec
         megatron_to_hf_mode="bridge",
         hf_checkpoint="source",
         ref_load=None,
+        warm_hf_checkpoint_page_cache=False,
         fp8_param_gather=case in {"fp8_storage", "fsdp_storage", "critic", "seq_cls"},
         use_megatron_fsdp=case == "fsdp_storage",
         fp16=False,

@@ -119,6 +119,36 @@ YAML 混合数据自动启用按源训练指标，不需要额外参数。每个
 
 开启 `--use-clearml --use-metrics-service` 后，ClearML SDK 的 title 统一为 `train`：整体 loss 的 series 为 `loss`，分数据集 loss 的 series 为 `loss/<name>`，有效监督 token 数的 series 为 `tokens/<name>`，显示当前 step 的数量；该源没有有效监督 token 时也会上报 `0`。在任务列表的 Scalars 对比视图中展开 `train`，每个 series 对应一张独立图，图名包含数据集名称，与原有训练图并列。分源样本数及占比仍保留在原始训练指标中，不额外生成 ClearML 图表；CPT 复用同一映射。历史任务已写入的旧标题不会自动改名，新任务使用此布局。
 
+### 单份混合数据按 metadata 分组
+
+Megatron 生成式 SFT/CPT 也可从每条样本的 metadata 读取分组标签，无需将不同 domain 拆成 YAML source。例如一份 JSONL 中可混放：
+
+```json
+{"messages": [{"role": "user", "content": "问题"}, {"role": "assistant", "content": "回答"}], "metadata": {"domain": "math", "channel": "think"}}
+```
+
+保留 `--metadata-key metadata`，通过 `--custom-config-path metrics.yaml` 传入 YAML 配置文件，在文件中增加以下配置，保证 producer 和所有训练 rank 使用同一份任务配置：
+
+```yaml
+sft_metric_groups:
+  fields: [domain, channel]
+```
+
+按 metadata 分组需要使用内置流式数据集。省略 `sft_metric_groups` 即关闭。列表中的字段各自分组，不自动生成 domain × channel 的交叉组合；只看 domain 时配置 `fields: [domain]`。字段值须为非空字符串；缺失或 null 的标签不进入对应分组，但样本仍照常训练。这里是样本级标签，`channel=think` 不会切出样本内部的 reasoning token。
+
+顶层字段、嵌套字段、数字 ID 映射或派生标签可以通过可选 extractor 提取，无需改写数据：
+
+```yaml
+sft_metric_groups:
+  extractor: my_project.metrics.extract_groups
+```
+
+该函数接收原始 row，返回 `dict[str, str]`；`{}` 表示该样本没有标签。函数仅在训练 producer 初始化时加载一次，不会对 eval 行调用。如果同时提供 `fields`，则从 extractor 的结果中选择这些键；不提供 extractor 时，`fields` 从配置的 metadata 对象中取值。不再使用环境变量开关。
+
+原始指标为 `train/group/domain/math/loss`、`tokens` 和 `samples`；ClearML 仍统一放在 `train` 下，series 为 `loss/domain/math`、`tokens/domain/math`，channel 同理。loss 为该组有效监督 token 的 NLL 总和除以 token 数，tokens 为当前 optimizer step 的全卡汇总值，非累计值。进程内已见过的组在缺席的后续 step 上报 tokens=0，省略未定义的 loss；恢复任务后从再次遇到的标签重建此集合。
+
+metadata 分组与 YAML source 统计可同时使用，只复用 detach 后的主语言模型 token loss，不改变数据采样、总 loss、梯度、MTP 或 eval 指标。每步在静态 DP+CP 组仅交换新增指标键，以保证不同 microbatch 和不同 rank 出现不同标签时也能正确归集。已有训练不设置此配置时保持原统计路径。独立 eval 数据和训练集中的 held-out eval 行均跳过分组提取及校验。
+
 ## 数据准备
 
 SFT 脚本默认使用 `DATA_DIR=${SCRIPT_DIR}/data`，除非显式覆盖 `DATA_DIR`。对于可复用训练任务，建议把数据放在持久化存储中，并显式设置 `DATA_DIR`。
