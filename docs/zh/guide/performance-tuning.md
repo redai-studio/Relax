@@ -385,7 +385,7 @@ Partial Rollout 最适合 `max_response_len` 较大（如 8K+）且响应长度�
 
 ### Megatron Bridge 分片权重更新
 
-在 fully async 模式下，对 BF16 策略模型，Bridge 可以在各个贡献训练分片上与上次已确认的版本求差。首次发布发送完整权重，后续发布汇集发生变化的 HF 坐标和数值，交给 Rollout worker 安装。每个 Rollout rank 在自己的 GPU 上展开稀疏条目，调用模型原生权重加载器。原生加载器拷贝张量或通过下标赋值时，掩码都会保留 NaN 位置的原有权重。因此，权重变成真实 NaN 或 NaN 的原始位发生变化时，要到下次全量发布才会写入。对拷贝后还会变换目标值的加载器，需与原生全量安装结果对照。
+在 fully async 模式下，对 BF16 策略模型，Bridge 可以在各个贡献训练分片上与上次已确认的版本求差。首次发布发送完整权重，后续发布汇集发生变化的 HF 坐标和数值，交给 Rollout worker 安装。每个 Rollout rank 在自己的 GPU 上展开稀疏条目，调用模型原生权重加载器。原生加载器拷贝张量或通过下标赋值时，掩码都会保留 NaN 位置的原有权重。因此，权重变成真实 NaN 或 NaN 的原始位发生变化时，要到下次全量发布才会写入。这种 NaN 延后写入只适用于普通掩码稀疏条目。发生变化的原生依赖组若包含 NaN 或无穷值，会拒绝此次发布，包括未变化的同组成员中已有的非有限值。对拷贝后还会变换目标值的加载器，需与原生全量安装结果对照。
 
 传入 `--megatron-to-hf-mode bridge --custom-config-path training.yaml`，并在 YAML 中加入以下配置。训练与 Rollout 进程都要能读取这两个文件。
 
@@ -413,7 +413,7 @@ memory_weight_sync_config: /shared/config/delta.json
 }
 ```
 
-示例配置了 3 GiB 暂存区、每个接收 rank 24 GiB GPU 预算、每个训练 rank 36 GiB GPU 工作区预算及 48 GiB 主存预算；这些同步预算不包含模型与其他训推分配。Qwen3.5-27B 的一个 BF16 词嵌入张量就有 2,542,796,800 字节，默认 512 MiB 暂存区无法容纳其首发 FULL 帧。其他模型与布局应按最大的完整原生加载组设置暂存区。接收端工作区为 `receiver_gpu_budget_bytes - staging_budget_bytes`；主存快照可用空间为 `host_budget_bytes - 2 * staging_budget_bytes - 16777216`，必须容纳已确认和待确认的两份本地分片（开启 `receive_overlap` 时再扣除 16 MiB）。因此，增大暂存区也会占用接收端工作区和主存快照额度。将 `receive_overlap` 设为 `true` 可以在生成期间预收满足条件的不可变差分，安装仍在暂停生成后进行。
+示例配置了 3 GiB 暂存区、每个接收 rank 24 GiB GPU 预算、每个训练 rank 36 GiB GPU 工作区预算及 48 GiB 主存预算；这些同步预算不包含模型与其他训推分配。Qwen3.5-27B 的一个 BF16 词嵌入张量就有 2,542,796,800 字节，默认 512 MiB 暂存区无法容纳其首发 FULL 帧。其他模型与布局应按最大的完整原生加载组设置暂存区。发生变化的原生依赖组还须同时满足 `bucket_bytes`，以及 `nccl_socket` 下的 `gpu_budget_bytes // 8`；有效上限取这三个预算的最小值。接收端工作区为 `receiver_gpu_budget_bytes - staging_budget_bytes`；主存快照可用空间为 `host_budget_bytes - 2 * staging_budget_bytes - 16777216`，必须容纳已确认和待确认的两份本地分片（开启 `receive_overlap` 时再扣除 16 MiB）。因此，增大暂存区也会占用接收端工作区和主存快照额度。将 `receive_overlap` 设为 `true` 可以在生成期间预收满足条件的不可变差分，安装仍在暂停生成后进行。
 
 在 JSON 中设置 `auto_select: true`，可在每个任务内选择一次原生 DCS FULL 或 Delta。首发使用原生 FULL 并建立 Delta 基线；随后两次更新分别测量原生 FULL 和 Delta 的完整 Actor 同步调用耗时，包含快照维护和发布确认。从第三次更新开始，所有训练 rank 统一使用较快的路径，耗时相同则选 FULL。失败发布和恢复用的 FULL 播种不计作 Delta 样本；校准期间发生恢复播种时，重新进行两次探测。即使最终选择 FULL，auto 仍维护已确认的 CPU 快照，预算需包含相应的内存和复制开销。`auto_select` 默认关闭，不能与 `full_only: true` 同时启用。开启 auto 时，`anchor_interval` 须为零或至少为 3，以留出完成两次探测的更新。
 
