@@ -27,7 +27,7 @@ def adapter_class(monkeypatch):
     spec.loader.exec_module(module)
     cls = module._ClearMLAdapter
     monkeypatch.setattr(cls, "_get_task_info", lambda self, args: ("project", "experiment", []))
-    monkeypatch.setattr(cls, "_connect_git_metadata", Mock())
+    monkeypatch.setattr(cls, "_run_git_command", Mock(return_value=""))
     return cls
 
 
@@ -81,10 +81,22 @@ def test_disabled_observation_does_not_access_sdk_link(args, monkeypatch, adapte
     task.get_output_log_web_page.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["url", "enqueue", "queue_full"])
+def test_clearml_serializes_nested_runtime_values_without_mutating_args(args, monkeypatch, adapter_class):
+    task = install_task(monkeypatch)
+    args.sources = {"model.py": {"path": Path("model.py"), "count": 4}}
+    adapter_class(args)
+    configs = {call.kwargs["name"]: call.args[0] for call in task.connect_configuration.call_args_list}
+    assert configs["Hyperparameters"]["sources"] == {"model.py": {"path": "model.py", "count": 4}}
+    assert json.loads(configs["config"]["config json"]) == configs["Hyperparameters"]
+    assert args.sources["model.py"]["path"] == Path("model.py")
+
+
+@pytest.mark.parametrize("failure", ["url", "enqueue", "queue_full", "configuration"])
 def test_metadata_failure_preserves_metrics(args, monkeypatch, adapter_class, failure):
     task = install_task(monkeypatch)
-    if failure == "url":
+    if failure == "configuration":
+        task.connect_configuration.side_effect = ValueError("configuration rejected")
+    elif failure == "url":
         task.get_output_log_web_page.side_effect = OSError("unavailable")
     elif failure == "enqueue":
         monkeypatch.setattr(tracking, "submit_background", Mock(side_effect=OSError("unavailable")))
@@ -94,6 +106,9 @@ def test_metadata_failure_preserves_metrics(args, monkeypatch, adapter_class, fa
     monkeypatch.setitem(sys.modules, "pandas", SimpleNamespace(DataFrame=type("DataFrame", (), {})))
     adapter = adapter_class(args)
     adapter.log({"train/loss": 0.5}, step=7)
+    task.get_logger.return_value.report_scalar.assert_called_once_with(
+        title="train", series="loss", value=0.5, iteration=7
+    )
     adapter.finish()
     task.close.assert_called_once()
     writers.close_observation_writers()
