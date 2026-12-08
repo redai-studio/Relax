@@ -1614,6 +1614,7 @@ def log_rollout_data(
                 "loss_masks",
                 "sample_indices",
                 "dataset_ids",
+                "sft_metric_groups",
                 "sample_index_mask_sums",
                 # An opaque join key, not a measurement: averaging it would put a
                 # meaningless ~1e18 scalar on the metrics dashboard.
