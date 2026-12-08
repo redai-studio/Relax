@@ -545,7 +545,7 @@ def iter_env_properties() -> Iterator[Tuple[str, EnvProperty]]:
             yield name, value
 
 
-def propagated_env_vars() -> Dict[str, str]:
+def propagated_env_vars() -> dict[str, str]:
     """Collect raw driver values opted into Ray worker propagation."""
     return {
         prop.env: value
