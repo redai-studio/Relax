@@ -70,4 +70,4 @@ def test_tp1_catalogue_leaves_frozen_host_ple_to_native_sync(monkeypatch, requir
     else:
         catalogue = source.catalogue({name: table})
         assert not catalogue["regions"] and not catalogue["groups"]
-        assert catalogue["native_specs"] == source.native_specs
+        assert catalogue["native_specs"] == {"model.ple.weight": {"shape": [4, 2], "dtype": "torch.float32"}}
