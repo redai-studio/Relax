@@ -52,7 +52,7 @@ Relax 记录生成时的 top-K 候选 ID 和概率，在 trainer 中对相同候
 
 ### 配置
 
-在已有的 text-only Megatron recipe 中，将算法参数替换为以下配置，并在训练命令中传入 `"${SC_ARGS[@]}"`：
+在已有的 Megatron recipe（纯文本，或使用标准 SGLang rollout 的图像多模态）中，将算法参数替换为以下配置，并在训练命令中传入 `"${SC_ARGS[@]}"`：
 
 ```bash
 SC_ARGS=(
@@ -81,7 +81,7 @@ SC_ARGS=(
 
 与 TIS 组合时，使用 `--score-centering-is tis --score-centering-tis-clip 2.0`，不要再启用 `--use-tis` 或 `--custom-tis-function-path`。SC 同样不接受 `--use-opsm`、`--use-unbiased-kl` 和自定义 policy-loss reducer。
 
-自定义 rollout 函数必须保留 sampled behavior log-probability，以及对齐的 `rollout_topk_token_ids` / `rollout_topk_log_probs`，并保留工具观测的 loss mask。返回概率必须反映实际采样温度和过滤条件。Top-p/min-p 过滤需要有限的 sampling top-k；`top_p < 1` 还要求 `--sglang-sampling-backend pytorch`。非 1 温度需要 `SGLANG_RETURN_ORIGINAL_LOGPROB=0`。当前采集路径不支持 speculative decoding、`sglang_rl_on_policy_target` 和 Ascend backend 的过滤采样。SC 使用 Megatron 文本 token policy loss，不适用于 FSDP diffusion 训练路径。
+自定义 rollout 函数（仅支持纯文本）必须保留 sampled behavior log-probability，以及对齐的 `rollout_topk_token_ids` / `rollout_topk_log_probs`，并保留工具观测的 loss mask。返回概率必须反映实际采样温度和过滤条件。Top-p/min-p 过滤需要有限的 sampling top-k；`top_p < 1` 还要求 `--sglang-sampling-backend pytorch`。非 1 温度需要 `SGLANG_RETURN_ORIGINAL_LOGPROB=0`。当前采集路径不支持 speculative decoding、`sglang_rl_on_policy_target` 和 Ascend backend 的过滤采样。SC 使用 Megatron 文本 token policy loss，不适用于 FSDP diffusion 训练路径。
 
 ### 诊断指标
 

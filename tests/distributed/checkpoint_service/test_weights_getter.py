@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
 
 
@@ -32,6 +33,7 @@ def _bare_backend(*, weights_getter, device, use_bridge=False) -> DeviceDirectBa
     backend._weights_getter = weights_getter
     backend.device = device
     backend.args = Namespace()
+    backend.param_filter = WeightSyncFilter(backend.args, [])
     backend.model = [torch.nn.Linear(2, 2)]
     backend._use_bridge = use_bridge
     backend._megatron = SimpleNamespace()  # live-path tests replace this
