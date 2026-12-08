@@ -107,6 +107,7 @@ from relax.utils.training import train_dump_utils
 from relax.utils.training.data_fields import base_rollout_fields, build_async_train_data_fields, build_data_fields
 from relax.utils.training.inline_log_probs import can_reuse_colocate_log_probs
 from relax.utils.training.intervals import should_save_checkpoint
+from relax.utils.triton_cache import initialize_triton_cache_from_seed
 from relax.utils.types import RolloutBatch
 from relax.utils.utils import (
     _extract_audio_seqlens,
@@ -423,6 +424,7 @@ class MegatronTrainRayActor(TrainRayActor):
         with_ref: bool = False,
         with_opd_teacher: bool = False,
     ) -> int | None:
+        initialize_triton_cache_from_seed()
         if (
             role == "actor"
             and getattr(args, "use_megatron_fsdp", False)
@@ -3241,6 +3243,8 @@ class MegatronTrainRayActor(TrainRayActor):
                     )
 
             self._advance_keep_old_actor_queue()
+        if isinstance(self.weight_updater, UpdateWeightFromTensor):
+            self.weight_updater._report_ipc_memory("after_disable_scope")
         if reconnect_rollout_engines:
             self.sleep()
         elif self.args.offload_train and not self._keep_train_process_groups:

@@ -1,6 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import json
+import os
 from argparse import Namespace
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from time import monotonic
@@ -54,6 +57,76 @@ from .utils import (
 logger = get_logger(__name__)
 
 
+def _log_cuda_ipc_memory(stage: str, version: int, rank: int) -> None:
+    """Summarize allocator blocks without logging addresses or tensor data."""
+    device = torch.cuda.current_device()
+    stats = torch.cuda.memory_stats(device)
+    free, _ = torch.cuda.mem_get_info(device)
+    block_bytes = Counter()
+    mixed_inactive_bytes = 0
+    mixed_segments = 0
+    anchors = Counter()
+    pools: dict[str, Counter[str]] = defaultdict(Counter)
+    for segment in torch.cuda.memory_snapshot():
+        if segment["device"] != device:
+            continue
+        blocks = segment["blocks"]
+        for block in blocks:
+            block_bytes[block["state"]] += block["size"]
+        inactive = sum(block["size"] for block in blocks if block["state"] == "inactive")
+        has_active = any(block["state"] != "inactive" for block in blocks)
+        pool_id = segment.get("segment_pool_id")
+        pool_key = (
+            f"{pool_id[0]}:{pool_id[1]}"
+            if isinstance(pool_id, (list, tuple))
+            and len(pool_id) == 2
+            and all(type(value) is int for value in pool_id)
+            else "unknown"
+        )
+        pool = pools[pool_key]
+        block_total = sum(block["size"] for block in blocks)
+        total_size = segment.get("total_size", block_total)
+        pool["total_bytes"] += total_size
+        pool["active_bytes"] += segment.get("active_size", block_total - inactive)
+        pool["fully_inactive_bytes"] += total_size if blocks and not has_active else 0
+        if not inactive or not has_active:
+            continue
+        mixed_segments += 1
+        mixed_inactive_bytes += inactive
+        for block in blocks:
+            if block["state"] == "inactive" or not block.get("frames"):
+                continue
+            frame = block["frames"][0]
+            anchors[(block["state"], os.path.basename(frame["filename"]), frame["name"])] += block["size"]
+    report = {
+        "stage": stage,
+        "weight_version": version,
+        "rank": rank,
+        # Keep each rank visible when Ray deduplicates words containing digits.
+        "rank_identity": str(rank).translate(str.maketrans("0123456789", "abcdefghij")),
+        "free_bytes": free,
+        "allocator_backend": torch.cuda.memory.get_allocator_backend(),
+        "allocator_settings": (
+            torch._C._accelerator_getAllocatorSettings()
+            if hasattr(torch._C, "_accelerator_getAllocatorSettings")
+            else None
+        ),
+        "allocator_bytes": {
+            field: stats.get(f"{field}_bytes.all.current", 0)
+            for field in ("allocated", "reserved", "active", "inactive_split")
+        },
+        "block_bytes": dict(block_bytes),
+        "segment_pool_bytes": dict(pools),
+        "mixed_segments": mixed_segments,
+        "mixed_inactive_bytes": mixed_inactive_bytes,
+        "mixed_segment_active_anchors": [
+            {"state": state, "file": filename, "function": function, "bytes": size}
+            for (state, filename, function), size in anchors.most_common(8)
+        ],
+    }
+    logger.info("Colocate CUDA IPC memory %s", json.dumps(report, separators=(",", ":")))
+
+
 class UpdateWeightFromTensor:
     """Update rollout engines from tensor dict:
 
@@ -89,6 +162,7 @@ class UpdateWeightFromTensor:
         self.actor_weight_retention_fallback_reason = "Actor GPU weight retention has not been validated"
         self._ipc_allocator_version: int | None = None
         self._ipc_bucket_allocator: IpcBucketAllocator | None = None
+        self._debug_ipc_memory = False
 
         self.lora_enabled = is_lora_enabled(args)
         self.lora_merge_mode = is_lora_merge_mode(args) if self.lora_enabled else False
@@ -505,6 +579,13 @@ class UpdateWeightFromTensor:
                 self._direct_expert_layout or reason or "source expert mapping/geometry requires HF loading",
             )
 
+    def _report_ipc_memory(self, stage: str) -> None:
+        if self._debug_ipc_memory:
+            try:
+                _log_cuda_ipc_memory(stage, self.weight_version, dist.get_rank(group=get_gloo_group()))
+            except Exception as error:
+                logger.warning("CUDA IPC memory snapshot failed at %s (%s)", stage, type(error).__name__)
+
     @torch.no_grad()
     def update_weights(
         self, *, live_weights: dict[str, torch.Tensor] | None = None, backup_done: torch.cuda.Event | None = None
@@ -521,6 +602,7 @@ class UpdateWeightFromTensor:
         HF export so the rollout engine serves one merged model; otherwise all
         weights are sent as-is.
         """
+        self._debug_ipc_memory = False
         # LoRA adapter mode has its own base-once + adapter-delta sync protocol.
         if self.lora_enabled and self.lora_adapter_mode:
             self._update_weights_adapter_mode()
@@ -545,7 +627,30 @@ class UpdateWeightFromTensor:
         # otherwise NCCL-path engines see torn reads and stale radix-KV cache.
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
 
-        rank = dist.get_rank()
+        rank = dist.get_rank(group=get_gloo_group())
+        enable_reclaim = os.environ.get("RELAX_COLOCATE_IPC_RECLAIM") == "1"
+        debug_requested = os.environ.get("RELAX_DEBUG_IPC_MEMORY") == "1"
+        standard_ipc = (
+            (enable_reclaim or debug_requested)
+            and not retained
+            and not self._route_experts
+            and self.args.colocate
+            and not self.use_distribute
+        )
+        reclaim_ipc = standard_ipc and enable_reclaim
+        self._debug_ipc_memory = standard_ipc and debug_requested and self._ipc_engine is not None
+
+        if (
+            self._debug_ipc_memory
+            and self.weight_version == 1
+            and os.environ.get("RELAX_DEBUG_IPC_MEMORY_HISTORY") == "1"
+        ):
+            try:
+                torch.cuda.memory._record_memory_history(
+                    enabled="state", context="state", stacks="python", max_entries=1
+                )
+            except Exception as error:
+                logger.warning("CUDA IPC memory history could not start (%s)", type(error).__name__)
 
         def call_engines(method: str, **kwargs) -> None:
             if self._route_experts or retained:
@@ -601,6 +706,8 @@ class UpdateWeightFromTensor:
         prev_long_lived_tensors = None
         current_refs: list[ObjectRef] = []
         long_lived_tensors = None
+        hf_named_tensors = None
+        self._report_ipc_memory("before_send")
         try:
             with export_ctx:
                 hf_chunks = (
@@ -641,27 +748,48 @@ class UpdateWeightFromTensor:
             # waits occur on the successful pipelined path.
             drain_ipc_refs(prev_refs + current_refs)
             del prev_long_lived_tensors, long_lived_tensors
+        if reclaim_ipc:
+            # The final exported chunk may otherwise survive until this method returns.
+            del hf_named_tensors, hf_chunks
 
         # All ranks must finish sending before rank 0 triggers Marlin repack,
         # otherwise engines in slower gather groups may still be processing
         # weight chunks when their parameters get reshaped by post_process.
         dist.barrier(group=get_gloo_group())
+        self._report_ipc_memory("after_drain")
 
         # int4/fp4 post_process
         defer_generation = (
             getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
         )
-        if retained and not self._route_experts:
+        if (retained and not self._route_experts) or reclaim_ipc:
             # Fence receiver reads before repacking or releasing the Actor GPU source.
             serialized_empty = [
                 MultiprocessingSerializer.serialize([], output_str=True)
             ] * self.args.rollout_num_gpus_per_engine
-            call_engines(
-                "update_weights_from_tensor",
+            fence_loader = NATIVE_SYNC_FENCE_LOADER
+            if reclaim_ipc and debug_requested:
+                fence_loader = os.environ.get("RELAX_DEBUG_IPC_FENCE_LOADER") or fence_loader
+            fence_kwargs = dict(
                 serialized_named_tensors=serialized_empty,
-                load_format=NATIVE_SYNC_FENCE_LOADER,
+                load_format=fence_loader,
                 flush_cache=False,
             )
+            if reclaim_ipc:
+                self._call_engines_and_wait(self.rollout_engines, "update_weights_from_tensor", **fence_kwargs)
+
+                def reclaim_colocate_ipc() -> None:
+                    if self._ipc_engine is not None:
+                        self._report_ipc_memory("after_fence")
+                        torch.cuda.ipc_collect()
+                        self._report_ipc_memory("after_ipc_collect")
+                        if self._debug_ipc_memory:
+                            torch.cuda.empty_cache()
+                            self._report_ipc_memory("after_empty_cache")
+
+                run_with_distributed_error_check(reclaim_colocate_ipc, get_gloo_group())
+            else:
+                call_engines("update_weights_from_tensor", **fence_kwargs)
         if postprocess_weights:
             call_engines("post_process_weights", restore_weights_before_load=False, post_process_quantization=True)
         if not explicit_expert_routing:

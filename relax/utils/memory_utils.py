@@ -2,7 +2,7 @@
 
 import gc
 from argparse import Namespace
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from functools import wraps
 from typing import Any
@@ -136,14 +136,33 @@ def print_memory(msg, clear_before_print: bool = False):
     return memory_info
 
 
+def _allocator_event_counts(device: int) -> dict[str, int]:
+    memory_stats = getattr(device_module, "memory_stats", None)
+    if not callable(memory_stats):
+        return {}
+    try:
+        stats = memory_stats(device)
+    except (AttributeError, NotImplementedError, RuntimeError, TypeError):
+        return {}
+    if not isinstance(stats, Mapping):
+        return {}
+    return {
+        name: count
+        for name in ("num_alloc_retries", "num_ooms")
+        if type(count := stats.get(name)) is int and count >= 0
+    }
+
+
 @contextmanager
 def log_step_peak_memory(rollout_id: int, step: int, ranks: dict[str, int], role: str = "actor") -> Iterator[None]:
-    """Log this process's allocator peaks over one training iteration.
+    """Log this process's allocator peaks and event counts over one training
+    iteration.
 
     Resetting peaks neither releases cached memory nor synchronizes the device.
-    These counters exclude allocations outside the PyTorch allocator, including
-    some NCCL memory, and do not measure whole-device physical memory peaks.
-    Values use the same 1024**3-byte GB convention as available_memory().
+    Cumulative event counts are observed without resetting them. These counters
+    exclude allocations outside the PyTorch allocator, including some NCCL
+    memory, and do not measure whole-device physical memory peaks. Values use
+    the same 1024**3-byte GB convention as available_memory().
     """
     reset = getattr(device_module, "reset_peak_memory_stats", None)
     max_allocated = getattr(device_module, "max_memory_allocated", None)
@@ -161,6 +180,7 @@ def log_step_peak_memory(rollout_id: int, step: int, ranks: dict[str, int], role
         yield
         return
 
+    event_counts_before = _allocator_event_counts(device)
     status = "failed"
     try:
         yield
@@ -177,6 +197,11 @@ def log_step_peak_memory(rollout_id: int, step: int, ranks: dict[str, int], role
                 "peak_allocated_GB": _byte_to_gb(allocated),
                 "peak_reserved_GB": _byte_to_gb(reserved),
             }
+            for name, count in _allocator_event_counts(device).items():
+                memory[f"{name}_cumulative"] = count
+                before = event_counts_before.get(name)
+                if before is not None and count >= before:
+                    memory[f"{name}_step_delta"] = count - before
             # Ray ignores words containing digits when deduplicating worker logs.
             # Keep a separate all-letter identity so every rank and step survives.
             key = f"{role}-rank-{ranks['global_rank']}-rollout-{rollout_id}-step-{step}".translate(

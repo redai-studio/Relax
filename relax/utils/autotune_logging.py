@@ -113,6 +113,7 @@ def install_autotune_logging(process_group: Any) -> None:
             for key in (
                 "FLA_CACHE_RESULTS",
                 "TRITON_CACHE_AUTOTUNING",
+                "RELAX_TRITON_CACHE_SEED_DIR",
                 "TORCHINDUCTOR_FX_GRAPH_CACHE",
                 "TORCHINDUCTOR_AUTOTUNE_LOCAL_CACHE",
             )

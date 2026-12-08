@@ -2,8 +2,9 @@
 
 """Exercise routed IPC error handling without connecting to Ray."""
 
+import json
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -281,6 +282,167 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
         serialized_named_tensors=["empty"], load_format=module.NATIVE_SYNC_FENCE_LOADER, flush_cache=False
     )
     engine.continue_generation.remote.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["producer", "peer", "rejected_fence"])
+@pytest.mark.parametrize("debug", [False, True])
+def test_standard_colocate_reclaims_only_after_receiver_fence(module, monkeypatch, case, debug):
+    from weakref import ref
+
+    class Chunk(list):
+        pass
+
+    rank = int(case == "peer")
+    events, exported = [], []
+    engine = Mock()
+    for method in (
+        "pause_generation",
+        "flush_cache",
+        "begin_weight_update",
+        "end_weight_update",
+        "continue_generation",
+    ):
+        getattr(engine, method).remote.side_effect = lambda name=method: events.append(name) or {"success": True}
+
+    def chunks(_weights):
+        chunk = Chunk()
+        exported.append(ref(chunk))
+        yield chunk
+
+    def fence(**kwargs):
+        assert kwargs["load_format"] == module.NATIVE_SYNC_FENCE_LOADER
+        assert "weight_version" not in kwargs
+        return "fence"
+
+    def get(refs):
+        if isinstance(refs, str):
+            refs = [refs]
+        results = []
+        for item in refs:
+            if isinstance(item, str):
+                events.append(item)
+                results.append({"success": item != "fence" or case != "rejected_fence"})
+            else:
+                results.append(item)
+        return results
+
+    def collect():
+        assert exported and exported[0]() is None
+        events.append("reclaim")
+
+    updater = object.__new__(module.UpdateWeightFromTensor)
+    updater._route_experts = updater.lora_enabled = updater.use_distribute = False
+    updater._ipc_engine = engine if rank == 0 else None
+    updater.quantization_config = None
+    updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, colocate=True)
+    updater.rollout_engines, updater.distributed_rollout_engines = [engine], []
+    updater.weight_version = 0
+    updater.weights_getter = lambda: {}
+    updater._hf_weight_iterator = SimpleNamespace(
+        get_hf_weight_chunks=chunks, param_filter=WeightSyncFilter(updater.args, [])
+    )
+    updater._send_hf_params = lambda *args, **kwargs: (["bucket_ack"] if rank == 0 else [], None)
+    engine.update_weights_from_tensor.remote.side_effect = fence
+    monkeypatch.setenv("RELAX_COLOCATE_IPC_RECLAIM", "1")
+    monkeypatch.setenv("RELAX_DEBUG_IPC_MEMORY", str(int(debug)))
+    monkeypatch.delenv("RELAX_DEBUG_IPC_MEMORY_HISTORY", raising=False)
+    monkeypatch.delenv("RELAX_DEBUG_IPC_FENCE_LOADER", raising=False)
+    log_memory = Mock(side_effect=RuntimeError("snapshot unavailable"))
+    monkeypatch.setattr(module, "_log_cuda_ipc_memory", log_memory)
+    monkeypatch.setattr(module.torch.cuda, "ipc_collect", collect)
+    empty_cache = Mock()
+    monkeypatch.setattr(module.torch.cuda, "empty_cache", empty_cache)
+    monkeypatch.setattr(module.ray, "get", get)
+    monkeypatch.setattr(module.MultiprocessingSerializer, "serialize", Mock(return_value="empty"))
+    monkeypatch.setattr(module, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(module.dist, "get_rank", lambda group=None: rank)
+    monkeypatch.setattr(module.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(module.dist, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(module.dist, "all_reduce", lambda *args, **kwargs: events.append("agree"))
+    monkeypatch.setattr(module.dist, "all_gather_object", lambda out, local, **kw: out.__setitem__(rank, local))
+    monkeypatch.setattr(module.device_utils, "maybe_backend_barrier_on_weight_chunk", lambda **kwargs: None)
+
+    if case == "rejected_fence":
+        with pytest.raises(RuntimeError, match="Routed weight load failed"):
+            updater.update_weights()
+        assert events == [
+            "pause_generation",
+            "flush_cache",
+            "begin_weight_update",
+            "bucket_ack",
+            "fence",
+            "fence",
+            "agree",
+        ]
+    else:
+        updater.update_weights()
+        updater._report_ipc_memory("after_disable_scope")
+        if case == "producer":
+            assert events == [
+                "pause_generation",
+                "flush_cache",
+                "begin_weight_update",
+                "bucket_ack",
+                "fence",
+                "agree",
+                "reclaim",
+                "agree",
+                "end_weight_update",
+                "continue_generation",
+            ]
+            assert updater.weight_version == 1
+        else:
+            assert events == ["agree", "agree"]
+            engine.update_weights_from_tensor.remote.assert_not_called()
+
+    assert updater._debug_ipc_memory is (debug and case != "peer")
+    assert empty_cache.call_count == int(debug and case == "producer")
+    expected_stages = []
+    if debug and case != "peer":
+        expected_stages.extend(("before_send", "after_drain"))
+        if case == "producer":
+            expected_stages.extend(("after_fence", "after_ipc_collect", "after_empty_cache", "after_disable_scope"))
+    assert log_memory.call_args_list == [call(stage, 1, rank) for stage in expected_stages]
+
+
+def test_ipc_memory_groups_segments_by_pool_without_addresses(module, monkeypatch):
+    def segment(device, pool_id, blocks):
+        return {
+            "device": device,
+            "segment_pool_id": pool_id,
+            "address": 987654321,
+            "total_size": sum(size for _, size in blocks),
+            "active_size": sum(size for state, size in blocks if state != "inactive"),
+            "blocks": [{"state": state, "size": size, "address": 987654322} for state, size in blocks],
+        }
+
+    snapshot = [
+        segment(3, (0, 0), [("active_allocated", 10), ("inactive", 10)]),
+        segment(3, (0, 7), [("inactive", 40)]),
+        segment(3, (0, 7), [("active_awaiting_free", 3), ("inactive", 27)]),
+        segment(3, None, [("inactive", 5)]),
+        segment(4, (0, 0), [("inactive", 99)]),
+    ]
+    monkeypatch.setattr(module.torch.cuda, "current_device", lambda: 3)
+    monkeypatch.setattr(module.torch.cuda, "memory_stats", lambda _device: {})
+    monkeypatch.setattr(module.torch.cuda, "mem_get_info", lambda _device: (100, 200))
+    monkeypatch.setattr(module.torch.cuda, "memory_snapshot", lambda: snapshot)
+    monkeypatch.setattr(module.torch.cuda.memory, "get_allocator_backend", lambda: "native")
+    log = Mock()
+    monkeypatch.setattr(module, "logger", log)
+
+    module._log_cuda_ipc_memory("after_disable_scope", 2, 3)
+
+    logged_json = log.info.call_args.args[-1]
+    assert "98765432" not in logged_json
+    record = json.loads(logged_json)
+    assert record["stage"] == "after_disable_scope"
+    assert record["mixed_inactive_bytes"] == 37
+    assert record["segment_pool_bytes"] == {
+        "0:0": {"total_bytes": 20, "active_bytes": 10, "fully_inactive_bytes": 0},
+        "0:7": {"total_bytes": 70, "active_bytes": 3, "fully_inactive_bytes": 40},
+        "unknown": {"total_bytes": 5, "active_bytes": 0, "fully_inactive_bytes": 5},
+    }
 
 
 @pytest.mark.parametrize("shareable,source", [(True, "scratch"), (True, "live")])

@@ -19,6 +19,7 @@ from relax.algorithms.spec import ALGORITHM_SPECS
 from relax.engine.sft.runtime import is_embedding_sft_mode, is_sft_mode
 from relax.utils.distributed_utils import distributed_masked_normalize, distributed_masked_whiten
 from relax.utils.env import Envs
+from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
 from relax.utils.opd.opd_utils import (
     apply_opd_to_advantages,
@@ -64,6 +65,23 @@ from .score_centering import (
 )
 
 
+logger = get_logger(__name__)
+
+
+def use_response_only_fp32_logits(args: Namespace) -> bool:
+    """Keep full-sequence GRPO logits in model precision until response
+    scoring."""
+    return (
+        Envs.RELAX_RESPONSE_ONLY_FP32_LOGITS
+        and getattr(args, "loss_type", None) == "policy_loss"
+        and getattr(args, "advantage_estimator", None) == "grpo"
+        and getattr(args, "task_type", None) == "causal_lm"
+        and not getattr(args, "use_opd", False)
+        and not getattr(args, "mtp_only_training", False)
+        and (getattr(args, "bf16", False) or getattr(args, "fp16", False))
+    )
+
+
 def normalize_reduced_loss_metrics(keys: list[str], values: list[float]) -> dict[str, float]:
     """Normalize all-reduced metric numerators without dividing by zero.
 
@@ -102,6 +120,7 @@ def get_responses(
     padded_total_lengths: list[int] | None = None,
     cp_output_is_zigzag: bool = False,
     apply_temperature: bool = True,
+    response_hidden_states: bool = False,
     dynamic_cp_size: int | None = None,
     dynamic_cp_rank: int | None = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
@@ -133,7 +152,15 @@ def get_responses(
     raw_score_centering = (
         not apply_temperature and algorithm is not None and algorithm.policy_loss_fn == "score_centering"
     )
-    if raw_score_centering or (is_sft_mode(args) and args.sft_chunked_logits):
+    response_only_fp32 = (
+        not response_hidden_states and logits.dtype != torch.float32 and use_response_only_fp32_logits(args)
+    )
+    if (
+        response_hidden_states
+        or response_only_fp32
+        or raw_score_centering
+        or (is_sft_mode(args) and args.sft_chunked_logits)
+    ):
         assert logits.dtype in (torch.float32, torch.bfloat16, torch.float16), f"{logits.dtype}"
     else:
         assert logits.dtype == torch.float32, f"{logits.dtype}"
@@ -239,6 +266,10 @@ def get_responses(
             tokens_chunk = torch.cat([tokens_0, tokens_1], dim=0)
 
         seq_start += total_length
+
+        if response_only_fp32:
+            # Cast after CP alignment so prompt and padding rows need no FP32 buffer.
+            logits_chunk = logits_chunk.float()
 
         # Apply temperature per-chunk instead of on the full [T, V] logits to avoid
         # a single ~16GiB allocation that OOMs under fragmentation.
@@ -410,6 +441,88 @@ def _chunked_sft_log_probs(
     return torch.cat(log_probs, dim=0)
 
 
+def _chunked_grpo_log_probs(
+    hidden_states: torch.Tensor,
+    responses: Iterator[tuple[torch.Tensor, torch.Tensor]],
+    args: Namespace,
+    lm_head_forward: Callable[..., tuple[torch.Tensor, torch.Tensor | None]],
+    tp_group: Any,
+    *,
+    with_entropy: bool,
+    with_entropy_grad: bool,
+) -> dict[str, list[torch.Tensor]]:
+    """Recompute the projection and score together without saving any vocab
+    buffers."""
+    chunk_size = getattr(args, "sft_logits_chunk_size", 1024) or 1024
+    if chunk_size <= 0:
+        chunk_size = 1024
+    if (
+        torch.is_grad_enabled()
+        and getattr(args, "overlap_grad_reduce", False)
+        and not getattr(lm_head_forward, "_relax_chunked_grad_overlap_safe", False)
+    ):
+        raise RuntimeError("Chunked GRPO head requires deferred DDP head-bucket gradient sync")
+    if not getattr(_chunked_grpo_log_probs, "_logged", False):
+        logger.info("GRPO checkpointed response-only LM head active: chunk_rows=%s", chunk_size)
+        _chunked_grpo_log_probs._logged = True
+
+    def project(block: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        raw_logits, _ = lm_head_forward(block.unsqueeze(1))
+        logits = raw_logits.squeeze(1).float()
+        if args.rollout_temperature != 1.0:
+            logits = logits / args.rollout_temperature
+        log_probs, entropy = calculate_log_probs_and_entropy(
+            logits,
+            labels,
+            tp_group,
+            with_entropy=with_entropy,
+            with_entropy_grad=with_entropy_grad,
+            chunk_size=args.log_probs_chunk_size,
+        )
+        return log_probs.squeeze(-1), entropy
+
+    def score(block: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if not torch.is_grad_enabled():
+            return project(block, labels)
+        if not block.requires_grad:
+            block = block.detach().requires_grad_()
+        # Reentrant replay preserves Megatron's fused main_grad parameter metadata.
+        return checkpoint(project, block, labels, use_reentrant=True, preserve_rng_state=False)
+
+    result: dict[str, list[torch.Tensor]] = {"log_probs": []}
+    if with_entropy:
+        result["entropy"] = []
+    has_response = False
+    for hidden, labels in responses:
+        if hidden.shape[0] == 0:
+            empty = hidden.sum(dim=-1, dtype=torch.float32)
+            result["log_probs"].append(empty)
+            if with_entropy:
+                result["entropy"].append(empty if with_entropy_grad else empty.detach())
+            continue
+        has_response = True
+        log_probs = []
+        entropies = []
+        for block, targets in zip(hidden.split(chunk_size), labels.split(chunk_size), strict=True):
+            scores, entropy = score(block, targets)
+            log_probs.append(scores)
+            if entropy is not None:
+                entropies.append(entropy if with_entropy_grad else entropy.detach())
+        result["log_probs"].append(torch.cat(log_probs))
+        if with_entropy:
+            result["entropy"].append(torch.cat(entropies))
+
+    if not has_response and torch.is_grad_enabled() and result["log_probs"]:
+        # The old zero-response path still accumulated a zero head gradient.
+        # One dummy token keeps the head/TP/DDP backward connected on this shard.
+        hidden = hidden_states.reshape(-1, hidden_states.shape[-1])[:1]
+        if hidden.shape[0]:
+            label = hidden.new_zeros((1,), dtype=torch.long)
+            scores, _ = score(hidden, label)
+            result["log_probs"][0] = result["log_probs"][0] + 0.0 * scores.sum()
+    return result
+
+
 def get_log_probs_and_entropy(
     logits: torch.Tensor,
     *,
@@ -489,6 +602,9 @@ def get_log_probs_and_entropy(
         args.advantage_estimator is not None
         and get_algorithm(args.advantage_estimator).policy_loss_fn == "score_centering"
     )
+    is_grpo_response_head = lm_head_forward is not None and getattr(
+        lm_head_forward, "_relax_grpo_response_head", False
+    )
     if not is_score_centering:
         validate_opd_topk_gather(args, gather_topk_token_ids)
     sc_cp_size = dynamic_cp_size
@@ -506,7 +622,7 @@ def get_log_probs_and_entropy(
             dynamic_cp_size=dynamic_cp_size,
             dynamic_cp_rank=dynamic_cp_rank,
         )
-    if lm_head_forward is not None and not is_score_centering:
+    if lm_head_forward is not None and not (is_score_centering or is_grpo_response_head):
         assert not with_entropy and not with_topk, (
             "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
         )
@@ -539,7 +655,8 @@ def get_log_probs_and_entropy(
         max_seq_lens=max_seq_lens,
         padded_total_lengths=padded_total_lengths,
         cp_output_is_zigzag=cp_output_is_zigzag,
-        apply_temperature=not is_score_centering,
+        apply_temperature=not (is_score_centering or is_grpo_response_head),
+        response_hidden_states=is_grpo_response_head,
         dynamic_cp_size=dynamic_cp_size,
         dynamic_cp_rank=dynamic_cp_rank,
     )
@@ -559,6 +676,18 @@ def get_log_probs_and_entropy(
             with_topk=with_topk,
             topk_k=resolved_topk_k,
             lm_head_forward=lm_head_forward,
+        )
+    elif is_grpo_response_head:
+        if with_topk or gather_topk_token_ids is not None:
+            raise ValueError("Chunked GRPO head does not collect top-k logits")
+        res = _chunked_grpo_log_probs(
+            logits,
+            responses,
+            args,
+            lm_head_forward,
+            tp_group,
+            with_entropy=with_entropy,
+            with_entropy_grad=with_entropy_grad,
         )
     elif lm_head_forward is not None:
         res = {"log_probs": []}
@@ -1875,7 +2004,10 @@ def _compute_loss_and_metrics(
     else:
         match args.loss_type:
             case "policy_loss":
-                if lm_head_forward is not None and args.advantage_estimator == "score_centering":
+                if lm_head_forward is not None and (
+                    args.advantage_estimator == "score_centering"
+                    or getattr(lm_head_forward, "_relax_grpo_response_head", False)
+                ):
                     # Each bounded head projection and score calculation share a checkpoint.
                     return policy_loss_function(
                         args, batch, logits, sum_of_sample_mean, lm_head_forward=lm_head_forward

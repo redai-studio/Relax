@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
+from ray._private import auto_init_hook
 
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
 from relax.distributed.replay_manager import (
@@ -33,6 +34,12 @@ from relax.utils.agentic_obs.run_hooks import RunRecorder
 
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture(autouse=True)
+def restore_ray_auto_connect(monkeypatch):
+    # These tests intercept process exit, so restore the terminal-only setting.
+    monkeypatch.setattr(auto_init_hook, "enable_auto_connect", auto_init_hook.enable_auto_connect)
 
 
 def _load_definitions(path, names, namespace):

@@ -186,6 +186,10 @@ class _EnvsMeta(type):
 
 class Envs(metaclass=_EnvsMeta):
     # ------------- GenRM -------------
+    GENRM_USE_RAY_HANDLE = EnvProperty("GENRM_USE_RAY_HANDLE", bool, False)
+    GENRM_RAY_MAX_CONCURRENCY = EnvProperty("GENRM_RAY_MAX_CONCURRENCY", int, 8)
+    GENRM_RAY_REQUEST_TIMEOUT_S = EnvProperty("GENRM_RAY_REQUEST_TIMEOUT_S", float, 600.0)
+    GENRM_USE_NODE_LOCAL_PROXY = EnvProperty("GENRM_USE_NODE_LOCAL_PROXY", bool, False)
     GENRM_SERVE_MAX_ONGOING_REQUESTS = EnvProperty("GENRM_SERVE_MAX_ONGOING_REQUESTS", int, 256)
     GENRM_ENGINE_RETRY_ATTEMPTS = EnvProperty("GENRM_ENGINE_RETRY_ATTEMPTS", int, 3)
     GENRM_ENGINE_CACHE_REFRESH_COOLDOWN_S = EnvProperty("GENRM_ENGINE_CACHE_REFRESH_COOLDOWN_S", float, 5.0)
@@ -245,6 +249,9 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD = EnvProperty(
         "RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", bool, False
     )
+    RELAX_RESPONSE_ONLY_FP32_LOGITS = EnvProperty("RELAX_RESPONSE_ONLY_FP32_LOGITS", bool, False)
+    RELAX_GRPO_CHUNKED_MTP_LOSS = EnvProperty("RELAX_GRPO_CHUNKED_MTP_LOSS", bool, False)
+    RELAX_GRPO_CHUNKED_LM_HEAD = EnvProperty("RELAX_GRPO_CHUNKED_LM_HEAD", bool, False)
     RELAX_QWEN38_PLE_CP_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_CP_FUSED_CONV", bool, False)
     RELAX_CP4_FLASH_QLA = EnvProperty("RELAX_CP4_FLASH_QLA", bool, False)
     RELAX_QWEN38_RECORD_FUNCTION_TAGS = EnvProperty("RELAX_QWEN38_RECORD_FUNCTION_TAGS", bool, False)
@@ -370,6 +377,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_FSDPTURBO_CKPT_EXPORT_HF = EnvProperty("RELAX_FSDPTURBO_CKPT_EXPORT_HF", bool, False)
 
     # ------------- Compiled kernel cache -------------
+    RELAX_TRITON_CACHE_SEED_DIR = EnvProperty("RELAX_TRITON_CACHE_SEED_DIR", str, None)
     RELAX_KERNEL_CACHE_DIR = EnvProperty("RELAX_KERNEL_CACHE_DIR", str, None)
     RELAX_KERNEL_CACHE_LOCAL_DIR = EnvProperty("RELAX_KERNEL_CACHE_LOCAL_DIR", str, None)
     RELAX_KERNEL_CACHE_SESSION_ID = EnvProperty("RELAX_KERNEL_CACHE_SESSION_ID", str, None)
