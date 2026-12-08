@@ -3903,8 +3903,18 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         return
     if args.loss_type != "policy_loss":
         raise ValueError("score_centering requires --loss-type policy_loss.")
-    if getattr(args, "multimodal_keys", None):
-        raise ValueError("score_centering currently accepts text-only training inputs.")
+    keys = getattr(args, "multimodal_keys", None)
+    if keys:
+        if set(keys) != {"image"}:
+            raise ValueError("Image policy capture supports images only")
+        if (
+            getattr(args, "use_agentic_rollout", False)
+            or getattr(args, "custom_generate_function_path", None)
+            or getattr(args, "custom_convert_samples_to_train_data_path", None)
+            or getattr(args, "rollout_function_path", None)
+            not in (None, "relax.engine.rollout.sglang_rollout.generate_rollout")
+        ):
+            raise ValueError("Image policy capture requires the standard SGLang rollout and data conversion")
     if args.train_backend == "fsdp":
         raise ValueError(
             "score_centering requires a text token policy-loss backend; the current FSDP backend trains diffusion."
