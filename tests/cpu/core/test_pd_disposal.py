@@ -47,13 +47,11 @@ def test_controller_shutdown_disposes_rollout_owner(monkeypatch, controller_modu
     manager = SimpleNamespace(dispose=SimpleNamespace(remote=Mock(return_value="dispose-ref")))
     service = SimpleNamespace(get_rollout_manager=AsyncMock(return_value=manager))
     controller.serve_dict = {controller_module.ROLES.rollout: service}
-    controller._teacher_manager = None
     controller._shutdown_agentic_rollout_services = lambda: events.append("agentic")
     controller._cleanup_s3_model_weights_after_init = Mock()
     monkeypatch.setattr(controller_module, "run", asyncio.run)
     get = Mock(side_effect=lambda *args, **kwargs: events.append("dispose"))
     monkeypatch.setattr(controller_module.ray, "get", get)
-    monkeypatch.setattr(controller_module, "shutdown_managed_opd_teacher", lambda _: events.append("teacher"))
     monkeypatch.setitem(
         sys.modules,
         "relax.distributed.ray.rollout",
@@ -64,7 +62,7 @@ def test_controller_shutdown_disposes_rollout_owner(monkeypatch, controller_modu
 
     manager.dispose.remote.assert_called_once()
     get.assert_called_once_with("dispose-ref", timeout=35.0)
-    assert events == ["dispose", "teacher", "agentic", "routers"]
+    assert events == ["dispose", "agentic", "routers"]
 
 
 def test_global_restart_disposes_owner_before_deleting_deployments(monkeypatch, controller_module):

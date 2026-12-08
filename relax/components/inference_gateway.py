@@ -116,7 +116,7 @@ class InferenceGateway:
         if managers is None and self.role is Role.ROLLOUT:
             from relax.components.rollout import RolloutWorkload
 
-            self._workload = RolloutWorkload(healthy, pg, config, data_source, runtime_env, managed_gateway=True)
+            self._workload = RolloutWorkload(healthy, pg, config, data_source, runtime_env)
             managers = {"default": self._workload.rollout_manager.inference_manager}
         elif self.role is Role.GENRM:
             from relax.utils.data.processing_utils import load_tokenizer
@@ -352,12 +352,6 @@ class InferenceGateway:
                 await asyncio.gather(*pending, return_exceptions=True)
         finally:
             await self._client.aclose()
-
-    def get_genrm_manager(self, route_key: str | None = None) -> Any:
-        managers = self.config._genrm_managers
-        if route_key is None and len(managers) == 1:
-            return next(iter(managers.values()))
-        return managers[route_key or "__default__"]
 
     async def onload(self) -> None:
         await asyncio.gather(*(executor.manager_call("onload") for executor in self._executors.values()))
@@ -611,9 +605,6 @@ class InferenceGatewayService:
 
     def set_barriers(self, **kwargs: Any) -> Any:
         return self.services["rollout"].set_barriers(**kwargs)
-
-    def get_genrm_manager(self, route_key: str | None = None) -> Any:
-        return self.services["genrm"].get_genrm_manager(route_key)
 
     async def onload(self) -> None:
         await self.services["genrm"].onload()

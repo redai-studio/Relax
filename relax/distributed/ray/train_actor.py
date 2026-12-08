@@ -125,17 +125,3 @@ class TrainRayActor(RayActor):
         # Retrieve the distributed lock that serialises DCS weight sync with
         # P2P direct sync (_sync_weights_from_seed_engine on RolloutManager).
         self._weight_sync_lock = ray.get(self.rollout_manager.get_weight_sync_lock.remote())
-
-    def set_genrm_manager(self, genrm_manager):
-        """Set the genRM manager for coordinated offload/onload.
-
-        In colocated mode, the genRM manager is used to offload genRM engines
-        before training and onload them before rollout, since they share GPU
-        resources.
-        """
-        self.genrm_manager = genrm_manager
-
-    def set_teacher_manager(self, teacher_manager):
-        """Set the managed OPD teacher manager for coordinated
-        offload/onload."""
-        self.teacher_manager = teacher_manager

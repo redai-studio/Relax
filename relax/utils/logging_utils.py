@@ -250,8 +250,7 @@ def get_logger(name: str, prefix: str = "") -> logging.Logger:
         # getLogger just created it (fresh name, default logger class) or
         # because the name was pre-registered before get_logger ran — e.g.
         # Ray/cloudpickle reconstructs @ray.remote class namespaces by value
-        # and unpickles their module-global loggers via getLogger(name) (see
-        # the _LOCAL_ROLLOUT_MANAGER note in relax/distributed/ray/rollout.py).
+        # and unpickles their module-global loggers via getLogger(name).
         # In-place upgrade also avoids logging.setLoggerClass entirely: that
         # would mutate process-global state, race with concurrent getLogger
         # calls on other threads, and stomp third-party default logger classes.

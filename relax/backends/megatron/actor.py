@@ -85,10 +85,7 @@ from relax.utils.memory_utils import clear_memory, manual_gc_eval, manual_gc_tra
 from relax.utils.metrics.metric_utils import compute_rollout_step
 from relax.utils.model_source import is_model_source_alias
 from relax.utils.opd.opd_utils import (
-    append_managed_opd_teacher_offload_handle,
-    append_managed_opd_teacher_onload_handle,
     consume_opd_train_data,
-    has_managed_opd_teacher_manager,
 )
 from relax.utils.reloadable_process_group import destroy_process_groups, monkey_patch_torch_dist, reload_process_groups
 from relax.utils.replay import capture_hooks
@@ -432,8 +429,6 @@ class MegatronTrainRayActor(TrainRayActor):
         # reads model metadata or weights.
         # Leaf actor with private args, safe to remap in place.
         prepare_model_maybe_update_args(args)
-
-        self.genrm_manager = None
 
         if repatch is not None:
             repatch(args)
@@ -1437,22 +1432,6 @@ class MegatronTrainRayActor(TrainRayActor):
 
     @manual_gc_training
     def train(self, rollout_id: int) -> None:
-        if self.args.offload_rollout and dist.get_rank() == 0:
-            pre_train_offload_handles = []
-            if self.genrm_manager is not None:
-                # A list of one or more GenRM manager handles (one per instance).
-                pre_train_offload_handles.extend(m.offload.remote() for m in self.genrm_manager)
-            append_managed_opd_teacher_offload_handle(pre_train_offload_handles, self)
-            if pre_train_offload_handles:
-                ray.get(pre_train_offload_handles)
-
-        # Gate all ranks behind rank-0's GenRM/OPD-teacher offload: otherwise
-        # other ranks wake_up() and reclaim GPU memory while colocated GenRM or
-        # teacher still holds its static pool, causing cuMemCreate OOM (mirrors
-        # the update_weights barrier).
-        if self.args.offload_rollout and (self.genrm_manager is not None or has_managed_opd_teacher_manager(self)):
-            dist.barrier(group=get_gloo_group())
-
         if self.args.offload_train and self._per_step_rollout:
             self.wake_up()
 
@@ -3174,13 +3153,6 @@ class MegatronTrainRayActor(TrainRayActor):
             # Wait for every trainer to release update buffers before restoring KV/GenRM.
             dist.barrier(group=get_gloo_group())
 
-        # RL warms KV here for the next per-step generate. SFT's /predict
-        # calls onload_kv itself. genRM (deferred from before the weight
-        # all-gather) is onloaded here too, in parallel.
-        # When --defer-reward-to-post-process is set the userland
-        # custom_reward_post_process function owns GenRM lifecycle, so skip
-        # onloading GenRM here (it must stay offloaded for rollout to have
-        # all GPUs during generate in shared-bundles mode).
         if self.args.offload_rollout:
             self._onload_rollout_kv()
 
@@ -3188,17 +3160,11 @@ class MegatronTrainRayActor(TrainRayActor):
         if dist.get_rank() == 0:
             # DCS health probes generate a token, so Hybrid must restore KV too.
             onload = self.rollout_manager.onload if include_kv else self.rollout_manager.onload_weights
-            handles = [onload.remote()]
-            append_managed_opd_teacher_onload_handle(handles, self)
-            ray.get(handles)
+            ray.get(onload.remote())
 
     def _onload_rollout_kv(self, *, include_kv: bool = True) -> None:
-        if dist.get_rank() == 0:
-            handles = [self.rollout_manager.onload_kv.remote()] if include_kv and self._per_step_rollout else []
-            if self.genrm_manager is not None and not getattr(self.args, "defer_reward_to_post_process", False):
-                handles.extend(manager.onload.remote() for manager in self.genrm_manager)
-            if handles:
-                ray.get(handles)
+        if include_kv and self._per_step_rollout and dist.get_rank() == 0:
+            ray.get(self.rollout_manager.onload_kv.remote())
 
     @timer("wait update_weights_fully_async")
     def _check_services_health(self) -> tuple[bool, bool]:

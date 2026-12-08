@@ -32,7 +32,7 @@ def start_shared_task(
     args._shared_startup_pending_owners = owners
     try:
         rollout = create_rollout_owner()
-        shared = args.colocate and not args.hybrid
+        shared = bool(static) and args.colocate and not args.hybrid
         rollout_key = ("rollout", "default")
         phases = {PHASE_GENERATE: [rollout_key], "startup": []}
         if shared or args.offload_rollout:
@@ -76,7 +76,7 @@ def retry_shared_startup_cleanup(args: Any) -> bool:
 
 def prepare_shared_task(
     args: Any, binding: Any, *, bindings: dict[str, Any] | None = None, runtime_env: Any = None
-) -> Any:
+) -> None:
     """Prepare engine owners once, before any training service is deployed."""
     from copy import copy, deepcopy
     from uuid import uuid4
@@ -179,7 +179,6 @@ def prepare_shared_task(
             args._teacher_inference_manager_handle = teachers["default"]
             args.opd_teacher_url = routes["default"][0]
             args.opd_teacher_urls = routes["default"]
-    return rollout if teachers else None
 
 
 def shutdown_shared_task(args: Any) -> None:

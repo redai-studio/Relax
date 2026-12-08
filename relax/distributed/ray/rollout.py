@@ -54,7 +54,6 @@ from relax.engine.inference.types import (
     RoleSnapshot,
     RoutingSpec,
 )
-from relax.engine.rollout.base_types import call_rollout_fn
 from relax.utils import device as device_utils
 from relax.utils import scale_utils, tracking_utils
 from relax.utils.env import Envs
@@ -62,11 +61,8 @@ from relax.utils.health_monitor import RolloutHealthMonitor
 from relax.utils.http_utils import (
     _wrap_ipv6,
     find_available_port,
-    get,
     get_host_info,
     init_http_client,
-    post,
-    router_worker_base_urls,
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_utils import compute_pass_rate, compute_rollout_step, dict_add_prefix
@@ -76,16 +72,12 @@ from relax.utils.metrics.rollout_metrics import (
     compute_perf_metrics_from_samples,
 )
 from relax.utils.misc import load_function
-from relax.utils.reload_utils import ReloadableMixin
 from relax.utils.s3_model_loader import (
     build_runai_streamer_env_for_load,
-    prepare_model_maybe_update_args,
 )
 from relax.utils.scale_utils import PrecheckProbeCategory, ScaleOutFailure, ScaleOutFailureCategory
-from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
 from relax.utils.tracking_utils import init_tracking
 from relax.utils.training.train_dump_utils import (
-    save_debug_rollout_data,
     save_eval_summary_jsonl,
     save_rollout_result_jsonl,
 )
@@ -1001,30 +993,6 @@ class RolloutServer:
         return results
 
 
-# In-process singleton set inside RolloutManager.__init__. Only meaningful
-# from code running inside the RolloutManager actor's own process (e.g., a
-# custom_reward_post_process function loaded there). Cross-process access
-# must go through the Ray handle.
-_LOCAL_ROLLOUT_MANAGER: "RolloutManager | None" = None
-
-
-def get_local_rollout_manager() -> "RolloutManager":
-    # Read via sys.modules to defend against the case where an importer of
-    # this module gets a different module-object namespace than the one
-    # RolloutManager.__init__ wrote into (cloudpickle can create parallel
-    # namespaces when materializing @ray.remote classes in workers).
-    import sys as _sys
-
-    mgr = getattr(_sys.modules[__name__], "_LOCAL_ROLLOUT_MANAGER", None)
-    if mgr is None:
-        raise RuntimeError(
-            "get_local_rollout_manager() called outside the RolloutManager "
-            "actor process, or before it finished __init__. "
-            f"module_id={id(_sys.modules[__name__])}, pid={os.getpid()}"
-        )
-    return mgr
-
-
 async def _blocking(fn: Any, *args: Any, **kwargs: Any) -> Any:
     """Cancellation must not release ownership while a thread still mutates
     engines."""
@@ -1086,7 +1054,7 @@ class EnginePool:
 
     def start(self, args: Any, binding: Any) -> None:
         init_tracking(args, primary=False)
-        self.initialize_rollout_engines(args, binding, managed=True)
+        self.initialize_rollout_engines(args, binding)
         self.requires_weight_confirmation = not args.debug_rollout_only
         if self.requires_weight_confirmation:
             self._seed_is_current = lambda group, slots, version: (
@@ -1401,6 +1369,8 @@ class EnginePool:
                 self.memory_ready = True
                 self.state = LifecycleState.READY
                 self._readiness_changed.set()
+            if args.debug_train_only:
+                return {"router_ip": None, "router_port": None}
             primary = next(iter(self.servers))
             return self.get_router_address(primary)
 
@@ -1850,8 +1820,7 @@ class EnginePool:
     _SCALE_WEIGHT_SYNC_PRECHECK_MAX_ATTEMPTS = Envs.RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MAX_ATTEMPTS
     _WEIGHT_SYNC_MAX_INIT_ATTEMPTS = Envs.RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS
 
-    def initialize_rollout_engines(self, args: Any, pg: Any, *, managed: bool) -> None:
-        self._inference_only = managed
+    def initialize_rollout_engines(self, args: Any, pg: Any) -> None:
         self._engine_shutdown_confirmed = False
         self._unconfirmed_rollback_placement_groups = []
         self._scale_placement_groups: set[Any] = set()
@@ -1865,10 +1834,7 @@ class EnginePool:
         self._engine_actor_states = _get_engine_actor_states()
         if not self.args.debug_train_only:
             init_http_client(args)
-            if managed:
-                start_rollout_servers(args, pg, servers=self.servers)
-            else:
-                self.servers = start_rollout_servers(args, pg)
+            start_rollout_servers(args, pg, servers=self.servers)
         self.rollout_engine_lock = Lock.options(
             **with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})
         ).remote()
@@ -1883,7 +1849,7 @@ class EnginePool:
         if not self.args.debug_train_only and self.args.use_fault_tolerance:
             for srv in self.servers.values():
                 for group in srv.engine_groups:
-                    monitor = RolloutHealthMonitor(group, args, require_confirmed_shutdown=managed)
+                    monitor = RolloutHealthMonitor(group, args)
                     monitor.start()
                     self._health_monitors.append(monitor)
         self.status = None
@@ -1945,18 +1911,17 @@ class EnginePool:
             self._stop_eviction_monitor(timeout=max(0.0, deadline - time.monotonic()))
             for monitor in self._health_monitors:
                 monitor.stop(timeout=max(0.0, deadline - time.monotonic()))
-            if self._inference_only and (
-                self._eviction_monitor_thread is not None
-                or any(monitor._thread is not None for monitor in self._health_monitors)
+            if self._eviction_monitor_thread is not None or any(
+                monitor._thread is not None for monitor in self._health_monitors
             ):
                 raise RuntimeError("Engine topology monitors are still stopping")
             if not self._engine_shutdown_confirmed:
                 self._shutdown_all_engines()
                 self._engine_shutdown_confirmed = True
         finally:
-            if self._inference_only and self._engine_shutdown_confirmed:
+            if self._engine_shutdown_confirmed:
                 stop_launched_routers()
-        if self._inference_only and _LAUNCHED_ROUTER_PROCESSES:
+        if _LAUNCHED_ROUTER_PROCESSES:
             raise RuntimeError("Router process exit is unconfirmed")
 
     def _shutdown_all_engines(self, timeout: float = 15.0):
@@ -2076,7 +2041,6 @@ class EnginePool:
     def get_status(self):
         return self.status
 
-    @ray.method(concurrency_group="recover_rollout_engines")
     def recover_rollout_engines(self, model_name: str | None = None):
         """Restart any dead rollout engines and update num_new_engines for
         update_weights detection."""
@@ -2097,7 +2061,6 @@ class EnginePool:
             srv.engine_gpu_offsets,
         )
 
-    @ray.method(concurrency_group="recover_rollout_engines")
     def register_recovered_engines(self, synced_actor_ids: list[str]) -> None:
         """Publish only current recovered generations that completed weight
         sync."""
@@ -2153,12 +2116,10 @@ class EnginePool:
         if srv:
             srv.num_new_engines = 0
 
-    @ray.method(concurrency_group="health_monitoring")
     def health_monitoring_pause(self) -> None:
         for monitor in self._health_monitors:
             monitor.pause()
 
-    @ray.method(concurrency_group="health_monitoring")
     def health_monitoring_resume(self) -> None:
         for monitor in self._health_monitors:
             monitor.resume()
@@ -2167,7 +2128,6 @@ class EnginePool:
         refs = [engine.check_weights.remote(action=action) for engine in self.rollout_engines]
         return await asyncio.gather(*refs)
 
-    @ray.method(concurrency_group="health_monitoring")
     def set_force_unhealthy(self, engine_id: int) -> None:
         """Set ``_force_unhealthy`` on a specific rollout engine for debug.
 
@@ -2335,7 +2295,6 @@ class EnginePool:
                         }
         return None
 
-    @ray.method(concurrency_group="scale_coordination")
     def create_scale_out_request(
         self,
         model_name: str = "default",
@@ -2493,7 +2452,6 @@ class EnginePool:
             self._gc_terminal_requests()
         return request.to_dict()
 
-    @ray.method(concurrency_group="scale_out")
     async def execute_scale_out(self, request_id: str) -> None:
         """Execute a previously created scale-out request. Meant to be called
         via .remote() (fire-and-forget).
@@ -2836,9 +2794,8 @@ class EnginePool:
                 tuple(bindings[i][2] for i in pg_reordered_bundle_indices),
                 tuple(bindings[i][3] for i in pg_reordered_bundle_indices),
             )
-            if self._inference_only:
-                self.reserve_scale_placement(srv.model_name, pg_tuple, num_gpus, gpus_per_engine)
-                self._scale_placement_groups.add(pg)
+            self.reserve_scale_placement(srv.model_name, pg_tuple, num_gpus, gpus_per_engine)
+            self._scale_placement_groups.add(pg)
 
             logger.info(
                 f"[ScaleOut] Replica {replica_idx}: GPU topology probed, "
@@ -3255,9 +3212,7 @@ class EnginePool:
 
             # Step 7: Register health monitor
             if self.args.use_fault_tolerance:
-                monitor = RolloutHealthMonitor(
-                    engine_group, self.args, require_confirmed_shutdown=self._inference_only
-                )
+                monitor = RolloutHealthMonitor(engine_group, self.args)
                 monitor.start()
                 self._health_monitors.append(monitor)
 
@@ -4133,7 +4088,6 @@ class EnginePool:
         self.state = LifecycleState.DEAD
         self._readiness_changed.set()
 
-    @ray.method(concurrency_group="scale_out")
     def get_scale_out_status(self, request_id: str) -> Optional[dict]:
         """Get the status of a scale-out request.
 
@@ -4146,7 +4100,6 @@ class EnginePool:
         request = self._scale_out_requests.get(request_id)
         return request.to_dict() if request else None
 
-    @ray.method(concurrency_group="scale_out")
     def cancel_scale_out(self, request_id: str) -> Optional[dict]:
         """Cancel a scale-out request.
 
@@ -4177,7 +4130,6 @@ class EnginePool:
             return {"router_ip": None, "router_port": None}
         return {"router_ip": srv.router_ip, "router_port": srv.router_port}
 
-    @ray.method(concurrency_group="scale_out")
     def get_engines_info(self, model_name: Optional[str] = None) -> dict:
         """Get information about all engines.
 
@@ -4238,7 +4190,6 @@ class EnginePool:
         result["observation"]["complete"] = not issues
         return result
 
-    @ray.method(concurrency_group="scale_out")
     def list_all_scale_out_requests(
         self, model_name: Optional[str] = None, status_filter: Optional[str] = None
     ) -> list[dict]:
@@ -4305,7 +4256,6 @@ class EnginePool:
 
         return [r.to_dict() for r in requests]
 
-    @ray.method(concurrency_group="scale_out")
     async def cancel_all_scale_out_requests(
         self, model_name: Optional[str] = None, status_filter: Optional[str] = None, dry_run: bool = False
     ) -> dict:
@@ -4413,7 +4363,6 @@ class EnginePool:
 
         return result
 
-    @ray.method(concurrency_group="scale_in")
     def set_weight_updating(self, is_updating: bool) -> bool:
         """Acquire or release the fully-async topology lease.
 
@@ -4431,7 +4380,6 @@ class EnginePool:
             self._training_weight_updating = is_updating
             return True
 
-    @ray.method(concurrency_group="scale_in")
     async def sync_weights_for_scaled_out_engines(
         self,
         model_name: str | None = None,
@@ -4531,7 +4479,6 @@ class EnginePool:
                 "error_message": str(e),
             }
 
-    @ray.method(concurrency_group="scale_coordination")
     def create_scale_in_request(
         self,
         model_name: str = "default",
@@ -4618,7 +4565,6 @@ class EnginePool:
             self._gc_terminal_requests()
         return request.to_dict()
 
-    @ray.method(concurrency_group="scale_in")
     async def execute_scale_in(self, request_id: str) -> None:
         request = self._scale_in_requests.get(request_id)
         if request is None:
@@ -5032,12 +4978,10 @@ class EnginePool:
         if groups_to_remove:
             logger.info(f"[ScaleIn] Cleaned up {len(groups_to_remove)} empty engine groups")
 
-    @ray.method(concurrency_group="scale_in")
     def get_scale_in_status(self, request_id: str) -> Optional[dict]:
         request = self._scale_in_requests.get(request_id)
         return request.to_dict() if request else None
 
-    @ray.method(concurrency_group="scale_in")
     def list_all_scale_in_requests(
         self, model_name: Optional[str] = None, status_filter: Optional[str] = None
     ) -> list[dict]:
@@ -5347,234 +5291,6 @@ class TeacherEnginePool(EnginePool):
             tp,
             overrides,
         )
-
-
-@ray.remote(
-    concurrency_groups={
-        "health_monitoring": 1,
-        "scale_out": 8,
-        "scale_in": 8,
-        "scale_coordination": 1,
-        "recover_rollout_engines": 1,
-    }
-)
-class RolloutManager(EnginePool, ReloadableMixin):
-    """The class to run rollout and convert rollout data to training data.
-
-    Inherits ReloadableMixin to provide hot-reload capabilities, supporting:
-    - reload_module(module_name): Reload the specified module
-    - get_loaded_modules(): Retrieve information about loaded modules
-    """
-
-    def __init__(self, args, pg, data_source=None):
-        import sys
-
-        self.args = args
-        self.data_source = data_source
-        self._dynamic_global_batch_size = None
-        self._tokenizer = None
-        init_tracking(args, primary=False)
-        self.data_system_client = attach_tq_client(
-            self.args.tq_config,
-            role="rollout_worker",
-        )
-        logger.info(f"import {self.args.rollout_function_path} as generate_rollout function.")
-        logger.info(f"import {self.args.eval_function_path} as eval_generate_rollout function.")
-        self.generate_rollout = load_function(self.args.rollout_function_path)
-        self.eval_generate_rollout = load_function(self.args.eval_function_path)
-        self.custom_reward_post_process_func = None
-        if self.args.custom_reward_post_process_path is not None:
-            self.custom_reward_post_process_func = load_function(self.args.custom_reward_post_process_path)
-        self.custom_convert_samples_to_train_data_func = None
-        if self.args.custom_convert_samples_to_train_data_path is not None:
-            self.custom_convert_samples_to_train_data_func = load_function(
-                self.args.custom_convert_samples_to_train_data_path
-            )
-        if self.args.use_agentic_rollout:
-            from relax.agentic.rollout import init_agentic_resident_pipeline
-
-            init_agentic_resident_pipeline(self.args, self.data_source, self.data_system_client)
-
-        super().__init__()
-        self.initialize_rollout_engines(args, pg, managed=False)
-        sys.modules[__name__]._LOCAL_ROLLOUT_MANAGER = self
-
-    def dispose(self):
-        try:
-            self.dispose_rollout_engines()
-        finally:
-            try:
-                if self.data_system_client is not None:
-                    detach_tq_client()
-            finally:
-                self.data_system_client = None
-                stop_launched_routers()
-
-    def get_dynamic_global_batch_size(self):
-        """Return the actual sample count from the last rollout step.
-
-        Used by training side to compute correct batch_size for TQ fetch when
-        use_dynamic_global_batch_size is enabled.
-        """
-        assert self._dynamic_global_batch_size is not None, (
-            "get_dynamic_global_batch_size called before first generate()"
-        )
-        return self._dynamic_global_batch_size
-
-    def get_num_rollout_per_epoch(self):
-        assert self.args.rollout_global_dataset
-        return ray.get(self.data_source.lengths.remote()) // self.args.rollout_batch_size
-
-    async def generate(self, rollout_id):
-        self.rollout_id = rollout_id
-        self.health_monitoring_resume()
-        output = await asyncio.to_thread(
-            call_rollout_fn,
-            self.generate_rollout,
-            self.args,
-            rollout_id,
-            self.data_source,
-            self.data_system_client,
-            evaluation=False,
-        )
-        if self.args.partial_rollout and self.args.use_dynamic_global_batch_size:
-            self._dynamic_global_batch_size = len(
-                {sample.index for sample_group in output.samples for sample in sample_group}
-            )
-
-    async def eval(self, rollout_id):
-        self.health_monitoring_resume()
-
-        # TODO: add fault tolerance to eval
-        result = await asyncio.to_thread(
-            call_rollout_fn,
-            self.eval_generate_rollout,
-            self.args,
-            rollout_id,
-            self.data_source,
-            self.data_system_client,
-            evaluation=True,
-        )
-        data = result.data
-        self._save_debug_rollout_data(data, rollout_id=rollout_id, evaluation=True)
-        _log_eval_rollout_data(rollout_id, self.args, data, result.metrics)
-
-    async def run_predict(self, train_step: int) -> None:
-        """Periodic SFT predict pass entry point.
-
-        Ensures KV/cuda-graph is onloaded (no-op if already on), then delegates
-        to ``run_predict_loop`` which renders the eval set, batches calls to
-        ``self.generate_predict``, and writes
-        ``<args.save>/predict/predictions_step_<train_step>.jsonl``.
-
-        Mirrors the ``eval`` method: does NOT proactively offload afterward —
-        the next training step's actor↔rollout coordination drives state
-        transitions, same as PPL eval.
-        """
-        from relax.engine.sft.predict.loop import run_predict_loop
-
-        if self.args.offload_rollout:
-            await self.onload_kv()
-        await run_predict_loop(self, self.args, train_step, score_rewards=False)
-
-    async def generate_predict(
-        self,
-        prompts: list[str],
-        multimodal_inputs_list: list[dict | None] | None = None,
-    ) -> list[str]:
-        """Generate completions for ``prompts`` concurrently.
-
-        POSTs all prompts at once in round-robin order directly to engine
-        workers, bypassing the router. Predict prompts share a long fixed
-        prefix (``<|vision_start|><|image_pad|><|vision_end|>...``); cache-
-        aware routing would pin every request to the engine that first
-        cached the prefix, defeating multi-engine throughput.
-
-        ``multimodal_inputs_list`` is a parallel list of dicts (or ``None``)
-        carrying images/videos/audio for each prompt; encoded inline and
-        merged into the payload, mirroring the RL ``generate()`` path.
-        """
-        import sglang_router
-        from packaging.version import parse
-
-        from relax.engine.rollout.sglang_rollout import _encode_multimodal_inputs
-
-        self.health_monitoring_resume()
-
-        router_base = f"http://{self.args.sglang_router_ip}:{self.args.sglang_router_port}"
-        if parse(sglang_router.__version__) <= parse("0.2.1") or getattr(self.args, "use_slime_router", False):
-            response = await get(f"{router_base}/list_workers")
-            worker_urls = response["urls"]
-        else:
-            response = await get(f"{router_base}/workers")
-            worker_urls = [w["url"] for w in response["workers"]]
-        worker_urls = router_worker_base_urls(worker_urls)
-        if not worker_urls:
-            worker_urls = [router_base]
-
-        # Reuse the shared --eval-* sampling args (no SFT-predict-specific
-        # flags). Defaults preserve the original SFT predict behaviour
-        # (greedy, max_new_tokens=512) when --eval-* is not provided.
-        eval_temperature = getattr(self.args, "eval_temperature", None)
-        eval_max_response_len = getattr(self.args, "eval_max_response_len", None)
-        eval_top_p = getattr(self.args, "eval_top_p", None)
-        sampling_params = {
-            "temperature": 0.0 if eval_temperature is None else eval_temperature,
-            "max_new_tokens": 512 if eval_max_response_len is None else eval_max_response_len,
-            "top_p": 1.0 if eval_top_p is None else eval_top_p,
-        }
-        if multimodal_inputs_list is None:
-            multimodal_inputs_list = [None] * len(prompts)
-
-        async def _one(idx: int, prompt: str, mm: dict | None) -> str:
-            url = f"{worker_urls[idx % len(worker_urls)]}/generate"
-            payload: dict[str, Any] = {"text": prompt, "sampling_params": sampling_params}
-            if mm:
-                encoded_mm, _ = await _encode_multimodal_inputs(mm)
-                payload.update(encoded_mm)
-            output = await post(url, payload)
-            if isinstance(output, dict) and "text" in output:
-                return output["text"]
-            if isinstance(output, str):
-                return output
-            return str(output)
-
-        return await asyncio.gather(
-            *[_one(i, p, m) for i, (p, m) in enumerate(zip(prompts, multimodal_inputs_list, strict=True))]
-        )
-
-    async def save(self, rollout_id):
-        await self.data_source.save.remote(rollout_id)
-
-    async def load(self, rollout_id=None):
-        try:
-            await self.data_source.load.remote(rollout_id)
-        except Exception as e:
-            logger.warning(f"Failed to load data source: {e}")
-
-    async def offload(self):
-        return self._offload_local()
-
-    async def onload(self, tags: list[str] | None = None):
-        return self._onload_local(tags)
-
-    @property
-    def tokenizer(self):
-        """Lazy-initialized tokenizer for debug data saving."""
-        if self._tokenizer is None:
-            try:
-                from relax.utils.data.processing_utils import load_tokenizer
-
-                prepare_model_maybe_update_args(self.args, completeness="metadata")
-                self._tokenizer = load_tokenizer(self.args.hf_checkpoint, trust_remote_code=True)
-                logger.info(f"Loaded tokenizer from {self.args.hf_checkpoint}")
-            except Exception as e:
-                logger.warning(f"Failed to load tokenizer: {e}")
-        return self._tokenizer
-
-    def _save_debug_rollout_data(self, data, rollout_id, evaluation: bool):
-        """Save debug rollout data using shared utility function."""
-        save_debug_rollout_data(self.args, data, rollout_id, evaluation, tokenizer=self.tokenizer)
 
 
 def _allocate_rollout_engine_addr_and_ports_external(args, rollout_engines):
@@ -6007,55 +5723,7 @@ def _wait_engine_init_with_progress(
     logger.info(f"[engine-init-barrier:{model_name}] all {total} engines ready")
 
 
-def _rollback_rollout_startup(groups: list[EngineGroup], routers_before: tuple) -> None:
-    """Close only native engine groups and routers created by this
-    invocation."""
-    global _LAUNCHED_ROUTER_PROCESSES
-    pending = [group for group in reversed(groups) if not group.args.rollout_external]
-    while pending:
-        failed = []
-        for group in pending:
-            try:
-                group.shutdown_engines(set(range(len(group.all_engines))))
-            except Exception as error:
-                logger.warning("Retrying rollback of engine group %s: %s", group.rank_offset, error)
-                failed.append(group)
-        pending = failed
-        if pending:
-            time.sleep(1)
-    created = [process for process in _LAUNCHED_ROUTER_PROCESSES if process not in routers_before]
-    previous = [process for process in _LAUNCHED_ROUTER_PROCESSES if process in routers_before]
-    _LAUNCHED_ROUTER_PROCESSES = created
-    try:
-        while _LAUNCHED_ROUTER_PROCESSES:
-            stop_launched_routers()
-            if _LAUNCHED_ROUTER_PROCESSES:
-                time.sleep(1)
-    finally:
-        _LAUNCHED_ROUTER_PROCESSES = previous + _LAUNCHED_ROUTER_PROCESSES
-
-
-def start_rollout_servers(args, pg, *, servers: dict[str, RolloutServer] | None = None) -> dict[str, RolloutServer]:
-    """Start the deployment atomically, retaining ownership on failure."""
-    caller_owns_servers = servers is not None
-    groups: list[EngineGroup] = []
-    routers_before = tuple(_LAUNCHED_ROUTER_PROCESSES)
-    try:
-        servers = _start_rollout_servers_impl(args, pg, groups, servers)
-        if getattr(args, "use_agentic_rollout", False):
-            from relax.agentic.rollout import bind_agentic_router
-
-            bind_agentic_router(args.sglang_router_ip, args.sglang_router_port)
-        return servers
-    except Exception:
-        # A managed caller already owns the partial topology and disposes it
-        # before stopping its routers. Standalone callers roll back here.
-        if not caller_owns_servers:
-            _rollback_rollout_startup(groups, routers_before)
-        raise
-
-
-def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup], servers=None) -> dict[str, RolloutServer]:
+def start_rollout_servers(args, pg, *, servers: dict[str, RolloutServer]) -> None:
     """Start rollout servers: one per model, each with its own router.
 
     Each model defined in the sglang config gets its own router and set
@@ -6063,15 +5731,13 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup], ser
     ``num_gpus_per_engine`` (e.g. for PD disaggregation where prefill
     and decode use different TP sizes).
 
-    Returns a dict mapping model name → ``RolloutServer``.
+    Registers each server in the owner before launching its engines.
 
     Note: ``init_http_client`` should be called separately before this,
     as the HTTP client is shared across all servers.
     """
     config = _resolve_sglang_config(args)
 
-    if servers is None:
-        servers = {}
     gpu_offset = 0
     engine_offset = 0
 
@@ -6145,7 +5811,6 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup], ser
                 skip_router_registration=defer_router,
                 require_router_registration=defer_router,
             )
-            started_groups.append(group)
             engine_groups.append(group)
             handles, port_cursors = group.start_engines(port_cursors)
             all_init_handles.extend(handles)
@@ -6168,8 +5833,6 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup], ser
 
         server.router_ip = router_ip
         server.router_port = router_port
-
-    return servers
 
 
 def _resolve_sglang_config(args) -> SglangConfig:

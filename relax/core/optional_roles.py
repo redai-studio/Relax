@@ -18,12 +18,12 @@ def register_genrm(config: Namespace, algo: dict) -> list[str]:
     --genrm-model-path), not directly by --genrm-model-path, so both single-
     and multi-instance configs go through the same gate.
     """
-    if not getattr(config, "_genrm_instances_resolved", None):
+    if getattr(config, "debug_train_only", False) or not getattr(config, "_genrm_instances_resolved", None):
         return []
 
-    from relax.components.genrm import GenRM
+    from relax.components.inference_gateway import InferenceGatewayService
 
-    algo[GENRM_ROLE] = GenRM
+    algo[GENRM_ROLE] = InferenceGatewayService
     return [GENRM_ROLE]
 
 
@@ -41,10 +41,10 @@ def register_sft_rollout(config: Namespace, algo: dict) -> list:
     if getattr(config, "sft_predict_interval", None) is None:
         return []
 
-    from relax.components.rollout import Rollout
+    from relax.components.inference_gateway import InferenceGatewayService
     from relax.core.registry import ROLES
 
-    algo[ROLES.rollout] = Rollout
+    algo[ROLES.rollout] = InferenceGatewayService
     return [ROLES.rollout]
 
 

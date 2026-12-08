@@ -293,12 +293,3 @@ class RayTrainGroup:
 
     def set_rollout_manager(self, rollout_manager: Any):
         ray.get([actor.set_rollout_manager.remote(rollout_manager) for actor in self._actor_handlers])
-
-    def set_genrm_manager(self, genrm_manager: Any):
-        """Set the genRM manager for coordinated offload/onload.
-
-        In colocated mode, the genRM manager is used to offload genRM engines
-        before training and onload them before rollout, since they share GPU
-        resources.
-        """
-        ray.get([actor.set_genrm_manager.remote(genrm_manager) for actor in self._actor_handlers])

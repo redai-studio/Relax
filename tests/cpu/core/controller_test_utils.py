@@ -15,7 +15,7 @@ _REGISTRY_COMPONENTS = {
     "relax.components.actor_fwd": "ActorFwd",
     "relax.components.advantages": "Advantages",
     "relax.components.critic": "Critic",
-    "relax.components.rollout": "Rollout",
+    "relax.components.inference_gateway": "InferenceGatewayService",
     "relax.components.sft": "SFT",
 }
 _DCS_SERVICE_MODULES = (

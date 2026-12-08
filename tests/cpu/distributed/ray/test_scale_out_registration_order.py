@@ -110,7 +110,6 @@ async def test_managed_replica_rejects_teacher_gpu_before_start_and_releases_aft
         make_mock_args(), binding, static_placements=((Role.TEACHER, "teacher", 0, 1, 1, "teacher", binding),)
     )
     pool = manager.models[Role.ROLLOUT, "default"]
-    pool._inference_only = True
     pool._scale_placement_groups = set()
     pool.args = make_mock_args()
     pool._port_cursors = {}

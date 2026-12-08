@@ -468,11 +468,9 @@ def test_controller_s3_cleanup_runs_after_initial_sync_before_service_run(monkey
         ROLES.actor_fwd: Service(ROLES.actor_fwd),
         ROLES.reference: Service(ROLES.reference),
     }
-    instance._teacher_manager = None
     instance._pending_task_refs = []
     instance._pending_task_refs_lock = threading.Lock()
     instance._restarting = False
-    monkeypatch.setattr(controller, "set_managed_opd_teacher_on_actor_service", lambda *_args: _async_noop())
     monkeypatch.setattr(instance, "_cleanup_s3_model_weights_after_init", lambda: events.append("cleanup"))
 
     instance.training_loop()
@@ -592,7 +590,6 @@ def test_controller_startup_preserves_tokenizer_caches(monkeypatch, tmp_path, us
         "relax.core.registry",
         SimpleNamespace(resolve_algorithm=lambda _config: {ROLES.rollout: object}),
     )
-    monkeypatch.setattr(controller, "maybe_start_managed_opd_teacher", lambda *_args, **_kwargs: (None, None))
     monkeypatch.setattr(controller, "load_function", lambda _path: object)
     monkeypatch.setattr(controller, "create_data_source_actor", create_data_source)
     monkeypatch.setattr(controller.relax_utils, "report_train_start", lambda _config: None)

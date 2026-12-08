@@ -183,10 +183,7 @@ def test_service_deploy_pins_both_bind_branches_for_enabled_autoscaler(tmp_path,
     service.gateway_roles = ("rollout",) if has_data_source else ()
     service.data_source = MagicMock() if has_data_source else None
 
-    with (
-        patch("relax.core.service.serve.run", return_value=MagicMock()),
-        patch("relax.components.inference_gateway.InferenceGatewayService", deployment_cls),
-    ):
+    with patch("relax.core.service.serve.run", return_value=MagicMock()):
         service._deploy(None)
 
     assert deployment_cls.options.call_args.kwargs["ray_actor_options"] == {

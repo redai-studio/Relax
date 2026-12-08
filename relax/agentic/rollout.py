@@ -689,13 +689,7 @@ class AgenticResidentPipeline:
         # the older partition must finish first: only two physical partitions
         # can be active, so carrying it again would make the next open fail.
         if self.args.fully_async and not context.final_backfill:
-            manager = getattr(self.args, "_inference_manager_handle", None)
-            if manager is None:
-                from relax.distributed.ray.rollout import get_local_rollout_manager
-
-                updating = get_local_rollout_manager().training_weight_updating
-            else:
-                updating = ray.get(manager.pool_call.remote("get_training_weight_updating"))
+            updating = ray.get(self.args._inference_manager_handle.pool_call.remote("get_training_weight_updating"))
             return (
                 updating
                 and self.transfer_domain.previous_debt == 0

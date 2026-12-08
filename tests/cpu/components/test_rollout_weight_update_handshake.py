@@ -22,12 +22,7 @@ import pytest
 from fastapi import HTTPException
 from ray.exceptions import RayActorError
 
-from relax.components.rollout import Rollout as RolloutDeployment
-
-
-# ``Rollout`` is wrapped by ``@serve.deployment`` / ``@serve.ingress`` -- reach
-# the underlying class so we can build a plain shell instance.
-Rollout = RolloutDeployment.func_or_class
+from relax.components.rollout import RolloutWorkload
 
 
 class _RemoteStub:
@@ -59,8 +54,8 @@ class _ManagerStub:
         self.set_weight_updating = _RemoteStub(set_weight_updating_fn or (lambda *a, **k: _prepared()))
 
 
-def _make_rollout(*, can_update: bool, manager: _ManagerStub) -> "Rollout":
-    shell = object.__new__(Rollout)
+def _make_rollout(*, can_update: bool, manager: _ManagerStub) -> "RolloutWorkload":
+    shell = object.__new__(RolloutWorkload)
     # ``_logger`` is a lazy read-only property on Base; prime its backing field.
     shell._logger_instance = logging.getLogger("test.rollout")
     shell.step = 0
@@ -179,9 +174,7 @@ def test_end_update_weight_does_not_block_after_failed_can_do():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "handler,path", [("chat_completions", "v1/chat/completions"), ("generate_request", "generate")]
-)
+@pytest.mark.parametrize("handler,path", [("chat_completions", "v1/chat/completions"), ("generate", "generate")])
 async def test_managed_rollout_http_routes_use_admission(handler, path):
     """Both production handlers must reach the shared executor and return
     permits."""
@@ -218,8 +211,6 @@ async def test_managed_rollout_http_routes_use_admission(handler, path):
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     gateway._client = gateway._executors["default"].client = client
-    shell = object.__new__(Rollout)
-    shell._inference_gateway = gateway
     payload = {"model": "default", "messages": []} if path.startswith("v1/") else {"text": "hello"}
 
     async def receive():
@@ -227,7 +218,7 @@ async def test_managed_rollout_http_routes_use_admission(handler, path):
 
     request = Request({"type": "http", "method": "POST", "path": f"/{path}", "headers": []}, receive)
     try:
-        response = await getattr(shell, handler)(request)
+        response = await getattr(gateway, handler)(request)
         assert response.status_code == 200
         assert json.loads(response.body) == {"result": "ok"}
         assert not inflight

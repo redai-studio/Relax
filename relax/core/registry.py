@@ -19,7 +19,7 @@ from relax.components.actor import Actor
 from relax.components.actor_fwd import ActorFwd
 from relax.components.advantages import Advantages
 from relax.components.critic import Critic
-from relax.components.rollout import Rollout
+from relax.components.inference_gateway import InferenceGatewayService
 from relax.components.sft import SFT
 from relax.engine.sft.runtime import is_offline_mode
 
@@ -102,7 +102,7 @@ def _rl_roles(*, needs_critic: bool) -> dict:
     simply never matches the ``critic`` member the role sets already carry.
     """
     roles = {
-        ROLES.rollout: Rollout,
+        ROLES.rollout: InferenceGatewayService,
         ROLES.actor: Actor,
     }
     if needs_critic:

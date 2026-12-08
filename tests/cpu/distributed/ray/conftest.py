@@ -219,7 +219,9 @@ def create_test_manager(args=None, servers=None):
 
     manager = object.__new__(EnginePool)
     manager.args = args
-    manager._inference_only = False
+    manager.reserve_scale_placement = lambda *args: None
+    manager.release_scale_placement = lambda pg: None
+    manager._eviction_monitor_thread = None
     manager._engine_shutdown_confirmed = False
     manager._unconfirmed_rollback_engines = []
     manager._unconfirmed_rollback_placement_groups = []

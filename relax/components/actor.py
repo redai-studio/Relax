@@ -20,7 +20,6 @@ from relax.engine.sft.runtime import (
     sft_task_name,
 )
 from relax.utils.async_utils import run
-from relax.utils.opd.opd_utils import set_managed_opd_teacher_on_train_group
 from relax.utils.tq.lifecycle import attach_tq_client
 
 
@@ -66,7 +65,6 @@ class Actor(Base):
         self._lock = threading.RLock()
         self.healthy = healthy
         self.role = role
-        self.genrm_manager = None  # Set later via set_genrm_manager if genRM is enabled
 
         # Threading primitives so the training loop doesn't block the Serve/FastAPI thread
         self._stop_event = threading.Event()
@@ -126,24 +124,6 @@ class Actor(Base):
     ) -> None:
         self._rollout_barrier = rollout
         self._peer_barrier = peers
-
-    def set_genrm_manager(self, genrm_manager: Any) -> None:
-        """Set the genRM manager(s) for coordinated offload/onload.
-
-        ``genrm_manager`` is a list of manager handles -- one per genRM
-        instance (a single-instance config still passes a one-element list). In
-        colocated mode, they are used to offload genRM engines before training
-        and onload them before rollout, since they share GPU resources.
-        """
-        self.genrm_manager = genrm_manager
-        self.actor_model.set_genrm_manager(self.genrm_manager)
-        self._logger.info("GenRM manager(s) set on Actor for coordinated offload/onload")
-
-    def set_teacher_manager(self, teacher_manager: Any) -> None:
-        """Set the managed OPD teacher manager for coordinated
-        offload/onload."""
-        set_managed_opd_teacher_on_train_group(self.actor_model, teacher_manager)
-        self._logger.info("Teacher manager set on Actor for coordinated offload/onload")
 
     def update_weights_fully_async(
         self,

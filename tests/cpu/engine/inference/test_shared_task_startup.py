@@ -76,7 +76,8 @@ def test_prepare_shared_mopd_preserves_source_models_and_offsets(monkeypatch, de
     teacher_binding = (
         ProbedPlacementGroup(object(), list(range(4)), list(range(4)), ("teacher-node",) * 4) if dedicated else binding
     )
-    assert module.prepare_shared_task(args, binding, bindings={"teacher": teacher_binding}) is task
+    module.prepare_shared_task(args, binding, bindings={"teacher": teacher_binding})
+    assert args._rollout_engine_manager is task
     assert all(role_binding is teacher_binding for _, _, role_binding, _ in observed)
     assert [options["bundle_offset"] for _, _, _, options in observed] == ([0, 2] if dedicated else [4, 6])
     assert [options["model_id"] for _, _, _, options in observed] == ["math", "code"]

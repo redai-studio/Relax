@@ -11,7 +11,7 @@ def test_register_sft_rollout_adds_rollout_when_enabled():
     from relax.core.optional_roles import register_sft_rollout
 
     try:
-        from relax.components.rollout import Rollout
+        from relax.components.inference_gateway import InferenceGatewayService
         from relax.core.registry import ROLES
     except (ImportError, AssertionError) as exc:
         pytest.skip(f"relax.components.rollout unavailable: {exc}")
@@ -22,7 +22,7 @@ def test_register_sft_rollout_adds_rollout_when_enabled():
     extras = register_sft_rollout(config, algo)
 
     assert extras == [ROLES.rollout]
-    assert algo[ROLES.rollout] is Rollout
+    assert algo[ROLES.rollout] is InferenceGatewayService
 
 
 def test_register_sft_rollout_noop_without_flag():

@@ -76,7 +76,7 @@ RELOADABLE_FUNCTIONS: List[ReloadableFunction] = [
     ),
     ReloadableFunction(
         name="reward_post_process",
-        attr_name="custom_reward_post_process_func",
+        attr_name=None,
         config_attr="custom_reward_post_process_path",
         scope=ReloadScope.ROLLOUT_MANAGER,
         required=False,
@@ -84,7 +84,7 @@ RELOADABLE_FUNCTIONS: List[ReloadableFunction] = [
     ),
     ReloadableFunction(
         name="convert_samples_to_train_data",
-        attr_name="custom_convert_samples_to_train_data_func",
+        attr_name=None,
         config_attr="custom_convert_samples_to_train_data_path",
         scope=ReloadScope.ROLLOUT_MANAGER,
         required=False,
@@ -377,7 +377,6 @@ class ReloadableMixin:
 
         # If there is an attr_name, update the object attribute
         if func_def.attr_name:
-            old_func = getattr(self, func_def.attr_name, None)  # noqa: F841
             setattr(self, func_def.attr_name, new_func)
             logger.info(f"Updated {func_def.attr_name} from {module_path}")
             message = f"Module '{module_name}' reloaded and attribute updated"

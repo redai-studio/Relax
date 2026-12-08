@@ -66,9 +66,7 @@ class Service:
         self.data_source = data_source
         self.runtime_env = runtime_env
         self._is_shared_pgs = actor_rollout_pgs is not None
-        from relax.distributed.ray.inference_handle import use_managed_rollout
-
-        self.gateway_roles = ("rollout",) if role == "rollout" and use_managed_rollout(config) else ()
+        self.gateway_roles = ("rollout",) if role == "rollout" else ()
         self._deployed = False
         self._task_ref: Optional[Any] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
@@ -163,10 +161,10 @@ class Service:
                 resource: 0.001,
             }
         if self.role == "rollout" and self.gateway_roles:
-            from relax.components.inference_gateway import InferenceGatewayService, gateway_limits
+            from relax.components.inference_gateway import gateway_limits
 
             limits = gateway_limits()
-            self.service = InferenceGatewayService.options(
+            self.service = self.cls.options(
                 ray_actor_options=ray_actor_options,
                 max_constructor_retry_count=1,
                 max_ongoing_requests=sum(limits[role] for role in self.gateway_roles),
@@ -269,13 +267,6 @@ class Service:
 
     async def set_barriers(self, *, rollout: Any = None, peers: Any = None) -> None:
         await self.handle.set_barriers.remote(rollout=rollout, peers=peers)
-
-    async def set_genrm_manager(self, genrm_manager: Any) -> None:
-        await self.handle.set_genrm_manager.remote(genrm_manager)
-
-    async def get_genrm_manager(self, route_key: Optional[str] = None) -> Any:
-        """Get the GenRM manager selected by ``route_key``."""
-        return await self.handle.get_genrm_manager.remote(route_key)
 
     async def set_step(self, set_step: int) -> None:
         if self.gateway_roles:

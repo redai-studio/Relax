@@ -125,19 +125,14 @@ def startup_controller(
     controller.config.hybrid = hybrid
     controller.config.debug_rollout_only = debug == "rollout"
     controller.config.loss_type = loss_type
-    controller._teacher_manager = None
     controller._cleanup_s3_model_weights_after_init = lambda: None
     namespace = type(controller).training_loop.__globals__
-
-    async def no_teacher(*args):
-        return None
 
     namespace.update(
         asyncio=asyncio,
         run=asyncio.run,
         _needs_rollout_manager_setup=lambda services: Roles.rollout in services,
         _is_colocate=lambda config: not config.fully_async and not config.hybrid,
-        set_managed_opd_teacher_on_actor_service=no_teacher,
         RolloutOffloadBarrier=lambda *a, **k: object(),
         PeerStepBarrier=lambda *a, **k: object(),
     )

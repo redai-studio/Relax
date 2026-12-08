@@ -65,7 +65,8 @@ class InferenceManager:
             key = (Role.ROLLOUT, "default")
             if key not in self.models:
                 with self._placement_lock:
-                    self.placement.plan_rollout(args)
+                    if not args.debug_train_only:
+                        self.placement.plan_rollout(args)
                     for role, model_id, offset, total, tp, phase, role_binding in static_placements:
                         self.placement.plan(role, model_id, offset, total, tp, phase, binding=role_binding)
                 pool = self.models[key] = EnginePool()
@@ -332,33 +333,3 @@ def create_managed_rollout(args: Any, pg: Any, data_source: Any, runtime_env: An
                 time.sleep(2)
         ray.kill(manager)
         raise
-
-
-def create_static_inference_manager(
-    args: Any,
-    role: str,
-    binding: Any = None,
-    *,
-    runtime_env: Any = None,
-    name: str | None = None,
-    pending_owners: list[Any] | None = None,
-    **pool_options: Any,
-) -> Any:
-    """Start one static model with rollback before returning its owner."""
-    from relax.core.node_group_affinity import with_control_plane_affinity
-
-    options = {"num_cpus": 1, "num_gpus": 0, "runtime_env": runtime_env}
-    if name is not None:
-        options["name"] = name
-    manager = InferenceManager.options(**with_control_plane_affinity(args, options)).remote(
-        binding, args.num_gpus_per_node
-    )
-    if pending_owners is not None:
-        pending_owners.append(manager)
-    try:
-        ray.get(manager.register_static.remote(role, args, binding, pool_options))
-    except BaseException:
-        if pending_owners is None:
-            rollback_static_inference_manager(manager)
-        raise
-    return manager

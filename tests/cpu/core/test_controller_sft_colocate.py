@@ -56,7 +56,6 @@ def test_register_all_serve_sft_colocate_uses_optional_roles(
     monkeypatch.setitem(sys.modules, registry.__name__, registry)
     namespace = {
         "validate_ppo_config": Mock(),
-        "maybe_start_managed_opd_teacher": Mock(return_value=(None, None)),
         "resolve_sft_algo_key": Mock(return_value="sft"),
         "ALGOS": {"sft": algo},
         "process_role": Mock(return_value=ROLES_SFT_ONLY),

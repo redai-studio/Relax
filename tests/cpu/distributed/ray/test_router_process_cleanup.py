@@ -12,7 +12,7 @@ pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang depende
 
 
 @pytest.mark.parametrize("shutdown_fails", [False, True])
-def test_rollout_manager_dispose_stops_owned_router_even_if_engine_shutdown_fails(monkeypatch, shutdown_fails):
+def test_rollout_pool_disposes_router_after_engine_shutdown(monkeypatch, shutdown_fails):
     from relax.distributed.ray import rollout
 
     process = multiprocessing.Process(target=time.sleep, args=(30,))
@@ -29,7 +29,7 @@ def test_rollout_manager_dispose_stops_owned_router_even_if_engine_shutdown_fail
 
     pool = object.__new__(EnginePool)
     pool.__dict__.update(
-        _inference_only=False,
+        _eviction_monitor_thread=None,
         _engine_shutdown_confirmed=False,
         _stop_eviction_monitor=Mock(),
         _health_monitors=[],
@@ -39,13 +39,18 @@ def test_rollout_manager_dispose_stops_owned_router_even_if_engine_shutdown_fail
     try:
         if shutdown_fails:
             with pytest.raises(RuntimeError, match="engine shutdown failed"):
-                rollout.RolloutManager.dispose.__func__(pool)
+                pool.dispose_rollout_engines()
         else:
-            rollout.RolloutManager.dispose.__func__(pool)
+            pool.dispose_rollout_engines()
+
+        if shutdown_fails:
+            assert process.is_alive()
+            pool._shutdown_all_engines.side_effect = None
+            pool.dispose_rollout_engines()
 
         assert not process.is_alive()
         assert rollout._LAUNCHED_ROUTER_PROCESSES == []
-        pool._shutdown_all_engines.assert_called_once_with()
+        assert pool._shutdown_all_engines.call_count == 1 + shutdown_fails
     finally:
         if process.is_alive():
             process.terminate()

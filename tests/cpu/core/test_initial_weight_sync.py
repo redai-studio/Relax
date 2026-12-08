@@ -104,14 +104,12 @@ class InitialWeightSyncTests(unittest.TestCase):
             "GENRM_ROLE": "genrm",
             "logger": MagicMock(),
             "run": asyncio.run,
-            "set_managed_opd_teacher_on_actor_service": AsyncMock(),
             "_needs_rollout_manager_setup": lambda _: False,
         }
         training_loop = extract_method("relax/core/controller.py", "Controller", "training_loop", namespace)
         controller = SimpleNamespace(
             config=SimpleNamespace(debug_train_only=False, debug_rollout_only=False, fully_async=True, hybrid=False),
             serve_dict=services,
-            _teacher_manager=None,
             _fault_events=None,
             _fault_recovery=None,
             _restarting=False,

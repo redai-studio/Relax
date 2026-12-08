@@ -1,9 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
-import sys
 from argparse import Namespace
-from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
@@ -130,18 +128,15 @@ def test_rollout_data_source_requests_stable_cpu(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("loss_type", ["sft", "dpo", "rm"])
 def test_rollout_manager_keeps_node_affinity_and_requests_matching_marker(monkeypatch, tmp_path, loss_type):
-    captured = {}
+    from relax.distributed.ray.inference_manager import InferenceManager, create_managed_rollout
+    from relax.distributed.ray.rollout_worker import RolloutWorker
+
     node_id = "a" * 56
-    rollout_module = ModuleType("relax.distributed.ray.rollout")
-
-    class FakeRolloutManager(_FakeActorClass):
-        @classmethod
-        def options(cls, **options):
-            captured["options"] = options
-            return cls
-
-    rollout_module.RolloutManager = FakeRolloutManager
-    monkeypatch.setitem(sys.modules, "relax.distributed.ray.rollout", rollout_module)
+    owner = MagicMock()
+    configure = MagicMock(return_value=owner)
+    monkeypatch.setattr(InferenceManager, "options", configure)
+    monkeypatch.setattr(RolloutWorker, "options", MagicMock())
+    monkeypatch.setattr(placement_group_module.ray, "get", lambda ref: {"router_ip": "router", "router_port": 80})
     monkeypatch.setattr(placement_group_module, "_get_head_node_id", lambda: node_id)
     monkeypatch.setattr(
         placement_group_module.ray,
@@ -151,42 +146,20 @@ def test_rollout_manager_keeps_node_affinity_and_requests_matching_marker(monkey
     args = _elastic_args(
         tmp_path,
         loss_type=loss_type,
+        num_rollout=1,
+        num_gpus_per_node=1,
         num_rollout_per_epoch=1,
         check_weight_update_equal=False,
         offload_rollout=False,
     )
 
-    placement_group_module.create_rollout_manager(args, "pg", runtime_env={"env_vars": {"A": "B"}})
+    create_managed_rollout(args, "pg", data_source=None, runtime_env={"env_vars": {"A": "B"}})
 
+    captured = {"options": configure.call_args.kwargs}
     assert captured["options"]["resources"] == {"stable_cpu": 1}
     assert captured["options"]["num_cpus"] == 1
     assert captured["options"]["runtime_env"] == {"env_vars": {"A": "B"}}
     assert captured["options"]["scheduling_strategy"].node_id == node_id
-
-
-def test_genrm_manager_requests_stable_cpu(monkeypatch, tmp_path):
-    captured = {}
-    genrm_module = ModuleType("relax.distributed.ray.genrm")
-
-    class FakeGenRMManager(_FakeActorClass):
-        @classmethod
-        def options(cls, **options):
-            captured["options"] = options
-            return cls
-
-    genrm_module.GenRMManager = FakeGenRMManager
-    monkeypatch.setitem(sys.modules, "relax.distributed.ray.genrm", genrm_module)
-    args = _elastic_args(tmp_path, offload_rollout=False, colocate=True)
-
-    placement_group_module.create_genrm_manager(args, "pg", runtime_env={"env_vars": {"A": "B"}})
-
-    assert captured["options"] == {
-        "name": "relax_genrm_manager",
-        "num_cpus": 1,
-        "num_gpus": 0,
-        "runtime_env": {"env_vars": {"A": "B"}},
-        "resources": {"stable_cpu": 1},
-    }
 
 
 @pytest.mark.parametrize(
@@ -198,12 +171,21 @@ def test_rollout_manager_records_startup_after_resolving_epoch_cap(
     from relax.utils.agentic_obs import startup
 
     monkeypatch.setattr(startup, "submit_background", lambda function, *args, **kwargs: function(*args))
-    rollout_module = ModuleType("relax.distributed.ray.rollout")
-    rollout_module.RolloutManager = type("FakeRolloutManager", (_FakeActorClass,), {})
-    monkeypatch.setitem(sys.modules, "relax.distributed.ray.rollout", rollout_module)
+    from relax.distributed.ray.inference_manager import InferenceManager, create_managed_rollout
+    from relax.distributed.ray.rollout_worker import RolloutWorker
+
+    owner = MagicMock()
+    monkeypatch.setattr(InferenceManager, "options", MagicMock(return_value=owner))
+    monkeypatch.setattr(RolloutWorker, "options", MagicMock())
     monkeypatch.setattr(placement_group_module, "_get_head_node_id", lambda: "a" * 56)
-    monkeypatch.setattr(placement_group_module.ray, "get", lambda ref: 7)
+    address = owner.remote.return_value.start.remote.return_value
+    monkeypatch.setattr(
+        placement_group_module.ray,
+        "get",
+        lambda ref: {"router_ip": "router", "router_port": 80} if ref is address else 7,
+    )
     args = Namespace(
+        num_gpus_per_node=1,
         num_epoch=num_epoch,
         num_rollout=num_rollout,
         check_weight_update_equal=False,
@@ -215,7 +197,7 @@ def test_rollout_manager_records_startup_after_resolving_epoch_cap(
         global_batch_size=32,
     )
 
-    placement_group_module.create_rollout_manager(args, "pg")
+    create_managed_rollout(args, "pg", data_source=None, runtime_env=None)
 
     path = tmp_path / "run-1/stages/startup.jsonl"
     start, completed = [json.loads(line) for line in path.read_text().splitlines()]
@@ -228,47 +210,6 @@ def test_rollout_manager_records_startup_after_resolving_epoch_cap(
     assert plan["rollout_batch_size"] == 16
     assert plan["n_samples_per_prompt"] == 4
     assert plan["global_batch_size"] == 32
-
-
-def test_multi_genrm_managers_have_route_specific_names(monkeypatch, tmp_path):
-    captured_options = []
-    captured_ctor_kwargs = []
-    genrm_module = ModuleType("relax.distributed.ray.genrm")
-
-    class FakeGenRMManager(_FakeActorClass):
-        @classmethod
-        def options(cls, **options):
-            captured_options.append(options)
-            return cls
-
-        @classmethod
-        def remote(cls, *args, **kwargs):
-            captured_ctor_kwargs.append(kwargs)
-            return MagicMock()
-
-    genrm_module.GenRMManager = FakeGenRMManager
-    monkeypatch.setitem(sys.modules, "relax.distributed.ray.genrm", genrm_module)
-    spec = {
-        "model_path": "/model",
-        "num_gpus": 1,
-        "num_gpus_per_engine": 1,
-        "engine_config": {},
-        "sampling_config": {},
-    }
-    args = _elastic_args(
-        tmp_path,
-        colocate=False,
-        rollout_function_path="custom.generate_rollout",
-        _genrm_instances_resolved={"quality": dict(spec), "safety": dict(spec)},
-    )
-
-    placement_group_module.create_genrm_managers(args, "pg")
-
-    assert [options["name"] for options in captured_options] == [
-        "relax_genrm_manager_quality",
-        "relax_genrm_manager_safety",
-    ]
-    assert [kwargs["port_window_index"] for kwargs in captured_ctor_kwargs] == [0, 1]
 
 
 def test_dcs_proxy_requests_stable_cpu(monkeypatch, tmp_path):

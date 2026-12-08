@@ -41,11 +41,6 @@ from relax.utils.fault_events.recovery import GlobalStartup
 from relax.utils.health_system import HealthManager
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
-from relax.utils.opd.opd_utils import (
-    maybe_start_managed_opd_teacher,
-    set_managed_opd_teacher_on_actor_service,
-    shutdown_managed_opd_teacher,
-)
 from relax.utils.s3_model_loader import (
     cleanup_s3_model_weights_from_shm,
     is_s3_uri,
@@ -194,7 +189,6 @@ class Controller:
         self._fault_recovery = fault_recovery
         self.config = config
         self.serve_dict = {}
-        self._teacher_manager = None
         # Initialize health management system
         self.runtime_env = runtime_env
         self._health_check_enabled = getattr(config, "use_health_check", False)
@@ -900,10 +894,7 @@ class Controller:
                                     if pending_service is not None:
                                         pending_service.delete_deployment()
                                     else:
-                                        from relax.distributed.ray.inference_handle import use_managed_rollout
-
-                                        managed = pending_role == "rollout" and use_managed_rollout(self.config)
-                                        serve.delete("inference" if managed else pending_role)
+                                        serve.delete("inference" if pending_role == "rollout" else pending_role)
                                 except Exception as exc:
                                     logger.warning(
                                         f"[{pending_role}] Failed to cancel deployment during phase abort: {exc}"
@@ -984,14 +975,6 @@ class Controller:
                     ray.get(rollout_manager.dispose.remote(), timeout=30)
                 except Exception as e:
                     logger.warning(f"[{role}] Failed to dispose rollout manager during phase abort: {e}")
-            if str(role) == GENRM_ROLE and getattr(service, "_deployed", False):
-                from relax.distributed.ray.inference_handle import use_managed_auxiliary
-
-                if use_managed_auxiliary(self.config):
-                    try:
-                        service.handle.close.remote().result(timeout_s=120)
-                    except Exception:
-                        logger.exception("Could not confirm aborted GenRM startup cleanup")
             try:
                 service.delete_deployment()
             except Exception as e:
@@ -1071,7 +1054,7 @@ class Controller:
                     ray.get(model_prefetch_refs)
                 from relax.distributed.ray.shared_task_startup import prepare_shared_task
 
-                self._teacher_manager = prepare_shared_task(
+                prepare_shared_task(
                     self.config,
                     service_pgs["rollout"],
                     bindings=service_pgs,
@@ -1286,14 +1269,6 @@ class Controller:
         from relax.distributed.ray.inference_handle import shared_task_enabled
 
         self._shared_inference_startup = shared_task_enabled(self.config)
-        if self._shared_inference_startup:
-            teacher_pg, self._teacher_manager = None, None
-        else:
-            teacher_pg, self._teacher_manager = maybe_start_managed_opd_teacher(
-                self.config,
-                runtime_env=self.runtime_env,
-            )
-
         algo_key = resolve_sft_algo_key(self.config)
         if algo_key not in ALGOS:
             raise ValueError(f"Algorithm key '{algo_key}' not registered in ALGOS. Available: {list(ALGOS.keys())}")
@@ -1353,9 +1328,7 @@ class Controller:
             actor_rollout_pg_roles.append("teacher")
         self._validate_gpu_resources(roles_to_create, shared_colocate, actor_rollout_pg_roles)
 
-        if teacher_pg is not None:
-            shared_pg = teacher_pg
-        elif shared_colocate and not self.config.hybrid:
+        if shared_colocate and not self.config.hybrid:
             shared_pg = create_placement_group(
                 num_gpus=self.config.resource["actor"][1],
                 node_group_affinity=self.config.enable_affinity,
@@ -1427,32 +1400,6 @@ class Controller:
         # Each service runs independently: rollout, actor, critic, etc.
         async def run_all_services(*, resume_existing: bool = False, startup: GlobalStartup):
             if not resume_existing and not (self.config.debug_train_only or self.config.debug_rollout_only):
-                # Pass genRM manager(s) to actor for coordinated offload/onload
-                if (
-                    GENRM_ROLE in self.serve_dict
-                    and not self.config.fully_async
-                    and not (
-                        getattr(self, "_shared_inference_startup", False)
-                        and self.config.colocate
-                        and not self.config.hybrid
-                    )
-                ):
-                    genrm_service = self.serve_dict[GENRM_ROLE]
-                    if getattr(self.config, "_rollout_engine_manager", None) is not None:
-                        genrm_managers = [genrm_service.handle]
-                    else:
-                        genrm_managers = [
-                            await genrm_service.get_genrm_manager(route_key)
-                            for route_key in self.config._genrm_instances_resolved
-                        ]
-                    await self.serve_dict[ROLES.actor].set_genrm_manager(genrm_managers)
-
-                await set_managed_opd_teacher_on_actor_service(
-                    self.serve_dict.get(ROLES.actor),
-                    self._teacher_manager,
-                    self.config,
-                )
-
                 # Always set rollout_manager for both sync and async modes
                 # (needed for scaled-out engine weight sync in fully_async mode)
                 if _needs_rollout_manager_setup(self.serve_dict) and ROLES.actor in self.serve_dict:
@@ -1643,22 +1590,8 @@ class Controller:
             "_inference_phase_coordinator",
         ):
             vars(config).pop(name, None)
-        self._teacher_manager = None
         self._release_pending_inference_services()
         return True
-
-    def _dispose_managed_genrm(self) -> None:
-        from relax.distributed.ray.inference_handle import use_managed_auxiliary
-
-        config = getattr(self, "config", None)
-        if config is None or not use_managed_auxiliary(config):
-            return
-        service = self.serve_dict.get(GENRM_ROLE)
-        if service is not None and getattr(service, "handle", None) is not None:
-            try:
-                service.handle.close.remote().result(timeout_s=120)
-            except Exception:
-                logger.exception("Could not confirm managed GenRM cleanup")
 
     def shutdown(self) -> None:
         """Gracefully shut down all services, cleaning up SGLang engine
@@ -1686,8 +1619,6 @@ class Controller:
 
         if not self._dispose_shared_inference_task():
             self._dispose_rollout_manager()
-            self._dispose_managed_genrm()
-            shutdown_managed_opd_teacher(getattr(self, "_teacher_manager", None))
 
         self._shutdown_agentic_rollout_services()
 
@@ -1947,9 +1878,6 @@ class Controller:
         if not self._dispose_shared_inference_task():
             if not self._dispose_rollout_manager():
                 raise RuntimeError("Global restart halted because rollout resource release could not be confirmed")
-            self._dispose_managed_genrm()
-            shutdown_managed_opd_teacher(getattr(self, "_teacher_manager", None))
-        self._teacher_manager = None
         if hasattr(self.config, "_teacher_inference_manager_handle"):
             delattr(self.config, "_teacher_inference_manager_handle")
 

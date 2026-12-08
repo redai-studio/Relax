@@ -4,7 +4,6 @@
 isolated."""
 
 import asyncio
-import json
 from types import SimpleNamespace
 
 import httpx
@@ -42,7 +41,7 @@ async def test_genrm_managed_request_scores_again_after_replica_replacement(monk
 
     import ray
 
-    from relax.components.genrm import GenRM
+    from relax.engine.inference.executor import InferenceRequestExecutor
 
     owner, remote = _owner(Role.GENRM)
     group = owner.static_server.engine_groups[0]
@@ -67,11 +66,6 @@ async def test_genrm_managed_request_scores_again_after_replica_replacement(monk
     monkeypatch.setattr(router, "start", launch)
     monkeypatch.setattr(group, "start_engines", start_replacement)
     monkeypatch.setattr("relax.distributed.ray.model_router.requests.get", Mock())
-    replica = object.__new__(GenRM.func_or_class)
-    replica._managed = True
-    replica.genrm_managers = {"judge": remote}
-    replica.instance_specs = {"judge": {"sampling_config": {"temperature": 0.4}}}
-    replica.tokenizers = {"judge": SimpleNamespace(apply_chat_template=lambda *a, **k: [1, 2])}
     sent = []
 
     def respond(request):
@@ -79,15 +73,13 @@ async def test_genrm_managed_request_scores_again_after_replica_replacement(monk
         return httpx.Response(200, json={"text": "score"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        replica._http_client = client
-        assert await replica._call_engine("judge", [], {"temperature": 0.7}) == {"text": "score"}
+        executor = InferenceRequestExecutor(Role.GENRM, remote, client, model_id="judge")
+        assert await executor.generate_json({"input_ids": [1, 2]}) == {"text": "score"}
         await owner.recover_static()
-        assert await replica._call_engine("judge", []) == {"text": "score"}
+        assert await executor.generate_json({"input_ids": [1, 2]}) == {"text": "score"}
     assert [request.url.port for request in sent] == [8000, 8001]
     assert registered == [("new-router", 8001)]
     assert owner.static_server.get_engine_hosts_ports() == [("replacement", 16001)]
-    assert json.loads(sent[0].content)["sampling_params"]["temperature"] == 0.7
-    assert json.loads(sent[1].content)["sampling_params"]["temperature"] == 0.4
     assert not owner.ledger.permits
 
 
@@ -124,61 +116,6 @@ async def test_managed_teacher_total_timeout_aborts_and_retains_unfinished_permi
     assert [request.url.host for request in requests] == ["router", "router", "engine"]
     assert owner.ledger.permits == set(owner.ledger.unfinished_requests)
     assert len(owner.ledger.permits) == 1
-
-
-def test_genrm_factory_assigns_disjoint_unequal_slices_and_rolls_back(monkeypatch):
-    import ray
-
-    import relax.distributed.ray.inference_manager as manager_module
-    from relax.distributed.ray.placement_group import create_genrm_managers
-
-    specs = {
-        key: dict(model_path=key, num_gpus=gpus, num_gpus_per_engine=1, engine_config={}, sampling_config={})
-        for key, gpus in (("a", 1), ("b", 2))
-    }
-    args = SimpleNamespace(colocate=False, _genrm_instances_resolved=specs)
-    launched = []
-    closed = []
-    killed = []
-    first = SimpleNamespace(dispose=SimpleNamespace(remote=lambda: closed.append("a")))
-
-    def allocate(instance_args, role, binding, **options):
-        launched.append((instance_args.genrm_model_path, options["bundle_offset"]))
-        assert role == "genrm"
-        if instance_args.genrm_model_path == "b":
-            raise RuntimeError("second model cannot start")
-        return first
-
-    monkeypatch.setattr(manager_module, "create_static_inference_manager", allocate)
-    monkeypatch.setattr(ray, "get", lambda ref, **kwargs: ref)
-    monkeypatch.setattr(ray, "kill", killed.append)
-    with pytest.raises(RuntimeError, match="second model"):
-        create_genrm_managers(args, "service-pg")
-    assert launched == [("a", 0), ("b", 1)]
-    assert closed == ["a"]
-    assert killed == [first]
-
-
-def test_teacher_factory_injects_public_owner_for_independent_requests(monkeypatch):
-    import ray
-
-    import relax.distributed.ray.inference_manager as manager_module
-    from relax.utils.opd.opd_utils import create_managed_opd_teacher_manager
-
-    teacher = SimpleNamespace(dispatch=SimpleNamespace(remote=lambda *args: ["http://engine/generate"]))
-    captured = []
-
-    def allocate(args, role, **options):
-        captured.append((role, options["num_replicas"], options["gpus_per_replica"]))
-        return teacher
-
-    monkeypatch.setattr(manager_module, "create_static_inference_manager", allocate)
-    monkeypatch.setattr(ray, "get", lambda ref: ref)
-    args = SimpleNamespace(colocate=False)
-    handle, urls = create_managed_opd_teacher_manager(args, num_replicas=2, gpus_per_replica=4)
-    assert captured == [("teacher", 2, 4)]
-    assert args._teacher_inference_manager_handle is handle is teacher
-    assert urls == ["http://engine/generate"]
 
 
 @pytest.mark.asyncio

@@ -85,7 +85,6 @@ def test_hybrid_dcs_restores_explicit_rollout_offload(hybrid_actor, monkeypatch,
     actor, state = hybrid_actor
     actor.args.offload_train = offload_train
     actor.args.offload_rollout = True
-    actor.genrm_manager = None
     actor.rollout_manager = Mock()
     actor.rollout_manager.onload.remote.side_effect = lambda: state.events.append("onload_weights_and_kv")
     actor.rollout_manager.onload_kv.remote.side_effect = lambda: state.events.append("onload_kv")
@@ -93,7 +92,6 @@ def test_hybrid_dcs_restores_explicit_rollout_offload(hybrid_actor, monkeypatch,
     monkeypatch.setattr(actor_module.dist, "barrier", lambda **kw: None)
     monkeypatch.setattr(actor_module, "get_gloo_group", lambda: object())
     monkeypatch.setattr(actor_module.ray, "get", lambda refs: refs)
-    monkeypatch.setattr(actor_module, "append_managed_opd_teacher_onload_handle", lambda *a: None)
     if offload_train:
         actor.sleep()
     state.events.clear()

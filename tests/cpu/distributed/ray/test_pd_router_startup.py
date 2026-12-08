@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -220,47 +219,6 @@ def test_managed_pd_adopts_registry_before_publishing_groups(monkeypatch, rollou
     assert all(group.skip_router_registration for group in groups)
 
 
-@pytest.mark.parametrize("fail_at", ["engines", "publication", None])
-def test_startup_publishes_ready_router_or_rolls_back_owned_resources(monkeypatch, rollout_module, fail_at):
-    existing, created = Mock(), Mock()
-    existing.is_alive.return_value = created.is_alive.return_value = True
-    created.join.side_effect = lambda **kwargs: setattr(created.is_alive, "return_value", False)
-    rollout_module._LAUNCHED_ROUTER_PROCESSES.append(existing)
-    group = make_engine_group(engines=[make_mock_engine()])
-    shutdown = Mock(side_effect=[TimeoutError(), None] if fail_at == "engines" else None)
-    monkeypatch.setattr(group, "shutdown_engines", shutdown)
-
-    def start(args, pg, groups, servers):
-        groups.append(group)
-        rollout_module._LAUNCHED_ROUTER_PROCESSES.append(created)
-        if fail_at == "engines":
-            raise RuntimeError("startup failed")
-        args.sglang_router_ip, args.sglang_router_port = "ready-router", 3000
-        return {"default": group}
-
-    publish = Mock(side_effect=RuntimeError("startup failed") if fail_at == "publication" else None)
-    monkeypatch.setitem(sys.modules, "relax.agentic.rollout", SimpleNamespace(bind_agentic_router=publish))
-    monkeypatch.setattr(rollout_module, "_start_rollout_servers_impl", start)
-    args = _router_args(use_agentic_rollout=True)
-    if fail_at is None:
-        assert rollout_module.start_rollout_servers(args, None) == {"default": group}
-        shutdown.assert_not_called()
-        created.terminate.assert_not_called()
-        assert rollout_module._LAUNCHED_ROUTER_PROCESSES == [existing, created]
-    else:
-        with pytest.raises(RuntimeError, match="startup failed"):
-            rollout_module.start_rollout_servers(args, None)
-        assert shutdown.call_count == (2 if fail_at == "engines" else 1)
-        shutdown.assert_called_with({0})
-        created.terminate.assert_called_once()
-        assert rollout_module._LAUNCHED_ROUTER_PROCESSES == [existing]
-    existing.terminate.assert_not_called()
-    if fail_at == "engines":
-        publish.assert_not_called()
-    else:
-        publish.assert_called_once_with("ready-router", 3000)
-
-
 @pytest.mark.parametrize("defer_router", [False, True])
 def test_start_rollout_servers_initializes_models_before_publishing_router(monkeypatch, rollout_module, defer_router):
     args = _router_args(use_agentic_rollout=True, sglang_hf_checkpoint=None)
@@ -299,19 +257,15 @@ def test_start_rollout_servers_initializes_models_before_publishing_router(monke
         assert events[-1] == f"ready-{name}"
         return start_router(args, force_new=force_new)
 
-    def publish(host, port):
-        assert (host, port) == (args.sglang_router_ip, args.sglang_router_port) == ("router-actor", 3000)
-        events.append("publish")
-
     monkeypatch.setattr(rollout_module.EngineGroup, "start_engines", start_engines)
     monkeypatch.setattr(rollout_module, "_wait_engine_init_with_progress", wait)
     dynamic = Mock(side_effect=start_router)
     managed = Mock(side_effect=start_managed)
     monkeypatch.setattr(rollout_module, "_start_router", dynamic)
     monkeypatch.setattr(rollout_module, "_start_managed_pd_router", managed)
-    monkeypatch.setitem(sys.modules, "relax.agentic.rollout", SimpleNamespace(bind_agentic_router=publish))
 
-    servers = rollout_module.start_rollout_servers(args, object())
+    servers = {}
+    rollout_module.start_rollout_servers(args, object(), servers=servers)
 
     assert [(server.router_ip, server.router_port) for server in servers.values()] == [
         ("router-actor", 3000),
@@ -329,7 +283,6 @@ def test_start_rollout_servers_initializes_models_before_publishing_router(monke
             "engines",
             "ready-other",
             "router-other",
-            "publish",
         ]
     else:
         managed.assert_not_called()
@@ -343,7 +296,6 @@ def test_start_rollout_servers_initializes_models_before_publishing_router(monke
             "engines",
             "engines",
             "ready-other",
-            "publish",
         ]
 
 
@@ -357,33 +309,6 @@ def test_router_cleanup_retains_failed_process_for_retry(rollout_module):
     process.terminate.side_effect = lambda: setattr(process.is_alive, "return_value", False)
     assert rollout_module.stop_launched_routers() == 1
     assert rollout_module._LAUNCHED_ROUTER_PROCESSES == []
-
-
-@pytest.mark.parametrize("failure", [None, "engine", "detach"])
-def test_rollout_owner_releases_tq_and_router_on_disposal(monkeypatch, rollout_module, failure):
-    manager = object.__new__(rollout_module.RolloutManager.__ray_metadata__.modified_class)
-    manager._inference_only = False
-    manager._engine_shutdown_confirmed = False
-    manager._stop_eviction_monitor = Mock()
-    manager._health_monitors = [Mock()]
-    manager.data_system_client = Mock()
-    events = []
-
-    def cleanup(stage):
-        events.append(stage)
-        if stage == failure:
-            raise RuntimeError(f"{stage} shutdown failed")
-
-    manager._shutdown_all_engines = lambda: cleanup("engine")
-    monkeypatch.setattr(rollout_module, "detach_tq_client", lambda: cleanup("detach"))
-    monkeypatch.setattr(rollout_module, "stop_launched_routers", lambda: cleanup("router"))
-    if failure is None:
-        manager.dispose()
-    else:
-        with pytest.raises(RuntimeError, match=f"{failure} shutdown failed"):
-            manager.dispose()
-    assert events == ["engine", "detach", "router"]
-    assert manager.data_system_client is None
 
 
 def test_engine_shutdown_uses_one_deadline_for_all_pd_workers(monkeypatch, rollout_module):
@@ -553,7 +478,6 @@ def test_owner_signals_all_monitors_before_bounded_join(monkeypatch, rollout_mod
     ]
     manager._shutdown_all_engines = lambda: events.append(("engines", None))
     monkeypatch.setattr(rollout_module, "stop_launched_routers", lambda: events.append(("routers", None)))
-    manager._inference_only = True
     manager._eviction_monitor_thread = None
     for monitor in manager._health_monitors:
         monitor._thread = None
