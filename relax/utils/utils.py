@@ -649,7 +649,7 @@ def post_process_env(args, env):
     # tokenizer threads without overriding an explicit runtime configuration.
     env["env_vars"].setdefault("TOKENIZERS_PARALLELISM", "true")
 
-    logger.info(f"Ray runtime env: {env['env_vars']}")
+    logger.info("Ray runtime env variable names: %s", sorted(env["env_vars"]))
 
     # Last point where both env sources are merged and still on the driver:
     # reject unparseable declared variables here, where a single traceback is
