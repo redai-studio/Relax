@@ -4,7 +4,6 @@ import base64
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
-from uuid import uuid4
 
 import torch
 
@@ -14,7 +13,6 @@ from .common import create_agent, layout_of
 # An unconfirmed native write may outlive a failed Future or its caller. Keep
 # its agent, registrations and source buffers alive until the process exits.
 _FAILED_WRITERS: list[Any] = []
-_FAILED_TARGETS: list[Any] = []
 _FAILED_REGISTRATIONS: list[Any] = []
 
 
@@ -108,128 +106,6 @@ class RegisteredMemory:
         self.released = True
 
 
-class PersistentPinnedTargets:
-    """Keep the remote byte spans registered across receiver CUDA epochs."""
-
-    def __init__(
-        self,
-        agent: Any,
-        parameters: dict[str, torch.Tensor] | None = None,
-        *,
-        sizes: dict[str, int] | None = None,
-        spans: dict[str, tuple[int, int]] | None = None,
-        writes: list[dict],
-    ) -> None:
-        if (parameters is None) == (sizes is None):
-            raise ValueError("Pinned targets require either parameters or byte sizes")
-        self.sizes = (
-            {name: value.numel() * value.element_size() for name, value in parameters.items()}
-            if parameters is not None
-            else dict(sizes)
-        )
-        if not self.sizes or any(type(size) is not int or size <= 0 for size in self.sizes.values()):
-            raise ValueError("Pinned targets require positive parameter byte sizes")
-        # Distinct from the per-update generation: this identifies one live
-        # registration and lets senders keep its NIXL peer across updates.
-        self.registration_key = uuid4().hex
-        self.spans = dict(spans) if spans is not None else {name: (0, nbytes) for name, nbytes in self.sizes.items()}
-        if set(self.spans) != set(self.sizes) or any(
-            type(begin) is not int or type(end) is not int or not 0 <= begin < end <= self.sizes[name]
-            for name, (begin, end) in self.spans.items()
-        ):
-            raise ValueError("Pinned target spans differ from the parameter inventory")
-        from .plan import fingerprint, packed_target_regions
-
-        self.regions = packed_target_regions(writes, self.sizes)
-        self.regions_hash = fingerprint(self.regions)
-        self.offsets = {}
-        size = 0
-        for name in self.spans:
-            self.offsets[name] = size
-            size += self.wire_size(name)
-        self.buffer = torch.empty(size, dtype=torch.uint8, pin_memory=True)
-        self.registration = RegisteredMemory(agent, {"buffer": self.buffer})
-        self.registration.register(batched=True)
-
-    def wire_size(self, name: str) -> int:
-        return sum(region["rows"] * region["row_bytes"] for region in self.regions[name].values())
-
-    def validate(
-        self, parameters: dict[str, torch.Tensor], *, spans: dict[str, tuple[int, int]] | None = None
-    ) -> None:
-        if {name: value.numel() * value.element_size() for name, value in parameters.items()} != self.sizes:
-            raise RuntimeError("Pinned target inventory changed; recreate the transfer session")
-        if spans is not None and spans != self.spans:
-            raise RuntimeError("Pinned target remote spans changed; recreate the transfer session")
-        self.registration.validate({"buffer": self.buffer})
-
-    def layouts(self, parameters: dict[str, torch.Tensor]) -> dict[str, dict]:
-        """Describe the targets validated by epoch binding."""
-        return {
-            name: dict(
-                layout_of(value),
-                address=self.buffer.data_ptr() + self.offsets[name],
-                wire_nbytes=self.wire_size(name),
-            )
-            for name, value in parameters.items()
-        }
-
-    def copy_to(self, parameters: dict[str, torch.Tensor]) -> None:
-        """Restore only remote rectangles; a bounded scratch serves strided GPU
-        destinations."""
-        from ..rectangle_batch import launch_rectangles, rectangle_metadata
-
-        self.validate(parameters)
-        scratch, metadata = None, []
-        device = torch.device("cuda", torch.cuda.current_device())
-        capacity = min(64 << 20, self.buffer.numel())
-        try:
-            for name, target in parameters.items():
-                if target.device != device or target.dtype != torch.bfloat16 or not target.is_contiguous():
-                    raise ValueError("Packed pinned copies require contiguous native CUDA BF16 targets")
-                for region in self.regions[name].values():
-                    rows, width = region["rows"], region["row_bytes"]
-                    origin = self.offsets[name] + region["offset"]
-                    if region["dst_stride"] == width:
-                        target.view(torch.uint8).view(-1).narrow(0, region["dst_offset"], rows * width).copy_(
-                            self.buffer.narrow(0, origin, rows * width), non_blocking=True
-                        )
-                        continue
-                    if scratch is None:
-                        scratch = torch.empty(capacity // 2, dtype=torch.bfloat16, device=device)
-                    row_count = max(1, capacity // width)
-                    for row in range(0, rows, row_count):
-                        count = min(row_count, rows - row)
-                        for column in range(0, width, capacity):
-                            chunk_width = min(capacity, width - column)
-                            size = count * chunk_width
-                            scratch.view(torch.uint8)[:size].copy_(
-                                self.buffer.narrow(0, origin + row * width + column, size), non_blocking=True
-                            )
-                            write = dict(
-                                source_rank=0,
-                                source="staging",
-                                param=name,
-                                rows=count,
-                                row_bytes=chunk_width,
-                                src_offset=0,
-                                src_stride=chunk_width,
-                                dst_offset=region["dst_offset"] + row * region["dst_stride"] + column,
-                                dst_stride=region["dst_stride"],
-                            )
-                            launch_rectangles(
-                                rectangle_metadata({(0, "staging"): scratch}, {name: target}, [write]),
-                                device,
-                                metadata,
-                            )
-            torch.cuda.synchronize()
-        except BaseException:
-            # A failed fence or launch cannot release host or device storage
-            # while an earlier H2D copy or rectangle kernel may still read it.
-            _FAILED_TARGETS.append((self, parameters, scratch, metadata))
-            raise
-
-
 class BufferedWriter:
     """Two registered buffers; a failed write never releases source memory."""
 
@@ -246,7 +122,6 @@ class BufferedWriter:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="p2p-nixl")
         self.next_index = 0
         self.targets: dict[str, tuple[str, str]] = {}
-        self.target_registration_keys: dict[str, tuple[str, str]] = {}
         self.profile: dict[str, float] = {}
         self._active_range_batch: dict | None = None
 
@@ -288,17 +163,10 @@ class BufferedWriter:
         self.profile[name] = self.profile.get(name, 0.0) + value
 
     def connect_target(self, key: str, manifest: dict) -> None:
-        registration_key = manifest.get("persistent_registration_key")
-        identity = (registration_key, manifest["agent_metadata"])
         if key in self.targets:
-            if not registration_key or self.target_registration_keys.get(key) != identity:
-                raise RuntimeError("remote shard target registration changed")
-            self.targets[key] = (self.targets[key][0], manifest["generation"])
-            return
+            raise RuntimeError("remote shard target registration changed")
         peer = self.agent.add_remote_agent(base64.b64decode(manifest["agent_metadata"]))
         self.targets[key] = (peer, manifest["generation"])
-        if registration_key:
-            self.target_registration_keys[key] = identity
 
     def disconnect_targets(self) -> None:
         """Drop remote registrations only after all submitted writes are DONE.
@@ -317,7 +185,6 @@ class BufferedWriter:
             self._retain_failure()
             raise
         self.targets.clear()
-        self.target_registration_keys.clear()
 
     def acquire(self) -> tuple[int, torch.Tensor]:
         index = self.next_index
@@ -350,7 +217,7 @@ class BufferedWriter:
                 or tensor.data_ptr() < buffer.data_ptr()
                 or tensor.data_ptr() + count > buffer.data_ptr() + buffer.numel()
                 or write["dst_offset"] < 0
-                or end > target.get("wire_nbytes", target["nbytes"])
+                or end > target["nbytes"]
                 or self.targets[write["target"]][1] != manifest["generation"]
             ):
                 raise ValueError("Invalid remote shard source buffer or target range")
@@ -380,7 +247,6 @@ class BufferedWriter:
                 started = time.monotonic()
                 sources, targets = [], []
                 manifest = manifests[key]
-                target_memory_type = manifest["target_memory_type"]
                 target_device_id = manifest["target_device_id"]
                 for write, tensor in writes:
                     if write["target"] != key:
@@ -401,7 +267,7 @@ class BufferedWriter:
                 self._record("descriptor_pairs", len(sources))
                 started = time.monotonic()
                 source_descs = self.agent.get_xfer_descs(sources, "VRAM")
-                target_descs = self.agent.get_xfer_descs(targets, target_memory_type)
+                target_descs = self.agent.get_xfer_descs(targets, "VRAM")
                 self._record("native_descriptors_s", time.monotonic() - started)
                 requests.append((source_descs, target_descs, self.targets[key][0]))
             self._transfer_many(requests, writes, deadline)

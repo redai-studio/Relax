@@ -11,7 +11,6 @@ from uuid import uuid4
 import torch
 import torch.distributed as dist
 
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 from .common import worker_identity
@@ -425,7 +424,7 @@ class ShardP2PSynchronizer:
         responses = self._fanout(probes)
 
         def read():
-            from .remote.plan import ReceiptValidator, packed_target_regions
+            from .remote.plan import ReceiptValidator
 
             if self.rank != 0:
                 return None
@@ -434,7 +433,6 @@ class ShardP2PSynchronizer:
             remote_plans = {}
             remote_layouts = {}
             self._remote_validators = {}
-            self._packed_manifests = {}
             for pair, response in zip(commands, responses, strict=True):
                 if not isinstance(response, Mapping) or response.get("success") is not True:
                     raise ValueError("Missing successful expert prepare response")
@@ -464,29 +462,12 @@ class ShardP2PSynchronizer:
                         remote_plans[target] = dict(writes=remote_writes)
                         validator = self._remote_validators[target] = ReceiptValidator(remote_plans[target])
                         shapes = self.source.target_layouts(command["geometry"])
-                        layout = remote_layouts[target] = {
-                            write["param"]: shapes[write["param"]] for write in remote_writes
-                        }
-                        packed = None
-                        if Envs.RELAX_COLOCATE_PINNED_NIXL_TARGET:
-                            packed = packed_target_regions(
-                                remote_writes, {name: value["nbytes"] for name, value in layout.items()}
-                            )
-                            wire_sizes = {
-                                name: sum(region["rows"] * region["row_bytes"] for region in regions.values())
-                                for name, regions in packed.items()
-                            }
-                            self._packed_manifests[target] = fingerprint(packed), wire_sizes
+                        remote_layouts[target] = {write["param"]: shapes[write["param"]] for write in remote_writes}
                         for write in remote_writes:
                             owner = remote_by_owner[write["source_rank"]].setdefault(
                                 target, dict(writes=[], plan_hash=validator.plan_hash)
                             )
                             owner["writes"].append(write)
-                            if packed is not None:
-                                name, identity = write["param"], write["id"]
-                                owner.setdefault("packed_regions", {}).setdefault(name, {})[identity] = packed[name][
-                                    identity
-                                ]
                     by_source = [set() for _ in needed]
                     for write in command.pop("writes"):
                         if write["id"] in local:
@@ -521,7 +502,6 @@ class ShardP2PSynchronizer:
     def _send_remote(self, sources: Mapping[str, torch.Tensor], version: int) -> tuple[dict, dict | None]:
         """Bind fresh receiver addresses, then collect actual owner DONE
         receipts."""
-        from .remote.plan import PACKED_TARGET_ENCODING
         from .remote.rpc_receipts import index_receipts
 
         def commands():
@@ -559,9 +539,6 @@ class ShardP2PSynchronizer:
                     key = f"{engine}-{tp}"
                     layout = self._remote_layouts.get(key, {})
                     expected = layout.keys()
-                    packed_hash, wire_sizes = self._packed_manifests.get(key, (None, {}))
-                    encoding = PACKED_TARGET_ENCODING if packed_hash is not None else None
-                    memory_type = manifest["target_memory_type"]
                     device_id = manifest["target_device_id"]
                     if (
                         manifest["tp_rank"] != tp
@@ -570,25 +547,14 @@ class ShardP2PSynchronizer:
                         or not manifest["generation"]
                         or type(manifest.get("gpu_id")) is not int
                         or manifest["gpu_id"] < 0
-                        or memory_type not in ("VRAM", "DRAM")
-                        or (
-                            memory_type == "DRAM"
-                            and (
-                                type(manifest.get("persistent_registration_key")) is not str
-                                or len(manifest["persistent_registration_key"]) != 32
-                            )
-                        )
-                        or (memory_type == "VRAM" and manifest.get("persistent_registration_key") is not None)
+                        or manifest["target_memory_type"] != "VRAM"
+                        or manifest.get("persistent_registration_key") is not None
                         or type(device_id) is not int
-                        or device_id != (0 if memory_type == "DRAM" else manifest["gpu_id"])
-                        or manifest.get("target_encoding") != encoding
-                        or manifest.get("packed_regions_hash") != packed_hash
-                        or "packed_regions" in manifest
+                        or device_id != manifest["gpu_id"]
                         or set(manifest["params"]) != expected
                         or bool(manifest["agent_metadata"]) != bool(expected)
                         or any(
                             manifest["params"][name].get("nbytes") != layout[name]["nbytes"]
-                            or manifest["params"][name].get("wire_nbytes") != wire_sizes.get(name)
                             or manifest["params"][name].get("dtype") != str(torch.bfloat16)
                             or type(manifest["params"][name].get("address")) is not int
                             or manifest["params"][name]["address"] <= 0
@@ -605,12 +571,7 @@ class ShardP2PSynchronizer:
         def send():
             from .colocate_remote import send_remote_shards
 
-            local_manifests = {
-                target: dict(manifests[0][target], packed_regions=plan["packed_regions"])
-                if "packed_regions" in plan
-                else manifests[0][target]
-                for target, plan in self._remote_local_plans.items()
-            }
+            local_manifests = {target: manifests[0][target] for target in self._remote_local_plans}
             receipts, self._writer = send_remote_shards(
                 sources,
                 self._remote_local_plans,

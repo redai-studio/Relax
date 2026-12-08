@@ -5,7 +5,6 @@ from concurrent.futures import Future
 
 import torch
 
-from .remote.plan import PACKED_TARGET_ENCODING
 from .remote.transport import BufferedWriter
 
 
@@ -33,18 +32,7 @@ def send_remote_shards(
             min(buffer_bytes, pending_bytes), device=torch.device("cuda", torch.cuda.current_device()), agent=agent
         )
     try:
-        persistent = all(manifests[target].get("persistent_registration_key") for target in plans)
-        connected = writer.targets
-        identities = writer.target_registration_keys
-        if connected and (
-            not persistent
-            or set(connected) != set(plans)
-            or any(
-                identities.get(target)
-                != (manifests[target]["persistent_registration_key"], manifests[target]["agent_metadata"])
-                for target in plans
-            )
-        ):
+        if writer.targets:
             writer.disconnect_targets()
         for target in plans:
             if target not in manifests or not manifests[target].get("agent_metadata"):
@@ -68,21 +56,7 @@ def send_remote_shards(
             for write in plan["writes"]:
                 if write["source_rank"] != rank or write["id"] in seen:
                     raise RuntimeError("Remote shard owner or rectangle identity changed")
-                wire_offset, wire_stride = write["dst_offset"], write["dst_stride"]
-                encoding = manifests[target].get("target_encoding")
-                if encoding is not None:
-                    if encoding != PACKED_TARGET_ENCODING or manifests[target]["target_memory_type"] != "DRAM":
-                        raise RuntimeError("Unsupported remote target encoding")
-                    region = manifests[target]["packed_regions"][write["param"]][write["id"]]
-                    capacity = manifests[target]["params"][write["param"]]["wire_nbytes"]
-                    if (
-                        any(region[key] != write[key] for key in ("dst_offset", "dst_stride", "rows", "row_bytes"))
-                        or type(region["offset"]) is not int
-                        or region["offset"] < 0
-                        or region["offset"] + write["rows"] * write["row_bytes"] > capacity
-                    ):
-                        raise RuntimeError("Packed target differs from the negotiated rectangle")
-                    wire_offset, wire_stride = region["offset"], write["row_bytes"]
+                dst_offset, dst_stride = write["dst_offset"], write["dst_stride"]
                 name = write["source"]
                 if name not in flats:
                     source = sources[name]
@@ -144,8 +118,8 @@ def send_remote_shards(
                                 dict(
                                     target=target,
                                     param=write["param"],
-                                    dst_offset=wire_offset + row * wire_stride,
-                                    dst_stride=wire_stride,
+                                    dst_offset=dst_offset + row * dst_stride,
+                                    dst_stride=dst_stride,
                                     rows=count_rows,
                                     row_bytes=width,
                                 ),
@@ -166,7 +140,7 @@ def send_remote_shards(
                                     dict(
                                         target=target,
                                         param=write["param"],
-                                        dst_offset=wire_offset + row * wire_stride + column,
+                                        dst_offset=dst_offset + row * dst_stride + column,
                                         dst_stride=size,
                                         rows=1,
                                         row_bytes=size,
@@ -187,8 +161,7 @@ def send_remote_shards(
             )
         flush()
         writer.finish()
-        if not persistent:
-            writer.disconnect_targets()
+        writer.disconnect_targets()
         return receipts, writer
     except BaseException:
         # The session retains both this writer and the live source snapshot.

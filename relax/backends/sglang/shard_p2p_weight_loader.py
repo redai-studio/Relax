@@ -8,7 +8,6 @@ import json
 import re
 from collections.abc import Sequence
 from contextlib import suppress
-from typing import Any
 from uuid import uuid4
 
 import torch
@@ -21,7 +20,6 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.common import worke
 from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import CompiledIPC, validate_target_layouts
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import ExpertGeometry
 from relax.distributed.checkpoint_service.backends.shard_p2p.plan import bind_delivery, fingerprint
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
@@ -89,65 +87,6 @@ def _parameters(model: torch.nn.Module, geometry: dict) -> dict:
     return parameters
 
 
-def _pinned_remote_spans(parameters: dict[str, torch.Tensor], writes: list[dict], remote_ids: set[str]) -> dict:
-    spans = {}
-    for write in writes:
-        if write["id"] not in remote_ids:
-            continue
-        name = write["param"]
-        begin = write["dst_offset"]
-        end = begin + (write["rows"] - 1) * write["dst_stride"] + write["row_bytes"]
-        if name not in parameters or begin < 0 or end > parameters[name].numel() * parameters[name].element_size():
-            raise RuntimeError("Colocate NIXL remote span exceeds its native parameter")
-        previous = spans.get(name, (begin, end))
-        spans[name] = (min(begin, previous[0]), max(end, previous[1]))
-    if set(spans) != set(parameters):
-        raise RuntimeError("Colocate NIXL remote span inventory changed")
-    return spans
-
-
-def _prefetch_pinned_targets(state: dict, parameters: dict[str, torch.Tensor]) -> None:
-    """Create one registration for the cold plan's remote spans only."""
-    if not Envs.RELAX_COLOCATE_PINNED_NIXL_TARGET or "nixl_agent" not in state:
-        return
-    from concurrent.futures import ThreadPoolExecutor
-
-    from relax.distributed.checkpoint_service.backends.shard_p2p.remote.transport import PersistentPinnedTargets
-
-    remote = set(state["delivery"]["routes"]["nixl"])
-    if not remote:
-        return
-    if "pinned_future" in state or "pinned_targets" in state:
-        raise RuntimeError("Pinned targets are already initialized for this cold plan")
-    names = {write["param"] for write in state["writes"] if write["id"] in remote}
-    targets = {name: value for name, value in parameters.items() if name in names}
-    spans = _pinned_remote_spans(targets, state["writes"], remote)
-    # The worker must not retain CUDA tensors after SGLang offloads its model.
-    sizes = {name: value.numel() * value.element_size() for name, value in targets.items()}
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="p2p-pinned-target")
-    state["pinned_pool"] = pool
-    state["pinned_future"] = pool.submit(
-        PersistentPinnedTargets,
-        state["nixl_agent"],
-        sizes=sizes,
-        spans=spans,
-        writes=[write for write in state["writes"] if write["id"] in remote],
-    )
-
-
-def _finish_pinned_prefetch(state: dict) -> Any:
-    """Drain the one cold-plan task before bind or safe session retirement."""
-    future = state.get("pinned_future")
-    if future is not None:
-        try:
-            pinned = future.result()
-        finally:
-            state["pinned_pool"].shutdown(wait=True)
-        state["pinned_targets"] = pinned
-        del state["pinned_future"], state["pinned_pool"]
-    return state.get("pinned_targets")
-
-
 def refresh_native_metadata(model: torch.nn.Module, geometry: dict) -> None:
     """Preserve a cold-qualified native lazy-cache invalidation after
     writes."""
@@ -200,8 +139,6 @@ def _prepare_delivery(model: torch.nn.Module, command: dict) -> dict:
 def validate_epoch_continuation(guard, command: dict | None) -> None:
     """Allow only this epoch's apply RPC through the native allocation
     guard."""
-    from relax.distributed.checkpoint_service.backends.shard_p2p.remote.common import layout_of
-
     from .weight_sync_guard import _native_models
 
     epoch = guard.colocate_owner
@@ -228,20 +165,12 @@ def validate_epoch_continuation(guard, command: dict | None) -> None:
     current = _parameters(model, state["geometry"])
     if any(current.get(name) is not value for name, value in epoch["parameters"].items()):
         raise RuntimeError("Colocate NIXL target parameter was replaced during registration")
-    if (
-        "gpu_layouts" in epoch
-        and {name: layout_of(value) for name, value in current.items() if name in epoch["parameters"]}
-        != epoch["gpu_layouts"]
-    ):
-        raise RuntimeError("Colocate NIXL target storage changed during the allocation epoch")
     if registration is not None:
         registration.validate({name: current[name] for name in epoch["parameters"]})
 
 
 def _bind_epoch(model: torch.nn.Module, command: dict, tp_rank: int) -> dict:
     """Register only remote target parameters in this fresh onload epoch."""
-    from relax.distributed.checkpoint_service.backends.shard_p2p.remote.common import layout_of
-    from relax.distributed.checkpoint_service.backends.shard_p2p.remote.plan import PACKED_TARGET_ENCODING
     from relax.distributed.checkpoint_service.backends.shard_p2p.remote.transport import RegisteredMemory
 
     from .weight_sync_guard import native_weight_lease
@@ -271,10 +200,7 @@ def _bind_epoch(model: torch.nn.Module, command: dict, tp_rank: int) -> dict:
     agent = state.get("nixl_agent") if parameters else None
     if parameters and agent is None:
         raise RuntimeError("Colocate NIXL session has no negotiated receiver agent")
-    use_pinned = agent is not None and Envs.RELAX_COLOCATE_PINNED_NIXL_TARGET
-    spans = _pinned_remote_spans(parameters, state["writes"], remote) if use_pinned else {}
-    registration = RegisteredMemory(agent, parameters) if agent is not None and not use_pinned else None
-    gpu_layouts = {name: layout_of(value) for name, value in parameters.items()}
+    registration = RegisteredMemory(agent, parameters) if agent is not None else None
     generation = uuid4().hex
     lease = native_weight_lease(model)
     identity = lease.begin(state["session"], command["version"], state["delivery_hash"])
@@ -287,36 +213,22 @@ def _bind_epoch(model: torch.nn.Module, command: dict, tp_rank: int) -> dict:
         version=command["version"],
         generation=generation,
         parameters=parameters,
-        gpu_layouts=gpu_layouts,
         registration=registration,
-        pinned=None,
         ready=False,
     )
     state["epoch"] = guard.colocate_owner = epoch
-    if use_pinned:
-        pinned = _finish_pinned_prefetch(state)
-        if pinned is None:
-            raise RuntimeError("Pinned targets were not prepared by the cold plan")
-        pinned.validate(parameters, spans=spans)
-        epoch["pinned"] = pinned
     if registration is not None:
         registration.register(batched=True)
-    pinned = epoch["pinned"]
+    gpu_id = torch.cuda.current_device()
     return dict(
         generation=generation,
         version=command["version"],
         tp_rank=tp_rank,
-        gpu_id=torch.cuda.current_device(),
-        target_memory_type="DRAM" if pinned is not None else "VRAM",
-        target_device_id=0 if pinned is not None else torch.cuda.current_device(),
-        persistent_registration_key=pinned.registration_key if pinned is not None else None,
+        gpu_id=gpu_id,
+        target_memory_type="VRAM",
+        target_device_id=gpu_id,
         agent_metadata=base64.b64encode(agent.get_agent_metadata()).decode() if agent is not None else None,
-        params=pinned.layouts(parameters) if pinned is not None else gpu_layouts,
-        **(
-            dict(target_encoding=PACKED_TARGET_ENCODING, packed_regions_hash=pinned.regions_hash)
-            if pinned is not None
-            else {}
-        ),
+        params=registration.layouts if registration is not None else {},
     )
 
 
@@ -384,8 +296,6 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
         if command["plan_hash"] != compiled_plan.plan_hash:
             raise ValueError("Expert IPC seed plan checksum differs")
         torch.cuda.synchronize()
-        if state is not None and (pinned := _finish_pinned_prefetch(state)) is not None:
-            pinned.registration.release()
         state = dict(
             session=command["session"],
             engine=command["engine"],
@@ -415,7 +325,6 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
                 for parameter in parameters.values():
                     parameter.fill_(float("nan"))
                 torch.cuda.synchronize()
-            _prefetch_pinned_targets(state, parameters)
         del model._relax_expert_delivery
         return
     if command["op"] != "apply":
@@ -447,8 +356,6 @@ def apply_command(model: torch.nn.Module, command: dict, tp_rank: int) -> None:
             validator.validate(index_receipts(receipts), epoch["generation"], command["version"])
         elif receipts:
             raise RuntimeError("Local-only receiver received unexpected NIXL receipts")
-        if epoch["pinned"] is not None:
-            epoch["pinned"].copy_to(epoch["parameters"])
     elif state["delivery"]["routes"]["nixl"]:
         raise RuntimeError("Colocate NIXL update has no registered allocation epoch")
     bindings = {}
