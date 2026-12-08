@@ -927,7 +927,8 @@ class UpdateWeightFromTensor:
         set_sharing_strategy("file_system")
         try:
             # Serialize separately for each consumer to acquire its shared-storage reference.
-            tp_size = dist.get_world_size(self._ipc_gather_group) // self.args.sglang_pp_size
+            # Adapter engines enforce PP1/DP1 after YAML overrides, so this engine's GPU group is TP.
+            tp_size = dist.get_world_size(self._ipc_gather_group)
             serialized = [MultiprocessingSerializer.serialize(tensors, output_str=True) for _ in range(tp_size)]
             t3 = monotonic()
             if not first_sync:
