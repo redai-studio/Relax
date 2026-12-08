@@ -973,3 +973,37 @@ index 18cb5ef..0e15d79 100644
 +            args.async_strategy = "mcore"
 
      # Inference args
+diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
+index ca004bd..0b565c4 100644
+--- a/megatron/core/transformer/moe/moe_utils.py
++++ b/megatron/core/transformer/moe/moe_utils.py
+@@ -786,6 +786,12 @@ def topk_routing_with_score_function(
+                 scores, topk, num_groups, group_topk, _compute_topk
+             )
+
++    import os
++    if os.environ.get("ENABLE_ROUTING_REPLAY") == "1":
++        from relax.distributed.replay_manager.backend.megatron import get_routing_replay_compute_topk
++
++        compute_topk = get_routing_replay_compute_topk(compute_topk)
++
+     # Precision notes:
+     # - Logits are converted to fp32 for score functions.
+     # - All the intermediate calculations are in fp32.
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+index 235a616..49585f0 100644
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -217,6 +217,12 @@ class TopKRouter(Router):
+         if self.config.moe_enable_routing_replay:
+             self.router_replay = RouterReplay()
+
++        import os
++        if os.environ.get("ENABLE_ROUTING_REPLAY") == "1":
++            from relax.distributed.replay_manager.backend.megatron import register_routing_replay
++
++            register_routing_replay(self)
++
+     def _maintain_float32_expert_bias(self):
+         """
+         Maintain the expert bias in float32.
