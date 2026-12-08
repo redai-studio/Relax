@@ -18392,3 +18392,22 @@ diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang
          await self._pause_continue_future
  
      def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
+
+diff --git a/python/sglang/srt/layers/attention/dsv4/compressor.py b/python/sglang/srt/layers/attention/dsv4/compressor.py
+--- a/python/sglang/srt/layers/attention/dsv4/compressor.py
++++ b/python/sglang/srt/layers/attention/dsv4/compressor.py
+@@ -426,8 +426,13 @@
+     def load_ape_weight(self, param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+         assert param is self.ape
+         assert loaded_weight.shape == param.shape
++        # Transform checkpoint coordinates before the resident write so sparse
++        # updates preserve untouched words in the installed layout.
++        if self.overlap and not _is_npu:
++            halves = torch.chunk(loaded_weight, 2, dim=-1)
++            loaded_weight = torch.cat(halves, dim=0).view(self.ratio, -1)
+         param.data.copy_(loaded_weight)
+-        self._apply_ape_hotfix()
++        self.ape_converted = True
+
+     def get_state_pool(self, attn_backend: AttentionBackend) -> CompressStatePool:
+         token_to_kv_pool = attn_backend.token_to_kv_pool
