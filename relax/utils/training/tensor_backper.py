@@ -54,6 +54,10 @@ class TensorBackuper(ABC):
     def copy(self, *, src_tag: str, dst_tag: str):
         raise NotImplementedError
 
+    def materialize_shared_cpu_buffers(self) -> None:
+        """Detach shared snapshots before overwriting source weights, if
+        any."""
+
     @abstractmethod
     def restore(self, tag: str):
         raise NotImplementedError
@@ -62,7 +66,7 @@ class TensorBackuper(ABC):
 class _TensorBackuperNormal(TensorBackuper):
     def __init__(self, source_getter, *, shared_cpu_buffers: Iterable[torch.Tensor] = ()):
         super().__init__(source_getter=source_getter)
-        # The caller owns these immutable host buffers for every snapshot's lifetime.
+        # These host buffers are immutable until materialize_shared_cpu_buffers().
         self._shared_cpu_buffer_ids = {id(tensor) for tensor in shared_cpu_buffers}
         self._backups: dict[str, dict[str, torch.Tensor]] = defaultdict(dict)
         self._actor_backup_pending = False
@@ -153,19 +157,38 @@ class _TensorBackuperNormal(TensorBackuper):
             self._actor_backup_pending = False
 
     @torch.no_grad()
+    def materialize_shared_cpu_buffers(self) -> None:
+        from megatron.core.tensor_parallel import set_defaults_if_not_set_tensor_model_parallel_attributes
+
+        for name, param in self._source_getter():
+            if id(param) not in self._shared_cpu_buffer_ids:
+                continue
+            for backup in self._backups.values():
+                if name not in backup:
+                    continue
+                shared = backup[name]
+                snapshot = torch.empty_like(shared, pin_memory=shared.is_pinned())
+                snapshot.copy_(shared)
+                _attach_tp_attrs(snapshot, shared, set_defaults_if_not_set_tensor_model_parallel_attributes)
+                backup[name] = snapshot
+        self._shared_cpu_buffer_ids.clear()
+
+    @torch.no_grad()
     def copy(self, *, src_tag: str, dst_tag: str):
         destination = self._backups[dst_tag]
         if destination:
             source = self.get(src_tag)
-            for name, tensor in destination.items():
-                tensor.copy_(source[name])
+            for name, param in self._source_getter():
+                if id(param) not in self._shared_cpu_buffer_ids:
+                    destination[name].copy_(source[name])
 
     @torch.no_grad()
     def restore(self, tag: str) -> None:
         backup_dict = self.get(tag)
         for name, param in self._source_getter():
             assert name in backup_dict
-            param.copy_(backup_dict[name], non_blocking=_NON_BLOCKING)
+            if id(param) not in self._shared_cpu_buffer_ids:
+                param.copy_(backup_dict[name], non_blocking=_NON_BLOCKING)
         device_module.synchronize()
 
 

@@ -604,14 +604,10 @@ class MegatronTrainRayActor(TrainRayActor):
         use_tensor_backuper = not skip_weight_management and (not self.args.fully_async or self.args.hybrid)
         if use_tensor_backuper:
             shared_cpu_buffers = ()
-            if (
-                args.enable_weights_backuper
-                and is_lora_adapter_mode(args)
-                and not (with_ref or with_opd_teacher or args.keep_old_actor)
-            ):
+            if args.enable_weights_backuper:
                 from megatron.core.transformer.per_layer_embedding import PinnedVocabParallelEmbedding
 
-                # This frozen host table never changes in a single-actor LoRA run.
+                # This host table is immutable during training, in every training mode.
                 shared_cpu_buffers = tuple(
                     module.weight
                     for chunk in self.model
@@ -639,6 +635,11 @@ class MegatronTrainRayActor(TrainRayActor):
                 self._use_dcs_hybrid_weight_sync and self.args.hybrid_weights_backuper_on_gpu
             )
             self.weights_backuper.backup("actor", on_device=self._weights_backup_on_device)
+            if self.args.keep_old_actor:
+                # Seed history from the loaded actor before loading another checkpoint.
+                self.weights_backuper.backup("old_actor")
+                if args.update_weights_interval == 1:
+                    self.weights_backuper.backup("rollout_actor")
 
             if with_ref:
                 if is_dpo_mode(args):
@@ -652,13 +653,6 @@ class MegatronTrainRayActor(TrainRayActor):
             # Load teacher model for Megatron-based on-policy distillation
             if with_opd_teacher:
                 self.load_other_checkpoint("teacher", args.opd_teacher_load)
-
-            if self.args.keep_old_actor:
-                # Load old_actor checkpoint
-                self.load_other_checkpoint("old_actor", args.load)
-                # Create rollout_actor as a copy of current actor
-                if args.update_weights_interval == 1:
-                    self.weights_backuper.backup("rollout_actor")
 
             if self._use_dcs_hybrid_weight_sync:
                 self.checkpoint_engine_client = self._create_checkpoint_engine_client(
@@ -1054,6 +1048,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self.args.no_load_optim = True
             self.args.no_load_rng = True
             self.args.finetune = True
+            self.weights_backuper.materialize_shared_cpu_buffers()
             self._active_model_tag = None
             load_checkpoint(
                 self.model,
@@ -3407,6 +3402,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 old_ckpt_step = self.args.ckpt_step
                 self.args.ckpt_step = self.args.opd_teacher_ckpt_step
 
+            self.weights_backuper.materialize_shared_cpu_buffers()
             _, _ = load_checkpoint(
                 self.model,
                 None,

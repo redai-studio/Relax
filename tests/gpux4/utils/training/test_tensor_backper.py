@@ -217,3 +217,15 @@ def test_backup_reuses_only_explicit_immutable_cpu_buffers(on_device):
     backuper.backup("actor", on_device=on_device)
     assert backuper.get("actor")["table"].data_ptr() == table.data_ptr()
     torch.testing.assert_close(backuper.get("actor")["weight"].cpu(), torch.tensor([5.0, 6.0]))
+
+    backuper.materialize_shared_cpu_buffers()
+    materialized = backuper.get("actor")["table"]
+    assert materialized.data_ptr() != table.data_ptr()
+    assert materialized.is_pinned()
+    assert materialized.parallel_mode == "column"
+    assert materialized.tensor_model_parallel
+    assert materialized.partition_dim == 0
+    with torch.no_grad():
+        table.fill_(99)
+    backuper.restore("actor")
+    torch.testing.assert_close(table, torch.arange(12, dtype=torch.bfloat16).reshape(4, 3))
