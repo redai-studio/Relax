@@ -434,7 +434,7 @@ class Rollout(Base):
         if isinstance(self.rollout_manager, ManagedRolloutHandle):
             manager, worker = self.rollout_manager.inference_manager, self.rollout_manager.worker
             children = await self.rollout_manager.get_recovery_children.remote()
-            await manager.dispose.remote(worker)
+            await manager.dispose.remote(worker, recovering=True)
             return [*children, worker, manager]
         await self.rollout_manager.dispose_for_recovery.remote()
         children = await self.rollout_manager.get_recovery_children.remote()
