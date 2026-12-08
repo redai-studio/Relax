@@ -90,9 +90,18 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOST_UV_CACHE_DIR" "$ARTIFACT_DIR"
           if (( GPU_COUNT > 0 )); then
-            device_args=(--gpus "\"device=${CI_DEVICES:?Missing device allocation}\"")
+            # The runtimes load compiled kernels from disk. Keep caches separate by ref and image.
+            jit_cache_key="$(printf '%s\0' "$GITHUB_REPOSITORY" "$GITHUB_REF" "$CI_IMAGE" | sha256sum)"
+            jit_cache_dir="$HOME/.cache/relax-ci/jit/${jit_cache_key%% *}"
+            mkdir -p "$jit_cache_dir"
+            runtime_args=(
+              --gpus "\"device=${CI_DEVICES:?Missing device allocation}\""
+              -v "$jit_cache_dir:/jit-cache"
+              --env TILELANG_CACHE_DIR=/jit-cache/tilelang
+              --env TRITON_CACHE_DIR=/jit-cache/triton
+            )
           else
-            device_args=(
+            runtime_args=(
               --env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void
               --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1
             )
@@ -101,7 +110,7 @@ jobs:
           # Keep network, IPC and /tmp private for parallel Ray/NCCL tests.
           docker create --pull never --rm --init \
             --name "$CI_CONTAINER_NAME" \
-            "${device_args[@]}" \
+            "${runtime_args[@]}" \
             --shm-size=32g \
             -v "$GITHUB_WORKSPACE:/source:ro" \
             -v "$ARTIFACT_DIR:/artifacts" \
