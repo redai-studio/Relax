@@ -50,10 +50,10 @@ git clone https://gitcode.com/cann/ops-transformer.git qsa-patched
 cd qsa-patched
 git checkout --detach bbcdd0b99dfc822112363fa1058f4641f3c717e5
 patch="$materials/QSA.patch"
-echo "a6216dcee1ae52b9b928bffae6a2892721cae3df650ef4b9b101250ca78fb873  $patch" | sha256sum -c -
+echo "824f772fe16c470d0d8b0282bacb236fc4fb335f59de2a8388c4ce385873d7d1  $patch" | sha256sum -c -
 git apply --check "$patch"
 git apply --index "$patch"
-test "$(git write-tree)" = 9aee4c9ba9d1115b593e95b2ebef18aa53089983
+test "$(git write-tree)" = a52f5b483db11c2e55019b345dbb192306bb14e2
 bash torch_extension/qwen38_fused_train_ops/build.sh "$root/dist/qsa"
 python3 -m pip install --no-index --no-deps "$root"/dist/qsa/qwen38_fused_train_ops-*.whl
 python3 -m qwen38_fused_train_ops.install --prefix "$root/qsa"

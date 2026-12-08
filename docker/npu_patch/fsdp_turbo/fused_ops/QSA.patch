@@ -1,13 +1,10 @@
-diff --git a/attention/qsa_group_plan/CMakeLists.txt b/attention/qsa_group_plan/CMakeLists.txt
-new file mode 100644
-index 0000000000000000000000000000000000000000..8275391ae2f90b611a25528ceac4741b2d73ff76
---- /dev/null
-+++ b/attention/qsa_group_plan/CMakeLists.txt
-@@ -0,0 +1 @@
-+add_subdirectory(op_host)
+diff --git a/experimental/attention/group_memcpy/CMakeLists.txt b/attention/qsa_group_plan/CMakeLists.txt
+similarity index 100%
+copy from experimental/attention/group_memcpy/CMakeLists.txt
+copy to attention/qsa_group_plan/CMakeLists.txt
 diff --git a/attention/qsa_group_plan/op_host/CMakeLists.txt b/attention/qsa_group_plan/op_host/CMakeLists.txt
 new file mode 100644
-index 0000000000000000000000000000000000000000..d301cb2f4a9980fb351fea64bf79e5ab337442fa
+index 000000000..d301cb2f4
 --- /dev/null
 +++ b/attention/qsa_group_plan/op_host/CMakeLists.txt
 @@ -0,0 +1,5 @@
@@ -18,7 +15,7 @@ index 0000000000000000000000000000000000000000..d301cb2f4a9980fb351fea64bf79e5ab
 +add_modules_sources(OPTYPE qsa_group_plan ACLNNTYPE aclnn)
 diff --git a/attention/qsa_group_plan/op_host/qsa_group_plan_def.cpp b/attention/qsa_group_plan/op_host/qsa_group_plan_def.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..50fe45e220c5fd153410ef5b9147886765d2192f
+index 000000000..50fe45e22
 --- /dev/null
 +++ b/attention/qsa_group_plan/op_host/qsa_group_plan_def.cpp
 @@ -0,0 +1,27 @@
@@ -51,7 +48,7 @@ index 0000000000000000000000000000000000000000..50fe45e220c5fd153410ef5b91478867
 +}
 diff --git a/attention/qsa_group_plan/op_host/qsa_group_plan_infershape.cpp b/attention/qsa_group_plan/op_host/qsa_group_plan_infershape.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..5d36db614aa1c8a30c403c589eb1f3b692332b67
+index 000000000..5d36db614
 --- /dev/null
 +++ b/attention/qsa_group_plan/op_host/qsa_group_plan_infershape.cpp
 @@ -0,0 +1,33 @@
@@ -90,7 +87,7 @@ index 0000000000000000000000000000000000000000..5d36db614aa1c8a30c403c589eb1f3b6
 +IMPL_OP_INFERSHAPE(QsaGroupPlan).InferShape(InferShape).InferDataType(InferType);
 diff --git a/attention/qsa_group_plan/op_host/qsa_group_plan_tiling.cpp b/attention/qsa_group_plan/op_host/qsa_group_plan_tiling.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..7da8fab3050c93f7eabc60f841b4bdea9d914268
+index 000000000..7da8fab30
 --- /dev/null
 +++ b/attention/qsa_group_plan/op_host/qsa_group_plan_tiling.cpp
 @@ -0,0 +1,87 @@
@@ -183,7 +180,7 @@ index 0000000000000000000000000000000000000000..7da8fab3050c93f7eabc60f841b4bdea
 +}
 diff --git a/attention/qsa_group_plan/op_host/qsa_group_plan_tiling.h b/attention/qsa_group_plan/op_host/qsa_group_plan_tiling.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..8a80ea616711176f88fb5a409033077326867c4c
+index 000000000..8a80ea616
 --- /dev/null
 +++ b/attention/qsa_group_plan/op_host/qsa_group_plan_tiling.h
 @@ -0,0 +1,18 @@
@@ -207,7 +204,7 @@ index 0000000000000000000000000000000000000000..8a80ea616711176f88fb5a4090330773
 +}
 diff --git a/attention/qsa_group_plan/op_kernel/qsa_group_plan.cpp b/attention/qsa_group_plan/op_kernel/qsa_group_plan.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..aba4e9d7e061002d6b7c90a1d35e80d7ffa94776
+index 000000000..aba4e9d7e
 --- /dev/null
 +++ b/attention/qsa_group_plan/op_kernel/qsa_group_plan.cpp
 @@ -0,0 +1,323 @@
@@ -534,15 +531,15 @@ index 0000000000000000000000000000000000000000..aba4e9d7e061002d6b7c90a1d35e80d7
 +        RunPlan<false>(ids, counts, segments, groupIds, groupCounts, attenMask, data);
 +    }
 +}
-diff --git a/attention/generic_block_sparse_attention/CMakeLists.txt b/attention/qsa_grouped_attention/CMakeLists.txt
+diff --git a/attention/block_attn_res_prepare/CMakeLists.txt b/attention/qsa_grouped_attention/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention/CMakeLists.txt
+copy from attention/block_attn_res_prepare/CMakeLists.txt
 copy to attention/qsa_grouped_attention/CMakeLists.txt
 diff --git a/attention/generic_block_sparse_attention/README.md b/attention/qsa_grouped_attention/README.md
 similarity index 88%
 copy from attention/generic_block_sparse_attention/README.md
 copy to attention/qsa_grouped_attention/README.md
-index bf9e960e06019223d6605359c13d8550ae68cb99..19c9fa175fbe8f7e3217524732d09600e583a17d 100644
+index bf9e960e0..8dde5389b 100644
 --- a/attention/generic_block_sparse_attention/README.md
 +++ b/attention/qsa_grouped_attention/README.md
 @@ -1,4 +1,4 @@
@@ -596,12 +593,12 @@ index bf9e960e06019223d6605359c13d8550ae68cb99..19c9fa175fbe8f7e3217524732d09600
 -| aclnn API | [test_aclnn_generic_block_sparse_attention](./examples/test_aclnn_generic_block_sparse_attention.cpp) | 通过[aclnnGenericBlockSparseAttention](./docs/aclnnGenericBlockSparseAttention.md)两段式接口调用GenericBlockSparseAttention算子 |
 -| PyTorch API | - | 通过[generic_block_sparse_attention](../../attention/generic_block_sparse_attention/docs/torchapi_generic_block_sparse_attention.md)接口调用generic_block_sparse_attention算子。 |
 +| aclnn API | [test_aclnn_qsa_grouped_attention](./examples/test_aclnn_qsa_grouped_attention.cpp) | 通过[aclnnQsaGroupedAttention](./docs/aclnnQsaGroupedAttention.md)两段式接口调用QsaGroupedAttention算子 |
-+| PyTorch API | - | 通过[qsa_grouped_attention](../../attention/qsa_grouped_attention/docs/torchapi_qsa_grouped_attention.md)接口调用qsa_grouped_attention算子。 |
++| PyTorch API | - | 通过[qwen38_fused_train_ops](../../torch_extension/qwen38_fused_train_ops/README.md)的预编译绑定调用qsa_grouped_attention算子。 |
 diff --git a/attention/generic_block_sparse_attention/docs/aclnnGenericBlockSparseAttention.md b/attention/qsa_grouped_attention/docs/aclnnGenericBlockSparseAttention.md
 similarity index 94%
 copy from attention/generic_block_sparse_attention/docs/aclnnGenericBlockSparseAttention.md
 copy to attention/qsa_grouped_attention/docs/aclnnGenericBlockSparseAttention.md
-index ef51fc62ced3a147a117262080fe4e21ad9e4992..ee0c882b615b2735792b69b8505aeb9e56ff2b1f 100644
+index ef51fc62c..ee0c882b6 100644
 --- a/attention/generic_block_sparse_attention/docs/aclnnGenericBlockSparseAttention.md
 +++ b/attention/qsa_grouped_attention/docs/aclnnGenericBlockSparseAttention.md
 @@ -1,4 +1,4 @@
@@ -792,7 +789,7 @@ diff --git a/attention/generic_block_sparse_attention/docs/aclnnGenericBlockSpar
 similarity index 95%
 copy from attention/generic_block_sparse_attention/docs/aclnnGenericBlockSparseAttention_en.md
 copy to attention/qsa_grouped_attention/docs/aclnnGenericBlockSparseAttention_en.md
-index 4203b0a809061de31ff76019de98212fe4329e73..9e6939ac02a2bea3214b0c11b10cd42b509d877e 100644
+index 4203b0a80..9e6939ac0 100644
 --- a/attention/generic_block_sparse_attention/docs/aclnnGenericBlockSparseAttention_en.md
 +++ b/attention/qsa_grouped_attention/docs/aclnnGenericBlockSparseAttention_en.md
 @@ -1,4 +1,4 @@
@@ -943,335 +940,11 @@ index 4203b0a809061de31ff76019de98212fe4329e73..9e6939ac02a2bea3214b0c11b10cd42b
  
    ret = aclrtSynchronizeStream(stream);
    CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
-diff --git a/attention/generic_block_sparse_attention/docs/torchapi_generic_block_sparse_attention.md b/attention/qsa_grouped_attention/docs/torchapi_qsa_grouped_attention.md
-similarity index 93%
-copy from attention/generic_block_sparse_attention/docs/torchapi_generic_block_sparse_attention.md
-copy to attention/qsa_grouped_attention/docs/torchapi_qsa_grouped_attention.md
-index e4f6627d9a8e5fcb95772ce4e33aaaf43799a50e..6a204164274c55508726010becdc6c381f02f340 100644
---- a/attention/generic_block_sparse_attention/docs/torchapi_generic_block_sparse_attention.md
-+++ b/attention/qsa_grouped_attention/docs/torchapi_qsa_grouped_attention.md
-@@ -1,4 +1,4 @@
--# generic_block_sparse_attention
-+# qsa_grouped_attention
- 
- ## 产品支持情况
- 
-@@ -25,13 +25,13 @@
- 
- - **接口功能**：
- 
--  `generic_block_sparse_attention`是基于`TorchNPU`的`cann_ops_transformer`扩展接口，用于调用`GenericBlockSparseAttention`算子完成任意粒度块稀疏注意力计算。
-+  `qsa_grouped_attention`是基于`TorchNPU`的`cann_ops_transformer`扩展接口，用于调用`QsaGroupedAttention`算子完成任意粒度块稀疏注意力计算。
- 
--  `generic_block_sparse_attention_metadata`是`generic_block_sparse_attention`的元数据生成接口，用于在主算子执行前生成metadata。metadata记录AI Core/AIVCore的任务切分结果，当前主算子必须传入配套metadata；虽然Python签名默认值为None，实际调用不支持省略，也不会自动生成metadata。典型调用流程如下：
-+  `qsa_grouped_attention_metadata`是`qsa_grouped_attention`的元数据生成接口，用于在主算子执行前生成metadata。metadata记录AI Core/AIVCore的任务切分结果，当前主算子必须传入配套metadata；虽然Python签名默认值为None，实际调用不支持省略，也不会自动生成metadata。典型调用流程如下：
- 
-   1. 准备`q`、`k`、`v`、`sparse_block_idx`、`sparse_block_count`等输入。
--  2. 调用`generic_block_sparse_attention_metadata`生成`metadata`。
--  3. 调用`generic_block_sparse_attention`，将上一步得到的`metadata`传入主算子。
-+  2. 调用`qsa_grouped_attention_metadata`生成`metadata`。
-+  3. 调用`qsa_grouped_attention`，将上一步得到的`metadata`传入主算子。
- 
- - **计算公式**：
- 
-@@ -50,10 +50,10 @@
- 
- ## 函数原型
- 
--调用generic_block_sparse_attention接口之前，请先调用前置接口generic_block_sparse_attention_metadata，完成generic_block_sparse_attention负载均衡的计算。
-+调用qsa_grouped_attention接口之前，请先调用前置接口qsa_grouped_attention_metadata，完成qsa_grouped_attention负载均衡的计算。
- 
- ```python
--cann_ops_transformer.generic_block_sparse_attention_metadata(
-+cann_ops_transformer.qsa_grouped_attention_metadata(
-     sparse_block_idx,
-     sparse_block_count,
-     num_heads_q,
-@@ -81,7 +81,7 @@ cann_ops_transformer.generic_block_sparse_attention_metadata(
- ```
- 
- ```python
--cann_ops_transformer.generic_block_sparse_attention(
-+cann_ops_transformer.qsa_grouped_attention(
-     q,
-     k,
-     v,
-@@ -119,7 +119,7 @@ cann_ops_transformer.generic_block_sparse_attention(
- 
- ## 枚举说明
- 
--`quant_mode` 、 `mask_mode` 与`residual_block_mode`在 Python 接口中支持传入 `IntEnum` 枚举或对应 int 值，枚举定义于 `cann_ops_transformer.ops.generic_block_sparse_attention`：
-+`quant_mode` 、 `mask_mode` 与`residual_block_mode`在 Python 接口中支持传入 `IntEnum` 枚举或对应 int 值，枚举定义于 `cann_ops_transformer.ops.qsa_grouped_attention`：
- 
- ### quant_mode 枚举
- 
-@@ -167,10 +167,9 @@ cann_ops_transformer.generic_block_sparse_attention(
- > [!NOTE]
- >
- > 当前仅支持 layout_sparse_pattern = 4。
--
- ## 参数说明
- 
--### generic_block_sparse_attention_metadata
-+### qsa_grouped_attention_metadata
- 
- | 参数名 | 参数类型 | 可选/必选 | 描述 | 数据类型 | 数据格式 | 维度 |
- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-@@ -197,7 +196,7 @@ cann_ops_transformer.generic_block_sparse_attention(
- | residual_block_mode | int/ResidualBlockMode | 可选 | 表示KV序列以blockShapeY为单位进行稀疏后，末尾块的状态，枚举定义见「residual_block_mode 枚举」 | int64 | - | - |
- | is_consistent_topk | bool | 可选 | 前置算子进行稀疏块选择时，同一batch同一head内每个Q块选择的KV块最大数量是否一致 | bool | - | - |
- 
--### generic_block_sparse_attention
-+### qsa_grouped_attention
- 
- | 参数名 | 参数类型 | 可选/必选 | 描述 | 数据类型 | 数据格式 | 维度 |
- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-@@ -207,7 +206,7 @@ cann_ops_transformer.generic_block_sparse_attention(
- | sparse_block_idx | Tensor | 必选 | 每个Q块选择的KV块索引 | int32 | ND | (KV_N, totalQBlocks, maxKvBlockCount) |
- | sparse_block_count | Tensor | 必选 | 每个Q块实际保留的KV块数量 | int32 | ND | (KV_N, totalQBlocks) |
- | block_shape | list[int] | 必选 | 稀疏块形状 `[block_x, block_y]` | int64 | - | 长度为2 |
--| metadata | Tensor | 必选 | 必须传入`generic_block_sparse_attention_metadata`生成的配套任务切分结果 | int32 | ND | (1024,) |
-+| metadata | Tensor | 必选 | 必须传入`qsa_grouped_attention_metadata`生成的配套任务切分结果 | int32 | ND | (1024,) |
- | attn_mask | Tensor | 可选 | 掩码矩阵 | bool | ND | - |
- | q_dequant_scale | Tensor | 可选 | query反量化缩放因子 | float32 | ND | - |
- | k_dequant_scale | Tensor | 可选 | key反量化缩放因子 | float32 | ND | - |
-@@ -235,17 +234,17 @@ cann_ops_transformer.generic_block_sparse_attention(
- 
- ## 返回值说明
- 
--### generic_block_sparse_attention_metadata
-+### qsa_grouped_attention_metadata
- 
- | 参数名 | 参数类型 | 可选/必选 | 描述 | 数据类型 | 数据格式 | 维度 |
- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
--| metadata | Tensor | 必选 | generic_block_sparse_attention的任务切分数据 | int32 | ND | (1024,) |
-+| metadata | Tensor | 必选 | qsa_grouped_attention的任务切分数据 | int32 | ND | (1024,) |
- 
--### generic_block_sparse_attention
-+### qsa_grouped_attention
- 
- | 参数名 | 参数类型 | 可选/必选 | 描述 | 数据类型 | 数据格式 | 维度 |
- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
--| attention_out | Tensor | 必选 | generic_block_sparse_attention的计算输出 | bfloat16/float16 | ND | TND: (Q_T,Q_N,D)；BSND: (B,Sq,Q_N,D)；BNSD: (B,Q_N,Sq,D) |
-+| attention_out | Tensor | 必选 | qsa_grouped_attention的计算输出 | bfloat16/float16 | ND | TND: (Q_T,Q_N,D)；BSND: (B,Sq,Q_N,D)；BNSD: (B,Q_N,Sq,D) |
- | softmax_lse | Tensor | 可选 | softmax的LSE结果 | float32 | ND | TND: (Q_T,Q_N,1)；BSND/BNSD: (B,Q_N,Sq,1)；或空 |
- 
- **说明**
-@@ -256,7 +255,7 @@ cann_ops_transformer.generic_block_sparse_attention(
- ## 约束说明
- 
- - 参数cu_seqlens_q、cu_seqlens_kv、seqused_q、seqused_kv、sparse_block_idx、sparse_block_count及block_table属于tensor。由于算子在Tiling阶段无法获取tensor的具体数值，tiling侧不对值进行校验，正确性需要用户自行保证。若上述参数传入非法值，会触发未定义行为（精度问题、非法内存访问导致的程序崩溃等）。
--- generic_block_sparse_attention_metadata和generic_block_sparse_attention的入参在调用时应该保持一致。由于算子分为两个接口分段调用，算子无法自行校验，正确性需要由用户自行保证。若接口传入参数不一致，会发生未定义行为（精度问题、非法内存访问导致的程序崩溃等）。
-+- qsa_grouped_attention_metadata和qsa_grouped_attention的入参在调用时应该保持一致。由于算子分为两个接口分段调用，算子无法自行校验，正确性需要由客户自行保证。若接口传入参数不一致，会发生未定义行为（精度问题、非法内存访问导致的程序崩溃等）。
- 
- ### 产品差异约束
- 
-@@ -270,7 +269,7 @@ cann_ops_transformer.generic_block_sparse_attention(
- - <term>Ascend 950PR&950DT系列产品</term> FP8量化场景：`head_dim`仅支持128，`layout_q/layout_kv`仅支持`TND/PA_BBND`，`mask_mode=1`、`residual_block_mode=0`、`block_shape=[1,128]`。
- <!-- end id9 -->
- <!-- npu="950,A3,910b" id10 -->
--- 稀疏索引最后一维容量：<term>Atlas A2系列产品</term>和<term>Atlas A3系列产品</term>非量化支持1～INT32_MAX，<term>Ascend 950PR&950DT系列产品</term>非量化FLOAT16/BFLOAT16支持1～INT32_MAX，<term>Ascend 950PR&950DT系列产品</term> FP8量化支持1～256；容量均须不小于稀疏块有效计数的最大值。
-+- 稀疏索引最后一维容量：<term>Atlas A2系列产品</term>和<term>Atlas A3系列产品</term>支持1～512，<term>Ascend 950PR&950DT系列产品</term>非量化FLOAT16/BFLOAT16支持1～INT32_MAX，<term>Ascend 950PR&950DT系列产品</term> FP8量化支持1～256；容量均须不小于稀疏块有效计数的最大值。
- <!-- end id10 -->
- <!-- npu="950,A3,910b" id11 -->
- - `quant_mode`：<term>Ascend 950PR&950DT系列产品</term>支持0（非量化）或5（FP8量化）；<term>Atlas A2系列产品</term>和<term>Atlas A3系列产品</term>仅支持0。
-@@ -567,7 +566,7 @@ cann_ops_transformer.generic_block_sparse_attention(
-                 </td>
-                 <td>当前必传</td>
-                 <td>无</td>
--                <td>必须使用与当前输入和属性配套的generic_block_sparse_attention_metadata输出</td>
-+                <td>必须使用与当前输入和属性配套的qsa_grouped_attention_metadata输出</td>
-             </tr>
-         </tbody>
-     </table>
-@@ -924,7 +923,7 @@ quant_mode参数解释见「quant_mode 枚举」。
- 
- ## 调用示例
- 
--- generic_block_sparse_attention_metadata + generic_block_sparse_attention联合调用示例（TND + PA_BBND）
-+- qsa_grouped_attention_metadata + qsa_grouped_attention联合调用示例（TND + PA_BBND）
- 
-     ```python
-     import math
-@@ -956,7 +955,7 @@ quant_mode参数解释见「quant_mode 枚举」。
-     block_table = torch.arange(num_blocks, dtype=torch.int32, device="npu").view(1, -1)
-     block_shape = [block_x, block_y]
- 
--    metadata = cann_ops_transformer.ops.generic_block_sparse_attention_metadata(
-+    metadata = cann_ops_transformer.ops.qsa_grouped_attention_metadata(
-         sparse_block_idx,
-         sparse_block_count,
-         Q_N,
-@@ -977,7 +976,7 @@ quant_mode参数解释见「quant_mode 枚举」。
-         is_consistent_topk=False,
-     )
- 
--    attention_out, softmax_lse = cann_ops_transformer.ops.generic_block_sparse_attention(
-+    attention_out, softmax_lse = cann_ops_transformer.ops.qsa_grouped_attention(
-         q,
-         k,
-         v,
-diff --git a/attention/generic_block_sparse_attention/docs/torchapi_generic_block_sparse_attention_en.md b/attention/qsa_grouped_attention/docs/torchapi_qsa_grouped_attention_en.md
-similarity index 93%
-copy from attention/generic_block_sparse_attention/docs/torchapi_generic_block_sparse_attention_en.md
-copy to attention/qsa_grouped_attention/docs/torchapi_qsa_grouped_attention_en.md
-index f1e93d1a8ad2f885323e8d3205c3e45cd9ed7c5f..f229feeb01c5f2016dc5e03b85b3bd6dac88f4a6 100644
---- a/attention/generic_block_sparse_attention/docs/torchapi_generic_block_sparse_attention_en.md
-+++ b/attention/qsa_grouped_attention/docs/torchapi_qsa_grouped_attention_en.md
-@@ -1,4 +1,4 @@
--# generic_block_sparse_attention
-+# qsa_grouped_attention
- 
- <!-- md-trans-meta sourceCommit=unknown translatedAt=2026-09-21T10:01:34.631Z -->
- 
-@@ -27,13 +27,13 @@
- 
- - **Description**:
- 
--  `generic_block_sparse_attention` is an extension API of `cann_ops_transformer` based on `TorchNPU`, used to call the `GenericBlockSparseAttention` operator to perform block sparse attention computation with arbitrary granularity.
-+  `qsa_grouped_attention` is an extension API of `cann_ops_transformer` based on `TorchNPU`, used to call the `QsaGroupedAttention` operator to perform block sparse attention computation with arbitrary granularity.
- 
--  `generic_block_sparse_attention_metadata` is the metadata generation API of `generic_block_sparse_attention`, used to generate metadata before the main operator is executed. The metadata records the task splitting result of AICore/AIVCore. The main operator can optionally pass in the metadata to optimize scheduling. The typical call flow is as follows:
-+  `qsa_grouped_attention_metadata` is the metadata generation API of `qsa_grouped_attention`, used to generate metadata before the main operator is executed. The metadata records the task splitting result of AICore/AIVCore. The main operator can optionally pass in the metadata to optimize scheduling. The typical call flow is as follows:
- 
-   1. Prepare inputs such as `q`, `k`, `v`, `sparse_block_idx`, and `sparse_block_count`.
--  2. Call `generic_block_sparse_attention_metadata` to generate `metadata`.
--  3. Call `generic_block_sparse_attention` and pass the `metadata` obtained in the previous step to the main operator.
-+  2. Call `qsa_grouped_attention_metadata` to generate `metadata`.
-+  3. Call `qsa_grouped_attention` and pass the `metadata` obtained in the previous step to the main operator.
- 
- - **Formula**:
- 
-@@ -52,10 +52,10 @@
- 
- ## Function Prototype
- 
--Before calling the generic_block_sparse_attention API, call the prerequisite API generic_block_sparse_attention_metadata first to complete the load balancing computation for generic_block_sparse_attention.
-+Before calling the qsa_grouped_attention API, call the prerequisite API qsa_grouped_attention_metadata first to complete the load balancing computation for qsa_grouped_attention.
- 
- ```python
--cann_ops_transformer.generic_block_sparse_attention_metadata(
-+cann_ops_transformer.qsa_grouped_attention_metadata(
-     sparse_block_idx,
-     sparse_block_count,
-     num_heads_q,
-@@ -81,7 +81,7 @@ cann_ops_transformer.generic_block_sparse_attention_metadata(
- ```
- 
- ```python
--cann_ops_transformer.generic_block_sparse_attention(
-+cann_ops_transformer.qsa_grouped_attention(
-     q,
-     k,
-     v,
-@@ -117,7 +117,7 @@ cann_ops_transformer.generic_block_sparse_attention(
- 
- ## Enumerations
- 
--`quant_mode` and `mask_mode` in the Python API support passing an `IntEnum` enumeration or the corresponding int value. The enumerations are defined in `cann_ops_transformer.ops.generic_block_sparse_attention`:
-+`quant_mode` and `mask_mode` in the Python API support passing an `IntEnum` enumeration or the corresponding int value. The enumerations are defined in `cann_ops_transformer.ops.qsa_grouped_attention`:
- 
- ### quant_mode Enumeration
- 
-@@ -144,7 +144,7 @@ cann_ops_transformer.generic_block_sparse_attention(
- 
- ## Parameters
- 
--### generic_block_sparse_attention_metadata
-+### qsa_grouped_attention_metadata
- 
- | Name | Type | Required/Optional | Description | Data Type | Data Format | Dimension |
- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-@@ -169,7 +169,7 @@ cann_ops_transformer.generic_block_sparse_attention(
- | win_left | int | Optional | Left boundary of the window. | int32 | - | - |
- | win_right | int | Optional | Right boundary of the window. | int32 | - | - |
- 
--### generic_block_sparse_attention
-+### qsa_grouped_attention
- 
- | Name | Type | Required/Optional | Description | Data Type | Data Format | Dimension |
- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-@@ -179,7 +179,7 @@ cann_ops_transformer.generic_block_sparse_attention(
- | sparse_block_idx | Tensor | Required | KV block index selected by each Q block | int32 | ND | (KV_N, totalQBlocks, topK) |
- | sparse_block_count | Tensor | Required | Number of KV blocks actually retained for each Q block | int32 | ND | (KV_N, totalQBlocks) |
- | block_shape | list[int] | Required | Sparse block shape `[block_x, block_y]` | int64 | - | length of 2 |
--| metadata | Tensor | Optional | Task split result generated by `generic_block_sparse_attention_metadata`. Passing it optimizes scheduling | int32 | ND | (1024,) |
-+| metadata | Tensor | Optional | Task split result generated by `qsa_grouped_attention_metadata`. Passing it optimizes scheduling | int32 | ND | (1024,) |
- | attn_mask | Tensor | Optional | Mask matrix | bool | ND | - |
- | q_dequant_scale | Tensor | Optional | query dequantization scale factor | float32/float8_e8m0 | ND | - |
- | k_dequant_scale | Tensor | Optional | key dequantization scale factor | float32/float8_e8m0 | ND | - |
-@@ -205,17 +205,17 @@ cann_ops_transformer.generic_block_sparse_attention(
- 
- ## Return Values
- 
--### generic_block_sparse_attention_metadata
-+### qsa_grouped_attention_metadata
- 
- | Name | Type | Required/Optional | Description | Data Type | Data Format | Dimension |
- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
--| metadata | Tensor | Required | Task splitting data of generic_block_sparse_attention | int32 | ND | (1024,) |
-+| metadata | Tensor | Required | Task splitting data of qsa_grouped_attention | int32 | ND | (1024,) |
- 
--### generic_block_sparse_attention
-+### qsa_grouped_attention
- 
- | Name | Type | Required/Optional | Description | Data Type | Data Format | Dimensions |
- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
--| attention_out | Tensor | Required | Computation output of generic_block_sparse_attention. | bfloat16/float16 | ND | (Q_T, Q_N, D) |
-+| attention_out | Tensor | Required | Computation output of qsa_grouped_attention. | bfloat16/float16 | ND | (Q_T, Q_N, D) |
- | softmax_lse | Tensor | Optional | LSE result of softmax. | float32 | ND | (Q_T, Q_N, 1) or empty |
- 
- **NOTE**
-@@ -226,7 +226,7 @@ cann_ops_transformer.generic_block_sparse_attention(
- ## Constraints
- 
- - Parameters cu_seqlens_q, cu_seqlens_kv, seqused_q, seqused_kv, sparse_block_idx, sparse_block_count, and block_table are tensors. The operator cannot obtain the specific values of these tensors during the Tiling phase. Therefore, the tiling side does not validate the values, and users must ensure their correctness. If invalid values are passed for the preceding parameters, undefined behavior may occur (such as accuracy issues or program crashes caused by invalid memory access).
--- The input parameters of generic_block_sparse_attention_metadata and generic_block_sparse_attention must be consistent during the call. The operator is called in two phases through two APIs and cannot perform the check itself. Customers must ensure correctness. If the parameters passed to the APIs are inconsistent, undefined behavior may occur (such as accuracy issues or program crashes caused by invalid memory access).
-+- The input parameters of qsa_grouped_attention_metadata and qsa_grouped_attention must be consistent during the call. The operator is called in two phases through two APIs and cannot perform the check itself. Customers must ensure correctness. If the parameters passed to the APIs are inconsistent, undefined behavior may occur (such as accuracy issues or program crashes caused by invalid memory access).
- 
- ### Feature Parameter Group
- 
-@@ -489,7 +489,7 @@ In the constraints, the definitions of common fields are as follows:
-                 </td>
-                 <td>Optional Parameter</td>
-                 <td>None</td>
--                <td>If passed, it must be consistent with the result generated by generic_block_sparse_attention_metadata.</td>
-+                <td>If passed, it must be consistent with the result generated by qsa_grouped_attention_metadata.</td>
-             </tr>
-         </tbody>
-     </table>
-@@ -824,7 +824,7 @@ For details about the quant_mode parameter, see the quant_mode enumeration.
- 
- ## Example
- 
--- Example of calling generic_block_sparse_attention_metadata and generic_block_sparse_attention together (TND + PA_BBND)
-+- Example of calling qsa_grouped_attention_metadata and qsa_grouped_attention together (TND + PA_BBND)
- 
-     ```python
-     import math
-@@ -856,7 +856,7 @@ For details about the quant_mode parameter, see the quant_mode enumeration.
-     block_table = torch.arange(num_blocks, dtype=torch.int32, device="npu").view(1, -1)
-     block_shape = [block_x, block_y]
- 
--    metadata = cann_ops_transformer.ops.generic_block_sparse_attention_metadata(
-+    metadata = cann_ops_transformer.ops.qsa_grouped_attention_metadata(
-         sparse_block_idx,
-         sparse_block_count,
-         Q_N,
-@@ -875,7 +875,7 @@ For details about the quant_mode parameter, see the quant_mode enumeration.
-         softmax_precision=1,
-     )
- 
--    attention_out, softmax_lse = cann_ops_transformer.ops.generic_block_sparse_attention(
-+    attention_out, softmax_lse = cann_ops_transformer.ops.qsa_grouped_attention(
-         q,
-         k,
-         v,
 diff --git a/attention/generic_block_sparse_attention/examples/test_aclnn_generic_block_sparse_attention.cpp b/attention/qsa_grouped_attention/examples/test_aclnn_qsa_grouped_attention.cpp
 similarity index 93%
 copy from attention/generic_block_sparse_attention/examples/test_aclnn_generic_block_sparse_attention.cpp
 copy to attention/qsa_grouped_attention/examples/test_aclnn_qsa_grouped_attention.cpp
-index 7580aeba6d2b9bf30eba71db6e4a98cd2b5c60bc..c89090bdd4ec86a9ee5a726f3fee98fa6a8181e2 100644
+index 7580aeba6..c89090bdd 100644
 --- a/attention/generic_block_sparse_attention/examples/test_aclnn_generic_block_sparse_attention.cpp
 +++ b/attention/qsa_grouped_attention/examples/test_aclnn_qsa_grouped_attention.cpp
 @@ -9,8 +9,8 @@
@@ -1352,7 +1025,7 @@ diff --git a/attention/generic_block_sparse_attention/op_host/CMakeLists.txt b/a
 similarity index 87%
 copy from attention/generic_block_sparse_attention/op_host/CMakeLists.txt
 copy to attention/qsa_grouped_attention/op_host/CMakeLists.txt
-index 9c2398148de335799a7bd6a846ebe577c0cd4c89..32b7229f4b43037af9863b9d504017afb176105d 100644
+index 9c2398148..32b7229f4 100644
 --- a/attention/generic_block_sparse_attention/op_host/CMakeLists.txt
 +++ b/attention/qsa_grouped_attention/op_host/CMakeLists.txt
 @@ -12,13 +12,13 @@ add_op_to_compiled_list()
@@ -1382,7 +1055,7 @@ diff --git a/attention/generic_block_sparse_attention/op_host/op_api/aclnn_gener
 similarity index 96%
 copy from attention/generic_block_sparse_attention/op_host/op_api/aclnn_generic_block_sparse_attention.cpp
 copy to attention/qsa_grouped_attention/op_host/op_api/aclnn_qsa_grouped_attention.cpp
-index 94e8c8ebf3ad03ec79051748f232d23fe4f202e4..b096a03aa1ef3f16124d132bd528a625cf8b478c 100644
+index 94e8c8ebf..b096a03aa 100644
 --- a/attention/generic_block_sparse_attention/op_host/op_api/aclnn_generic_block_sparse_attention.cpp
 +++ b/attention/qsa_grouped_attention/op_host/op_api/aclnn_qsa_grouped_attention.cpp
 @@ -8,9 +8,9 @@
@@ -1461,7 +1134,7 @@ diff --git a/attention/generic_block_sparse_attention/op_host/op_api/aclnn_gener
 similarity index 85%
 copy from attention/generic_block_sparse_attention/op_host/op_api/aclnn_generic_block_sparse_attention.h
 copy to attention/qsa_grouped_attention/op_host/op_api/aclnn_qsa_grouped_attention.h
-index bf96006a02f1e9732dd72cf609038dac73099df8..34b1657d6424360831e907494a8abb51d4f56724 100644
+index bf96006a0..34b1657d6 100644
 --- a/attention/generic_block_sparse_attention/op_host/op_api/aclnn_generic_block_sparse_attention.h
 +++ b/attention/qsa_grouped_attention/op_host/op_api/aclnn_qsa_grouped_attention.h
 @@ -8,8 +8,8 @@
@@ -1503,7 +1176,7 @@ diff --git a/attention/generic_block_sparse_attention/op_host/op_api/generic_blo
 similarity index 72%
 copy from attention/generic_block_sparse_attention/op_host/op_api/generic_block_sparse_attention.cpp
 copy to attention/qsa_grouped_attention/op_host/op_api/qsa_grouped_attention.cpp
-index 17ca98ed6bff021146a5de846fb8e120e54e4fe5..f5a8f341b3d5c47dec908e6d983d5129f3a16b52 100644
+index 17ca98ed6..f5a8f341b 100644
 --- a/attention/generic_block_sparse_attention/op_host/op_api/generic_block_sparse_attention.cpp
 +++ b/attention/qsa_grouped_attention/op_host/op_api/qsa_grouped_attention.cpp
 @@ -8,18 +8,19 @@
@@ -1594,7 +1267,7 @@ diff --git a/attention/generic_block_sparse_attention/op_host/op_api/generic_blo
 similarity index 89%
 copy from attention/generic_block_sparse_attention/op_host/op_api/generic_block_sparse_attention.h
 copy to attention/qsa_grouped_attention/op_host/op_api/qsa_grouped_attention.h
-index de3436567153ce1eae72d25d96b037683252136e..8a2c77e6bb581bb1df27193ca2d83d63dc15b0d9 100644
+index de3436567..8a2c77e6b 100644
 --- a/attention/generic_block_sparse_attention/op_host/op_api/generic_block_sparse_attention.h
 +++ b/attention/qsa_grouped_attention/op_host/op_api/qsa_grouped_attention.h
 @@ -8,15 +8,15 @@
@@ -1626,7 +1299,7 @@ diff --git a/attention/generic_block_sparse_attention/op_host/generic_block_spar
 similarity index 88%
 copy from attention/generic_block_sparse_attention/op_host/generic_block_sparse_attention_def.cpp
 copy to attention/qsa_grouped_attention/op_host/qsa_grouped_attention_def.cpp
-index dd493da65b3bd283c3a88229c715a609b781179f..d3894b6904c8509add169126925aae65acc0146a 100644
+index dd493da65..d3894b690 100644
 --- a/attention/generic_block_sparse_attention/op_host/generic_block_sparse_attention_def.cpp
 +++ b/attention/qsa_grouped_attention/op_host/qsa_grouped_attention_def.cpp
 @@ -12,98 +12,98 @@
@@ -1760,7 +1433,7 @@ diff --git a/attention/generic_block_sparse_attention/op_host/generic_block_spar
 similarity index 94%
 copy from attention/generic_block_sparse_attention/op_host/generic_block_sparse_attention_infershape.cpp
 copy to attention/qsa_grouped_attention/op_host/qsa_grouped_attention_infershape.cpp
-index 868c94502c7e0c9860d46feb236ee5523ee6e847..e03504185b378c821d87834d4420d74e9a9c5a84 100644
+index 868c94502..e03504185 100644
 --- a/attention/generic_block_sparse_attention/op_host/generic_block_sparse_attention_infershape.cpp
 +++ b/attention/qsa_grouped_attention/op_host/qsa_grouped_attention_infershape.cpp
 @@ -64,14 +64,14 @@ static void SetEmptyLseShape(gert::Shape* softmaxLseShape)
@@ -1810,7 +1483,7 @@ diff --git a/attention/generic_block_sparse_attention/op_host/generic_block_spar
 similarity index 87%
 copy from attention/generic_block_sparse_attention/op_host/generic_block_sparse_attention_tiling.cpp
 copy to attention/qsa_grouped_attention/op_host/qsa_grouped_attention_tiling.cpp
-index 052ed86262683ba97ab1ae4be2753de428d62bce..d5097f3e5accfc6ff48962967c83f1407727769a 100644
+index 052ed8626..d5097f3e5 100644
 --- a/attention/generic_block_sparse_attention/op_host/generic_block_sparse_attention_tiling.cpp
 +++ b/attention/qsa_grouped_attention/op_host/qsa_grouped_attention_tiling.cpp
 @@ -8,7 +8,7 @@
@@ -2193,7 +1866,7 @@ diff --git a/attention/generic_block_sparse_attention/op_host/generic_block_spar
 similarity index 91%
 copy from attention/generic_block_sparse_attention/op_host/generic_block_sparse_attention_tiling.h
 copy to attention/qsa_grouped_attention/op_host/qsa_grouped_attention_tiling.h
-index 796ef6e5373a9e0c90c9a221ae95aceb3c0b2fd0..c14db1a1e89e8309888b9357d49ecd2f1c17dc7a 100644
+index 796ef6e53..c14db1a1e 100644
 --- a/attention/generic_block_sparse_attention/op_host/generic_block_sparse_attention_tiling.h
 +++ b/attention/qsa_grouped_attention/op_host/qsa_grouped_attention_tiling.h
 @@ -8,8 +8,8 @@
@@ -2275,7 +1948,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/arch22/kernel_ut
 similarity index 91%
 copy from attention/generic_block_sparse_attention/op_kernel/arch22/kernel_utils.hpp
 copy to attention/qsa_grouped_attention/op_kernel/arch22/kernel_utils.hpp
-index 61a12df86b9f0ea7b171f8b267909c8b73a02afd..ee8e5c0eff0ac0151de52b470a1616a7ffbde65a 100644
+index 61a12df86..ee8e5c0ef 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/arch22/kernel_utils.hpp
 +++ b/attention/qsa_grouped_attention/op_kernel/arch22/kernel_utils.hpp
 @@ -46,13 +46,15 @@ struct GbsaKernelParamsArch22 {
@@ -2309,7 +1982,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/arch22/generic_b
 similarity index 97%
 copy from attention/generic_block_sparse_attention/op_kernel/arch22/generic_block_sparse_attention_fd_combine_arch22.h
 copy to attention/qsa_grouped_attention/op_kernel/arch22/qsa_grouped_attention_fd_combine_arch22.h
-index c2a0d60cb13a14d4dd401315e8d89fbe061ee84d..7fa0eaeab5ed8af2867f3e02854b2b6bc914a595 100644
+index c2a0d60cb..7fa0eaeab 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/arch22/generic_block_sparse_attention_fd_combine_arch22.h
 +++ b/attention/qsa_grouped_attention/op_kernel/arch22/qsa_grouped_attention_fd_combine_arch22.h
 @@ -8,20 +8,20 @@
@@ -2365,7 +2038,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/arch22/generic_b
 similarity index 81%
 copy from attention/generic_block_sparse_attention/op_kernel/arch22/generic_block_sparse_attention_kernel_arch22.h
 copy to attention/qsa_grouped_attention/op_kernel/arch22/qsa_grouped_attention_kernel_arch22.h
-index fb3fb491471470326b838660bb7ecee909badc7c..f48418a3b2766d957d60e954ea91599f07660a37 100644
+index fb3fb4914..f48418a3b 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/arch22/generic_block_sparse_attention_kernel_arch22.h
 +++ b/attention/qsa_grouped_attention/op_kernel/arch22/qsa_grouped_attention_kernel_arch22.h
 @@ -8,16 +8,16 @@
@@ -2700,7 +2373,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/arch35/kernel_ut
 similarity index 67%
 copy from attention/generic_block_sparse_attention/op_kernel/arch35/kernel_utils.hpp
 copy to attention/qsa_grouped_attention/op_kernel/arch35/kernel_utils.hpp
-index 415ccf2046680ecf68d8a6056e1a71cbf1554ca3..27bda81c6714c4baea030ac0db3779f66c9e52fd 100644
+index 415ccf204..27bda81c6 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/arch35/kernel_utils.hpp
 +++ b/attention/qsa_grouped_attention/op_kernel/arch35/kernel_utils.hpp
 @@ -82,6 +82,55 @@ struct GbsaKernelParamsArch35 {
@@ -2763,7 +2436,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/arch35/generic_b
 similarity index 97%
 copy from attention/generic_block_sparse_attention/op_kernel/arch35/generic_block_sparse_attention_fd_combine_arch35.h
 copy to attention/qsa_grouped_attention/op_kernel/arch35/qsa_grouped_attention_fd_combine_arch35.h
-index ec396917b3a2a100083a6d2ce7bc43c2b2283cd5..540c0eee487d3fe9b8ede8fc27269aed0c5d3bac 100644
+index ec396917b..540c0eee4 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/arch35/generic_block_sparse_attention_fd_combine_arch35.h
 +++ b/attention/qsa_grouped_attention/op_kernel/arch35/qsa_grouped_attention_fd_combine_arch35.h
 @@ -8,18 +8,18 @@
@@ -2817,7 +2490,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/arch35/generic_b
 similarity index 98%
 copy from attention/generic_block_sparse_attention/op_kernel/arch35/generic_block_sparse_attention_kernel_arch35.h
 copy to attention/qsa_grouped_attention/op_kernel/arch35/qsa_grouped_attention_kernel_arch35.h
-index b17272dec2282093f12bda1ec0ca4a77dd5020f1..76c2ac158d93d344ee75b77db134b0d744d76798 100644
+index b17272dec..76c2ac158 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/arch35/generic_block_sparse_attention_kernel_arch35.h
 +++ b/attention/qsa_grouped_attention/op_kernel/arch35/qsa_grouped_attention_kernel_arch35.h
 @@ -10,9 +10,9 @@
@@ -2885,7 +2558,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/arch35/generic_b
 similarity index 52%
 copy from attention/generic_block_sparse_attention/op_kernel/arch35/generic_block_sparse_attention_kernel_arch35.h
 copy to attention/qsa_grouped_attention/op_kernel/arch35/qsa_grouped_attention_kernel_arch35_full_quant.h
-index b17272dec2282093f12bda1ec0ca4a77dd5020f1..0bbc0bb056b41273cf6ba3c06ff921597652f9de 100644
+index b17272dec..0bbc0bb05 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/arch35/generic_block_sparse_attention_kernel_arch35.h
 +++ b/attention/qsa_grouped_attention/op_kernel/arch35/qsa_grouped_attention_kernel_arch35_full_quant.h
 @@ -1,28 +1,30 @@
@@ -3749,7 +3422,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/attn_infra/epilo
 similarity index 66%
 copy from attention/generic_block_sparse_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_online_softmax.hpp
 copy to attention/qsa_grouped_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_online_softmax.hpp
-index d355a312c97dc8fff0a17d8f824e470b9ff19384..6d09bc120246749406b286d597e1a645329eb25f 100644
+index d355a312c..6d09bc120 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_online_softmax.hpp
 +++ b/attention/qsa_grouped_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_online_softmax.hpp
 @@ -47,6 +47,26 @@ public:
@@ -4327,7 +4000,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/attn_infra/epilo
 similarity index 99%
 copy from attention/generic_block_sparse_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_online_softmax_low_prec.hpp
 copy to attention/qsa_grouped_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_online_softmax_low_prec.hpp
-index 03397255fb06b3b9b09ff132820402e8e46f4234..6e59e13c913dc4e05f35d6f52873f17e99cdf6fa 100644
+index 03397255f..6e59e13c9 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_online_softmax_low_prec.hpp
 +++ b/attention/qsa_grouped_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_online_softmax_low_prec.hpp
 @@ -94,6 +94,11 @@ public:
@@ -4346,7 +4019,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/attn_infra/epilo
 similarity index 90%
 copy from attention/generic_block_sparse_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_rescale_o.hpp
 copy to attention/qsa_grouped_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_rescale_o.hpp
-index 240958a30ebc431cbb3edf10b50bf918dd700187..490cc61090cc311b5a9596916de8a78cc2cf2181 100644
+index 240958a30..490cc6109 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_rescale_o.hpp
 +++ b/attention/qsa_grouped_attention/op_kernel/attn_infra/epilogue/block/block_epilogue_rescale_o.hpp
 @@ -76,7 +76,7 @@ public:
@@ -4538,7 +4211,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/attn_infra/epilo
 similarity index 96%
 copy from attention/generic_block_sparse_attention/op_kernel/attn_infra/epilogue/block/gbsa_block_epilogue_prepare_kv_offsets_arch35.hpp
 copy to attention/qsa_grouped_attention/op_kernel/attn_infra/epilogue/block/gbsa_block_epilogue_prepare_kv_offsets_arch35.hpp
-index 4db71c532a87d044fec7a315fb6b9db860471db9..b5552cb18336512a98886368d88db640c5aabc28 100644
+index 4db71c532..b5552cb18 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/attn_infra/epilogue/block/gbsa_block_epilogue_prepare_kv_offsets_arch35.hpp
 +++ b/attention/qsa_grouped_attention/op_kernel/attn_infra/epilogue/block/gbsa_block_epilogue_prepare_kv_offsets_arch35.hpp
 @@ -18,10 +18,10 @@
@@ -4584,7 +4257,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/attn_infra/epilo
 similarity index 84%
 copy from attention/generic_block_sparse_attention/op_kernel/attn_infra/epilogue/gbsa_epilogue_dispatch_policy.hpp
 copy to attention/qsa_grouped_attention/op_kernel/attn_infra/epilogue/gbsa_epilogue_dispatch_policy.hpp
-index 2c3f4f80a457bf54971a73357227b1c7d154ccc7..14b2184a41e144e03371ad0276a5c66f87567f0e 100644
+index 2c3f4f80a..14b2184a4 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/attn_infra/epilogue/gbsa_epilogue_dispatch_policy.hpp
 +++ b/attention/qsa_grouped_attention/op_kernel/attn_infra/epilogue/gbsa_epilogue_dispatch_policy.hpp
 @@ -41,15 +41,12 @@ struct EpilogueAtlasA2RescaleO {
@@ -4649,7 +4322,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/attn_infra/gemm/
 similarity index 71%
 copy from attention/generic_block_sparse_attention/op_kernel/attn_infra/gemm/block/block_mmad_pv.hpp
 copy to attention/qsa_grouped_attention/op_kernel/attn_infra/gemm/block/block_mmad_pv.hpp
-index 0e970ff9ef5f7101238ab76e3f753544c1065389..d637d38d4ec50239fbabb5de5b18fa77951d1026 100644
+index 0e970ff9e..d637d38d4 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/attn_infra/gemm/block/block_mmad_pv.hpp
 +++ b/attention/qsa_grouped_attention/op_kernel/attn_infra/gemm/block/block_mmad_pv.hpp
 @@ -120,13 +120,14 @@ public:
@@ -4830,7 +4503,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/attn_infra/gemm/
 similarity index 85%
 copy from attention/generic_block_sparse_attention/op_kernel/attn_infra/gemm/block/block_mmad_qk.hpp
 copy to attention/qsa_grouped_attention/op_kernel/attn_infra/gemm/block/block_mmad_qk.hpp
-index a28aa82daaa5670b7050a2abf23be48d05adb001..88d508932d096fcfd8a6afd4ec75c604abb8c12c 100644
+index a28aa82da..88d508932 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/attn_infra/gemm/block/block_mmad_qk.hpp
 +++ b/attention/qsa_grouped_attention/op_kernel/attn_infra/gemm/block/block_mmad_qk.hpp
 @@ -269,59 +269,63 @@ public:
@@ -5042,7 +4715,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/kernel_common.hp
 similarity index 87%
 copy from attention/generic_block_sparse_attention/op_kernel/kernel_common.hpp
 copy to attention/qsa_grouped_attention/op_kernel/kernel_common.hpp
-index 820574f1bdfc8e6abbfe2c5697fcadf82727c31d..fd02470e9cb946c78c2871e671b3a5ac2e6ea6ab 100644
+index 820574f1b..fd02470e9 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/kernel_common.hpp
 +++ b/attention/qsa_grouped_attention/op_kernel/kernel_common.hpp
 @@ -35,9 +35,9 @@ struct GbsaMmPhaseL1Tiling {
@@ -5076,7 +4749,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/generic_block_sp
 similarity index 99%
 copy from attention/generic_block_sparse_attention/op_kernel/generic_block_sparse_attention.cpp
 copy to attention/qsa_grouped_attention/op_kernel/qsa_grouped_attention.cpp
-index d4ee8a520449ee8d451691340ee81ebe4746e3bf..435c0f28f311d0ba6f5190509ef730ac44dd63c8 100644
+index d4ee8a520..435c0f28f 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/generic_block_sparse_attention.cpp
 +++ b/attention/qsa_grouped_attention/op_kernel/qsa_grouped_attention.cpp
 @@ -10,10 +10,10 @@
@@ -5247,7 +4920,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/generic_block_sp
 similarity index 92%
 copy from attention/generic_block_sparse_attention/op_kernel/generic_block_sparse_attention_fd_utils.h
 copy to attention/qsa_grouped_attention/op_kernel/qsa_grouped_attention_fd_utils.h
-index 62f5bfd9da7a176cb336b9c6f894a4268a092078..8520952baa2db0bcd0d96e49dbbb655351f31779 100644
+index 62f5bfd9d..8520952ba 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/generic_block_sparse_attention_fd_utils.h
 +++ b/attention/qsa_grouped_attention/op_kernel/qsa_grouped_attention_fd_utils.h
 @@ -8,10 +8,10 @@
@@ -5329,7 +5002,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/generic_block_sp
 similarity index 68%
 copy from attention/generic_block_sparse_attention/op_kernel/generic_block_sparse_attention_kernel_interface.cpp
 copy to attention/qsa_grouped_attention/op_kernel/qsa_grouped_attention_kernel_interface.cpp
-index 74af22cd0d659042176d269f2bd1b41fb0cd5962..1e21ddfeab16eabf92b249745c04d35b82face11 100644
+index 74af22cd0..1e21ddfea 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/generic_block_sparse_attention_kernel_interface.cpp
 +++ b/attention/qsa_grouped_attention/op_kernel/qsa_grouped_attention_kernel_interface.cpp
 @@ -9,15 +9,16 @@
@@ -5555,7 +5228,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/generic_block_sp
 similarity index 96%
 copy from attention/generic_block_sparse_attention/op_kernel/generic_block_sparse_attention_metadata_kernel.h
 copy to attention/qsa_grouped_attention/op_kernel/qsa_grouped_attention_metadata_kernel.h
-index 1d916f8c05731510831096979b925046fed7d96a..3bf61a71c398c716ca1f75c6dbf66e79b53a0982 100644
+index 1d916f8c0..3bf61a71c 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/generic_block_sparse_attention_metadata_kernel.h
 +++ b/attention/qsa_grouped_attention/op_kernel/qsa_grouped_attention_metadata_kernel.h
 @@ -8,8 +8,8 @@
@@ -5579,7 +5252,7 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/generic_block_sp
 similarity index 99%
 copy from attention/generic_block_sparse_attention/op_kernel/generic_block_sparse_attention_tilingkey.h
 copy to attention/qsa_grouped_attention/op_kernel/qsa_grouped_attention_tilingkey.h
-index 062777689f216059516b7e1a02745e5ac590fe6b..2a4cd5f19bd65b31b15765dc4017ae4a638443f3 100644
+index 062777689..2a4cd5f19 100644
 --- a/attention/generic_block_sparse_attention/op_kernel/generic_block_sparse_attention_tilingkey.h
 +++ b/attention/qsa_grouped_attention/op_kernel/qsa_grouped_attention_tilingkey.h
 @@ -8,8 +8,8 @@
@@ -5631,23 +5304,23 @@ diff --git a/attention/generic_block_sparse_attention/op_kernel/tla/numeric/gbsa
 similarity index 100%
 copy from attention/generic_block_sparse_attention/op_kernel/tla/numeric/gbsa_tla_math.hpp
 copy to attention/qsa_grouped_attention/op_kernel/tla/numeric/gbsa_tla_math.hpp
-diff --git a/attention/generic_block_sparse_attention/tests/CMakeLists.txt b/attention/qsa_grouped_attention/tests/CMakeLists.txt
+diff --git a/attention/attention_worker_scheduler/tests/ut/CMakeLists.txt b/attention/qsa_grouped_attention/tests/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention/tests/CMakeLists.txt
+copy from attention/attention_worker_scheduler/tests/ut/CMakeLists.txt
 copy to attention/qsa_grouped_attention/tests/CMakeLists.txt
-diff --git a/attention/generic_block_sparse_attention/tests/CMakeLists.txt b/attention/qsa_grouped_attention/tests/ut/CMakeLists.txt
+diff --git a/attention/attention_worker_scheduler/tests/ut/CMakeLists.txt b/attention/qsa_grouped_attention/tests/ut/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention/tests/CMakeLists.txt
+copy from attention/attention_worker_scheduler/tests/ut/CMakeLists.txt
 copy to attention/qsa_grouped_attention/tests/ut/CMakeLists.txt
-diff --git a/attention/generic_block_sparse_attention/tests/ut/op_api/CMakeLists.txt b/attention/qsa_grouped_attention/tests/ut/op_api/CMakeLists.txt
+diff --git a/attention/block_attn_res_update/tests/ut/op_api/CMakeLists.txt b/attention/qsa_grouped_attention/tests/ut/op_api/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention/tests/ut/op_api/CMakeLists.txt
+copy from attention/block_attn_res_update/tests/ut/op_api/CMakeLists.txt
 copy to attention/qsa_grouped_attention/tests/ut/op_api/CMakeLists.txt
 diff --git a/attention/generic_block_sparse_attention/tests/ut/op_api/test_aclnn_generic_block_sparse_attention.cpp b/attention/qsa_grouped_attention/tests/ut/op_api/test_aclnn_qsa_grouped_attention.cpp
 similarity index 94%
 copy from attention/generic_block_sparse_attention/tests/ut/op_api/test_aclnn_generic_block_sparse_attention.cpp
 copy to attention/qsa_grouped_attention/tests/ut/op_api/test_aclnn_qsa_grouped_attention.cpp
-index 7821fc46ba1d966a5ea6b575ebfb47feb3cf43e2..457b3eea4417b66cf25fd04f1d719741d657d904 100644
+index 7821fc46b..457b3eea4 100644
 --- a/attention/generic_block_sparse_attention/tests/ut/op_api/test_aclnn_generic_block_sparse_attention.cpp
 +++ b/attention/qsa_grouped_attention/tests/ut/op_api/test_aclnn_qsa_grouped_attention.cpp
 @@ -14,7 +14,7 @@
@@ -6021,15 +5694,15 @@ index 7821fc46ba1d966a5ea6b575ebfb47feb3cf43e2..457b3eea4417b66cf25fd04f1d719741
                          INPUT(query, key, value, sparseBlockIdx, sparseBlockCount, metadata, nullptr, nullptr, nullptr,
                                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, blockTable, blockShape, layoutQ,
                                layoutKv, kLayoutSparse, kScale, 1, 0, 0.0, 0, -1, -1, 0, 0, false),
-diff --git a/attention/generic_block_sparse_attention/tests/ut/op_host/CMakeLists.txt b/attention/qsa_grouped_attention/tests/ut/op_host/CMakeLists.txt
+diff --git a/attention/block_sparse_attention/tests/ut/op_host/CMakeLists.txt b/attention/qsa_grouped_attention/tests/ut/op_host/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention/tests/ut/op_host/CMakeLists.txt
+copy from attention/block_sparse_attention/tests/ut/op_host/CMakeLists.txt
 copy to attention/qsa_grouped_attention/tests/ut/op_host/CMakeLists.txt
 diff --git a/attention/generic_block_sparse_attention/tests/ut/op_host/test_generic_block_sparse_attention_infershape.cpp b/attention/qsa_grouped_attention/tests/ut/op_host/test_qsa_grouped_attention_infershape.cpp
 similarity index 84%
 copy from attention/generic_block_sparse_attention/tests/ut/op_host/test_generic_block_sparse_attention_infershape.cpp
 copy to attention/qsa_grouped_attention/tests/ut/op_host/test_qsa_grouped_attention_infershape.cpp
-index d540095ff01102c148d9e1982c3c28876e950811..f7b52a818ba35847027614daac055c87f7c15dd3 100644
+index d540095ff..f7b52a818 100644
 --- a/attention/generic_block_sparse_attention/tests/ut/op_host/test_generic_block_sparse_attention_infershape.cpp
 +++ b/attention/qsa_grouped_attention/tests/ut/op_host/test_qsa_grouped_attention_infershape.cpp
 @@ -20,15 +20,15 @@
@@ -6252,7 +5925,7 @@ diff --git a/attention/generic_block_sparse_attention/tests/ut/op_host/test_gene
 similarity index 64%
 copy from attention/generic_block_sparse_attention/tests/ut/op_host/test_generic_block_sparse_attention_tiling.cpp
 copy to attention/qsa_grouped_attention/tests/ut/op_host/test_qsa_grouped_attention_tiling.cpp
-index 68f1853e0a138d8504b552f4c1cd83fb70a43a69..9c90f9792dea4079014a00262030032f71c99e00 100644
+index 68f1853e0..9c90f9792 100644
 --- a/attention/generic_block_sparse_attention/tests/ut/op_host/test_generic_block_sparse_attention_tiling.cpp
 +++ b/attention/qsa_grouped_attention/tests/ut/op_host/test_qsa_grouped_attention_tiling.cpp
 @@ -8,7 +8,6 @@
@@ -7675,260 +7348,15 @@ index 68f1853e0a138d8504b552f4c1cd83fb70a43a69..9c90f9792dea4079014a00262030032f
                                                      MakeAttrs(mask, 0, precision, 1, 0.0f, -1, -1, 4, "TND",
                                                                paged ? "PA_BBND" : "TND", residual),
                                                      &compileInfo, "Ascend910B", 40, 196608);
-diff --git a/attention/qsa_grouped_attention/torch_extension/__init__.py b/attention/qsa_grouped_attention/torch_extension/__init__.py
-new file mode 100644
-index 0000000000000000000000000000000000000000..95b238e5466e91e03a9059b539abee93467c8692
---- /dev/null
-+++ b/attention/qsa_grouped_attention/torch_extension/__init__.py
-@@ -0,0 +1,9 @@
-+__all__ = [
-+    "qsa_grouped_attention",
-+    "qsa_grouped_attention_metadata",
-+]
-+
-+from .qsa_grouped_attention import (
-+    qsa_grouped_attention,
-+    qsa_grouped_attention_metadata,
-+)
-diff --git a/attention/generic_block_sparse_attention/torch_extension/csrc/generic_block_sparse_attention.cpp b/attention/qsa_grouped_attention/torch_extension/csrc/qsa_grouped_attention.cpp
-similarity index 89%
-copy from attention/generic_block_sparse_attention/torch_extension/csrc/generic_block_sparse_attention.cpp
-copy to attention/qsa_grouped_attention/torch_extension/csrc/qsa_grouped_attention.cpp
-index edb99f65c6606ba8931c612d311822bebcca50b9..f7c00a69c5cd875ff92c935d31491121184a7cbb 100644
---- a/attention/generic_block_sparse_attention/torch_extension/csrc/generic_block_sparse_attention.cpp
-+++ b/attention/qsa_grouped_attention/torch_extension/csrc/qsa_grouped_attention.cpp
-@@ -23,7 +23,7 @@ enum QuantMode : int64_t {
-     FP8_E4M3_STATIC_CAST_P = 5,
- };
- 
--at::Tensor GenericBlockSparseAttentionMetadata(
-+at::Tensor QsaGroupedAttentionMetadata(
-     const at::Tensor& sparse_block_idx, const at::Tensor& sparse_block_count,
-     const c10::optional<at::Tensor>& cu_seqlens_q, const c10::optional<at::Tensor>& cu_seqlens_kv,
-     const c10::optional<at::Tensor>& seqused_q, const c10::optional<at::Tensor>& seqused_kv, int64_t max_seqlen_q,
-@@ -32,14 +32,14 @@ at::Tensor GenericBlockSparseAttentionMetadata(
-     int64_t softmax_precision, int64_t win_left, int64_t win_right, int64_t residual_block_mode,
-     bool is_consistent_topk, const at::Tensor& output)
- {
--    ACLNN_CMD(aclnnGenericBlockSparseAttentionMetadata, sparse_block_idx, sparse_block_count, cu_seqlens_q,
-+    ACLNN_CMD(aclnnQsaGroupedAttentionMetadata, sparse_block_idx, sparse_block_count, cu_seqlens_q,
-               cu_seqlens_kv, seqused_q, seqused_kv, max_seqlen_q, max_seqlen_kv, num_heads_q, num_heads_kv, head_dim,
-               block_shape, layout_q, layout_kv, layout_sparse_pattern, mask_mode, quant_mode, softmax_precision,
-               win_left, win_right, residual_block_mode, is_consistent_topk, output);
-     return output;
- }
- 
--std::tuple<at::Tensor, at::Tensor> GenericBlockSparseAttention(
-+std::tuple<at::Tensor, at::Tensor> QsaGroupedAttention(
-     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const at::Tensor& sparse_block_idx,
-     const at::Tensor& sparse_block_count, std::vector<int64_t> block_shape, const c10::optional<at::Tensor>& metadata,
-     const c10::optional<at::Tensor>& attn_mask, const c10::optional<at::Tensor>& q_dequant_scale,
-@@ -84,7 +84,7 @@ std::tuple<at::Tensor, at::Tensor> GenericBlockSparseAttention(
-     }
- 
-     const int64_t return_softmax_lse_flag = return_softmax_lse ? 1 : 0;
--    ACLNN_CMD(aclnnGenericBlockSparseAttention, q, k, v, sparse_block_idx, sparse_block_count, metadata, attn_mask,
-+    ACLNN_CMD(aclnnQsaGroupedAttention, q, k, v, sparse_block_idx, sparse_block_count, metadata, attn_mask,
-               q_dequant_scale, k_dequant_scale, v_dequant_scale, p_quant_scale, cu_seqlens_q, cu_seqlens_kv, seqused_q,
-               seqused_kv, block_table, block_shape_ref, layout_q, layout_kv, layout_sparse_pattern, softmax_scale,
-               mask_mode, quant_mode, dst_type_max, softmax_precision, win_left, win_right, return_softmax_lse_flag,
-@@ -96,7 +96,7 @@ std::tuple<at::Tensor, at::Tensor> GenericBlockSparseAttention(
- 
- PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
- {
--    m.def("generic_block_sparse_attention_metadata", &op_api::GenericBlockSparseAttentionMetadata,
--          "generic_block_sparse_attention_metadata");
--    m.def("generic_block_sparse_attention", &op_api::GenericBlockSparseAttention, "generic_block_sparse_attention");
-+    m.def("qsa_grouped_attention_metadata", &op_api::QsaGroupedAttentionMetadata,
-+          "qsa_grouped_attention_metadata");
-+    m.def("qsa_grouped_attention", &op_api::QsaGroupedAttention, "qsa_grouped_attention");
- }
-diff --git a/attention/generic_block_sparse_attention/torch_extension/generic_block_sparse_attention.py b/attention/qsa_grouped_attention/torch_extension/qsa_grouped_attention.py
-similarity index 88%
-copy from attention/generic_block_sparse_attention/torch_extension/generic_block_sparse_attention.py
-copy to attention/qsa_grouped_attention/torch_extension/qsa_grouped_attention.py
-index 266ec847d7dd525c0b0214263e9e8ba232261e9a..09e03b20be387104eeaa87cca6cb2e599c78b774 100644
---- a/attention/generic_block_sparse_attention/torch_extension/generic_block_sparse_attention.py
-+++ b/attention/qsa_grouped_attention/torch_extension/qsa_grouped_attention.py
-@@ -15,7 +15,7 @@ from torch.library import impl
- from cann_ops_transformer.op_builder import OpBuilder, get_as_library
- 
- GBSA_METADATA_SIZE = 1024
--GBSA_METADATA_OP_NAME = "generic_block_sparse_attention_metadata"
-+GBSA_METADATA_OP_NAME = "qsa_grouped_attention_metadata"
- 
- 
- class MaskMode(IntEnum):
-@@ -46,16 +46,16 @@ class ResidualBlockMode(IntEnum):
-     INCOMPLETE_BLK_KEPT_BUT_NOT_IN_SPARSE_BLK_IDX = 1
- 
- 
--class GenericBlockSparseAttentionOpBuilder(OpBuilder):
-+class QsaGroupedAttentionOpBuilder(OpBuilder):
-     def __init__(self):
--        super().__init__("generic_block_sparse_attention", category="attention")
-+        super().__init__("qsa_grouped_attention", category="attention")
- 
-     def sources(self):
--        return ["csrc/attention/generic_block_sparse_attention.cpp"]
-+        return ["csrc/attention/qsa_grouped_attention.cpp"]
- 
-     def schema(self):
-         return [
--            "generic_block_sparse_attention_metadata("
-+            "qsa_grouped_attention_metadata("
-             "Tensor sparse_block_idx, Tensor sparse_block_count, "
-             "int num_heads_q, int num_heads_kv, int head_dim, "
-             "int[] block_shape, *, Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_kv=None, "
-@@ -65,7 +65,7 @@ class GenericBlockSparseAttentionOpBuilder(OpBuilder):
-             "int? mask_mode=1, int? quant_mode=0, int? softmax_precision=1, "
-             "int? win_left=-1, int? win_right=-1, "
-             "int? residual_block_mode=0, bool is_consistent_topk=False) -> Tensor",
--            "generic_block_sparse_attention("
-+            "qsa_grouped_attention("
-             "Tensor q, Tensor k, Tensor v, "
-             "Tensor sparse_block_idx, Tensor sparse_block_count, "
-             "int[] block_shape, *, "
-@@ -99,7 +99,7 @@ class GenericBlockSparseAttentionOpBuilder(OpBuilder):
- 
-     def register_meta(self):
-         @torch.library.register_fake("cann_ops_transformer::" + GBSA_METADATA_OP_NAME)
--        def generic_block_sparse_attention_metadata_meta(
-+        def qsa_grouped_attention_metadata_meta(
-             sparse_block_idx: torch.Tensor,
-             sparse_block_count: torch.Tensor,
-             num_heads_q: int,
-@@ -129,7 +129,7 @@ class GenericBlockSparseAttentionOpBuilder(OpBuilder):
-             return torch.empty((GBSA_METADATA_SIZE,), dtype=torch.int32, device="meta")
- 
-         @impl(get_as_library(), self.name, "Meta")
--        def generic_block_sparse_attention_meta(
-+        def qsa_grouped_attention_meta(
-             q: torch.Tensor,
-             k: torch.Tensor,
-             v: torch.Tensor,
-@@ -177,7 +177,7 @@ class GenericBlockSparseAttentionOpBuilder(OpBuilder):
- 
-             attn = q.new_empty(q.shape, dtype=out_dtype)
-             if return_softmax_lse:
--                # 与 C++ GenericBlockSparseAttention LSE 分配一致
-+                # 与 C++ QsaGroupedAttention LSE 分配一致
-                 if layout_q == "TND":
-                     lse_shape = (q.size(0), q.size(1), 1)
-                 elif layout_q == "BNSD":
-@@ -191,12 +191,12 @@ class GenericBlockSparseAttentionOpBuilder(OpBuilder):
-             return attn, lse
- 
- 
--generic_block_sparse_attention_op_builder = GenericBlockSparseAttentionOpBuilder()
--generic_block_sparse_attention_op_builder._ensure_initialized()
-+qsa_grouped_attention_op_builder = QsaGroupedAttentionOpBuilder()
-+qsa_grouped_attention_op_builder._ensure_initialized()
- 
- 
- @impl(get_as_library(), GBSA_METADATA_OP_NAME, "PrivateUse1")
--def generic_block_sparse_attention_metadata(
-+def qsa_grouped_attention_metadata(
-     sparse_block_idx: torch.Tensor,
-     sparse_block_count: torch.Tensor,
-     num_heads_q: int,
-@@ -240,13 +240,13 @@ def generic_block_sparse_attention_metadata(
-     softmax_precision = 1 if softmax_precision is None else softmax_precision
-     win_left = -1 if win_left is None else win_left
-     win_right = -1 if win_right is None else win_right
--    op_module = generic_block_sparse_attention_op_builder.load()
-+    op_module = qsa_grouped_attention_op_builder.load()
-     output = torch.empty(
-         (GBSA_METADATA_SIZE,),
-         dtype=torch.int32,
-         device=sparse_block_idx.device,
-     )
--    return op_module.generic_block_sparse_attention_metadata(
-+    return op_module.qsa_grouped_attention_metadata(
-         sparse_block_idx,
-         sparse_block_count,
-         cu_seqlens_q,
-@@ -273,11 +273,11 @@ def generic_block_sparse_attention_metadata(
-     )
- 
- 
--_generic_block_sparse_attention_metadata = generic_block_sparse_attention_metadata
-+_qsa_grouped_attention_metadata = qsa_grouped_attention_metadata
- 
- 
- @torch.library.register_kernel("cann_ops_transformer::" + GBSA_METADATA_OP_NAME, None)
--def generic_block_sparse_attention_metadata_fallback(
-+def qsa_grouped_attention_metadata_fallback(
-     sparse_block_idx: torch.Tensor,
-     sparse_block_count: torch.Tensor,
-     num_heads_q: int,
-@@ -304,7 +304,7 @@ def generic_block_sparse_attention_metadata_fallback(
-     ] = ResidualBlockMode.MARKED_BY_SPARSE_BLK_IDX,
-     is_consistent_topk: Optional[bool] = False,
- ):
--    return _generic_block_sparse_attention_metadata(
-+    return _qsa_grouped_attention_metadata(
-         sparse_block_idx,
-         sparse_block_count,
-         num_heads_q,
-@@ -330,8 +330,8 @@ def generic_block_sparse_attention_metadata_fallback(
-     )
- 
- 
--@impl(get_as_library(), generic_block_sparse_attention_op_builder.name, "PrivateUse1")
--def generic_block_sparse_attention(
-+@impl(get_as_library(), qsa_grouped_attention_op_builder.name, "PrivateUse1")
-+def qsa_grouped_attention(
-     q: torch.Tensor,
-     k: torch.Tensor,
-     v: torch.Tensor,
-@@ -367,8 +367,8 @@ def generic_block_sparse_attention(
-     is_consistent_topk: Optional[bool] = False,
-     attention_out_dtype: Optional[torch.dtype] = None,
- ):
--    op_module = generic_block_sparse_attention_op_builder.load()
--    return op_module.generic_block_sparse_attention(
-+    op_module = qsa_grouped_attention_op_builder.load()
-+    return op_module.qsa_grouped_attention(
-         q,
-         k,
-         v,
-@@ -403,16 +403,16 @@ def generic_block_sparse_attention(
-     )
- 
- 
--generic_block_sparse_attention = (
--    torch.ops.cann_ops_transformer.generic_block_sparse_attention
-+qsa_grouped_attention = (
-+    torch.ops.cann_ops_transformer.qsa_grouped_attention
- )
--generic_block_sparse_attention_metadata = (
--    torch.ops.cann_ops_transformer.generic_block_sparse_attention_metadata
-+qsa_grouped_attention_metadata = (
-+    torch.ops.cann_ops_transformer.qsa_grouped_attention_metadata
- )
- 
--generic_block_sparse_attention.MaskMode = MaskMode
--generic_block_sparse_attention.QuantMode = QuantMode
--generic_block_sparse_attention.ResidualBlockMode = ResidualBlockMode
--generic_block_sparse_attention_metadata.MaskMode = MaskMode
--generic_block_sparse_attention_metadata.QuantMode = QuantMode
--generic_block_sparse_attention_metadata.ResidualBlockMode = ResidualBlockMode
-+qsa_grouped_attention.MaskMode = MaskMode
-+qsa_grouped_attention.QuantMode = QuantMode
-+qsa_grouped_attention.ResidualBlockMode = ResidualBlockMode
-+qsa_grouped_attention_metadata.MaskMode = MaskMode
-+qsa_grouped_attention_metadata.QuantMode = QuantMode
-+qsa_grouped_attention_metadata.ResidualBlockMode = ResidualBlockMode
-diff --git a/attention/generic_block_sparse_attention/CMakeLists.txt b/attention/qsa_grouped_attention_grad/CMakeLists.txt
+diff --git a/attention/block_attn_res_prepare/CMakeLists.txt b/attention/qsa_grouped_attention_grad/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention/CMakeLists.txt
+copy from attention/block_attn_res_prepare/CMakeLists.txt
 copy to attention/qsa_grouped_attention_grad/CMakeLists.txt
 diff --git a/attention/generic_block_sparse_attention_grad/README.md b/attention/qsa_grouped_attention_grad/README.md
 similarity index 87%
 copy from attention/generic_block_sparse_attention_grad/README.md
 copy to attention/qsa_grouped_attention_grad/README.md
-index d07a983179e203d314c360e84da0103363e30ca5..af19035cf661b6c20fde9baca71600456b28f930 100644
+index d07a98317..e18380141 100644
 --- a/attention/generic_block_sparse_attention_grad/README.md
 +++ b/attention/qsa_grouped_attention_grad/README.md
 @@ -1,4 +1,4 @@
@@ -7982,12 +7410,12 @@ index d07a983179e203d314c360e84da0103363e30ca5..af19035cf661b6c20fde9baca7160045
 -| aclnn接口 | [test_aclnn_generic_block_sparse_attention_grad](./examples/test_aclnn_generic_block_sparse_attention_grad.cpp) | 通过[aclnnGenericBlockSparseAttentionGrad](./docs/aclnnGenericBlockSparseAttentionGrad.md)接口方式调用GenericBlockSparseAttentionGrad算子。 |
 -| PyTorch API | - | 通过[generic_block_sparse_attention_grad](../../attention/generic_block_sparse_attention_grad/docs/torchapi_generic_block_sparse_attention_grad.md)接口调用generic_block_sparse_attention_grad算子。 |
 +| aclnn接口 | [test_aclnn_qsa_grouped_attention_grad](./examples/test_aclnn_qsa_grouped_attention_grad.cpp) | 通过[aclnnQsaGroupedAttentionGrad](./docs/aclnnQsaGroupedAttentionGrad.md)接口方式调用QsaGroupedAttentionGrad算子。 |
-+| PyTorch API | - | 通过[qsa_grouped_attention_grad](../../attention/qsa_grouped_attention_grad/docs/torchapi_qsa_grouped_attention_grad.md)接口调用qsa_grouped_attention_grad算子。 |
++| PyTorch API | - | 通过[qwen38_fused_train_ops](../../torch_extension/qwen38_fused_train_ops/README.md)的预编译绑定调用qsa_grouped_attention_grad算子。 |
 diff --git a/attention/generic_block_sparse_attention_grad/docs/aclnnGenericBlockSparseAttentionGrad.md b/attention/qsa_grouped_attention_grad/docs/aclnnGenericBlockSparseAttentionGrad.md
 similarity index 90%
 copy from attention/generic_block_sparse_attention_grad/docs/aclnnGenericBlockSparseAttentionGrad.md
 copy to attention/qsa_grouped_attention_grad/docs/aclnnGenericBlockSparseAttentionGrad.md
-index 7647dde892f3795c1de9ec15a48832f328e95738..2ecc3154936a8a35dc7cf6bf691b65596f82ede4 100644
+index 7647dde89..2ecc31549 100644
 --- a/attention/generic_block_sparse_attention_grad/docs/aclnnGenericBlockSparseAttentionGrad.md
 +++ b/attention/qsa_grouped_attention_grad/docs/aclnnGenericBlockSparseAttentionGrad.md
 @@ -1,4 +1,4 @@
@@ -8193,7 +7621,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/docs/aclnnGenericBloc
 similarity index 92%
 copy from attention/generic_block_sparse_attention_grad/docs/aclnnGenericBlockSparseAttentionGrad_en.md
 copy to attention/qsa_grouped_attention_grad/docs/aclnnGenericBlockSparseAttentionGrad_en.md
-index cfaa550d85ce3ab0cab2f0f91a5f8b199a0e4ecf..da60bb3fc76ce6ab85da93b66ef615cbcaf4c09c 100644
+index cfaa550d8..da60bb3fc 100644
 --- a/attention/generic_block_sparse_attention_grad/docs/aclnnGenericBlockSparseAttentionGrad_en.md
 +++ b/attention/qsa_grouped_attention_grad/docs/aclnnGenericBlockSparseAttentionGrad_en.md
 @@ -1,4 +1,4 @@
@@ -8340,420 +7768,11 @@ index cfaa550d85ce3ab0cab2f0f91a5f8b199a0e4ecf..da60bb3fc76ce6ab85da93b66ef615cb
  
      aclDestroyIntArray(blockShape);
      aclDestroyTensor(q);
-diff --git a/attention/generic_block_sparse_attention_grad/docs/torchapi_generic_block_sparse_attention_grad.md b/attention/qsa_grouped_attention_grad/docs/torchapi_qsa_grouped_attention_grad.md
-similarity index 87%
-copy from attention/generic_block_sparse_attention_grad/docs/torchapi_generic_block_sparse_attention_grad.md
-copy to attention/qsa_grouped_attention_grad/docs/torchapi_qsa_grouped_attention_grad.md
-index 14a4f150db28faab183f61d0c937ecb828e249f3..e1a2ec32aae8e098ff33757faf509c8408b47eae 100644
---- a/attention/generic_block_sparse_attention_grad/docs/torchapi_generic_block_sparse_attention_grad.md
-+++ b/attention/qsa_grouped_attention_grad/docs/torchapi_qsa_grouped_attention_grad.md
-@@ -1,4 +1,4 @@
--# generic_block_sparse_attention_grad
-+# qsa_grouped_attention_grad
- 
- ## 产品支持情况
- 
-@@ -42,13 +42,13 @@
- 
- - **接口功能**：
- 
--  `generic_block_sparse_attention_grad`是基于`TorchNPU`的`cann_ops_transformer`扩展接口，用于调用`GenericBlockSparseAttentionGrad`算子完成块稀疏注意力的反向梯度计算。`layout_sparse_pattern=1`时通过`sparse_block_idx`指定每个KV块选择的Q块/token；`layout_sparse_pattern=0`时通过该参数指定每个Q token选择的完整KV块。算子返回`dq`/`dk`/`dv`。
-+  `qsa_grouped_attention_grad`是基于`TorchNPU`的`cann_ops_transformer`扩展接口，用于调用`QsaGroupedAttentionGrad`算子完成块稀疏注意力的反向梯度计算。`layout_sparse_pattern=1`时通过`sparse_block_idx`指定每个KV块选择的Q块/token；`layout_sparse_pattern=0`时通过该参数指定每个Q token选择的完整KV块。算子返回`dq`/`dk`/`dv`。
- 
--  `layout_sparse_pattern=1`时使用`generic_block_sparse_attention_grad_metadata`生成AI Core任务切分与负载均衡信息，再传入主算子。`layout_sparse_pattern=0`时不调用该接口，主算子的`metadata`须传`None`。`layout_sparse_pattern=1`的典型调用流程如下：
-+  `layout_sparse_pattern=1`时使用`qsa_grouped_attention_grad_metadata`生成AICore任务切分与负载均衡信息，再传入主算子。`layout_sparse_pattern=0`时不调用该接口，主算子的`metadata`须传`None`。`layout_sparse_pattern=1`的典型调用流程如下：
- 
-   1. 准备`q`、`k`、`v`、`dout`、`attn_out`、`softmax_lse`、`sparse_block_idx`、`sparse_block_count`、`cu_seqlens_q`、`cu_seqlens_kv`等输入。
--  2. 调用`generic_block_sparse_attention_grad_metadata`生成`metadata`。
--  3. 调用`generic_block_sparse_attention_grad`，将上一步得到的`metadata`传入主算子。
-+  2. 调用`qsa_grouped_attention_grad_metadata`生成`metadata`。
-+  3. 调用`qsa_grouped_attention_grad`，将上一步得到的`metadata`传入主算子。
- - **计算公式**：
- 
-   稀疏块大小为$blockShapeX \times blockShapeY$。依据`sparse_block_idx`/`sparse_block_count`选取参与计算的Q–KV块对后：
-@@ -86,10 +86,10 @@
- 
- ## 函数原型
- 
--`layout_sparse_pattern=1`时调用`generic_block_sparse_attention_grad`前须先调用`generic_block_sparse_attention_grad_metadata`；`layout_sparse_pattern=0`时不调用`generic_block_sparse_attention_grad_metadata`接口。
-+`layout_sparse_pattern=1`时调用`qsa_grouped_attention_grad`前须先调用`qsa_grouped_attention_grad_metadata`；`layout_sparse_pattern=0`时不调用`qsa_grouped_attention_grad_metadata`接口。
- 
- ```python
--cann_ops_transformer.generic_block_sparse_attention_grad_metadata(
-+cann_ops_transformer.qsa_grouped_attention_grad_metadata(
-     sparse_block_idx,
-     sparse_block_count,
-     num_heads_q,
-@@ -116,7 +116,7 @@ cann_ops_transformer.generic_block_sparse_attention_grad_metadata(
- ```
- 
- ```python
--cann_ops_transformer.generic_block_sparse_attention_grad(
-+cann_ops_transformer.qsa_grouped_attention_grad(
-     q,
-     k,
-     v,
-@@ -148,7 +148,7 @@ cann_ops_transformer.generic_block_sparse_attention_grad(
- 
- ## 枚举说明
- 
--`MaskMode`和`ResidualBlockMode`均为`IntEnum`，定义于`cann_ops_transformer.ops.generic_block_sparse_attention_grad`，Python封装接口支持传入枚举、对应int值或枚举名字符串。
-+`MaskMode`和`ResidualBlockMode`均为`IntEnum`，定义于`cann_ops_transformer.ops.qsa_grouped_attention_grad`，Python封装接口支持传入枚举、对应int值或枚举名字符串。
- 
- ### mask_mode枚举
- 
-@@ -167,11 +167,12 @@ cann_ops_transformer.generic_block_sparse_attention_grad(
- | `ResidualBlockMode.MARKED_BY_SPARSE_BLK_IDX` | 0 | 尾部不完整KV块是否参与计算由`sparse_block_idx`决定；`layout_sparse_pattern=1`时使用，默认值 |
- | `ResidualBlockMode.INCOMPLETE_BLK_KEPT_BUT_NOT_IN_SPARSE_BLK_IDX` | 1 | 尾部不完整KV块必定参与计算，但不包含在`sparse_block_idx`中；`layout_sparse_pattern=0`时使用 |
- 
--`generic_block_sparse_attention_grad`与`generic_block_sparse_attention_grad_metadata`接口均默认使用`ResidualBlockMode.MARKED_BY_SPARSE_BLK_IDX`。主算子按模式分别使用0或1；可传对应整数或枚举名字符串。字符串解析与`mask_mode`一致：忽略大小写及首尾空格。
-+`qsa_grouped_attention_grad`与`qsa_grouped_attention_grad_metadata`接口均默认使用`ResidualBlockMode.MARKED_BY_SPARSE_BLK_IDX`。主算子按模式分别使用0或1；可传对应整数或枚举名字符串。字符串解析与`mask_mode`一致：忽略大小写及首尾空格。
-+
- 
- ## 参数说明
- 
--### generic_block_sparse_attention_grad_metadata
-+### qsa_grouped_attention_grad_metadata
- 
- | 参数名             | 参数类型     | 可选/必选 | 描述                                                                                                | 数据类型 | 数据格式 | 维度                                                      |
- | :----------------- | :----------- | :-------- | :-------------------------------------------------------------------------------------------------- | :------- | :------- | :-------------------------------------------------------- |
-@@ -197,7 +198,7 @@ cann_ops_transformer.generic_block_sparse_attention_grad(
- | residual_block_mode | int/ResidualBlockMode/str | 可选 | 尾部不完整KV块的处理模式；默认0，由稀疏索引决定是否参与；当前仅支持0；可传枚举、对应整数或枚举名字符串 | int64 | - | - |
- | is_consistent_topk | bool | 可选 | 前置稀疏选择中，同一batch同一head内每个Q块选择的KV块最大数量是否一致，默认False；False代表不一致，True代表一致；两种值均走通用计算路径 | bool | - | - |
- 
--### generic_block_sparse_attention_grad
-+### qsa_grouped_attention_grad
- 
- | 参数名             | 参数类型     | 可选/必选 | 描述                                                                                  | 数据类型         | 数据格式 | 维度                                                                     |
- | :----------------- | :----------- | :-------- | :------------------------------------------------------------------------------------ | :--------------- | :------- | :----------------------------------------------------------------------- |
-@@ -209,7 +210,7 @@ cann_ops_transformer.generic_block_sparse_attention_grad(
- | softmax_lse        | Tensor       | 必选      | 正向保存的softmax LSE                                                                 | float32          | ND       | TND：`(T1, N1, 1)`；BNSD：`(B, N1, S1, 1)`；BSND：`(B, S1, N1, 1)` |
- | sparse_block_idx   | Tensor       | 必选      | 稀疏块索引数组：`layout_sparse_pattern=1`时指定每个KV块选择的Q块/token索引；=0时指定每个Q token选择的完整KV块索引 | int32 | ND | =1：TND为`(B,N2,J,maxS1)`，BNSD/BSND为`(B,N2,J,S1)`；=0：`(B,N2,maxQBlockCount,maxKvBlockCount)` |
- | sparse_block_count | Tensor       | 必选      | `layout_sparse_pattern=1`时指定每个KV块实际选择的Q数量；=0时指定每个Q token选中的完整可见KV块数，不包含自动计算的尾部不完整块 | int32 | ND | =1：`(B,N2,J)`；=0：`(B,N2,maxQBlockCount)` |
--| metadata           | Tensor       | 可选      | `generic_block_sparse_attention_grad_metadata`生成的任务切分结果，须通过关键字参数传入；layout_sparse_pattern=1时必传，=0时须为None | int32            | ND       | `(metaSize,)`，见返回值说明 |
-+| metadata           | Tensor       | 可选      | `qsa_grouped_attention_grad_metadata`生成的任务切分结果，须通过关键字参数传入；layout_sparse_pattern=1时必传，=0时须为None | int32            | ND       | `(metaSize,)`，见返回值说明 |
- | block_shape        | list[int]    | 必选      | 稀疏块形状[block_x,block_y]，分别为Q、KV方向的token数；block_x仅支持1；=1时block_y须≥128且为64的倍数；=0时1≤block_y≤baseKtile，G=N1/N2≤128时baseKtile=128，否则为64 | int64            | -        | 长度为2 |
- | attn_mask          | Tensor       | 可选      | 掩码矩阵，当前暂不支持，应传`None`                                                  | bool             | ND       | -                                                                        |
- | cu_seqlens_q       | Tensor       | 可选      | q累积序列长度；`layout_q="TND"`时必传                                               | int64            | ND       | `(B+1,)`                                                               |
-@@ -225,36 +226,23 @@ cann_ops_transformer.generic_block_sparse_attention_grad(
- | win_left           | int          | 可选      | 滑窗向前包含token数，不使能时必须为-1，默认-1                                         | int32            | -        | -                                                                        |
- | win_right          | int          | 可选      | 滑窗向后包含token数，不使能时必须为-1，默认-1                                         | int32            | -        | -                                                                        |
- | residual_block_mode | int/ResidualBlockMode/str | 可选 | 尾部不完整KV块的处理模式；默认0，由稀疏索引决定是否参与；=1时使用0；=0时必须使用1，尾部不完整块自动参与计算，且不包含在sparse_block_idx中；可传枚举、对应整数或枚举名字符串 | int64 | - | - |
--| is_consistent_topk | bool | 可选 | 前置稀疏选择中，同一batch同一head内每个Q块选择的KV块最大数量是否一致，默认False；False代表不一致，True代表一致；=0 时False和True均按每行实际索引和数量计算；=1 时须与generic_block_sparse_attention_grad_metadata接口的配置一致 | bool | - | - |
-+| is_consistent_topk | bool | 可选 | 前置稀疏选择中，同一batch同一head内每个Q块选择的KV块最大数量是否一致，默认False；False代表不一致，True代表一致；=0 时False和True均按每行实际索引和数量计算；=1 时须与qsa_grouped_attention_grad_metadata接口的配置一致 | bool | - | - |
- 
- ## 返回值说明
- 
--### generic_block_sparse_attention_grad_metadata（仅`layout_sparse_pattern=1`时）
-+### qsa_grouped_attention_grad_metadata（仅`layout_sparse_pattern=1`时）
- 
- | 参数名   | 参数类型 | 可选/必选 | 描述                     | 数据类型 | 数据格式 | 维度            |
- | :------- | :------- | :-------- | :----------------------- | :------- | :------- | :-------------- |
- | metadata | Tensor   | 必选      | 主算子分核与负载均衡数据 | int32    | ND       | `(metaSize,)` |
- 
- 其中：
--<!-- npu="950" id7 -->
--- <term>Ascend 950PR&950DT系列产品</term>
--
--    $$
--    metaSize = 80 + B \times N1 \times J \times 4,\quad J = \lceil max\_seqlen\_kv / blockShapeY \rceil
--    $$
--
--<!-- end id7 -->
--
--<!-- npu="A3,910b" id8 -->
--- <term>Atlas A3系列产品</term>、<term>Atlas A2系列产品</term>：
- 
--    $$
--    metaSize = 198
--    $$
-+$$
-+metaSize = 80 + B \times N1 \times J \times 4,\quad J = \lceil max\_seqlen\_kv / blockShapeY \rceil
-+$$
- 
--<!-- end id8 -->
--
--### generic_block_sparse_attention_grad
-+### qsa_grouped_attention_grad
- 
- | 参数名 | 参数类型 | 可选/必选 | 描述    | 数据类型         | 数据格式 | 维度    |
- | :----- | :------- | :-------- | :------ | :--------------- | :------- | :------ |
-@@ -268,16 +256,16 @@ cann_ops_transformer.generic_block_sparse_attention_grad(
- 
- ## 约束说明
- 
--- 确定性计算：`generic_block_sparse_attention_grad`默认不支持确定性计算。
-+- 确定性计算：`qsa_grouped_attention_grad`默认为非确定性实现，暂不支持确定性实现，确定性计算配置后不会生效。
- 
- **`layout_sparse_pattern=1`：**
- 
--- 要求`residual_block_mode=0`、`mask_mode=1`，`is_consistent_topk`支持False和True。须先调用`generic_block_sparse_attention_grad_metadata`生成`metadata`，两次调用的`layout_sparse_pattern`、`residual_block_mode`、`is_consistent_topk`须保持一致。
-+- 要求`residual_block_mode=0`、`mask_mode=1`，`is_consistent_topk`支持False和True。须先调用`qsa_grouped_attention_grad_metadata`生成`metadata`，两次调用的`layout_sparse_pattern`、`residual_block_mode`、`is_consistent_topk`须保持一致。
- - `max_seqlen_q`/`max_seqlen_kv`可省略，由Torch扩展推断；显式传入时须≥0，且满足`J=ceilDiv(max_seqlen_kv, block_y)`与`maxS1≥max_seqlen_q`。
- 
- **`layout_sparse_pattern=0`：**
- 
--- 要求`residual_block_mode=1`、`mask_mode=0`（NO_MASK）或`1`（CAUSAL）；`is_consistent_topk`支持False和True，两种取值均走通用计算路径。该排布不调用`generic_block_sparse_attention_grad_metadata`接口，`metadata`和`attn_mask`须为`None`；尾部不完整KV块自动参与计算。
-+- 要求`residual_block_mode=1`、`mask_mode=0`（NO_MASK）或`1`（CAUSAL）；`is_consistent_topk`支持False和True，两种取值均走通用计算路径。该排布不调用`qsa_grouped_attention_grad_metadata`接口，`metadata`和`attn_mask`须为`None`；尾部不完整KV块自动参与计算。
- - `q`、`k`、`v`、`dout`、`attn_out`及`dq`、`dk`、`dv`均为float16或bfloat16且类型一致；`v`与`k`同shape，`dout`、`attn_out`、`dq`与`q`同shape，`dk`、`dv`与`k`同shape；必选张量不支持零维长度或负维度。
- - 要求B、N1、N2为正数，N1%N2=0、G=N1/N2≤256，Q/K的D相同且位于[1,256]；`block_shape=[1,block_y]`，`1≤block_y≤baseKtile`（G≤128时为128，否则为64）。`softmax_scale`须为有限值，`softmax_precision=0`，`win_left=win_right=-1`。
- - `sparse_block_idx`在TND布局为`(B,N2,maxQBlockCount,maxKvBlockCount)`，在BNSD/BSND布局为`(B,N2,S1,maxKvBlockCount)`；`sparse_block_count`分别为`(B,N2,maxQBlockCount)`和`(B,N2,S1)`。`maxQBlockCount`是Q方向的索引容量；`maxKvBlockCount`是每个Q token可保存的完整KV块数容量，取值为[1,INT32_MAX]。
-@@ -485,7 +473,7 @@ cann_ops_transformer.generic_block_sparse_attention_grad(
-         <td rowspan="3">必须存在</td>
-         <td rowspan="3">
-             <ul>
--                <li>`layout_sparse_pattern=1`：`generic_block_sparse_attention_grad_metadata`接口与主算子须传入相同的sparse_block_idx、sparse_block_count、block_shape</li>
-+                <li>`layout_sparse_pattern=1`：`qsa_grouped_attention_grad_metadata`接口与主算子须传入相同的sparse_block_idx、sparse_block_count、block_shape</li>
-                 <li>`layout_sparse_pattern=1`：J=ceilDiv(max_seqlen_kv, block_y)，maxS1 / S1须≥max_seqlen_q及sparse_block_count中的最大值</li>
-                 <li>`layout_sparse_pattern=0`：sparse_block_count不得超过maxKvBlockCount</li>
-             </ul>
-@@ -493,7 +481,7 @@ cann_ops_transformer.generic_block_sparse_attention_grad(
-         <td rowspan="3">
-             <ul>
-                 <li>`layout_sparse_pattern=1`：block_x=1，block_y>=128且为64的倍数</li>
--                <li>`layout_sparse_pattern=1`：residual_block_mode=0</li>
-+                <li>`layout_sparse_pattern=1`：layout_sparse_pattern=1，residual_block_mode=0</li>
-                 <li>`layout_sparse_pattern=0`：block_x=1，1≤block_y≤baseKtile；layout_sparse_pattern=0，residual_block_mode=1</li>
-             </ul>
-         </td>
-@@ -542,25 +530,16 @@ cann_ops_transformer.generic_block_sparse_attention_grad(
-                 <td>metadata</td>
-                 <td>
-                     <ul>
--                        <li>`layout_sparse_pattern=1`：tensor_type仅支持int32，不同产品长度支持范围不一样，具体见下方说明</li>
-+                        <li>`layout_sparse_pattern=1`：tensor_type仅支持int32，shape[0] ≥ 80 + B×N1×J×4</li>
-                     </ul>
-                 </td>
-                 <td>`layout_sparse_pattern=1`必须存在；`layout_sparse_pattern=0`须为None</td>
--                <td>`layout_sparse_pattern=1`须为generic_block_sparse_attention_grad_metadata的输出</td>
-+                <td>`layout_sparse_pattern=1`须为qsa_grouped_attention_grad_metadata的输出</td>
-                 <td>`layout_sparse_pattern=1`任务数上界B×N1×J ≤ 1048576</td>
-             </tr>
-         </tbody>
-     </table>
- 
--<!-- npu="A3,910b" id9 -->
--  - <term>Atlas A3系列产品</term>、<term>Atlas A2系列产品</term>：
--    metadata长度≥198。
--<!-- end id9 -->
--
--<!-- npu="950" id10 -->
--  - <term>Ascend 950PR&950DT系列产品</term>：metadata长度≥80+B×N1×J×4。
--<!-- end id10 -->
--
- #### Mask参数组
- 
- mask_mode参数解释：
-@@ -581,14 +560,14 @@ mask_mode参数解释：
- 
- ## 调用示例
- 
--- 以下示例演示`layout_sparse_pattern=1`时`generic_block_sparse_attention_grad_metadata`接口与主算子的联合调用（BNSD）。`layout_sparse_pattern=0`时不调用`generic_block_sparse_attention_grad_metadata`接口，参数限制见“约束说明”。
-+- 以下示例演示`layout_sparse_pattern=1`时`qsa_grouped_attention_grad_metadata`接口与主算子的联合调用（BNSD）。`layout_sparse_pattern=0`时不调用`qsa_grouped_attention_grad_metadata`接口，参数限制见“约束说明”。
- 
-   ```python
-   import math
-   import torch
-   import torch_npu
-   import cann_ops_transformer
--  from cann_ops_transformer.ops.generic_block_sparse_attention_grad import MaskMode, ResidualBlockMode
-+  from cann_ops_transformer.ops.qsa_grouped_attention_grad import MaskMode, ResidualBlockMode
- 
-   torch_npu.npu.set_device(0)
- 
-@@ -611,7 +590,7 @@ mask_mode参数解释：
-       sparse_block_idx[0, 0, 0, qi] = qi
-   sparse_block_count[0, 0, 0] = S1
- 
--  metadata = cann_ops_transformer.generic_block_sparse_attention_grad_metadata(
-+  metadata = cann_ops_transformer.qsa_grouped_attention_grad_metadata(
-       sparse_block_idx,
-       sparse_block_count,
-       N1,
-@@ -629,7 +608,7 @@ mask_mode参数解释：
-       is_consistent_topk=False,
-   )
- 
--  dq, dk, dv = cann_ops_transformer.generic_block_sparse_attention_grad(
-+  dq, dk, dv = cann_ops_transformer.qsa_grouped_attention_grad(
-       q,
-       k,
-       v,
-diff --git a/attention/generic_block_sparse_attention_grad/docs/torchapi_generic_block_sparse_attention_grad_en.md b/attention/qsa_grouped_attention_grad/docs/torchapi_qsa_grouped_attention_grad_en.md
-similarity index 89%
-copy from attention/generic_block_sparse_attention_grad/docs/torchapi_generic_block_sparse_attention_grad_en.md
-copy to attention/qsa_grouped_attention_grad/docs/torchapi_qsa_grouped_attention_grad_en.md
-index d48546d8afed1ce9ee48f63e97c4f3e61b4361a6..78af9ab8d4eb60df288b51212842ca7b67d620fd 100644
---- a/attention/generic_block_sparse_attention_grad/docs/torchapi_generic_block_sparse_attention_grad_en.md
-+++ b/attention/qsa_grouped_attention_grad/docs/torchapi_qsa_grouped_attention_grad_en.md
-@@ -1,4 +1,4 @@
--# generic_block_sparse_attention_grad
-+# qsa_grouped_attention_grad
- 
- <!-- md-trans-meta sourceCommit=unknown translatedAt=2026-09-21T10:14:23.191Z -->
- 
-@@ -44,13 +44,13 @@
- 
- - **Description**:
- 
--  `generic_block_sparse_attention_grad` is a `cann_ops_transformer` extension API based on `TorchNPU`. It calls the `GenericBlockSparseAttentionGrad` operator to perform backward gradient computation for generic block sparse attention. `sparse_block_idx` specifies each Q block/token index selected by each KV block, and `sparse_block_count` specifies the quantity of Q actually retained by each KV block. `dq`/`dk`/`dv` are computed and returned only on selected sparse blocks.
-+  `qsa_grouped_attention_grad` is a `cann_ops_transformer` extension API based on `TorchNPU`. It calls the `QsaGroupedAttentionGrad` operator to perform backward gradient computation for generic block sparse attention. `sparse_block_idx` specifies each Q block/token index selected by each KV block, and `sparse_block_count` specifies the quantity of Q actually retained by each KV block. `dq`/`dk`/`dv` are computed and returned only on selected sparse blocks.
- 
--  `generic_block_sparse_attention_grad_metadata` is the metadata generation API of `generic_block_sparse_attention_grad`. It generates `metadata` before the main operator is executed. The `metadata` records the AICore task splitting and load balancing results. The main operator must be passed this `metadata` to optimize scheduling. The typical call flow is as follows:
-+  `qsa_grouped_attention_grad_metadata` is the metadata generation API of `qsa_grouped_attention_grad`. It generates `metadata` before the main operator is executed. The `metadata` records the AICore task splitting and load balancing results. The main operator must be passed this `metadata` to optimize scheduling. The typical call flow is as follows:
- 
-   1. Prepare inputs such as `q`, `k`, `v`, `dout`, `attn_out`, `softmax_lse`, `sparse_block_idx`, `sparse_block_count`, `cu_seqlens_q`, and `cu_seqlens_kv`.
--  2. Call `generic_block_sparse_attention_grad_metadata` to generate `metadata`.
--  3. Call `generic_block_sparse_attention_grad` and pass the `metadata` obtained in the previous step to the main operator.
-+  2. Call `qsa_grouped_attention_grad_metadata` to generate `metadata`.
-+  3. Call `qsa_grouped_attention_grad` and pass the `metadata` obtained in the previous step to the main operator.
- - **Formula**:
- 
-   The sparse block size is $blockShapeX \times blockShapeY$. After selecting Q–KV block pairs for computation based on `sparse_block_idx`/`sparse_block_count`:
-@@ -84,14 +84,14 @@
- > [!NOTE]
- > The q, k, and v data layout formats can be interpreted from multiple dimensions, where B (Batch) indicates the input sample batch size, S (Seq-Length) indicates the input sample sequence length, N (Head-Num) indicates the number of heads, and D (Head-Dim) indicates headdim, the smallest unit size of the hidden layer.
- > In TND, when N is the headNum of q, it is denoted as N1 (Q_N); the headNum of k/v is denoted as N2 (KV_N). T1 indicates the cumulative sum of sequence lengths of all q Batch input samples; T2 indicates the cumulative sum of sequence lengths of all kv Batch input samples.
--> $J = \lceil max\_seqlen\_kv / blockShapeY \rceil$. Unlike the forward `generic_block_sparse_attention`, the `sparse_block_idx`/`sparse_block_count` of this backward API is in the **KV→Q** direction (Q tokens selected by each KV block), rather than the forward Q→KV direction.
-+> $J = \lceil max\_seqlen\_kv / blockShapeY \rceil$. Unlike the forward `qsa_grouped_attention`, the `sparse_block_idx`/`sparse_block_count` of this backward API is in the **KV→Q** direction (Q tokens selected by each KV block), rather than the forward Q→KV direction.
- 
- ## Function Prototype
- 
--Before calling the `generic_block_sparse_attention_grad` API, call the prerequisite API `generic_block_sparse_attention_grad_metadata` first to calculate load balancing and core splitting information.
-+Before calling the `qsa_grouped_attention_grad` API, call the prerequisite API `qsa_grouped_attention_grad_metadata` first to calculate load balancing and core splitting information.
- 
- ```python
--cann_ops_transformer.generic_block_sparse_attention_grad_metadata(
-+cann_ops_transformer.qsa_grouped_attention_grad_metadata(
-     sparse_block_idx,
-     sparse_block_count,
-     num_heads_q,
-@@ -116,7 +116,7 @@ cann_ops_transformer.generic_block_sparse_attention_grad_metadata(
- ```
- 
- ```python
--cann_ops_transformer.generic_block_sparse_attention_grad(
-+cann_ops_transformer.qsa_grouped_attention_grad(
-     q,
-     k,
-     v,
-@@ -146,7 +146,7 @@ cann_ops_transformer.generic_block_sparse_attention_grad(
- 
- ## Enumerations
- 
--In the Python API, `mask_mode` supports passing an `IntEnum` enumeration or the corresponding int value. The enumeration is defined in `cann_ops_transformer.ops.generic_block_sparse_attention_grad`:
-+In the Python API, `mask_mode` supports passing an `IntEnum` enumeration or the corresponding int value. The enumeration is defined in `cann_ops_transformer.ops.qsa_grouped_attention_grad`:
- 
- ### mask_mode Enumeration
- 
-@@ -159,7 +159,7 @@ In the Python API, `mask_mode` supports passing an `IntEnum` enumeration or the
- 
- ## Parameters
- 
--### generic_block_sparse_attention_grad_metadata
-+### qsa_grouped_attention_grad_metadata
- 
- | Name             | Type | Type | Description                                                                                                | Data Type | Data Format | Dimensions                                                |
- | :----------------- | :----------- | :-------- | :-------------------------------------------------------------------------------------------------- | :------- | :------- | :-------------------------------------------------------- |
-@@ -183,7 +183,7 @@ In the Python API, `mask_mode` supports passing an `IntEnum` enumeration or the
- | win_left           | int          | Optional      | Number of tokens included forward in the sliding window. Must be -1 when disabled. Defaults to -1.                                                       | int32    | -        | -                                                         |
- | win_right          | int          | Optional      | Number of tokens included backward in the sliding window. Must be -1 when disabled. Defaults to -1.                                                      | int32    | -        | -                                                         |
- 
--### generic_block_sparse_attention_grad
-+### qsa_grouped_attention_grad
- 
- | Name | Type | Required/Optional | Description | Data Type | Data Format | Dimension |
- | :----------------- | :----------- | :-------- | :------------------------------------------------------------------------------------ | :--------------- | :------- | :----------------------------------------------------------------------- |
-@@ -195,7 +195,7 @@ In the Python API, `mask_mode` supports passing an `IntEnum` enumeration or the
- | softmax_lse | Tensor | Required | Softmax LSE saved in the forward pass. | float32 | ND | TND: `(T1, N1, 1)`; BNSD: `(B, N1, S1, 1)`; BSND: `(B, S1, N1, 1)` |
- | sparse_block_idx | Tensor | Required | Sparse block index array (KV→Q). | int32 | ND | consistent with the metadata API |
- | sparse_block_count | Tensor | Required | Quantity of Q actually selected for each KV block. | int32 | ND | consistent with the metadata API |
--| metadata | Tensor | Optional | Task splitting result generated by `generic_block_sparse_attention_grad_metadata`. If passed in, scheduling can be optimized. Must be passed in as a keyword argument. | int32 | ND | `(metaSize,)`. See Return Values |
-+| metadata | Tensor | Optional | Task splitting result generated by `qsa_grouped_attention_grad_metadata`. If passed in, scheduling can be optimized. Must be passed in as a keyword argument. | int32 | ND | `(metaSize,)`. See Return Values |
- | block_shape | list[int] | Required | Sparse block shape [block_x, block_y]: block_x only supports 1; block_y must be >=128 and a multiple of 64. | int64 | - | length 2 |
- | attn_mask | Tensor | Optional | Mask matrix. Currently not supported. Pass `None`. | bool | ND | - |
- | cu_seqlens_q | Tensor | Optional | Cumulative sequence length of q. Must be passed when `layout_q="TND"`. | int64 | ND | `(B+1,)` |
-@@ -213,7 +213,7 @@ In the Python API, `mask_mode` supports passing an `IntEnum` enumeration or the
- 
- ## Return Values
- 
--### generic_block_sparse_attention_grad_metadata
-+### qsa_grouped_attention_grad_metadata
- 
- | Name | Type | Required/Optional | Description | Data Type | Data Format | Dimension |
- | :------- | :------- | :-------- | :----------------------- | :------- | :------- | :-------------- |
-@@ -225,7 +225,7 @@ $$
- metaSize = 80 + B \times N1 \times J \times 4,\quad J = \lceil max\_seqlen\_kv / blockShapeY \rceil
- $$
- 
--### generic_block_sparse_attention_grad
-+### qsa_grouped_attention_grad
- 
- | Name | Type | Required/Optional | Description | Data Type | Data Format | Dimension |
- | :----- | :------- | :-------- | :------ | :--------------- | :------- | :------ |
-@@ -240,10 +240,10 @@ $$
- 
- ## Constraints
- 
--- Deterministic computation: `generic_block_sparse_attention_grad` defaults to a non-deterministic implementation. Deterministic implementation is currently not supported. The deterministic computation configuration does not take effect.
-+- Deterministic computation: `qsa_grouped_attention_grad` defaults to a non-deterministic implementation. Deterministic implementation is currently not supported. The deterministic computation configuration does not take effect.
- - Parameters `cu_seqlens_q`, `cu_seqlens_kv`, `seqused_q`, `seqused_kv`, `sparse_block_idx`, and `sparse_block_count` are tensors. Because the operator cannot obtain the specific tensor values in the Tiling phase, tiling does not validate the values. You must ensure their correctness. If invalid values are passed for the preceding parameters, undefined behavior occurs (such as precision issues or program crashes caused by invalid memory access).
--- The input parameters of `generic_block_sparse_attention_grad_metadata` and `generic_block_sparse_attention_grad` must be consistent during the call. Because the operator is divided into two APIs for phased calls, the operator cannot validate the parameters itself. You must ensure their correctness. If the parameters passed to the APIs are inconsistent, undefined behavior occurs (such as precision issues or program crashes caused by invalid memory access).
--- Successfully call `generic_block_sparse_attention_grad_metadata` to generate `metadata`, and then pass it to the main operator;
-+- The input parameters of `qsa_grouped_attention_grad_metadata` and `qsa_grouped_attention_grad` must be consistent during the call. Because the operator is divided into two APIs for phased calls, the operator cannot validate the parameters itself. You must ensure their correctness. If the parameters passed to the APIs are inconsistent, undefined behavior occurs (such as precision issues or program crashes caused by invalid memory access).
-+- Successfully call `qsa_grouped_attention_grad_metadata` to generate `metadata`, and then pass it to the main operator;
- - In the Torch extension, `max_seqlen_q`/`max_seqlen_kv` can be omitted: the extension infers a value that is `≥0` before calling the underlying API and then passes it to the host; when explicitly passed, the values must be `≥0`, and `J=ceilDiv(max_seqlen_kv, block_y)` and `maxS1≥max_seqlen_q` must still be satisfied.
- 
- ### Feature Parameter Group
-@@ -492,7 +492,7 @@ In data constraints, common fields are defined as follows:
-                     </ul>
-                 </td>
-                 <td>Must exist.</td>
--                <td>Must be the output of generic_block_sparse_attention_grad_metadata.</td>
-+                <td>Must be the output of qsa_grouped_attention_grad_metadata.</td>
-                 <td>Upper bound of task quantity: B×N1×J ≤ 1048576.</td>
-             </tr>
-         </tbody>
-@@ -518,14 +518,14 @@ mask_mode parameter description:
- 
- ## Example
- 
--- generic_block_sparse_attention_grad_metadata + generic_block_sparse_attention_grad joint call example (BNSD)
-+- qsa_grouped_attention_grad_metadata + qsa_grouped_attention_grad joint call example (BNSD)
- 
-   ```python
-   import math
-   import torch
-   import torch_npu
-   import cann_ops_transformer
--  from cann_ops_transformer.ops.generic_block_sparse_attention_grad import MaskMode
-+  from cann_ops_transformer.ops.qsa_grouped_attention_grad import MaskMode
- 
-   torch_npu.npu.set_device(0)
- 
-@@ -548,7 +548,7 @@ mask_mode parameter description:
-       sparse_block_idx[0, 0, 0, qi] = qi
-   sparse_block_count[0, 0, 0] = S1
- 
--  metadata = cann_ops_transformer.generic_block_sparse_attention_grad_metadata(
-+  metadata = cann_ops_transformer.qsa_grouped_attention_grad_metadata(
-       sparse_block_idx,
-       sparse_block_count,
-       N1,
-@@ -564,7 +564,7 @@ mask_mode parameter description:
-       win_right=-1,
-   )
- 
--  dq, dk, dv = cann_ops_transformer.generic_block_sparse_attention_grad(
-+  dq, dk, dv = cann_ops_transformer.qsa_grouped_attention_grad(
-       q,
-       k,
-       v,
 diff --git a/attention/generic_block_sparse_attention_grad/examples/test_aclnn_generic_block_sparse_attention_grad.cpp b/attention/qsa_grouped_attention_grad/examples/test_aclnn_qsa_grouped_attention_grad.cpp
 similarity index 88%
 copy from attention/generic_block_sparse_attention_grad/examples/test_aclnn_generic_block_sparse_attention_grad.cpp
 copy to attention/qsa_grouped_attention_grad/examples/test_aclnn_qsa_grouped_attention_grad.cpp
-index 4c964de77c90af4e05babf638c360746db5f053d..11c50c3362e80d5b8dc414bd046cdaef9f895afd 100644
+index 4c964de77..11c50c336 100644
 --- a/attention/generic_block_sparse_attention_grad/examples/test_aclnn_generic_block_sparse_attention_grad.cpp
 +++ b/attention/qsa_grouped_attention_grad/examples/test_aclnn_qsa_grouped_attention_grad.cpp
 @@ -9,11 +9,11 @@
@@ -8852,7 +7871,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/CMakeLists.tx
 similarity index 73%
 copy from attention/generic_block_sparse_attention_grad/op_host/CMakeLists.txt
 copy to attention/qsa_grouped_attention_grad/op_host/CMakeLists.txt
-index 027efa21c1834dde82110b74e036236e6c657318..4a423a436f9fbe8ce8a2b3d4e6fd6e1f2a934aa3 100644
+index 027efa21c..4a423a436 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/CMakeLists.txt
 +++ b/attention/qsa_grouped_attention_grad/op_host/CMakeLists.txt
 @@ -9,19 +9,19 @@
@@ -8910,7 +7929,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/arch22/generi
 similarity index 70%
 copy from attention/generic_block_sparse_attention_grad/op_host/arch22/generic_block_sparse_attention_grad_tiling_arch22.cpp
 copy to attention/qsa_grouped_attention_grad/op_host/arch22/qsa_grouped_attention_grad_tiling_arch22.cpp
-index c7df41252b3ecf6725fe5c7ae4a30bfbe69e67ce..a84d7b87f883499fbcdc171e6689343ac8e99747 100644
+index c7df41252..a84d7b87f 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/arch22/generic_block_sparse_attention_grad_tiling_arch22.cpp
 +++ b/attention/qsa_grouped_attention_grad/op_host/arch22/qsa_grouped_attention_grad_tiling_arch22.cpp
 @@ -9,19 +9,16 @@
@@ -9435,7 +8454,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/arch22/qsag_t
 similarity index 76%
 copy from attention/generic_block_sparse_attention_grad/op_host/arch22/qsag_tiling.cpp
 copy to attention/qsa_grouped_attention_grad/op_host/arch22/qsag_tiling.cpp
-index abbf5b78cb050c93fb12ee46f7b24fc1897b1e33..1dab0918881b2636af8df4ce064303382c6558b7 100644
+index abbf5b78c..1dab09188 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/arch22/qsag_tiling.cpp
 +++ b/attention/qsa_grouped_attention_grad/op_host/arch22/qsag_tiling.cpp
 @@ -10,19 +10,16 @@
@@ -9652,7 +8671,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/arch35/generi
 similarity index 97%
 copy from attention/generic_block_sparse_attention_grad/op_host/arch35/generic_block_sparse_attention_grad_tiling_arch35.cpp
 copy to attention/qsa_grouped_attention_grad/op_host/arch35/qsa_grouped_attention_grad_tiling_arch35.cpp
-index d9df849f76ed579b8091dbce3a9284166a67ce39..dbe39b9943c0cd40d5720ed462eaec9ac1fd91a3 100644
+index d9df849f7..dbe39b994 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/arch35/generic_block_sparse_attention_grad_tiling_arch35.cpp
 +++ b/attention/qsa_grouped_attention_grad/op_host/arch35/qsa_grouped_attention_grad_tiling_arch35.cpp
 @@ -9,8 +9,8 @@
@@ -9718,7 +8737,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/arch35/qsag_t
 similarity index 82%
 copy from attention/generic_block_sparse_attention_grad/op_host/arch35/qsag_tiling.cpp
 copy to attention/qsa_grouped_attention_grad/op_host/arch35/qsag_tiling.cpp
-index 8c6efbf9721bcd4cf8956d1268ea15e1f818ee42..42de9d0dcb62ce89874405b7e09aeb458ce830c7 100644
+index 8c6efbf97..42de9d0dc 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/arch35/qsag_tiling.cpp
 +++ b/attention/qsa_grouped_attention_grad/op_host/arch35/qsag_tiling.cpp
 @@ -8,7 +8,7 @@
@@ -9834,7 +8853,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/op_api/aclnn_
 similarity index 83%
 copy from attention/generic_block_sparse_attention_grad/op_host/op_api/aclnn_generic_block_sparse_attention_grad.cpp
 copy to attention/qsa_grouped_attention_grad/op_host/op_api/aclnn_qsa_grouped_attention_grad.cpp
-index 4190d228577453238d09848d93225da130b6e472..abed2ffe7c8c3ead47688b0dc9cf0b91d91341e2 100644
+index 4190d2285..abed2ffe7 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/op_api/aclnn_generic_block_sparse_attention_grad.cpp
 +++ b/attention/qsa_grouped_attention_grad/op_host/op_api/aclnn_qsa_grouped_attention_grad.cpp
 @@ -9,20 +9,19 @@
@@ -10244,7 +9263,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/op_api/aclnn_
 similarity index 78%
 copy from attention/generic_block_sparse_attention_grad/op_host/op_api/aclnn_generic_block_sparse_attention_grad.h
 copy to attention/qsa_grouped_attention_grad/op_host/op_api/aclnn_qsa_grouped_attention_grad.h
-index a08a12cda1e0aa8537c36b5f421186e03baf4aca..6ab5e6bb9a783d5c39ced9b4734c96a3bca9a7a5 100644
+index a08a12cda..6ab5e6bb9 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/op_api/aclnn_generic_block_sparse_attention_grad.h
 +++ b/attention/qsa_grouped_attention_grad/op_host/op_api/aclnn_qsa_grouped_attention_grad.h
 @@ -8,8 +8,8 @@
@@ -10293,7 +9312,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/op_api/generi
 similarity index 89%
 copy from attention/generic_block_sparse_attention_grad/op_host/op_api/generic_block_sparse_attention_grad.cpp
 copy to attention/qsa_grouped_attention_grad/op_host/op_api/qsa_grouped_attention_grad.cpp
-index 9dda8b36c27b843b9a352c25da2553ac51a17d43..36a4fb8575a89163ac762613b3b0ff416d0c73b0 100644
+index 9dda8b36c..36a4fb857 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/op_api/generic_block_sparse_attention_grad.cpp
 +++ b/attention/qsa_grouped_attention_grad/op_host/op_api/qsa_grouped_attention_grad.cpp
 @@ -9,11 +9,11 @@
@@ -10360,7 +9379,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/op_api/generi
 similarity index 95%
 copy from attention/generic_block_sparse_attention_grad/op_host/op_api/generic_block_sparse_attention_grad.h
 copy to attention/qsa_grouped_attention_grad/op_host/op_api/qsa_grouped_attention_grad.h
-index 450f987b196b0c734eee1b398e35609e9e6fbf75..9a71c76dc9d78812fc26ca3543357968e973b25e 100644
+index 450f987b1..9a71c76dc 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/op_api/generic_block_sparse_attention_grad.h
 +++ b/attention/qsa_grouped_attention_grad/op_host/op_api/qsa_grouped_attention_grad.h
 @@ -15,7 +15,7 @@
@@ -10376,7 +9395,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/generic_block
 similarity index 71%
 copy from attention/generic_block_sparse_attention_grad/op_host/generic_block_sparse_attention_grad_def.cpp
 copy to attention/qsa_grouped_attention_grad/op_host/qsa_grouped_attention_grad_def.cpp
-index 119b30dea019faa5aa132be64838f1152f25359c..5ccdcacfd9034f8b6f3f3622b749327a32690ec7 100644
+index 119b30dea..5ccdcacfd 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/generic_block_sparse_attention_grad_def.cpp
 +++ b/attention/qsa_grouped_attention_grad/op_host/qsa_grouped_attention_grad_def.cpp
 @@ -9,86 +9,86 @@
@@ -10499,7 +9518,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/generic_block
 similarity index 91%
 copy from attention/generic_block_sparse_attention_grad/op_host/generic_block_sparse_attention_grad_infershape.cpp
 copy to attention/qsa_grouped_attention_grad/op_host/qsa_grouped_attention_grad_infershape.cpp
-index 71dd18fd66fbe245c273628e98887a4ccee4c65d..5aa6ecd46a5f743cebb22b767d27a9135cbf6b17 100644
+index 71dd18fd6..5aa6ecd46 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/generic_block_sparse_attention_grad_infershape.cpp
 +++ b/attention/qsa_grouped_attention_grad/op_host/qsa_grouped_attention_grad_infershape.cpp
 @@ -25,12 +25,12 @@ static constexpr uint32_t DQ_OUT_INDEX = 0;
@@ -10529,7 +9548,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/generic_block
 similarity index 63%
 copy from attention/generic_block_sparse_attention_grad/op_host/generic_block_sparse_attention_grad_tiling.cpp
 copy to attention/qsa_grouped_attention_grad/op_host/qsa_grouped_attention_grad_tiling.cpp
-index a9bfa5360ba2e404033758f6e196458a1bd31cda..78612c6ab37ca7ebd9d85ba831bd346b4e79f2b8 100644
+index a9bfa5360..78612c6ab 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/generic_block_sparse_attention_grad_tiling.cpp
 +++ b/attention/qsa_grouped_attention_grad/op_host/qsa_grouped_attention_grad_tiling.cpp
 @@ -9,13 +9,13 @@
@@ -10585,7 +9604,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/generic_block
 similarity index 83%
 copy from attention/generic_block_sparse_attention_grad/op_host/generic_block_sparse_attention_grad_tiling.h
 copy to attention/qsa_grouped_attention_grad/op_host/qsa_grouped_attention_grad_tiling.h
-index b9a65a34ddaeea8238e4665ead968a1d61bf980a..50d0480dbd2721fbbf76f081b01dc49e76fdf96c 100644
+index b9a65a34d..50d0480db 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/generic_block_sparse_attention_grad_tiling.h
 +++ b/attention/qsa_grouped_attention_grad/op_host/qsa_grouped_attention_grad_tiling.h
 @@ -53,8 +53,8 @@ TILING_DATA_FIELD_DEF(uint32_t, hasUsedQ);
@@ -10660,7 +9679,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_host/qsag_validati
 similarity index 60%
 copy from attention/generic_block_sparse_attention_grad/op_host/qsag_validation.h
 copy to attention/qsa_grouped_attention_grad/op_host/qsag_validation.h
-index e2dde3f86dfd1a5cdf5cce215dd68b2b69ceebbe..b35e2e7aedbf06c6b98b47a3990518506d442e18 100644
+index e2dde3f86..b35e2e7ae 100644
 --- a/attention/generic_block_sparse_attention_grad/op_host/qsag_validation.h
 +++ b/attention/qsa_grouped_attention_grad/op_host/qsag_validation.h
 @@ -35,6 +35,9 @@ struct Config {
@@ -10816,7 +9835,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_
 similarity index 97%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_fag_pre.hpp
 copy to attention/qsa_grouped_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_fag_pre.hpp
-index 421398d0eb44794d7f685812b7c608cdf58dfd82..5a4b34aaa49131fb46af8ae89ca2af96f1214546 100644
+index 421398d0e..5a4b34aaa 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_fag_pre.hpp
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_fag_pre.hpp
 @@ -76,8 +76,8 @@ public:
@@ -10838,7 +9857,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_
 similarity index 99%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_post.hpp
 copy to attention/qsa_grouped_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_post.hpp
-index 63c051b351198f488b16d70df5bc3dcfbc1d2bab..743ea2d5b425573af944d2d0bc9fe84dc0f96c1b 100644
+index 63c051b35..743ea2d5b 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_post.hpp
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_post.hpp
 @@ -117,8 +117,8 @@ public:
@@ -10856,7 +9875,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_
 similarity index 99%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_simply_softmax.hpp
 copy to attention/qsa_grouped_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_simply_softmax.hpp
-index 91cb4214b365b616648baf6c4f1ec03253bd7780..3f27830a77257225368f34a18a85f81635f5fd72 100644
+index 91cb4214b..3f27830a7 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_simply_softmax.hpp
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_simply_softmax.hpp
 @@ -222,8 +222,8 @@ public:
@@ -10874,7 +9893,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_
 similarity index 98%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_softmaxgrad.hpp
 copy to attention/qsa_grouped_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_softmaxgrad.hpp
-index 312abde54735b452a293c2dc2aef1ec7c94d6ae6..6e6907295013bba5bdbb58b85868d90acd63fe73 100644
+index 312abde54..6e6907295 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_softmaxgrad.hpp
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/attn_infra/epilogue/block/gbsag_epilogue_softmaxgrad.hpp
 @@ -74,7 +74,7 @@ public:
@@ -10970,7 +9989,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/gener
 similarity index 92%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/arc22/generic_block_sparse_attention_grad_interface.h
 copy to attention/qsa_grouped_attention_grad/op_kernel/arc22/qsa_grouped_attention_grad_interface.h
-index 17293c4d35a06b6f87f569408a4d65b5daa97be6..e2865c7caf47c427a825310dcbe2c577fdbf7502 100644
+index 17293c4d3..e2865c7ca 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/generic_block_sparse_attention_grad_interface.h
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsa_grouped_attention_grad_interface.h
 @@ -9,22 +9,22 @@
@@ -11020,7 +10039,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/gener
 similarity index 98%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/arc22/generic_block_sparse_attention_grad_k_out_kernel.h
 copy to attention/qsa_grouped_attention_grad/op_kernel/arc22/qsa_grouped_attention_grad_k_out_kernel.h
-index 83078011484ec7ea20c20ccd4579c6275f2555df..de6dea6ed3a919bb988481cc147555354d7426b1 100644
+index 830780114..de6dea6ed 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/generic_block_sparse_attention_grad_k_out_kernel.h
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsa_grouped_attention_grad_k_out_kernel.h
 @@ -9,12 +9,12 @@
@@ -11094,7 +10113,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/qsag_
 similarity index 83%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/arc22/qsag_common_arch22.h
 copy to attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_common_arch22.h
-index feff0f6426d35fbb710c4c56fd025d1b9ee940d6..cbfece3f7320149096c297009942f97e0eacbf23 100644
+index feff0f642..cbfece3f7 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/qsag_common_arch22.h
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_common_arch22.h
 @@ -47,6 +47,8 @@ inline constexpr uint16_t RESULT_READY = 5;
@@ -11167,7 +10186,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/qsag_
 similarity index 81%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/arc22/qsag_cube_engine.h
 copy to attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_cube_engine.h
-index ad335d701462d8c78f67054087a3dcc467779542..c97c69e6bdf426bca26aa6196a3447ae3b2a3ea5 100644
+index ad335d701..c97c69e6b 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/qsag_cube_engine.h
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_cube_engine.h
 @@ -71,7 +71,7 @@ public:
@@ -11321,7 +10340,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/qsag_
 similarity index 62%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/arc22/qsag_orchestrator.h
 copy to attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_orchestrator.h
-index b44a3226e2c29cbedd2249703f8f2b70fe9744df..e3ded006a8610660fba81eeb68377cd3d35b2637 100644
+index b44a3226e..e3ded006a 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/arc22/qsag_orchestrator.h
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_orchestrator.h
 @@ -32,12 +32,13 @@ template <typename T, typename Tiling>
@@ -11651,7 +10670,7 @@ index b44a3226e2c29cbedd2249703f8f2b70fe9744df..e3ded006a8610660fba81eeb68377cd3
  
 diff --git a/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_probability.h b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_probability.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..a35bfd117e66673b58af588ebe0ec95edc371a32
+index 000000000..a35bfd117
 --- /dev/null
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_probability.h
 @@ -0,0 +1,192 @@
@@ -11849,7 +10868,7 @@ index 0000000000000000000000000000000000000000..a35bfd117e66673b58af588ebe0ec95e
 +#endif // ATTENTION_QSAG_PROBABILITY_ARCH22_H
 diff --git a/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_vector_engine.h b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_vector_engine.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..9d615cc34eb526fc94ecdc83257bff0494aa325f
+index 000000000..9d615cc34
 --- /dev/null
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_vector_engine.h
 @@ -0,0 +1,1141 @@
@@ -13002,7 +12021,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/arc35/gsag_
 similarity index 96%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/arc35/gsag_common_header.h
 copy to attention/qsa_grouped_attention_grad/op_kernel/arc35/gsag_common_header.h
-index 7d20776d04d0c1a65ce9c5aaf9e980a2031e5239..588a7621efce808cf7f3f6b82da7839ba2e0a454 100644
+index 7d20776d0..588a7621e 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/arc35/gsag_common_header.h
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc35/gsag_common_header.h
 @@ -10,7 +10,7 @@
@@ -13035,7 +12054,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/arc35/gener
 similarity index 98%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/arc35/generic_block_sparse_attention_grad_kernel.h
 copy to attention/qsa_grouped_attention_grad/op_kernel/arc35/qsa_grouped_attention_grad_kernel.h
-index 3220fc4c3b5634c1dae7a2e443607b10f32434f7..ef2fb5ff94272e08530f9c13e8ab46ff6d9ead23 100644
+index 3220fc4c3..ef2fb5ff9 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/arc35/generic_block_sparse_attention_grad_kernel.h
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/arc35/qsa_grouped_attention_grad_kernel.h
 @@ -9,8 +9,8 @@
@@ -13091,7 +12110,7 @@ diff --git a/attention/generic_block_sparse_attention_grad/op_kernel/generic_blo
 similarity index 83%
 copy from attention/generic_block_sparse_attention_grad/op_kernel/generic_block_sparse_attention_grad.cpp
 copy to attention/qsa_grouped_attention_grad/op_kernel/qsa_grouped_attention_grad.cpp
-index fd3caf70f31c3aaabf63f5b19a1ea75849bed449..a9cf65b0ea454cebdd7abb97078c0b37f92ea22a 100644
+index fd3caf70f..a9cf65b0e 100644
 --- a/attention/generic_block_sparse_attention_grad/op_kernel/generic_block_sparse_attention_grad.cpp
 +++ b/attention/qsa_grouped_attention_grad/op_kernel/qsa_grouped_attention_grad.cpp
 @@ -11,21 +11,21 @@
@@ -13218,23 +12237,23 @@ index fd3caf70f31c3aaabf63f5b19a1ea75849bed449..a9cf65b0ea454cebdd7abb97078c0b37
              query, key, value, dout, out, softmaxLse, sparseBlockIdx, sparseBlockCount, metadata, attenMask,
              cuSeqLengthsQ, cuSeqLengthsKv, sequsedQ, sequsedKv, dq, dk, dv, user, tiling);
      }
-diff --git a/attention/generic_block_sparse_attention/tests/CMakeLists.txt b/attention/qsa_grouped_attention_grad/tests/CMakeLists.txt
+diff --git a/attention/attention_worker_scheduler/tests/ut/CMakeLists.txt b/attention/qsa_grouped_attention_grad/tests/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention/tests/CMakeLists.txt
+copy from attention/attention_worker_scheduler/tests/ut/CMakeLists.txt
 copy to attention/qsa_grouped_attention_grad/tests/CMakeLists.txt
-diff --git a/attention/generic_block_sparse_attention/tests/CMakeLists.txt b/attention/qsa_grouped_attention_grad/tests/ut/CMakeLists.txt
+diff --git a/attention/attention_worker_scheduler/tests/ut/CMakeLists.txt b/attention/qsa_grouped_attention_grad/tests/ut/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention/tests/CMakeLists.txt
+copy from attention/attention_worker_scheduler/tests/ut/CMakeLists.txt
 copy to attention/qsa_grouped_attention_grad/tests/ut/CMakeLists.txt
-diff --git a/attention/generic_block_sparse_attention/tests/ut/op_api/CMakeLists.txt b/attention/qsa_grouped_attention_grad/tests/ut/op_api/CMakeLists.txt
+diff --git a/attention/block_attn_res_update/tests/ut/op_api/CMakeLists.txt b/attention/qsa_grouped_attention_grad/tests/ut/op_api/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention/tests/ut/op_api/CMakeLists.txt
+copy from attention/block_attn_res_update/tests/ut/op_api/CMakeLists.txt
 copy to attention/qsa_grouped_attention_grad/tests/ut/op_api/CMakeLists.txt
 diff --git a/attention/generic_block_sparse_attention_grad/tests/ut/op_api/test_aclnn_generic_block_sparse_attention_grad_qsag.cpp b/attention/qsa_grouped_attention_grad/tests/ut/op_api/test_aclnn_qsa_grouped_attention_grad_qsag.cpp
 similarity index 91%
 copy from attention/generic_block_sparse_attention_grad/tests/ut/op_api/test_aclnn_generic_block_sparse_attention_grad_qsag.cpp
 copy to attention/qsa_grouped_attention_grad/tests/ut/op_api/test_aclnn_qsa_grouped_attention_grad_qsag.cpp
-index 8812dafa7f384dbe71841b950772eaffa960028a..2eb909f290da87445b858862bcc1da1f63cc3b98 100644
+index 8812dafa7..2eb909f29 100644
 --- a/attention/generic_block_sparse_attention_grad/tests/ut/op_api/test_aclnn_generic_block_sparse_attention_grad_qsag.cpp
 +++ b/attention/qsa_grouped_attention_grad/tests/ut/op_api/test_aclnn_qsa_grouped_attention_grad_qsag.cpp
 @@ -9,7 +9,7 @@
@@ -13330,15 +12349,15 @@ index 8812dafa7f384dbe71841b950772eaffa960028a..2eb909f290da87445b858862bcc1da1f
                          INPUT(query, key, value, dout, attentionOut, lse, sparseBlockIdx, sparseBlockCount, nullptr,
                                nullptr, cuSeqLengthsQ, cuSeqLengthsKv, nullptr, nullptr, blockShape, layoutQ, layoutKv,
                                0, kScale, 1, 0, -1, -1, 1, false),
-diff --git a/attention/generic_block_sparse_attention_grad/tests/ut/op_host/CMakeLists.txt b/attention/qsa_grouped_attention_grad/tests/ut/op_host/CMakeLists.txt
+diff --git a/attention/compressor/tests/ut/op_host/arch22/CMakeLists.txt b/attention/qsa_grouped_attention_grad/tests/ut/op_host/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention_grad/tests/ut/op_host/CMakeLists.txt
+copy from attention/compressor/tests/ut/op_host/arch22/CMakeLists.txt
 copy to attention/qsa_grouped_attention_grad/tests/ut/op_host/CMakeLists.txt
 diff --git a/attention/generic_block_sparse_attention_grad/tests/ut/op_host/test_qsag_arch22_tiling.cpp b/attention/qsa_grouped_attention_grad/tests/ut/op_host/test_qsag_arch22_tiling.cpp
 similarity index 91%
 copy from attention/generic_block_sparse_attention_grad/tests/ut/op_host/test_qsag_arch22_tiling.cpp
 copy to attention/qsa_grouped_attention_grad/tests/ut/op_host/test_qsag_arch22_tiling.cpp
-index 60d54964b8938fbfe122576bf2ffb9bf61d07751..b5b0b2a4bdffdb4819f344cca667324eb97f9eed 100644
+index 60d54964b..b5b0b2a4b 100644
 --- a/attention/generic_block_sparse_attention_grad/tests/ut/op_host/test_qsag_arch22_tiling.cpp
 +++ b/attention/qsa_grouped_attention_grad/tests/ut/op_host/test_qsag_arch22_tiling.cpp
 @@ -21,7 +21,7 @@
@@ -13421,345 +12440,15 @@ diff --git a/attention/generic_block_sparse_attention_grad/tests/ut/op_host/test
 similarity index 100%
 copy from attention/generic_block_sparse_attention_grad/tests/ut/op_host/test_qsag_validation_tiling.cpp
 copy to attention/qsa_grouped_attention_grad/tests/ut/op_host/test_qsag_validation_tiling.cpp
-diff --git a/attention/generic_block_sparse_attention_grad/torch_extension/__init__.py b/attention/qsa_grouped_attention_grad/torch_extension/__init__.py
-similarity index 75%
-copy from attention/generic_block_sparse_attention_grad/torch_extension/__init__.py
-copy to attention/qsa_grouped_attention_grad/torch_extension/__init__.py
-index 8dd236d778818c4ebb5b9fa61aadc685b8892dc2..2649bf45f17342abf4f61951ad4b452d817acc79 100644
---- a/attention/generic_block_sparse_attention_grad/torch_extension/__init__.py
-+++ b/attention/qsa_grouped_attention_grad/torch_extension/__init__.py
-@@ -9,13 +9,13 @@
- __all__ = [
-     "MaskMode",
-     "ResidualBlockMode",
--    "generic_block_sparse_attention_grad",
--    "generic_block_sparse_attention_grad_metadata",
-+    "qsa_grouped_attention_grad",
-+    "qsa_grouped_attention_grad_metadata",
- ]
- 
--from .generic_block_sparse_attention_grad import (
-+from .qsa_grouped_attention_grad import (
-     MaskMode,
-     ResidualBlockMode,
--    generic_block_sparse_attention_grad,
--    generic_block_sparse_attention_grad_metadata,
-+    qsa_grouped_attention_grad,
-+    qsa_grouped_attention_grad_metadata,
- )
-diff --git a/attention/generic_block_sparse_attention_grad/torch_extension/csrc/generic_block_sparse_attention_grad.cpp b/attention/qsa_grouped_attention_grad/torch_extension/csrc/qsa_grouped_attention_grad.cpp
-similarity index 72%
-copy from attention/generic_block_sparse_attention_grad/torch_extension/csrc/generic_block_sparse_attention_grad.cpp
-copy to attention/qsa_grouped_attention_grad/torch_extension/csrc/qsa_grouped_attention_grad.cpp
-index f438ebdb5764554c863574e55f5eb6656269cfef..2cf0d7ceaa49b83b6417cb3f5929fe543c44e1db 100644
---- a/attention/generic_block_sparse_attention_grad/torch_extension/csrc/generic_block_sparse_attention_grad.cpp
-+++ b/attention/qsa_grouped_attention_grad/torch_extension/csrc/qsa_grouped_attention_grad.cpp
-@@ -9,45 +9,29 @@
-  */
- 
- /*!
-- * \file generic_block_sparse_attention_grad.cpp
-- * \brief PyTorch ACLNN binding for GenericBlockSparseAttentionGrad.
-+ * \file qsa_grouped_attention_grad.cpp
-+ * \brief PyTorch ACLNN binding for QsaGroupedAttentionGrad.
-  */
- 
--#include <cstring>
--
- #include <torch/extension.h>
- 
- #include "aclnn_common.h"
- 
- namespace op_api {
- namespace {
--// Keep in sync with generic_block_sparse_attention_grad_metadata.h
-+// Keep in sync with qsa_grouped_attention_grad_metadata.h
- constexpr int64_t GSAG_TASK_LIST_OFFSET = 80; // 8 + 2 * 36
- constexpr int64_t GSAG_TASK_ENTRY_SIZE = 4;
--constexpr int64_t ARC22_GBSAG_TASK_LIST_SIZE = 198; // 6 + 64 * 3（arch22 ABI 上界，具名常量）
--
--// arch35 判定串：与 AICPU 分发器（soc_version attr）及 aclnn 校验（op_host check.h）保持一致
--constexpr const char* GSAG_ARCH35_SOC_MARK = "Ascend950";
--
--// 按芯片计算 metadata 容量（int32 字数）：
--// Ascend950(arch35)  ：TASK_LIST_OFFSET + B * N1 * J * TASK_ENTRY_SIZE
--// Atlas A2/A3(arch22)：ARC22_GBSAG_TASK_LIST_SIZE（6 + 64 * 3，与 B*N1*J 无关）
--inline int64_t CalcGsagMetadataSizeForSoc(const char* socName, int64_t batchSize, int64_t numQHeads, int64_t numJ)
--{
--    if (socName != nullptr && std::strstr(socName, GSAG_ARCH35_SOC_MARK) != nullptr) {
--        return GSAG_TASK_LIST_OFFSET + batchSize * numQHeads * numJ * GSAG_TASK_ENTRY_SIZE;
--    }
--    return ARC22_GBSAG_TASK_LIST_SIZE;
--}
-+constexpr int64_t ARC22_GBSAG_TASK_LIST_SIZE = 198; // 6 + 64 * 3
- 
- inline int64_t CalcGsagMetadataSize(int64_t batchSize, int64_t numQHeads, int64_t numJ)
- {
--    // 不缓存：同进程多代 SoC 时 static 会判错；aclrtGetSocName 仅返回内部指针，开销可忽略
--    return CalcGsagMetadataSizeForSoc(aclrtGetSocName(), batchSize, numQHeads, numJ);
-+    int64_t arc35Size = GSAG_TASK_LIST_OFFSET + batchSize * numQHeads * numJ * GSAG_TASK_ENTRY_SIZE;
-+    return arc35Size >= ARC22_GBSAG_TASK_LIST_SIZE ? arc35Size : ARC22_GBSAG_TASK_LIST_SIZE;
- }
- } // namespace
- 
--at::Tensor GenericBlockSparseAttentionGradMetadata(
-+at::Tensor QsaGroupedAttentionGradMetadata(
-     const at::Tensor& sparseBlockIdx, const at::Tensor& sparseBlockCount, const c10::optional<at::Tensor>& cuSeqLengths,
-     const c10::optional<at::Tensor>& cuSeqLengthsKv, const c10::optional<at::Tensor>& sequsedQ,
-     const c10::optional<at::Tensor>& sequsedKv, int64_t maxQSeqlen, int64_t maxKvSeqlen, int64_t numQHeads,
-@@ -72,7 +56,7 @@ at::Tensor GenericBlockSparseAttentionGradMetadata(
-     char* layoutQPtr = const_cast<char*>(layoutQ.c_str());
-     char* layoutKvPtr = const_cast<char*>(layoutKv.c_str());
- 
--    ACLNN_CMD(aclnnGenericBlockSparseAttentionGradMetadata, sparseBlockIdx, sparseBlockCount, cuSeqLengthsValue,
-+    ACLNN_CMD(aclnnQsaGroupedAttentionGradMetadata, sparseBlockIdx, sparseBlockCount, cuSeqLengthsValue,
-               cuSeqLengthsKvValue, sequsedQValue, sequsedKvValue, maxQSeqlen, maxKvSeqlen, numQHeads, numKvHeads,
-               headDim, blockShape, layoutQPtr, layoutKvPtr, layoutSparsePattern, maskType, softmaxPrecision, winLeft,
-               winRight, residualBlockMode, isConsistentTopk, metadata);
-@@ -80,7 +64,7 @@ at::Tensor GenericBlockSparseAttentionGradMetadata(
-     return metadata;
- }
- 
--std::tuple<at::Tensor, at::Tensor, at::Tensor> GenericBlockSparseAttentionGrad(
-+std::tuple<at::Tensor, at::Tensor, at::Tensor> QsaGroupedAttentionGrad(
-     const at::Tensor& query, const at::Tensor& key, const at::Tensor& value, const at::Tensor& dout,
-     const at::Tensor& out, const at::Tensor& lse, const at::Tensor& sparseBlockIdx, const at::Tensor& sparseBlockCount,
-     const c10::optional<at::Tensor>& metadata, const c10::optional<at::Tensor>& attenMask,
-@@ -104,7 +88,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> GenericBlockSparseAttentionGrad(
-     char* layoutQPtr = const_cast<char*>(layoutQ.c_str());
-     char* layoutKvPtr = const_cast<char*>(layoutKv.c_str());
- 
--    ACLNN_CMD(aclnnGenericBlockSparseAttentionGrad, query, key, value, dout, out, lse, sparseBlockIdx, sparseBlockCount,
-+    ACLNN_CMD(aclnnQsaGroupedAttentionGrad, query, key, value, dout, out, lse, sparseBlockIdx, sparseBlockCount,
-               metadataValue, attenMaskValue, cuSeqLengthsValue, cuSeqLengthsKvValue, sequsedQValue, sequsedKvValue,
-               blockShape, layoutQPtr, layoutKvPtr, layoutSparsePattern, scaleValue, maskType, softmaxPrecision, winLeft,
-               winRight, residualBlockMode, isConsistentTopk, dQuery, dKey, dValue);
-@@ -114,9 +98,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> GenericBlockSparseAttentionGrad(
- 
- PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
- {
--    m.def("generic_block_sparse_attention_grad_metadata", &GenericBlockSparseAttentionGradMetadata,
--          "generic_block_sparse_attention_grad_metadata");
--    m.def("generic_block_sparse_attention_grad", &GenericBlockSparseAttentionGrad,
--          "generic_block_sparse_attention_grad");
-+    m.def("qsa_grouped_attention_grad_metadata", &QsaGroupedAttentionGradMetadata,
-+          "qsa_grouped_attention_grad_metadata");
-+    m.def("qsa_grouped_attention_grad", &QsaGroupedAttentionGrad,
-+          "qsa_grouped_attention_grad");
- }
- } // namespace op_api
-diff --git a/attention/generic_block_sparse_attention_grad/torch_extension/generic_block_sparse_attention_grad.py b/attention/qsa_grouped_attention_grad/torch_extension/qsa_grouped_attention_grad.py
-similarity index 88%
-copy from attention/generic_block_sparse_attention_grad/torch_extension/generic_block_sparse_attention_grad.py
-copy to attention/qsa_grouped_attention_grad/torch_extension/qsa_grouped_attention_grad.py
-index d3546accc0c7afb3bf07feae3b020c6a379a8271..7b4a8df6992b58ebe9505308704da6e24ce79afb 100644
---- a/attention/generic_block_sparse_attention_grad/torch_extension/generic_block_sparse_attention_grad.py
-+++ b/attention/qsa_grouped_attention_grad/torch_extension/qsa_grouped_attention_grad.py
-@@ -6,7 +6,7 @@
- # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- # See LICENSE in the root of the software repository for the full text of the License.
- 
--"""PyTorch registration for GenericBlockSparseAttentionGrad."""
-+"""PyTorch registration for QsaGroupedAttentionGrad."""
- 
- import math
- from enum import IntEnum
-@@ -19,11 +19,10 @@ from cann_ops_transformer.op_builder import OpBuilder, get_as_library
- 
- GSAG_TASK_LIST_OFFSET = 80  # 8 + 2 * 36
- GSAG_TASK_ENTRY_SIZE = 4
--GSAG_METADATA_OP_NAME = "generic_block_sparse_attention_grad_metadata"
--ARC22_GBSAG_TASK_LIST_SIZE = 198  # 6 + 64 * 3（arch22 ABI 上界，具名常量）
--GSAG_ARCH35_SOC_MARK = "Ascend950"  # 与 csrc / AICPU 分发器保持同一判定串
-+GSAG_METADATA_OP_NAME = "qsa_grouped_attention_grad_metadata"
-+ARC22_GBSAG_TASK_LIST_SIZE = 198  # 6 + 64 * 3
- FLOAT32_MAX = torch.finfo(torch.float32).max
--_OP_PREFIX = "GenericBlockSparseAttentionGrad"
-+_OP_PREFIX = "QsaGroupedAttentionGrad"
- 
- 
- class MaskMode(IntEnum):
-@@ -234,35 +233,15 @@ def _check_qsag(
-             raise ValueError("all QSAG tensors must be on the same device")
- 
- 
--def _is_arch35_soc() -> bool:
--    """当前 SoC 是否 arch35（Ascend950）。
--
--    与 csrc CalcGsagMetadataSizeForSoc 的 aclrtGetSocName() + strstr 判定保持一致；
--    异常时回退 arch22（固定容量），与 csrc socName == nullptr 的回退一致，
--    避免 fake/meta 与真实分配 shape 分叉。
--    """
--    try:
--        return GSAG_ARCH35_SOC_MARK in torch.npu.get_device_name()
--    except Exception:
--        return False
--
--
--def calc_gsag_metadata_size(
--    batch_size: int, num_heads_q: int, num_j: int, is_arch35: Optional[bool] = None
--) -> int:
--    """metadata int32 长度（必须与 csrc CalcGsagMetadataSize 逐平台一致）:
--    A5/arch35  : TASK_LIST_OFFSET + B * N1 * J * TASK_ENTRY_SIZE
--    A2/A3/arch22: ARC22_GBSAG_TASK_LIST_SIZE（6 + 64 * 3 = 198）
--    is_arch35 仅供单测显式指定；缺省按当前 SoC 自动判定。
-+def calc_gsag_metadata_size(batch_size: int, num_heads_q: int, num_j: int) -> int:
-+    """Required metadata int32 length:
-+    A5 : TASK_LIST_OFFSET + B * N1 * J * TASK_ENTRY_SIZE
-+    A2 : 6 (param_nums) + 64 (max_aicore_nums) * 3
-     """
--    if is_arch35 is None:
--        is_arch35 = _is_arch35_soc()
--    if is_arch35:
--        return (
--            GSAG_TASK_LIST_OFFSET
--            + batch_size * num_heads_q * num_j * GSAG_TASK_ENTRY_SIZE
--        )
--    return ARC22_GBSAG_TASK_LIST_SIZE
-+    arc35_size = (
-+        GSAG_TASK_LIST_OFFSET + batch_size * num_heads_q * num_j * GSAG_TASK_ENTRY_SIZE
-+    )
-+    return max(arc35_size, ARC22_GBSAG_TASK_LIST_SIZE)
- 
- 
- def _max_segment_from_cu_seqlens(cu_seqlens: torch.Tensor) -> int:
-@@ -333,17 +312,17 @@ def _resolve_max_seqlen_kv(
-     )
- 
- 
--class GenericBlockSparseAttentionGradOpBuilder(OpBuilder):
-+class QsaGroupedAttentionGradOpBuilder(OpBuilder):
-     def __init__(self):
--        super().__init__("generic_block_sparse_attention_grad", category="attention")
-+        super().__init__("qsa_grouped_attention_grad", category="attention")
- 
-     def sources(self):
-         """Path to C++ source code (packaged as csrc/attention/*.cpp)."""
--        return ["csrc/attention/generic_block_sparse_attention_grad.cpp"]
-+        return ["csrc/attention/qsa_grouped_attention_grad.cpp"]
- 
-     def schema(self):
-         return [
--            "generic_block_sparse_attention_grad_metadata("
-+            "qsa_grouped_attention_grad_metadata("
-             "Tensor sparse_block_idx, Tensor sparse_block_count, "
-             "int num_heads_q, int num_heads_kv, int head_dim, int[] block_shape, *, "
-             "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_kv=None, "
-@@ -352,7 +331,7 @@ class GenericBlockSparseAttentionGradOpBuilder(OpBuilder):
-             'str layout_q="TND", str layout_kv="TND", int layout_sparse_pattern=1, '
-             "int mask_mode=1, int softmax_precision=0, "
-             "int win_left=-1, int win_right=-1, int residual_block_mode=0, bool is_consistent_topk=False) -> Tensor",
--            "generic_block_sparse_attention_grad("
-+            "qsa_grouped_attention_grad("
-             "Tensor q, Tensor k, Tensor v, Tensor dout, Tensor attn_out, Tensor softmax_lse, "
-             "Tensor sparse_block_idx, Tensor sparse_block_count, int[] block_shape, *, "
-             "Tensor? metadata=None, Tensor? attn_mask=None, Tensor? cu_seqlens_q=None, "
-@@ -365,7 +344,7 @@ class GenericBlockSparseAttentionGradOpBuilder(OpBuilder):
- 
-     def register_meta(self):
-         @torch.library.register_fake("cann_ops_transformer::" + GSAG_METADATA_OP_NAME)
--        def generic_block_sparse_attention_grad_metadata_meta(
-+        def qsa_grouped_attention_grad_metadata_meta(
-             sparse_block_idx: torch.Tensor,
-             sparse_block_count: torch.Tensor,
-             num_heads_q: int,
-@@ -431,9 +410,9 @@ class GenericBlockSparseAttentionGradOpBuilder(OpBuilder):
-             )
- 
-         @torch.library.register_fake(
--            "cann_ops_transformer::generic_block_sparse_attention_grad"
-+            "cann_ops_transformer::qsa_grouped_attention_grad"
-         )
--        def generic_block_sparse_attention_grad_meta(
-+        def qsa_grouped_attention_grad_meta(
-             q: torch.Tensor,
-             k: torch.Tensor,
-             v: torch.Tensor,
-@@ -523,14 +502,14 @@ class GenericBlockSparseAttentionGradOpBuilder(OpBuilder):
-             )
- 
- 
--generic_block_sparse_attention_grad_op_builder = (
--    GenericBlockSparseAttentionGradOpBuilder()
-+qsa_grouped_attention_grad_op_builder = (
-+    QsaGroupedAttentionGradOpBuilder()
- )
--generic_block_sparse_attention_grad_op_builder._ensure_initialized()
-+qsa_grouped_attention_grad_op_builder._ensure_initialized()
- 
- 
- @impl(get_as_library(), GSAG_METADATA_OP_NAME, "PrivateUse1")
--def generic_block_sparse_attention_grad_metadata(
-+def qsa_grouped_attention_grad_metadata(
-     sparse_block_idx: torch.Tensor,
-     sparse_block_count: torch.Tensor,
-     num_heads_q: int,
-@@ -577,8 +556,8 @@ def generic_block_sparse_attention_grad_metadata(
-         seqused_kv=seqused_kv,
-     )
-     mask_mode_i = _resolve_mask_mode(mask_mode)
--    op_module = generic_block_sparse_attention_grad_op_builder.load()
--    return op_module.generic_block_sparse_attention_grad_metadata(
-+    op_module = qsa_grouped_attention_grad_op_builder.load()
-+    return op_module.qsa_grouped_attention_grad_metadata(
-         sparse_block_idx,
-         sparse_block_count,
-         cu_seqlens_q,
-@@ -603,8 +582,8 @@ def generic_block_sparse_attention_grad_metadata(
-     )
- 
- 
--@impl(get_as_library(), "generic_block_sparse_attention_grad", "PrivateUse1")
--def generic_block_sparse_attention_grad(
-+@impl(get_as_library(), "qsa_grouped_attention_grad", "PrivateUse1")
-+def qsa_grouped_attention_grad(
-     q: torch.Tensor,
-     k: torch.Tensor,
-     v: torch.Tensor,
-@@ -670,8 +649,8 @@ def generic_block_sparse_attention_grad(
-             f"{_OP_PREFIX}: block_shape is required and must be [block_x, block_y]"
-         )
-     mask_mode_i = _resolve_mask_mode(mask_mode)
--    op_module = generic_block_sparse_attention_grad_op_builder.load()
--    return op_module.generic_block_sparse_attention_grad(
-+    op_module = qsa_grouped_attention_grad_op_builder.load()
-+    return op_module.qsa_grouped_attention_grad(
-         q,
-         k,
-         v,
-@@ -701,16 +680,16 @@ def generic_block_sparse_attention_grad(
- 
- 
- @torch.library.register_kernel(
--    "cann_ops_transformer::generic_block_sparse_attention_grad", None
-+    "cann_ops_transformer::qsa_grouped_attention_grad", None
- )
--def generic_block_sparse_attention_grad_fallback(*args, **kwargs):
--    return generic_block_sparse_attention_grad(*args, **kwargs)
-+def qsa_grouped_attention_grad_fallback(*args, **kwargs):
-+    return qsa_grouped_attention_grad(*args, **kwargs)
- 
- 
- @torch.library.register_kernel("cann_ops_transformer::" + GSAG_METADATA_OP_NAME, None)
--def generic_block_sparse_attention_grad_metadata_fallback(*args, **kwargs):
--    return generic_block_sparse_attention_grad_metadata(*args, **kwargs)
-+def qsa_grouped_attention_grad_metadata_fallback(*args, **kwargs):
-+    return qsa_grouped_attention_grad_metadata(*args, **kwargs)
- 
- 
--torch.compiler.allow_in_graph(generic_block_sparse_attention_grad_metadata)
--torch.compiler.allow_in_graph(generic_block_sparse_attention_grad)
-+torch.compiler.allow_in_graph(qsa_grouped_attention_grad_metadata)
-+torch.compiler.allow_in_graph(qsa_grouped_attention_grad)
-diff --git a/attention/generic_block_sparse_attention_grad_metadata/CMakeLists.txt b/attention/qsa_grouped_attention_grad_metadata/CMakeLists.txt
+diff --git a/attention/dense_lightning_indexer_kl_loss_grad_metadata/CMakeLists.txt b/attention/qsa_grouped_attention_grad_metadata/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention_grad_metadata/CMakeLists.txt
+copy from attention/dense_lightning_indexer_kl_loss_grad_metadata/CMakeLists.txt
 copy to attention/qsa_grouped_attention_grad_metadata/CMakeLists.txt
 diff --git a/attention/generic_block_sparse_attention_grad_metadata/README.md b/attention/qsa_grouped_attention_grad_metadata/README.md
 similarity index 83%
 copy from attention/generic_block_sparse_attention_grad_metadata/README.md
 copy to attention/qsa_grouped_attention_grad_metadata/README.md
-index 3695e908ddfd0c7eb6f1aaeadd30f9902c798a7a..7de4bcab462ee07ac2f43fa5409c0eec53f856d5 100644
+index 3695e908d..7de4bcab4 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/README.md
 +++ b/attention/qsa_grouped_attention_grad_metadata/README.md
 @@ -1,4 +1,4 @@
@@ -13832,7 +12521,7 @@ diff --git a/attention/generic_block_sparse_attention_grad_metadata/docs/aclnnGe
 similarity index 86%
 copy from attention/generic_block_sparse_attention_grad_metadata/docs/aclnnGenericBlockSparseAttentionGradMetadata.md
 copy to attention/qsa_grouped_attention_grad_metadata/docs/aclnnGenericBlockSparseAttentionGradMetadata.md
-index faf9b19d4e16f6cb827810f002723636de4529c4..b9f684b0226f5446176b87d90403de171deeecbc 100644
+index faf9b19d4..b9f684b02 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/docs/aclnnGenericBlockSparseAttentionGradMetadata.md
 +++ b/attention/qsa_grouped_attention_grad_metadata/docs/aclnnGenericBlockSparseAttentionGradMetadata.md
 @@ -1,4 +1,4 @@
@@ -14037,7 +12726,7 @@ diff --git a/attention/generic_block_sparse_attention_grad_metadata/docs/aclnnGe
 similarity index 90%
 copy from attention/generic_block_sparse_attention_grad_metadata/docs/aclnnGenericBlockSparseAttentionGradMetadata_en.md
 copy to attention/qsa_grouped_attention_grad_metadata/docs/aclnnGenericBlockSparseAttentionGradMetadata_en.md
-index 63cb03b77fcd218a40f3f4a12afb63a5c88c7761..8a71cade94594c0df89505d01eb799103a3186c8 100644
+index 63cb03b77..8a71cade9 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/docs/aclnnGenericBlockSparseAttentionGradMetadata_en.md
 +++ b/attention/qsa_grouped_attention_grad_metadata/docs/aclnnGenericBlockSparseAttentionGradMetadata_en.md
 @@ -1,4 +1,4 @@
@@ -14151,7 +12840,7 @@ diff --git a/attention/generic_block_sparse_attention_grad_metadata/examples/tes
 similarity index 89%
 copy from attention/generic_block_sparse_attention_grad_metadata/examples/test_aclnn_generic_block_sparse_attention_grad_metadata.cpp
 copy to attention/qsa_grouped_attention_grad_metadata/examples/test_aclnn_qsa_grouped_attention_grad_metadata.cpp
-index c50fe596297ff29ad8acdd7c0201c0f0eea1640e..ef293ce5aeecd81cef59c2119c6fe16da2a3d888 100644
+index c50fe5962..ef293ce5a 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/examples/test_aclnn_generic_block_sparse_attention_grad_metadata.cpp
 +++ b/attention/qsa_grouped_attention_grad_metadata/examples/test_aclnn_qsa_grouped_attention_grad_metadata.cpp
 @@ -9,8 +9,8 @@
@@ -14212,24 +12901,27 @@ index c50fe596297ff29ad8acdd7c0201c0f0eea1640e..ef293ce5aeecd81cef59c2119c6fe16d
 +    LOG_PRINT("QsaGroupedAttentionGradMetadata test completed successfully.\n");
      return 0;
  }
-diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_host/CMakeLists.txt b/attention/qsa_grouped_attention_grad_metadata/op_host/CMakeLists.txt
-similarity index 90%
-copy from attention/generic_block_sparse_attention_grad_metadata/op_host/CMakeLists.txt
+diff --git a/experimental/attention/quant_lightning_indexer_v2_metadata/op_host/CMakeLists.txt b/attention/qsa_grouped_attention_grad_metadata/op_host/CMakeLists.txt
+similarity index 93%
+copy from experimental/attention/quant_lightning_indexer_v2_metadata/op_host/CMakeLists.txt
 copy to attention/qsa_grouped_attention_grad_metadata/op_host/CMakeLists.txt
-index d2492b5e66168fcb058561b510d681ead19e85ec..1ed98651eded67552771a9edb90dff1c54beee1c 100644
---- a/attention/generic_block_sparse_attention_grad_metadata/op_host/CMakeLists.txt
+index a842512c9..1ed98651e 100644
+--- a/experimental/attention/quant_lightning_indexer_v2_metadata/op_host/CMakeLists.txt
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_host/CMakeLists.txt
-@@ -9,4 +9,4 @@
+@@ -7,6 +7,6 @@
+ # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ # See LICENSE in the root of the software repository for the full text of the License.
  # -----------------------------------------------------------------------------------------------------------
+-
  add_op_to_compiled_list()
- 
--add_modules_sources(OPTYPE generic_block_sparse_attention_grad_metadata ACLNNTYPE aclnn)
+-add_modules_sources(OPTYPE quant_lightning_indexer_v2_metadata ACLNNTYPE aclnn)
++
 +add_modules_sources(OPTYPE qsa_grouped_attention_grad_metadata ACLNNTYPE aclnn)
 diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_host/op_api/aclnn_generic_block_sparse_attention_grad_metadata.cpp b/attention/qsa_grouped_attention_grad_metadata/op_host/op_api/aclnn_qsa_grouped_attention_grad_metadata.cpp
 similarity index 91%
 copy from attention/generic_block_sparse_attention_grad_metadata/op_host/op_api/aclnn_generic_block_sparse_attention_grad_metadata.cpp
 copy to attention/qsa_grouped_attention_grad_metadata/op_host/op_api/aclnn_qsa_grouped_attention_grad_metadata.cpp
-index 62c0bc668fabd63992623fa58cbf01bbf022b9f8..3446462a4833ca53a27761473dcd07f9bc014f47 100644
+index 62c0bc668..3446462a4 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/op_host/op_api/aclnn_generic_block_sparse_attention_grad_metadata.cpp
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_host/op_api/aclnn_qsa_grouped_attention_grad_metadata.cpp
 @@ -9,12 +9,12 @@
@@ -14301,7 +12993,7 @@ diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_host/op_a
 similarity index 89%
 copy from attention/generic_block_sparse_attention_grad_metadata/op_host/op_api/aclnn_generic_block_sparse_attention_grad_metadata.h
 copy to attention/qsa_grouped_attention_grad_metadata/op_host/op_api/aclnn_qsa_grouped_attention_grad_metadata.h
-index ed673efe08388cc3a928ee57978a75bbc222444f..40bfc4bd2a724f118c3b4e4a8b7ba1ee3982aa1f 100644
+index ed673efe0..40bfc4bd2 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/op_host/op_api/aclnn_generic_block_sparse_attention_grad_metadata.h
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_host/op_api/aclnn_qsa_grouped_attention_grad_metadata.h
 @@ -17,7 +17,7 @@
@@ -14326,7 +13018,7 @@ diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_host/op_a
 similarity index 83%
 copy from attention/generic_block_sparse_attention_grad_metadata/op_host/op_api/generic_block_sparse_attention_grad_metadata.cpp
 copy to attention/qsa_grouped_attention_grad_metadata/op_host/op_api/qsa_grouped_attention_grad_metadata.cpp
-index 834542a5775494f9cd4a45fabb45f92a366059f5..78cf368e0245005acdb7a1254f3514883d7fa6ea 100644
+index 834542a57..78cf368e0 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/op_host/op_api/generic_block_sparse_attention_grad_metadata.cpp
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_host/op_api/qsa_grouped_attention_grad_metadata.cpp
 @@ -9,11 +9,11 @@
@@ -14388,7 +13080,7 @@ diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_host/op_a
 similarity index 96%
 copy from attention/generic_block_sparse_attention_grad_metadata/op_host/op_api/generic_block_sparse_attention_grad_metadata.h
 copy to attention/qsa_grouped_attention_grad_metadata/op_host/op_api/qsa_grouped_attention_grad_metadata.h
-index 3aff3bedb7c0e6be02d0d35d0685531c2318b518..0694fa8c0271abf4cda43ad5205dd29b8f1f2c1b 100644
+index 3aff3bedb..0694fa8c0 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/op_host/op_api/generic_block_sparse_attention_grad_metadata.h
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_host/op_api/qsa_grouped_attention_grad_metadata.h
 @@ -14,7 +14,7 @@
@@ -14404,7 +13096,7 @@ diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_host/gene
 similarity index 78%
 copy from attention/generic_block_sparse_attention_grad_metadata/op_host/generic_block_sparse_attention_grad_metadata_check.h
 copy to attention/qsa_grouped_attention_grad_metadata/op_host/qsa_grouped_attention_grad_metadata_check.h
-index d0da81653f7ff96b505b245b95a9119237f56de4..7cfbfd84ae30d27a8efd99d962e63b565597f8d4 100644
+index d0da81653..7cfbfd84a 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/op_host/generic_block_sparse_attention_grad_metadata_check.h
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_host/qsa_grouped_attention_grad_metadata_check.h
 @@ -9,8 +9,8 @@
@@ -14564,7 +13256,7 @@ diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_kernel/ge
 similarity index 93%
 copy from attention/generic_block_sparse_attention_grad_metadata/op_kernel/generic_block_sparse_attention_grad_metadata_kernel.h
 copy to attention/qsa_grouped_attention_grad_metadata/op_kernel/qsa_grouped_attention_grad_metadata_kernel.h
-index 9940f5e6b3de39326cda77930b04e7bcd5248e28..ac2f4f6269079b9053ea605931052295f5552019 100644
+index 9940f5e6b..ac2f4f626 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/op_kernel/generic_block_sparse_attention_grad_metadata_kernel.h
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_kernel/qsa_grouped_attention_grad_metadata_kernel.h
 @@ -9,15 +9,15 @@
@@ -14592,22 +13284,30 @@ index 9940f5e6b3de39326cda77930b04e7bcd5248e28..ac2f4f6269079b9053ea605931052295
  
 -#endif // GENERIC_BLOCK_SPARSE_ATTENTION_GRAD_METADATA_KERNEL_H
 +#endif // QSA_GROUPED_ATTENTION_GRAD_METADATA_KERNEL_H
-diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/CMakeLists.txt b/attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/CMakeLists.txt
-similarity index 85%
-copy from attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/CMakeLists.txt
+diff --git a/attention/quant_lightning_indexer_v2_metadata/op_kernel_aicpu/CMakeLists.txt b/attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/CMakeLists.txt
+similarity index 89%
+copy from attention/quant_lightning_indexer_v2_metadata/op_kernel_aicpu/CMakeLists.txt
 copy to attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/CMakeLists.txt
-index 160e063026978eecf8b9f34282083780ba14069e..e1f54ae2c543611c3fa7f4cb40e4bbeee63c6a58 100644
---- a/attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/CMakeLists.txt
+index 6b59d0647..e1f54ae2c 100644
+--- a/attention/quant_lightning_indexer_v2_metadata/op_kernel_aicpu/CMakeLists.txt
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/CMakeLists.txt
-@@ -23,15 +23,15 @@ if (BUILD_WITH_INSTALLED_DEPENDENCY_CANN_PKG)
+@@ -17,23 +17,21 @@ if (BUILD_WITH_INSTALLED_DEPENDENCY_CANN_PKG)
+   get_filename_component(_AICPU_OP_NAME ${_AICPU_PARENT_DIR} NAME)
+   check_aicpu_builtin_pkg_admission(${_AICPU_OP_NAME} _AICPU_BUILTIN_PKG_ALLOWED)
+ 
+-  # aicpu json
+   file(GLOB_RECURSE JSON_FILE ${CMAKE_CURRENT_SOURCE_DIR}/*.json)
+   if(JSON_FILE AND _AICPU_BUILTIN_PKG_ALLOWED)
+     set_property(GLOBAL APPEND PROPERTY AICPU_JSON_FILES ${JSON_FILE})
    endif()
  
+-  # aicpu cust kernel
    file(GLOB AICPU_SRC ${CMAKE_CURRENT_SOURCE_DIR}/*_aicpu*.cpp)
--  message(STATUS "[generic_block_sparse_attention_grad_metadata] Found aicpu sources: ${AICPU_SRC}, ascend dir: ${ASCEND_DIR}, ophsot name: ${OPHOST_NAME}")
+-  message(STATUS "[quant_lightning_indexer_v2_metadata] Found aicpu sources: ${AICPU_SRC}, ascend dir: ${ASCEND_DIR}, ophsot name: ${OPHOST_NAME}")
 +  message(STATUS "[qsa_grouped_attention_grad_metadata] Found aicpu sources: ${AICPU_SRC}, ascend dir: ${ASCEND_DIR}, ophsot name: ${OPHOST_NAME}")
  
    if(AICPU_SRC AND _AICPU_BUILTIN_PKG_ALLOWED)
--    set(OBJ_NAME generic_block_sparse_attention_grad_metadata_cust_obj)
+-    set(OBJ_NAME quant_lightning_indexer_v2_metadata_cust_obj)
 +    set(OBJ_NAME qsa_grouped_attention_grad_metadata_cust_obj)
      add_aicpu_cust_kernel_modules(${OBJ_NAME})
      target_sources(${OBJ_NAME} PRIVATE ${AICPU_SRC})
@@ -14615,14 +13315,14 @@ index 160e063026978eecf8b9f34282083780ba14069e..e1f54ae2c543611c3fa7f4cb40e4bbee
  endif()
  
  if(UT_TEST_ALL OR OP_KERNEL_AICPU_UT)
--    AddAicpuOpTestCase(generic_block_sparse_attention_grad_metadata)
+-    AddAicpuOpTestCase(quant_lightning_indexer_v2_metadata)
 +    AddAicpuOpTestCase(qsa_grouped_attention_grad_metadata)
  endif()
 diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/arch22/generic_block_sparse_attention_grad_metadata_aicpu_arch22.h b/attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/arch22/qsa_grouped_attention_grad_metadata_aicpu_arch22.h
 similarity index 89%
 copy from attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/arch22/generic_block_sparse_attention_grad_metadata_aicpu_arch22.h
 copy to attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/arch22/qsa_grouped_attention_grad_metadata_aicpu_arch22.h
-index 72269ada88ac440bd754d9a4944ca8ff0431def6..37e044a7f76199913044e8c20c2ba0114d4b397d 100644
+index 72269ada8..37e044a7f 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/arch22/generic_block_sparse_attention_grad_metadata_aicpu_arch22.h
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/arch22/qsa_grouped_attention_grad_metadata_aicpu_arch22.h
 @@ -9,12 +9,12 @@
@@ -14766,7 +13466,7 @@ diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_kernel_ai
 similarity index 89%
 copy from attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/arch22/generic_block_sparse_attention_grad_metadata_layout_arch22.h
 copy to attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/arch22/qsa_grouped_attention_grad_metadata_layout_arch22.h
-index 7e767829a5b09552e56c1587d22563ac7a04ac6f..069b895991abc9e8a44d92ef032a031d56f3bb1e 100644
+index 7e767829a..069b89599 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/arch22/generic_block_sparse_attention_grad_metadata_layout_arch22.h
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/arch22/qsa_grouped_attention_grad_metadata_layout_arch22.h
 @@ -9,12 +9,12 @@
@@ -14795,7 +13495,7 @@ diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_kernel_ai
 similarity index 90%
 copy from attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/generic_block_sparse_attention_grad_metadata_aicpu.cpp
 copy to attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/qsa_grouped_attention_grad_metadata_aicpu.cpp
-index d751f7baf154d469112f1f1fbcab28bd5c20ab92..395b39e7fb4f2b5e81c919c10986a7437cf7d2bb 100644
+index d751f7baf..395b39e7f 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/generic_block_sparse_attention_grad_metadata_aicpu.cpp
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/qsa_grouped_attention_grad_metadata_aicpu.cpp
 @@ -9,17 +9,17 @@
@@ -14946,7 +13646,7 @@ diff --git a/attention/generic_block_sparse_attention_grad_metadata/op_kernel_ai
 similarity index 90%
 copy from attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/generic_block_sparse_attention_grad_metadata_aicpu.h
 copy to attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/qsa_grouped_attention_grad_metadata_aicpu.h
-index eccc78104f02beaf96c13781d7235d815549f93a..e1962fa6ca7922b5ecc15048c3aefc5e4ae54a6e 100644
+index eccc78104..e1962fa6c 100644
 --- a/attention/generic_block_sparse_attention_grad_metadata/op_kernel_aicpu/generic_block_sparse_attention_grad_metadata_aicpu.h
 +++ b/attention/qsa_grouped_attention_grad_metadata/op_kernel_aicpu/qsa_grouped_attention_grad_metadata_aicpu.h
 @@ -9,7 +9,7 @@
@@ -15003,7 +13703,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/README.md b/atten
 similarity index 85%
 copy from attention/generic_block_sparse_attention_metadata/README.md
 copy to attention/qsa_grouped_attention_metadata/README.md
-index 936c3213f40d83bc6b4fc70179f81e11410d6b0d..3e06ad6c680b290a39875a3b29cca3a319a07a9f 100644
+index 936c3213f..3e06ad6c6 100644
 --- a/attention/generic_block_sparse_attention_metadata/README.md
 +++ b/attention/qsa_grouped_attention_metadata/README.md
 @@ -1,4 +1,4 @@
@@ -15065,7 +13765,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/docs/aclnnGeneric
 similarity index 85%
 copy from attention/generic_block_sparse_attention_metadata/docs/aclnnGenericBlockSparseAttentionMetadata.md
 copy to attention/qsa_grouped_attention_metadata/docs/aclnnGenericBlockSparseAttentionMetadata.md
-index 4db3da577d06a00cc89f1a8f818e748bcc0ca23c..ac9a05aeebaae9865d0151f4f58120cc35ac293e 100644
+index 4db3da577..ac9a05aee 100644
 --- a/attention/generic_block_sparse_attention_metadata/docs/aclnnGenericBlockSparseAttentionMetadata.md
 +++ b/attention/qsa_grouped_attention_metadata/docs/aclnnGenericBlockSparseAttentionMetadata.md
 @@ -1,4 +1,4 @@
@@ -15289,7 +13989,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/docs/aclnnGeneric
 similarity index 85%
 copy from attention/generic_block_sparse_attention_metadata/docs/aclnnGenericBlockSparseAttentionMetadata_en.md
 copy to attention/qsa_grouped_attention_metadata/docs/aclnnGenericBlockSparseAttentionMetadata_en.md
-index 25597318c17a85f0ee85eeacf86cb5700624b978..1f2a7bd7d692e83ec25ed45cbfbd665d27fe5829 100644
+index 25597318c..1f2a7bd7d 100644
 --- a/attention/generic_block_sparse_attention_metadata/docs/aclnnGenericBlockSparseAttentionMetadata_en.md
 +++ b/attention/qsa_grouped_attention_metadata/docs/aclnnGenericBlockSparseAttentionMetadata_en.md
 @@ -1,4 +1,4 @@
@@ -15484,7 +14184,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/examples/test_acl
 similarity index 96%
 copy from attention/generic_block_sparse_attention_metadata/examples/test_aclnn_generic_block_sparse_attention_metadata.cpp
 copy to attention/qsa_grouped_attention_metadata/examples/test_aclnn_qsa_grouped_attention_metadata.cpp
-index 0feb00004f73e650a14686e5bd6f09e0cfe94c4f..96d88124e367f53769aa19c1a2007833843daa56 100644
+index 0feb00004..96d88124e 100644
 --- a/attention/generic_block_sparse_attention_metadata/examples/test_aclnn_generic_block_sparse_attention_metadata.cpp
 +++ b/attention/qsa_grouped_attention_metadata/examples/test_aclnn_qsa_grouped_attention_metadata.cpp
 @@ -9,7 +9,7 @@
@@ -15557,7 +14257,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/op_host/CMakeList
 similarity index 85%
 copy from attention/generic_block_sparse_attention_metadata/op_host/CMakeLists.txt
 copy to attention/qsa_grouped_attention_metadata/op_host/CMakeLists.txt
-index 94a2a11dc29bb9c8e3f895fdf7265c435d0d3056..35d9d007b9957890ae4d363966f4cc3320f3ac77 100644
+index 94a2a11dc..35d9d007b 100644
 --- a/attention/generic_block_sparse_attention_metadata/op_host/CMakeLists.txt
 +++ b/attention/qsa_grouped_attention_metadata/op_host/CMakeLists.txt
 @@ -10,7 +10,7 @@
@@ -15574,7 +14274,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/op_host/op_api/ac
 similarity index 93%
 copy from attention/generic_block_sparse_attention_metadata/op_host/op_api/aclnn_generic_block_sparse_attention_metadata.cpp
 copy to attention/qsa_grouped_attention_metadata/op_host/op_api/aclnn_qsa_grouped_attention_metadata.cpp
-index 22b3735a8ea9c89ac7017d59076d3e780c39e724..49bc23e296bded97a93eaa2fe385423ef6e33441 100644
+index 22b3735a8..49bc23e29 100644
 --- a/attention/generic_block_sparse_attention_metadata/op_host/op_api/aclnn_generic_block_sparse_attention_metadata.cpp
 +++ b/attention/qsa_grouped_attention_metadata/op_host/op_api/aclnn_qsa_grouped_attention_metadata.cpp
 @@ -11,8 +11,8 @@
@@ -15711,7 +14411,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/op_host/op_api/ac
 similarity index 82%
 copy from attention/generic_block_sparse_attention_metadata/op_host/op_api/aclnn_generic_block_sparse_attention_metadata.h
 copy to attention/qsa_grouped_attention_metadata/op_host/op_api/aclnn_qsa_grouped_attention_metadata.h
-index 139b759cbd69c4004a510ccfe5789beb08bac4cb..2957294d0b9e92870ee6e982d25b420cbdaf8096 100644
+index 139b759cb..2957294d0 100644
 --- a/attention/generic_block_sparse_attention_metadata/op_host/op_api/aclnn_generic_block_sparse_attention_metadata.h
 +++ b/attention/qsa_grouped_attention_metadata/op_host/op_api/aclnn_qsa_grouped_attention_metadata.h
 @@ -8,8 +8,8 @@
@@ -15753,7 +14453,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/op_host/op_api/ge
 similarity index 84%
 copy from attention/generic_block_sparse_attention_metadata/op_host/op_api/generic_block_sparse_attention_metadata.cpp
 copy to attention/qsa_grouped_attention_metadata/op_host/op_api/qsa_grouped_attention_metadata.cpp
-index 77ace8781b8fa45bb3ac1423e8edfcc6c2fbce31..335a976686c43d99984fc159b1bb427603fb28b9 100644
+index 77ace8781..335a97668 100644
 --- a/attention/generic_block_sparse_attention_metadata/op_host/op_api/generic_block_sparse_attention_metadata.cpp
 +++ b/attention/qsa_grouped_attention_metadata/op_host/op_api/qsa_grouped_attention_metadata.cpp
 @@ -8,7 +8,7 @@
@@ -15801,7 +14501,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/op_host/op_api/ge
 similarity index 85%
 copy from attention/generic_block_sparse_attention_metadata/op_host/op_api/generic_block_sparse_attention_metadata.h
 copy to attention/qsa_grouped_attention_metadata/op_host/op_api/qsa_grouped_attention_metadata.h
-index 1630f959cd5d520307d0b55372534116a6f7297f..0390f20940fc47261694b13e48d21e7508d2415e 100644
+index 1630f959c..0390f2094 100644
 --- a/attention/generic_block_sparse_attention_metadata/op_host/op_api/generic_block_sparse_attention_metadata.h
 +++ b/attention/qsa_grouped_attention_metadata/op_host/op_api/qsa_grouped_attention_metadata.h
 @@ -8,14 +8,14 @@
@@ -15832,7 +14532,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/C
 similarity index 93%
 copy from attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/CMakeLists.txt
 copy to attention/qsa_grouped_attention_metadata/op_kernel_aicpu/CMakeLists.txt
-index 026df12a28623e70dd00fafb8e93da56dcc87cf3..db972220a9f63733d3c04652f707eaf91b1a7675 100644
+index 026df12a2..db972220a 100644
 --- a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/CMakeLists.txt
 +++ b/attention/qsa_grouped_attention_metadata/op_kernel_aicpu/CMakeLists.txt
 @@ -24,12 +24,12 @@ if (BUILD_WITH_INSTALLED_DEPENDENCY_CANN_PKG)
@@ -15854,7 +14554,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/g
 similarity index 85%
 copy from attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/generic_block_sparse_attention_metadata_aicpu.cpp
 copy to attention/qsa_grouped_attention_metadata/op_kernel_aicpu/qsa_grouped_attention_metadata_aicpu.cpp
-index 74433fcded2ac7ae79bf03a4467685f9c0cef198..43a35c993bcb18ef398a35b2c4f575ca9cb78b44 100644
+index 74433fcde..43a35c993 100644
 --- a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/generic_block_sparse_attention_metadata_aicpu.cpp
 +++ b/attention/qsa_grouped_attention_metadata/op_kernel_aicpu/qsa_grouped_attention_metadata_aicpu.cpp
 @@ -9,7 +9,7 @@
@@ -16019,7 +14719,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/g
 similarity index 85%
 copy from attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/generic_block_sparse_attention_metadata_aicpu.h
 copy to attention/qsa_grouped_attention_metadata/op_kernel_aicpu/qsa_grouped_attention_metadata_aicpu.h
-index 11b26da361d11f4984188cb10902a0320786b821..56301341e94fe2a080bad80e690fb30a2b9a93a7 100644
+index 11b26da36..56301341e 100644
 --- a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/generic_block_sparse_attention_metadata_aicpu.h
 +++ b/attention/qsa_grouped_attention_metadata/op_kernel_aicpu/qsa_grouped_attention_metadata_aicpu.h
 @@ -8,8 +8,8 @@
@@ -16064,7 +14764,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/g
 similarity index 89%
 copy from attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/generic_block_sparse_attention_metadata_aicpu.json
 copy to attention/qsa_grouped_attention_metadata/op_kernel_aicpu/qsa_grouped_attention_metadata_aicpu.json
-index 8c37ae9ff66a4cd961a62f49892a845230c6dfdc..bc977a9e695153c366bac892fd2b1485d2bf85d9 100644
+index 8c37ae9ff..bc977a9e6 100644
 --- a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/generic_block_sparse_attention_metadata_aicpu.json
 +++ b/attention/qsa_grouped_attention_metadata/op_kernel_aicpu/qsa_grouped_attention_metadata_aicpu.json
 @@ -1,5 +1,5 @@
@@ -16078,7 +14778,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/g
 similarity index 93%
 copy from attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/generic_block_sparse_attention_metadata_q_seq_utils.h
 copy to attention/qsa_grouped_attention_metadata/op_kernel_aicpu/qsa_grouped_attention_metadata_q_seq_utils.h
-index 117ece4aec5d8a74a2fcedd3507f5b490cc82b7b..1f0202f350d2825235f03c658e14238cf660faf4 100644
+index 117ece4ae..1f0202f35 100644
 --- a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/generic_block_sparse_attention_metadata_q_seq_utils.h
 +++ b/attention/qsa_grouped_attention_metadata/op_kernel_aicpu/qsa_grouped_attention_metadata_q_seq_utils.h
 @@ -8,8 +8,8 @@
@@ -16124,7 +14824,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/g
 similarity index 90%
 copy from attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/generic_block_sparse_attention_metadata_scheduler.h
 copy to attention/qsa_grouped_attention_metadata/op_kernel_aicpu/qsa_grouped_attention_metadata_scheduler.h
-index 26460a792685dc8744c63525f0e6536c08560543..3f8eb9348a9ccb9b9bff86208e88bb4045393f7b 100644
+index 26460a792..3f8eb9348 100644
 --- a/attention/generic_block_sparse_attention_metadata/op_kernel_aicpu/generic_block_sparse_attention_metadata_scheduler.h
 +++ b/attention/qsa_grouped_attention_metadata/op_kernel_aicpu/qsa_grouped_attention_metadata_scheduler.h
 @@ -8,8 +8,8 @@
@@ -16292,7 +14992,7 @@ diff --git a/attention/generic_block_sparse_attention_metadata/generic_block_spa
 similarity index 92%
 copy from attention/generic_block_sparse_attention_metadata/generic_block_sparse_attention_metadata_tiling.h
 copy to attention/qsa_grouped_attention_metadata/qsa_grouped_attention_metadata_tiling.h
-index b879b4f4ae031ad95eff2cc4fa2efb7fadef21ca..5be012fa40a9f790fcb4f47ec362aa8a65f6e8c1 100644
+index b879b4f4a..5be012fa4 100644
 --- a/attention/generic_block_sparse_attention_metadata/generic_block_sparse_attention_metadata_tiling.h
 +++ b/attention/qsa_grouped_attention_metadata/qsa_grouped_attention_metadata_tiling.h
 @@ -8,13 +8,13 @@
@@ -16330,23 +15030,23 @@ index b879b4f4ae031ad95eff2cc4fa2efb7fadef21ca..5be012fa40a9f790fcb4f47ec362aa8a
  
 -#endif // GENERIC_BLOCK_SPARSE_ATTENTION_METADATA_H
 +#endif // QSA_GROUPED_ATTENTION_METADATA_H
-diff --git a/attention/generic_block_sparse_attention_metadata/tests/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/tests/CMakeLists.txt
+diff --git a/attention/dense_lightning_indexer_softmax_lse_v2/tests/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/tests/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention_metadata/tests/CMakeLists.txt
+copy from attention/dense_lightning_indexer_softmax_lse_v2/tests/CMakeLists.txt
 copy to attention/qsa_grouped_attention_metadata/tests/CMakeLists.txt
-diff --git a/attention/generic_block_sparse_attention_metadata/tests/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/tests/ut/CMakeLists.txt
+diff --git a/attention/dense_lightning_indexer_softmax_lse_v2/tests/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/tests/ut/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention_metadata/tests/CMakeLists.txt
+copy from attention/dense_lightning_indexer_softmax_lse_v2/tests/CMakeLists.txt
 copy to attention/qsa_grouped_attention_metadata/tests/ut/CMakeLists.txt
-diff --git a/attention/generic_block_sparse_attention/tests/ut/op_api/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/tests/ut/op_api/CMakeLists.txt
+diff --git a/attention/block_attn_res_update/tests/ut/op_api/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/tests/ut/op_api/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention/tests/ut/op_api/CMakeLists.txt
+copy from attention/block_attn_res_update/tests/ut/op_api/CMakeLists.txt
 copy to attention/qsa_grouped_attention_metadata/tests/ut/op_api/CMakeLists.txt
 diff --git a/attention/generic_block_sparse_attention_metadata/tests/ut/op_api/test_aclnn_generic_block_sparse_attention_metadata.cpp b/attention/qsa_grouped_attention_metadata/tests/ut/op_api/test_aclnn_qsa_grouped_attention_metadata.cpp
 similarity index 85%
 copy from attention/generic_block_sparse_attention_metadata/tests/ut/op_api/test_aclnn_generic_block_sparse_attention_metadata.cpp
 copy to attention/qsa_grouped_attention_metadata/tests/ut/op_api/test_aclnn_qsa_grouped_attention_metadata.cpp
-index 2d9218893a7e67c39672bebd12a6bc58f0db5ad8..6ec5177a6b566b1077bf4dd1c0cfe0afb3b8bd38 100644
+index 2d9218893..6ec5177a6 100644
 --- a/attention/generic_block_sparse_attention_metadata/tests/ut/op_api/test_aclnn_generic_block_sparse_attention_metadata.cpp
 +++ b/attention/qsa_grouped_attention_metadata/tests/ut/op_api/test_aclnn_qsa_grouped_attention_metadata.cpp
 @@ -11,7 +11,7 @@
@@ -16418,15 +15118,15 @@ index 2d9218893a7e67c39672bebd12a6bc58f0db5ad8..6ec5177a6b566b1077bf4dd1c0cfe0af
  {
      auto sparseBlockIdx = TensorDesc({2, 2, 1, 4}, ACL_FLOAT16, ACL_FORMAT_ND).ValueRange(0, 4).ToAclType();
      auto sparseBlockCount = TensorDesc({2, 2, 1}, ACL_INT32, ACL_FORMAT_ND).ValueRange(0, 4).ToAclType();
-diff --git a/attention/generic_block_sparse_attention_metadata/tests/ut/op_host/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/tests/ut/op_host/CMakeLists.txt
+diff --git a/attention/dense_lightning_indexer_softmax_lse_v2/tests/ut/op_host/CMakeLists.txt b/attention/qsa_grouped_attention_metadata/tests/ut/op_host/CMakeLists.txt
 similarity index 100%
-copy from attention/generic_block_sparse_attention_metadata/tests/ut/op_host/CMakeLists.txt
+copy from attention/dense_lightning_indexer_softmax_lse_v2/tests/ut/op_host/CMakeLists.txt
 copy to attention/qsa_grouped_attention_metadata/tests/ut/op_host/CMakeLists.txt
 diff --git a/attention/generic_block_sparse_attention_metadata/tests/ut/op_host/test_generic_block_sparse_attention_metadata_scheduler_tiling.cpp b/attention/qsa_grouped_attention_metadata/tests/ut/op_host/test_qsa_grouped_attention_metadata_scheduler_tiling.cpp
 similarity index 91%
 copy from attention/generic_block_sparse_attention_metadata/tests/ut/op_host/test_generic_block_sparse_attention_metadata_scheduler_tiling.cpp
 copy to attention/qsa_grouped_attention_metadata/tests/ut/op_host/test_qsa_grouped_attention_metadata_scheduler_tiling.cpp
-index 1d508eb73a7c5683708040de2c955a5f9e9f0d79..78438321e25876b951fe57ef943c9487cf7d9559 100644
+index 1d508eb73..78438321e 100644
 --- a/attention/generic_block_sparse_attention_metadata/tests/ut/op_host/test_generic_block_sparse_attention_metadata_scheduler_tiling.cpp
 +++ b/attention/qsa_grouped_attention_metadata/tests/ut/op_host/test_qsa_grouped_attention_metadata_scheduler_tiling.cpp
 @@ -10,16 +10,16 @@
@@ -16649,7 +15349,7 @@ index 1d508eb73a7c5683708040de2c955a5f9e9f0d79..78438321e25876b951fe57ef943c9487
      ScheduleResult baseResult;
 diff --git a/torch_extension/qwen38_fused_train_ops/README.md b/torch_extension/qwen38_fused_train_ops/README.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..394d5a487138447ec843561a911a8b6aeb3f01c1
+index 000000000..394d5a487
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/README.md
 @@ -0,0 +1,24 @@
@@ -16679,7 +15379,7 @@ index 0000000000000000000000000000000000000000..394d5a487138447ec843561a911a8b6a
 +and before starting the training workers.
 diff --git a/torch_extension/qwen38_fused_train_ops/build.sh b/torch_extension/qwen38_fused_train_ops/build.sh
 new file mode 100755
-index 0000000000000000000000000000000000000000..dccdb10541d20e802f3a6383a94e0a7ac90a802c
+index 000000000..dccdb1054
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/build.sh
 @@ -0,0 +1,88 @@
@@ -16773,7 +15473,7 @@ index 0000000000000000000000000000000000000000..dccdb10541d20e802f3a6383a94e0a7a
 +PY
 diff --git a/torch_extension/qwen38_fused_train_ops/csrc/grouped_binding.cpp b/torch_extension/qwen38_fused_train_ops/csrc/grouped_binding.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d9e44ace97cd47e4d774b67ecbfc6f9b04bb662f
+index 000000000..d9e44ace9
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/csrc/grouped_binding.cpp
 @@ -0,0 +1,88 @@
@@ -16867,7 +15567,7 @@ index 0000000000000000000000000000000000000000..d9e44ace97cd47e4d774b67ecbfc6f9b
 +}
 diff --git a/torch_extension/qwen38_fused_train_ops/csrc/hc.cpp b/torch_extension/qwen38_fused_train_ops/csrc/hc.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..762fdc5a2d77239f392b2b2373fb8f208f5fe781
+index 000000000..762fdc5a2
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/csrc/hc.cpp
 @@ -0,0 +1,69 @@
@@ -16942,14 +15642,14 @@ index 0000000000000000000000000000000000000000..762fdc5a2d77239f392b2b2373fb8f20
 +}
 diff --git a/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/__init__.py b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/__init__.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..f670cf003042d5f8668894292798f9e11d47e217
+index 000000000..f670cf003
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/__init__.py
 @@ -0,0 +1 @@
 +"""Precompiled Qwen38 grouped QSA and fused HC operators."""
 diff --git a/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/_runtime.py b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/_runtime.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..2eed84f9e8ca80f6f6d701c07075d19968740e6c
+index 000000000..2eed84f9e
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/_runtime.py
 @@ -0,0 +1,19 @@
@@ -16974,7 +15674,7 @@ index 0000000000000000000000000000000000000000..2eed84f9e8ca80f6f6d701c07075d199
 +        raise RuntimeError("Source the qwen38 fused training ops set_env.sh before starting workers")
 diff --git a/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/grouped_qsa.py b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/grouped_qsa.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3e4f27c1814db11a2ab97e5bb5dfe98f2719a69c
+index 000000000..3e4f27c18
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/grouped_qsa.py
 @@ -0,0 +1,17 @@
@@ -16997,7 +15697,7 @@ index 0000000000000000000000000000000000000000..3e4f27c1814db11a2ab97e5bb5dfe98f
 +    return _grouped_qsa
 diff --git a/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/hc.py b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/hc.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..eedc20ddd6f5bc8504528bc484236328575bed40
+index 000000000..eedc20ddd
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/hc.py
 @@ -0,0 +1,17 @@
@@ -17020,7 +15720,7 @@ index 0000000000000000000000000000000000000000..eedc20ddd6f5bc8504528bc484236328
 +    return _hc
 diff --git a/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/install.py b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/install.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..1ccddd1dcc67f2d6a18f5d4d1756c6401ccffafb
+index 000000000..1ccddd1dc
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/install.py
 @@ -0,0 +1,50 @@
@@ -17076,7 +15776,7 @@ index 0000000000000000000000000000000000000000..1ccddd1dcc67f2d6a18f5d4d1756c640
 +    main()
 diff --git a/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/set_env.sh b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/set_env.sh
 new file mode 100644
-index 0000000000000000000000000000000000000000..ae4fa4b345b15492707b916f6043e93bfc029d6b
+index 000000000..ae4fa4b34
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/qwen38_fused_train_ops/set_env.sh
 @@ -0,0 +1,34 @@
@@ -17116,7 +15816,7 @@ index 0000000000000000000000000000000000000000..ae4fa4b345b15492707b916f6043e93b
 +unset _qwen38_root _qwen38_vendor
 diff --git a/torch_extension/qwen38_fused_train_ops/setup.py b/torch_extension/qwen38_fused_train_ops/setup.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..eae4c5dcda4097c8a451bca1dd132d096c41ac3c
+index 000000000..eae4c5dcd
 --- /dev/null
 +++ b/torch_extension/qwen38_fused_train_ops/setup.py
 @@ -0,0 +1,43 @@
