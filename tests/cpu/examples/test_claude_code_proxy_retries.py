@@ -2,6 +2,7 @@
 
 """Use the real Session proxy and a loopback model transport."""
 
+import copy
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,6 +10,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from examples.claude_code_harbor import proxy as proxy_module
 from examples.claude_code_harbor.proxy import LocalModelProxy
 
 
@@ -292,3 +294,151 @@ def test_deepest_matching_history_wins_over_a_later_short_branch(proxy, model_re
         == 1
     )
     assert exports[-1]["name"] == "context_0"
+
+
+def _fragmented_exchange(proxy, model_replies, *, mutation=None, tail=None):
+    proxy, calls = proxy
+    prompt = {"role": "user", "content": "inspect both tools"}
+    reply = {
+        "role": "assistant",
+        "content": "Ready.",
+        "reasoning_content": "Inspect carefully.",
+        "tool_calls": [
+            {
+                "id": f"call-{i}",
+                "type": "function",
+                "function": {"name": f"lookup{i}", "arguments": '{"right":2,"left":1}'},
+            }
+            for i in (1, 2)
+        ],
+    }
+    model_replies.append(copy.deepcopy(reply))
+    assert send(proxy, {"messages": [prompt], "max_tokens": 8}) == "Ready."
+    fragments = [
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "Inspect carefully."}]},
+        {"role": "assistant", "content": "Re"},
+        {"role": "assistant", "content": [{"type": "text", "text": "ady."}]},
+        *[
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": f"call-{i}", "name": f"lookup{i}", "input": {"left": 1.0, "right": 2}}
+                ],
+            }
+            for i in (1, 2)
+        ],
+    ]
+    if mutation:
+        mutation(fragments)
+    results = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": f"call-{i}", "content": f"result-{i}"} for i in (1, 2)],
+    }
+    payload = {"messages": [prompt, *fragments, *(tail or []), results], "max_tokens": 16}
+    assert send(proxy, payload) == "reply-2"
+    return proxy, calls, prompt, reply, payload
+
+
+def test_proxy_capture_split_reply_continues_one_capture_without_losing_blocks(proxy, model_replies):
+    proxy, calls, prompt, reply, payload = _fragmented_exchange(proxy, model_replies)
+    expected = [
+        prompt,
+        reply,
+        *[{"role": "tool", "tool_call_id": f"call-{i}", "content": f"result-{i}"} for i in (1, 2)],
+    ]
+    assert calls[-1]["messages"] == expected
+    records = proxy.capture.export(1.0)
+    assert len(records) == 1
+    assert records[0]["messages"] == [*expected, {"role": "assistant", "content": "reply-2"}]
+    # The exact raw retry must replay without adding a model request or another row.
+    assert send(proxy, payload) == "reply-2"
+    assert len(calls) == 2
+    assert proxy.capture.export(1.0) == records
+
+
+def test_proxy_capture_split_reply_preserves_subsequent_external_assistant_turn(proxy, model_replies):
+    tail = [{"role": "assistant", "content": "client supplied follow-up"}]
+    proxy, calls, prompt, reply, _ = _fragmented_exchange(proxy, model_replies, tail=tail)
+    assert calls[-1]["messages"][:3] == [prompt, reply, *tail]
+    assert len(proxy.capture.export(1.0)) == 1
+
+
+@pytest.mark.parametrize("mismatch", ["text", "thinking", "tool_id", "tool_name", "arguments", "order", "whitespace"])
+def test_proxy_capture_different_split_reply_preserves_the_actual_client_branch(proxy, model_replies, mismatch):
+    def change(fragments):
+        if mismatch == "text":
+            fragments[1]["content"] = "Changed"
+        elif mismatch == "thinking":
+            fragments[0]["content"][0]["thinking"] = "Changed reasoning."
+        elif mismatch == "whitespace":
+            fragments[1]["content"] = " Re"
+        elif mismatch == "order":
+            fragments[3], fragments[4] = fragments[4], fragments[3]
+        else:
+            call = fragments[3]["content"][0]
+            if mismatch == "tool_id":
+                call["id"] = "changed-id"
+            elif mismatch == "tool_name":
+                call["name"] = "changed-name"
+            else:
+                call["input"]["left"] = 9
+
+    proxy, calls, prompt, reply, payload = _fragmented_exchange(proxy, model_replies, mutation=change)
+    assert calls[-1]["messages"] == proxy_module._chat_messages(payload["messages"])
+    records = proxy.capture.export(1.0)
+    assert len(records) == 2
+    assert records[0]["messages"] == [prompt, reply]
+    assert records[-1]["messages"] == [*calls[-1]["messages"], {"role": "assistant", "content": "reply-2"}]
+
+
+@pytest.mark.parametrize("whitespace_only", [False, True], ids=["visible-text", "dropped-whitespace"])
+def test_proxy_capture_twenty_four_fragmented_tool_turns_export_one_complete_record(
+    proxy, model_replies, whitespace_only
+):
+    proxy, calls = proxy
+    history = [{"role": "user", "content": "continue inspecting"}]
+    expected = [history[0]]
+    for turn in range(24):
+        text = "\n\n" if whitespace_only else f"Step {turn}."
+        reply = {
+            "role": "assistant",
+            "content": text,
+            "reasoning_content": f"Check {turn}.",
+            "tool_calls": [
+                {
+                    "id": f"call-{turn}",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": f'{{"index":{turn}}}'},
+                }
+            ],
+        }
+        model_replies.append(copy.deepcopy(reply))
+        payload = {"messages": copy.deepcopy(history), "max_tokens": 32}
+        assert send(proxy, payload) == text
+        assert calls[-1]["messages"] == expected
+        expected.append(reply)
+        records = proxy.capture.export(1.0)
+        assert len(records) == 1, f"Redundant capture at turn {turn}"
+        assert records[0]["messages"] == expected
+        if turn % 4 == 0:
+            assert send(proxy, payload) == text
+            assert len(calls) == turn + 1
+        history.extend(
+            [
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": f"Check {turn}."}]},
+                *([] if whitespace_only else [{"role": "assistant", "content": text}]),
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": f"call-{turn}", "name": "lookup", "input": {"index": turn}}
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": f"call-{turn}", "content": f"result-{turn}"}],
+                },
+            ]
+        )
+        expected.append({"role": "tool", "tool_call_id": f"call-{turn}", "content": f"result-{turn}"})
+    assert len(calls) == 24
+    assert len(records[0]["messages"]) == 48

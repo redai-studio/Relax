@@ -100,6 +100,12 @@ head 推导；网卡可通过 `NCCL_SOCKET_IFNAME` 覆盖。日志写入上述�
 构建时固化 Apptainer 的 `max loop devices=8192`、`systemd cgroups=no`、
 `sessiondir max size=8192`、`mount slave=no`。
 
+`start.sh --prepare` 还会在每个 worker 检查实际的 `mount slave`，值不是 `no` 时
+调用 `apptainer config global --set "mount slave" no`，并回读确认；设置或校验失败则
+终止准备流程，不提交训练。已为 `no` 时不重复写入，兼容旧镜像或运行时覆盖配置。
+此设置用于避免 Claude/SRT 在 Apptainer 内启动嵌套 bubblewrap 沙箱时，
+绑定 `/.singularity.d` 报 `Invalid argument`，从而在首次模型请求之前失败。
+
 内核的 `user.max_user_namespaces` 在构建时不能实际设置。启动时每个 worker 检查当前值，
 不足 65536 才尝试提高并回读核验，更大的值保持不变；权限不足或只读 proc 会失败并提示
 在宿主/有权限的 init 步骤设置。`HARBOR_SET_USER_NS=0` 表示只检查。

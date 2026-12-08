@@ -139,8 +139,13 @@ def _chat_request(payload: dict[str, Any], raw_messages: list[dict[str, Any]] | 
 
 
 def _assistant_identity(message: dict[str, Any]) -> tuple[Any, ...]:
+    content = message.get("content") or ""
+    # Claude Code drops whitespace-only text blocks from tool replies. Match that
+    # representation while prepare() reuses the original committed message.
+    if message.get("tool_calls") and isinstance(content, str) and content.isspace():
+        content = ""
     return (
-        message.get("content") or "",
+        content,
         message.get("reasoning_content") or "",
         tuple(
             (
@@ -201,16 +206,25 @@ class ContextCapture:
                 }
                 if prefix_context != segment.source_context:
                     continue
-                client_assistant = _chat_messages([raw_messages[boundary]])[0]
                 committed_messages = segment.context["messages"]
-                if _assistant_identity(client_assistant) != _assistant_identity(committed_messages[-1]):
-                    continue
-                # Continue the selected reply, including every later client turn.
-                source_request["messages"] = [
-                    *committed_messages,
-                    *_chat_messages(raw_messages[boundary + 1 :]),
-                ]
-                return source_context, source_message_count, source_request, segment, None
+                committed_identity = _assistant_identity(committed_messages[-1])
+                blocks: list[dict[str, Any]] = []
+                for assistant_end in range(boundary, len(raw_messages)):
+                    fragment = raw_messages[assistant_end]
+                    if fragment["role"] != "assistant":
+                        break
+                    content = fragment["content"]
+                    blocks.extend([{"type": "text", "text": content}] if isinstance(content, str) else content)
+                    client_assistant = _chat_messages([{"role": "assistant", "content": blocks}])[0]
+                    if _assistant_identity(client_assistant) != committed_identity:
+                        continue
+                    # One reply may arrive as consecutive assistant fragments. Match
+                    # their complete identity, then preserve every later client turn.
+                    source_request["messages"] = [
+                        *committed_messages,
+                        *_chat_messages(raw_messages[assistant_end + 1 :]),
+                    ]
+                    return source_context, source_message_count, source_request, segment, None
             # Compacted, edited or unknown histories retain the actual client branch.
             return source_context, source_message_count, source_request, None, None
 

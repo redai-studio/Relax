@@ -735,6 +735,7 @@ def _advance_publication(
     final: bool,
     asynchronous: bool = False,
     engine_publisher: tuple[int, str] | None = None,
+    prefill_slots: tuple[int, np.ndarray] | None = None,
 ) -> dict:
     """Publish newly stable whole chunks; seal the remaining tail only at
     finish."""
@@ -760,7 +761,14 @@ def _advance_publication(
             if capturer is None:
                 raise RuntimeError("SGLang moe capturer is unavailable")
             future = streams["moe"].advance(
-                processor, req, target, capturer, replay_data_manager, final=final, engine_publisher=engine_publisher
+                processor,
+                req,
+                target,
+                capturer,
+                replay_data_manager,
+                final=final,
+                engine_publisher=engine_publisher,
+                prefill_slots=prefill_slots,
             )
             if not final:
                 return {}
@@ -967,7 +975,7 @@ def install_scheduler_patch(
         req._relax_replay_streams = {}
         req._relax_replay_published = True
 
-    def wrap_result(original):
+    def wrap_result(original, *, pd_prefill: bool = False):
         @wraps(original)
         def process(self, batch, result, *args, **kwargs):
             if not owner(self):
@@ -977,6 +985,33 @@ def install_scheduler_patch(
                 # moved before publication. Clear holders so upstream won't redo.
                 if getattr(result, "copy_done", None) is not None:
                     result.copy_done.synchronize()
+                prefill_slots = None
+                if pd_prefill:
+                    capture = getattr(result, "routed_experts_output", None)
+                    slots = getattr(capture, "out_cache_loc", None)
+                    prefixes = getattr(batch, "prefix_lens", None)
+                    lengths = getattr(batch, "extend_lens", None)
+                    if (
+                        slots is not None
+                        and slots.device.type == "cpu"
+                        and prefixes is not None
+                        and lengths is not None
+                    ):
+                        if (
+                            len(prefixes) == len(batch.reqs)
+                            and len(lengths) == len(batch.reqs)
+                            and slots.ndim == 1
+                            and sum(lengths) == len(slots)
+                        ):
+                            # Already copied on the native result-copy stream.
+                            # Unsupported layouts retain terminal publication.
+                            host_slots = slots.numpy()
+                            if np.issubdtype(host_slots.dtype, np.integer):
+                                offset = 0
+                                prefill_slots = []
+                                for start, count in zip(prefixes, lengths, strict=True):
+                                    prefill_slots.append((start, host_slots[offset : offset + count]))
+                                    offset += count
                 for field in ("routed_experts_output",):
                     capture = getattr(result, field, None)
                     if capture is not None:
@@ -987,12 +1022,20 @@ def install_scheduler_patch(
                         if not _keep_aborted_response(req):
                             _abort_request_publication(req)
                     elif not req.finished() and not req.is_retracted and not native_request(self, req):
+                        if pd_prefill and prefill_slots is None:
+                            continue  # Older capture APIs keep terminal publication.
                         # Only the already accepted prefix is stable. A verify
                         # batch may also contain speculative tokens not accepted yet.
                         accepted = len(req.origin_input_ids) + len(req.output_ids)
                         target = min(int(batch.seq_lens_cpu[i]), accepted) - 1
                         _advance_publication(
-                            self, req, max(0, target), capturers, final=False, engine_publisher=engine_publisher
+                            self,
+                            req,
+                            max(0, target),
+                            capturers,
+                            final=False,
+                            engine_publisher=engine_publisher,
+                            prefill_slots=prefill_slots[i] if pd_prefill else None,
                         )
                 return original(self, batch, result, *args, **kwargs)
             except BaseException as primary:
@@ -1010,6 +1053,14 @@ def install_scheduler_patch(
     if capturers:
         for method in ("process_batch_result_prefill", "process_batch_result_decode"):
             setattr(cls, method, wrap_result(getattr(cls, method)))
+        from sglang.srt.managers.scheduler import Scheduler
+
+        # Disaggregated prefill bypasses the ordinary prefill result processor.
+        # Snapshot stable chunks before its completion path can recycle KV slots,
+        # rather than publishing the entire prompt when the KV transfer finishes.
+        method = "process_batch_result_disagg_prefill"
+        if hasattr(Scheduler, method):
+            setattr(Scheduler, method, wrap_result(getattr(Scheduler, method), pd_prefill=True))
     from sglang.srt.managers.schedule_batch import Req
 
     _install_abort_patch()
@@ -1295,8 +1346,9 @@ def configure_engine_publication(args: Any, server_args: dict, rank: int, *, ext
     # Spawned scheduler processes construct their own clients from this registration.
     replay_data_manager.initialize(kinds=kinds, connection=args.tq_config)
     context = ray.get_runtime_context()
-    os.environ["RELAX_REPLAY_REGISTRATION"] = json.dumps(replay_data_manager.export_registration())
-    os.environ["RELAX_REPLAY_RAY_ADDRESS"] = context.gcs_address
+    registration = replay_data_manager.export_registration()
+    registration["metadata_endpoint"] = replay_data_manager.store().scheduler_endpoint()
+    os.environ["RELAX_REPLAY_REGISTRATION"] = json.dumps(registration)
     publisher = (rank, context.get_actor_id())
     replay_data_manager.store().invoke("register_engine_publisher", *publisher)
     os.environ["RELAX_REPLAY_ENGINE_PUBLISHER"] = json.dumps(publisher)
@@ -1310,23 +1362,25 @@ def run_reference_scheduler(*args, **kwargs):
         from relax.backends.sglang.routing_replay_patch import apply_patch
 
         apply_patch()
-    import ray
+    from .._scheduler_rpc import SchedulerMetadataClient
+    from ..storage import TQReplayStorage
 
-    if not ray.is_initialized():
-        if not Envs.RELAX_REPLAY_RAY_ADDRESS:
-            raise RuntimeError("Scheduler needs its parent replay Ray address; refusing automatic cluster discovery")
-        ray.init(address=Envs.RELAX_REPLAY_RAY_ADDRESS, namespace="relax-replay", log_to_driver=False)
     registration = os.environ.get("RELAX_REPLAY_REGISTRATION")
     if registration is None:
         raise RuntimeError("Scheduler requires its parent's replay registration")
     if "RELAX_REPLAY_ENGINE_PUBLISHER" not in os.environ:
         raise RuntimeError("Scheduler requires its replay publisher generation")
     definitions = json.loads(registration)
-    _install_tq_topology_cache()
-    replay_data_manager.initialize_worker(definitions, engine="sglang")
-    from sglang.srt.managers.scheduler import run_scheduler_process
+    client = SchedulerMetadataClient(definitions["metadata_endpoint"], replay_data_manager.config.run_id)
+    replay_data_manager.register_storage(lambda: TQReplayStorage(replay_data_manager.config, metadata_client=client))
+    try:
+        _install_tq_topology_cache()
+        replay_data_manager.initialize_worker(definitions, engine="sglang")
+        from sglang.srt.managers.scheduler import run_scheduler_process
 
-    return run_scheduler_process(*args, **kwargs)
+        return run_scheduler_process(*args, **kwargs)
+    finally:
+        client.close()
 
 
 def run_reference_detokenizer(*args, **kwargs):

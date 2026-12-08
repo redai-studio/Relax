@@ -55,6 +55,8 @@ SGLang 按 token 和层采集专家编号，在视觉 merger 之后采集 embedd
 
 Reference 模式下，托管 P/D 引擎直接将 R3 数据块写入 replay 存储。HTTP 的 `routed_experts` 只携带版本化 `replay_pd` manifest，最多包含三条记录；router 合并元数据，不再解码、拼接和重新编码路由数组。P 负责 prompt 行，D 只负责后续生成行。P 的最后一行单独保存，零输出 token 时可单独丢弃并回收；只有一个输出 token 时不需要 D 数据块。`routed_experts_start_len` 始终使用绝对 token 偏移，也适用于 Agentic 续跑。
 
+scheduler 子进程通过带认证的元数据连接访问已有 replay registry，不再各自初始化 Ray driver。registry 在同一事件循环处理 socket 与 Ray 请求，保留引用归属和取消操作的顺序。每个 scheduler 的发布线程共用一条懒加载连接，body 仍直接通过 TQ 传输；该传输层不会自动重试回复丢失的操作。
+
 每个 attention-DP 副本由自己的响应 rank（`attn_tp_rank=0`、`attn_cp_rank=0`、`pp_rank=0`）发布，即使该 rank 的全局 TP rank 非零。P、D 选中的 DP rank 可以不同。参与计算的所有 rank 仍执行 capture collective。引擎侧发布要求 PP1；P/D 暂不支持 MM embedding replay。
 
 两端的记录绑定同一个唯一 wire RID。接收端校验阶段、行覆盖、run/owner、记录是否归属本次请求及 token 摘要，再接受路由区间。取消会关闭请求、回收已返回和未采用的记录，并拒绝迟到发布。Scheduler abort 同时清理 P 的 bootstrap/inflight 队列和 D 的 preallocation/transfer/retracted 队列中的 writer。交接成功后继续沿用 Session、选中输出、训练分区和 reader 的引用归属规则。

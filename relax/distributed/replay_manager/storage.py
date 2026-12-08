@@ -480,6 +480,9 @@ def _registry_type() -> type:
             self.connection = None
             self.connection_identity = None
             self.driver = driver
+            self._scheduler_rpc = None
+            self._scheduler_rpc_endpoint = None
+            self._scheduler_rpc_lock = asyncio.Lock()
             self.backend = (
                 backend
                 if backend is not None
@@ -580,7 +583,22 @@ def _registry_type() -> type:
                     "replay-backend-close",
                 )
                 self._reclaim_executor.shutdown(wait=True)
+                if self._scheduler_rpc is not None:
+                    await self._scheduler_rpc.close()
             return result
+
+        async def scheduler_endpoint(self) -> dict[str, Any]:
+            from ._scheduler_rpc import SchedulerMetadataServer
+
+            async with self._scheduler_rpc_lock:
+                if self.state["closed"]:
+                    raise RuntimeError("Replay run is closed")
+                if self._scheduler_rpc is None:
+                    server = SchedulerMetadataServer(self.run, self.invoke)
+                    endpoint = await server.start(_ray().util.get_node_ip_address())
+                    self._scheduler_rpc = server
+                    self._scheduler_rpc_endpoint = endpoint
+                return self._scheduler_rpc_endpoint
 
         def configure(self, connection: Any) -> None:
             identity = _connection_identity(connection)
@@ -606,17 +624,28 @@ class TQReplayStorage:
     """Publication/reader facade; payload bytes go directly through TQ clients.
 
     A caller may inject an in-process coordinator and client factory for CPU
-    contract tests. Production always resolves the named run coordinator.
+    contract tests. Ray workers resolve the named run coordinator; spawned
+    schedulers use its exported metadata endpoint.
     """
 
-    def __init__(self, config: Any, *, inventory: Any = None, client_factory: Callable | None = None) -> None:
+    def __init__(
+        self,
+        config: Any,
+        *,
+        inventory: Any = None,
+        client_factory: Callable | None = None,
+        metadata_client: Any = None,
+    ) -> None:
         if not config.run_id or any(c not in "0123456789abcdef" for c in config.run_id):
             raise ValueError("Replay requires a shared hexadecimal run identity")
         self.config = config
         self.run = self.owner = config.run_id
         self.chunk_rows = config.chunk_rows
         self.publication_bytes = config.publication_bytes
+        if inventory is not None and metadata_client is not None:
+            raise ValueError("Replay accepts only one metadata transport")
         self._inventory = inventory
+        self._metadata_client = metadata_client
         self._registry_handle = None
         self._driver = None
         self._writer = None
@@ -640,10 +669,17 @@ class TQReplayStorage:
     def invoke(self, method: str, *args: Any, **kwargs: Any) -> Any:
         if os.getpid() != self._pid:
             raise RuntimeError("Replay transport must be constructed in the current process")
+        if self._metadata_client is not None:
+            return self._metadata_client.invoke(method, *args, **kwargs)
         if self._inventory is not None:
             with self._inventory._lock:
                 return getattr(self._inventory, method)(*args, **kwargs)
         return _call(self._registry(), "invoke", method, args, kwargs)
+
+    def scheduler_endpoint(self) -> dict[str, Any]:
+        """Resolve once in the existing engine actor, before spawning
+        schedulers."""
+        return _call(self._registry(), "scheduler_endpoint")
 
     def _make_client(self) -> Any:
         return tq_client_factory(self.invoke("get_connection"), body_partition=self._backend.partition)
@@ -748,7 +784,7 @@ class TQReplayStorage:
     async def invoke_async(self, method: str, *args: Any, **kwargs: Any) -> Any:
         if os.getpid() != self._pid:
             raise RuntimeError("Replay transport must be constructed in the current process")
-        if self._inventory is not None:
+        if self._inventory is not None or self._metadata_client is not None:
             return await asyncio.to_thread(self.invoke, method, *args, **kwargs)
         registry = self._registry_handle
         if registry is None:

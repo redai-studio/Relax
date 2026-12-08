@@ -2706,6 +2706,11 @@ class AgenticSessionShard:
             )
             parent = forest.nodes_by_hash.get(prefix_hash)
             if parent is not None:
+                # Observations already end with an open assistant generation prompt.
+                # Reuse them only for an exact retry; appending messages would add
+                # a second assistant header instead of completing the first one.
+                if parent.kind == "obs" and prefix_length < len(messages):
+                    continue
                 return parent, messages[prefix_length:]
         root_state_hash = forest.root_state_hash
         assert root_state_hash is not None

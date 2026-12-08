@@ -249,7 +249,7 @@ async def test_agentic_mm_response_lease_follows_wire_request(capture, monkeypat
     monkeypatch.setattr(agentic, "replay_data_manager", manager)
     monkeypatch.setattr(sglang, "replay_data_manager", manager)
     monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "1")
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.use_rollout_mm_embedding_replay = True
     adapter._args.use_rollout_routing_replay = r3
     expected = torch.ones(4, 2560, dtype=torch.bfloat16)

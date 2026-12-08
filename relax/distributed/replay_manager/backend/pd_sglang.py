@@ -126,6 +126,23 @@ class PDPublication:
         if type(self.start) is not int or not 0 <= self.start <= self.prompt or not self.prompt:
             raise ValueError("Invalid P/D routed_experts_start_len")
         self.publications = {}
+        self._cpu_slots: np.ndarray | None = None
+        self._cpu_slot_stop = self.start
+
+    def _remember_slots(self, start: int, slots: np.ndarray) -> None:
+        stop = min(start + len(slots), self.prompt)
+        begin = max(start, self.start)
+        if begin >= stop or begin > self._cpu_slot_stop:
+            return  # Cached prefix mapping is absent; retain the terminal fallback.
+        if self._cpu_slots is None:
+            self._cpu_slots = np.empty(self.prompt - self.start, dtype=np.int64)
+        overlap = min(stop, self._cpu_slot_stop)
+        if begin < overlap and not np.array_equal(
+            self._cpu_slots[begin - self.start : overlap - self.start], slots[begin - start : overlap - start]
+        ):
+            raise ValueError("P/D prefill capture changed a stable slot mapping")
+        self._cpu_slots[begin - self.start : stop - self.start] = slots[begin - start : stop - start]
+        self._cpu_slot_stop = max(stop, self._cpu_slot_stop)
 
     def abort(self) -> None:
         errors = []
@@ -139,10 +156,18 @@ class PDPublication:
                 errors[0].add_note(f"Additional P/D publication cleanup failure: {error!r}")
             raise errors[0]
 
-    def advance(self, processor, req, target, capturer, manager, *, final, engine_publisher):
+    def advance(self, processor, req, target, capturer, manager, *, final, engine_publisher, prefill_slots=None):
         from .sglang import _snapshot_layer
 
         prompt = self.prompt
+        if prefill_slots is not None:
+            if self.phase != "prefill":
+                raise ValueError("Prefill capture slots cannot be used by decode")
+            self._remember_slots(*prefill_slots)
+            # An asynchronous copy contains only this forward's computed rows.
+            # Missing cached prefix rows must not trigger another GPU D2H here.
+            if self._cpu_slot_stop < min(prompt, target):
+                return None
         ranges = (
             [(self.start, prompt - 1), (max(self.start, prompt - 1), prompt)]
             if self.phase == "prefill"
@@ -179,9 +204,14 @@ class PDPublication:
                 flush()
             first = publication.rows
             kv = getattr(req, "kv", req)
-            slots = (
-                processor.req_to_token_pool.req_to_token[kv.req_pool_idx][start + first : start + end].cpu().numpy()
-            )
+            if self._cpu_slots is not None and self._cpu_slot_stop >= start + end:
+                slots = self._cpu_slots[start + first - self.start : start + end - self.start]
+            else:
+                slots = (
+                    processor.req_to_token_pool.req_to_token[kv.req_pool_idx][start + first : start + end]
+                    .cpu()
+                    .numpy()
+                )
             if len(slots) != end - first or np.any(slots < 0) or np.any(slots >= len(buffer)):
                 raise ValueError("P/D replay capture slot range is invalid")
             cache = buffer.numpy()
