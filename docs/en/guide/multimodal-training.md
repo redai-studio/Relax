@@ -92,9 +92,9 @@ File errors depend on the stage. Producer read or processing failures follow `--
 
 Use `wdm-bundle://` URIs in message images or the configured image column to train from a `wdm-media-bundle-tar-v1` dataset. Set `WDM_MEDIA_BUNDLE_ROOTS` before training or in Ray's runtime `env_vars`. The value accepts a single directory or a colon-separated list of directories containing the bundle IDs.
 
-Relax looks for `<root>/<bundle_id>/shards/<shard>.tar` in order and moves to the next root only when the shard is missing. To prefer local NVMe, stage the shards on each participating node and list the local root before the shared root. Keep all copies identical, uncompressed, and immutable during training. Each process caches open shards and their sizes.
+Relax looks for `<root>/<bundle_id>/shards/<shard>.tar` in order and moves to the next root only when the shard is missing. To prefer local NVMe, stage the shards on each participating node before starting training and list the local root before the shared root. Keep all copies identical, uncompressed, and immutable during training. Each process caches the selected shard's open descriptor and size. It repeats the root lookup after eviction or a stale handle error.
 
-Training checks the byte range on every read. Payload SHA-256 verification is off by default. To verify a staged copy before training, call `relax.utils.multimodal.media_bundle.read_bundle_image_bytes(uri, verify_sha256=True)` for each unique URI against the same root list used for training.
+The producer and vision ranks verify the byte range and payload SHA-256 by default. Set `WDM_MEDIA_BUNDLE_VERIFY_SHA256=0` before training or in Ray's runtime `env_vars` to skip payload hashing. Before disabling it, verify each unique URI on every participating node with the training root list by calling `relax.utils.multimodal.media_bundle.read_bundle_image_bytes(uri, verify_sha256=True)`.
 
 ### Performance Observation and Troubleshooting
 

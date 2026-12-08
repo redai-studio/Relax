@@ -58,6 +58,17 @@ def test_post_process_env_propagates_sft_tq_shards(monkeypatch):
     assert runtime_env["env_vars"]["RELAX_SFT_TQ_SHARDS"] == "4"
 
 
+@pytest.mark.parametrize("override", [None, "1"])
+def test_post_process_env_forwards_wdm_checksum_policy(monkeypatch, override):
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_VERIFY_SHA256", "0")
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    env_vars = {} if override is None else {"WDM_MEDIA_BUNDLE_VERIFY_SHA256": override}
+
+    worker_env = post_process_env(_make_args(), {"env_vars": env_vars})["env_vars"]
+
+    assert worker_env["WDM_MEDIA_BUNDLE_VERIFY_SHA256"] == (override or "0")
+
+
 @pytest.mark.parametrize(("configured_shards", "expected_capacity"), [("2", "4"), ("", "1"), (None, "2")])
 def test_post_process_env_preserves_configured_sft_tq_shards(monkeypatch, configured_shards, expected_capacity):
     monkeypatch.setenv("RELAX_SFT_TQ_SHARDS", "4")

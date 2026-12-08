@@ -23,6 +23,7 @@ _MAX_IMAGE_BYTES = 64 * 1024 * 1024
 
 
 _SHARD_CACHE_SIZE = 16
+_ShardKey = tuple[tuple[Path, ...], Path]
 
 
 @dataclass
@@ -32,12 +33,27 @@ class _Shard:
     readers: int = 0
 
 
+def _open_shard(key: _ShardKey) -> _Shard:
+    roots, relative_path = key
+    for root in roots:
+        try:
+            fd = os.open(root / relative_path, os.O_RDONLY)
+            try:
+                return _Shard(fd, os.fstat(fd).st_size)
+            except BaseException:
+                os.close(fd)
+                raise
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    raise FileNotFoundError(f"WDM shard {str(relative_path)!r} missing from all configured bundle roots")
+
+
 class _ShardCache:
-    """Keep immutable shards open without closing a descriptor in use."""
+    """Cache shard resolution and keep descriptors open while in use."""
 
     def __init__(self) -> None:
         self.lock = Lock()
-        self.entries: OrderedDict[Path, _Shard] = OrderedDict()
+        self.entries: OrderedDict[_ShardKey, _Shard] = OrderedDict()
         self.open_fds: set[int] = set()
         os.register_at_fork(
             before=self.lock.acquire,
@@ -58,33 +74,28 @@ class _ShardCache:
         self.open_fds.remove(fd)
         os.close(fd)
 
-    def acquire(self, path: Path) -> _Shard:
+    def acquire(self, key: _ShardKey) -> _Shard:
         with self.lock:
-            shard = self.entries.get(path)
+            shard = self.entries.get(key)
             if shard is not None:
-                self.entries.move_to_end(path)
+                self.entries.move_to_end(key)
             else:
-                fd = os.open(path, os.O_RDONLY)
-                try:
-                    shard = _Shard(fd, os.fstat(fd).st_size)
-                except BaseException:
-                    os.close(fd)
-                    raise
-                self.open_fds.add(fd)
+                shard = _open_shard(key)
+                self.open_fds.add(shard.fd)
                 if len(self.entries) == _SHARD_CACHE_SIZE:
                     _, old_shard = self.entries.popitem(last=False)
                     if not old_shard.readers:
                         self._close(old_shard.fd)
-                self.entries[path] = shard
+                self.entries[key] = shard
             shard.readers += 1
             return shard
 
-    def release(self, path: Path, shard: _Shard, *, stale: bool) -> None:
+    def release(self, key: _ShardKey, shard: _Shard, *, stale: bool) -> None:
         with self.lock:
             shard.readers -= 1
-            if stale and self.entries.get(path) is shard:
-                del self.entries[path]
-            if not shard.readers and self.entries.get(path) is not shard:
+            if stale and self.entries.get(key) is shard:
+                del self.entries[key]
+            if not shard.readers and self.entries.get(key) is not shard:
                 self._close(shard.fd)
 
 
@@ -113,7 +124,7 @@ def _read_uint(query: dict[str, str], key: str, label: str) -> int:
     return int(value)
 
 
-def read_bundle_image_bytes(uri: str, *, verify_sha256: bool = False) -> bytes:
+def read_bundle_image_bytes(uri: str, *, verify_sha256: bool | None = None) -> bytes:
     """Read one image from a mounted, uncompressed WDM tar shard."""
     parsed = urlsplit(uri)
     bundle_id = parsed.netloc
@@ -146,20 +157,11 @@ def read_bundle_image_bytes(uri: str, *, verify_sha256: bool = False) -> bytes:
     ):
         raise ValueError(f"{label}: w and h must both be positive when provided")
 
-    roots = (Envs.WDM_MEDIA_BUNDLE_ROOTS or "").split(os.pathsep)
-    roots = [root for root in roots if root]
+    roots = tuple(Path(root).absolute() for root in (Envs.WDM_MEDIA_BUNDLE_ROOTS or "").split(os.pathsep) if root)
     if not roots:
         raise ValueError(f"{label}: set WDM_MEDIA_BUNDLE_ROOTS to the mounted bundle roots")
-
-    for root in roots:
-        path = Path(root).absolute() / bundle_id / "shards" / shard
-        try:
-            opened = _SHARDS.acquire(path)
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        break
-    else:
-        raise FileNotFoundError(f"{label}: shard missing from all configured bundle roots")
+    key = (roots, Path(bundle_id) / "shards" / shard)
+    opened = _SHARDS.acquire(key)
 
     stale = False
     try:
@@ -170,8 +172,10 @@ def read_bundle_image_bytes(uri: str, *, verify_sha256: bool = False) -> bytes:
         stale = exc.errno == errno.ESTALE
         raise
     finally:
-        _SHARDS.release(path, opened, stale=stale)
+        _SHARDS.release(key, opened, stale=stale)
 
+    if verify_sha256 is None:
+        verify_sha256 = Envs.WDM_MEDIA_BUNDLE_VERIFY_SHA256
     if verify_sha256 and sha256(raw).hexdigest() != query["sha256"]:
         raise ValueError(f"{label}: SHA-256 mismatch at offset {offset}, length={length}")
     return raw

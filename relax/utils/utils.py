@@ -598,7 +598,7 @@ def post_process_env(args, env):
     # Both the SFT producer and vision ranks may open the same bundle reference.
     if root := Envs.WDM_MEDIA_BUNDLE_ROOTS:
         env["env_vars"].setdefault("WDM_MEDIA_BUNDLE_ROOTS", root)
-    for name in ("RELAX_SFT_ROPE_FP32", "RELAX_SFT_ROUTER_FP32"):
+    for name in ("WDM_MEDIA_BUNDLE_VERIFY_SHA256", "RELAX_SFT_ROPE_FP32", "RELAX_SFT_ROUTER_FP32"):
         if name in os.environ:
             env["env_vars"].setdefault(name, os.environ[name])
 
