@@ -77,7 +77,7 @@ def test_unresolvable_compat_symlink_reports_link_error(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("activated", [True, False])
-def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path, activated: bool) -> None:
+def test_ray_worker_launcher_uses_submitter_python(tmp_path: Path, activated: bool) -> None:
     runtime_env = subprocess.run(
         [sys.executable, cuda_compat.__file__, "--ray-runtime-env"],
         input="{}",
@@ -87,17 +87,13 @@ def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path, 
         timeout=10,
     )
     launcher = json.loads(runtime_env.stdout)["py_executable"]
-    worker_env = tmp_path / "worker-env"
-    venv.create(worker_env, with_pip=False)
     env = os.environ.copy()
     command = f'exec {launcher} "$@"'
     if activated:
+        venv.create(tmp_path / "worker-env", with_pip=False)
         command = f"source worker-env/bin/activate && {command}"
     else:
-        env.pop("VIRTUAL_ENV", None)
-        env.pop("CONDA_PREFIX", None)
-        (worker_env / "bin" / "python3").unlink(missing_ok=True)
-        env["PATH"] = str(worker_env / "bin")
+        env["PATH"] = str(tmp_path)
     env["CUDA_HOME"] = str(tmp_path)
     env["LD_LIBRARY_PATH"] = f"{tmp_path}/torch:{tmp_path}/nvshmem"
     result = subprocess.run(
@@ -107,7 +103,7 @@ def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path, 
             command,
             "ray-worker",
             "-c",
-            'import json, os, sys; print(json.dumps([sys.prefix, os.environ["LD_LIBRARY_PATH"], sys.argv[1:]]))',
+            'import json, os, sys; print(json.dumps([sys.executable, os.environ["LD_LIBRARY_PATH"], sys.argv[1:]]))',
             "--worker-id=42",
             "argument with spaces",
         ],
@@ -118,7 +114,7 @@ def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path, 
         text=True,
         timeout=10,
     )
-    prefix, library_path, args = json.loads(result.stdout)
-    assert Path(prefix).resolve() == worker_env.resolve()
+    executable, library_path, args = json.loads(result.stdout)
+    assert executable == sys.executable
     assert library_path == env["LD_LIBRARY_PATH"]
     assert args == ["--worker-id=42", "argument with spaces"]

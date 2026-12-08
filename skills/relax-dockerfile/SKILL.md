@@ -12,6 +12,7 @@ description: 修改或审查 Relax 的 Dockerfile、镜像构建脚本及依赖�
 - 不要把 CUDA compat 目录加入镜像默认的 `LD_LIBRARY_PATH` 或系统动态库搜索路径。基础镜像已注入该目录时，在最终镜像中移除该搜索路径。镜像可以保留 `cuda-compat` 包，供旧宿主机按需使用。
 - 通过 [CUDA compat 启动脚本](../../scripts/entrypoint/cuda_compat.py) 在相应节点的 CUDA 进程启动前选择驱动库。宿主驱动分支低于镜像内 compat 库的分支时，按需加入 compat 目录。同分支或更高分支使用宿主驱动，避免镜像中的兼容库抢先加载导致初始化失败。
 - SPMD 启动在每台机器启动 Ray 前选库。`ray-job.sh` 向已有集群提交作业时，会随 Ray runtime environment 传递选库脚本。每个 Ray Python worker 启动前在所在节点选库，包括扩容时新建的 worker，NVSHMEM 和 Torch 路径也会随作业传递。设定 `RELAX_RAY_LD_LIBRARY_PATH` 可完全指定作业的库路径。集群已按节点配置时，可用 `RELAX_RAY_LD_LIBRARY_PATH='${LD_LIBRARY_PATH}' bash scripts/entrypoint/ray-job.sh <recipe>` 让 Ray 在目标节点展开路径。
+- `ray-job.sh` 生成的选库命令使用提交端的 `sys.executable`。所有 worker 镜像都需要在该绝对路径提供可用的 Python 和作业依赖，包括后续扩容的节点。
 - CPU 测试需要导入 CUDA 扩展时，可以只在对应测试进程中加入 `${CUDA_HOME}/compat`。
 
 ## 把高频变更放在后面

@@ -53,8 +53,8 @@ def main() -> None:
 
     if args.ray_runtime_env:
         runtime_env = json.load(sys.stdin)
-        # Ray activates the worker environment before running this command.
-        launcher = shlex.join(["python", "-c", Path(__file__).read_text(encoding="utf-8"), "--exec"])
+        # The submitter and workers must have Python at the same path.
+        launcher = shlex.join([sys.executable, "-c", Path(__file__).read_text(encoding="utf-8"), "--exec"])
         runtime_env.setdefault("py_executable", launcher)
         json.dump(runtime_env, sys.stdout)
         return
