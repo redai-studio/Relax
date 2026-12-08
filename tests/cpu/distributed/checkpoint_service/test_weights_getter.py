@@ -42,6 +42,7 @@ def _bare_backend(*, weights_getter, device, use_bridge=False) -> DeviceDirectBa
     backend.device = device
     backend.args = Namespace()
     backend.param_filter = WeightSyncFilter(backend.args, [])
+    backend._raw_sync_world_size = 1
     backend.model = [torch.nn.Linear(2, 2)]
     backend._use_bridge = use_bridge
     backend._megatron = SimpleNamespace()  # live-path tests replace this

@@ -21,7 +21,6 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.common import valid
 from relax.distributed.checkpoint_service.backends.shard_p2p.remote.common import create_agent
 from relax.distributed.checkpoint_service.backends.shard_p2p.synchronizer import ShardP2PSynchronizer
 from relax.utils.distributed_utils import get_gloo_group
-from relax.utils.env import Envs
 
 from ..sglang import MultiprocessingSerializer
 from .combined_shard_source import CombinedShardSource
@@ -162,7 +161,7 @@ def prepare_async_shard_iterator(backend, *, prepare_native: bool = False) -> Hf
     if not all(ready):
         iterator = HfWeightIteratorBridge(backend.args, backend.model, backend.model_name, backend.quantization_config)
         backend._async_shard_iterator = iterator
-    if prepare_native and not Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK:
+    if prepare_native and not getattr(backend.args, "check_shard_p2p_weight_consistency", False):
         weights = dict(
             backend._megatron.named_params_and_buffers(
                 backend.args, backend.model, convert_to_global_name=False, include_persistent_buffers=True
@@ -361,7 +360,8 @@ class AsyncShardSync:
     def update(self) -> bool:
         """Return False if a first probe declined before any shard writes."""
         backend = self.backend
-        if self.core is None and not Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK:
+        check_consistency = getattr(backend.args, "check_shard_p2p_weight_consistency", False)
+        if self.core is None and not check_consistency:
             # The first optimizer step leaves unused training allocations.
             # Reclaim them during cold metadata negotiation, before native
             # fallback needs fresh gather buffers.
@@ -397,6 +397,7 @@ class AsyncShardSync:
             if writer is not None:
                 self.core._writer = writer
             self.signature = probe["signature"]
+            backend.param_filter.reset()
             self._checked(self.source.begin_native_seed)
         elif self.rank == 0:
             # A rebuilt HTTP proxy can still own the same receiver session.
@@ -412,9 +413,8 @@ class AsyncShardSync:
                 )
             )
         )
-        # Real init-time export or native initialization established the HF
-        # schema. With content auditing disabled, qualify current allocations
-        # before the native fallback, avoiding a full-model native broadcast.
+        # Use the initial HF schema to qualify current allocations before
+        # native fallback, unless the audit needs a full native reference.
         seed = getattr(backend, "_async_shard_initial_seed", None)
         backend._async_shard_initial_seed = None
         reload_quantized_weights = self.reload_quantized_weights
@@ -434,7 +434,7 @@ class AsyncShardSync:
                     and self.source.quantized is None
                     and seed.get("iterator") == id(self.iterator)
                 )
-                and not Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK
+                and not check_consistency
             )
             specs = self._gather_native_specs(seed["specs"] if valid_seed else None)
             if specs is not None:
@@ -445,7 +445,7 @@ class AsyncShardSync:
         version = backend.weight_version
         if self.core.needs_seed:
             self.source.ordinary.native_specs = self._gather_native_specs(self.source.ordinary.native_specs) or {}
-            self.core.prepare(weights, version=version, audit_native=bool(Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK))
+            self.core.prepare(weights, version=version, audit_native=check_consistency)
         self.core.update(weights, version=version)
         # The native gather/conversion temporaries must be reclaimed before
         # the Actor can train again, even when this overlapped direct copies.
@@ -456,4 +456,5 @@ class AsyncShardSync:
             "/update_weight_version", {"new_version": str(version), "abort_all_requests": False}
         )
         backend._rollout_control_request("/continue_generation")
+        backend.param_filter.complete(("rollout",))
         return True

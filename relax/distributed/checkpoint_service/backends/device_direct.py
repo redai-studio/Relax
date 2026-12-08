@@ -876,7 +876,7 @@ class DeviceDirectBackend(CommBackend):
                         self._async_shard_initial_seed = None
                         self._update_native_weights_for_rollout(rollout_only=True, already_paused=True)
                     return
-                elif self.weight_version == 0 and not Envs.RELAX_P2P_WEIGHT_CONSISTENCY_CHECK:
+                elif self.weight_version == 0 and not getattr(self.args, "check_shard_p2p_weight_consistency", False):
                     seed = getattr(self, "_async_shard_initial_seed", None)
                     self._async_shard_initial_seed = dict(
                         specs={},
@@ -1133,7 +1133,8 @@ class DeviceDirectBackend(CommBackend):
             if shard is None:
                 if self.param_filter.active:
                     self._rollout_control_request(
-                        "/update_weight_version", {"new_version": str(self.weight_version), "abort_all_requests": False}
+                        "/update_weight_version",
+                        {"new_version": str(self.weight_version), "abort_all_requests": False},
                     )
                 self._rollout_control_request("/continue_generation")
             dist.barrier(group=get_gloo_group())
@@ -1155,7 +1156,7 @@ class DeviceDirectBackend(CommBackend):
             shard.release_native_cache()
         else:
             device_module.empty_cache()
-        self.param_filter.complete(consumers)
+            self.param_filter.complete(consumers)
         if not rollout_only:
             self._raw_sync_world_size = max(self._raw_sync_world_size, self._raw_target_world_size)
         initial_seed = getattr(self, "_async_shard_initial_seed", None)

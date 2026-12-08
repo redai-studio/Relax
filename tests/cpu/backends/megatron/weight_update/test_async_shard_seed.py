@@ -11,6 +11,7 @@ import torch
 from relax.backends.megatron.weight_update import async_shard as module
 from relax.backends.megatron.weight_update.combined_shard_source import CombinedShardSource
 from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import HfWeightIteratorBridge
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.backends.megatron.weight_update.tp_shard_source import OrdinaryTPSource
 
 
@@ -44,7 +45,6 @@ def test_native_seed_preparation_reuses_only_a_collective_cache(monkeypatch, pee
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     fork = torch.random.fork_rng
     monkeypatch.setattr(torch.random, "fork_rng", lambda **kwargs: fork(devices=[]))
-    monkeypatch.setenv("RELAX_P2P_WEIGHT_CONSISTENCY_CHECK", "0")
     before = torch.get_rng_state()
     actual = module.prepare_async_shard_iterator(backend, prepare_native=True)
     assert actual is backend._async_shard_iterator is (iterator if peer_ready else rebuilt)
@@ -92,7 +92,7 @@ def test_initial_capability_probe_needs_no_layout_and_missing_flat_capability_st
 @pytest.mark.parametrize("active", [False, True])
 def test_async_receiver_decline_falls_back_only_before_activation(monkeypatch, active):
     sync = object.__new__(module.AsyncShardSync)
-    sync.backend = SimpleNamespace(_rollout_control_request=Mock(), rollout_engines={}, weight_version=1)
+    sync.backend = SimpleNamespace(args=None, _rollout_control_request=Mock(), rollout_engines={}, weight_version=1)
     sync.core = object() if active else None
     sync.rank = 0
     sync._checked = lambda action: action()
@@ -209,9 +209,10 @@ def test_stable_session_uses_rebuilt_proxy_without_reseeding(monkeypatch):
         rollout_topology={"11": {"metadata": {"weight_versioned_hicache": True}}},
         _rollout_control_request=Mock(),
         _megatron=SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: ()),
-        args=None,
+        args=SimpleNamespace(check_shard_p2p_weight_consistency=True),
         model=None,
     )
+    sync.backend.param_filter = WeightSyncFilter(sync.backend.args, [])
     sync.backend._update_native_weights_for_rollout = lambda **kwargs: setattr(sync.backend, "weight_version", 4)
     monkeypatch.setattr(module.ray, "get", lambda values, **kwargs: values)
     sync.update()
@@ -252,7 +253,6 @@ def test_topology_shrink_retires_the_survivor_using_its_previous_engine_index(mo
 )
 def test_seed_selects_native_fallback_and_publishes_only_after_completion(monkeypatch, invalid):
     auditing = invalid == "audit"
-    monkeypatch.setenv("RELAX_P2P_WEIGHT_CONSISTENCY_CHECK", str(int(auditing)))
     monkeypatch.setattr(module.ray, "get", lambda refs, **kwargs: [])
     monkeypatch.setattr(module.dist, "get_world_size", lambda group: 2)
     monkeypatch.setattr(
@@ -285,13 +285,15 @@ def test_seed_selects_native_fallback_and_publishes_only_after_completion(monkey
     backend = sync.backend = SimpleNamespace(
         weight_version=version - 1,
         _async_shard_initial_seed=seed,
-        args=None,
+        args=SimpleNamespace(check_shard_p2p_weight_consistency=auditing),
         model=None,
         quantization_config={"quant_method": "compressed-tensors"} if quantized else None,
         rollout_engines={},
         _rollout_control_request=controls,
         _megatron=SimpleNamespace(named_params_and_buffers=lambda *args, **kwargs: weights.items()),
     )
+    backend.param_filter = WeightSyncFilter(backend.args, [])
+    backend.param_filter.complete(("rollout",))
     module.observe_initial_native(backend, list(weights.items()))
     seed["ready"] = invalid != "incomplete" and not prepared
     source = object.__new__(CombinedShardSource)
@@ -333,6 +335,7 @@ def test_seed_selects_native_fallback_and_publishes_only_after_completion(monkey
 
     def native(*, rollout_only, shard):
         assert rollout_only and shard is sync
+        assert "rollout" not in backend.param_filter.completed
         assert cache_calls == ([] if auditing else ["complete"])
         backend.weight_version += 1
         values = [(name, value) for name, value in weights.items() if not shard.skips_native(name)]
@@ -345,6 +348,7 @@ def test_seed_selects_native_fallback_and_publishes_only_after_completion(monkey
         sync.update()
     assert sync.cache_future is None and len(cache_calls) == (1 if auditing else 2)
     assert backend.weight_version == version and backend._async_shard_initial_seed is None
+    assert backend.param_filter.completed == {"rollout"}
     if invalid in (None, "prepared"):
         expected = [("prepare", version, False), ("native", ["fallback"])]
     else:
