@@ -1,16 +1,20 @@
 From 4d70b90e53d04e6870382f5c99188f6795f2d550 Mon Sep 17 00:00:00 2001
 From: Relax <relax@example.com>
 Date: Tue, 24 Nov 2026 16:08:42 +0800
-Subject: [PATCH] fix(torch_memory_saver): forward NPU graph kwargs and release
- pool memory
+Subject: [PATCH] fix(npu): forward graph arguments and isolate the standard operator vendor
 
 SGLang's NPU graph backend passes auto_dispatch_capture through
 TorchMemorySaver.cuda_graph. Accept and forward extra kwargs to
 torch.npu.graph so graph capture works, and release the pool's device
 memory with empty_cache() after _npu_releasePool.
+
+Set SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1 on training workers to prefer the
+CANN Lightning Indexer. Keep specialized vendors and leave the default
+search paths intact for inference workers.
 ---
- .../python/torch_memory_saver/entrypoint.py            | 10 +++++++++-
- 1 file changed, 9 insertions(+), 1 deletion(-)
+ .../python/torch_memory_saver/entrypoint.py        |    9 ++++++++-
+ python/sgl_kernel_npu/sgl_kernel_npu/__init__.py   |   12 ++++++++++++
+ 2 files changed, 20 insertions(+), 1 deletion(-)
 
 diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 index b14c561..4116363 100644
@@ -51,4 +55,34 @@ index b14c561..4116363 100644
          ):
              with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
                  yield
-2.33.0
+diff --git a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+--- a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
++++ b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+@@ -22,8 +22,12 @@ if (pathlib.Path(__file__).parent / "_cann").is_dir():
+                 "The wheel is missing its CANN library: {}".format(_cann_library)
+             )
+         _vendors.append(str(_cann_vendor))
++    _standard_vendor = "vendor_sgl_ops_transformer_transformer"
++    _skip_standard_vendor = os.environ.get("SGL_KERNEL_NPU_SKIP_STANDARD_OPP") == "1"
+     for _dependency in _manifest.get("third_party", []):
+         _name = _dependency["vendor_directory"]
++        if _skip_standard_vendor and _name == _standard_vendor:
++            continue
+         if pathlib.Path(_name).name != _name or _name in (".", ".."):
+             raise RuntimeError("Invalid bundled vendor name: " + _name)
+         _vendor = _cann_vendor.parent / _name
+@@ -31,6 +35,14 @@ if (pathlib.Path(__file__).parent / "_cann").is_dir():
+             raise RuntimeError("Missing bundled third-party vendor: " + str(_vendor))
+         _vendors.append(str(_vendor))
+     _opp_paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
++    if _skip_standard_vendor:
++        _opp_paths = [path for path in _opp_paths if pathlib.Path(path).name != _standard_vendor]
++        if "LD_LIBRARY_PATH" in os.environ:
++            _standard_lib = (_standard_vendor, "op_api", "lib")
++            os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(
++                path for path in os.environ["LD_LIBRARY_PATH"].split(os.pathsep)
++                if pathlib.Path(path).parts[-3:] != _standard_lib
++            )
+     os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
+         list(dict.fromkeys(_vendors + [path for path in _opp_paths if path]))
+     )
