@@ -453,3 +453,92 @@ class TestPrefixJoin:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def _consume_lora_tensor_payload(payload, result):
+    from sglang.srt.utils import MultiprocessingSerializer
+
+    tensors = MultiprocessingSerializer.deserialize(payload)
+    result.put({name: tensor.tolist() for name, tensor in tensors.items()})
+
+
+@pytest.mark.parametrize("tp_size", [1, 4])
+def test_colocate_adapter_tensor_rpc_roundtrip(monkeypatch, tp_size):
+    """Exercise the producer, HTTP body, installed schema, and independent TP
+    consumers."""
+    import multiprocessing
+
+    from pydantic import TypeAdapter
+    from sglang.srt.managers.io_struct import LoadLoRAAdapterFromTensorsReqInput
+    from torch.multiprocessing import get_sharing_strategy
+
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as sync_module
+    from relax.backends.sglang.sglang_engine import SGLangEngine
+
+    adapter = {
+        "base_model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.arange(16, dtype=torch.bfloat16).reshape(
+            4, 4
+        ),
+        "base_model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.arange(16, dtype=torch.bfloat16).reshape(
+            4, 4
+        ),
+    }
+    config = {"r": 4, "lora_alpha": 8, "target_modules": ["q_proj"]}
+    calls = []
+
+    def request(endpoint, body):
+        assert endpoint == "load_lora_adapter_from_tensors"
+        req = TypeAdapter(LoadLoRAAdapterFromTensorsReqInput).validate_python(json.loads(json.dumps(body)))
+        assert req.config_dict == config
+        assert len(req.serialized_named_tensors) == tp_size
+        context = multiprocessing.get_context("spawn")
+        results = context.Queue()
+        processes = [
+            context.Process(target=_consume_lora_tensor_payload, args=(payload, results))
+            for payload in req.serialized_named_tensors
+        ]
+        for process in processes:
+            process.start()
+        try:
+            expected = {name: value.tolist() for name, value in adapter.items()}
+            for _ in processes:
+                assert results.get(timeout=120) == expected
+            for process in processes:
+                process.join(timeout=30)
+                assert process.exitcode == 0
+            assert {name: value.tolist() for name, value in adapter.items()} == expected
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+                    process.join()
+            results.close()
+        calls.append(req)
+        return {"success": True}
+
+    engine = object.__new__(SGLangEngine)
+    engine._make_request = request
+    unload = MagicMock(return_value={"success": True})
+    updater = object.__new__(sync_module.UpdateWeightFromTensor)
+    updater.args = SimpleNamespace(sglang_pp_size=1)
+    updater._ipc_gather_group = object()
+    updater._ipc_gather_src = 0
+    updater._ipc_engine = SimpleNamespace(
+        load_lora_adapter_from_tensors=SimpleNamespace(remote=engine.load_lora_adapter_from_tensors),
+        unload_lora_adapter=SimpleNamespace(remote=unload),
+    )
+    updater._lora_sync = SimpleNamespace(
+        export_local_adapter=lambda _: adapter,
+        gather_full_adapter=lambda value, all_gather: value,
+        config_dict=lambda: config,
+    )
+    monkeypatch.setattr(sync_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(sync_module.dist, "get_world_size", lambda group: tp_size)
+    monkeypatch.setattr(sync_module.ray, "get", lambda value: value)
+    strategy = get_sharing_strategy()
+    updater._push_lora_adapter({}, first_sync=True)
+    adapter[next(iter(adapter))].add_(1)
+    updater._push_lora_adapter({}, first_sync=False)
+    assert len(calls) == 2
+    unload.assert_called_once()
+    assert get_sharing_strategy() == strategy
