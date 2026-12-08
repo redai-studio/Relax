@@ -59,14 +59,26 @@ def test_post_process_env_propagates_sft_tq_shards(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "configured", [{}, {"WDM_MEDIA_BUNDLE_ROOTS": "/worker/bundles", "WDM_MEDIA_BUNDLE_VERIFY_SHA256": "1"}]
+    "configured",
+    [
+        {},
+        {
+            "WDM_MEDIA_BUNDLE_ROOTS": "/worker/bundles",
+            "WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE": "256",
+            "WDM_MEDIA_BUNDLE_VERIFY_SHA256": "1",
+        },
+    ],
 )
 def test_post_process_env_forwards_wdm_settings(monkeypatch, configured):
-    driver_wdm = {"WDM_MEDIA_BUNDLE_ROOTS": "/driver/bundles", "WDM_MEDIA_BUNDLE_VERIFY_SHA256": "0"}
+    driver_wdm = {
+        "WDM_MEDIA_BUNDLE_ROOTS": "/driver/bundles",
+        "WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE": "64",
+        "WDM_MEDIA_BUNDLE_VERIFY_SHA256": "0",
+    }
     monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "OMP_NUM_THREADS")
     monkeypatch.setenv("OMP_NUM_THREADS", "2")
-    monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", driver_wdm["WDM_MEDIA_BUNDLE_ROOTS"])
-    monkeypatch.setenv("WDM_MEDIA_BUNDLE_VERIFY_SHA256", "0")
+    for name, value in driver_wdm.items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
 
     worker_env = post_process_env(_make_args(), {"env_vars": configured.copy()})["env_vars"]

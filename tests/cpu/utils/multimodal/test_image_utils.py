@@ -215,6 +215,8 @@ def test_load_image_reopens_stale_wdm_shard_and_reuses_replacement(
 def test_load_image_keeps_wdm_fd_alive_during_cache_eviction(
     bundle_images: list[tuple[str, bytes]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    cache_size = 2
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE", str(cache_size))
     uri, _ = bundle_images[0]
     shard = tmp_path / "Test.Bundle-1" / "shards" / "shard-00000.tar"
     entered, resume = Event(), Event()
@@ -233,7 +235,7 @@ def test_load_image_keeps_wdm_fd_alive_during_cache_eviction(
         pending = executor.submit(load_image, uri)
         try:
             assert entered.wait(timeout=5)
-            for index in range(media_bundle._SHARD_CACHE_SIZE):
+            for index in range(cache_size):
                 alternate = shard.with_name(f"alternate-{index}.tar")
                 alternate.hardlink_to(shard)
                 assert load_image(uri.replace(shard.name, alternate.name)).size == (3, 2)

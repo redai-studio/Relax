@@ -22,7 +22,6 @@ _OPTIONAL_FIELDS = {"w", "h"}
 _MAX_IMAGE_BYTES = 64 * 1024 * 1024
 
 
-_SHARD_CACHE_SIZE = 16
 _ShardKey = tuple[tuple[Path, ...], Path]
 
 
@@ -75,6 +74,9 @@ class _ShardCache:
         os.close(fd)
 
     def acquire(self, key: _ShardKey) -> _Shard:
+        cache_size = Envs.WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE
+        if cache_size < 1:
+            raise ValueError("WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE must be a positive integer")
         with self.lock:
             shard = self.entries.get(key)
             if shard is not None:
@@ -82,7 +84,7 @@ class _ShardCache:
             else:
                 shard = _open_shard(key)
                 self.open_fds.add(shard.fd)
-                if len(self.entries) == _SHARD_CACHE_SIZE:
+                while len(self.entries) >= cache_size:
                     _, old_shard = self.entries.popitem(last=False)
                     if not old_shard.readers:
                         self._close(old_shard.fd)

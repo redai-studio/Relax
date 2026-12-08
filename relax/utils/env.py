@@ -315,6 +315,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_FETCH_SPLIT_MAX_RETRIES = EnvProperty("RELAX_FETCH_SPLIT_MAX_RETRIES", int, 20)
     RELAX_SFT_TQ_SHARDS = EnvProperty("RELAX_SFT_TQ_SHARDS", int, 1)
     WDM_MEDIA_BUNDLE_ROOTS = EnvProperty("WDM_MEDIA_BUNDLE_ROOTS", str, None)
+    WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE = EnvProperty("WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE", int, 128)
     WDM_MEDIA_BUNDLE_VERIFY_SHA256 = EnvProperty("WDM_MEDIA_BUNDLE_VERIFY_SHA256", bool, True)
     RELAX_GEMMA4_FORCE_FLEX_GLOBAL = EnvProperty("RELAX_GEMMA4_FORCE_FLEX_GLOBAL", bool, False)
     # Rebuild Qwen4 rotary frequencies in FP32; set to 0 only for legacy comparisons.
