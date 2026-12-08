@@ -7,9 +7,11 @@ from typing import Any
 import torch
 from tensordict import TensorDict
 
+from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD
+
 
 _SEQUENCE_FIELDS = ("tokens", "loss_masks")
-_TEXT_FIELDS = {*_SEQUENCE_FIELDS, "total_lengths", "response_lengths", "dataset_ids"}
+_TEXT_FIELDS = {*_SEQUENCE_FIELDS, "total_lengths", "response_lengths", "dataset_ids", METADATA_GROUP_FIELD}
 
 
 def restore_sft_text_rows(fields: dict[str, Any]) -> dict[str, Any]:
