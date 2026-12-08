@@ -1447,7 +1447,7 @@ class MegatronTrainRayActor(TrainRayActor):
             else:
                 dp_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
                 if self.args.partial_rollout and self.args.use_dynamic_global_batch_size:
-                    dynamic_size = ray.get(self.rollout_manager.get_dynamic_global_batch_size.remote())
+                    dynamic_size = ray.get(self.rollout_worker.get_dynamic_global_batch_size.remote())
                     batch_size = dynamic_size // dp_size
                     num_rollout_minis = 1
                 else:
@@ -3165,7 +3165,7 @@ class MegatronTrainRayActor(TrainRayActor):
             dist.barrier(group=get_gloo_group())
 
         if retain_actor_weights:
-            run_rank0_rpc_calls([self.rollout_manager.onload_weights.remote], get_gloo_group())
+            run_rank0_rpc_calls([lambda: self.rollout_manager.pool_call.remote("onload_weights")], get_gloo_group())
         elif self.args.offload_rollout:
             # Onload rollout weights. genRM (no NCCL weight sync — the reward
             # model is static) is deferred to after the weight all-gather: in
@@ -3178,7 +3178,7 @@ class MegatronTrainRayActor(TrainRayActor):
             recovery_error = [None]
             if dist.get_rank(process_group) == 0:
                 try:
-                    ray.get(self.rollout_manager.recover_rollout_engines.remote())
+                    ray.get(self.rollout_manager.pool_call.remote("recover_rollout_engines"))
                 except Exception as error:
                     recovery_error[0] = f"{type(error).__name__}: {error}"
             # Propagate failure before any rank starts weight sync. A rank-0
@@ -3188,7 +3188,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 raise RuntimeError(f"Rollout engine recovery failed: {recovery_error[0]}")
 
         rollout_engines, rollout_engine_lock, num_new_engines, engine_gpu_counts, engine_gpu_offsets = ray.get(
-            self.rollout_manager.get_rollout_engines_and_lock.remote()
+            self.rollout_manager.pool_call.remote("get_rollout_engines_and_lock")
         )
 
         # Disaggregate PPO tears down the actor↔rollout NCCL groups on sleep(),
@@ -3213,7 +3213,7 @@ class MegatronTrainRayActor(TrainRayActor):
             )
             dist.barrier(group=get_gloo_group())
             if dist.get_rank() == 0:
-                ray.get(self.rollout_manager.clear_num_new_engines.remote())
+                ray.get(self.rollout_manager.pool_call.remote("clear_num_new_engines"))
 
         with self._train_state_offloader.disable_during_update():
             print_memory("before update_weights")
@@ -3269,7 +3269,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # onloading GenRM here (it must stay offloaded for rollout to have
         # all GPUs during generate in shared-bundles mode).
         if retain_actor_weights:
-            calls = [self.rollout_manager.onload_kv.remote]
+            calls = [lambda: self.rollout_manager.pool_call.remote("onload_kv")]
             if self.genrm_manager and not getattr(self.args, "defer_reward_to_post_process", False):
                 calls.extend(manager.onload.remote for manager in self.genrm_manager)
             run_rank0_rpc_calls(calls, get_gloo_group())
@@ -3281,14 +3281,15 @@ class MegatronTrainRayActor(TrainRayActor):
     def _onload_rollout_weights(self, *, include_kv: bool = False) -> None:
         if dist.get_rank() == 0:
             # DCS health probes generate a token, so Hybrid must restore KV too.
-            onload = self.rollout_manager.onload if include_kv else self.rollout_manager.onload_weights
-            handles = [onload.remote()]
+            handles = [self.rollout_manager.pool_call.remote("onload" if include_kv else "onload_weights")]
             append_managed_opd_teacher_onload_handle(handles, self)
             ray.get(handles)
 
     def _onload_rollout_kv(self, *, include_kv: bool = True) -> None:
         if dist.get_rank() == 0:
-            handles = [self.rollout_manager.onload_kv.remote()] if include_kv and self._per_step_rollout else []
+            handles = (
+                [self.rollout_manager.pool_call.remote("onload_kv")] if include_kv and self._per_step_rollout else []
+            )
             if self.genrm_manager is not None and not self.args.defer_reward_to_post_process:
                 handles.extend(manager.onload.remote() for manager in self.genrm_manager)
             if handles:
@@ -3320,7 +3321,7 @@ class MegatronTrainRayActor(TrainRayActor):
             from relax.engine.lora_versions.training import run_on_training_rank_zero
 
             def acquire_topology_lease() -> None:
-                if not ray.get(self.rollout_manager.set_weight_updating.remote(True)):
+                if not ray.get(self.rollout_manager.pool_call.remote("set_weight_updating", True)):
                     raise RuntimeError("the managed engine pool is being changed")
 
             run_on_training_rank_zero(acquire_topology_lease, phase="LoRA topology lease")
@@ -3352,7 +3353,7 @@ class MegatronTrainRayActor(TrainRayActor):
             if not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and synced_actor_ids:
                 try:
                     ray.get(
-                        self.rollout_manager.register_recovered_engines.remote(synced_actor_ids),
+                        self.rollout_manager.pool_call.remote("register_recovered_engines", synced_actor_ids),
                         timeout=self.args.rollout_http_timeout,
                     )
                 except Exception:
@@ -3367,7 +3368,7 @@ class MegatronTrainRayActor(TrainRayActor):
                         if lock_acquired and weight_sync_lock is not None:
                             ray.get(weight_sync_lock.release.remote())
                     finally:
-                        ray.get(self.rollout_manager.set_weight_updating.remote(False))
+                        ray.get(self.rollout_manager.pool_call.remote("set_weight_updating", False))
 
                 run_on_training_rank_zero(release_managed_locks, phase="LoRA weight-sync cleanup")
             elif lock_acquired and weight_sync_lock is not None and dist.get_rank() == 0:
