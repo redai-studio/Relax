@@ -21,6 +21,7 @@ def utils_mod(monkeypatch):
     imports."""
     tensordict = ModuleType("tensordict")
     tensordict.TensorDict = dict
+    tensordict.TensorDictBase = dict
     misc = ModuleType("relax.utils.misc")
     misc.load_function = Mock(side_effect=AssertionError("Custom callback loader must be configured by the test"))
     monkeypatch.setitem(sys.modules, "ray", ModuleType("ray"))
@@ -42,6 +43,7 @@ def _args(estimator="grpo", **overrides):
         rewards_normalization=True,
         grpo_std_normalization=True,
         custom_reward_post_process_path=None,
+        agentic_custom_advantage_path=None,
         reward_key=None,
     )
     base.update(overrides)

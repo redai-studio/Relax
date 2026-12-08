@@ -287,6 +287,7 @@ class InferenceRequestExecutor:
         *,
         replica_cursor: int | None = None,
         target: str | None = None,
+        replay_rid: str | None = None,
     ) -> Any:
         """Execute internal rollout directly, without re-entering its Serve
         deployment."""
@@ -302,6 +303,8 @@ class InferenceRequestExecutor:
                 # must pause rather than fail during an ordinary weight update.
                 await self.manager_call("wait_ready", exc.model_id)
         payload = dict(payload)
+        if replay_rid is not None:
+            request.rid = replay_rid
         assign_backend_rids(request, payload)
         try:
             response = await self.send(

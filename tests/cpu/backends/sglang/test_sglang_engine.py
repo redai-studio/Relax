@@ -1,7 +1,12 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import argparse
+import ctypes
+import multiprocessing
+import os
+import signal
 import sys
+import time
 from dataclasses import make_dataclass
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -9,6 +14,114 @@ from unittest.mock import Mock
 import pytest
 
 from tests.cpu.backends.sglang.test_router_registration import sglang_engine_module as sglang_engine_module
+
+
+def _shutdown_process_case(module, zombie):
+    import psutil
+
+    # A separate subreaper owns adopted descendants; pytest and PID 1 never
+    # acquire the deliberately unreaped zombie used by this regression.
+    assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    subreaper_pid = os.getpid()
+    context = multiprocessing.get_context("fork")
+
+    def interrupted(*_args):
+        raise TimeoutError("Subreaper interrupted; cleaning up descendants")
+
+    signal.signal(signal.SIGTERM, interrupted)
+
+    def exercise():
+        receiver, sender = context.Pipe(duplex=False)
+
+        def server():
+            child = os.fork()
+            if child == 0:
+                while True:
+                    signal.pause()
+            sender.send(child)
+            while True:
+                signal.pause()
+
+        process = context.Process(target=server)
+        process.start()
+        assert receiver.poll(2), "Server did not publish its child"
+        child = psutil.Process(receiver.recv())
+
+        def terminate_owned_tree(pid, *, wait_timeout):
+            assert pid == process.pid
+            if zombie:
+                child.kill()
+            process.kill()
+            process.join(timeout=2)
+            assert not process.is_alive()
+            deadline = time.monotonic() + 2
+            expected = psutil.STATUS_ZOMBIE if zombie else psutil.STATUS_SLEEPING
+            while child.ppid() != subreaper_pid or child.status() != expected:
+                assert time.monotonic() < deadline, "Descendant was not adopted in the expected state"
+                time.sleep(0.01)
+            assert child.is_running()  # psutil also reports this for real zombies.
+
+        engine = module.SGLangEngine.__new__(module.SGLangEngine)
+        engine.args = SimpleNamespace(rollout_external=False)
+        engine.process = process
+        engine.server_host, engine.server_port = "127.0.0.1", 0
+        engine.unregister_from_router = lambda **_kwargs: None
+        # Isolate the vendor kill boundary using actual signals and ownership;
+        # process discovery, status, wait_procs and the product method are real.
+        module.kill_process_tree = terminate_owned_tree
+        try:
+            if zombie:
+                engine.shutdown_for_recovery(timeout=0.1)
+            else:
+                with pytest.raises(RuntimeError, match="SGLang server processes did not exit"):
+                    engine.shutdown_for_recovery(timeout=0.1)
+                assert child.status() == psutil.STATUS_SLEEPING
+        finally:
+            engine.process = None
+
+    caller = context.Process(target=exercise)
+    try:
+        caller.start()
+        caller.join(timeout=6)
+        assert not caller.is_alive(), "Shutdown subprocess timed out"
+        assert caller.exitcode == 0
+    finally:
+        # This disposable subreaper owns all descendants even if an assertion
+        # failed before publishing their PIDs. Kill, then reap every child.
+        deadline = time.monotonic() + 3
+        while True:
+            descendants = psutil.Process().children(recursive=True)
+            for process in descendants:
+                try:
+                    process.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            assert time.monotonic() < deadline, "Experiment children were not reaped"
+            if not pid:
+                time.sleep(0.01)
+        assert not any(process.is_running() for process in descendants)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux child subreaper and fork")
+@pytest.mark.parametrize("zombie", [True, False], ids=["exited-zombie", "live-orphan"])
+def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglang_engine_module, zombie):
+    process = multiprocessing.get_context("fork").Process(
+        target=_shutdown_process_case, args=(sglang_engine_module, zombie)
+    )
+    process.start()
+    try:
+        process.join(timeout=12)
+        assert not process.is_alive(), "Isolated subreaper timed out"
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=3)
+        process.close()
 
 
 @pytest.mark.parametrize("node_rank", [0, 1])
@@ -39,7 +152,9 @@ def test_launch_server_process_records_owner_before_head_waits(monkeypatch, sgla
     assert owner.process is process
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
-    multiprocessing.Process.assert_called_once_with(target=module._launch_server_with_patches, args=(server_args, 123))
+    multiprocessing.Process.assert_called_once_with(
+        target=module._launch_server_with_patches, args=(server_args, 123, False)
+    )
     process.start.assert_called_once_with()
     if node_rank == 0:
         assert events == ["start", "wait"]
@@ -54,12 +169,25 @@ def test_launch_server_process_records_owner_before_head_waits(monkeypatch, sgla
 
 
 @pytest.mark.parametrize(
-    ("routing_replay", "parent_alive"),
-    [(False, True), (True, True), (False, False)],
-    ids=["plain-launch", "patched-launch", "parent-exited"],
+    ("routing_replay", "parent_alive", "references", "reference_publication", "disaggregation_mode"),
+    [
+        (False, True, False, False, "null"),
+        (True, True, False, False, "null"),
+        (False, False, False, False, "null"),
+        (False, True, True, True, "null"),
+        (True, True, True, True, "null"),
+        (False, True, True, False, "prefill"),
+    ],
+    ids=["plain-launch", "patched-launch", "parent-exited", "references", "references-optimized", "pd-native"],
 )
 def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
-    monkeypatch, sglang_engine_module, routing_replay, parent_alive
+    monkeypatch,
+    sglang_engine_module,
+    routing_replay,
+    parent_alive,
+    references,
+    reference_publication,
+    disaggregation_mode,
 ):
     module = sglang_engine_module
     events = []
@@ -79,16 +207,71 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
 
     monkeypatch.setattr(module.os, "getppid", getppid)
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", routing_replay, raising=False)
-    server_args = SimpleNamespace()
-    module._launch_server_with_patches(server_args, 123)
+    monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", references)
+    server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode)
+    module._launch_server_with_patches(server_args, 123, reference_publication)
 
     if parent_alive:
         assert events == ["guard", "parent_check", "launch"]
         kwargs = {"run_scheduler_process_func": module._patched_run_scheduler_process} if routing_replay else {}
+        if reference_publication:
+            from relax.distributed.replay_manager.backend.sglang import (
+                run_reference_detokenizer,
+                run_reference_scheduler,
+            )
+
+            kwargs = {
+                "run_scheduler_process_func": run_reference_scheduler,
+                "run_detokenizer_process_func": run_reference_detokenizer,
+            }
         http_server.launch_server.assert_called_once_with(server_args, **kwargs)
     else:
         assert events == ["guard", "parent_check"]
         http_server.launch_server.assert_not_called()
+
+
+def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    monkeypatch.setattr(
+        module,
+        "_compute_genrm_server_args",
+        Mock(
+            return_value=(
+                {"node_rank": 0, "host": "127.0.0.1", "port": 5000, "dp_size": 1, "disaggregation_mode": "null"},
+                [],
+            )
+        ),
+    )
+
+    http_server = ModuleType("sglang.srt.entrypoints.http_server")
+    http_server.launch_server = Mock()
+    monkeypatch.setitem(sys.modules, http_server.__name__, http_server)
+    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
+    process = SimpleNamespace(pid=123, is_alive=lambda: False)
+
+    def launch(server_args, *, owner, reference_publication=False):
+        module._launch_server_with_patches(server_args, module.os.getppid(), reference_publication)
+        owner.process = process
+
+    monkeypatch.setattr(module, "launch_server_process", launch)
+    engine = module.GenRMEngine(
+        SimpleNamespace(
+            rollout_external=False,
+            optimize_routing_replay=False,
+            sglang_external_model_package=None,
+            warm_hf_checkpoint_page_cache=False,
+        ),
+        rank=0,
+    )
+    engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
+    assert engine.process is process
+    http_server.launch_server.assert_called_once_with(
+        SimpleNamespace(node_rank=0, host="127.0.0.1", port=5000, dp_size=1, disaggregation_mode="null")
+    )
 
 
 @pytest.fixture
@@ -100,6 +283,37 @@ def expert_sync_engine_module(monkeypatch, sglang_engine_module):
     monkeypatch.setitem(sys.modules, misc.__name__, misc)
     monkeypatch.setattr(relax.utils, "misc", misc, raising=False)
     return sglang_engine_module
+
+
+@pytest.mark.parametrize(
+    "external, attach_kwargs, disaggregation",
+    [(True, None, "null"), (False, {"server_url": "http://worker"}, "null"), (False, None, "prefill")],
+    ids=["external", "attached", "prefill-decode"],
+)
+def test_engine_rejects_mm_replay_without_local_capture(
+    monkeypatch, sglang_engine_module, external, attach_kwargs, disaggregation
+):
+    module = sglang_engine_module
+    args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
+        rollout_external=external,
+        use_rollout_mm_embedding_replay=True,
+        sglang_router_ip=None,
+        sglang_router_port=None,
+    )
+    engine = module.SGLangEngine(args, rank=0)
+    monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)
+    monkeypatch.setattr(
+        module, "_compute_server_args", lambda *args, **kwargs: ({"disaggregation_mode": disaggregation}, [])
+    )
+    monkeypatch.setattr(engine, "_init_normal", Mock())
+    monkeypatch.setattr(engine, "_init_external", Mock())
+    with pytest.raises(ValueError, match="requires local SGLang capture"):
+        engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1", init_external_kwargs=attach_kwargs)
+    engine._init_normal.assert_not_called()
+    engine._init_external.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -125,6 +339,48 @@ def test_draft_weights_cpu_backup_follows_mtp_and_speculative_config(
     )
 
     assert _enable_draft_weights_cpu_backup(args, overrides) is expected
+
+
+@pytest.mark.parametrize("kind", ["qwen_ple", "disabled", "reject_override"])
+def test_skipped_weights_survive_rollout_offload_configuration(monkeypatch, sglang_engine_module, kind):
+    module = sglang_engine_module
+    # Offload may be configured only in the training actor's environment.
+    monkeypatch.delenv("QWEN38_PLE_CPU_OFFLOAD", raising=False)
+    monkeypatch.setattr(
+        module, "ServerArgs", make_dataclass("ServerArgs", [("enable_weights_cpu_backup", bool, False)])
+    )
+    monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
+    args = SimpleNamespace(
+        use_opd=False,
+        rollout_num_gpus_per_engine=2,
+        num_gpus_per_node=8,
+        hf_checkpoint="/test/model",
+        seed=42,
+        offload_rollout=True,
+        sglang_pp_size=1,
+        sglang_dp_size=1,
+        sglang_ep_size=1,
+        use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
+        fp16=False,
+        qwen_ple_skip_frozen_sync=kind != "disabled",
+    )
+    overrides = {"enable_weights_cpu_backup": False} if kind == "reject_override" else None
+    if kind == "reject_override":
+        with pytest.raises(ValueError, match="requires enable_weights_cpu_backup"):
+            module._compute_server_args(
+                args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0, sglang_overrides=overrides
+            )
+    else:
+        result, checked = module._compute_server_args(
+            args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0
+        )
+        if kind == "disabled":
+            assert "enable_weights_cpu_backup" not in result
+        else:
+            assert result["enable_weights_cpu_backup"] is True
+        assert ("enable_weights_cpu_backup" in checked) is (kind != "disabled")
 
 
 @pytest.mark.parametrize("omni", [False, True])
@@ -167,6 +423,130 @@ def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engi
     config.assert_called_once_with("/test/runtime-model")
     get.assert_called_once_with("http://localhost:1234/server_info", timeout=30)
     response.raise_for_status.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("revision", "overrides"),
+    [
+        pytest.param(None, {}, id="native-qwen4-without-overrides"),
+        pytest.param("runtime-commit", {}, id="explicit-revision"),
+        pytest.param(None, {"language_only": True}, id="runtime-overrides"),
+    ],
+)
+def test_expert_sync_layout_uses_sglang_config(monkeypatch, expert_sync_engine_module, revision, overrides):
+    import json
+
+    from relax.utils import misc
+
+    module = expert_sync_engine_module
+    engine = object.__new__(module.SGLangEngine)
+    engine.node_rank, engine.worker_type = 0, "regular"
+    engine.server_host, engine.server_port = "localhost", 1234
+    native_qwen4 = not (revision or overrides)
+    model_path = "/test/native-qwen4" if native_qwen4 else "/test/runtime-model"
+    info = dict(
+        model_path=model_path,
+        tp_size=4,
+        ep_size=4,
+        trust_remote_code=False,
+        revision=revision,
+        json_model_override_args=json.dumps(overrides),
+    )
+    response = Mock()
+    response.json.return_value = info
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
+    if native_qwen4:
+        misc.get_hf_config.side_effect = ValueError("Transformers does not recognize `qwen4_moe`")
+
+    config_module = ModuleType("sglang.srt.utils.hf_transformers_utils")
+    text_config = SimpleNamespace(num_experts=256, hidden_size=2048, moe_intermediate_size=512)
+    config_module.get_config = Mock(return_value=SimpleNamespace(text_config=text_config))
+    monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
+
+    layout = engine.get_expert_weight_sync_layout()
+
+    assert layout["num_experts"] == 256
+    assert layout["hidden_size"] == 2048
+    assert layout["moe_intermediate_size"] == 512
+    config_module.get_config.assert_called_once_with(
+        model_path, trust_remote_code=False, revision=revision, model_override_args=overrides
+    )
+    if native_qwen4:
+        misc.get_hf_config.assert_called_once_with(model_path)
+    else:
+        misc.get_hf_config.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "draft_model_path", "draft_revision", "external_draft", "selector"),
+    [
+        ("NEXTN", None, None, None, "all"),
+        ("NEXTN", "/policy", None, None, "all"),
+        ("NEXTN", "/policy", "other-revision", None, None),
+        ("NEXTN", "/separate-draft", None, None, None),
+        ("NEXTN", None, None, "/policy", "all"),
+        ("NEXTN", None, None, "/separate-draft", None),
+        ("EAGLE", None, None, None, None),
+        (None, None, None, None, None),
+    ],
+)
+def test_distributed_update_selects_same_checkpoint_nextn_runners(
+    monkeypatch, sglang_engine_module, algorithm, draft_model_path, draft_revision, external_draft, selector
+):
+    module = sglang_engine_module
+    args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
+        rollout_external=external_draft is not None,
+        sglang_router_ip=None,
+        sglang_router_port=None,
+        fully_async=True,
+        rollout_num_gpus_per_engine=1,
+        coordinator_url="http://dcs",
+    )
+    create_client = Mock()
+    monkeypatch.setattr(module, "create_client", create_client)
+    engine = module.SGLangEngine(args, rank=0)
+    server_args = {
+        "node_rank": 0,
+        "host": "127.0.0.1",
+        "port": 5000,
+        "model_path": "/policy",
+        "speculative_algorithm": algorithm,
+        "speculative_draft_model_path": draft_model_path,
+        "speculative_draft_model_revision": draft_revision,
+    }
+    monkeypatch.setattr(module, "_compute_server_args", Mock(return_value=(server_args, [])))
+    monkeypatch.setattr(engine, "_init_normal", Mock())
+    monkeypatch.setattr(engine, "get_pid_and_node_id", Mock(return_value={}), raising=False)
+    if external_draft is not None:
+        actual = {**server_args, "speculative_algorithm": "EAGLE", "speculative_draft_model_path": external_draft}
+        monkeypatch.setattr(module, "_wait_server_healthy", Mock())
+        monkeypatch.setattr(module.requests, "get", Mock(return_value=Mock(json=Mock(return_value=actual))))
+    engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1", skip_router_registration=True)
+    if external_draft is None:
+        engine._init_normal.assert_called_once_with(
+            server_args, apply_policy_load_plan=True, reference_publication=False
+        )
+    assert create_client.call_args.kwargs["metadata"]["sync_nextn_draft"] is (selector == "all")
+
+    request = Mock(return_value={"success": True})
+    monkeypatch.setattr(engine, "_make_request", request)
+    engine.update_weights_from_distributed(
+        ["mtp.layers.0.o_proj.weight_scale_inv"], ["torch.float32"], [[1, 1]], "rollout", weight_version="7"
+    )
+    payload = {
+        "names": ["mtp.layers.0.o_proj.weight_scale_inv"],
+        "dtypes": ["float32"],
+        "shapes": [[1, 1]],
+        "group_name": "rollout",
+        "flush_cache": False,
+        "weight_version": "7",
+    }
+    if selector is not None:
+        payload["selector"] = selector
+    request.assert_called_once_with("update_weights_from_distributed", payload)
 
 
 def test_expert_sync_version_commit_does_not_abort_again(monkeypatch, sglang_engine_module):
@@ -289,6 +669,9 @@ def test_genrm_prefill_cuda_graph_respects_memory_saver_and_overrides(
     monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", fields))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
     args = SimpleNamespace(
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
         genrm_num_gpus_per_engine=1,
         num_gpus_per_node=8,
         genrm_model_path="/test/genrm",
@@ -328,6 +711,9 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
     monkeypatch.setattr(module, "ServerArgs", server_args)
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
     args = SimpleNamespace(
+        use_opd=False,
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=2,
         num_gpus_per_node=8,
         hf_checkpoint="/test/model",
@@ -340,6 +726,7 @@ def test_policy_shared_experts_default_respects_explicit_overrides(
         fp16=False,
         sglang_disable_shared_experts_fusion=False,
         sglang_enforce_shared_experts_fusion=enforce,
+        use_rollout_indexer_replay=False,
     )
 
     result, _ = module._compute_server_args(
@@ -357,6 +744,9 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
     monkeypatch.setattr(module, "ServerArgs", make_dataclass("ServerArgs", [("custom_weight_loader", list, None)]))
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda value: value)
     args = SimpleNamespace(
+        use_opd=False,
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=2,
         num_gpus_per_node=8,
         hf_checkpoint="/test/model",
@@ -367,6 +757,8 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         sglang_ep_size=1,
         use_rollout_routing_replay=False,
         fp16=False,
+        use_rollout_indexer_replay=False,
+        colocate=True,
     )
     result, _ = module._compute_server_args(
         args,
@@ -378,7 +770,9 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         base_gpu_id=0,
         sglang_overrides={"custom_weight_loader": existing},
     )
-    expected = list(dict.fromkeys([*(existing or []), "relax.backends.sglang.weight_loader.load_expert_slices"]))
+    from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
+
+    expected = list(dict.fromkeys([*(existing or []), EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER]))
     assert result["custom_weight_loader"] == expected
     assert result["custom_weight_loader"] is not existing
 
@@ -395,6 +789,9 @@ def test_policy_pd_routing_replay_accepts_configured_topology(monkeypatch, sglan
     )
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu_id: gpu_id)
     args = SimpleNamespace(
+        use_opd=False,
+        custom_megatron_init_path=None,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=2,
         num_gpus_per_node=8,
         hf_checkpoint="/test/model",
@@ -406,6 +803,7 @@ def test_policy_pd_routing_replay_accepts_configured_topology(monkeypatch, sglan
         use_rollout_routing_replay=True,
         sglang_disaggregation_mode=None,
         fp16=False,
+        use_rollout_indexer_replay=False,
     )
     result, _ = module._compute_server_args(
         args,
@@ -493,6 +891,10 @@ def _compute_engine_server_args(
     parser = add_sglang_arguments(argparse.ArgumentParser(add_help=False))
     parsed = parser.parse_args(cli)
     args = SimpleNamespace(
+        use_opd=False,
+        custom_megatron_init_path=None,
+        use_rollout_indexer_replay=False,
+        enable_mtp_training=False,
         rollout_num_gpus_per_engine=gpus,
         genrm_num_gpus_per_engine=engine_gpus or 2,
         num_gpus_per_node=8,
@@ -507,12 +909,14 @@ def _compute_engine_server_args(
         use_rollout_routing_replay=False,
         fp16=False,
         sglang_mm_feature_transport=parsed.sglang_mm_feature_transport,
+        sglang_device=getattr(parsed, "sglang_device", None),
     )
     module = request.getfixturevalue("sglang_engine_module")
     monkeypatch.setattr(module, "ServerArgs", ServerArgs)
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu: gpu)
     # The fixture stubs relax.utils.device, so the flag may not exist yet.
     monkeypatch.setattr(module.device_utils, "is_rocm", is_rocm, raising=False)
+    monkeypatch.setattr(module.device_utils, "is_npu_available", False, raising=False)
     compute = module._compute_genrm_server_args if engine == "genrm" else module._compute_server_args
     options = {} if engine == "genrm" else {"sglang_overrides": overrides, "num_gpus_per_engine": engine_gpus}
     actual, _ = compute(
@@ -560,3 +964,82 @@ def _check_native_transport_validation(monkeypatch, actual, expected):
     else:
         validate_transport(cfg)
         assert cfg.mm_feature_transport == (expected or native_default)
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sglang_engine_module, caplog, mismatch):
+    module = sglang_engine_module
+    secret, actual_secret = "expected-private-admin-key", "actual-private-api-key"
+    engine = module.SGLangEngine(SimpleNamespace(), 0)
+    engine.server_host, engine.server_port = "worker", 8000
+    engine._skip_router_registration = True
+    expected = {"admin_api_key": secret, "model_path": "expected"}
+    actual = {"api_key": actual_secret, "model_path": "different" if mismatch else "expected"}
+    response = Mock()
+    response.json.return_value = actual
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
+    health = Mock()
+    monkeypatch.setattr(module, "_wait_server_healthy", health)
+    with caplog.at_level("INFO"):
+        if mismatch:
+            with pytest.raises(AssertionError, match="model_path") as caught:
+                engine._init_external(expected, ["model_path"])
+            assert secret not in str(caught.value) and actual_secret not in str(caught.value)
+        else:
+            engine._init_external(expected, ["model_path"])
+    assert secret not in caplog.text and actual_secret not in caplog.text
+    assert health.call_args.kwargs["api_key"] == secret
+    assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {secret}"}
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml", ".toml", ".yaml-date"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_file_hicache_config_enables_versioned_weight_control(
+    monkeypatch, sglang_engine_module, tmp_path, suffix, enabled
+):
+    import json
+
+    module = sglang_engine_module
+    config = tmp_path / ("cache" + (".yaml" if suffix == ".yaml-date" else suffix))
+    contents = {
+        ".json": json.dumps({"relax_weight_versioned_cache": enabled, "extra_backend_tag": "run-layout"}),
+        ".yaml": f"relax_weight_versioned_cache: {str(enabled).lower()}\nextra_backend_tag: run-layout\n",
+        ".toml": f'relax_weight_versioned_cache = {str(enabled).lower()}\nextra_backend_tag = "run-layout"\n',
+        ".yaml-date": f"relax_weight_versioned_cache: {str(enabled).lower()}\nextra_backend_tag: 2026-12-04\n",
+    }
+    config.write_text(contents[suffix])
+    key = tmp_path / "admin.key"
+    key.write_text("shared-test-admin")
+    key.chmod(0o600)
+    monkeypatch.setenv("RELAX_HICACHE_ADMIN_KEY_FILE", str(key))
+    server_args = {
+        "hicache_storage_backend": "mooncake",
+        "hicache_storage_backend_extra_config": "@" + str(config),
+        "node_rank": 0,
+        "host": "worker",
+        "port": 8000,
+    }
+    monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
+    args = SimpleNamespace(
+        fully_async=True, rollout_external=True, sglang_router_ip="router", sglang_router_port=30000
+    )
+    engine = module.SGLangEngine(args, 0, worker_type="prefill")
+    engine._init_external = Mock()
+    engine.get_pid_and_node_id = lambda: {}
+    engine.init("worker:8001", 8000, 8002, host="worker", skip_dcs_registration=True)
+    assert engine._weight_versioned_hicache is enabled
+    effective = engine._init_external.call_args.args[0]
+    assert effective.get("admin_api_key") == ("shared-test-admin" if enabled else None)
+    if enabled:
+        assert json.loads(effective["hicache_storage_backend_extra_config"]) == {
+            "relax_weight_versioned_cache": True,
+            "extra_backend_tag": "2026-12-04" if suffix == ".yaml-date" else "run-layout",
+        }
+    else:
+        assert effective["hicache_storage_backend_extra_config"] == f"@{config}"
+    response = Mock(status_code=200)
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
+    engine.flush_cache(timeout_s=2)
+    assert module.requests.get.call_args.kwargs.get("headers") == (
+        {"Authorization": "Bearer shared-test-admin"} if enabled else None
+    )

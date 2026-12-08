@@ -250,6 +250,7 @@ def test_shared_teacher_rejects_legacy_rollout_before_placement(monkeypatch, dis
     monkeypatch.setattr(misc, "load_function", lambda path: hook)
     args = SimpleNamespace(
         colocate=True,
+        hybrid=False,
         use_opd=True,
         opd_type="sglang",
         teacher_hf_checkpoint="teacher",

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
+import sys
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -23,6 +25,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
 
 
@@ -37,6 +40,7 @@ def _bare_backend(*, weights_getter, device, use_bridge=False) -> DeviceDirectBa
     backend._weights_getter = weights_getter
     backend.device = device
     backend.args = Namespace()
+    backend.param_filter = WeightSyncFilter(backend.args, [])
     backend.model = [torch.nn.Linear(2, 2)]
     backend._use_bridge = use_bridge
     backend._megatron = SimpleNamespace()  # live-path tests replace this
@@ -63,6 +67,58 @@ def test_weights_getter_none_falls_back_to_live_model():
         assert recorded["include_persistent_buffers"] is use_bridge
         assert recorded["args"] is backend.args
         assert recorded["model"] is backend.model
+
+
+def test_skipped_snapshot_is_not_staged_to_gpu():
+    name = "module.decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    backend = _bare_backend(weights_getter=lambda: {name: torch.ones(2, 2)}, device=torch.device("cuda"))
+    backend.param_filter = WeightSyncFilter(Namespace(), [])
+    backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
+    backend.param_filter.active = True
+    # This remains a CPU test: any attempted .to(cuda) would fail with hidden GPUs.
+    assert list(backend._named_params_and_buffers()) == []
+
+
+def test_bridge_snapshot_names_are_initialized_before_first_sync(monkeypatch):
+    from relax.distributed.checkpoint_service.backends import device_direct
+    from relax.distributed.checkpoint_service.config import BackendType
+
+    model = torch.nn.Linear(2, 2, bias=False)
+    snapshot = model.weight.detach().clone()
+
+    def named_params(_args, _model, *, convert_to_global_name, include_persistent_buffers):
+        assert include_persistent_buffers
+        yield "layers.3.weight" if convert_to_global_name else "module.weight", model.weight
+
+    monkeypatch.setattr(
+        device_direct,
+        "_load_megatron_dependencies",
+        lambda: SimpleNamespace(named_params_and_buffers=named_params, get_dcs_bucket_splitter=lambda *a, **kw: None),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "relax.backends.megatron.weight_update.bridge_converter",
+        SimpleNamespace(BridgeConverter=lambda **kw: object()),
+    )
+    monkeypatch.setattr(device_direct.device_module, "set_device", lambda _: None)
+    monkeypatch.setattr(device_direct.httpx, "Client", MagicMock())
+    monkeypatch.setattr(device_direct, "is_lora_enabled", lambda _: False)
+    backend = DeviceDirectBackend(
+        Namespace(megatron_to_hf_mode="bridge"),
+        BackendType.GLOO,
+        None,
+        [model],
+        model_name="qwen3",
+        quantization_config=None,
+        weights_getter=lambda: {"module.weight": snapshot},
+    )
+    try:
+        [(name, tensor)] = list(backend._named_params_and_buffers())
+        assert name == "layers.3.weight"
+        assert tensor is snapshot
+    finally:
+        backend.http_client.close()
+        backend._thread_pool.shutdown()
 
 
 def test_engine_client_threads_weights_getter(monkeypatch):

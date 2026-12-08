@@ -62,6 +62,7 @@ source /local/path/mini-swe-agent-venv/bin/activate
 uv pip install \
   mini-swe-agent==2.4.1 \
   flask \
+  psutil \
   pyarrow \
   datasets \
   swebench==4.1.0 \
@@ -72,6 +73,13 @@ Export the venv path when running setup or training:
 
 ```bash
 export MINI_SWE_AGENT_VENV=/local/path/mini-swe-agent-venv
+```
+
+For an existing venv, install the process cleanup dependency before starting the
+Agent Server:
+
+```bash
+uv pip install --python "${MINI_SWE_AGENT_VENV}/bin/python" psutil
 ```
 
 `setup_r2e_data_and_sifs.sh` also requires command-line tools outside Python:

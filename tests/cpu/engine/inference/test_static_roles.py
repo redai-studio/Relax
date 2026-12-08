@@ -247,6 +247,7 @@ async def test_shared_static_pool_borrows_binding_and_records_selected_phase(mon
         genrm_num_gpus=2,
         genrm_engine_config={},
         teacher_hf_checkpoint="teacher",
+        opd_teacher_delta_dir=None,
     )
     binding = ProbedPlacementGroup(
         Mock(bundle_count=8), list(range(8)), list(range(8)), ("node",) * 8, tuple(range(8))
