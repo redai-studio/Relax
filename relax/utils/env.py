@@ -37,11 +37,6 @@ OWNED_ENV_PREFIXES: Tuple[str, ...] = (
 # here even in principle.
 IGNORED_ENV_PREFIXES: Tuple[str, ...] = ("SLIME_SCRIPT_",)
 
-# Third-party settings and their worker defaults when the driver omits them.
-EXTERNAL_ENV_DEFAULTS: Mapping[str, str] = {
-    "TOKENIZERS_PARALLELISM": "true",
-}
-
 _TRUE_VALUES = frozenset({"1", "t", "true", "y", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "f", "false", "n", "no", "off"})
 
@@ -315,6 +310,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_SFT_ROUTER_FP32 = EnvProperty("RELAX_SFT_ROUTER_FP32", bool, True, propagate=True)
     RELAX_JSONL_INDEX_WORKERS = EnvProperty("RELAX_JSONL_INDEX_WORKERS", int, 16, propagate=True)
     RELAX_PROCESSOR_POOL_SIZE = EnvProperty("RELAX_PROCESSOR_POOL_SIZE", int, None)
+    TOKENIZERS_PARALLELISM = EnvProperty("TOKENIZERS_PARALLELISM", str, "true", propagate=True)
     RELAX_LORA_A_INIT_METHOD = EnvProperty("RELAX_LORA_A_INIT_METHOD", str, "")
     RELAX_LORA_EXCLUDE_FROZEN_MODULES = EnvProperty("RELAX_LORA_EXCLUDE_FROZEN_MODULES", bool, False)
     RELAX_LORA_SHARE_EXPERT_ADAPTERS = EnvProperty("RELAX_LORA_SHARE_EXPERT_ADAPTERS", bool, None)
@@ -548,15 +544,12 @@ def iter_env_properties() -> Iterator[Tuple[str, EnvProperty]]:
 
 
 def propagated_env_vars() -> Dict[str, str]:
-    """Collect driver settings and third-party defaults for Ray workers."""
-    env_vars = {
+    """Collect raw driver values opted into Ray worker propagation."""
+    return {
         prop.env: value
         for _, prop in iter_env_properties()
         if prop.propagate and (value := os.environ.get(prop.env)) is not None
     }
-    for name, default in EXTERNAL_ENV_DEFAULTS.items():
-        env_vars[name] = os.environ.get(name, default)
-    return env_vars
 
 
 def known_env_names() -> FrozenSet[str]:

@@ -176,15 +176,16 @@ def test_post_process_env_preserves_ray_job_library_path_reference(monkeypatch):
     assert runtime_env["env_vars"]["LD_LIBRARY_PATH"] == "${LD_LIBRARY_PATH}"
 
 
-@pytest.mark.parametrize(("driver_value", "expected"), [(None, "true"), ("false", "false")])
-def test_post_process_env_tokenizer_without_passthrough_list(monkeypatch, driver_value, expected):
+@pytest.mark.parametrize("driver_value", [None, "false"])
+def test_post_process_env_tokenizer_without_passthrough_list(monkeypatch, driver_value):
     monkeypatch.delenv("RELAX_PROPAGATE_ENV_VARS", raising=False)
     if driver_value is None:
         monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
     else:
         monkeypatch.setenv("TOKENIZERS_PARALLELISM", driver_value)
     monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
-    assert post_process_env(_make_args(), {"env_vars": {}})["env_vars"]["TOKENIZERS_PARALLELISM"] == expected
+    env = post_process_env(_make_args(), {"env_vars": {}})["env_vars"]
+    assert env.get("TOKENIZERS_PARALLELISM") == driver_value
 
 
 def test_nonfinite_delivery_policy_reaches_training_workers(monkeypatch):
