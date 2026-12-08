@@ -18,7 +18,6 @@ from relax.components.base import Base
 from relax.components.inference_gateway import InferenceGateway
 from relax.components.recovery import RecoveryGate
 from relax.distributed.coordination import PeerStepBarrier
-from relax.distributed.ray.inference_handle import ManagedRolloutHandle
 from relax.distributed.ray.placement_group import create_rollout_manager
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
 from relax.utils.env import Envs
@@ -347,14 +346,11 @@ class Rollout(Base):
             self.config.tq_config,
             role="rollout",
         )
-        self.rollout_manager, self.num_rollout_per_epoch = create_rollout_manager(
+        self.rollout_manager, worker, self.num_rollout_per_epoch = create_rollout_manager(
             config, pg, data_source=data_source, runtime_env=runtime_env
         )
-        self._inference_gateway = (
-            InferenceGateway(manager_handle=self.rollout_manager.inference_manager)
-            if isinstance(self.rollout_manager, ManagedRolloutHandle)
-            else None
-        )
+        self.rollout_worker = worker or self.rollout_manager
+        self._inference_gateway = InferenceGateway(manager_handle=self.rollout_manager) if worker is not None else None
         self.step = 0
         self.data_source = data_source
 
@@ -394,7 +390,7 @@ class Rollout(Base):
             return
         if self.config.rollout_global_dataset and not self._resume_data_source:
             try:
-                await self.rollout_manager.load.remote(self.step - 1)
+                await self.rollout_worker.load.remote(self.step - 1)
             except Exception as e:
                 self._logger.exception(f"Failed to load global dataset: {e}")
                 if (
@@ -414,7 +410,7 @@ class Rollout(Base):
         self._eval_draining = True
         if isinstance(self._eval_error, EvalJudgeError):
             raise self._eval_error
-        await self.rollout_manager.drain_eval_judges.remote(
+        await self.rollout_worker.drain_eval_judges.remote(
             list(self._eval_handlers.values()),
             recovering=recovering,
             generation_failed=self._eval_error is not None,
@@ -426,19 +422,29 @@ class Rollout(Base):
         """Discard settled carryover without rewinding the shared input
         cursor."""
         await self.data_source.discard_pending.remote()
-        await self.rollout_manager.reset_data_window.remote()
+        await self.rollout_worker.reset_data_window.remote()
 
     async def stop_for_recovery(self) -> list:
         if self._run_task is not None and not self._run_task.done():
             raise RuntimeError("Rollout run has not ended")
-        if isinstance(self.rollout_manager, ManagedRolloutHandle):
-            manager, worker = self.rollout_manager.inference_manager, self.rollout_manager.worker
+        if self.rollout_worker is not self.rollout_manager:
+            manager, worker = self.rollout_manager, self.rollout_worker
             children = await self.rollout_manager.get_recovery_children.remote()
-            await manager.close_managed.remote(worker)
+            await manager.close_managed.remote(worker, recovering=True)
             return [*children, worker, manager]
         await self.rollout_manager.dispose_for_recovery.remote()
         children = await self.rollout_manager.get_recovery_children.remote()
         return [*children, self.rollout_manager]
+
+    async def dispose_rollout(self) -> None:
+        if self.rollout_worker is self.rollout_manager:
+            await self.rollout_manager.dispose.remote()
+        else:
+            await self.rollout_manager.close_managed.remote(self.rollout_worker)
+            ray.kill(self.rollout_manager)
+
+    def get_rollout_worker(self) -> Any:
+        return self.rollout_worker
 
     def get_rollout_manager(self) -> Any:
         return self.rollout_manager
@@ -453,7 +459,7 @@ class Rollout(Base):
         self._peer_barrier = peers
 
     def _start_eval(self, rollout_id: int) -> asyncio.Future:
-        ref = self.rollout_manager.eval.remote(rollout_id=rollout_id)
+        ref = self.rollout_worker.eval.remote(rollout_id=rollout_id)
         task = asyncio.ensure_future(ref)
         self._eval_handlers[task] = ref
         task.add_done_callback(self._finish_eval)
@@ -516,9 +522,13 @@ class Rollout(Base):
                 self._logger.info(f"Start rollout {local_step}/{self.config.num_rollout}")
                 try:
                     # Actor may clear a completed partition before our next poll.
-                    partition_complete = await self.rollout_manager.generate.remote(rollout_id=local_step)
+                    partition_complete = await self.rollout_worker.generate.remote(rollout_id=local_step)
                     if self.config.offload_rollout:
-                        await self.rollout_manager.offload.remote()
+                        coordinator = getattr(self.config, "_inference_phase_coordinator", None)
+                        if coordinator is None:
+                            await self.rollout_manager.pool_call.remote("offload")
+                        else:
+                            await coordinator.offload.remote()
                 except Exception as e:
                     error_msg = f"Rollout generation failed at step {local_step}: {type(e).__name__}: {str(e)}"
                     self._logger.exception(error_msg)
@@ -695,14 +705,14 @@ class Rollout(Base):
             self._weight_update_ready.clear()
             self.status = "paused"
             try:
-                prepared = await self.rollout_manager.set_weight_updating.remote(True)
+                prepared = await self.rollout_manager.pool_call.remote("set_weight_updating", True)
                 if prepared is False:
                     raise HTTPException(status_code=503, detail="Elastic scale-in is draining")
                 await self.rollout_manager.health_monitoring_pause.remote()
             except Exception:
                 rollback_succeeded = False
                 try:
-                    await self.rollout_manager.set_weight_updating.remote(False)
+                    await self.rollout_manager.pool_call.remote("set_weight_updating", False)
                     rollback_succeeded = True
                 except Exception as rollback_error:
                     self._logger.warning(
@@ -765,7 +775,7 @@ class Rollout(Base):
         await self._weight_update_ready.wait()
 
         self.status = "running"
-        await self.rollout_manager.set_weight_updating.remote(False)
+        await self.rollout_manager.pool_call.remote("set_weight_updating", False)
 
     @app.get("/recover_rollout_engines")
     async def recover_rollout_engines(self):
@@ -774,7 +784,7 @@ class Rollout(Base):
                 status_code=409, detail="The Controller owns recovery while component recovery is enabled."
             )
         self._logger.info("Recovering rollout engines")
-        await self.rollout_manager.recover_rollout_engines.remote()
+        await self.rollout_manager.pool_call.remote("recover_rollout_engines")
         return {"status": "ok"}
 
     @app.post("/scale_out", response_model=ScaleOutResponse)
@@ -783,7 +793,8 @@ class Rollout(Base):
         #   - ray_native: computes effective delta from (num_replicas - current)
         #   - external: filters out addresses already active or in-flight
         # Auto-detect mode: if num_replicas > 0, use ray_native; otherwise use external
-        result = await self.rollout_manager.create_scale_out_request.remote(
+        result = await self.rollout_manager.pool_call.remote(
+            "create_scale_out_request",
             model_name=request.model_name,
             num_replicas=request.num_replicas,
             engine_urls=request.engine_urls,
@@ -799,7 +810,7 @@ class Rollout(Base):
                 message=result.get("message", "Already at or above target engine count; no scale-out needed"),
             )
         # Step 3: Fire-and-forget execution (non-blocking)
-        self.rollout_manager.execute_scale_out.remote(result["request_id"])
+        self.rollout_manager.pool_call.remote("execute_scale_out", result["request_id"])
         return ScaleOutResponse(
             request_id=result["request_id"],
             status=result["status"],
@@ -877,8 +888,11 @@ class Rollout(Base):
         )
 
         try:
-            result = await self.rollout_manager.cancel_all_scale_out_requests.remote(
-                model_name=request.model_name, status_filter=request.status_filter, dry_run=request.dry_run
+            result = await self.rollout_manager.pool_call.remote(
+                "cancel_all_scale_out_requests",
+                model_name=request.model_name,
+                status_filter=request.status_filter,
+                dry_run=request.dry_run,
             )
 
             return CancelAllScaleOutRequestsResponse(**result)
@@ -900,7 +914,7 @@ class Rollout(Base):
 
     @app.post("/scale_out/{request_id}/cancel", response_model=CancelResponse)
     async def cancel_scale_out(self, request_id: str):
-        result = await self.rollout_manager.cancel_scale_out.remote(request_id)
+        result = await self.rollout_manager.pool_call.remote("cancel_scale_out", request_id)
         if result is None:
             raise HTTPException(
                 status_code=404, detail=f"Scale-out request {request_id} not found or cannot be cancelled"
@@ -925,7 +939,8 @@ class Rollout(Base):
     @app.post("/scale_in", response_model=ScaleInResponse)
     async def scale_in(self, request: ScaleInAPIRequest):
         try:
-            result = await self.rollout_manager.create_scale_in_request.remote(
+            result = await self.rollout_manager.pool_call.remote(
+                "create_scale_in_request",
                 model_name=request.model_name,
                 num_replicas=request.num_replicas,
                 engine_urls=request.engine_urls,
@@ -946,7 +961,7 @@ class Rollout(Base):
                 message=result.get("message", "No engines available for scale-in"),
             )
         # Fire-and-forget: execute_scale_in runs asynchronously
-        self.rollout_manager.execute_scale_in.remote(result["request_id"])
+        self.rollout_manager.pool_call.remote("execute_scale_in", result["request_id"])
         return ScaleInResponse(
             request_id=result["request_id"],
             status=result["status"],

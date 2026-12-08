@@ -249,15 +249,12 @@ class _ScoreRejectedError(RuntimeError):
     """The HTTP server rejected this score without leaving work in flight."""
 
 
-class TeacherDeltaScheduler:
+@ray.remote
+class SharedTeacherManager:
     """Dispatch scores and weight switches to shared Teacher engines."""
 
-    def __init__(
-        self, args, urls, *, engine_identities, onload, offload, initial_teacher, teacher_to_adts_id, tp_size
-    ):
-        self._engine_identities = engine_identities
-        self._onload = onload
-        self._offload = offload
+    def __init__(self, args, manager, urls, *, initial_teacher, teacher_to_adts_id, tp_size):
+        self.manager = manager
         self.urls = urls
         self._package_dir = args.opd_teacher_delta_dir
         self._teacher_ids = teacher_to_adts_id
@@ -276,7 +273,7 @@ class TeacherDeltaScheduler:
         self._max_wait_s = 2.0
         self._queues: dict[str, dict[asyncio.Future, tuple[float, dict, int]]] = {}
 
-    async def initialize(self, *, sleeping: bool = False) -> None:
+    async def initialize(self) -> None:
         async with self._control:
             if self._state is not _TeacherState.STARTING:
                 raise RuntimeError(f"Shared Teacher cannot initialize while {self._state.value}")
@@ -285,9 +282,6 @@ class TeacherDeltaScheduler:
                 connector=aiohttp.TCPConnector(limit=self._limit, keepalive_timeout=2),
                 timeout=aiohttp.ClientTimeout(total=self._timeout),
             )
-            if sleeping:
-                self._state = _TeacherState.OFFLOADED
-                return
             try:
                 await self._restore_replicas()
                 self._state = _TeacherState.READY
@@ -337,7 +331,7 @@ class TeacherDeltaScheduler:
             raise RuntimeError(f"Expected Teacher {teacher} at {url}, got {info.get('weight_version')}")
 
     async def _restore_replicas(self) -> None:
-        identities = await self._engine_identities()
+        identities = await self.manager.engine_identities.remote()
 
         async def restore(url):
             teacher = self._resident[url]
@@ -532,7 +526,7 @@ class TeacherDeltaScheduler:
                     await asyncio.shield(self._worker)
                 if self._state is _TeacherState.FAILED:
                     raise RuntimeError("Shared Teacher failed while draining")
-                await self._offload()
+                await self.manager.offload.remote()
                 self._state = _TeacherState.OFFLOADED
             except BaseException:
                 self._state = _TeacherState.FAILED
@@ -545,7 +539,7 @@ class TeacherDeltaScheduler:
             if self._state is not _TeacherState.OFFLOADED:
                 raise RuntimeError(f"Shared Teacher cannot onload while {self._state.value}")
             try:
-                await self._onload()
+                await self.manager.onload.remote()
                 # The physical manager may have rebuilt the engine from its initial checkpoint.
                 await self._restore_replicas()
                 self._state = _TeacherState.READY
@@ -563,27 +557,10 @@ class TeacherDeltaScheduler:
                 if self._worker is not None:
                     await self._worker
             finally:
-                if self._session is not None:
-                    await self._session.close()
-                self._state = _TeacherState.CLOSED
-
-
-@ray.remote
-class SharedTeacherManager(TeacherDeltaScheduler):
-    def __init__(self, args, manager, urls, **options):
-        self.manager = manager
-        super().__init__(
-            args,
-            urls,
-            engine_identities=lambda: manager.engine_identities.remote(),
-            onload=lambda: manager.onload.remote(),
-            offload=lambda: manager.offload.remote(),
-            **options,
-        )
-
-    async def shutdown(self) -> None:
-        try:
-            await super().shutdown()
-            await self.manager.shutdown.remote()
-        finally:
-            ray.kill(self.manager)
+                try:
+                    if self._session is not None:
+                        await self._session.close()
+                    await self.manager.shutdown.remote()
+                finally:
+                    ray.kill(self.manager)
+                    self._state = _TeacherState.CLOSED

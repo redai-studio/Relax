@@ -451,7 +451,7 @@ def test_rollout_replacement_reselects_router_endpoint(monkeypatch, paused):
     monkeypatch.setitem(bindings, "RecoveryGate", lambda *_args: SimpleNamespace(state=state))
     monkeypatch.setitem(bindings, "ray", SimpleNamespace(get=lambda value, **kwargs: value))
     monkeypatch.setitem(bindings, "attach_tq_client", lambda *_args, **kwargs: None)
-    manager = Mock(return_value=(object(), 1))
+    manager = Mock(return_value=(object(), None, 1))
     monkeypatch.setitem(bindings, "create_rollout_manager", manager)
     component = component_type(None, None, config)
 
@@ -470,7 +470,7 @@ async def test_rollout_discard_window_waits_for_its_data_source(monkeypatch, dis
         discard.side_effect = RuntimeError("unsettled pending data")
     component = SimpleNamespace(
         data_source=SimpleNamespace(discard_pending=remote(discard)),
-        rollout_manager=SimpleNamespace(reset_data_window=remote(reset)),
+        rollout_worker=SimpleNamespace(reset_data_window=remote(reset)),
     )
     operation = rollout_module.Rollout.func_or_class.discard_recovery_window
     if discard_fails:
