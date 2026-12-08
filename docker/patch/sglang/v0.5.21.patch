@@ -5403,6 +5403,107 @@ index 7b9e979f..cad03306 100644
          return BaseMultiModalProcessorOutput(
              images=images,
              audios=audios,
+diff --git a/python/sglang/srt/multimodal/processors/minimax_m3_vl.py b/python/sglang/srt/multimodal/processors/minimax_m3_vl.py
+--- a/python/sglang/srt/multimodal/processors/minimax_m3_vl.py
++++ b/python/sglang/srt/multimodal/processors/minimax_m3_vl.py
+@@ -176,6 +176,8 @@
+     ]
+
+     gpu_image_decode = False
++    # Backport the image-only token-ID path from sgl-project/sglang#45925.
++    preserve_processor_input_ids = True
+
+     # M3's tokenizer has no pad_token.
+     tokenizer_padding = False
+@@ -236,11 +238,79 @@
+             video_token_regex=re.compile(r"<video>|<\|video\|>|\]\<\]video\[\>\["),
+         ).build(_processor)
+
++    def _expand_image_tokens(self, ids: List[int], grids: torch.Tensor) -> List[int]:
++        # Keep sampled text IDs verbatim across tool turns. Even a single BPE
++        # boundary change shifts every subsequent routing-replay row.
++        image_grids = iter(grids)
++        output = []
++        pos = 0
++        while pos < len(ids):
++            token = ids[pos]
++            if token not in (self.IM_TOKEN_ID, self.IM_START_TOKEN_ID):
++                output.append(token)
++                pos += 1
++                continue
++
++            grid = next(image_grids, None)
++            if grid is None:
++                raise ValueError("More image placeholders than supplied images")
++            count = int(grid[0] * grid[1] * grid[2]) // self.spatial_merge_size**2
++            span = (
++                [self.IM_START_TOKEN_ID]
++                + [self.IM_TOKEN_ID] * count
++                + [self.IM_END_TOKEN_ID]
++            )
++            if token == self.IM_START_TOKEN_ID:
++                if ids[pos : pos + len(span)] != span:
++                    raise ValueError(
++                        "Expanded image tokens do not match the processed image"
++                    )
++                pos += len(span)
++            else:
++                pos += 1
++            output.extend(span)
++
++        if next(image_grids, None) is not None:
++            raise ValueError("Supplied image is missing a matching placeholder")
++        return output
++
++    def process_mm_data(
++        self,
++        input_text,
++        images=None,
++        videos=None,
++        audios=None,
++        processor=None,
++        processor_video_config=None,
++        *,
++        input_ids=None,
++        **kwargs,
++    ) -> dict:
++        if input_ids is None or not images or videos or audios:
++            return super().process_mm_data(
++                input_text,
++                images=images,
++                videos=videos,
++                audios=audios,
++                processor=processor,
++                processor_video_config=processor_video_config,
++                **kwargs,
++            )
++
++        processor, _ = self._resolve_processor(processor)
++        result = processor.image_processor(
++            images=images, return_tensors="pt", **self.image_config
++        )
++        ids = self._expand_image_tokens(input_ids, result["image_grid_thw"])
++        result["input_ids"] = torch.tensor([ids], dtype=torch.long)
++        result["attention_mask"] = torch.ones_like(result["input_ids"])
++        return result
++
+     async def process_mm_data_async(
+         self,
+         image_data: Optional[List],
+         audio_data: Optional[List],
+-        input_text: str,
++        input_text: Union[str, List[int]],
+         request_obj,
+         **kwargs,
+     ) -> Dict:
+@@ -271,6 +341,7 @@
+             base_output=base_output,
+             mm_tokens=self.mm_tokens,
+             video_metadata=video_metadata,
++            input_ids=input_text if isinstance(input_text, list) else None,
+         )
+
+         return MultimodalProcessorOutput(
 diff --git a/python/sglang/srt/multimodal/processors/executor.py b/python/sglang/srt/multimodal/processors/executor.py
 index a94f7dbb..ea9c2eb4 100644
 --- a/python/sglang/srt/multimodal/processors/executor.py
