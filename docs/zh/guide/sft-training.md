@@ -127,18 +127,27 @@ Megatron 生成式 SFT/CPT 也可从每条样本的 metadata 读取分组标签�
 {"messages": [{"role": "user", "content": "问题"}, {"role": "assistant", "content": "回答"}], "metadata": {"domain": "math", "channel": "think"}}
 ```
 
-保留 `--metadata-key metadata`，并在 `configs/env.yaml` 的现有 `env_vars` 下增加以下配置，保证 producer 和所有训练 rank 使用同一开关：
+保留 `--metadata-key metadata`，通过 `--custom-config-path metrics.yaml` 传入 YAML 配置文件，在文件中增加以下配置，保证 producer 和所有训练 rank 使用同一份任务配置：
 
 ```yaml
-env_vars:
-  RELAX_SFT_METADATA_METRICS: "domain,channel"
+sft_metric_groups:
+  fields: [domain, channel]
 ```
 
-默认关闭。逗号分隔的字段各自分组，不自动生成 domain × channel 的交叉组合；只看 domain 时配置 `"domain"`。字段值须为非空字符串；缺失或 null 的标签不进入对应分组，但样本仍照常训练。这里是样本级标签，`channel=think` 不会切出样本内部的 reasoning token。
+省略 `sft_metric_groups` 即关闭。列表中的字段各自分组，不自动生成 domain × channel 的交叉组合；只看 domain 时配置 `fields: [domain]`。字段值须为非空字符串；缺失或 null 的标签不进入对应分组，但样本仍照常训练。这里是样本级标签，`channel=think` 不会切出样本内部的 reasoning token。
+
+顶层字段、嵌套字段、数字 ID 映射或派生标签可以通过可选 extractor 提取，无需改写数据：
+
+```yaml
+sft_metric_groups:
+  extractor: my_project.metrics.extract_groups
+```
+
+该函数接收原始 row，返回 `dict[str, str]`；`{}` 表示该样本没有标签。函数仅在训练 producer 初始化时加载一次，不会对 eval 行调用。如果同时提供 `fields`，则从 extractor 的结果中选择这些键；不提供 extractor 时，`fields` 从配置的 metadata 对象中取值。不再使用环境变量开关。
 
 原始指标为 `train/group/domain/math/loss`、`tokens` 和 `samples`；ClearML 仍统一放在 `train` 下，series 为 `loss/domain/math`、`tokens/domain/math`，channel 同理。loss 为该组有效监督 token 的 NLL 总和除以 token 数，tokens 为当前 optimizer step 的全卡汇总值，非累计值。进程内已见过的组在缺席的后续 step 上报 tokens=0，省略未定义的 loss；恢复任务后从再次遇到的标签重建此集合。
 
-metadata 分组与 YAML source 统计可同时使用，只复用 detach 后的主语言模型 token loss，不改变数据采样、总 loss、梯度、MTP 或 eval 指标。每步在静态 DP+CP 组同步一次标签集合，以保证不同 microbatch 和不同 rank 出现不同标签时也能正确归集。已有训练不设置此开关时保持原统计路径。
+metadata 分组与 YAML source 统计可同时使用，只复用 detach 后的主语言模型 token loss，不改变数据采样、总 loss、梯度、MTP 或 eval 指标。每步在静态 DP+CP 组仅交换新增指标键，以保证不同 microbatch 和不同 rank 出现不同标签时也能正确归集。已有训练不设置此配置时保持原统计路径。独立 eval 数据和训练集中的 held-out eval 行均跳过分组提取及校验。
 
 ## 数据准备
 

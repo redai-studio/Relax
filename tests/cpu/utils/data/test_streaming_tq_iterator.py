@@ -424,7 +424,6 @@ def test_streaming_tq_iterator_per_round_dummy_then_end(monkeypatch):
 def test_get_data_from_transfer_queue_converts_nested_length_and_reward_fields(monkeypatch, dense_ids):
     from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, encode_metadata_groups
 
-    monkeypatch.setenv("RELAX_SFT_METADATA_METRICS", "domain,channel")
     labels = [{"domain": "数学", "channel": "think"}, {}]
     stream_module = _load_stream_module(monkeypatch)
     monkeypatch.setattr(stream_module.mpu, "get_tensor_model_parallel_rank", lambda: 0)

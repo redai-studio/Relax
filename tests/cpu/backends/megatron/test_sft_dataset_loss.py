@@ -15,7 +15,6 @@ import torch.nn.functional as F
 
 from relax.utils.training.dataset_metrics import dataset_loss_sums, finalize_dataset_loss_metrics
 from relax.utils.training.metadata_metrics import (
-    GROUP_METRIC_PREFIX,
     METADATA_GROUP_FIELD,
     align_metadata_step_metrics,
     finalize_metadata_loss_metrics,
@@ -302,26 +301,38 @@ def _metadata_reduction_worker(rank, directory):
         "gloo", init_method=(root / "rendezvous").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=25)
     )
     try:
+        from unittest.mock import patch
+
+        sent = []
+        gather = dist.all_gather_object
+
+        def record_gather(output, value, **kwargs):
+            sent.append(value)
+            return gather(output, value, **kwargs)
+
         known_keys = ()
         results = []
-        for step in range(2):
-            labels = (
-                ([{"domain": "math"}, {"channel": "think"}] if rank == 0 else [{"domain": "code"}])
-                if step == 0
-                else [{}]
-            )
-            batches = []
-            for label in labels:
-                sums = metadata_loss_sums(
-                    [label], torch.tensor([2.0 if rank == 0 else 5.0]), [torch.ones(1)], count_samples=True
+        rank_labels = (
+            [[{"domain": "math"}, {"channel": "think"}], [{}], [{}], [{"domain": "code"}]]
+            if rank == 0
+            else [[{"domain": "code"}], [{"domain": "physics"}], [{}], [{}]]
+        )
+        with patch.object(dist, "all_gather_object", side_effect=record_gather):
+            for labels in rank_labels:
+                batches = []
+                for label in labels:
+                    sums = metadata_loss_sums(
+                        [label], torch.tensor([2.0 if rank == 0 else 5.0]), [torch.ones(1)], count_samples=True
+                    )
+                    batches.append({"keys": ["loss", *sums], "values": torch.tensor([1.0, 7.0, *sums.values()])})
+                keys, values = align_metadata_step_metrics(
+                    batches, process_group=dist.group.WORLD, known_keys=known_keys
                 )
-                batches.append({"keys": ["loss", *sums], "values": torch.tensor([1.0, 7.0, *sums.values()])})
-            keys, values = align_metadata_step_metrics(batches, process_group=dist.group.WORLD, known_keys=known_keys)
-            known_keys = tuple(key for key in keys if key.startswith(GROUP_METRIC_PREFIX))
-            dist.all_reduce(values, group=dist.group.WORLD)
-            raw = dict(zip(keys, values.tolist()[1:], strict=True))
-            results.append({"denominator": values[0].item(), **finalize_metadata_loss_metrics(raw), **raw})
-        (root / f"rank-{rank}.json").write_text(json.dumps(results))
+                known_keys = tuple(keys)
+                dist.all_reduce(values, group=dist.group.WORLD)
+                raw = dict(zip(keys, values.tolist()[1:], strict=True))
+                results.append({"denominator": values[0].item(), **finalize_metadata_loss_metrics(raw), **raw})
+        (root / f"rank-{rank}.json").write_text(json.dumps({"metrics": results, "sent": sent}))
     finally:
         dist.destroy_process_group()
 
@@ -330,13 +341,26 @@ def test_metadata_step_reduction_aligns_disjoint_rank_labels_and_resets_counts(t
     # Two real Gloo ranks catch length/order mismatches that a mocked collective
     # cannot. Only the detached statistics helper is distributed; no GPU needed.
     mp.spawn(_metadata_reduction_worker, args=(str(tmp_path),), nprocs=2, join=True)
-    first, second = json.loads((tmp_path / "rank-0.json").read_text())
-    assert json.loads((tmp_path / "rank-1.json").read_text()) == [first, second]
+    rank0 = json.loads((tmp_path / "rank-0.json").read_text())
+    rank1 = json.loads((tmp_path / "rank-1.json").read_text())
+    assert rank0["metrics"] == rank1["metrics"]
+    first, introduced, absent, returned = rank0["metrics"]
     assert first["denominator"] == 3 and first["loss"] == 21
     assert first["group/domain/math/loss"] == 2
     assert first["group/domain/code/loss"] == 5
     assert first["group/channel/think/loss"] == 2
     assert first["group/domain/math/tokens"] == first["group/domain/code/tokens"] == 1
-    assert second["denominator"] == 2 and second["loss"] == 14
-    assert second["group/domain/math/tokens"] == second["group/domain/code/tokens"] == 0
-    assert "group/domain/math/loss" not in second
+    assert introduced["group/domain/physics/loss"] == 5
+    assert introduced["group/domain/math/tokens"] == 0
+    assert absent["denominator"] == 2 and absent["loss"] == 14
+    assert absent["group/domain/math/tokens"] == absent["group/domain/code/tokens"] == 0
+    assert "group/domain/math/loss" not in absent
+    assert returned["group/domain/code/tokens"] == 1
+    assert returned["group/domain/code/loss"] == 2
+    assert returned["group/domain/physics/tokens"] == 0
+    assert rank0["sent"][1:] == [[], [], []]
+    assert rank1["sent"][1:] == [
+        [f"_sft_group/domain/physics/{stat}" for stat in ("nll_sum", "samples", "tokens")],
+        [],
+        [],
+    ]

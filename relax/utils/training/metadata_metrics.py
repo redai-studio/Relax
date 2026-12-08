@@ -3,30 +3,68 @@
 """Opt-in row labels and step reduction for metadata-grouped SFT metrics."""
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
 import torch
 import torch.distributed as dist
 
-from relax.utils.env import Envs
-
 
 METADATA_GROUP_FIELD = "sft_metric_groups"
 GROUP_METRIC_PREFIX = "_sft_group/"
 
 
-def metadata_metric_keys() -> tuple[str, ...]:
-    return tuple(dict.fromkeys(key.strip() for key in Envs.RELAX_SFT_METADATA_METRICS.split(",") if key.strip()))
+def _metadata_metric_options(config: Mapping[str, Any] | None) -> tuple[tuple[str, ...], str | None]:
+    if config is None:
+        return (), None
+    if not isinstance(config, Mapping) or set(config) - {"fields", "extractor"}:
+        raise ValueError("sft_metric_groups must be an object with fields and/or extractor")
+    fields = config.get("fields", ())
+    if not isinstance(fields, (list, tuple)) or any(not isinstance(key, str) or not key.strip() for key in fields):
+        raise ValueError("sft_metric_groups.fields must be a list of nonempty strings")
+    extractor = config.get("extractor")
+    if extractor is not None and (not isinstance(extractor, str) or not extractor.strip()):
+        raise ValueError("sft_metric_groups.extractor must be a function import path")
+    return tuple(dict.fromkeys(fields)), extractor
+
+
+def metadata_metrics_enabled(args: Any) -> bool:
+    fields, extractor = _metadata_metric_options(getattr(args, "sft_metric_groups", None))
+    return bool(fields or extractor)
+
+
+def build_metadata_group_encoder(
+    config: Mapping[str, Any] | None, *, metadata_key: str
+) -> Callable[[Mapping[str, Any]], torch.Tensor] | None:
+    """Load an optional row extractor once, only in the training producer."""
+    fields, extractor_path = _metadata_metric_options(config)
+    if not fields and not extractor_path:
+        return None
+    from relax.utils.misc import load_function
+
+    extractor = load_function(extractor_path) if extractor_path else None
+    if extractor is not None and not callable(extractor):
+        raise ValueError("sft_metric_groups.extractor must resolve to a callable")
+
+    def encode_row(row: Mapping[str, Any]) -> torch.Tensor:
+        labels = extractor(row) if extractor is not None else row.get(metadata_key) or {}
+        if not isinstance(labels, Mapping):
+            raise ValueError("SFT metric group labels must be an object")
+        if fields:
+            labels = {key: labels.get(key) for key in fields}
+        return encode_metadata_groups(labels)
+
+    return encode_row
 
 
 def encode_metadata_groups(metadata: Mapping[str, Any]) -> torch.Tensor:
     if not isinstance(metadata, Mapping):
         raise ValueError("SFT metadata must be an object when metadata-group metrics are enabled")
     labels = {}
-    for key in metadata_metric_keys():
-        value = metadata.get(key)
+    for key, value in metadata.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("SFT metadata group names must be nonempty strings")
         if value is None:
             continue
         if not isinstance(value, str) or not value.strip():
@@ -90,10 +128,11 @@ def align_metadata_step_metrics(
     subsequent steps. This runs once after backward, never inside a microbatch
     or dynamic CP group.
     """
-    local_keys = {key for batch in microbatches for key in batch["keys"]} | set(known_keys)
+    known = set(known_keys)
+    new_keys = {key for batch in microbatches for key in batch["keys"]} - known
     gathered: list[Any] = [None] * dist.get_world_size(group=process_group)
-    dist.all_gather_object(gathered, sorted(local_keys), group=process_group)
-    keys = sorted({key for rank_keys in gathered for key in rank_keys})
+    dist.all_gather_object(gathered, sorted(new_keys), group=process_group)
+    keys = sorted(known | {key for rank_keys in gathered for key in rank_keys})
     positions = {key: index + 1 for index, key in enumerate(keys)}
     values = microbatches[0]["values"].new_zeros(len(keys) + 1)
     for batch in microbatches:

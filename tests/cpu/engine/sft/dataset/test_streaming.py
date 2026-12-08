@@ -320,13 +320,51 @@ def test_pack_samples_for_tq_marks_samples_as_sft(tmp_path: Path):
     ds.stop()
 
 
+def _extract_row_metric_groups(row):
+    if row.get("domain_id") is None:
+        return {}
+    return {"domain": {7: "math"}[row["domain_id"]], "channel": row["details"]["mode"]}
+
+
+def test_metadata_extractor_reads_raw_row_and_loads_once(tmp_path, monkeypatch):
+    from relax.utils import misc
+    from relax.utils.training.metadata_metrics import decode_metadata_groups
+
+    path = tmp_path / "mixed.jsonl"
+    rows = [
+        {
+            "messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}],
+            "domain_id": value,
+            "details": {"mode": "think"},
+            "metadata": {"domain": 999},
+        }
+        for value in (7, None)
+    ]
+    _write_jsonl(path, rows)
+    loader = MagicMock(wraps=misc.load_function)
+    monkeypatch.setattr(misc, "load_function", loader)
+    config = {"extractor": f"{__name__}._extract_row_metric_groups"}
+    ds = SFTStreamingDataset(
+        str(path), tokenizer=_FakeTokenizer(), prompt_key="messages", prefetch_max_cached=0, metric_groups=config
+    )
+    try:
+        samples, _ = ds.get_batch(2)
+        labels = decode_metadata_groups([sample.metric_groups for sample in samples])
+        assert dict(zip([sample.source_idx for sample in samples], labels, strict=True)) == {
+            0: {"domain": "math", "channel": "think"},
+            1: {},
+        }
+        loader.assert_called_once_with(config["extractor"])
+    finally:
+        ds.stop()
+
+
 @pytest.mark.parametrize("training_mode", ["sft", "cpt"])
-def test_metadata_groups_survive_mixed_shard_processing_and_compact_transport(tmp_path, monkeypatch, training_mode):
+def test_metadata_groups_survive_mixed_shard_processing_and_compact_transport(tmp_path, training_mode):
     from relax.engine.sft.dataset.tq_payload import compact_sft_text_payload, restore_sft_text_rows
     from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, decode_metadata_groups
     from tests.cpu.engine.sft.dataset.test_cpt import TextTokenizer
 
-    monkeypatch.setenv("RELAX_SFT_METADATA_METRICS", "domain,channel")
     path = tmp_path / "mixed.jsonl"
     metadata = [{"domain": "数学/代数", "channel": "think"}, {"domain": "code"}, {}]
     rows = [
@@ -338,7 +376,7 @@ def test_metadata_groups_survive_mixed_shard_processing_and_compact_transport(tm
         for labels in metadata
     ]
     _write_jsonl(path, rows)
-    ds = SFTStreamingDataset(
+    options = dict(
         path=str(path),
         tokenizer=TextTokenizer() if training_mode == "cpt" else _FakeTokenizer(),
         prompt_key="text" if training_mode == "cpt" else "messages",
@@ -346,6 +384,8 @@ def test_metadata_groups_survive_mixed_shard_processing_and_compact_transport(tm
         training_mode=training_mode,
         prefetch_max_cached=0,
     )
+    ds = SFTStreamingDataset(**options, metric_groups={"fields": ["domain", "channel"]})
+    ungrouped_ds = SFTStreamingDataset(**options)
     try:
         samples = [ds._process_one(i) for i in range(3)]
         batch = pack_samples_for_tq(samples)
@@ -353,14 +393,14 @@ def test_metadata_groups_survive_mixed_shard_processing_and_compact_transport(tm
         assert compact is not None  # Group metadata must keep the text fast path.
         restored = restore_sft_text_rows(dict(compact.items()))
         assert decode_metadata_groups(list(restored[METADATA_GROUP_FIELD].unbind(0))) == metadata
-        monkeypatch.delenv("RELAX_SFT_METADATA_METRICS")
-        ungrouped = [ds._process_one(i) for i in range(3)]
+        ungrouped = [ungrouped_ds._process_one(i) for i in range(3)]
         assert METADATA_GROUP_FIELD not in pack_samples_for_tq(ungrouped)
         for before, after in zip(ungrouped, samples, strict=True):
             torch.testing.assert_close(before.tokens, after.tokens, rtol=0, atol=0)
             torch.testing.assert_close(before.loss_mask, after.loss_mask, rtol=0, atol=0)
     finally:
         ds.stop()
+        ungrouped_ds.stop()
 
 
 def _make_classification_dataset(

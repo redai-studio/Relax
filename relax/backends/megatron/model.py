@@ -57,10 +57,9 @@ from relax.utils.replay import capture_hooks
 from relax.utils.straggler import note_microbatch_tokens, straggler_timers
 from relax.utils.timer import timer
 from relax.utils.training.metadata_metrics import (
-    GROUP_METRIC_PREFIX,
     METADATA_GROUP_FIELD,
     align_metadata_step_metrics,
-    metadata_metric_keys,
+    metadata_metrics_enabled,
 )
 from relax.utils.training.nonfinite_grad import (
     NonFiniteGradientNormError,
@@ -1873,13 +1872,13 @@ def train_one_step(
 
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
         # Average loss across microbatches.
-        if args.loss_type == "sft" and args.task_type == "causal_lm" and metadata_metric_keys():
+        if args.loss_type == "sft" and args.task_type == "causal_lm" and metadata_metrics_enabled(args):
             keys, values = align_metadata_step_metrics(
                 losses_reduced,
                 process_group=mpu.get_data_parallel_group_gloo(with_context_parallel=True),
                 known_keys=getattr(args, "_sft_metadata_metric_keys", ()),
             )
-            args._sft_metadata_metric_keys = tuple(key for key in keys if key.startswith(GROUP_METRIC_PREFIX))
+            args._sft_metadata_metric_keys = tuple(keys)
         else:
             keys = losses_reduced[0]["keys"]
             values = None

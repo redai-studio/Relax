@@ -53,7 +53,9 @@ def test_sft_data_fields_excludes_rl_only_keys(monkeypatch):
     assert "dataset_ids" not in fields
     args._sft_dataset_names = ("general", "code")
     assert "dataset_ids" in build_data_fields(args)
-    monkeypatch.setenv("RELAX_SFT_METADATA_METRICS", "domain,channel")
+    args.sft_metric_groups = {"fields": ["domain", "channel"]}
+    assert "sft_metric_groups" in build_data_fields(args)
+    args.sft_metric_groups = {"extractor": "business.groups.extract"}
     assert "sft_metric_groups" in build_data_fields(args)
     args.task_type = "seq_cls"
     assert "sft_metric_groups" not in build_data_fields(args)

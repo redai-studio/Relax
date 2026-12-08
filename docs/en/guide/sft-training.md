@@ -127,18 +127,27 @@ Megatron generative SFT/CPT can group rows by metadata without splitting domains
 {"messages": [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}], "metadata": {"domain": "math", "channel": "think"}}
 ```
 
-Keep `--metadata-key metadata` and add the following entry to the existing `env_vars` in `configs/env.yaml`, so the producer and every training rank share the setting:
+Keep `--metadata-key metadata` and pass a YAML file with `--custom-config-path metrics.yaml`. Add this entry to that file so the producer and every training rank share the same task configuration:
 
 ```yaml
-env_vars:
-  RELAX_SFT_METADATA_METRICS: "domain,channel"
+sft_metric_groups:
+  fields: [domain, channel]
 ```
 
-This is disabled by default. Comma-separated metadata fields are independent grouping dimensions, without an automatic domain × channel cross product. Use `"domain"` to group only by domain. Values must be nonempty strings. Missing or null labels omit that group contribution without filtering the training sample. Labels apply to the whole sample: `channel=think` does not select reasoning tokens within a sample.
+Omitting `sft_metric_groups` disables grouping. Listed metadata fields are independent grouping dimensions, without an automatic domain × channel cross product. Use `fields: [domain]` to group only by domain. Values must be nonempty strings. Missing or null labels omit that group contribution without filtering the training sample. Labels apply to the whole sample: `channel=think` does not select reasoning tokens within a sample.
+
+For top-level or nested fields, numeric ID mapping, or derived labels, use an optional extractor instead of rewriting the data:
+
+```yaml
+sft_metric_groups:
+  extractor: my_project.metrics.extract_groups
+```
+
+The function receives the raw row and returns `dict[str, str]`; `{}` means no labels for that sample. It is loaded once in the training producer and is never called for eval rows. If `fields` is also provided, it selects keys from the extractor's result. Without an extractor, `fields` selects keys from the configured metadata object. There is no environment-variable switch.
 
 Canonical metrics use `train/group/domain/math/loss`, `tokens` and `samples`. ClearML keeps title `train`, with series `loss/domain/math` and `tokens/domain/math`; channel uses the same layout. Loss is supervised-token NLL sum divided by effective token count; tokens are global counts for the current optimizer step, not cumulative. Groups already seen in this process report zero tokens when absent from later steps and omit undefined loss. A resumed process rebuilds this set as labels reappear.
 
-Metadata and YAML-source diagnostics can coexist. Both reuse detached main-language-model token losses, without changing sampling, aggregate loss, gradients, MTP or evaluation metrics. Once per step, the static DP+CP group synchronizes label keys before reducing statistics, so disjoint labels across microbatches and ranks are aligned. Runs without this setting retain the existing reduction path.
+Metadata and YAML-source diagnostics can coexist. Both reuse detached main-language-model token losses, without changing sampling, aggregate loss, gradients, MTP or evaluation metrics. Once per step, the static DP+CP group exchanges only new metric keys before reducing statistics, so disjoint labels across microbatches and ranks are aligned. Runs without this configuration retain the existing reduction path. Both independent eval data and held-out eval rows skip group extraction and validation.
 
 ## Data Preparation
 
