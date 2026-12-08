@@ -24,7 +24,7 @@ from relax.distributed.weight_sync.fusion import fusion_groups
 from .gather_queue import _GatherQueue
 from .projection import build_export_index, mcore_hf_delta_entry
 from .shard_snapshot import CudaShardInputs
-from .sparse_gather import SparseGatherTraffic, agree_on_sparse_work, shard_delta_indices
+from .sparse_gather import SparseGatherTraffic, agree_on_sparse_work, changed_words, shard_delta_indices
 from .streamed_row_projection import UnsupportedStreamedLayout
 
 
@@ -159,7 +159,7 @@ class BridgeShardSource:
         return mapping[key].detach().to(device=device, non_blocking=True).contiguous().view(-1)
 
     @contextmanager
-    def _prefetch_rows(self, batch, previous, root, *, enabled=True):
+    def _prefetch_rows(self, batch, previous, root, *, enabled=True, current=None, static=None):
         if not enabled or not isinstance(previous, CudaShardInputs) or not previous.slot_bytes:
             yield iter(batch)
             return
@@ -183,9 +183,59 @@ class BridgeShardSource:
         # probe on the consumer stream inside prefetch's event-fenced yield;
         # close on exceptions too, before any copy slot can be reused.
         with closing(previous.prefetch(buckets, dict(enumerate(self.keys)), 0)) as copies:
-            yield (row.name for group in copies for row in group)
 
-    def _project_local(self, i, current, previous, device, root, *, dense=False, nonfinite=None):
+            def rows():
+                for group in copies:
+                    try:
+                        if static is not None and previous.device.type == "cuda" and hasattr(torch, "nonzero_static"):
+                            static.update(self._static_masks(group, current, previous))
+                        yield from (row.name for row in group)
+                    finally:
+                        if static is not None:
+                            static.clear()
+
+            with closing(rows()) as projected:
+                yield projected
+
+    def _static_masks(self, group, current, previous):
+        # Only active, bounded ACK leases participate. Masks and NaN scan
+        # temporaries are CUDA allocations covered by the existing peak guard.
+        pending, scalars = [], []
+        for row in group:
+            i, key = row.name, self.keys[row.name]
+            rec = self.index[i]
+            if row.src_rank < 0 or key not in previous.active or not rec.local_hf_ranges or rec.slots is None:
+                continue
+            now, base = self._local(current, key, previous.device), previous.active[key].view(-1)
+            if (
+                now.shape != base.shape
+                or now.dtype != base.dtype
+                or now.dtype != self.output_dtypes[i]
+                or now.dtype != rec.param.dtype
+                or now.numel() != rec.param.numel()
+                or tuple(rec.param.shape) != rec.spec.full_shape
+            ):
+                continue
+            mask = changed_words(now, base)
+            bounds = sorted({0, now.numel(), *(p for pair in rec.local_hf_ranges.values() for p in pair)})
+            pending.append((i, mask, bounds, len(scalars)))
+            scalars.append(torch.isnan(now).logical_and_(mask).any().to(torch.int64))
+            scalars.extend(mask[:end].sum() for end in bounds)
+        if not pending:
+            return {}
+        # One D2H read per copy group; extraction uses exactly these masks on
+        # the same consumer stream before prefetch can reuse the ACK slot.
+        counts = torch.stack(scalars).cpu().tolist()
+        result = {}
+        for i, mask, bounds, offset in pending:
+            if counts[offset]:
+                continue  # real changed NaNs retain the original projection
+            prefix = dict(zip(bounds, counts[offset + 1 : offset + 1 + len(bounds)], strict=True))
+            slices = {name: (prefix[lo], prefix[hi]) for name, (lo, hi) in self.index[i].local_hf_ranges.items()}
+            result[i] = (mask, prefix[mask.numel()], slices)
+        return result
+
+    def _project_local(self, i, current, previous, device, root, *, dense=False, nonfinite=None, static=None):
         rec, key, dtype = self.index[i], self.keys[i], self.dtypes[i]
         base = None
         if rec.param is not None and rec.spec.contributes and (rec.spec.gather_group is not None or root):
@@ -200,14 +250,26 @@ class BridgeShardSource:
                     raise ValueError(f"Nonfinite native group source: {rec.megatron_name}")
                 indices, values = torch.arange(now.numel(), device=device), now
             else:
-                indices, values = shard_delta_indices(now, base, 0)
+                if static is None:
+                    indices, values = shard_delta_indices(now, base, 0)
+                else:
+                    mask, count, _ = static
+                    indices = torch.nonzero_static(mask, size=count).view(-1)
+                    values = now[indices]
                 if nonfinite is not None:
                     nonfinite.logical_or_(~torch.isfinite(values).all())
         else:
             indices = torch.empty(0, dtype=torch.int64, device=device)
             values = torch.empty(0, dtype=dtype, device=device)
         slots, _, counts, idx, val = mcore_hf_delta_entry(
-            rec, 0, indices, values, {}, previous_shard=base, wire_dtype=self.output_dtypes[i]
+            rec,
+            0,
+            indices,
+            values,
+            {},
+            previous_shard=base,
+            wire_dtype=self.output_dtypes[i],
+            view_slices=static[2] if static is not None else None,
         )
         return slots, counts, idx, val
 
@@ -400,6 +462,7 @@ class BridgeShardSource:
         dirty = [False] * len(groups)
         nonfinite = torch.zeros((), dtype=torch.bool, device=device)
         projection_s = gather_s = 0.0
+        static_nonzero_rows = 0
         native_group_s = 0.0
         native_group_count = native_group_bytes = 0
         group_stats = {}
@@ -439,15 +502,19 @@ class BridgeShardSource:
 
             queue = _GatherQueue(max_round_bytes, root, consume, traffic)
             started = perf_counter()
+            static = {}
             with (
                 agree_on_sparse_work(metadata_group, control),
-                self._prefetch_rows(batch, previous, root, enabled=windows is None) as rows,
+                self._prefetch_rows(
+                    batch, previous, root, enabled=windows is None, current=current, static=static
+                ) as rows,
             ):
                 for i in rows:
                     rec = self.index[i]
                     group = rec.spec.gather_group
                     wire_dtype = self.output_dtypes[i]
                     if windows is None:
+                        static_row = static.pop(i, None)
                         slots, counts, idx, val = self._project_local(
                             i,
                             current,
@@ -455,7 +522,10 @@ class BridgeShardSource:
                             device,
                             root,
                             nonfinite=nonfinite if any(n in group_slots for n, _ in rec.slots) else None,
+                            static=static_row,
                         )
+                        static_nonzero_rows += static_row is not None
+                        del static_row
                     else:
                         slots, counts, idx, val, native_bytes = rec.streamed_rows.native_entry(
                             windows,
@@ -529,6 +599,7 @@ class BridgeShardSource:
             hf_slots=len(self.schema),
             projection_host_wall_s=projection_s + streamed["prescan_host_wall_s"],
             canonical_view_rows=sum(getattr(rec, "local_hf_ranges", None) is not None for rec in self.index),
+            static_nonzero_rows=static_nonzero_rows,
             gather_host_wall_s=gather_s,
             native_group_host_wall_s=native_group_s,
             native_group_count=native_group_count,

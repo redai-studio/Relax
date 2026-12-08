@@ -586,6 +586,7 @@ def mcore_hf_delta_entry(
     *,
     previous_shard: torch.Tensor | None = None,
     wire_dtype: torch.dtype | None = None,
+    view_slices: dict[str, tuple[int, int]] | None = None,
 ):
     """Probe one mcore param's shard-local delta into its final HF-coordinate
     entry ``(slots, dtype_str, counts, hf_idx, hf_val)``.
@@ -633,13 +634,18 @@ def mcore_hf_delta_entry(
         # component. Work only on changed words, retaining the probe's NaN holes.
         counts = torch.zeros(len(cached), dtype=torch.int64)
         idx_pieces, val_pieces = [], []
-        present = ~torch.isnan(lval)
+        present = ~torch.isnan(lval) if view_slices is None else None
         for slot, (name, _) in enumerate(cached):
             if name not in rec.local_hf_ranges:
                 continue  # another EP rank's slot
             start, stop = rec.local_hf_ranges[name]
-            selected = ((lidx >= start) & (lidx < stop) & present).nonzero(as_tuple=False).view(-1)
-            counts[slot] = selected.numel()
+            if view_slices is None:
+                selected = ((lidx >= start) & (lidx < stop) & present).nonzero(as_tuple=False).view(-1)
+                counts[slot] = selected.numel()
+            else:
+                lo, hi = view_slices[name]
+                selected = slice(lo, hi)
+                counts[slot] = hi - lo
             idx_pieces.append((lidx[selected] - start).to(torch.int32))
             val_pieces.append(lval[selected])
         hf_idx = idx_pieces[0] if len(idx_pieces) == 1 else torch.cat(idx_pieces)
