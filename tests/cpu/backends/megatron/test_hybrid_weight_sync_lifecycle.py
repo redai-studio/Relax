@@ -90,8 +90,9 @@ def test_hybrid_dcs_restores_explicit_rollout_offload(hybrid_actor, monkeypatch,
     actor.args.offload_rollout = True
     actor.genrm_manager = None
     actor.rollout_manager = Mock()
-    actor.rollout_manager.onload.remote.side_effect = lambda: state.events.append("onload_weights_and_kv")
-    actor.rollout_manager.onload_kv.remote.side_effect = lambda: state.events.append("onload_kv")
+    actor.rollout_manager.pool_call.remote.side_effect = lambda method: state.events.append(
+        {"onload": "onload_weights_and_kv", "onload_kv": "onload_kv"}[method]
+    )
     monkeypatch.setattr(actor_module.dist, "get_rank", lambda *a, **kw: 0)
     monkeypatch.setattr(actor_module.dist, "barrier", lambda **kw: None)
     monkeypatch.setattr(actor_module, "get_gloo_group", lambda: object())
@@ -117,7 +118,7 @@ def test_hybrid_dcs_restores_explicit_rollout_offload(hybrid_actor, monkeypatch,
     if offload_train:
         expected = ["reload", "reload_groups", *expected, "destroy_groups", "offload"]
     assert state.events == expected
-    actor.rollout_manager.onload_kv.remote.assert_not_called()
+    actor.rollout_manager.pool_call.remote.assert_called_once_with("onload")
 
 
 @pytest.mark.parametrize("offload_train", [False, True])
@@ -147,7 +148,7 @@ def test_initial_hybrid_dcs_sync_restores_offloaded_state_and_tp_group(
         loss_type="policy_loss",
         train_backend="megatron",
     )
-    manager = SimpleNamespace(get_lora_training_config=SimpleNamespace(remote=lambda: None))
+    manager = SimpleNamespace(pool_call=SimpleNamespace(remote=Mock(return_value=None)))
     monkeypatch.setattr(actor_module.ray, "get", lambda value: value)
     service = SimpleNamespace(config=config, actor_model=actor)
     if fail_sync:

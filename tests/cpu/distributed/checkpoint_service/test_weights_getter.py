@@ -186,6 +186,7 @@ def test_rollout_only_skips_actor_fwd_group_init(monkeypatch):
     actor = actor_mod.MegatronTrainRayActor.__new__(actor_mod.MegatronTrainRayActor)
     actor._weight_sync_lock = None
     actor.rollout_manager = None
+    actor.inference_manager = None
     client = MagicMock()
     actor.checkpoint_engine_client = client
 

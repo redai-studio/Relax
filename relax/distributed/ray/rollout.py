@@ -16,10 +16,12 @@ import random
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Collection
+from collections import Counter
+from collections.abc import AsyncIterator, Callable, Collection, Coroutine
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
+import aiohttp
 import ray
 import requests
 import sglang_router
@@ -61,18 +63,20 @@ from relax.engine.inference.types import (
     RoutingSpec,
 )
 from relax.engine.rewards.async_eval import (
+    DeferredReward,
     EvalJudgeError,
+    EvalJudgeWorker,
     call_eval_with_deferred_rewards,
     eval_judge_errors,
 )
 from relax.engine.rollout.base_types import DatasetStateMismatchError, call_rollout_fn
-from relax.engine.rollout.workload import EvalJudgeMixin
 from relax.utils import device as device_utils
 from relax.utils import scale_utils, tracking_utils
 from relax.utils.env import Envs
 from relax.utils.health_monitor import RolloutHealthMonitor
 from relax.utils.http_utils import (
     _wrap_ipv6,
+    aiohttp_json_post_kwargs,
     find_available_port,
     get_host_info,
     get_router_worker_urls,
@@ -1179,12 +1183,9 @@ async def _blocking(fn: Any, *args: Any, **kwargs: Any) -> Any:
 
 
 class EnginePool:
-    role = Role.ROLLOUT
+    role: Role
 
     def __init__(self) -> None:
-        self.requires_weight_confirmation = False
-        self.required_weight_version: str | None = None
-        self.actor_weight_versions: dict[str, str] = {}
         self.static_server: RolloutServer | None = None
         self.servers: dict[str, RolloutServer] | None = None
         self._last_health = 0.0
@@ -1197,12 +1198,10 @@ class EnginePool:
         self._weights_resident = False
         self._transition = asyncio.Lock()
         self._readiness_changed = asyncio.Event()
-        self._updates: dict[str, str] = {}
         self._disposed = False
         self._closing = False
         self._cleanup_task: asyncio.Task | None = None
         self._active_calls: set[asyncio.Future] = set()
-        self._sync_replicas: dict[str, dict[str, tuple[Any, int, tuple[str, ...]]]] = {}
 
     @property
     def static_weights(self) -> bool:
@@ -1211,21 +1210,6 @@ class EnginePool:
     @property
     def model_names(self) -> Collection[str]:
         return (self.model_id,) if self.static_weights else self.servers
-
-    def start(self, args: Any, binding: Any) -> None:
-        init_tracking(args, primary=False)
-        self.initialize_rollout_engines(args, binding, managed=True)
-        self.requires_weight_confirmation = not args.debug_rollout_only
-        if self.requires_weight_confirmation:
-            self._seed_is_current = lambda group, slots, version: (
-                self.required_weight_version == version == self._replica_version(group, slots)
-            )
-        self.synced_actor_ids = {
-            engine._actor_id.hex()
-            for server in self.servers.values()
-            for engine in server.all_engines
-            if engine is not None
-        }
 
     def _start_server(
         self, args: Any, binding: Any, options: dict[str, Any], total: int, tp: int, overrides: dict
@@ -1260,225 +1244,20 @@ class EnginePool:
             self.dispose_engines()
             raise
 
-    def mark_synced(self, actor_ids: set[str], version: str) -> None:
-        self.required_weight_version = version
-        self.synced_actor_ids.update(actor_ids)
-        self.actor_weight_versions.update(dict.fromkeys(actor_ids, version))
-
-    def _replica_version(self, group: Any, slots: list) -> str | None:
-        if len(slots) != group.nodes_per_engine or any(engine is None for engine in slots):
-            return None
-        identities = tuple(engine._actor_id.hex() for engine in slots)
-        if group.is_scaled_out:
-            receipt = self._seed_sync_receipts.get(identities[0])
-            if receipt is not None and receipt[0] == identities and receipt[1] == self.required_weight_version:
-                return receipt[1]
-        version = self.actor_weight_versions.get(identities[0])
-        if all(self.actor_weight_versions.get(identity) == version for identity in identities):
-            return version
-        return None
-
-    def _version_ready(self, version: str | None) -> bool:
-        return not self.requires_weight_confirmation or (
-            version is not None and version == self.required_weight_version
-        )
-
-    def _confirmed(self, group: Any, engine: Any, record: Any, metadata: Any, issue: str | None) -> bool:
-        return bool(
-            engine is not None
-            and metadata is not None
-            and issue is None
-            and record is not None
-            and not record.pending_router_registration
-            and (group.is_scaled_out or engine._actor_id.hex() in self.synced_actor_ids)
-        )
-
-    @staticmethod
-    def _required_worker_types(server: Any) -> set[str]:
-        if any(group.worker_type in ("prefill", "decode") and group.all_engines for group in server.engine_groups):
-            return {"prefill", "decode"}
-        return {"regular"}
-
-    @staticmethod
-    def _replica_ready(head: int, width: int, slot_count: int, confirmed: Callable[[int], bool]) -> bool:
-        return head + width <= slot_count and all(confirmed(i) for i in range(head, head + width))
-
     def route_target(self, name: str, cursor: int | None = None) -> str | None:
-        if self.static_weights:
-            router = self.static_server.model_router
-            if not router.ready:
-                return None
-            urls = [url for _, url, complete in self.static_server.replica_endpoints() if complete and url]
-            if cursor is None:
-                return router.url if urls else None
-            return urls[cursor % len(urls)] if urls else None
-
-        lock = self._engine_lifecycle_lock
-        if not lock.acquire(blocking=False):
-            raise BlockingIOError("Rollout topology is busy")
-        try:
-            server = self.servers[name]
-            if (
-                not server.router_ip
-                or not server.router_port
-                or self._training_weight_updating
-                or self._scale_out_weight_updating
-            ):
-                return None
-
-            required = self._required_worker_types(server)
-            available = set()
-            for group in server.engine_groups:
-                if group.worker_type not in required or group.lifecycle_status is not EngineGroupLifecycle.ACTIVE:
-                    continue
-                slots = group.all_engines
-                width = group.nodes_per_engine
-                for head in range(0, len(slots), width):
-                    replica = slots[head : head + width]
-                    version_ready = self._version_ready(self._replica_version(group, replica))
-                    if not version_ready:
-                        # The Router may still dispatch to this registered replica.
-                        if any(
-                            engine is not None
-                            and (record := group.engine_init_records.get(slot)) is not None
-                            and not record.pending_router_registration
-                            for slot, engine in enumerate(replica, head)
-                        ):
-                            return None
-                        continue
-                    if group.worker_type in available:
-                        continue
-                    for slot, engine in enumerate(replica, head):
-                        record = group.engine_init_records.get(slot)
-                        metadata, _, issue = _read_engine_metadata(
-                            group, slot, engine, record, self._engine_actor_states
-                        )
-                        if not self._confirmed(group, engine, record, metadata, issue):
-                            break
-                    else:
-                        if len(replica) == width:
-                            available.add(group.worker_type)
-            if required <= available:
-                return f"http://{_wrap_ipv6(server.router_ip)}:{server.router_port}"
+        router = self.static_server.model_router
+        if not router.ready:
             return None
-        finally:
-            lock.release()
+        urls = [url for _, url, complete in self.static_server.replica_endpoints() if complete and url]
+        if cursor is None:
+            return router.url if urls else None
+        return urls[cursor % len(urls)] if urls else None
 
     def wait_for_topology(self) -> None:
         with self._engine_lifecycle_lock:
             pass
 
     def observe(self, *, ready: bool, state: LifecycleState) -> tuple[ModelSnapshot, ...]:
-        if self.static_weights:
-            return self._observe_static(ready=ready, state=state)
-
-        snapshots = []
-        # Re-read generation-checked metadata on each snapshot/admission. Health
-        # monitors can replace slots independently of explicit Manager calls.
-        lock = self._engine_lifecycle_lock
-        if not lock.acquire(blocking=False):
-            return tuple(
-                ModelSnapshot(name, state=LifecycleState.STARTING, issues=((name, "topology_busy"),))
-                for name in self.servers
-            )
-        try:
-            ready = ready and not self._training_weight_updating and not self._scale_out_weight_updating
-            for name, server in self.servers.items():
-                replicas = []
-                workers = []
-                issues = []
-                available_types = set()
-                router_version_ready = True
-                for group in list(server.engine_groups):
-                    if group.worker_type == "placeholder":
-                        continue
-                    slots = list(group.all_engines)
-                    observations = [
-                        _read_engine_metadata(
-                            group, slot, engine, group.engine_init_records.get(slot), self._engine_actor_states
-                        )
-                        for slot, engine in enumerate(slots)
-                    ]
-
-                    def confirmed(slot: int) -> bool:
-                        engine = slots[slot]
-                        record = group.engine_init_records.get(slot)
-                        metadata, _, issue = observations[slot]
-                        return self._confirmed(group, engine, record, metadata, issue) and (
-                            group.lifecycle_status is EngineGroupLifecycle.ACTIVE
-                        )
-
-                    for slot, engine in enumerate(slots):
-                        record = group.engine_init_records.get(slot)
-                        metadata, actor_state, issue = observations[slot]
-                        identity = f"{name}/engine-{group.rank_offset + slot}"
-                        pending = record is not None and record.pending_router_registration
-                        unsynced = (
-                            engine is not None
-                            and not group.is_scaled_out
-                            and engine._actor_id.hex() not in self.synced_actor_ids
-                        )
-                        if slot % group.nodes_per_engine == 0:
-                            version = self._replica_version(group, slots[slot : slot + group.nodes_per_engine])
-                            version_ready = self._version_ready(version)
-                            eligible = version_ready and self._replica_ready(
-                                slot, group.nodes_per_engine, len(slots), confirmed
-                            )
-                        if (
-                            engine is not None
-                            and not version_ready
-                            and group.lifecycle_status is EngineGroupLifecycle.ACTIVE
-                        ):
-                            unsynced = True
-                            if record is not None and not pending:
-                                router_version_ready = False
-                        if issue or pending or unsynced:
-                            issues.append(
-                                (identity, issue or ("weights_pending" if unsynced else "router_registration_pending"))
-                            )
-                        replica_state = state
-                        if actor_state in ("DEAD", "ABSENT"):
-                            replica_state = LifecycleState.DEAD
-                        elif not eligible:
-                            replica_state = LifecycleState.STARTING
-                        elif ready:
-                            replica_state = LifecycleState.READY
-                        replica = ReplicaSnapshot(
-                            identity,
-                            replica_state,
-                            metadata.get("url") if metadata else None,
-                            weight_version=version,
-                        )
-                        if slot % group.nodes_per_engine == 0:
-                            if group.worker_type in ("prefill", "decode"):
-                                workers.append((group.worker_type, replica))
-                            else:
-                                replicas.append(replica)
-                        if slot % group.nodes_per_engine == 0 and eligible and replica_state is LifecycleState.READY:
-                            available_types.add(group.worker_type)
-                serves = ready and router_version_ready and self._required_worker_types(server) <= available_types
-                router = (
-                    f"http://{_wrap_ipv6(server.router_ip)}:{server.router_port}"
-                    if server.router_ip and server.router_port
-                    else None
-                )
-                snapshots.append(
-                    ModelSnapshot(
-                        name,
-                        tuple(replicas),
-                        router,
-                        LifecycleState.READY if serves and router else state,
-                        admission=bool(serves and router),
-                        required_weight_version=self.required_weight_version,
-                        pd_workers=tuple(workers),
-                        issues=tuple(issues),
-                    )
-                )
-            return tuple(snapshots)
-        finally:
-            lock.release()
-
-    def _observe_static(self, *, ready: bool, state: LifecycleState) -> tuple[ModelSnapshot, ...]:
         replicas = []
         for rank, url, complete in self.static_server.replica_endpoints():
             available = ready and complete and url is not None
@@ -1502,35 +1281,7 @@ class EnginePool:
         )
 
     def dispose_engines(self) -> None:
-        if self.static_weights:
-            self.static_server.shutdown()
-            lock = getattr(self.static_server, "genrm_engine_lock", None)
-            if lock is not None:
-                ray.kill(lock)
-                self.static_server.genrm_engine_lock = None
-            return
-        self.dispose_rollout_engines()
-        self._dispose_locks()
-
-    def _dispose_locks(self) -> None:
-        for name in ("rollout_engine_lock", "_weight_sync_lock"):
-            actor = getattr(self, name, None)
-            if actor is not None:
-                ray.kill(actor)
-
-    async def initialize(self, args: Any, binding: Any) -> dict[str, Any]:
-        async with self._transition:
-            if self._closing:
-                raise RuntimeError("Inference manager is closed")
-            if self.servers is None:
-                self._owner_loop = asyncio.get_running_loop()
-                await _blocking(self.start, args, binding)
-                self._on_eviction_settled = lambda: self._owner_loop.call_soon_threadsafe(self._readiness_changed.set)
-                self.memory_ready = True
-                self.state = LifecycleState.READY
-                self._readiness_changed.set()
-            primary = next(iter(self.servers))
-            return self.get_router_address(primary)
+        self.static_server.shutdown()
 
     async def _initialize_auxiliary(self, args: Any, binding: Any, options: dict[str, Any]) -> None:
         async with self._transition:
@@ -1692,77 +1443,9 @@ class EnginePool:
             engines.extend(replicas)
         await asyncio.gather(*(engine.flush_cache.remote() for engine in engines))
 
-    def _capture_sync_replicas(self, token: str, heads: set[str] | None = None) -> None:
-        replicas = {}
-        with self._engine_lifecycle_lock:
-            for server in self.servers.values():
-                for group in server.engine_groups:
-                    width = group.nodes_per_engine
-                    for first in range(0, len(group.all_engines), width):
-                        slots = group.all_engines[first : first + width]
-                        if len(slots) == width and all(engine is not None for engine in slots):
-                            identities = tuple(engine._actor_id.hex() for engine in slots)
-                            if heads is None or identities[0] in heads:
-                                replicas[identities[0]] = (group, first, identities)
-            previous = self._sync_replicas.get(token)
-            if previous is not None:
-                replicas = {
-                    head: replica
-                    for head, replica in replicas.items()
-                    if head in previous and previous[head][2] == replica[2]
-                }
-            self._sync_replicas[token] = replicas
-
-    def _confirmed_recipients(self, token: str, heads: set[str]) -> set[str]:
-        confirmed = set()
-        with self._engine_lifecycle_lock:
-            for head in heads & self._sync_replicas[token].keys():
-                group, first, identities = self._sync_replicas[token][head]
-                current = tuple(
-                    engine._actor_id.hex() if engine is not None else None
-                    for engine in group.all_engines[first : first + len(identities)]
-                )
-                if current == identities:
-                    confirmed.update(identities)
-        return confirmed
-
-    async def begin_weight_update(self, source: str = "backend") -> str:
-        if self._closing:
-            raise RuntimeError("Inference manager is not running")
-        token = uuid.uuid4().hex
-        self._updates[token] = source
-        await self.ledger.drain(token, timeout=120)
-        return token
-
-    async def capture_dcs_recipients(self, token: str) -> None:
-        await _blocking(self._capture_sync_replicas, token)
-
-    async def end_weight_update(self, token: str, weight_version: str) -> None:
-        if self._updates[token] != "dcs" and not self._closing:
-            recipients = await _blocking(self._confirmed_recipients, token, set(self._sync_replicas[token]))
-            self.mark_synced(recipients, weight_version)
-        del self._sync_replicas[token]
-        del self._updates[token]
-        self.ledger.fences.discard(token)
-        self.ledger.fences.discard("recovery")
-        self._readiness_changed.set()
-
-    async def begin_rollout(self, rollout_id: int) -> None:
-        if self._closing:
-            raise RuntimeError("Inference manager is not running")
-        self._begin_generation()
-        self.rollout_id = rollout_id
-        for monitor in self._health_monitors:
-            if not monitor.is_checking_enabled():
-                monitor.resume()
-
     async def get_engine_hosts_ports(self) -> list[tuple[str, int]]:
         async with self._transition:
             return await _blocking(self.static_server.get_engine_hosts_ports)
-
-    async def get_genrm_engines_and_lock(self) -> Any:
-        async with self._transition:
-            return await _blocking(self.static_server.get_genrm_engines_and_lock)
 
     async def shutdown(self) -> None:
         self.close_admission()
@@ -1855,6 +1538,377 @@ class EnginePool:
                     if self.memory_ready:
                         self.ledger.fences.discard("memory")
                 return None
+        return await self._call_engine_method(method, *args, **kwargs)
+
+    async def _call_engine_method(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        return await _blocking(getattr(self.static_server, method), *args, **kwargs)
+
+    def close_admission(self) -> None:
+        self._closing = True
+        self.ledger.fences.add("shutdown")
+        self._readiness_changed.set()
+
+    async def dispose(self) -> None:
+        self.close_admission()
+        if self._cleanup_task is None or (self._cleanup_task.done() and not self._disposed):
+            self._cleanup_task = asyncio.create_task(self._dispose())
+        # A cancelled caller can leave while the Manager continues cleanup.
+        await asyncio.shield(self._cleanup_task)
+
+    async def stop_requests(self) -> None:
+        if self.servers is not None:
+            try:
+                await _blocking(self.cancel_all_scale_out_requests)
+            except Exception:
+                logger.exception("Could not cancel scale-out requests; waiting for their owners before cleanup")
+        # A running thread may still publish newly created engines. Preserve the
+        # owner until it finishes; weight-update release and permits stay live.
+        while self._active_calls:
+            await asyncio.gather(*(asyncio.shield(task) for task in tuple(self._active_calls)), return_exceptions=True)
+        async with self._transition:
+            try:
+                if self.servers is not None or self.static_server is not None:
+                    # Dead engines leave empty slots in the backend topology.
+                    handles = self.rollout_engines if self.role is Role.ROLLOUT else self.static_server.engines
+                    engines = [engine for engine in handles if engine is not None]
+                    if engines:
+                        await _blocking(ray.get, [engine.abort_requests.remote() for engine in engines], timeout=10)
+            except Exception:
+                logger.exception("Could not abort residual requests during shutdown")
+
+    async def _dispose(self) -> None:
+        async with self._transition:
+            await self.ledger.wait_for_active_requests(timeout=10)
+            if self.servers is not None or self.static_server is not None:
+                await _blocking(self.dispose_engines)
+                self.servers = None
+                self.static_server = None
+                self.state = LifecycleState.DEAD
+                self.memory_ready = False
+                # Pool disposal verifies shutdown of the engines and their Router.
+                for permit in tuple(self.ledger.unfinished_requests):
+                    await self.ledger.complete(permit)
+            await self.ledger.drain("shutdown", timeout=10)
+            self._disposed = True
+
+
+class RolloutEnginePool(EnginePool):
+    role = Role.ROLLOUT
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requires_weight_confirmation = False
+        self.required_weight_version: str | None = None
+        self.actor_weight_versions: dict[str, str] = {}
+        self._updates: dict[str, str] = {}
+        self._sync_replicas: dict[str, dict[str, tuple[Any, int, tuple[str, ...]]]] = {}
+
+    def start(self, args: Any, binding: Any) -> None:
+        init_tracking(args, primary=False)
+        self.initialize_rollout_engines(args, binding, managed=True)
+        self.requires_weight_confirmation = not args.debug_rollout_only
+        if self.requires_weight_confirmation:
+            self._seed_is_current = lambda group, slots, version: (
+                self.required_weight_version == version == self._replica_version(group, slots)
+            )
+        self.synced_actor_ids = {
+            engine._actor_id.hex()
+            for server in self.servers.values()
+            for engine in server.all_engines
+            if engine is not None
+        }
+
+    def mark_synced(self, actor_ids: set[str], version: str) -> None:
+        self.required_weight_version = version
+        self.synced_actor_ids.update(actor_ids)
+        self.actor_weight_versions.update(dict.fromkeys(actor_ids, version))
+
+    def _replica_version(self, group: Any, slots: list) -> str | None:
+        if len(slots) != group.nodes_per_engine or any(engine is None for engine in slots):
+            return None
+        identities = tuple(engine._actor_id.hex() for engine in slots)
+        if group.is_scaled_out:
+            receipt = self._seed_sync_receipts.get(identities[0])
+            if receipt is not None and receipt[0] == identities and receipt[1] == self.required_weight_version:
+                return receipt[1]
+        version = self.actor_weight_versions.get(identities[0])
+        if all(self.actor_weight_versions.get(identity) == version for identity in identities):
+            return version
+        return None
+
+    def _version_ready(self, version: str | None) -> bool:
+        return not self.requires_weight_confirmation or (
+            version is not None and version == self.required_weight_version
+        )
+
+    def _confirmed(self, group: Any, engine: Any, record: Any, metadata: Any, issue: str | None) -> bool:
+        return bool(
+            engine is not None
+            and metadata is not None
+            and issue is None
+            and record is not None
+            and not record.pending_router_registration
+            and (group.is_scaled_out or engine._actor_id.hex() in self.synced_actor_ids)
+        )
+
+    @staticmethod
+    def _required_worker_types(server: Any) -> set[str]:
+        if any(group.worker_type in ("prefill", "decode") and group.all_engines for group in server.engine_groups):
+            return {"prefill", "decode"}
+        return {"regular"}
+
+    @staticmethod
+    def _replica_ready(head: int, width: int, slot_count: int, confirmed: Callable[[int], bool]) -> bool:
+        return head + width <= slot_count and all(confirmed(i) for i in range(head, head + width))
+
+    def route_target(self, name: str, cursor: int | None = None) -> str | None:
+        lock = self._engine_lifecycle_lock
+        if not lock.acquire(blocking=False):
+            raise BlockingIOError("Rollout topology is busy")
+        try:
+            server = self.servers[name]
+            if (
+                not server.router_ip
+                or not server.router_port
+                or self._training_weight_updating
+                or self._scale_out_weight_updating
+            ):
+                return None
+
+            required = self._required_worker_types(server)
+            available = set()
+            for group in server.engine_groups:
+                if group.worker_type not in required or group.lifecycle_status is not EngineGroupLifecycle.ACTIVE:
+                    continue
+                slots = group.all_engines
+                width = group.nodes_per_engine
+                for head in range(0, len(slots), width):
+                    replica = slots[head : head + width]
+                    version_ready = self._version_ready(self._replica_version(group, replica))
+                    if not version_ready:
+                        # The Router may still dispatch to this registered replica.
+                        if any(
+                            engine is not None
+                            and (record := group.engine_init_records.get(slot)) is not None
+                            and not record.pending_router_registration
+                            for slot, engine in enumerate(replica, head)
+                        ):
+                            return None
+                        continue
+                    if group.worker_type in available:
+                        continue
+                    for slot, engine in enumerate(replica, head):
+                        record = group.engine_init_records.get(slot)
+                        metadata, _, issue = _read_engine_metadata(
+                            group, slot, engine, record, self._engine_actor_states
+                        )
+                        if not self._confirmed(group, engine, record, metadata, issue):
+                            break
+                    else:
+                        if len(replica) == width:
+                            available.add(group.worker_type)
+            if required <= available:
+                return f"http://{_wrap_ipv6(server.router_ip)}:{server.router_port}"
+            return None
+        finally:
+            lock.release()
+
+    def observe(self, *, ready: bool, state: LifecycleState) -> tuple[ModelSnapshot, ...]:
+        snapshots = []
+        # Re-read generation-checked metadata on each snapshot/admission. Health
+        # monitors can replace slots independently of explicit Manager calls.
+        lock = self._engine_lifecycle_lock
+        if not lock.acquire(blocking=False):
+            return tuple(
+                ModelSnapshot(name, state=LifecycleState.STARTING, issues=((name, "topology_busy"),))
+                for name in self.servers
+            )
+        try:
+            ready = ready and not self._training_weight_updating and not self._scale_out_weight_updating
+            for name, server in self.servers.items():
+                replicas = []
+                workers = []
+                issues = []
+                available_types = set()
+                router_version_ready = True
+                for group in list(server.engine_groups):
+                    if group.worker_type == "placeholder":
+                        continue
+                    slots = list(group.all_engines)
+                    observations = [
+                        _read_engine_metadata(
+                            group, slot, engine, group.engine_init_records.get(slot), self._engine_actor_states
+                        )
+                        for slot, engine in enumerate(slots)
+                    ]
+
+                    def confirmed(slot: int) -> bool:
+                        engine = slots[slot]
+                        record = group.engine_init_records.get(slot)
+                        metadata, _, issue = observations[slot]
+                        return self._confirmed(group, engine, record, metadata, issue) and (
+                            group.lifecycle_status is EngineGroupLifecycle.ACTIVE
+                        )
+
+                    for slot, engine in enumerate(slots):
+                        record = group.engine_init_records.get(slot)
+                        metadata, actor_state, issue = observations[slot]
+                        identity = f"{name}/engine-{group.rank_offset + slot}"
+                        pending = record is not None and record.pending_router_registration
+                        unsynced = (
+                            engine is not None
+                            and not group.is_scaled_out
+                            and engine._actor_id.hex() not in self.synced_actor_ids
+                        )
+                        if slot % group.nodes_per_engine == 0:
+                            version = self._replica_version(group, slots[slot : slot + group.nodes_per_engine])
+                            version_ready = self._version_ready(version)
+                            eligible = version_ready and self._replica_ready(
+                                slot, group.nodes_per_engine, len(slots), confirmed
+                            )
+                        if (
+                            engine is not None
+                            and not version_ready
+                            and group.lifecycle_status is EngineGroupLifecycle.ACTIVE
+                        ):
+                            unsynced = True
+                            if record is not None and not pending:
+                                router_version_ready = False
+                        if issue or pending or unsynced:
+                            issues.append(
+                                (identity, issue or ("weights_pending" if unsynced else "router_registration_pending"))
+                            )
+                        replica_state = state
+                        if actor_state in ("DEAD", "ABSENT"):
+                            replica_state = LifecycleState.DEAD
+                        elif not eligible:
+                            replica_state = LifecycleState.STARTING
+                        elif ready:
+                            replica_state = LifecycleState.READY
+                        replica = ReplicaSnapshot(
+                            identity,
+                            replica_state,
+                            metadata.get("url") if metadata else None,
+                            weight_version=version,
+                        )
+                        if slot % group.nodes_per_engine == 0:
+                            if group.worker_type in ("prefill", "decode"):
+                                workers.append((group.worker_type, replica))
+                            else:
+                                replicas.append(replica)
+                        if slot % group.nodes_per_engine == 0 and eligible and replica_state is LifecycleState.READY:
+                            available_types.add(group.worker_type)
+                serves = ready and router_version_ready and self._required_worker_types(server) <= available_types
+                router = (
+                    f"http://{_wrap_ipv6(server.router_ip)}:{server.router_port}"
+                    if server.router_ip and server.router_port
+                    else None
+                )
+                snapshots.append(
+                    ModelSnapshot(
+                        name,
+                        tuple(replicas),
+                        router,
+                        LifecycleState.READY if serves and router else state,
+                        admission=bool(serves and router),
+                        required_weight_version=self.required_weight_version,
+                        pd_workers=tuple(workers),
+                        issues=tuple(issues),
+                    )
+                )
+            return tuple(snapshots)
+        finally:
+            lock.release()
+
+    def dispose_engines(self) -> None:
+        self.dispose_rollout_engines()
+        self._dispose_locks()
+
+    def _dispose_locks(self) -> None:
+        for name in ("rollout_engine_lock", "_weight_sync_lock"):
+            actor = getattr(self, name, None)
+            if actor is not None:
+                ray.kill(actor)
+
+    async def initialize(self, args: Any, binding: Any) -> dict[str, Any]:
+        async with self._transition:
+            if self._closing:
+                raise RuntimeError("Inference manager is closed")
+            if self.servers is None:
+                self._owner_loop = asyncio.get_running_loop()
+                await _blocking(self.start, args, binding)
+                self._on_eviction_settled = lambda: self._owner_loop.call_soon_threadsafe(self._readiness_changed.set)
+                self.memory_ready = True
+                self.state = LifecycleState.READY
+                self._readiness_changed.set()
+            primary = next(iter(self.servers))
+            return self.get_router_address(primary)
+
+    def _capture_sync_replicas(self, token: str, heads: set[str] | None = None) -> None:
+        replicas = {}
+        with self._engine_lifecycle_lock:
+            for server in self.servers.values():
+                for group in server.engine_groups:
+                    width = group.nodes_per_engine
+                    for first in range(0, len(group.all_engines), width):
+                        slots = group.all_engines[first : first + width]
+                        if len(slots) == width and all(engine is not None for engine in slots):
+                            identities = tuple(engine._actor_id.hex() for engine in slots)
+                            if heads is None or identities[0] in heads:
+                                replicas[identities[0]] = (group, first, identities)
+            previous = self._sync_replicas.get(token)
+            if previous is not None:
+                replicas = {
+                    head: replica
+                    for head, replica in replicas.items()
+                    if head in previous and previous[head][2] == replica[2]
+                }
+            self._sync_replicas[token] = replicas
+
+    def _confirmed_recipients(self, token: str, heads: set[str]) -> set[str]:
+        confirmed = set()
+        with self._engine_lifecycle_lock:
+            for head in heads & self._sync_replicas[token].keys():
+                group, first, identities = self._sync_replicas[token][head]
+                current = tuple(
+                    engine._actor_id.hex() if engine is not None else None
+                    for engine in group.all_engines[first : first + len(identities)]
+                )
+                if current == identities:
+                    confirmed.update(identities)
+        return confirmed
+
+    async def begin_weight_update(self, source: str = "backend") -> str:
+        if self._closing:
+            raise RuntimeError("Inference manager is not running")
+        token = uuid.uuid4().hex
+        self._updates[token] = source
+        await self.ledger.drain(token, timeout=120)
+        return token
+
+    async def capture_dcs_recipients(self, token: str) -> None:
+        await _blocking(self._capture_sync_replicas, token)
+
+    async def end_weight_update(self, token: str, weight_version: str) -> None:
+        if self._updates[token] != "dcs" and not self._closing:
+            recipients = await _blocking(self._confirmed_recipients, token, set(self._sync_replicas[token]))
+            self.mark_synced(recipients, weight_version)
+        del self._sync_replicas[token]
+        del self._updates[token]
+        self.ledger.fences.discard(token)
+        self.ledger.fences.discard("recovery")
+        self._readiness_changed.set()
+
+    async def begin_rollout(self, rollout_id: int) -> None:
+        if self._closing:
+            raise RuntimeError("Inference manager is not running")
+        self._begin_generation()
+        self.rollout_id = rollout_id
+        for monitor in self._health_monitors:
+            if not monitor.is_checking_enabled():
+                monitor.resume()
+
+    async def _call_engine_method(self, method: str, *args: Any, **kwargs: Any) -> Any:
         if method == "set_weight_updating":
             updating = args[0] if args else kwargs["is_updating"]
             async with self._transition:
@@ -1906,60 +1960,12 @@ class EnginePool:
                     return result
 
             return await _blocking(select_engines)
-        result = await _blocking(getattr(engines, method), *args, **kwargs)
+        result = await _blocking(getattr(self, method), *args, **kwargs)
         if method == "recover_rollout_engines":
             heads = {engine._actor_id.hex() for engine in result[0] if engine is not None}
             if heads <= self.synced_actor_ids:
                 self.ledger.fences.discard("recovery")
         return result
-
-    def close_admission(self) -> None:
-        self._closing = True
-        self.ledger.fences.add("shutdown")
-        self._readiness_changed.set()
-
-    async def dispose(self) -> None:
-        self.close_admission()
-        if self._cleanup_task is None or (self._cleanup_task.done() and not self._disposed):
-            self._cleanup_task = asyncio.create_task(self._dispose())
-        # A cancelled caller can leave while the Manager continues cleanup.
-        await asyncio.shield(self._cleanup_task)
-
-    async def stop_requests(self) -> None:
-        if self.servers is not None:
-            try:
-                await _blocking(self.cancel_all_scale_out_requests)
-            except Exception:
-                logger.exception("Could not cancel scale-out requests; waiting for their owners before cleanup")
-        # A running thread may still publish newly created engines. Preserve the
-        # owner until it finishes; weight-update release and permits stay live.
-        while self._active_calls:
-            await asyncio.gather(*(asyncio.shield(task) for task in tuple(self._active_calls)), return_exceptions=True)
-        async with self._transition:
-            try:
-                if self.servers is not None or self.static_server is not None:
-                    # Dead engines leave empty slots in the backend topology.
-                    handles = self.rollout_engines if self.role is Role.ROLLOUT else self.static_server.engines
-                    engines = [engine for engine in handles if engine is not None]
-                    if engines:
-                        await _blocking(ray.get, [engine.abort_requests.remote() for engine in engines], timeout=10)
-            except Exception:
-                logger.exception("Could not abort residual requests during shutdown")
-
-    async def _dispose(self) -> None:
-        async with self._transition:
-            await self.ledger.wait_for_active_requests(timeout=10)
-            if self.servers is not None or self.static_server is not None:
-                await _blocking(self.dispose_engines)
-                self.servers = None
-                self.static_server = None
-                self.state = LifecycleState.DEAD
-                self.memory_ready = False
-                # Pool disposal verifies shutdown of the engines and their Router.
-                for permit in tuple(self.ledger.unfinished_requests):
-                    await self.ledger.complete(permit)
-            await self.ledger.drain("shutdown", timeout=10)
-            self._disposed = True
 
     # Scale-out weight-sync tunables; see relax.utils.env.Envs for semantics/defaults.
     _WEIGHT_SYNC_PORT_BASE = Envs.RELAX_WEIGHT_SYNC_PORT_BASE
@@ -1971,6 +1977,7 @@ class EnginePool:
 
     def initialize_rollout_engines(self, args: Any, pg: Any, *, managed: bool) -> None:
         self._inference_only = managed
+        self.recovering = False
         self._engine_shutdown_confirmed = False
         self._unconfirmed_rollback_placement_groups = []
         self._scale_placement_groups: set[Any] = set()
@@ -2315,7 +2322,8 @@ class EnginePool:
         failures = []
         for engine in all_engines:
             try:
-                ref = engine.shutdown.remote()
+                shutdown = engine.shutdown_for_recovery if self.recovering else engine.shutdown
+                ref = shutdown.remote()
                 shutdown_refs.append((engine, ref))
             except Exception as e:
                 failures.append(e)
@@ -2590,7 +2598,7 @@ class EnginePool:
             ValueError: If the address format is invalid
         """
         # Strip scheme prefix so callers can pass full URLs
-        addr = EnginePool._normalize_engine_addr(addr)
+        addr = RolloutEnginePool._normalize_engine_addr(addr)
         if addr.startswith("["):
             # IPv6 bracket notation: [::1]:8000
             bracket_end = addr.find("]")
@@ -5738,6 +5746,17 @@ class GenRMEnginePool(EnginePool):
     role = Role.GENRM
     initialize = EnginePool._initialize_auxiliary
 
+    def dispose_engines(self) -> None:
+        super().dispose_engines()
+        lock = getattr(self.static_server, "genrm_engine_lock", None)
+        if lock is not None:
+            ray.kill(lock)
+            self.static_server.genrm_engine_lock = None
+
+    async def get_genrm_engines_and_lock(self) -> Any:
+        async with self._transition:
+            return await _blocking(self.static_server.get_genrm_engines_and_lock)
+
     def start(self, args: Any, binding: Any, options: dict[str, Any]) -> None:
         if options.get("start_sleeping"):
             args = copy.copy(args)
@@ -5752,28 +5771,43 @@ class GenRMEnginePool(EnginePool):
             raise
 
 
+class _ScoreRejectedError(RuntimeError):
+    """An HTTP rejection that leaves no work in flight."""
+
+
 class TeacherEnginePool(EnginePool):
     role = Role.TEACHER
-    _delta_scheduler = None
+    _session = None
 
     async def initialize(self, args: Any, binding: Any, options: dict[str, Any]) -> None:
         await self._initialize_auxiliary(args, binding, options)
         if "teacher_to_adts_id" in options:
-            from functools import partial
+            self._delta_urls = list(await self._engine_identities())
+            self._package_dir = args.opd_teacher_delta_dir
+            self._teacher_ids = options["teacher_to_adts_id"]
+            self._base = self._teacher_ids[self.model_id]
+            self._resident = dict.fromkeys(self._delta_urls, self._base)
+            self._prepared_engines = {}
+            self._tp_size = options["gpus_per_replica"]
+            self._timeout = args.opd_teacher_timeout_s
+            self._limit = getattr(args, "opd_teacher_connector_limit", 256)
+            self._worker = None
+            self._wakeup = asyncio.Event()
+            self._token_budget = 131072  # per endpoint; a single longer request can still run alone
+            self._max_wait_s = 2.0
+            self._queues: dict[str, dict[asyncio.Future, tuple[float, dict, int]]] = {}
 
-            from relax.distributed.ray.teacher_manager import TeacherDeltaScheduler
-
-            self._delta_scheduler = TeacherDeltaScheduler(
-                args,
-                list(await self._engine_identities()),
-                engine_identities=self._engine_identities,
-                onload=partial(super()._pool_call, "onload"),
-                offload=partial(super()._pool_call, "offload"),
-                initial_teacher=self.model_id,
-                teacher_to_adts_id=options["teacher_to_adts_id"],
-                tp_size=options["gpus_per_replica"],
+            self._session = aiohttp.ClientSession(
+                # Retire idle connections before the SGLang HTTP server closes them (5s by default).
+                connector=aiohttp.TCPConnector(limit=self._limit, keepalive_timeout=2),
+                timeout=aiohttp.ClientTimeout(total=self._timeout),
             )
-            await self._delta_scheduler.initialize(sleeping=self.start_sleeping)
+            if not self.start_sleeping:
+                try:
+                    await self._restore_replicas()
+                except BaseException:
+                    await self._session.close()
+                    raise
 
     async def _engine_identities(self) -> dict[str, tuple[str, ...]]:
         (group,) = self.static_server.engine_groups
@@ -5786,17 +5820,256 @@ class TeacherEnginePool(EnginePool):
         }
 
     async def score(self, teacher: str, payload: dict, *, token_count: int | None = None) -> dict:
-        return await self._delta_scheduler.score(teacher, payload, token_count=token_count)
+        if self.state is LifecycleState.DEAD:
+            raise RuntimeError("Shared Teacher failed")
+        if self._closing or not self.memory_ready or self.ledger.fences:
+            raise RuntimeError("Shared Teacher is draining or offloaded")
+        teacher = self._teacher_ids[teacher]
+
+        reply = asyncio.get_running_loop().create_future()
+        length = len(payload["input_ids"]) if token_count is None else token_count
+        self._queues.setdefault(teacher, {})[reply] = time.monotonic(), payload, length
+        self._wakeup.set()
+        if self._worker is None:
+            self._worker = asyncio.create_task(self._run_batches())
+        try:
+            return await reply
+        except asyncio.CancelledError:
+            # A queued request can be removed; a dispatched request must still drain.
+            queue = self._queues.get(teacher)
+            if queue is not None and reply in queue:
+                del queue[reply]
+                if not queue:
+                    del self._queues[teacher]
+            raise
+
+    async def _send_command(self, url: str, operation: str, teacher: str) -> None:
+        from relax.backends.sglang.adts import control_payload
+
+        endpoint = url.removesuffix("/generate")
+        target = self._package_dir if operation == "prepare" else teacher
+        payload = control_payload(operation, target, self._tp_size, weight_version=teacher)
+        async with self._session.post(endpoint + "/update_weights_from_tensor", json=payload) as response:
+            response.raise_for_status()
+            result = await response.json()
+        if not result["success"]:
+            raise RuntimeError(f"Teacher {operation} failed at {url}: {result.get('message')}")
+
+        async with self._session.get(endpoint + "/get_weight_version") as response:
+            response.raise_for_status()
+            info = await response.json()
+        if info.get("weight_version") != teacher:
+            raise RuntimeError(f"Expected Teacher {teacher} at {url}, got {info.get('weight_version')}")
+
+    async def _restore_replicas(self) -> None:
+        self.ledger.fences.add("teacher_restore")
+        identities = await self._engine_identities()
+
+        async def restore(url):
+            teacher = self._resident[url]
+            if identities[url] == self._prepared_engines.get(url):
+                await self._send_command(url, "restore", teacher)
+            else:
+                # A new actor starts from the base checkpoint and must prepare its own rank-local packages.
+                await self._send_command(url, "prepare", self._base)
+                if teacher != self._base:
+                    await self._send_command(url, "switch", teacher)
+
+        results = await asyncio.gather(*(restore(url) for url in self._delta_urls), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        self._prepared_engines = identities
+        self.ledger.fences.discard("teacher_restore")
+
+    async def _generate(self, url: str, payload: dict) -> dict:
+        async with self._session.post(url, **aiohttp_json_post_kwargs(payload)) as response:
+            if 400 <= response.status < 500 and response.status != 408:
+                body = await response.text()
+                raise _ScoreRejectedError(
+                    f"Teacher score rejected at {url}: status={response.status}, body={body[:512]}"
+                )
+            response.raise_for_status()
+            return await response.json()
+
+    def _split_queue(self, queue, loads):
+        """Place FIFO requests on the least-loaded eligible replica, returning
+        the unplaced token count."""
+        batches = {url: {} for url in loads}
+        remaining = sum(length for _, _, length in queue.values())
+        for reply, (_, payload, length) in queue.items():
+            url = min(loads, key=loads.__getitem__, default=None)
+            # A single oversized request can run alone. If it won't fit here, it won't fit on any peer.
+            if url is None or (loads[url] and loads[url] + length > self._token_budget):
+                break
+            batches[url][reply] = payload, length
+            loads[url] += length
+            remaining -= length
+        return batches, remaining
+
+    def _plan_batches(self, serving, in_flight):
+        idle = [url for url in self._delta_urls if url not in serving]
+        counts = Counter(serving.values())
+        drain = None
+        if len(self._queues.keys() - counts.keys()) > len(idle):
+            # An uncovered route needs an occupied engine to drain. Prefer a spare or the lightest one.
+            spare = [url for url, t in serving.items() if t not in self._queues or counts[t] > 1]
+            drain = min(spare or serving, key=in_flight.__getitem__, default=None)
+
+        def split(teacher):
+            loads = {url: in_flight[url] for url, t in serving.items() if t == teacher and url != drain}
+            return self._split_queue(self._queues[teacher], loads)
+
+        plans = {teacher: split(teacher) for teacher in self._queues}
+        queued_at = {t: next(iter(queue.values()))[0] for t, queue in self._queues.items()}
+        assigned = Counter()
+        now = time.monotonic()
+        while idle:
+            residents = {self._resident[url] for url in idle}
+            waiting = [
+                t
+                for t, q in self._queues.items()
+                if len(q) > assigned[t] and (not counts[t] or plans[t][1] or t in residents)
+            ]
+            if not waiting:
+                break
+            unserved = [t for t in waiting if not counts[t]]
+            if unserved:
+                overdue = [t for t in unserved if now - queued_at[t] >= self._max_wait_s]
+                resident = [t for t in unserved if t in residents]
+                teacher = min(overdue or resident or unserved, key=queued_at.__getitem__)
+            else:
+                teacher = max(waiting, key=lambda t: (plans[t][1] / (counts[t] + 1), -queued_at[t]))
+
+            matching = [url for url in idle if self._resident[url] == teacher]
+            unused = [url for url in idle if self._resident[url] not in waiting]
+            copies = Counter(self._resident[url] for url in idle)
+            spare = [url for url in idle if self._resident[url] not in unserved or copies[self._resident[url]] > 1]
+            url = (matching or unused or spare or idle)[0]
+            idle.remove(url)
+            serving[url] = teacher
+            counts[teacher] += 1
+            assigned[teacher] += 1
+            # Rebalance only this route's unsent work when it gains a replica.
+            plans[teacher] = split(teacher)
+        return plans
+
+    async def _run_batches(self) -> None:
+        scoring: dict[asyncio.Task, tuple[str, asyncio.Future, int]] = {}
+        switching: dict[asyncio.Task, tuple[str, str, dict]] = {}
+        try:
+            while self._queues or scoring or switching:
+                self._wakeup.clear()
+                self._finish_completed(scoring, switching)
+                self._dispatch_queued(scoring, switching)
+                if scoring or switching:
+                    await self._wakeup.wait()
+        except BaseException as exc:
+            await self._fail_pending(exc, scoring, switching)
+        finally:
+            self._worker = None
+
+    def _finish_completed(self, scoring: dict, switching: dict) -> None:
+        for task in tuple(scoring):
+            if not task.done():
+                continue
+            # Keep the reply registered until success so a lost connection fails its caller too.
+            _, reply, _ = scoring[task]
+            try:
+                result = task.result()
+            except _ScoreRejectedError as exc:
+                if not reply.done():
+                    reply.set_exception(exc)
+            else:
+                if not reply.done():
+                    reply.set_result(result)
+            del scoring[task]
+
+        for task in tuple(switching):
+            if not task.done():
+                continue
+            task.result()
+            url, teacher, batch = switching.pop(task)
+            self._resident[url] = teacher
+            self._dispatch_scores(url, batch, scoring)
+
+    def _dispatch_queued(self, scoring: dict, switching: dict) -> None:
+        if not self._queues:
+            return
+        in_flight = Counter()
+        for url, _, length in scoring.values():
+            in_flight[url] += length
+        serving = {url: self._resident[url] for url in in_flight}
+        pending = {}
+        for url, teacher, batch in switching.values():
+            serving[url] = teacher
+            pending[url] = batch
+            in_flight[url] = sum(length for reply, (_, length) in batch.items() if not reply.done())
+
+        for teacher, (batches, _) in self._plan_batches(serving, in_flight).items():
+            queue = self._queues[teacher]
+            for url, batch in batches.items():
+                if not batch:
+                    continue
+                for reply in batch:
+                    del queue[reply]
+                if url in pending:
+                    pending[url].update(batch)
+                elif self._resident[url] == teacher:
+                    self._dispatch_scores(url, batch, scoring)
+                else:
+                    task = self._start_engine_task(self._send_command(url, "switch", teacher))
+                    switching[task] = (url, teacher, batch)
+            if not queue:
+                del self._queues[teacher]
+
+    def _dispatch_scores(self, url: str, batch: dict, scoring: dict) -> None:
+        for reply, (payload, length) in batch.items():
+            if reply.done():
+                continue
+            task = self._start_engine_task(self._generate(url, payload))
+            scoring[task] = (url, reply, length)
+
+    def _start_engine_task(self, coro: Coroutine) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        task.add_done_callback(lambda _: self._wakeup.set())
+        return task
+
+    async def _fail_pending(self, exc: BaseException, scoring: dict, switching: dict) -> None:
+        self.state = LifecycleState.DEAD
+        replies = [reply for _, reply, _ in scoring.values()]
+        replies.extend(reply for _, _, batch in switching.values() for reply in batch)
+        replies.extend(reply for queue in self._queues.values() for reply in queue)
+        for reply in replies:
+            if not reply.done():
+                reply.set_exception(exc)
+        self._queues.clear()
+        await asyncio.gather(*scoring, *switching, return_exceptions=True)
+        logger.exception("Shared Teacher failed; rebuild the physical engine before reusing it")
+
+    async def _drain_delta(self) -> None:
+        self.ledger.fences.add("memory")
+        if self._worker is not None:
+            await asyncio.shield(self._worker)
+        if self.state is LifecycleState.DEAD:
+            raise RuntimeError("Shared Teacher failed while draining")
 
     async def _pool_call(self, method: str, *args: Any, **kwargs: Any) -> Any:
-        if self._delta_scheduler is not None and method in {"onload", "offload"}:
-            return await getattr(self._delta_scheduler, method)()
-        return await super()._pool_call(method, *args, **kwargs)
+        if self._session is not None and method == "onload" and self.state is LifecycleState.DEAD:
+            raise RuntimeError("Shared Teacher failed")
+        if self._session is not None and method == "offload":
+            await self._drain_delta()
+        result = await super()._pool_call(method, *args, **kwargs)
+        if self._session is not None and method == "onload":
+            await self._restore_replicas()
+        return result
 
     async def _dispose(self) -> None:
         try:
-            if self._delta_scheduler is not None:
-                await self._delta_scheduler.shutdown()
+            if self._session is not None:
+                if self._worker is not None:
+                    await self._worker
+                await self._session.close()
         finally:
             await super()._dispose()
 
@@ -5835,13 +6108,20 @@ class TeacherEnginePool(EnginePool):
         "lora_publication": 1,
     }
 )
-class RolloutManager(EnginePool, EvalJudgeMixin, ReloadableMixin):
+class RolloutManager(RolloutEnginePool, ReloadableMixin):
     """The class to run rollout and convert rollout data to training data.
 
     Inherits ReloadableMixin to provide hot-reload capabilities, supporting:
     - reload_module(module_name): Reload the specified module
     - get_loaded_modules(): Retrieve information about loaded modules
     """
+
+    def get_rollout_worker(self) -> None:
+        return None
+
+    async def pool_call(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        result = getattr(self, method)(*args, **kwargs)
+        return await result if inspect.isawaitable(result) else result
 
     def __init__(self, args, pg, data_source=None):
         import sys
@@ -6066,6 +6346,26 @@ class RolloutManager(EnginePool, EvalJudgeMixin, ReloadableMixin):
             self._eval_judge_errors.append(f"rollout {rollout_id}: {exc}")
             raise
 
+    async def submit_eval_result(self, rollout_id: int, result: Any, pending: list[DeferredReward]) -> None:
+        """Record inline scores or enqueue captured judges from RL or SFT."""
+        if pending:
+            async with self._eval_judge_init_lock:
+                if self._eval_judge is None:
+                    self._eval_judge = await asyncio.to_thread(
+                        lambda: EvalJudgeWorker.options(**with_control_plane_affinity(self.args)).remote(self.args)
+                    )
+            # Ray serializes the snapshot before returning the ObjectRef. Keep
+            # result + pending together to preserve their shared Sample refs.
+            ref = await asyncio.to_thread(self._eval_judge.score.remote, self.args, (result, pending))
+            task = asyncio.create_task(self._finish_eval_judge(rollout_id, ref))
+            self._eval_judge_tasks.add(task)
+            task.add_done_callback(self._eval_judge_tasks.discard)
+            logger.info(
+                "Queued eval judge for rollout %s (%d pending evaluations)", rollout_id, len(self._eval_judge_tasks)
+            )
+            return
+        self._record_eval_result(rollout_id, result)
+
     def _record_eval_result(self, rollout_id: int, result: Any) -> None:
         data = result.data
         self._save_debug_rollout_data(data, rollout_id=rollout_id, evaluation=True)
@@ -6077,6 +6377,60 @@ class RolloutManager(EnginePool, EvalJudgeMixin, ReloadableMixin):
             args.reward_key = args.eval_reward_key or args.reward_key
             args.n_samples_per_prompt = 1
         _log_eval_rollout_data(rollout_id, args, data, result.metrics)
+
+    async def _finish_eval_judge(self, rollout_id: int, ref: Any) -> None:
+        start = time.monotonic()
+        try:
+            result = await ref
+            result.metrics = dict(result.metrics or {})
+            result.metrics.update({"eval/async_judge": 1, "eval/async_judge_seconds": time.monotonic() - start})
+            await asyncio.to_thread(self._record_eval_result, rollout_id, result)
+        except Exception as exc:
+            self._eval_judge_errors.append(f"rollout {rollout_id}: {exc}")
+            logger.exception("Background eval judge failed for rollout %s", rollout_id)
+
+    async def drain_eval_judges(
+        self,
+        eval_refs: list[ray.ObjectRef] | None = None,
+        *,
+        recovering: bool = False,
+        generation_failed: bool = False,
+    ) -> None:
+        """Drain accepted evaluations and their judges."""
+        submissions = {asyncio.ensure_future(ref) for ref in eval_refs or ()}
+        generation_error = None
+        try:
+            while submissions or self._eval_judge_tasks:
+                if getattr(self.args, "inference_recovery", False) and self._eval_judge_errors:
+                    break
+                done, _ = await asyncio.wait(
+                    submissions | self._eval_judge_tasks,
+                    timeout=0 if generation_failed and not recovering else None,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    if task not in submissions:
+                        task.result()
+                        continue
+                    submissions.remove(task)
+                    error = task.exception()
+                    if isinstance(error, EvalJudgeError):
+                        raise error
+                    if generation_error is None:
+                        generation_error = error
+                # Inspect all ready scores before returning a known generation failure.
+                if not recovering and (generation_failed or generation_error is not None):
+                    break
+            if self._eval_judge_errors:
+                raise EvalJudgeError("Eval judge failures: " + "; ".join(self._eval_judge_errors))
+            if not recovering and generation_error is not None:
+                raise generation_error
+        finally:
+            # Release this drain's local ObjectRef waiters. The accepted Ray calls keep running.
+            for task in submissions:
+                task.cancel()
+            if submissions:
+                await asyncio.gather(*submissions, return_exceptions=True)
 
     async def run_predict(self, train_step: int) -> None:
         """Periodic SFT predict pass entry point.
