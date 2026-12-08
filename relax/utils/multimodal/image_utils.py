@@ -16,6 +16,7 @@ from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 from .config import MultimodalConfig, get_image_max_token_num, get_image_min_token_num, get_image_resize_scale_factor
+from .media_bundle import read_bundle_image_bytes
 
 
 logger = get_logger(__name__)
@@ -163,17 +164,20 @@ def to_rgb(pil_image: Image.Image) -> Image.Image:
 
 
 def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
-    """Load an image from a local path or HTTP(S) URL.
+    """Load an image from a file, URL, or mounted WDM media bundle.
 
     Retry transient local filesystem errors while opening or decoding an image.
 
     Parameters
-    - image: Local filesystem path, `file://` URI, or HTTP(S) URL.
+    - image: Local filesystem path, `file://` URI, HTTP(S) URL, or `wdm-bundle://` URI.
     - **kwargs: Ignored, present for forward compatibility.
 
     Returns
     - A `PIL.Image` instance opened from the provided path/URL.
     """
+    if image.startswith("wdm-bundle://"):
+        return load_image_from_bytes(read_bundle_image_bytes(image), **kwargs)
+
     if image.startswith("data:image/"):
         header, _, encoded = image.partition(",")
         if ";base64" not in header or not encoded:

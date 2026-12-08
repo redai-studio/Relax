@@ -595,6 +595,9 @@ def post_process_env(args, env):
     # this value, so it must be identical in every Serve and Megatron actor.
     if "RELAX_SFT_TQ_SHARDS" not in env["env_vars"]:
         env["env_vars"]["RELAX_SFT_TQ_SHARDS"] = str(Envs.RELAX_SFT_TQ_SHARDS)
+    # Both the SFT producer and vision ranks may open the same bundle reference.
+    if root := Envs.WDM_MEDIA_BUNDLE_ROOTS:
+        env["env_vars"].setdefault("WDM_MEDIA_BUNDLE_ROOTS", root)
     for name in ("RELAX_SFT_ROPE_FP32", "RELAX_SFT_ROUTER_FP32"):
         if name in os.environ:
             env["env_vars"].setdefault(name, os.environ[name])

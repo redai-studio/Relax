@@ -78,6 +78,7 @@ SFT producer                         Vision training rank
 | 输入形态 | SFT 图片传输行为 |
 |---|---|
 | 文件路径字符串，或仅含路径的 `{"path": "..."}` 对象 | 满足重建条件时传文件引用 |
+| `wdm-bundle://` URI | 满足重建条件时传文件引用 |
 | `data:image/...;base64,...`、`{"base64": "..."}`、原始 bytes 或含 bytes 的对象 | 自动保留该样本的像素 payload |
 | 裸 base64 字符串，无 data URI 前缀 | 按文件路径解释，不会自动识别为 base64；应改用上面的内联格式 |
 | processor 输出不具备可重建的图片结构 | 保留原 payload |
@@ -86,6 +87,12 @@ SFT producer                         Vision training rank
 回退按**样本**生效：一条样本只要有图片不能表示为文件引用，就保留该样本的图片像素；同一 batch 的其他样本仍可使用引用。无需配置 unsupported 策略或手动开启像素回退。
 
 文件错误要区分发生阶段：producer 读取或处理失败遵循 `--sft-invalid-multimodal-strategy`（默认 `error`，可选择 `skip`）；producer 成功后，训练 rank 读取失败，或重建出的 grid / 像素形状与描述符不一致，会报错终止训练，不会静默回退。
+
+### WDM 图片包
+
+训练使用 `wdm-media-bundle-tar-v1` 数据集时，可以在消息图片或配置的图片列中使用 `wdm-bundle://` URI。将 `WDM_MEDIA_BUNDLE_ROOTS` 设为包含各图包 ID 子目录的挂载路径。可以在启动训练前导出环境变量，也可以写入 Ray 运行时环境的 `env_vars`。Producer 和负责重建像素的 vision rank 都需要能访问同一份分片。
+
+Relax 按 URI 指定的偏移和长度读取 `<root>/<bundle_id>/shards/<shard>.tar`。分片需要保持未压缩且内容不变，这样同一个 URI 才能持续指向同一段图片字节。
 
 ### 性能观察与排查
 
