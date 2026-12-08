@@ -4,7 +4,7 @@
 Run with the candidate's normal CPU-test environment and candidate on PYTHONPATH:
   python -m pytest -q --asyncio-mode=auto <this-file>
 
-Real: Rollout._async_run, ResidentGroup.interrupted, Pipeline step/close/transfer,
+Real: RolloutWorkload._async_run, ResidentGroup.interrupted, Pipeline step/close/transfer,
 TransferDomain. Fake: external Prepare/Runtime work, sample serialization, TQ RPC,
 and the actor's consume/clear boundary. This does not test optimizer numerics or
 physical container cleanup. The deadline is only a hang guard; all assertions use
@@ -40,7 +40,6 @@ _old_module = sys.modules.get(_optional_module)
 if _old_module is None:
     _stub = ModuleType(_optional_module)
     _stub._log_rollout_data = MagicMock()
-    _stub.get_local_rollout_manager = lambda: SimpleNamespace(training_weight_updating=False)
     sys.modules[_optional_module] = _stub
 try:
     from relax.agentic import rollout as pipeline_module
@@ -54,7 +53,7 @@ from relax.components import rollout as component_module  # noqa: E402
 pytestmark = pytest.mark.asyncio
 Pipeline = pipeline_module.AgenticResidentPipeline
 StepContext = pipeline_module._StepContext
-Rollout = component_module.Rollout.func_or_class
+RolloutWorkload = component_module.RolloutWorkload
 N = 8
 
 
@@ -334,7 +333,7 @@ class _Harness:
         monkeypatch.setattr(self.pipeline.transfer_domain, "open_partition", record_open)
         monkeypatch.setattr(pipeline_module, "_transfer_batch_to_data_system", self.sink.write)
         monkeypatch.setattr(pipeline_module, "tqdm", _QuietProgress)
-        self.rollout = object.__new__(Rollout)
+        self.rollout = object.__new__(RolloutWorkload)
         self.rollout._logger_instance = get_logger(__name__)
         self.rollout.config = self.args
         self.rollout._recovery_gate = RecoveryGate(self.args, "rollout")

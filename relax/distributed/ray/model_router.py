@@ -21,10 +21,9 @@ class ModelRouter:
         from relax.distributed.ray import rollout
 
         config = copy(args)
-        # Route to each auxiliary server's own dispatcher. Policy-only
-        # middleware can rewrite input_ids with the wrong model tokenizer.
+        # Route to each auxiliary server's own dispatcher.
+        # DP-aware routing would bypass that dispatcher.
         config.router_dp_aware = False
-        config.slime_router_middleware_paths = []
         self.endpoint = rollout._start_router(config, force_new=True, owned_processes=self.processes)
 
     @property
@@ -37,7 +36,6 @@ class ModelRouter:
         self.ready = False
         if self.endpoint is None or not any(engine is not None for engine in engines):
             raise RuntimeError("Static router has no live replica")
-        # SlimeRouter proxies /health to a worker, so it is unavailable until registration.
         requests.get(f"{self.url}/workers", timeout=5).raise_for_status()
         for engine in engines:
             if (
