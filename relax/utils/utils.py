@@ -580,14 +580,6 @@ def post_process_env(args, env):
 
     env["env_vars"]["PYTHONPATH"] = ":".join(python_paths)
 
-    # Propagate the extension-module hook so every Ray actor that loads
-    # ``relax.backends.megatron`` re-runs the imports listed here (analogue
-    # of ``--custom-generate-function-path``). Downstream packages register
-    # Megatron-Bridge converters / family-token tables this way.
-    extra_modules = Envs.RELAX_EXTRA_MODULES
-    if extra_modules and "RELAX_EXTRA_MODULES" not in env["env_vars"]:
-        env["env_vars"]["RELAX_EXTRA_MODULES"] = extra_modules
-
     for name, value in propagated_env_vars().items():
         env["env_vars"].setdefault(name, value)
 

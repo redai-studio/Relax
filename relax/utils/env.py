@@ -389,7 +389,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_S3_MODEL_CLEANUP_CANCEL_TIMEOUT_S = EnvProperty("RELAX_S3_MODEL_CLEANUP_CANCEL_TIMEOUT_S", float, 30.0)
 
     # ------------- Extra Modules -------------
-    RELAX_EXTRA_MODULES = EnvProperty("RELAX_EXTRA_MODULES", str, "")
+    RELAX_EXTRA_MODULES = EnvProperty("RELAX_EXTRA_MODULES", str, "", propagate=True)
     RELAX_PROPAGATE_ENV_VARS = EnvProperty("RELAX_PROPAGATE_ENV_VARS", str, "")
     # Training scripts can replace the generic passthrough list. Always carry the selected failure policy.
     RELAX_SKIP_NONFINITE_GRAD = EnvProperty("RELAX_SKIP_NONFINITE_GRAD", bool, False, propagate=True)
