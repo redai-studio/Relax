@@ -463,13 +463,14 @@ def _consume_lora_tensor_payload(payload, result):
 
 
 @pytest.fixture
-def adapter_server_args():
+def adapter_server_args(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
     return SimpleNamespace(
         custom_megatron_init_path=None,
         enable_mtp_training=False,
         rollout_num_gpus_per_engine=8,
         num_gpus_per_node=8,
-        hf_checkpoint="/test/model",
+        hf_checkpoint=str(tmp_path),
         sglang_hf_checkpoint=None,
         seed=42,
         offload_rollout=True,

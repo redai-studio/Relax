@@ -120,7 +120,7 @@ def test_scheduler_loading_timeout_reaches_straggler_barrier(monkeypatch, tmp_pa
     monkeypatch.setitem(sys.modules, http_server.__name__, http_server)
     monkeypatch.setattr("sglang.srt.utils.kill_itself_when_parent_died", lambda: None)
     try:
-        sglang_engine._launch_server_with_patches(SimpleNamespace(model_path="/model"), os.getppid(), references)
+        sglang_engine._launch_server_with_patches(SimpleNamespace(), os.getppid(), references)
         assert entered.wait(60), "scheduler did not reach the real post-load barrier"
         # The second rank is deliberately held past the scaled upstream
         # timeout but well inside the configured five-second loading budget.

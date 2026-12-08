@@ -12,9 +12,6 @@ def test_qwen4_lora_uses_gated_attention_gdn_and_moe_dimensions():
     from sglang.srt.lora.utils import get_hidden_dim
     from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration, Qwen4ExpModel
 
-    from relax.backends.sglang.qwen4_patch import apply_patch
-
-    apply_patch()
     config = Qwen4ExpTextConfig(
         hidden_size=32,
         num_attention_heads=4,

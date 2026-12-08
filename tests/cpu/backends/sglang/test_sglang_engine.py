@@ -202,7 +202,7 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
     monkeypatch.setattr(module.os, "getppid", getppid)
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", routing_replay, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", references)
-    server_args = SimpleNamespace(model_path="/model", disaggregation_mode=disaggregation_mode)
+    server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode)
     module._launch_server_with_patches(server_args, 123, reference_publication)
 
     if parent_alive:
@@ -235,14 +235,7 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
         "_compute_genrm_server_args",
         Mock(
             return_value=(
-                {
-                    "model_path": "/model",
-                    "node_rank": 0,
-                    "host": "127.0.0.1",
-                    "port": 5000,
-                    "dp_size": 1,
-                    "disaggregation_mode": "null",
-                },
+                {"node_rank": 0, "host": "127.0.0.1", "port": 5000, "dp_size": 1, "disaggregation_mode": "null"},
                 [],
             )
         ),
@@ -271,9 +264,7 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
     assert engine.process is process
     http_server.launch_server.assert_called_once_with(
-        SimpleNamespace(
-            model_path="/model", node_rank=0, host="127.0.0.1", port=5000, dp_size=1, disaggregation_mode="null"
-        )
+        SimpleNamespace(node_rank=0, host="127.0.0.1", port=5000, dp_size=1, disaggregation_mode="null")
     )
 
 
