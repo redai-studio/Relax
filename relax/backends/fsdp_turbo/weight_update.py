@@ -23,6 +23,7 @@ from ray.actor import ActorHandle
 from torch.distributed.tensor import DTensor
 
 from relax.backends.megatron.sglang import FlattenedTensorBucket, MultiprocessingSerializer
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.utils.device import make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.logging_utils import get_logger
@@ -32,7 +33,7 @@ logger = get_logger(__name__)
 
 # FSDPTurbo prefixes HF parameter names with ``model.``; SGLang expects plain HF names.
 _TURBO_PARAM_PREFIX = "model."
-_PLE_TABLE_SUFFIX = ".ple.ple_embedding.ngram_embedding.weight"
+_QWEN_PLE_TABLE_SUFFIX = ".ple.ple_embedding.ngram_embedding.weight"
 
 # NPU IPC handles can fault during engine weight loads. FSDPTURBO_SYNC_CPU_SHM=1
 # instead sends host tensors via /dev/shm and lets the engine copy them to device.
@@ -73,7 +74,7 @@ def _iter_weight_chunks(
     chunk_bytes = 0
     for raw_name, param in named_params_getter():
         name = _strip_turbo_param_prefix(raw_name)
-        if name.endswith(_PLE_TABLE_SUFFIX):
+        if name.endswith(_QWEN_PLE_TABLE_SUFFIX):
             continue
         tensor = param.detach()
         if isinstance(tensor, DTensor):
@@ -92,7 +93,7 @@ def _iter_weight_chunks(
         yield chunk
 
 
-def _iter_ple_weight_chunks(
+def _iter_qwen_ple_weight_chunks(
     named_params_getter: Callable[[], Iterable[tuple[str, torch.Tensor]]],
     buffer_size_bytes: int,
     num_shards: int,
@@ -103,7 +104,7 @@ def _iter_ple_weight_chunks(
     overlap."""
     for raw_name, param in named_params_getter():
         name = _strip_turbo_param_prefix(raw_name)
-        if not name.endswith(_PLE_TABLE_SUFFIX):
+        if not name.endswith(_QWEN_PLE_TABLE_SUFFIX):
             continue
         if isinstance(param, DTensor) or param.device.type != "cpu":
             raise ValueError("PLE weight sync currently requires a replicated CPU table; VP tables are unsupported.")
@@ -144,6 +145,7 @@ class FSDPTurboUpdateWeight:
         self.args = args
         self.model = model
         self.weight_version = 0
+        self.param_filter = WeightSyncFilter(args, [model])
         self._ipc_gather_group = None
         self._ipc_group_ranks: tuple[tuple[int, ...], ...] | None = None
         self._ipc_gather_src: int | None = None
@@ -165,6 +167,8 @@ class FSDPTurboUpdateWeight:
 
         Every engine must share a Ray node with a training actor.
         """
+        if list(rollout_engines) != self.rollout_engines:
+            self.param_filter.reset()
         self.rollout_engines = list(rollout_engines)
 
         if engine_gpu_counts is None:
@@ -239,6 +243,7 @@ class FSDPTurboUpdateWeight:
     def update_weights(self) -> None:
         """version++, pause engines, stream full-tensor chunks over IPC."""
         self.weight_version += 1
+        self.param_filter.begin(("rollout",), get_gloo_group())
         rank = dist.get_rank()
 
         self._call_engines("pause_generation")
@@ -252,10 +257,16 @@ class FSDPTurboUpdateWeight:
         num_ple_shards = int(getattr(text_config, "split_ngram_parts", getattr(hf_config, "split_ngram_parts", 512)))
         group_rank = dist.get_rank(self._ipc_gather_group) if self._ipc_gather_group is not None else -1
         sync_width = dist.get_world_size(self._ipc_gather_group) if self._ipc_gather_group is not None else 1
+
+        def named_weights():
+            for name, tensor in self.model.named_parameters():
+                if not self.param_filter.should_skip(name):
+                    yield name, tensor
+
         chunks = chain(
-            _iter_weight_chunks(lambda: self.model.named_parameters(), buffer_size_bytes, device),
-            _iter_ple_weight_chunks(
-                lambda: self.model.named_parameters(),
+            _iter_weight_chunks(named_weights, buffer_size_bytes, device),
+            _iter_qwen_ple_weight_chunks(
+                named_weights,
                 buffer_size_bytes,
                 num_ple_shards,
                 group_rank,
@@ -285,6 +296,7 @@ class FSDPTurboUpdateWeight:
         self._call_engines("update_weight_version", weight_version=str(self.weight_version))
         self._call_engines("continue_generation")
         dist.barrier(group=get_gloo_group())
+        self.param_filter.complete(("rollout",))
         if rank == 0:
             logger.info(f"[fsdp_turbo] weight sync v{self.weight_version} done ({num_chunks} IPC chunks)")
 

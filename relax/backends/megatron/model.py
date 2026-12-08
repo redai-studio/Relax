@@ -55,7 +55,7 @@ from relax.utils.memory_utils import available_memory, clear_memory, collect_man
 from relax.utils.opd.opd_utils import consume_opd_train_data
 from relax.utils.replay import capture_hooks
 from relax.utils.straggler import note_microbatch_tokens, straggler_timers
-from relax.utils.timer import timer
+from relax.utils.timer import Timer, timer
 from relax.utils.training.nonfinite_grad import (
     NonFiniteGradientNormError,
     configure_nonfinite_guard,
@@ -1732,16 +1732,17 @@ def train_one_step(
         get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
-    losses_reduced = forward_backward_func(
-        forward_step_func=forward_step,
-        data_iterator=data_iterator,
-        model=model,
-        num_microbatches=num_microbatches,
-        seq_length=args.seq_length,
-        micro_batch_size=args.micro_batch_size,
-        decoder_seq_length=args.decoder_seq_length,
-        forward_only=False,
-    )
+    with packing_metrics.collect_head_rows():
+        losses_reduced = forward_backward_func(
+            forward_step_func=forward_step,
+            data_iterator=data_iterator,
+            model=model,
+            num_microbatches=num_microbatches,
+            seq_length=args.seq_length,
+            micro_batch_size=args.micro_batch_size,
+            decoder_seq_length=args.decoder_seq_length,
+            forward_only=False,
+        )
     if bind_routing_replay is not None:
         RoutingReplay.clear_all()
 
@@ -1939,6 +1940,7 @@ def train(
         num_microbatches (Sequence[int]): Microbatches per step in the rollout.
     """
     args = get_args()
+    Timer().head_projection_tokens = {}
     is_data_iterator = isinstance(data_iterator[0], DataIterator)
     if is_data_iterator:
         for iterator in data_iterator:
@@ -2119,6 +2121,11 @@ def train(
                     step_num_microbatches = step_data_iterator[0].mb_count
             if keep_forward_pre_hook_disabled:
                 force_param_sync(model)
+
+        for name in ("lm_head_tokens", "mtp_head_tokens"):
+            if name in loss_dict:
+                counts = Timer().head_projection_tokens
+                counts[name] = counts.get(name, 0) + loss_dict[name]
 
         if step_id == 0:
             # Enable forward pre-hook after training step has successfully run. All subsequent
@@ -2460,7 +2467,7 @@ def _apply_fp8_quantization_config(config_path, strategy, block_size, modules_to
     with open(config_path) as f:
         cfg = json.load(f)
     cfg["quantization_config"] = build_quantization_config(strategy, block_size, modules_to_not_convert)
-    if cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text"):
+    if cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
         # The Qwen export policy retains the trainable PLE table in BF16.
         cfg.get("text_config", cfg)["ple_embedding_dtype"] = "bfloat16"
     with open(config_path, "w") as f:

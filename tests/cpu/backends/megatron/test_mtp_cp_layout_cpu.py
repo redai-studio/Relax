@@ -22,6 +22,8 @@ import torch
 import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 
+from relax.utils.training.packing_metrics import record_head_rows
+
 
 ROOT = Path(__file__).resolve().parents[4]
 
@@ -55,7 +57,7 @@ def production_namespace(cp_size, rank, tp_size=2):
         "PackedSeqParams": SimpleNamespace,
         "DataIterator": type("DataIterator", (), {}),
         "PrepackedBatch": type("PrepackedBatch", (dict,), {}),
-        "get_args": lambda: Namespace(enable_mtp_training=True),
+        "get_args": lambda: Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False),
         "is_preference_mode": is_preference_mode,
         "is_sft_mode": is_sft_mode,
         "mpu": SimpleNamespace(
@@ -66,6 +68,7 @@ def production_namespace(cp_size, rank, tp_size=2):
         "pad_sequence": pad_sequence,
         "move_tensors_to_device": lambda batch, device: batch,
         "ce_implementation": lambda _: "native",
+        "record_head_rows": record_head_rows,
         "_COMPUTE_MTP_ACCEPTANCE_COUNTS": None,
     }
     load_functions(ROOT / "relax/backends/megatron/cp_utils.py", ["slice_with_cp"], namespace)
@@ -140,7 +143,9 @@ def test_legacy_packing_mask_tokens_ce_and_gradients(cp_size, lengths):
             namespace = production_namespace(cp_size, rank)
             batch = make_batch(namespace, lengths)
             kwargs = legacy_kwargs(batch)
-            namespace["_attach_mtp_forward_kwargs"](Namespace(enable_mtp_training=True), batch, kwargs)
+            namespace["_attach_mtp_forward_kwargs"](
+                Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False), batch, kwargs
+            )
             labels = kwargs["mtp_kwargs"]["mtp_labels"]
             mask = kwargs["loss_mask"]
             if cp_size > 1:
@@ -200,7 +205,9 @@ def test_single_sequence_mask_matches_bridge_input_mode(rank, position_kind, att
         kwargs["position_ids"] = torch.arange(4432).unsqueeze(0)
     elif position_kind == "mrope":
         kwargs["position_ids"] = torch.arange(4432).reshape(1, 1, -1).expand(3, 1, -1)
-    namespace["_attach_mtp_forward_kwargs"](Namespace(enable_mtp_training=True), batch, kwargs)
+    namespace["_attach_mtp_forward_kwargs"](
+        Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False), batch, kwargs
+    )
     legacy = attention_mask_present and position_kind != "mrope"
     expected = batch["unsplit_mtp_loss_mask"] if legacy else batch["unsplit_full_mtp_loss_mask"]
     assert kwargs["loss_mask"] is expected
@@ -212,9 +219,13 @@ def test_disabled_mtp_preserves_forward_and_existing_mask():
     kwargs = legacy_kwargs(batch)
     existing = object()
     kwargs["loss_mask"] = existing
-    namespace["_attach_mtp_forward_kwargs"](Namespace(enable_mtp_training=False), batch, kwargs)
+    namespace["_attach_mtp_forward_kwargs"](
+        Namespace(enable_mtp_training=False, qwen38_sft_mok_packing=False), batch, kwargs
+    )
     assert "mtp_kwargs" not in kwargs
-    namespace["_attach_mtp_forward_kwargs"](Namespace(enable_mtp_training=True), batch, kwargs)
+    namespace["_attach_mtp_forward_kwargs"](
+        Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False), batch, kwargs
+    )
     assert kwargs["loss_mask"] is existing
 
 
@@ -302,7 +313,9 @@ def test_zero_supervision_singleton_keeps_local_mask_and_zero_gradient(rank):
         iter([(raw, None)]), tuple(raw), pad_multiplier=1024, is_vl_model=True, pack_device=torch.device("cpu")
     )
     kwargs = legacy_kwargs(batch)
-    namespace["_attach_mtp_forward_kwargs"](Namespace(enable_mtp_training=True), batch, kwargs)
+    namespace["_attach_mtp_forward_kwargs"](
+        Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False), batch, kwargs
+    )
     labels, mask = kwargs["mtp_kwargs"]["mtp_labels"], kwargs["loss_mask"]
     assert labels.shape == mask.shape == (1, 1108)
     head = CPUHead()
@@ -318,7 +331,10 @@ def test_mtp_metrics_preserve_objective_and_recover_raw_ce(per_token, microbatch
     namespace = {}
     load_functions(ROOT / "relax/backends/megatron/model.py", ["_mtp_metric_scales"], namespace)
     args = Namespace(
-        calculate_per_token_loss=per_token, mtp_num_layers=2, mtp_loss_scaling_factor=0.2, megatron_to_hf_mode="raw"
+        calculate_per_token_loss=per_token,
+        mtp_num_layers=2,
+        mtp_loss_scaling_factor=0.2,
+        megatron_to_hf_mode="raw",
     )
     objective, raw = namespace["_mtp_metric_scales"](args, microbatches, token_tracker=True)
     torch.testing.assert_close(torch.tensor(values) * objective, torch.tensor([0.2, 0.4]))
@@ -329,7 +345,10 @@ def test_mtp_metrics_keep_legacy_normalization_and_handle_zero_scale():
     namespace = {}
     load_functions(ROOT / "relax/backends/megatron/model.py", ["_mtp_metric_scales"], namespace)
     args = Namespace(
-        calculate_per_token_loss=True, mtp_num_layers=2, mtp_loss_scaling_factor=0.2, megatron_to_hf_mode="raw"
+        calculate_per_token_loss=True,
+        mtp_num_layers=2,
+        mtp_loss_scaling_factor=0.2,
+        megatron_to_hf_mode="raw",
     )
     assert namespace["_mtp_metric_scales"](args, 4, token_tracker=False) == (0.25, None)
     args.mtp_loss_scaling_factor = 0
