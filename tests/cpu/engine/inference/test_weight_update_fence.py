@@ -10,7 +10,6 @@ import ray
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from relax.distributed.ray.inference_handle import ManagedRolloutHandle
 from relax.engine.inference.lifecycle import managed_weight_update
 
 
@@ -31,14 +30,11 @@ def _rank(rank: int, rendezvous: str, directory: str, fail: bool | str) -> None:
     class Backend:
         args = SimpleNamespace(rank=rank)
         weight_updater = SimpleNamespace(weight_version="transport-1")
-        rollout_manager = ManagedRolloutHandle(
-            SimpleNamespace(
-                begin_weight_update=SimpleNamespace(remote=begin),
-                end_weight_update=SimpleNamespace(
-                    remote=lambda token, version: Path(directory, f"end-{rank}.txt").write_text(str(version))
-                ),
+        inference_manager = SimpleNamespace(
+            begin_weight_update=SimpleNamespace(remote=begin),
+            end_weight_update=SimpleNamespace(
+                remote=lambda token, version: Path(directory, f"end-{rank}.txt").write_text(str(version))
             ),
-            None,
         )
 
         @managed_weight_update
@@ -101,7 +97,7 @@ def test_managed_fence_publishes_transport_version_after_sync(monkeypatch, trans
 
     class Backend:
         args = SimpleNamespace(rank=0, rollout_id=9999)
-        rollout_manager = ManagedRolloutHandle(owner, None)
+        inference_manager = owner
 
         @managed_weight_update
         def sync(self, *, weight_token):

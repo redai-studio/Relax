@@ -268,7 +268,7 @@ def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
     if args.offload_rollout:
         ray.get(rollout_manager.offload.remote())
 
-    return rollout_manager, num_rollout_per_epoch
+    return rollout_manager, None, num_rollout_per_epoch
 
 
 def create_genrm_manager(args, pg, runtime_env=None):

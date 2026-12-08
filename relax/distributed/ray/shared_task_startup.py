@@ -3,11 +3,11 @@
 """Ordered startup for inference owners sharing a task placement group."""
 
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Any
 
 import ray
 
-from relax.distributed.ray.inference_handle import ManagedRolloutHandle
 from relax.distributed.ray.inference_manager import create_static_inference_manager, rollback_static_inference_manager
 from relax.engine.inference.phase_plans import PHASE_GENERATE, placement_phase
 from relax.engine.inference.phases import PhaseCoordinator
@@ -16,6 +16,13 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+
+async def _switch_owner_memory(rollout: Any, owner: Any, method: str) -> None:
+    if owner == rollout:
+        await rollout.pool_call.remote(method)
+    else:
+        await getattr(owner, method).remote()
 
 
 def _release_shared_owner(args: Any, owner: Any) -> None:
@@ -46,9 +53,8 @@ def start_shared_task(
     args._shared_startup_pending_owners = owners
     try:
         rollout = create_rollout_owner()
-        rollout_memory = ManagedRolloutHandle(rollout, None)
-        ray.get(rollout_memory.offload.remote())
-        phases: dict[str, tuple[Any, ...]] = {PHASE_GENERATE: (rollout_memory,)}
+        ray.get(rollout.pool_call.remote("offload"))
+        phases: dict[str, tuple[Any, ...]] = {PHASE_GENERATE: (rollout,)}
         for role, instance, options in static:
             owner = create_static_inference_manager(
                 instance,
@@ -64,7 +70,7 @@ def start_shared_task(
         # No owner is resident. An explicit empty startup phase makes the first
         # generation switch perform onload rather than an idempotent no-op.
         phases["startup"] = ()
-        coordinator = PhaseCoordinator.remote(phases, "startup")
+        coordinator = PhaseCoordinator.remote(phases, "startup", partial(_switch_owner_memory, rollout))
         args._shared_inference_owners = owners
         del args._shared_startup_pending_owners
         return rollout, tuple(owners[1:]), coordinator

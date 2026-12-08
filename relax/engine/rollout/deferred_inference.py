@@ -230,9 +230,9 @@ class DeferredInferenceSession:
                             float(sample.get_reward_value(self.args))
                         ):
                             raise ValueError(f"Deferred GenRM sample={sample.index} field=reward is not finite")
-                        if sample.train_metadata is None:
-                            sample.train_metadata = {}
-                        sample.train_metadata["_deferred_genrm_reward"] = reward
+                        if sample.metadata is None:
+                            sample.metadata = {}
+                        sample.metadata["_deferred_genrm_reward"] = reward
         if self.opd_manager is None or not deferred_opd_active(self.args):
             return
         async with async_inference_phase(self.args, PHASE_TEACHER):
