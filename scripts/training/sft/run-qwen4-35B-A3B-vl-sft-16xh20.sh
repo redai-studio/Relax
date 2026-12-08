@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Qwen4 VL SFT on 4 x 8 H20-141G with Muon, one MTP layer and DeepEP.
+# Qwen4 VL SFT on 2 x 8 H20-141G with Muon, one MTP layer and DeepEP.
 # The reference environment uses DeepEP and emerging-optimizers 0.3.0 on every worker.
-# MODEL_DIR, DATA_PATH (JSONL) and SAVE_DIR must be visible to all four nodes.
+# MODEL_DIR, DATA_PATH (JSONL) and SAVE_DIR must be visible to both nodes.
 # SAVE_DIR holds native checkpoints. Reuse it to resume the same training run.
 set -euo pipefail
 
@@ -37,7 +37,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOBS_ADDRESS:-http://1
     --runtime-env-json="$RUNTIME_ENV_JSON" -- python3 -m relax.entrypoints.train \
     "${MODEL_ARGS[@]}" --moe-aux-loss-coeff 0 \
     --hf-checkpoint "$MODEL_DIR" --ref-load "$MODEL_DIR" --trust-remote-code --megatron-to-hf-mode bridge \
-    --resource '{"sft":[1,0],"actor":[1,32]}' --actor-num-nodes 4 --actor-num-gpus-per-node 8 \
+    --resource '{"sft":[1,0],"actor":[1,16]}' --actor-num-nodes 2 --actor-num-gpus-per-node 8 \
     --loss-type sft --prompt-data "$DATA_PATH" --input-key messages --tool-key tools \
     --apply-chat-template --apply-chat-template-kwargs '{"add_generation_prompt":false,"preserve_thinking":true}' \
     --multimodal-keys '{"image":"images"}' --image-max-token-num 16384 --sft-image-preprocess-on-rank \
