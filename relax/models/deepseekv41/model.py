@@ -22,8 +22,6 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlock, TransformerBlockSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer
-from megatron.core.typed_torch import apply_module
-from megatron.core.utils import make_viewless_tensor
 
 from .engram import DeepSeekV41Engram
 from .runtime import (
@@ -180,27 +178,16 @@ class V41TransformerBlock(TransformerBlock):
         # V4.1 has no hc_head_fn/base/scale weights to allocate or load.
         return None
 
+    def _contract_hyper_connection_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.shape[-1] != self.config.hidden_size:
+            raise ValueError("DeepSeek V4.1 final layer must contract mHC streams before final normalization.")
+        return hidden_states
+
     def preprocess_for_layer_schedule(self, hidden_states: Any) -> torch.Tensor:
         hidden_states = super().preprocess_for_layer_schedule(hidden_states)
         if self.pre_process and self.v41_initial_plan is not None:
             hidden_states = v41_pack_carry(hidden_states, self.v41_runtime, self.v41_initial_plan)
         return hidden_states
-
-    def postprocess_for_layer_schedule(
-        self,
-        hidden_states: torch.Tensor,
-        *,
-        extract_layer_indices: set[int] | None = None,
-        return_mhc_multistream: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, None]:
-        if self.final_layernorm is not None:
-            if hidden_states.shape[-1] != self.config.hidden_size:
-                raise ValueError("DeepSeek V4.1 final layer must contract mHC streams before final normalization.")
-            hidden_states = apply_module(self.final_layernorm)(hidden_states)
-            hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
-        if not self.pre_process and len(self.layers) == 0 and self.final_layernorm is None:
-            hidden_states = hidden_states.clone()
-        return (hidden_states, None) if return_mhc_multistream else hidden_states
 
 
 def get_v41_spec(
@@ -260,7 +247,7 @@ class DeepSeekV41GPTModel(GPTModel):
         **kwargs: Any,
     ) -> None:
         if not callable(getattr(GPTModel, "_get_transformer_block_class", None)) or not callable(
-            getattr(TransformerBlock, "_build_hyper_connection_output_head", None)
+            getattr(TransformerBlock, "_contract_hyper_connection_output", None)
         ):
             raise RuntimeError(
                 "DeepSeek V4.1 requires the updated Relax Megatron Core patch; rebuild the training image."

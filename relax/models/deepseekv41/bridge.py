@@ -15,10 +15,10 @@ from megatron.bridge.models.conversion.param_mapping import (
     AutoMapping,
     ColumnParallelMapping,
     GatedMLPMapping,
+    HCAlphaMapping,
     ReplicatedMapping,
     RowParallelMapping,
 )
-from megatron.bridge.models.deepseek.deepseek_v4_bridge import _HCAlphaMapping, _HCAlphaSecondaryMapping
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.core.models.gpt import GPTModel
 
@@ -163,9 +163,9 @@ class DeepSeekV41Bridge(MegatronModelBridge):
                 [
                     ReplicatedMapping(prefix + ".mapping_proj.weight", hf + stem + "_fn"),
                     ReplicatedMapping(prefix + ".bias", hf + stem + "_base"),
-                    _HCAlphaMapping(prefix + ".alpha_pre", prefix + ".alpha_post", prefix + ".alpha_res", hf + scale),
-                    _HCAlphaSecondaryMapping(prefix + ".alpha_post", hf + scale, 1),
-                    _HCAlphaSecondaryMapping(prefix + ".alpha_res", hf + scale, 2),
+                    HCAlphaMapping(prefix + ".alpha_pre", hf + scale, 0),
+                    HCAlphaMapping(prefix + ".alpha_post", hf + scale, 1),
+                    HCAlphaMapping(prefix + ".alpha_res", hf + scale, 2),
                 ]
             )
         return MegatronMappingRegistry(*mappings)

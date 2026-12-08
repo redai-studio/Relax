@@ -1,4 +1,5 @@
 # Pinned Bridge 6862ee170a / MCore 4a4de86579. Apply common, then the selected runtime profile.
+# Drop the HCAlphaMapping backport once the pinned Bridge includes NVIDIA-NeMo/Megatron-Bridge#6044.
 # BEGIN common
 diff --git a/megatron/bridge/models/conversion/model_bridge.py b/megatron/bridge/models/conversion/model_bridge.py
 index a7e4a70..cf094fb 100644
@@ -11393,6 +11394,281 @@ diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/tran
              layer_idx = 0
              while layer_idx < self.num_layers_per_pipeline_rank:
 
+diff --git a/megatron/bridge/models/conversion/param_mapping.py b/megatron/bridge/models/conversion/param_mapping.py
+--- a/megatron/bridge/models/conversion/param_mapping.py
++++ b/megatron/bridge/models/conversion/param_mapping.py
+@@ -4340,3 +4340,56 @@
+     k = kv_reshaped[k_slice].reshape(-1, hidden_size)
+     v = kv_reshaped[v_slice].reshape(-1, hidden_size)
+     return k, v
++
++
++class HCAlphaMapping(MegatronParamMapping):
++    """Map a 3-element HF hyper-connection scale tensor to/from Megatron's
++    three separate ``alpha_pre`` / ``alpha_post`` / ``alpha_res`` parameters.
++
++    The HF checkpoint stores the three scaling coefficients stacked along dim 0
++    as ``<layer>.hc_{kind}_scale`` (shape ``[3]``); Megatron keeps them as three
++    independent ``nn.Parameter([1])`` tensors on a single module.
++
++    One :class:`HCAlphaMapping` is registered **per alpha parameter** (index 0, 1,
++    or 2). Import extracts element ``[index:index+1]`` from the HF scale tensor.
++    Only the ``index == 0`` (``alpha_pre``) mapping exports: it gathers all three
++    alphas from the same module and concatenates them back into the ``[3]`` tensor.
++    The ``index != 0`` mappings return ``{}`` on export (the primary already wrote
++    all three), so they exist only to drive the import side and suppress export
++    "no mapping found" warnings.
++
++    This serves both models with a single wrapped ``hyper_connection`` submodule
++    (e.g. GLM-5.3-Flash) and models with separate ``self_attention_hyper_connection`` /
++    ``mlp_hyper_connection`` submodules (e.g. DeepSeek-V4); the caller chooses the
++    ``megatron_param`` path accordingly.
++    """
++
++    def __init__(self, megatron_param: str, hf_param: str, index: int):
++        super().__init__(megatron_param=megatron_param, hf_param=hf_param)
++        self._index = index
++        # index != 0 imports from the shared HF scale tensor but never exports
++        # (the index-0 mapping writes all three alphas). Its HF key collides with
++        # the index-0 key, so skip the strict hf_keys presence check.
++        self.allow_hf_name_mismatch = index != 0
++
++    def resolve(self, captures):
++        resolved_mg, resolved_hf = self._resolve_names(captures)
++        return HCAlphaMapping(resolved_mg, resolved_hf, self._index)
++
++    def hf_to_megatron(self, hf_weights, megatron_module):
++        attr = ("alpha_pre", "alpha_post", "alpha_res")[self._index]
++        return hf_weights[self._index : self._index + 1].to(getattr(megatron_module, attr).device)
++
++    def megatron_to_hf(self, megatron_weights, megatron_module):
++        if self._index != 0:
++            return {}
++        parts = []
++        for attr, weight in (
++            ("alpha_pre", megatron_weights),
++            ("alpha_post", getattr(megatron_module, "alpha_post", None)),
++            ("alpha_res", getattr(megatron_module, "alpha_res", None)),
++        ):
++            parts.append(self.broadcast_from_pp_rank(weight, cache_key=f"{self.hf_param}_{attr}"))
++        if parts[0] is None:
++            return {}
++        return {self.hf_param: torch.cat([self.maybe_dequantize(part).float() for part in parts])}
+diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
+--- a/megatron/core/transformer/transformer_config.py
++++ b/megatron/core/transformer/transformer_config.py
+@@ -1657,6 +1657,10 @@
+     Same sign convention as moe_paged_stash_buffer_size_factor_cuda: positive = avg-based,
+     negative = actual-max; scale = abs(factor)."""
+
++    def _uses_external_contiguous_cp(self) -> bool:
++        """Whether a custom model supplies its own contiguous packed inputs and CP attention."""
++        return False
++
+     def __post_init__(self):
+         """Python dataclass method that is used to modify attributes after initialization.
+         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
+@@ -1790,10 +1794,13 @@
+         if self.cp_partition_mode not in ("zigzag", "contiguous"):
+             raise ValueError(f"Unsupported cp_partition_mode: {self.cp_partition_mode}")
+
++        native_contiguous_cp = (
++            self.cp_partition_mode == "contiguous" and not self._uses_external_contiguous_cp()
++        )
+         if self.cp_partition_mode == "contiguous" and (
+             self.context_parallel_size > 1 or self.dynamic_context_parallel
+         ):
+-            if self.sequence_packing_scheduler is None:
++            if self.sequence_packing_scheduler is None and native_contiguous_cp:
+                 raise ValueError(
+                     "cp_partition_mode='contiguous' with context parallelism requires THD "
+                     "inputs from a sequence_packing_scheduler; BSHD inputs are not supported. "
+@@ -1812,7 +1819,7 @@
+                 )
+
+         if self.context_parallel_size > 1:
+-            if self.cp_partition_mode == "contiguous":
++            if native_contiguous_cp:
+                 if (
+                     self.multi_latent_attention
+                     and self.experimental_attention_variant != "dsv4_hybrid"
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -414,6 +414,8 @@
+         routing_map: torch.Tensor,
+         with_padding_mask: bool = False,
+         packed_seq_params: Optional[PackedSeqParams] = None,
++        *,
++        allow_fusion: bool = True,
+     ):
+         """Apply the auxiliary loss for the given scores and routing map."""
+         aux_loss_coeff = self.get_aux_loss_coeff("aux_loss")
+@@ -438,7 +440,7 @@
+             topk=self.topk,
+             num_experts=self.config.num_moe_experts,
+             moe_aux_loss_coeff=aux_loss_coeff,
+-            fused=self.config.moe_router_fusion,
++            fused=self.config.moe_router_fusion and allow_fusion,
+         )
+
+         probs = self.attach_and_log_load_balancing_loss(
+@@ -465,6 +467,8 @@
+         bsz: int,
+         with_padding_mask: bool = False,
+         packed_seq_params: Optional[PackedSeqParams] = None,
++        *,
++        allow_fusion: bool = True,
+     ):
+         """Apply the sequence-level auxiliary loss for the given scores and routing map.
+
+@@ -499,7 +503,7 @@
+                 topk=self.topk,
+                 num_experts=self.config.num_moe_experts,
+                 moe_aux_loss_coeff=seq_aux_loss_coeff,
+-                fused=self.config.moe_router_fusion,
++                fused=self.config.moe_router_fusion and allow_fusion,
+             )
+             / bsz
+         )
+@@ -526,6 +530,8 @@
+         scores_for_aux_loss: torch.Tensor,
+         routing_map: torch.Tensor,
+         with_padding_mask: bool = False,
++        *,
++        allow_fusion: bool = True,
+     ):
+         """Apply the global auxiliary loss for the given scores and routing map."""
+         global_aux_loss_coeff = self.get_aux_loss_coeff("global_aux_loss")
+@@ -553,7 +559,7 @@
+             topk=self.topk,
+             num_experts=self.config.num_moe_experts,
+             moe_aux_loss_coeff=global_aux_loss_coeff,
+-            fused=self.config.moe_router_fusion,
++            fused=self.config.moe_router_fusion and allow_fusion,
+         )
+
+         probs = self.attach_and_log_load_balancing_loss(
+@@ -857,6 +863,12 @@
+
+         return routing_probs, routing_map
+
++    def _routing_expert_bias(
++        self, logits: torch.Tensor, input_ids: Optional[torch.Tensor]
++    ) -> Optional[torch.Tensor]:
++        """Return a shared [experts] or per-token [tokens, experts] selection bias."""
++        return self.expert_bias
++
+     def routing(
+         self,
+         logits: torch.Tensor,
+@@ -880,6 +892,10 @@
+                 with shape [num_tokens, num_experts], or dense top-k indices with shape
+                 [num_tokens, topk] for supported Flex backends.
+         """
++        expert_bias = self._routing_expert_bias(logits, input_ids)
++        # TE's fused router accepts one expert-bias vector shared by all tokens.
++        allow_fusion = expert_bias is None or expert_bias.ndim == 1
++        fused = self.config.moe_router_fusion and allow_fusion
+         seq_length, bsz = logits.shape[:2]
+         logits = logits.view(-1, self.config.num_moe_experts)
+
+@@ -913,7 +929,7 @@
+                     "Quantile Balancing does not yet support padding masks because the "
+                     "histogram APIs do not accept a valid-token mask."
+                 )
+-            topk_indices_dtype = self._dense_route_indices_dtype()
++            topk_indices_dtype = self._dense_route_indices_dtype() if fused else None
+             topk_indices = (
+                 torch.empty(
+                     (logits.shape[0], self.topk), dtype=topk_indices_dtype, device=logits.device
+@@ -929,8 +945,8 @@
+                 group_topk=self.config.moe_router_group_topk,
+                 scaling_factor=self.config.moe_router_topk_scaling_factor,
+                 score_function=self.score_function,
+-                expert_bias=self.expert_bias,
+-                fused=self.config.moe_router_fusion,
++                expert_bias=expert_bias,
++                fused=fused,
+                 router_replay=self.router_replay,
+                 qb_histogram=self.qb_histogram if accumulate_qb_histogram else None,
+                 qb_bin_bounds=self.qb_bin_bounds if accumulate_qb_histogram else None,
+@@ -979,8 +995,11 @@
+                 logits,
+                 self.topk,
+                 self.score_function,
+-                fused=self.config.moe_router_fusion,
++                fused=fused,
+                 padding_mask=padding_mask,
++            )
++            fusion_override = (
++                {"allow_fusion": False} if self.config.moe_router_fusion and not allow_fusion else {}
+             )
+             probs = self._apply_aux_loss(
+                 probs,
+@@ -988,6 +1007,7 @@
+                 routing_map_for_aux_loss,
+                 with_padding_mask=padding_mask is not None,
+                 packed_seq_params=packed_seq_params,
++                **fusion_override,
+             )
+             probs = self._apply_seq_aux_loss(
+                 probs,
+@@ -997,12 +1017,14 @@
+                 bsz,
+                 with_padding_mask=padding_mask is not None,
+                 packed_seq_params=packed_seq_params,
++                **fusion_override,
+             )
+             probs = self._apply_global_aux_loss(
+                 probs,
+                 scores_for_aux_loss,
+                 routing_map_for_aux_loss,
+                 with_padding_mask=padding_mask is not None,
++                **fusion_override,
+             )
+
+         # Optionally apply expert bias
+diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/transformer/transformer_block.py
+--- a/megatron/core/transformer/transformer_block.py
++++ b/megatron/core/transformer/transformer_block.py
+@@ -418,6 +418,17 @@
+             setattr(self.hc_head_base, 'sequence_parallel', True)
+             setattr(self.hc_head_scale, 'sequence_parallel', True)
+
++    def _contract_hyper_connection_output(self, hidden_states: Tensor) -> Tensor:
++        """Contract the residual streams with this block's learned output head."""
++        return learned_output_contract(
++            hidden_states,
++            self.hc_head_fn,
++            self.hc_head_base,
++            self.hc_head_scale,
++            self.config.num_residual_streams,
++            self.config.layernorm_epsilon,
++        )
++
+     def has_final_layernorm_in_this_stage(self):
+         """
+         Check if this vpp stage contains the final layernorm.
+@@ -524,17 +535,8 @@
+                         len(extract_layer_indices) == 0
+                     ), "Feature extraction is not supported with mHC + MTP."
+                 mhc_multistream = hidden_states
+-            # DSv4 introduced the new output contraction for mHC.
+-            # [s, b, n*C] -> [s, b, C]
+             if not getattr(self.final_layernorm, "contracts_mhc_streams", False):
+-                hidden_states = learned_output_contract(
+-                    hidden_states,
+-                    self.hc_head_fn,
+-                    self.hc_head_base,
+-                    self.hc_head_scale,
+-                    self.config.num_residual_streams,
+-                    self.config.layernorm_epsilon,
+-                )
++                hidden_states = self._contract_hyper_connection_output(hidden_states)
+
+         # Final layer norm.
+         if self.final_layernorm is not None:
 # END common
 # BEGIN cu13
 diff --git a/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py b/megatron/bridge/models/kimi_vl/modeling_kimi_k25_vl.py
