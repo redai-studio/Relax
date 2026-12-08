@@ -417,7 +417,7 @@ class EngineGroup:
             and self.skip_router_registration
             and self.router_ip
             and self.router_port
-            and self.sglang_overrides.get("dp_size", getattr(self.args, "sglang_dp_size", 1)) == 1
+            and self.sglang_overrides.get("dp_size", self.args.sglang_dp_size) == 1
             and parse(sglang_router.__version__) >= parse("0.3.0")
         )
 
@@ -557,6 +557,26 @@ class EngineGroup:
                 key: os.environ.get(key, default_val)
                 for key, default_val in {
                     "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
+                    "SGLANG_QSA_DETERMINISTIC_TOPK": "0",
+                    "SGLANG_QWEN_SHARED_EXPERT_REDUCE_BEFORE_GATE": "0",
+                    "RELAX_QWEN38_FP32_ROUTER": "0",
+                    "RELAX_QWEN_ROUTED_FP32_REDUCE": "0",
+                    "RELAX_SG_ATTN_TP_FP32_REDUCE": "0",
+                    "RELAX_GDN_PREFILL_FP32_PRODUCT": "0",
+                    "RELAX_GDN_DECODE_FP32_PRODUCT": "0",
+                    "RELAX_GDN_NORM_BF16_ROUND": "0",
+                    "RELAX_HC_MCORE_PRECISION": "0",
+                    "RELAX_HC_MCORE_PRECISION_SCOPE": "both",
+                    "RELAX_GDN_MATCH_TRAINING_CONV": "0",
+                    "RELAX_HC_MATCH_TRAINING": "0",
+                    "RELAX_MOE_MCORE_WEIGHTED_ACTIVATION": "0",
+                    "RELAX_QWEN38_PLE_MCORE_GATE": "0",
+                    "RELAX_QWEN38_HC_FIXED_DOWN": "0",
+                    "RELAX_GDN_STABLE_SOFTPLUS": "0",
+                    "RELAX_GDN_PREFILL_BETA_BF16": "0",
+                    "RELAX_GDN_PREFILL_FULLCORE": "0",
+                    "RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT": "0",
+                    "RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT": "0",
                     # Mooncake's default 15000-17000 overlaps allocated HTTP ports
                     # before they bind. Use the upper range reserved by ray-job.sh.
                     "MC_MIN_RPC_PORT": "65001",
@@ -5235,7 +5255,7 @@ def _start_router(
     if (
         getattr(args, "use_rollout_routing_replay", False)
         and not args.debug_train_only
-        and not getattr(args, "load_debug_rollout_data", None)
+        and not args.load_debug_rollout_data
     ):
         # The Ray worker can have a different installation from the driver.
         from relax.backends.sglang.arguments import validate_router_replay_support
@@ -5544,7 +5564,7 @@ def start_rollout_servers(args, pg) -> dict[str, RolloutServer]:
     routers_before = tuple(_LAUNCHED_ROUTER_PROCESSES)
     try:
         servers = _start_rollout_servers_impl(args, pg, groups)
-        if getattr(args, "use_agentic_rollout", False):
+        if args.use_agentic_rollout:
             from relax.agentic.rollout import bind_agentic_router
 
             bind_agentic_router(args.sglang_router_ip, args.sglang_router_port)
@@ -5576,7 +5596,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
     for model_idx, model_cfg in enumerate(config.models):
         model_cfg.resolve(args)
 
-        if model_idx == 0 and getattr(args, "train_backend", None) == "fsdp_turbo":
+        if model_idx == 0 and args.train_backend == "fsdp_turbo":
             for group in model_cfg.engine_groups:
                 if group.worker_type == "placeholder":
                     continue
@@ -5614,7 +5634,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             if decode_count < 2 or any(group.worker_type == "regular" for group in model_cfg.engine_groups):
                 raise ValueError("Managed power-of-two startup requires at least two D engines and only PD groups")
             if any(
-                group.overrides.get("dp_size", getattr(args, "sglang_dp_size", 1)) != 1
+                group.overrides.get("dp_size", args.sglang_dp_size) != 1
                 for group in model_cfg.engine_groups
                 if group.worker_type != "placeholder"
             ):

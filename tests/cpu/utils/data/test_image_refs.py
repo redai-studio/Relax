@@ -265,6 +265,46 @@ def test_producer_and_rebuild_preserve_pixel_values(monkeypatch, tmp_path, size)
     assert torch.equal(rebuilt["image_grid_thw"], produced["image_grid_thw"])
 
 
+@pytest.mark.parametrize("keep_fp32", [False, True], ids=["default-bf16", "preserve-fp32"])
+def test_producer_and_rebuild_honor_image_pixel_precision(monkeypatch, tmp_path, keep_fp32):
+    from relax.utils.data import processor_pool
+
+    source = torch.tensor([[1.001, -1.001, 3.1415]], dtype=torch.float32)
+
+    class ImageProcessor:
+        def __call__(self, images, return_tensors):
+            return {"pixel_values": source.clone(), "image_grid_thw": torch.tensor([[1, 1, 1]])}
+
+    class Processor:
+        image_processor = ImageProcessor()
+
+        def __call__(self, text, images, return_tensors):
+            return {"input_ids": [[1, 2]], **self.image_processor(images, return_tensors)}
+
+    processor = Processor()
+    if keep_fp32:
+        processor._relax_keep_fp32_image_pixels = True
+    monkeypatch.setattr(processor_pool, "_worker_processor", processor)
+    monkeypatch.setattr(processor_pool, "_worker_multimodal_config", None)
+    monkeypatch.setattr(image_rebuild, "_worker_threads_limited", True)
+    path = tmp_path / "image.png"
+    Image.new("RGB", (2, 2)).save(path)
+    tokens, produced = processor_pool.process_sample_from_paths_in_worker(
+        "prompt", {"image": [str(path)]}, {"return_tensors": "pt"}
+    )
+    descriptor = build_image_ref_descriptor(
+        [str(path)], produced["pixel_values"], produced["image_grid_thw"], HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND
+    )
+    rebuilt, _ = image_rebuild.build_image_features_in_worker(descriptor)
+    expected = source if keep_fp32 else torch.tensor([[1.0, -1.0, 3.140625]], dtype=torch.bfloat16)
+    assert tokens == [1, 2]
+    for result in (produced, rebuilt):
+        assert result["pixel_values"].dtype == expected.dtype
+        assert result["pixel_values"].is_shared()
+        torch.testing.assert_close(result["pixel_values"], expected, rtol=0, atol=0)
+        assert result["image_grid_thw"].dtype == torch.int64
+
+
 class _FakeFuture:
     def __init__(self, produce):
         self._produce = produce

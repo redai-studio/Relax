@@ -49,6 +49,13 @@ from tests.cpu.backends.megatron.test_score_centering_loss import _backend
 )
 def test_validation_rejects_unsupported_loss_and_streaming_contracts(options, error):
     args = SimpleNamespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
+        opd_log_prob_top_k=0,
         **{
             "use_chunkflow": True,
             "chunkflow_chunk_size": 128,
@@ -135,6 +142,13 @@ def _dense_reference(logits, mode):
 def test_unit_loss_and_gradients_match_unchunked_native_slicing(native_loss, mode, chunk_size):
     parent = _parent(mode)
     args = SimpleNamespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
+        opd_log_prob_top_k=0,
         loss_type="policy_loss" if mode == "rl" else "sft",
         task_type="causal_lm",
         advantage_estimator=None,

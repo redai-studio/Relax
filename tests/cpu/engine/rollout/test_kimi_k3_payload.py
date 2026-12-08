@@ -66,7 +66,8 @@ def test_generate_keeps_training_ids_separate_and_resumes_rollout_ids(monkeypatc
     async def encode(images):
         return {"image_data": ["encoded"]}, 0.0
 
-    async def post(url, payload, headers=None, *, fail_fast_no_workers=False):
+    async def post(url, payload, headers=None, *, fail_fast_no_workers=False, max_retries):
+        assert max_retries == 1
         payloads.append({**payload, "input_ids": payload["input_ids"].copy()})
         return {"text": "a", "meta_info": {"output_token_logprobs": [(-0.1, 97)], "finish_reason": {"type": "abort"}}}
 
@@ -74,6 +75,7 @@ def test_generate_keeps_training_ids_separate_and_resumes_rollout_ids(monkeypatc
     monkeypatch.setattr(rollout, "_encode_multimodal_inputs", encode)
     monkeypatch.setattr(rollout, "post", post)
     args = SimpleNamespace(
+        use_opd=False,
         ci_test=False,
         fully_async=False,
         sglang_router_ip="localhost",
@@ -85,6 +87,7 @@ def test_generate_keeps_training_ids_separate_and_resumes_rollout_ids(monkeypatc
         lora_adapter_mode=False,
         sglang_router_policy="cache_aware",
         sglang_speculative_algorithm=None,
+        advantage_estimator="grpo",
     )
     sample = Sample(
         prompt=original, multimodal_inputs={"images": [object()] if has_image else [], "videos": [], "audio": []}

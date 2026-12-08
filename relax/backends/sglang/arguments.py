@@ -330,9 +330,14 @@ def validate_router_replay_support() -> None:
 
 
 def validate_args(args):
+    if getattr(args, "router_decode_policy", None) == "session_least_load" and not (
+        args.use_agentic_rollout and getattr(args, "agentic_session_lifecycle", False)
+    ):
+        raise ValueError("session_least_load requires agentic rollout with Session lifecycle cleanup")
+
     if (
         getattr(args, "use_rollout_routing_replay", False)
-        and not getattr(args, "debug_train_only", False)
+        and not args.debug_train_only
         and not getattr(args, "load_debug_rollout_data", None)
         and not args.sglang_router_ip
     ):

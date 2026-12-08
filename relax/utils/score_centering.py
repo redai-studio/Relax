@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pybase64
 
+from relax.utils.data.image_capture import validate_image_features
 from relax.utils.types import Sample
 
 
@@ -19,7 +20,7 @@ _PROBABILITY_TOLERANCE = 1e-5
 
 
 def score_centering_enabled(args: Any) -> bool:
-    return getattr(args, "advantage_estimator", None) == "score_centering"
+    return args.advantage_estimator == "score_centering"
 
 
 def resolve_score_centering_vocab_size(args: Any) -> int:
@@ -431,20 +432,7 @@ def append_score_centering_candidates(
 def validate_score_centering_sample(sample: Sample, k: int, *, vocab_size: int | None = None) -> None:
     context = f"Score Centering sample {sample.index}"
 
-    def has_content(value: Any) -> bool:
-        if value is None:
-            return False
-        if hasattr(value, "numel"):
-            return value.numel() > 0
-        if hasattr(value, "__len__"):
-            return len(value) > 0
-        return True
-
-    media = sample.multimodal_inputs or {}
-    if any(has_content(media.get(key)) for key in ("images", "videos", "audio", "audios")) or any(
-        has_content(value) for value in (sample.multimodal_train_inputs or {}).values()
-    ):
-        raise ValueError(f"{context}: Score Centering currently requires text-only training inputs")
+    validate_image_features(sample.multimodal_inputs, sample.multimodal_train_inputs)
     if k <= 0 or (vocab_size is not None and k > vocab_size):
         raise ValueError(f"{context}: candidate count must lie in [1, real vocabulary size]")
     ids, logprobs = (getattr(sample, field, None) for field in SCORE_CENTERING_FIELDS)

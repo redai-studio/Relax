@@ -934,10 +934,7 @@ def get_batch(
         and not getattr(args, "mtp_only_training", False)
         and not getattr(args, "overlap_moe_expert_parallel_comm", False)
         # CP selection requires chunking. The standalone head cannot defer DDP bucket completion.
-        and (
-            getattr(args, "sft_chunked_logits", False)
-            or (cp_size == 1 and not getattr(args, "overlap_grad_reduce", False))
-        )
+        and (args.sft_chunked_logits or (cp_size == 1 and not getattr(args, "overlap_grad_reduce", False)))
     ):
         from .selective_logits import (
             prepare_selective_logits,
@@ -993,7 +990,10 @@ def get_batch(
                     total - response
                     for total, response in zip(batch["total_lengths"], batch["response_lengths"], strict=True)
                 ]
+    # SC candidate tables stay on the host until the loss stage consumes them.
+    host_topk = {key: batch.pop(key) for key in ("rollout_topk_token_ids", "rollout_topk_log_probs") if key in batch}
     batch = move_tensors_to_device(batch, batch["tokens"].device)
+    batch.update(host_topk)
     if pack_device is not None:
         batch = PrepackedBatch(batch)
     if getattr(get_args(), "_relax_qwen35_optimized", False):

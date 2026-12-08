@@ -18,6 +18,8 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
     env = os.environ.copy()
     for name in (
         "CONTEXT_LENGTH",
+        "QWEN38_BACKEND_PROFILE",
+        "LOAD_DIR",
         "DATA_MODE",
         "RESUME",
         "EXP_NAME",
@@ -42,11 +44,37 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
         SUBMISSION_ID="recipe-test-job",
     )
     env.update(overrides)
+    # These cases exercise recipe/manifest behavior, not the external GPU cluster.
+    # Intercept only the architecture probe; all actual recipe Python still runs.
+    import shlex
+    import sys
+
+    shim = tmp_path / "python-boundary"
+    shim.mkdir(exist_ok=True)
+    executable = shim / "python3"
+    probe = ROOT / "scripts/tools/validate_mok_architecture.py"
+    probe_code = (
+        "import json,os\nfrom pathlib import Path\n"
+        "if path := os.environ.get('CAPTURE_ARCHITECTURE_PROBE'):\n"
+        " Path(path).write_text(json.dumps({'address':os.environ.get('RAY_ADDRESS')}))\n"
+    )
+    executable.write_text(
+        f'#!/bin/sh\nif [ "$1" = {shlex.quote(str(probe))} ]; then '
+        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(probe_code)}; fi\n"
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    executable.chmod(0o755)
+    env["PATH"] = str(shim) + os.pathsep + env["PATH"]
     return subprocess.run(["bash", str(SCRIPTS / script), *extra], env=env, capture_output=True, text=True, timeout=60)
 
 
 def option(argv, name):
-    return argv[len(argv) - 1 - argv[::-1].index(name) + 1]
+    values = [
+        arg.split("=", 1)[1] if arg.startswith(name + "=") else argv[i + 1]
+        for i, arg in enumerate(argv)
+        if arg == name or arg.startswith(name + "=")
+    ]
+    return values[-1]
 
 
 def parse_recipe_args(monkeypatch, payload):
@@ -74,8 +102,8 @@ def parse_recipe_args(monkeypatch, payload):
         ("1m", 1048576, 16, 32768, "adaptive"),
     ],
 )
-def test_recipe_cli_and_real_parser(tmp_path, monkeypatch, context, seq, cp, budget, mode):
-    result = run_recipe(tmp_path, CONTEXT_LENGTH=context)
+def test_native_recipe_cli_and_real_parser(tmp_path, monkeypatch, context, seq, cp, budget, mode):
+    result = run_recipe(tmp_path, CONTEXT_LENGTH=context, QWEN38_BACKEND_PROFILE="native")
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     argv, env = payload["argv"], payload["runtime_env"]["env_vars"]
@@ -131,10 +159,11 @@ def test_wrappers_and_argument_forwarding(tmp_path, script, context):
         ({"CONTEXT_LENGTH": "unknown"}, "CONTEXT_LENGTH must"),
         ({"MAX_TOKENS_PER_GPU": "0"}, "Require positive"),
         ({"MAX_TOKENS_PER_GPU": "65537"}, "Require positive"),
-        ({"CONTEXT_LENGTH": "1m", "MAX_TOKENS_PER_GPU": "65537"}, "Require positive"),
+        ({"CONTEXT_LENGTH": "1m", "MAX_TOKENS_PER_GPU": "131073"}, "Require positive"),
         ({"RESUME": "yes"}, "RESUME must"),
         ({"RESUME": "1"}, "Set EXP_NAME"),
         ({"RESUME": "1", "EXP_NAME": "saved"}, "original checkpoint tracker"),
+        ({"RELAX_SKIP_NONFINITE_GRAD": "1"}, "incompatible with MoK/FSDP"),
     ],
 )
 def test_invalid_recipe_rejected_without_submission(tmp_path, overrides, fragment):
@@ -156,6 +185,7 @@ def test_checkpoint_identity_and_resume_scheduler(tmp_path):
     capture = tmp_path / "ray.json"
     result = run_recipe(
         tmp_path,
+        QWEN38_BACKEND_PROFILE="native",
         DRY_RUN="0",
         EXP_NAME="saved",
         SAVE_INTERVAL="100",
@@ -169,16 +199,23 @@ def test_checkpoint_identity_and_resume_scheduler(tmp_path):
     checkpoint = tmp_path / "save/saved"
     assert (checkpoint / "recipe-config.json").is_file()
     (checkpoint / "latest_checkpointed_iteration.txt").write_text("99\n")
-    fresh = run_recipe(tmp_path, EXP_NAME="saved")
+    fresh = run_recipe(tmp_path, QWEN38_BACKEND_PROFILE="native", EXP_NAME="saved")
     assert fresh.returncode != 0 and "Checkpoint already exists" in fresh.stderr
-    resumed = run_recipe(tmp_path, RESUME="1", EXP_NAME="saved", NUM_STEPS="210", extra=("--ckpt-step", "99"))
+    resumed = run_recipe(
+        tmp_path,
+        QWEN38_BACKEND_PROFILE="native",
+        RESUME="1",
+        EXP_NAME="saved",
+        NUM_STEPS="210",
+        extra=("--ckpt-step", "99"),
+    )
     assert resumed.returncode == 0, resumed.stderr
     argv = json.loads(resumed.stdout)["argv"]
     assert "--use-checkpoint-opt_param-scheduler" in argv
     assert option(argv, "--ckpt-step") == "99"
     assert option(argv, "--num-rollout") == "210"
     for changed in ({"CONTEXT_LENGTH": "1m"}, {"GBS": "16"}, {"SEED": "1"}, {"MAX_TOKENS_PER_GPU": "32768"}):
-        mismatch = run_recipe(tmp_path, RESUME="1", EXP_NAME="saved", **changed)
+        mismatch = run_recipe(tmp_path, QWEN38_BACKEND_PROFILE="native", RESUME="1", EXP_NAME="saved", **changed)
         assert mismatch.returncode != 0 and "differs from the saved" in mismatch.stderr
 
 
@@ -237,7 +274,7 @@ def test_legacy_checkpoint_preserves_selective_logits_across_resumes(tmp_path, c
     flag, opposite = "--sft-selective-logits", "--no-sft-selective-logits"
     if not enabled:
         flag, opposite = opposite, flag
-    resume = dict(CONTEXT_LENGTH=context, RESUME="1", EXP_NAME="saved")
+    resume = dict(CONTEXT_LENGTH=context, QWEN38_BACKEND_PROFILE="native", RESUME="1", EXP_NAME="saved")
 
     if history in ("missing", "truncated"):
         unknown = run_recipe(tmp_path, extra=common_args, **resume)
@@ -315,7 +352,8 @@ def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
     assert ("--no-wait" in submitted) == bool(no_wait)
 
 
-def test_node_discovery_and_submission_share_ray_address(tmp_path):
+@pytest.mark.parametrize("core_address", ["192.0.2.20:6379", "http://192.0.2.20:8265"])
+def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address):
     # Run the real shared entrypoint; replace only external executables. No Ray
     # service, GPU query, cleanup, or kernel-cache agent is started by this test.
     binary = tmp_path / "bin"
@@ -337,6 +375,7 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path):
     jq.chmod(0o755)
     capture = tmp_path / "ray.jsonl"
     address = "http://192.0.2.20:8265"
+    probe_capture = tmp_path / "probe.json"
     result = run_recipe(
         tmp_path,
         DRY_RUN="0",
@@ -345,6 +384,8 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path):
         RELAX_KERNEL_CACHE_DIR="",
         RAY_NO_WAIT="1",
         RAY_API_SERVER_ADDRESS=address,
+        RAY_ADDRESS=core_address,
+        CAPTURE_ARCHITECTURE_PROBE=str(probe_capture),
         CAPTURE_RAY=str(capture),
         PATH=str(binary) + os.pathsep + os.environ["PATH"],
     )
@@ -352,6 +393,7 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path):
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
     assert [call["argv"][:2] for call in calls] == [["list", "nodes"], ["job", "submit"]]
     assert all(call["address"] == address for call in calls)
+    assert json.loads(probe_capture.read_text())["address"] == core_address
 
 
 @pytest.mark.parametrize(
@@ -402,3 +444,130 @@ def test_original_qwen38_sft_launcher_keeps_existing_packing(tmp_path):
     assert "--qwen38-sft-mok-packing" not in payload["argv"]
     assert option(payload["argv"], "--pipeline-model-parallel-size") == "4"
     assert "RELAX_QSA_EXACT_FRESH_MODE" not in json.loads(option(payload["argv"], "--train-env-vars"))
+
+
+@pytest.mark.parametrize("context,sequence", [("128k", 131072), ("256k", 262144), ("512k", 524288), ("1m", 1048576)])
+def test_default_recipe_uses_real_parser_without_hybridep(tmp_path, monkeypatch, context, sequence):
+    result = run_recipe(tmp_path, CONTEXT_LENGTH=context, RELAX_HYBRID_EP_COMMIT="")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert not (tmp_path / "save").exists()
+    args = parse_recipe_args(monkeypatch, payload)
+    assert (args.seq_length, args.pipeline_model_parallel_size, args.context_parallel_size) == (sequence, 1, 8)
+    assert args.use_megatron_fsdp and args.data_parallel_sharding_strategy == "optim_grads_params"
+    assert args.ckpt_format == "fsdp_dtensor" and not args.gradient_accumulation_fusion
+    assert args.moe_megakernel_backend == "mok"
+    assert args.moe_megakernel_backend_config["fsdp_bf16"] is True
+    assert args.moe_megakernel_backend_config["fixed_num_local_tokens"] == sequence // 8
+
+
+def test_mok_resume_preserves_training_horizon_and_allows_separate_output(tmp_path):
+    executable = tmp_path / "bin/ray"
+    executable.parent.mkdir()
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    settings = dict(CONTEXT_LENGTH="512k")
+    created = run_recipe(
+        tmp_path,
+        DRY_RUN="0",
+        EXP_NAME="reference",
+        SAVE_INTERVAL="180",
+        NUM_STEPS="200",
+        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
+        **settings,
+    )
+    assert created.returncode == 0, created.stderr
+    source = tmp_path / "save/reference"
+    (source / "latest_checkpointed_iteration.txt").write_text("199\n")
+    resumed = run_recipe(
+        tmp_path,
+        RESUME="1",
+        EXP_NAME="resumed",
+        LOAD_DIR=str(source),
+        NUM_STEPS="200",
+        extra=("--ckpt-step", "179"),
+        **settings,
+    )
+    assert resumed.returncode == 0, resumed.stderr
+    payload = json.loads(resumed.stdout)
+    assert option(payload["argv"], "--load") == str(source)
+    assert option(payload["argv"], "--ckpt-step") == "179"
+    assert not (tmp_path / "save/resumed").exists()
+    for changed in (
+        {"NUM_STEPS": "210"},
+        {"RELAX_QWEN38_HC_HEAD_RECOMPUTE": "0"},
+        {"QWEN38_BACKEND_PROFILE": "native"},
+    ):
+        invalid = run_recipe(tmp_path, RESUME="1", EXP_NAME="resumed", LOAD_DIR=str(source), **settings, **changed)
+        assert invalid.returncode != 0 and "differs from the saved" in invalid.stderr
+
+
+@pytest.mark.parametrize("profile", ["native", "mok-fsdp-bf16"])
+def test_resume_accepts_symlink_to_existing_output(tmp_path, profile):
+    executable = tmp_path / "bin/ray"
+    executable.parent.mkdir()
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    settings = dict(
+        DRY_RUN="0",
+        EXP_NAME="saved",
+        SAVE_INTERVAL="100",
+        QWEN38_BACKEND_PROFILE=profile,
+        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
+    )
+    created = run_recipe(tmp_path, **settings)
+    assert created.returncode == 0, created.stderr
+    source = tmp_path / "save/saved"
+    (source / "latest_checkpointed_iteration.txt").write_text("99\n")
+    manifest = source / "recipe-config.json"
+    original = manifest.read_bytes()
+    alias = tmp_path / "checkpoint-alias"
+    alias.symlink_to(source, target_is_directory=True)
+    resumed = run_recipe(tmp_path, RESUME="1", LOAD_DIR=str(alias), **settings)
+    assert resumed.returncode == 0, resumed.stderr
+    assert manifest.read_bytes() == original
+
+
+@pytest.mark.parametrize("extra", [("--save-interval", "200"), ("--save-interval=200",)])
+def test_mok_resume_allows_cli_save_interval_change(tmp_path, extra):
+    executable = tmp_path / "bin/ray"
+    executable.parent.mkdir()
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    created = run_recipe(
+        tmp_path,
+        DRY_RUN="0",
+        EXP_NAME="reference",
+        SAVE_INTERVAL="180",
+        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
+        extra=("--save-interval", "180"),
+    )
+    assert created.returncode == 0, created.stderr
+    source = tmp_path / "save/reference"
+    (source / "latest_checkpointed_iteration.txt").write_text("179\n")
+    # Legacy 95d9e9d manifests duplicate CLI extras alongside semantic profile.argv.
+    manifest = source / "recipe-config.json"
+    legacy = json.loads(manifest.read_text())
+    legacy["extra_args"] = ["--save-interval", "180"]
+    # Pre-migration MoK/FSDP manifests stored the CE choices as worker features.
+    legacy.pop("sft_selective_logits")
+    legacy["profile"].pop("cross_entropy_backend")
+    legacy["profile"]["features"].update(RELAX_SFT_SELECTIVE_LOGITS="0", RELAX_SFT_FUSED_LINEAR_CE="1")
+    manifest.write_text(json.dumps(legacy))
+    (source / "logs/effective-config.json").unlink()
+    settings = dict(RESUME="1", EXP_NAME="resumed", LOAD_DIR=str(source), SAVE_INTERVAL="200")
+    resumed = run_recipe(tmp_path, extra=extra, **settings)
+    assert resumed.returncode == 0, resumed.stderr
+    argv = json.loads(resumed.stdout)["argv"]
+    assert option(argv, "--save-interval") == "200"
+    assert "--no-sft-selective-logits" in argv
+    assert option(argv, "--cross-entropy-backend") == "fused_linear_ce"
+    assert json.loads(manifest.read_text()) == legacy
+    changed = run_recipe(tmp_path, extra=(*extra, "--sft-selective-logits"), **settings)
+    assert changed.returncode != 0 and "differs from the saved" in changed.stderr
+    changed = run_recipe(tmp_path, extra=(*extra, "--lr", "1e-4"), **settings)
+    assert changed.returncode != 0 and "differs from the saved" in changed.stderr
+    worker_env = '{"RELAX_QWEN38_QSA_SELECTOR_BACKEND":"torch"}'
+    for override in (("--train-env-vars", worker_env), (f"--train-env-vars={worker_env}",)):
+        changed = run_recipe(tmp_path, extra=(*extra, *override), **settings)
+        assert changed.returncode != 0 and "differs from the saved" in changed.stderr

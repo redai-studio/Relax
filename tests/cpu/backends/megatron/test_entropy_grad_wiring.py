@@ -31,6 +31,12 @@ def test_get_log_probs_and_entropy_wires_entropy_grad(
     monkeypatch.setattr(loss_module.mpu, "get_tensor_model_parallel_group", lambda: None)
 
     args = Namespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
         custom_pg_loss_reducer_function_path=None,
         recompute_loss_function=False,
         recompute_loss_function_use_reentrant=True,
@@ -80,6 +86,13 @@ def test_policy_checkpoint_entropy_matches_eager(monkeypatch, coef, reentrant, r
     kernel = Mock(wraps=loss_module.calculate_log_probs_and_entropy)
     monkeypatch.setattr(loss_module, "calculate_log_probs_and_entropy", kernel)
     args = Namespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
+        opd_log_prob_top_k=0,
         custom_pg_loss_reducer_function_path=None,
         recompute_loss_function=False,
         loss_type="policy_loss",
@@ -146,6 +159,12 @@ def test_sft_chunked_lm_head_matches_log_softmax_gradients(monkeypatch: pytest.M
     loss_weights = torch.tensor([0.25, -0.5, 1.5, 0.75], dtype=torch.float32)
     temperature = 0.7
     args = Namespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
         custom_pg_loss_reducer_function_path=None,
         recompute_loss_function=False,
         recompute_loss_function_use_reentrant=True,
@@ -201,6 +220,12 @@ def test_sft_chunked_allgather_cp_padding_rank_keeps_graph(monkeypatch: pytest.M
     weight = torch.ones(5, 3, dtype=torch.bfloat16, requires_grad=True)
     tokens = torch.tensor([2, 4, 1, 3, 2], dtype=torch.long)
     args = Namespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
         custom_pg_loss_reducer_function_path=None,
         recompute_loss_function_use_reentrant=True,
         allgather_cp=True,

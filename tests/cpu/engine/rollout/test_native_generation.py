@@ -143,6 +143,7 @@ def test_convert_samples_to_train_data_numeric_row_only():
         n_samples_per_prompt=2,
         grpo_std_normalization=False,
         sampling_config=None,
+        train_backend="megatron",
     )
     samples = [
         _sample(0, 0, 7, 1.0),
@@ -182,6 +183,7 @@ def test_convert_samples_to_train_data_uses_normalized_advantages():
         n_samples_per_prompt=2,
         grpo_std_normalization=False,
         sampling_config=None,
+        train_backend="megatron",
     )
     samples = [_sample(0, 0, 7, 1.0), _sample(0, 1, 7, 3.0)]
 
@@ -194,7 +196,9 @@ def test_convert_samples_to_train_data_accepts_processed_rewards(monkeypatch):
     from relax.utils import utils
 
     monkeypatch.setattr(utils, "post_process_rewards", lambda _args, _samples: [-1.0, 1.0])
-    args = SimpleNamespace(debug_train_only=True, sampling_config=None)
+    args = SimpleNamespace(
+        debug_train_only=True, sampling_config=None, advantage_estimator="grpo", train_backend="megatron"
+    )
     samples = [_sample(0, 0, 7, 1.0), _sample(0, 1, 7, 3.0)]
 
     row = ng.convert_samples_to_train_data(args, samples)

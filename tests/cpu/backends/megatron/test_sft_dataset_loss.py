@@ -15,6 +15,7 @@ from tests.cpu.backends.megatron.test_score_centering_loss import _backend
 
 def _args(**overrides):
     values = dict(
+        opd_log_prob_top_k=0,
         loss_type="sft",
         task_type="causal_lm",
         advantage_estimator=None,

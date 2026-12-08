@@ -41,6 +41,13 @@ from relax.engine.rollout.request_permit import GenerationAborted, InferencePerm
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
 from relax.utils.async_utils import run
 from relax.utils.data.data import Dataset
+from relax.utils.data.image_capture import (
+    get_image_token_id,
+    image_inputs,
+    validate_image_features,
+    validate_image_input_ids,
+    validate_prompt_token_ids,
+)
 from relax.utils.data.processing_utils import (
     async_encode_audio_for_rollout_engine,
     async_encode_image_for_rollout_engine,
@@ -59,12 +66,6 @@ from relax.utils.http_utils import (
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
-from relax.utils.opd.opd_multimodal import (
-    get_image_token_id,
-    image_inputs,
-    validate_image_input_ids,
-    validate_prompt_token_ids,
-)
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.score_centering import (
@@ -432,8 +433,11 @@ async def _generate(
     _has_media = sample.multimodal_inputs is not None and any(
         sample.multimodal_inputs.get(k) for k in ("images", "videos", "audio")
     )
-    native_image_opd = opd_enabled and _has_media
-    if native_image_opd:
+    image_sc = _has_media and not evaluation and score_centering_enabled(args)
+    if image_sc and (not getattr(args, "multimodal_keys", None) or state.processor is None):
+        raise ValueError("Image Score Centering requires image keys and a training processor")
+    verify_image_prefix = (opd_enabled and _has_media) or image_sc
+    if verify_image_prefix:
         image_inputs(sample.multimodal_inputs)
     from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
 
@@ -449,6 +453,8 @@ async def _generate(
         )
     else:
         processor_prompt_ids = tokenizer_prompt_ids
+    if image_sc:
+        validate_image_features(sample.multimodal_inputs, sample.multimodal_train_inputs)
 
     if len(sample.response) > 0:
         sampling_params["max_new_tokens"] -= len(sample.tokens) - len(processor_prompt_ids)
@@ -507,7 +513,7 @@ async def _generate(
         if not sample.rollout_tokens:
             sample.rollout_tokens = tokenizer_prompt_ids
 
-    if native_image_opd:
+    if verify_image_prefix:
         validate_image_input_ids(
             payload["input_ids"],
             sample.tokens,
@@ -552,7 +558,7 @@ async def _generate(
             vocab_size=resolve_score_centering_vocab_size(args),
             return_support_complete=True,
         )
-    if native_image_opd:
+    if verify_image_prefix:
         validate_prompt_token_ids(output, sample.tokens)
 
     captured_replay_tokens = None
@@ -574,13 +580,13 @@ async def _generate(
         # Keep an independent copy to detect in-place token sanitization.
         sc_tokens_before_sanitization = list(new_response_tokens)
 
-    if native_image_opd:
+    if verify_image_prefix:
         media_token_ids = {
             getattr(state.tokenizer, name, None) for name in ("image_token_id", "audio_token_id", "video_token_id")
         }
         media_token_ids.add(get_image_token_id(state.processor, state.tokenizer))
         if any(token in media_token_ids for token in new_response_tokens):
-            raise ValueError("Native image OPD cannot replace sampled media tokens; configure a stop token.")
+            raise ValueError("Image rollout cannot replace sampled media tokens; configure a stop token.")
 
     captured_replay_tokens = replay_producer.capture_tokens_before_normalization(
         sample.tokens, new_response_tokens, state.tokenizer, state.processor, evaluation=evaluation
@@ -1228,6 +1234,7 @@ async def _generate_rollout_async(
                     metric_gatherer.on_dynamic_filter_drop(reason=dynamic_filter_output.reason)
                     state.remaining_batch_size -= 1
                     continue
+                metric_gatherer.on_group_accepted()
 
             # Commit completed groups up to the target. Surplus and aborted
             # groups may survive this step only in explicit off-policy modes.
@@ -1427,6 +1434,7 @@ async def _generate_rollout_async(
                 await replay_data_manager.discard_async(group)
                 metric_gatherer.on_dynamic_filter_drop(reason=dynamic_filter_output.reason)
                 continue
+            metric_gatherer.on_group_accepted()
         aborted_samples.append(group)
     if aborted_samples:
         logger.info(
@@ -1461,6 +1469,8 @@ async def _generate_rollout_async(
         f"aborted={len(aborted_samples) - len(carried_surplus)}"
     )
 
+    delivered_groups = total_transfer_samples
+
     # When dynamic global batch size is enabled, extract fully-completed groups
     # from aborted_samples and send them to training instead of carrying over.
     if args.partial_rollout and args.use_dynamic_global_batch_size:
@@ -1490,10 +1500,12 @@ async def _generate_rollout_async(
                 )
                 transfer_tasks.append(transfer_task)
                 await asyncio.shield(transfer_task)
+                delivered_groups += len(accepted)
             logger.info(f"Transferred {len(accepted)} extra completed groups to training ")
 
     global CURRENT_ROLLOUT_BATCH
     filter_metrics = metric_gatherer.collect()
+    filter_metrics["rollout/groups_delivered"] = delivered_groups
     if teacher_routing_enabled:
         filter_metrics.update(state.opd_manager.response_stats.metrics())
     if CURRENT_ROLLOUT_BATCH:

@@ -32,7 +32,7 @@ def _local_hidden(hidden, lengths, padded, cp_size, rank):
     return torch.cat(result).unsqueeze(0)
 
 
-@pytest.mark.parametrize("cp_size", [1, 2, 4])
+@pytest.mark.parametrize("cp_size", [1, 2, 4, 8])
 @pytest.mark.parametrize("chunked,recompute", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_vl_cp_sft_loss_gradients_and_eval_match_unpartitioned(monkeypatch, cp_size, chunked, recompute, dynamic):
@@ -65,6 +65,13 @@ def test_vl_cp_sft_loss_gradients_and_eval_match_unpartitioned(monkeypatch, cp_s
     )
     expected_grads = torch.autograd.grad(ref, (hidden, weight), retain_graph=True)
     args = Namespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
+        opd_log_prob_top_k=0,
         recompute_loss_function_use_reentrant=True,
         qkv_format="thd",
         loss_type="sft",
@@ -92,6 +99,22 @@ def test_vl_cp_sft_loss_gradients_and_eval_match_unpartitioned(monkeypatch, cp_s
         reducer = cp_utils.get_sum_of_sample_mean(**metadata, calculate_per_token_loss=True)
         local_hidden = _local_hidden(hidden, lengths, padded, cp_size, rank)
         local_logits = local_hidden @ weight.T
+        if cp_size > 1:
+            response_source = local_hidden if chunked else local_logits
+            response_chunks = loss_module.get_responses(
+                response_source,
+                args=args,
+                unconcat_tokens=tokens,
+                total_lengths=lengths,
+                response_lengths=lengths,
+                padded_total_lengths=padded,
+                cp_output_is_zigzag=True,
+                dynamic_cp_size=cp_size if dynamic else None,
+                dynamic_cp_rank=rank if dynamic else None,
+            )
+            for response_rows, _ in response_chunks:
+                if response_rows.numel():
+                    assert response_rows.untyped_storage().data_ptr() == response_source.untyped_storage().data_ptr()
         if chunked:
             value, _ = loss_module.sft_loss_function_chunked(
                 args, batch, local_hidden, reducer, lm_head_forward=lambda h: (h @ weight.T, None)
@@ -157,6 +180,13 @@ def test_cp_chunked_sft_projects_only_supported_row_shapes(monkeypatch, mxfp8):
     model = torch.nn.Module()
     model.output_layer = head = Head()
     args = Namespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
+        opd_log_prob_top_k=0,
         qkv_format="thd",
         loss_type="sft",
         advantage_estimator=None,
@@ -196,6 +226,13 @@ def test_contiguous_allgather_layout_is_preserved_without_bridge_metadata(monkey
     monkeypatch.setattr(loss_module.mpu, "get_context_parallel_world_size", lambda: 2)
     monkeypatch.setattr(loss_module.mpu, "get_context_parallel_rank", lambda: 1)
     args = Namespace(
+        opd_norm_mode="tail",
+        opd_log_prob_min_clamp=None,
+        opd_loss_coef=0.0,
+        opd_kl_coef=1.0,
+        opd_fkl_entropy_threshold=0.8,
+        opd_teacher_key=None,
+        opd_log_prob_top_k=0,
         recompute_loss_function_use_reentrant=True,
         qkv_format="thd",
         loss_type="sft",

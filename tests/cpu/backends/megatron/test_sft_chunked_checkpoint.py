@@ -38,6 +38,7 @@ def _setup(monkeypatch, chunk_size, temperature):
         recompute_loss_function_use_reentrant=True,
         qkv_format="thd",
         cross_entropy_backend="native",
+        opd_log_prob_top_k=0,
         sft_logits_chunk_size=chunk_size,
         rollout_temperature=temperature,
         entropy_coef=0,

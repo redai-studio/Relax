@@ -69,6 +69,7 @@ def log_perf_data_raw(
                 lora_rank=getattr(args, "lora_rank", 0),
                 freeze_params_name_list=getattr(args, "freeze_params_name_list", None),
                 only_train_params_name_list=getattr(args, "only_train_params_name_list", None),
+                qsa_indexer_loss_coeff=getattr(args, "qsa_indexer_loss_coeff", 0.0),
             )
             for name in ("enable_mtp_training", "mtp_num_layers", "mtp_detach_paths", "mtp_only_training"):
                 if hasattr(args, name):

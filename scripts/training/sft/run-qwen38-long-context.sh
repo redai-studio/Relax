@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Native SFT 512k/1m recipes on 32 GPUs: TP1/PP2/EP8, CP8 or CP16.
+# MoK BF16/FSDP 128K–1M SFT on 32 GPUs; native supports legacy checkpoints.
 # Use the image built with the long-context prerequisites and PLE optimization.
 # Required paths must be accessible on every node. DRY_RUN=1 never submits a job.
 set -eo pipefail
@@ -17,12 +17,35 @@ for arg in "$@"; do
             exit 2 ;;
     esac
 done
+export QWEN38_BACKEND_PROFILE="${QWEN38_BACKEND_PROFILE:-mok-fsdp-bf16}"
+case "${QWEN38_BACKEND_PROFILE}" in
+    native|mok-fsdp-bf16) ;;
+    *) echo 'QWEN38_BACKEND_PROFILE must be native or mok-fsdp-bf16' >&2; exit 2 ;;
+esac
+if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 && "${RELAX_SKIP_NONFINITE_GRAD:-0}" == 1 ]]; then
+    echo 'RELAX_SKIP_NONFINITE_GRAD=1 is incompatible with MoK/FSDP' >&2; exit 2
+fi
 export CONTEXT_LENGTH="${CONTEXT_LENGTH:-512k}"
 case "${CONTEXT_LENGTH}" in
+    128k) SEQ_LENGTH=131072; CP_SIZE=8; budget=16384; transport=halo ;;
+    256k) SEQ_LENGTH=262144; CP_SIZE=8; budget=32768; transport=halo ;;
     512k) SEQ_LENGTH=524288; CP_SIZE=8; budget=65536; transport=full ;;
     1m) SEQ_LENGTH=1048576; CP_SIZE=16; budget=32768; transport=adaptive ;;
-    *) echo 'CONTEXT_LENGTH must be 512k or 1m' >&2; exit 2 ;;
+    *) echo 'CONTEXT_LENGTH must be 128k, 256k, 512k or 1m' >&2; exit 2 ;;
 esac
+PP_SIZE=2
+DEFAULT_LAYOUT='Et*24|t*24mL'
+TOKEN_DISPATCHER=flex
+CKPT_FORMAT=torch_dist
+if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
+    PP_SIZE=1; CP_SIZE=8; budget=$((SEQ_LENGTH / CP_SIZE)); transport=halo
+    DEFAULT_LAYOUT='Et*48mL'; TOKEN_DISPATCHER=alltoall; CKPT_FORMAT=fsdp_dtensor
+    export QWEN38_CUDA_DEVICE_MAX_CONNECTIONS="${QWEN38_CUDA_DEVICE_MAX_CONNECTIONS:-32}"
+    default_pointwise=0; default_offload=0
+    if (( SEQ_LENGTH >= 524288 )); then default_pointwise=32768; default_offload=1; fi
+elif [[ "${CONTEXT_LENGTH}" != 512k && "${CONTEXT_LENGTH}" != 1m ]]; then
+    echo '128k/256k require QWEN38_BACKEND_PROFILE=mok-fsdp-bf16' >&2; exit 2
+fi
 export SEQ_LENGTH CP_SIZE
 MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-${budget}}"
 export QWEN38_PLE_INPUT_HALO_TRANSPORT="${QWEN38_PLE_INPUT_HALO_TRANSPORT:-${transport}}"
@@ -40,7 +63,9 @@ fi
 export MEGATRON
 # Use the unified image's installed Bridge, Python dependencies and HybridEP.
 # The image supplies this revision for worker package validation, not feature selection.
-: "${RELAX_HYBRID_EP_COMMIT:?Use the unified Blackwell image with HybridEP installed}"
+if [[ "${QWEN38_BACKEND_PROFILE}" == native ]]; then
+    : "${RELAX_HYBRID_EP_COMMIT:?Use the unified Blackwell image with HybridEP installed}"
+fi
 # Resolve shared libraries from the active Python environment without importing CUDA.
 # Explicit library directories and inherited loader paths remain available.
 LD_LIBRARY_PATH=$(python3 - <<'PYLIB'
@@ -70,6 +95,10 @@ export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
 export EXP_NAME="${EXP_NAME:-qwen38-${CONTEXT_LENGTH}-32gpu}"
 export PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-long-context}"
+export LOAD_DIR="${LOAD_DIR:-${SAVE_DIR}/${EXP_NAME}}"
+if [[ "${RESUME:-0}" != 1 && "${LOAD_DIR}" != "${SAVE_DIR}/${EXP_NAME}" ]]; then
+    echo 'A separate LOAD_DIR requires RESUME=1' >&2; exit 2
+fi
 now=$(date "+%Y%m%d-%H%M%S")
 export SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}-$$}"
 
@@ -154,6 +183,38 @@ ENV_ARGS=(
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K=32
     RELAX_QWEN38_QSA_SELECTOR_COMPILE=1
 )
+if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
+    filtered_env=()
+    for entry in "${ENV_ARGS[@]}"; do
+        case "${entry%%=*}" in
+            QWEN48_PP_PAYLOAD_UNBATCHED|RELAX_HYBRID_EP_COMMIT|RELAX_QWEN38_HC_RECOMPUTE|RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS|RELAX_FLA_CONV_NB_MODE) continue ;;
+            RELAX_PROPAGATE_ENV_VARS) entry="${entry//,RELAX_HYBRID_EP_COMMIT/}" ;;
+        esac
+        filtered_env+=("${entry}")
+    done
+    ENV_ARGS=("${filtered_env[@]}"
+        PYTHONUNBUFFERED=1
+        "OMP_NUM_THREADS=${OMP_NUM_THREADS:-24}"
+        "MKL_NUM_THREADS=${MKL_NUM_THREADS:-24}"
+        "OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-24}"
+        "CLEARML_OFFLINE_MODE=${CLEARML_OFFLINE_MODE:-0}"
+        "NVSHMEM_DISABLE_NCCL=${NVSHMEM_DISABLE_NCCL:-1}"
+        "NVTE_USE_CUTLASS_GROUPED_GEMM=${NVTE_USE_CUTLASS_GROUPED_GEMM:-0}"
+        "NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK=${NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK:-1}"
+        RELAX_QWEN38_HC_TRITON_MIX=1
+        RELAX_QSA_EXACT_FRESH_MODE=ordinal-full
+        "RELAX_QWEN38_QSA_SELECTOR_BACKEND=${RELAX_QWEN38_QSA_SELECTOR_BACKEND:-dosa}"
+        "RELAX_QWEN38_HC_HEAD_RECOMPUTE=${RELAX_QWEN38_HC_HEAD_RECOMPUTE:-1}"
+        "RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS=${RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS:-${default_pointwise}}"
+        "RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD=${RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD:-${default_offload}}"
+        "RELAX_QWEN38_CHECKPOINT_ASYNC_D2H=${RELAX_QWEN38_CHECKPOINT_ASYNC_D2H:-${default_offload}}"
+        "RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH=${RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH:-${default_offload}}"
+        "RELAX_QWEN38_CHECKPOINT_CHUNK_BYTES=${RELAX_QWEN38_CHECKPOINT_CHUNK_BYTES:-1073741824}"
+    )
+    if [[ -n "${NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME:-}" ]]; then
+        ENV_ARGS+=("NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=${NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME}")
+    fi
+fi
 unset NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN
 export "${ENV_ARGS[@]}"
 BASE_RUNTIME_ENV_JSON="${RUNTIME_ENV_JSON:-"{}"}"
@@ -184,17 +245,16 @@ print(json.dumps(runtime))
 PYRUNTIME
 )
 
-# PLE and vision stay on PP0; both stages hold 24 decoder layers.
+# Native splits 48 decoder layers across PP2; MoK/FSDP keeps them on PP1.
 PARALLEL_ARGS=(
     --tensor-model-parallel-size 1
-    --pipeline-model-parallel-size 2
+    --pipeline-model-parallel-size "${PP_SIZE}"
     --context-parallel-size "${CP_SIZE}"
     --linear-cp-mode headwise
     --expert-model-parallel-size 8
     --expert-tensor-parallel-size 1
-    --pipeline-model-parallel-layout "${PIPELINE_LAYOUT:-Et*24|t*24mL}"
-    --moe-token-dispatcher-type flex
-    --moe-flex-dispatcher-backend hybridep
+    --pipeline-model-parallel-layout "${PIPELINE_LAYOUT:-${DEFAULT_LAYOUT}}"
+    --moe-token-dispatcher-type "${TOKEN_DISPATCHER}"
     --moe-grouped-gemm
     --colocate
     --no-rope-fusion
@@ -207,6 +267,19 @@ PARALLEL_ARGS=(
     --no-offload-train
     --empty-unused-memory-level 0
 )
+
+if [[ "${QWEN38_BACKEND_PROFILE}" == native ]]; then
+    PARALLEL_ARGS+=(--moe-flex-dispatcher-backend hybridep)
+else
+    MOK_CONFIG="{\"fsdp_bf16\":true,\"shared_expert_mode\":\"native\",\"fixed_num_local_tokens\":$((SEQ_LENGTH / CP_SIZE)),\"macrobatch_size\":131072,\"fwd_num_comm_sms\":48,\"bwd_num_comm_sms\":56}"
+    PARALLEL_ARGS+=(
+        --use-megatron-fsdp --data-parallel-sharding-strategy optim_grads_params
+        --megatron-fsdp-main-grads-dtype fp32 --megatron-fsdp-grad-comm-dtype bf16
+        --no-gradient-accumulation-fusion
+        --moe-megakernel-backend mok --moe-megakernel-backend-config "${MOK_CONFIG}"
+        --custom-megatron-init-path relax.backends.megatron.fused_linear_ce.enable_mfsdp_persistent_head
+    )
+fi
 
 # Relax takes an integer interval and always saves on the final step.
 SAVE_INTERVAL="${SAVE_INTERVAL:-none}"
@@ -224,9 +297,9 @@ CKPT_ARGS=(
     --ref-load "${MODEL_DIR}"
     --megatron-to-hf-mode bridge
     --num-rollout "${NUM_STEPS:-200}"
-    --load "${SAVE_DIR}/${EXP_NAME}"
+    --load "${LOAD_DIR}"
     "${SAVE_ARGS[@]}"
-    --ckpt-format torch_dist
+    --ckpt-format "${CKPT_FORMAT}"
     --max-actor-ckpt-to-keep 2
 )
 
@@ -283,10 +356,6 @@ OPTIMIZER_ARGS=(
     --use-distributed-optimizer
     --use-precision-aware-optimizer
     --no-store-param-remainders
-    # Offload optimizer state between updates; requires the patched Megatron image.
-    --chunked-optimizer-state-offload
-    --optimizer-state-offload-fraction 1.0
-    --optimizer-state-offload-chunk-size-mb 0
     --moe-aux-loss-coeff 0
     --moe-router-load-balancing-type aux_loss
 )
@@ -302,12 +371,14 @@ MISC_ARGS=(
     --use-health-check
     --max-global-restart 0
     --train-env-vars "${TRAIN_ENV_JSON}"
-    --moe-flex-dispatcher-num-sms 80
-    --moe-hybridep-pad-variable-tokens
-    --moe-shared-expert-overlap
     --overlap-grad-reduce
     --overlap-param-gather
 )
+
+if [[ "${QWEN38_BACKEND_PROFILE}" == native ]]; then
+    OPTIMIZER_ARGS+=(--chunked-optimizer-state-offload --optimizer-state-offload-fraction 1.0 --optimizer-state-offload-chunk-size-mb 0)
+    MISC_ARGS+=(--moe-flex-dispatcher-num-sms 80 --moe-hybridep-pad-variable-tokens --moe-shared-expert-overlap)
+fi
 
 METRICS_ARGS=(
     --use-metrics-service
@@ -336,14 +407,49 @@ TRAIN_ARGS=(
     "$@"
 )
 
+# The MoK/FSDP profile records its semantic argv and selected feature flags.
+# Output locations and the requested checkpoint step may differ on resume.
+export QWEN38_PROFILE_IDENTITY_JSON='{}'
+if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
+    QWEN38_PROFILE_IDENTITY_JSON=$(python3 - "${TRAIN_ENV_JSON}" "${TRAIN_ARGS[@]}" <<'PYPROFILE'
+import json
+import sys
+
+skip_values = {"--load", "--save", "--save-interval", "--ckpt-step", "--tb-project-name",
+               "--tb-experiment-name", "--train-env-vars"}
+skip_flags = {"--use-checkpoint-opt_param-scheduler", "--use-clearml",
+              "--sft-selective-logits", "--no-sft-selective-logits"}
+args = iter(sys.argv[2:])
+semantic = []
+ce_backend = None
+for arg in args:
+    key, separator, value = arg.partition("=")
+    if key == "--cross-entropy-backend":
+        ce_backend = value if separator else next(args)
+    elif key in skip_values:
+        if not separator:
+            next(args)
+    elif key not in skip_flags:
+        semantic.append(arg)
+env = json.loads(sys.argv[1])
+features = {k: v for k, v in env.items() if k.startswith(("RELAX_QWEN38_", "RELAX_SFT_", "QWEN38_PLE_", "QWEN38_DOSA_"))
+            or k in {"RELAX_QSA_EXACT_FRESH_MODE", "MCORE_QSA_SPARSE_BACKEND"}}
+print(json.dumps({"backend_profile": "mok-fsdp-bf16", "argv": semantic, "features": features,
+                  "cross_entropy_backend": ce_backend}))
+PYPROFILE
+)
+    export QWEN38_PROFILE_IDENTITY_JSON
+fi
+
 # Keep data semantics and parallel/optimizer settings consistent on resume.
 # This is a recipe check; checkpoint loading and data-position recovery remain native.
 SELECTIVE_LOGITS_ARG=$(python3 - "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
     "${CONTEXT_LENGTH}" "${MODEL_DIR}" "${DATA_DIR}" "${SEQ_LENGTH}" "${CP_SIZE}" \
     "${MAX_TOKENS_PER_GPU}" "${GBS:-32}" "${SEED:-9714}" \
     "${QWEN38_PLE_INPUT_HALO_TRANSPORT}" "${LR:-2e-5}" "${MIN_LR:-2e-6}" \
-    "${PIPELINE_LAYOUT:-Et*24|t*24mL}" "$@" <<'PYIDENTITY'
+    "${PIPELINE_LAYOUT:-${DEFAULT_LAYOUT}}" "$@" <<'PYIDENTITY'
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -373,7 +479,7 @@ def normalize_worker_overrides(argv, *, legacy=False):
     return normalized, last_value
 
 
-def saved_selective_logits(root, extra_args, worker_value):
+def saved_selective_logits(root, extra_args, worker_value, profile_value):
     effective_path = root / "logs/effective-config.json"
     try:
         effective = json.loads(effective_path.read_text())
@@ -390,7 +496,7 @@ def saved_selective_logits(root, extra_args, worker_value):
     if worker_value is None:
         _, worker_value = normalize_worker_overrides(effective_argv, legacy=True)
         if worker_value is None:
-            worker_value = effective.get("env_vars", {}).get(legacy_env)
+            worker_value = effective.get("env_vars", {}).get(legacy_env, profile_value)
     if worker_value is None:
         return None
     from relax.utils.env import EnvProperty
@@ -412,8 +518,31 @@ for arg in extra:
 requested = selective_logits_override(identity["extra_args"])
 identity["extra_args"] = [arg for arg in identity["extra_args"] if arg not in selective_options]
 identity["extra_args"], _ = normalize_worker_overrides(identity["extra_args"])
-tracker = root / "latest_checkpointed_iteration.txt"
-manifest = root / "recipe-config.json"
+
+profile = json.loads(os.environ["QWEN38_PROFILE_IDENTITY_JSON"])
+if profile:
+    identity["profile"] = profile
+
+
+def resume_extra_args(argv):
+    result = []
+    extra = iter(argv)
+    for arg in extra:
+        key, separator, _ = arg.partition("=")
+        if key == "--save-interval":
+            if not separator:
+                next(extra)
+        else:
+            result.append(arg)
+    return result
+
+
+if profile:
+    identity["extra_args"] = resume_extra_args(identity["extra_args"])
+source = Path(os.environ["LOAD_DIR"])
+same_output = root.resolve() == source.resolve()
+tracker = source / "latest_checkpointed_iteration.txt"
+manifest = source / "recipe-config.json"
 saved = None
 if resume:
     if not tracker.is_file() or not manifest.is_file():
@@ -421,15 +550,26 @@ if resume:
     saved = json.loads(manifest.read_text())
     migrate = "sft_selective_logits" not in saved
     saved["extra_args"], worker_value = normalize_worker_overrides(saved["extra_args"], legacy=migrate)
+    saved_profile = saved.get("profile")
+    profile_value = None
+    if profile and saved_profile:
+        saved["extra_args"] = resume_extra_args(saved["extra_args"])
+        if migrate:
+            features = saved_profile["features"]
+            profile_value = features.pop(legacy_env, None)
+            # The original MoK recipe recorded fused linear CE in its worker
+            # features. Move that setting into the CLI-based profile identity.
+            if features.pop("RELAX_SFT_FUSED_LINEAR_CE", None) == "1":
+                saved_profile["cross_entropy_backend"] = "fused_linear_ce"
     if migrate:
-        enabled = saved_selective_logits(root, saved["extra_args"], worker_value)
+        enabled = saved_selective_logits(source, saved["extra_args"], worker_value, profile_value)
         if enabled is None:
             if requested is None:
                 raise SystemExit("Cannot determine the saved selective logits setting. Confirm the original setting with --sft-selective-logits or --no-sft-selective-logits")
             enabled = requested
         saved["sft_selective_logits"] = enabled
         saved["extra_args"] = [arg for arg in saved["extra_args"] if arg not in selective_options]
-elif tracker.exists():
+elif (root / "latest_checkpointed_iteration.txt").exists():
     raise SystemExit("Checkpoint already exists: use RESUME=1 or choose a new EXP_NAME")
 enabled = True if saved is None else saved["sft_selective_logits"]
 if requested is not None:
@@ -437,9 +577,11 @@ if requested is not None:
 identity["sft_selective_logits"] = enabled
 if saved is not None and (type(saved["sft_selective_logits"]) is not bool or saved != identity):
     raise SystemExit("Resume recipe differs from the saved configuration; keep context length, data and training settings unchanged")
-if not dry and not resume:
+if resume and not same_output and (root / "latest_checkpointed_iteration.txt").exists():
+    raise SystemExit("Resume output already has checkpoints; choose a fresh EXP_NAME")
+if not dry and (not resume or not same_output):
     root.mkdir(parents=True, exist_ok=True)
-    manifest.write_text(json.dumps(identity, indent=2) + "\n")
+    (root / "recipe-config.json").write_text(json.dumps(identity, indent=2) + "\n")
 if requested is None:
     print("--sft-selective-logits" if enabled else "--no-sft-selective-logits")
 PYIDENTITY
@@ -458,7 +600,7 @@ runtime = json.loads(sys.argv[2])
 # Only record explicitly selected training settings, not inherited credentials.
 selected = {key: value for key, value in runtime.get("env_vars", {}).items()
             if key.startswith(("RELAX_QWEN38_", "RELAX_SFT_", "QWEN38_PLE_", "QWEN38_DOSA_")) or key in
-            ("MCORE_QSA_SPARSE_BACKEND", "CUDA_DEVICE_MAX_CONNECTIONS", "RELAX_HYBRID_EP_COMMIT")}
+            ("MCORE_QSA_SPARSE_BACKEND", "CUDA_DEVICE_MAX_CONNECTIONS", "RELAX_HYBRID_EP_COMMIT", "RELAX_QSA_EXACT_FRESH_MODE")}
 Path(sys.argv[1]).write_text(json.dumps({"argv": sys.argv[3:], "env_vars": selected}, indent=2) + "\n")
 PYCONFIG
 fi
@@ -473,6 +615,10 @@ PYDRY
 fi
 
 cd "${RELAX}"
+if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
+    timeout 90 python3 "${RELAX_ROOT}/scripts/tools/validate_mok_architecture.py"
+fi
+
 mkdir -p "${SAVE_DIR}/${EXP_NAME}/logs"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --submission-id "${SUBMISSION_ID}" \

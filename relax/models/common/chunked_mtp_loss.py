@@ -340,7 +340,7 @@ def _main_update_token_normalization_enabled() -> bool:
     if (
         getattr(args, "loss_type", None) != "sft"
         or not args.enable_mtp_training
-        or not getattr(args, "sft_chunked_logits", False)
+        or not args.sft_chunked_logits
         or not getattr(args, "calculate_per_token_loss", False)
         or getattr(args, "mtp_num_layers", None) != 1
     ):
