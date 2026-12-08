@@ -20,6 +20,15 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import yaml
 
+from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
+from relax.distributed.replay_manager import (
+    ReplayConfig,
+    ReplayManager,
+    configure_training_replay,
+    reference_environment,
+)
+from relax.distributed.replay_manager.core import ReplayInventory
+from relax.distributed.replay_manager.storage import TQReplayStorage
 from relax.utils.agentic_obs.run_hooks import RunRecorder
 
 
@@ -41,6 +50,7 @@ def _load_definitions(path, names, namespace):
 def _train_namespace():
     namespace = {
         "asyncio": asyncio,
+        "configure_training_replay": Mock(),
         "os": os,
         "sys": sys,
         "signal": Mock(SIGTERM=signal.SIGTERM, SIGINT=signal.SIGINT, Signals=signal.Signals),
@@ -67,6 +77,116 @@ def _train_namespace():
         "_NORMAL_SHUTDOWN_TIMEOUT_SEC": 1800,
     }
     return _load_definitions("relax/entrypoints/train.py", {"main", "_hard_exit", "_graceful_shutdown"}, namespace)
+
+
+def _main_args(**overrides):
+    args = SimpleNamespace(
+        fault_events_enabled=False,
+        use_health_check=False,
+        fault_events_port=0,
+        rollout_external=False,
+        train_backend="megatron",
+        advantage_estimator="grpo",
+        debug_train_only=False,
+        load_debug_rollout_data=None,
+        load_forge_rollout_data=None,
+        n_samples_per_prompt=1,
+        rollout_batch_size=None,
+        fully_async=False,
+        hybrid=False,
+        qkv_format="thd",
+        rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
+        custom_generate_function_path=None,
+        custom_convert_samples_to_train_data_path=None,
+        dump_agentic_obs=None,
+        dump_agentic_obs_media=False,
+        megatron_to_hf_mode="raw",
+    )
+    vars(args).update(overrides)
+    return args
+
+
+@pytest.mark.parametrize(
+    ("setting", "overrides", "expected_reference"),
+    [
+        pytest.param(None, {}, True, id="default"),
+        pytest.param(None, {"colocate": False, "fully_async": True}, True, id="fully-async"),
+        pytest.param(None, {"fully_async": True, "hybrid": True}, True, id="hybrid"),
+        pytest.param("1", {}, True, id="explicit-reference"),
+        pytest.param("0", {}, False, id="explicit-full"),
+        pytest.param(
+            None, {"use_rollout_routing_replay": False, "use_routing_replay": True}, False, id="training-only"
+        ),
+        pytest.param(None, {"rollout_function_path": "relax.agentic.rollout.generate_rollout"}, True, id="agentic"),
+        pytest.param(None, {"colocate": False}, False, id="separate"),
+        pytest.param(None, {"sglang_pp_size": 2}, False, id="local-rollout-pp"),
+        pytest.param(None, {"dynamic_context_parallel": True}, False, id="dynamic-cp"),
+        pytest.param(None, {"debug_train_only": True}, False, id="debug-load"),
+        pytest.param(None, {"load_forge_rollout_data": "0.pt"}, False, id="forge-load"),
+        pytest.param(
+            None,
+            {"custom_generate_function_path": "examples.deepeyes.rollout.generate"},
+            False,
+            id="custom-generation",
+        ),
+    ],
+)
+def test_train_resolves_r3_delivery_before_ray_workers_start(monkeypatch, setting, overrides, expected_reference):
+    monkeypatch.setenv("RELAX_REPLAY_RUN_ID", "")
+    if setting is None:
+        monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "")
+        monkeypatch.delenv("RELAX_REPLAY_REFERENCES")
+    else:
+        monkeypatch.setenv("RELAX_REPLAY_REFERENCES", setting)
+    monkeypatch.delenv("RELAX_REPLAY_RUN_ID", raising=False)
+    monkeypatch.delenv("RELAX_KERNEL_CACHE_DIR", raising=False)
+    manager = ReplayManager(config=ReplayConfig.from_env())
+    monkeypatch.setattr("relax.distributed.replay_manager.core.replay_data_manager", manager)
+    manager.register_storage(
+        lambda: TQReplayStorage(manager.config, inventory=ReplayInventory(manager.config, lambda _: None))
+    )
+    ns = _train_namespace()
+    ns["configure_training_replay"] = configure_training_replay
+    ns["ray"].is_initialized.return_value = False
+
+    def post_process_env(args, env):
+        env["env_vars"].update(reference_environment())
+        return env
+
+    class Controller:
+        def __init__(self, _args, _runtime_env):
+            pass
+
+        training_loop = Mock()
+        shutdown = Mock()
+
+    ns["post_process_env"] = post_process_env
+    ns["Controller"] = Controller
+    ns["_hard_exit"] = Mock(side_effect=SystemExit)
+    args = _main_args(
+        train_backend="megatron",
+        colocate=True,
+        use_rollout_routing_replay=True,
+        fully_async=False,
+        hybrid=False,
+        polling_mode=True,
+    )
+    vars(args).update(overrides)
+    if args.fully_async and not args.hybrid:
+        # Restore the driver's process-wide TQ timeout after this startup.
+        monkeypatch.setattr("transfer_queue.controller.TQ_CONTROLLER_GET_METADATA_TIMEOUT", 1)
+    with pytest.raises(SystemExit):
+        ns["main"](args)
+
+    env = ns["ray"].init.call_args.kwargs["runtime_env"]["env_vars"]
+    assert manager.uses_references is expected_reference
+    if expected_reference:
+        assert env["RELAX_REPLAY_RUN_ID"] == manager.store().run
+        assert env["RELAX_REPLAY_REFERENCES"] == "1"
+    else:
+        assert env.get("RELAX_REPLAY_REFERENCES") == setting
+        assert "RELAX_REPLAY_RUN_ID" not in env
+    ns["_hard_exit"].assert_called_once_with(0)
 
 
 @pytest.mark.parametrize("fail_at", ["startup", "training", None])
@@ -97,7 +217,7 @@ def test_train_cleans_up_startup_and_training(fail_at, monkeypatch):
     ns["serve"].shutdown.side_effect = lambda: events.append("serve")
     ns["ray"].shutdown.side_effect = lambda: events.append("ray")
     with pytest.raises(SystemExit) as exc:
-        ns["main"](SimpleNamespace())
+        ns["main"](_main_args())
     expected = 1 if fail_at else 0
     assert exc.value.code == expected
     assert ns["_training_completed"] is (fail_at is None)
@@ -119,7 +239,7 @@ def test_train_cleans_up_if_tracking_fails_before_controller(monkeypatch):
     ns["serve"].shutdown.side_effect = lambda: events.append("serve")
     ns["ray"].shutdown.side_effect = lambda: events.append("ray")
     with pytest.raises(SystemExit) as exc:
-        ns["main"](SimpleNamespace())
+        ns["main"](_main_args())
 
     assert exc.value.code == 1
     assert events == ["serve", "ray", ("exit", 1)]
@@ -153,7 +273,7 @@ def test_train_records_run_outcome_before_remote_cleanup(tmp_path, monkeypatch, 
 
     ns["Controller"] = FakeController
     ns["_hard_exit"] = hard_exit
-    args = SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test")
+    args = _main_args(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test")
     with pytest.raises(SystemExit) as caught:
         ns["main"](args)
     assert caught.value.code == (1 if failure_stage else 0)
@@ -171,7 +291,13 @@ def test_train_records_run_outcome_before_remote_cleanup(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("recorded", [None, "failed", "completed"])
 def test_train_signal_preserves_known_run_outcome(tmp_path, sig, recorded):
     ns = _train_namespace()
-    recorder = RunRecorder(SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"))
+    recorder = RunRecorder(
+        SimpleNamespace(
+            dump_agentic_obs=str(tmp_path),
+            agentic_obs_run_id="run_test",
+            dump_agentic_obs_media=False,
+        )
+    )
     recorder.start()
     recorder.set_phase("training")
     if recorded is not None:
@@ -195,7 +321,13 @@ def test_train_signal_preserves_known_run_outcome(tmp_path, sig, recorded):
 
 def test_train_atexit_does_not_infer_success_from_process_exit(tmp_path):
     ns = _train_namespace()
-    recorder = RunRecorder(SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test"))
+    recorder = RunRecorder(
+        SimpleNamespace(
+            dump_agentic_obs=str(tmp_path),
+            agentic_obs_run_id="run_test",
+            dump_agentic_obs_media=False,
+        )
+    )
     recorder.start()
     ns["_run_recorder"] = recorder
     ns["_graceful_shutdown"]()
@@ -225,7 +357,7 @@ def test_train_base_exception_records_outcome_without_replacing_error(tmp_path, 
             raise error
 
     ns["Controller"] = FakeController
-    args = SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test")
+    args = _main_args(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test")
     with pytest.raises(type(error)) as caught:
         ns["main"](args)
     assert caught.value is error
@@ -259,7 +391,7 @@ import signal
 from types import SimpleNamespace
 from relax.utils.agentic_obs.run_hooks import RunRecorder
 ns = runpy.run_path({str(Path(__file__).resolve())!r})['_train_namespace']()
-recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test'))
+recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test', dump_agentic_obs_media=False))
 recorder.start()
 recorder.set_phase('training')
 ns['_run_recorder'] = recorder
@@ -283,15 +415,14 @@ import threading
 from types import SimpleNamespace
 from relax.utils.agentic_obs.run_hooks import RunRecorder
 ns = runpy.run_path({str(Path(__file__).resolve())!r})["_train_namespace"]()
-recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test'))
+recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test', dump_agentic_obs_media=False))
 recorder.start()
 recorder.record_outcome('completed' if {exit_code} == 0 else 'failed')
 ns['_run_recorder'] = recorder
 ns["_SHUTDOWN_TIMEOUT_SEC"] = 0.05
 ns["_NORMAL_SHUTDOWN_TIMEOUT_SEC"] = 0.05
 if {hang_at!r} == "controller":
-    ns["_ctrl"] = ns["Controller"].return_value
-    ns["_ctrl"].shutdown.side_effect = threading.Event().wait
+    ns["_ctrl"] = SimpleNamespace(shutdown=threading.Event().wait)
 else:
     ns["serve"].shutdown.side_effect = threading.Event().wait
 ns["_graceful_shutdown"](exit_code={exit_code})
@@ -319,7 +450,7 @@ class _RecordingRemovePG:
 def _service_phase(fully_async, *, phase=_FakePhase.DEPLOY, serve_dict=None, remove_pg=None):
     tree = ast.parse((ROOT / "relax/core/controller.py").read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Controller")
-    wanted = {"_run_service_phase", "_abort_service_phase"}
+    wanted = {"_run_service_phase", "_abort_service_phase", "_cleanup_aborted_service"}
     methods = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
     namespace = {
         "concurrent": SimpleNamespace(futures=concurrent.futures),
@@ -336,12 +467,18 @@ def _service_phase(fully_async, *, phase=_FakePhase.DEPLOY, serve_dict=None, rem
     exec(compile(ast.Module(body=methods, type_ignores=[]), "controller.py", "exec"), namespace)
     controller = SimpleNamespace(
         config=SimpleNamespace(fully_async=fully_async),
+        _startup_abort_event=threading.Event(),
+        _startup_services=[],
         serve_dict={} if serve_dict is None else serve_dict,
         _serve=namespace["serve"],
     )
     controller._abort_service_phase = lambda phase_, services, failed_services=None: namespace["_abort_service_phase"](
         controller, phase_, services, failed_services
     )
+    controller._cleanup_aborted_service = lambda role, service, **kwargs: namespace["_cleanup_aborted_service"](
+        controller, role, service, **kwargs
+    )
+    controller._validate_service_close_receipt = lambda receipt: None
     return controller, lambda task, args: namespace["_run_service_phase"](controller, phase, task, args)
 
 
@@ -387,7 +524,7 @@ def test_controller_parallel_startup_does_not_wait_for_blocked_sibling():
     try:
         assert finished.wait(3), "failure waited for the blocked sibling"
         assert errors == ["Failed to deploy service actor: Gloo failed"]
-        controller._serve.delete.assert_called_once_with("rollout")
+        controller._serve.delete.assert_called_once_with("inference")
     finally:
         release.set()
         thread.join(3)
@@ -424,9 +561,9 @@ def test_controller_allocate_phase_failure_releases_pgs_without_touching_serve_d
     # PGs here so ray.shutdown() is not the only backstop.
     actor_pg = object()
     rollout_pg = object()
+    remove_pg = _RecordingRemovePG()
     prepared_actor = SimpleNamespace(pgs=(actor_pg, [0], ["gpu-0"]))
     failed_rollout = SimpleNamespace(pgs=(rollout_pg, [0], ["gpu-0"]))
-    remove_pg = _RecordingRemovePG()
     controller, run = _service_phase(False, phase=_FakePhase.ALLOCATE_RESOURCES, remove_pg=remove_pg)
 
     def task(role):
@@ -465,6 +602,7 @@ def test_service_constructor_failure_is_bounded_and_propagated(has_data_source):
         "Any": object,
         "os": os,
         "Optional": Optional,
+        "Callable": Callable,
         "Namespace": SimpleNamespace,
         "logger": Mock(),
         "with_control_plane_affinity": lambda config, options: options,
@@ -476,11 +614,16 @@ def test_service_constructor_failure_is_bounded_and_propagated(has_data_source):
     service.config = SimpleNamespace()
     service.runtime_env = None
     service.healthy = Mock()
+    service.gateway_roles = ()
     service.role = "actor"
     service.num_gpus = 0
     service.data_source = object() if has_data_source else None
     service.pgs = None
+    service._is_shared_pgs = False
     service._deployed = False
+    # Lifecycle attributes introduced with the recovery-hardened Service.
+    service._heartbeat_thread = None
+    service._stop_heartbeat = threading.Event()
     ns["serve"].run.side_effect = RuntimeError("constructor failed")
     with pytest.raises(RuntimeError, match="constructor failed"):
         service.deploy()
@@ -494,6 +637,7 @@ def test_service_deploy_failure_releases_owned_pg():
         "Any": object,
         "os": os,
         "Optional": Optional,
+        "Callable": Callable,
         "Namespace": SimpleNamespace,
         "logger": Mock(),
         "with_control_plane_affinity": lambda config, options: options,
@@ -506,6 +650,7 @@ def test_service_deploy_failure_releases_owned_pg():
     service.config = SimpleNamespace()
     service.runtime_env = None
     service.healthy = Mock()
+    service.gateway_roles = ()
     service.role = "actor"
     service.num_gpus = 1
     service.data_source = None
@@ -513,6 +658,9 @@ def test_service_deploy_failure_releases_owned_pg():
     service.pgs = (pg, [0], ["gpu-0"])
     service._is_shared_pgs = False
     service._deployed = False
+    # Lifecycle attributes introduced with the recovery-hardened Service.
+    service._heartbeat_thread = None
+    service._stop_heartbeat = threading.Event()
     ns["serve"].run.side_effect = RuntimeError("deploy failed")
 
     with pytest.raises(RuntimeError, match="deploy failed"):
@@ -558,12 +706,6 @@ def test_train_failure_shutdown_uses_short_watchdog_budget():
 def test_controller_partial_startup_cleans_routers(monkeypatch, mode):
     tree = ast.parse((ROOT / "relax/core/controller.py").read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Controller")
-    methods = [
-        node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name in {"shutdown", "_dispose_rollout_manager", "_dispose_shared_inference_task"}
-    ]
     stop_routers = Mock(return_value=1)
     monkeypatch.setitem(
         sys.modules, "relax.distributed.ray.rollout", SimpleNamespace(stop_launched_routers=stop_routers)
@@ -571,20 +713,21 @@ def test_controller_partial_startup_cleans_routers(monkeypatch, mode):
     ns = {
         "logger": Mock(),
         "ROLES": SimpleNamespace(rollout="rollout", sft="sft"),
+        "checkpoint_saving_enabled": checkpoint_saving_enabled,
         "asyncio": asyncio,
         "run": asyncio.run,
+        "threading": threading,
+        "GENRM_ROLE": "genrm",
+        "require_control_plane_resource": Mock(side_effect=ValueError("startup failed")),
     }
-    exec(compile(ast.Module(body=methods, type_ignores=[]), "controller.py", "exec"), ns)
-    partial_controller = SimpleNamespace(
-        serve_dict={},
-        _shutdown_agentic_rollout_services=Mock(),
-        _close_data_system=Mock(),
-        _cleanup_s3_model_weights_after_init=Mock(),
-    )
-    partial_controller._dispose_shared_inference_task = ns["_dispose_shared_inference_task"].__get__(
-        partial_controller
-    )
-    partial_controller._dispose_rollout_manager = ns["_dispose_rollout_manager"].__get__(partial_controller)
+    module = ast.Module(body=[ast.parse("from __future__ import annotations").body[0], cls], type_ignores=[])
+    exec(compile(module, "controller.py", "exec"), ns)
+    partial_controller = ns["Controller"].__new__(ns["Controller"])
+    with pytest.raises(ValueError, match="startup failed"):
+        partial_controller.__init__(SimpleNamespace(debug_train_only=False))
+    partial_controller._shutdown_agentic_rollout_services = Mock()
+    partial_controller._close_data_system = Mock()
+    partial_controller._cleanup_s3_model_weights_after_init = Mock()
     stop_image = AsyncMock(side_effect=RuntimeError("producer unavailable") if mode == "i2i_stop_failure" else None)
     if mode != "missing_config":
         partial_controller.config = SimpleNamespace(
@@ -593,7 +736,9 @@ def test_controller_partial_startup_cleans_routers(monkeypatch, mode):
         partial_controller.serve_dict["sft"] = SimpleNamespace(
             handle=SimpleNamespace(stop=SimpleNamespace(remote=stop_image))
         )
-    ns["shutdown"](partial_controller)
+    else:
+        del partial_controller.config
+    partial_controller.shutdown()
     if mode.startswith("i2i"):
         stop_image.assert_awaited_once()
     else:
@@ -630,7 +775,13 @@ def test_controller_shutdown_cleans_routers_in_both_processes(monkeypatch, manag
         node
         for node in cls.body
         if isinstance(node, ast.FunctionDef)
-        and node.name in {"shutdown", "_dispose_rollout_manager", "_dispose_shared_inference_task"}
+        and node.name
+        in {
+            "shutdown",
+            "_shutdown_services",
+            "_dispose_rollout_manager",
+            "_dispose_shared_inference_task",
+        }
     ]
     stop_routers = Mock(return_value=1)
     monkeypatch.setitem(
@@ -656,6 +807,7 @@ def test_controller_shutdown_cleans_routers_in_both_processes(monkeypatch, manag
         _cleanup_s3_model_weights_after_init=Mock(),
     )
     controller._dispose_shared_inference_task = ns["_dispose_shared_inference_task"].__get__(controller)
+    controller._shutdown_services = ns["_shutdown_services"].__get__(controller)
     controller._dispose_rollout_manager = ns["_dispose_rollout_manager"].__get__(controller)
 
     ns["shutdown"](controller)

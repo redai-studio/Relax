@@ -127,7 +127,7 @@ def _compute_zero_std_metrics(args: Namespace, all_samples: list[Sample]) -> dic
 
 
 def _compute_spec_metrics(args: Namespace, all_samples: list[Sample]) -> dict[str, float]:
-    if getattr(args, "sglang_speculative_algorithm", None) is None:
+    if args.sglang_speculative_algorithm is None:
         return {}
     num_samples = len(all_samples)
     metrics = {}
@@ -170,7 +170,7 @@ def compute_mopd_metrics(args: Namespace, all_samples: list[Sample]) -> dict[str
 
     Returns ``{}`` when OPD is disabled (``opd_teacher_key`` absent).
     """
-    opd_teacher_key = getattr(args, "opd_teacher_key", None)
+    opd_teacher_key = args.opd_teacher_key
     if not opd_teacher_key:
         return {}
 

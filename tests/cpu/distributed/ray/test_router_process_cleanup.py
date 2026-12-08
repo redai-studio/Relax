@@ -33,6 +33,7 @@ def test_rollout_pool_disposes_router_after_engine_shutdown(monkeypatch, shutdow
         _engine_shutdown_confirmed=False,
         _stop_eviction_monitor=Mock(),
         _health_monitors=[],
+        _eval_judge=None,
         _shutdown_all_engines=Mock(side_effect=shutdown_engines),
     )
     pool.data_system_client = None

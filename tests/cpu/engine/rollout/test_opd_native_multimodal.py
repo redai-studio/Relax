@@ -2,9 +2,11 @@
 
 import asyncio
 import copy
+import math
 import pickle
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pybase64
@@ -58,9 +60,16 @@ def _sample() -> Sample:
 def _manager(**overrides) -> OpdManager:
     args = dict(
         opd_token_selection="student_sampled",
+        opd_student_eos_token_id=None,
+        opd_teacher_delta_dir=None,
+        opd_teacher_eos_token_id=None,
+        opd_teacher_response_prefix_token_ids=None,
+        opd_teacher_prompt_key=None,
+        opd_teacher_image_key=None,
         opd_log_prob_top_k=2,
         opd_kl_coef=1.0,
         opd_loss_coef=0.0,
+        opd_fkl_entropy_gate=False,
         opd_teacher_url="http://teacher/generate",
         opd_teacher_routes_map=None,
         sglang_router_ip="student",
@@ -109,16 +118,34 @@ class _Session:
 
 
 @pytest.mark.asyncio
-async def test_plain_image_opd_uses_collapsed_ids_raw_images_and_expanded_offset(processor_state):
+@pytest.mark.parametrize("shared", [False, True])
+async def test_plain_image_opd_uses_collapsed_ids_raw_images_and_expanded_offset(processor_state, shared):
     sample = _sample()
-    session = _Session(_response(sample.tokens))
-    assert await _manager()._teacher_prefill(sample, session)
-    payload = session.requests[0][1]
+    sample.loss_mask = [0, 1]
+    response = _response(sample.tokens)
+    if shared:
+        score = AsyncMock(return_value=response)
+        manager = _manager(
+            opd_teacher_delta_dir="bank",
+            _opd_delta_pool_id="pool",
+            _teacher_inference_managers={"pool": SimpleNamespace(dispatch=SimpleNamespace(remote=score))},
+        )
+        sample.metadata["teacher_id"] = "image"
+        assert await manager._teacher_prefill(sample, None)
+        role, pool_id, method, route, payload = score.await_args.args
+        assert (role, pool_id, method) == ("teacher", "pool", "score")
+        assert route == "image"
+        assert score.await_args.kwargs == {"token_count": len(sample.tokens)}
+    else:
+        session = _Session(response)
+        assert await _manager()._teacher_prefill(sample, session)
+        payload = session.requests[0][1]
     assert payload["input_ids"] == sample.rollout_tokens
     assert payload["image_data"] == ["student-image"]
     assert payload["logprob_start_len"] == 4
     assert payload["return_prompt_token_ids"] is True
     assert sample.teacher_log_probs == pytest.approx([-0.2, -0.3])
+    assert sample.loss_mask == [0, 1]
 
 
 @pytest.mark.asyncio
@@ -132,11 +159,19 @@ async def test_image_teacher_prefix_uses_collapsed_prompt_boundary(processor_sta
 
 
 @pytest.mark.asyncio
-async def test_image_teacher_rejects_same_length_retokenization_before_assigning_logprobs(processor_state):
+@pytest.mark.parametrize("shared", [False, True])
+async def test_image_teacher_rejects_same_length_retokenization_before_assigning_logprobs(processor_state, shared):
     sample = _sample()
-    session = _Session(_response(sample.tokens[:-2] + [12, 13]))
+    result = _response(sample.tokens[:-2] + [12, 13])
+    handle = SimpleNamespace(dispatch=SimpleNamespace(remote=AsyncMock(return_value=result)))
+    manager = _manager(
+        opd_teacher_delta_dir="bank" if shared else None,
+        _opd_delta_pool_id="pool",
+        _teacher_inference_managers={"pool": handle} if shared else {},
+    )
+    sample.metadata = {"teacher_id": "A"}
     with pytest.raises(ValueError, match="expanded input IDs differ"):
-        await _manager()._teacher_prefill(sample, session)
+        await manager._teacher_prefill(sample, None if shared else _Session(result))
     assert sample.teacher_log_probs is None
 
 
@@ -353,10 +388,14 @@ def native_generate(monkeypatch):
         ci_test=False,
         use_opd=True,
         opd_type="sglang",
+        advantage_estimator="grpo",
         sglang_router_ip="unused",
         sglang_router_port=1,
-        use_slime_router=False,
         use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        prefill_num_servers=None,
+        lora_rank=0,
+        lora_adapter_mode=False,
         sglang_router_policy="round_robin",
         sglang_speculative_algorithm=None,
     )
@@ -380,7 +419,7 @@ def native_generate(monkeypatch):
     requests = []
 
     async def process(state, args, prompt, media):
-        return [1, 99, 99, 99, 2], {"image_grid_thw": [[1, 2, 6]]}, 0.0
+        return [1, 99, 99, 99, 2], {"image_grid_thw": [[1, 2, 6]], "pixel_values": np.ones((12, 3))}, 0.0
 
     async def post(args, state, url, payload, headers, evaluation):
         requests.append(copy.deepcopy(payload))
@@ -411,6 +450,47 @@ async def test_native_generate_sends_collapsed_ids_and_preserves_expanded_sample
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("truncated", [True, False], ids=["native_support", "selected"])
+async def test_image_score_centering_keeps_candidate_rows_on_generated_tokens(native_generate, truncated):
+    from relax.utils.score_centering import validate_score_centering_sample
+
+    rollout, args, sample, _, output, requests = native_generate
+    args.use_opd = False
+    args.advantage_estimator = "score_centering"
+    args.multimodal_keys = {"image": "images"}
+    args.rollout_temperature = 1.0
+    args.sglang_sampling_backend = "pytorch"
+    args.rollout_external = False
+    args.sglang_config = None
+    args.rollout_top_logprobs_num = 2
+    args.score_centering_vocab_size = 100
+    meta = output["meta_info"]
+    if truncated:
+        meta["output_token_sampling_mask"] = [[10, 12], [11]]
+        meta["output_token_sampling_logprobs"] = [[math.log(0.6), math.log(0.4)], [0.0]]
+    else:
+        meta["output_top_logprobs"] = [[[-0.2, 10], [-2.0, 12]], [[-0.3, 11], [-2.0, 12]]]
+
+    await rollout.generate(
+        args, sample, {"max_new_tokens": 2, "top_p": 0.95 if truncated else 1.0, "top_k": 2 if truncated else -1}
+    )
+    (payload,) = requests
+    assert payload["input_ids"] == [1, 99, 2] and payload["image_data"] == ["student-image"]
+    assert payload["return_prompt_token_ids"]
+    if truncated:
+        assert payload["sampling_logprobs_mode"] == "support" and "top_logprobs_num" not in payload
+    else:
+        assert payload["top_logprobs_num"] == 2 and "return_sampling_mask" not in payload
+    assert sample.tokens == [1, 99, 99, 99, 2, 10, 11]
+    assert sample.rollout_tokens == [1, 99, 2, 10, 11]
+    assert sample.response_length == 2
+    assert sample.rollout_log_probs == pytest.approx([math.log(0.6), 0.0] if truncated else [-0.2, -0.3])
+    assert sample.rollout_topk_token_ids.tolist() == [[10, 12], [11, -1 if truncated else 12]]
+    assert sample.rollout_topk_support_complete.tolist() == [truncated, truncated]
+    validate_score_centering_sample(sample, 2, vocab_size=100)
+
+
+@pytest.mark.asyncio
 async def test_native_generate_rejects_expanded_request_before_posting(native_generate):
     rollout, args, sample, state, _, requests = native_generate
     state.tokenizer.encode = lambda text, **kwargs: [1, 99, 99, 99, 2]
@@ -421,8 +501,17 @@ async def test_native_generate_rejects_expanded_request_before_posting(native_ge
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prompt_ids", [None, [1, 99, 99, 99, 3]])
-async def test_native_generate_rejects_missing_or_changed_prompt_ids(native_generate, prompt_ids):
+@pytest.mark.parametrize("method", ["opd", "sc"])
+async def test_native_generate_rejects_missing_or_changed_prompt_ids(native_generate, prompt_ids, method):
     rollout, args, sample, _, output, _ = native_generate
+    if method == "sc":
+        args.use_opd = False
+        args.advantage_estimator = "score_centering"
+        args.multimodal_keys = {"image": "images"}
+        args.rollout_temperature = 1.0
+        args.rollout_top_logprobs_num = 1
+        args.score_centering_vocab_size = 100
+        output["meta_info"]["output_top_logprobs"] = [[[-0.2, 10]], [[-0.3, 11]]]
     if prompt_ids is None:
         del output["prompt_token_ids"]
     else:
@@ -445,30 +534,6 @@ async def test_native_generate_rejects_sampled_media_tokens_before_replacement(n
     assert sample.rollout_tokens == [1, 99, 2]
     assert sample.response_length == 0
     assert sample.rollout_log_probs is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("image_side", ["student", "teacher"])
-async def test_image_opd_rejects_text_radix_routing_before_generation(monkeypatch, image_side):
-    sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
-
-    monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: SimpleNamespace(opd_manager=object()))
-    args = SimpleNamespace(
-        ci_test=False,
-        use_opd=True,
-        opd_type="sglang",
-        sglang_router_ip="unused",
-        sglang_router_port=1,
-        use_slime_router=True,
-        slime_router_middleware_paths=["RadixTreeMiddleware"],
-    )
-    sample = Sample(prompt="text")
-    if image_side == "student":
-        sample.multimodal_inputs = {"images": [object()]}
-    else:
-        sample.teacher_multimodal_inputs = {"images": [object()]}
-    with pytest.raises(ValueError, match="RadixTreeMiddleware uses text lookup"):
-        await sglang_rollout.generate(args, sample, {"max_new_tokens": 4})
 
 
 @pytest.mark.asyncio

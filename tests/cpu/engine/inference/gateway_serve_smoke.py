@@ -39,6 +39,18 @@ def setup():
         async def run(self):
             pass
 
+        async def drain_eval_judges(self, *, recovering):
+            self.recovering = recovering
+
+        async def discard_recovery_window(self):
+            self.step = 0
+
+        async def stop_for_recovery(self):
+            return [self.rollout_manager.inference_manager] if self.recovering else []
+
+        def resume_data_source(self):
+            self.step += 1
+
         def get_step(self):
             return self.step
 
@@ -152,6 +164,11 @@ if __name__ == "__main__":
             response = requests.post(url + "/generate", json=body, timeout=30)
             assert response.status_code == 200, response.text
             assert response.json() == ({"response": "accepted"} if role == "genrm" else {"text": " accepted "})
+        handle.drain_eval_judges.remote(recovering=True).result(timeout_s=30)
+        handle.discard_recovery_window.remote().result(timeout_s=30)
+        assert handle.stop_for_recovery.remote().result(timeout_s=30) == [owner]
+        handle.resume_data_source.remote().result(timeout_s=30)
+        assert handle.get_step.remote("rollout").result(timeout_s=30) == 1
         assert ray.get(owner.counts.remote()) == (3, 0)
         print("REAL_SERVE_THREE_ROLES_OK", flush=True)
     finally:

@@ -208,8 +208,11 @@ class InferenceManager:
         if self._worker is not None and self._worker != worker:
             raise RuntimeError("Rollout worker is already attached")
         self._worker = worker
+        self.models[Role.ROLLOUT, "default"].worker = worker
 
-    async def dispose(self, worker: Any = None) -> None:
+    async def dispose(self, worker: Any = None, *, recovering: bool = False) -> None:
+        if recovering:
+            self.models[Role.ROLLOUT, "default"].recovering = True
         self._closing = True
         if worker is not None:
             self._worker = worker

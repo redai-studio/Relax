@@ -6,6 +6,7 @@ import copy
 import json
 import os
 from argparse import Namespace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 import torch
@@ -63,13 +64,10 @@ _SGLANG_PASSTHROUGH_SKIP_ARGS = (
 
 def is_managed_opd_teacher_enabled(args: Any) -> bool:
     return (
-        getattr(args, "use_opd", False)
-        and getattr(args, "opd_type", None) == "sglang"
-        and (
-            getattr(args, "teacher_hf_checkpoint", None) is not None
-            or getattr(args, "opd_teacher_routes", None) is not None
-        )
-        and getattr(args, "resource", None) is not None
+        args.use_opd
+        and args.opd_type == "sglang"
+        and (args.teacher_hf_checkpoint is not None or args.opd_teacher_routes is not None)
+        and args.resource is not None
         and "teacher" in args.resource
     )
 
@@ -77,8 +75,8 @@ def is_managed_opd_teacher_enabled(args: Any) -> bool:
 def is_managed_opd_teacher_colocate(args: Any) -> bool:
     return (
         is_managed_opd_teacher_enabled(args)
-        and getattr(args, "colocate", False)
-        and not getattr(args, "hybrid", False)
+        and args.colocate
+        and not args.hybrid
         and "actor" in args.resource
         and "rollout" in args.resource
     )
@@ -156,11 +154,31 @@ def build_teacher_overrides(args: Any, colocate_sync: bool = False) -> dict[str,
     overrides["model_path"] = args.teacher_hf_checkpoint
     overrides.setdefault("load_format", "auto")
     overrides.setdefault("enable_memory_saver", colocate_sync)
+    if args.opd_teacher_delta_dir:
+        from relax.backends.sglang.adts import LOADER
+
+        # Match the weight layout of the SGLang TP group used to build the package.
+        loaders = overrides.get("custom_weight_loader", getattr(args, "sglang_custom_weight_loader", None)) or []
+        overrides.update(
+            dtype="bfloat16",
+            load_format="auto",
+            dp_size=1,
+            pp_size=1,
+            ep_size=1,
+            quantization=None,
+            speculative_algorithm=None,
+            speculative_draft_model_path=None,
+            custom_weight_loader=list(dict.fromkeys([*loaders, LOADER])),
+        )
     return overrides
 
 
 def build_teacher_engine_args(args: Any, overrides: dict[str, object]) -> Any:
     teacher_args = copy.copy(args)
+    # Only policy generations contribute replay data to the training batch.
+    teacher_args.use_rollout_routing_replay = False
+    teacher_args.use_rollout_indexer_replay = False
+    teacher_args.use_rollout_mm_embedding_replay = False
     for key, value in overrides.items():
         setattr(teacher_args, f"sglang_{key}", value)
     return teacher_args
@@ -202,6 +220,20 @@ def _parse_teacher_routes(
         raise ValueError(f"Teacher route GPU budgets must sum to total teacher GPUs ({total_gpus}).")
 
     return routes
+
+
+def parse_delta_teacher_routes(args, total_teacher_gpus, teacher_tp):
+    from relax.backends.sglang.adts import package_teacher_ids
+
+    routes = json.loads(args.opd_teacher_routes)
+    if not isinstance(routes, dict) or not routes or not all(isinstance(path, str) for path in routes.values()):
+        raise ValueError("--opd-teacher-delta-dir expects a map from Teacher name to checkpoint path.")
+    routes = {route: str(Path(path).resolve()) for route, path in routes.items()}
+    if teacher_tp is not None and (teacher_tp <= 0 or total_teacher_gpus % teacher_tp):
+        raise ValueError("The shared Teacher GPU budget must be divisible by the GPUs per engine.")
+    args.opd_teacher_delta_dir = str(Path(args.opd_teacher_delta_dir).resolve())
+    route_ids, initial = package_teacher_ids(args.opd_teacher_delta_dir, routes, teacher_tp or total_teacher_gpus)
+    return routes, route_ids, initial
 
 
 def validate_managed_opd_teacher_colocate_args(args: Any) -> None:
@@ -322,7 +354,7 @@ def add_opd_arguments(parser: Any) -> Any:
         type=int,
         default=None,
         help=(
-            "Number of GPUs per OPD teacher SGLang engine (== teacher TP size). "
+            "Number of GPUs per OPD teacher SGLang engine (the TP size when PP=1). "
             "When unset, defaults to the total teacher GPU count from --resource "
             "(single replica using all teacher GPUs). Set this lower to run multiple "
             "replicas, e.g. teacher GPUs=8 + --teacher-num-gpus-per-engine=4 -> "
@@ -337,15 +369,24 @@ def add_opd_arguments(parser: Any) -> Any:
         help=(
             "JSON map from data_source to HF checkpoint path, or to an object with "
             "checkpoint_path and num_gpus, for multi-teacher "
-            "on-policy distillation (MOPD). Relax launches one managed teacher per entry "
+            "on-policy distillation (MOPD). By default, Relax launches one managed teacher per entry "
             "and routes each sample to the teacher whose key matches "
             "sample.metadata[--opd-teacher-key]. The 'teacher' entry in --resource specifies "
-            "the TOTAL GPU budget. Path-only entries split it equally; explicit GPU "
+            "the TOTAL GPU budget. Dedicated path-only entries split it equally; explicit GPU "
             "budgets must sum to that total and be divisible by --teacher-num-gpus-per-engine when set. "
             "Use one format for all entries. "
             'Example: \'{"openai/gsm8k":"/path/Qwen3-8B",'
             '"hiyouga/geometry3k":"/path/Qwen3-VL-8B-Instruct"}\'. '
             "Mutually exclusive with --teacher-hf-checkpoint."
+        ),
+    )
+    parser.add_argument(
+        "--opd-teacher-delta-dir",
+        metavar="DIR",
+        help=(
+            "Share one pool of Teacher replicas using the ADTS package in DIR. Give a map of route names "
+            "to checkpoint paths in --opd-teacher-routes. Each replica independently switches between "
+            "compatible Teachers using the pair deltas captured for its TP size."
         ),
     )
     parser.add_argument(
@@ -509,17 +550,21 @@ def add_opd_arguments(parser: Any) -> Any:
 
 
 def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -> None:
+    shared = args.opd_teacher_delta_dir
+    if shared and (is_offline or not is_managed_opd_teacher_colocate(args) or not args.opd_teacher_routes):
+        raise ValueError("--opd-teacher-delta-dir requires colocated SGLang OPD with --opd-teacher-routes.")
+
     if is_offline:
         return
 
-    if not getattr(args, "use_opd", False):
+    if not args.use_opd:
         return
 
     # OPD is enabled here. Backfill the routing key so teacher routing AND the
     # per-source metrics (compute_mopd_metrics) get a consistent value even when
     # the user didn't pass --opd-teacher-key. The arg default stays None so that
     # compute_mopd_metrics remains a no-op in non-OPD runs.
-    if getattr(args, "opd_teacher_key", None) is None:
+    if args.opd_teacher_key is None:
         args.opd_teacher_key = "data_source"
 
     if args.opd_type is None:
@@ -528,13 +573,13 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
         raise ValueError("--opd-teacher-timeout-s must be > 0.")
     if args.opd_log_prob_top_k < 0:
         raise ValueError("--opd-log-prob-top-k must be >= 0.")
-    student_eos_token_id = getattr(args, "opd_student_eos_token_id", None)
-    teacher_eos_token_id = getattr(args, "opd_teacher_eos_token_id", None)
+    student_eos_token_id = args.opd_student_eos_token_id
+    teacher_eos_token_id = args.opd_teacher_eos_token_id
     if (student_eos_token_id is None) != (teacher_eos_token_id is None):
         raise ValueError("--opd-student-eos-token-id and --opd-teacher-eos-token-id must be set together.")
     if student_eos_token_id is not None and (student_eos_token_id < 0 or teacher_eos_token_id < 0):
         raise ValueError("OPD EOS token ids must be >= 0.")
-    teacher_response_prefix_token_ids = getattr(args, "opd_teacher_response_prefix_token_ids", None) or ()
+    teacher_response_prefix_token_ids = args.opd_teacher_response_prefix_token_ids or ()
     if any(token_id < 0 for token_id in teacher_response_prefix_token_ids):
         raise ValueError("OPD teacher response prefix token ids must be >= 0.")
     token_selection = args.opd_token_selection
@@ -550,10 +595,10 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
             "(choose reverse_kl or low_var_kl)."
         )
 
-    opd_kl_coef = float(getattr(args, "opd_kl_coef", 0.0) or 0.0)
-    opd_loss_coef = float(getattr(args, "opd_loss_coef", 0.0) or 0.0)
+    opd_kl_coef = float(args.opd_kl_coef or 0.0)
+    opd_loss_coef = float(args.opd_loss_coef or 0.0)
 
-    is_eopd = bool(getattr(args, "opd_fkl_entropy_gate", False))
+    is_eopd = bool(args.opd_fkl_entropy_gate)
     is_adv_mode = opd_kl_coef != 0.0 and opd_loss_coef == 0.0
     is_loss_mode = opd_kl_coef == 0.0 and opd_loss_coef != 0.0
     if is_eopd:
@@ -564,10 +609,10 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
                 "(entropy-gated forward-KL loss). "
                 f"Got opd_kl_coef={opd_kl_coef}, opd_loss_coef={opd_loss_coef}."
             )
-        if getattr(args, "opd_token_selection", None) not in ("teacher_topk", "union"):
+        if args.opd_token_selection not in ("teacher_topk", "union"):
             raise ValueError(
                 "--opd-fkl-entropy-gate requires --opd-token-selection "
-                f"teacher_topk or union, got {getattr(args, 'opd_token_selection', None)}."
+                f"teacher_topk or union, got {args.opd_token_selection}."
             )
     elif not is_adv_mode and not is_loss_mode:
         raise ValueError(
@@ -578,7 +623,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
             "--opd-kl-coef=0.0 --opd-loss-coef=X for loss mode."
         )
 
-    if getattr(args, "opd_teacher_prompt_key", None) is not None:
+    if args.opd_teacher_prompt_key is not None:
         if args.opd_type != "sglang":
             raise ValueError(
                 "--opd-teacher-prompt-key currently only supports --opd-type=sglang "
@@ -586,22 +631,22 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
                 "yet rebuild a teacher-side data_iterator from teacher_tokens."
             )
 
-    if getattr(args, "opd_teacher_image_key", None) is not None:
+    if args.opd_teacher_image_key is not None:
         if args.opd_type != "sglang":
             raise ValueError("--opd-teacher-image-key currently only supports --opd-type=sglang.")
-        if not getattr(args, "multimodal_keys", None):
+        if not args.multimodal_keys:
             raise ValueError(
                 "--opd-teacher-image-key requires --multimodal-keys to be set on the "
                 "student side (the dataloader needs a processor and a parallel student field "
                 "to extract teacher-side multimodal inputs)."
             )
 
-    per_token_clip = getattr(args, "opd_per_token_clip", None)
+    per_token_clip = args.opd_per_token_clip
     if per_token_clip is not None:
         if per_token_clip <= 0:
             raise ValueError(f"--opd-per-token-clip must be > 0, got {per_token_clip}.")
 
-    is_clip = getattr(args, "opd_is_clip", None)
+    is_clip = args.opd_is_clip
     if is_clip is not None:
         if is_clip <= 0:
             raise ValueError(f"--opd-is-clip must be > 0, got {is_clip}.")
@@ -638,37 +683,34 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
         # prepare_shared_task; here we only validate the spec.
         opd_teacher_routes = getattr(args, "opd_teacher_routes", None)
         if opd_teacher_routes is not None:
-            if getattr(args, "teacher_hf_checkpoint", None) is not None:
+            if args.teacher_hf_checkpoint is not None:
                 raise ValueError(
                     "--opd-teacher-routes is mutually exclusive with --teacher-hf-checkpoint. "
                     "Use routes for multi-teacher, or a single checkpoint for single-teacher."
                 )
-            if getattr(args, "resource", None) is None or "teacher" not in args.resource:
+            if args.resource is None or "teacher" not in args.resource:
                 raise ValueError(
                     "--opd-teacher-routes requires a 'teacher' entry in --resource "
                     "specifying the total GPU budget to split among teachers."
                 )
-            routes_map = _parse_teacher_routes(
-                opd_teacher_routes,
-                args.resource["teacher"][1],
-                getattr(args, "teacher_num_gpus_per_engine", None),
-            )
-            log.info(
-                "MOPD managed multi-teacher enabled: %d teachers, key='%s', sources=%s",
-                len(routes_map),
-                getattr(args, "opd_teacher_key", None) or "data_source",
-                list(routes_map.keys()),
-            )
+            if not shared:
+                routes_map = _parse_teacher_routes(
+                    opd_teacher_routes,
+                    args.resource["teacher"][1],
+                    args.teacher_num_gpus_per_engine,
+                )
+                log.info(
+                    "MOPD managed multi-teacher enabled: %d teachers, key='%s', sources=%s",
+                    len(routes_map),
+                    args.opd_teacher_key or "data_source",
+                    list(routes_map.keys()),
+                )
 
         has_managed_teacher = (
-            getattr(args, "teacher_hf_checkpoint", None) is not None
-            and getattr(args, "resource", None) is not None
-            and "teacher" in args.resource
+            args.teacher_hf_checkpoint is not None and args.resource is not None and "teacher" in args.resource
         )
         has_managed_multi_teacher = (
-            opd_teacher_routes is not None
-            and getattr(args, "resource", None) is not None
-            and "teacher" in args.resource
+            opd_teacher_routes is not None and args.resource is not None and "teacher" in args.resource
         )
         if args.opd_teacher_url is None and not has_managed_teacher and not has_managed_multi_teacher:
             raise ValueError(
@@ -685,7 +727,7 @@ def _get_opd_transfer_schema(args: Namespace) -> list[str]:
 
 
 def consume_opd_train_data(data_fields: list[str], args: Namespace) -> None:
-    if not (getattr(args, "use_opd", False) and getattr(args, "opd_type", None) == "sglang"):
+    if not (args.use_opd and args.opd_type == "sglang"):
         return
     for _f in _get_opd_transfer_schema(args):
         if _f not in data_fields:
@@ -693,7 +735,7 @@ def consume_opd_train_data(data_fields: list[str], args: Namespace) -> None:
 
 
 def consume_opd_advantage_data(data_fields: list[str], args: Namespace) -> None:
-    if not getattr(args, "use_opd", False):
+    if not args.use_opd:
         return
     for _f in _get_opd_transfer_schema(args):
         if _f not in data_fields:
@@ -763,7 +805,7 @@ def build_opd_teacher_sample_fields(
 
 
 def validate_opd_topk_gather(args: Namespace, gather_topk_token_ids: list[torch.Tensor] | None) -> None:
-    if gather_topk_token_ids is not None and getattr(args, "allgather_cp", False):
+    if gather_topk_token_ids is not None and args.allgather_cp:
         raise NotImplementedError(
             "gather_topk_token_ids is not yet compatible with allgather_cp=True; "
             "the OPD top-K path needs an _allgather_cp_redistribute extension for "
@@ -1057,12 +1099,12 @@ def apply_opd_to_advantages(
 
     kl_type = args.opd_kl_type
     jsd_alpha = float(args.opd_jsd_alpha)
-    norm_mode = getattr(args, "opd_norm_mode", "tail")
-    log_prob_min_clamp = getattr(args, "opd_log_prob_min_clamp", None)
+    norm_mode = args.opd_norm_mode
+    log_prob_min_clamp = args.opd_log_prob_min_clamp
     token_selection = args.opd_token_selection
     is_topk = token_selection in ("student_topk", "teacher_topk", "union")
 
-    if bool(getattr(args, "opd_fkl_entropy_gate", False)):
+    if bool(args.opd_fkl_entropy_gate):
         # EOPD: advantages always use the sampled-token reverse-KL signal; the
         # top-k tensors feed the entropy-gated forward-KL loss path instead.
         is_topk = False
@@ -1104,7 +1146,7 @@ def apply_opd_to_advantages(
                 mask=mask,
             )
 
-            per_token_clip = getattr(args, "opd_per_token_clip", None)
+            per_token_clip = args.opd_per_token_clip
             if per_token_clip is not None:
                 kl_term = torch.clamp(kl_term, max=float(per_token_clip))
             advantages[i] = adv - args.opd_kl_coef * kl_term.detach()
@@ -1153,14 +1195,14 @@ def compute_policy_opd_loss(
     old_log_probs: torch.Tensor,
     log_probs_and_entropy: dict[str, list[torch.Tensor]],
 ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
-    opd_loss_coef = float(getattr(args, "opd_loss_coef", 0.0))
+    opd_loss_coef = float(args.opd_loss_coef)
     if opd_loss_coef == 0.0:
         return None, {}
 
     opd_kl_type = args.opd_kl_type
     opd_jsd_alpha = float(args.opd_jsd_alpha)
-    opd_norm_mode = getattr(args, "opd_norm_mode", "tail")
-    opd_log_prob_min_clamp = getattr(args, "opd_log_prob_min_clamp", None)
+    opd_norm_mode = args.opd_norm_mode
+    opd_log_prob_min_clamp = args.opd_log_prob_min_clamp
     token_selection = args.opd_token_selection
     is_topk = token_selection in ("student_topk", "teacher_topk", "union")
 
@@ -1176,8 +1218,8 @@ def compute_policy_opd_loss(
         k_lengths_list = batch.get("opd_topk_ksz") if token_selection == "union" else None
         device = log_probs.device
         per_token_kl_chunks: list[torch.Tensor] = []
-        _eopd = bool(getattr(args, "opd_fkl_entropy_gate", False))
-        _eopd_tau = float(getattr(args, "opd_fkl_entropy_threshold", 0.8))
+        _eopd = bool(args.opd_fkl_entropy_gate)
+        _eopd_tau = float(args.opd_fkl_entropy_threshold)
         _eopd_gate_sum = 0.0
         _eopd_tok_cnt = 0.0
         _eopd_ent_sum = 0.0
@@ -1231,10 +1273,10 @@ def compute_policy_opd_loss(
         ).to(dtype=log_probs.dtype)
 
     reported_loss: dict[str, torch.Tensor] = {}
-    if is_topk and bool(getattr(args, "opd_fkl_entropy_gate", False)) and _eopd_tok_cnt > 0:
+    if is_topk and bool(args.opd_fkl_entropy_gate) and _eopd_tok_cnt > 0:
         reported_loss["opd_fkl_gate_frac"] = torch.tensor(_eopd_gate_sum / _eopd_tok_cnt)
         reported_loss["opd_fkl_teacher_topk_entropy"] = torch.tensor(_eopd_ent_sum / _eopd_tok_cnt)
-    per_token_clip = getattr(args, "opd_per_token_clip", None)
+    per_token_clip = args.opd_per_token_clip
     if per_token_clip is not None:
         tau = float(per_token_clip)
         before_clip = opd_per_token_kl
@@ -1242,7 +1284,7 @@ def compute_policy_opd_loss(
         with torch.no_grad():
             reported_loss["opd_per_token_clip_frac"] = metric_reducer((before_clip > tau).float()).detach()
 
-    is_clip = getattr(args, "opd_is_clip", None)
+    is_clip = args.opd_is_clip
     if is_clip is not None:
         clip = float(is_clip)
         ratio = torch.exp(log_probs.detach() - old_log_probs.detach())

@@ -84,7 +84,11 @@ def prepare_shared_task(
     from relax.core.node_group_affinity import with_control_plane_affinity
     from relax.distributed.ray.inference_manager import InferenceManager
     from relax.engine.inference.types import Role
-    from relax.utils.opd.opd_utils import _parse_teacher_routes, is_managed_opd_teacher_enabled
+    from relax.utils.opd.opd_utils import (
+        _parse_teacher_routes,
+        is_managed_opd_teacher_enabled,
+        parse_delta_teacher_routes,
+    )
 
     if getattr(args, "_shared_startup_pending_owners", None):
         raise RuntimeError("Task startup has unconfirmed cleanup owners")
@@ -114,15 +118,20 @@ def prepare_shared_task(
         }
         static.append(("genrm", instance, role_binding, options))
         offset += spec["num_gpus"]
+    delta_routes = None
     if is_managed_opd_teacher_enabled(args):
         total = args.resource["teacher"][1]
         tp = getattr(args, "teacher_num_gpus_per_engine", None)
         routes = getattr(args, "opd_teacher_routes", None)
-        instances = (
-            _parse_teacher_routes(routes, total, tp)
-            if routes
-            else {"default": {"checkpoint_path": args.teacher_hf_checkpoint, "num_gpus": total}}
-        )
+        if getattr(args, "opd_teacher_delta_dir", None):
+            delta_routes, route_ids, initial = parse_delta_teacher_routes(args, total, tp)
+            instances = {initial: {"checkpoint_path": delta_routes[initial], "num_gpus": total}}
+        else:
+            instances = (
+                _parse_teacher_routes(routes, total, tp)
+                if routes
+                else {"default": {"checkpoint_path": args.teacher_hf_checkpoint, "num_gpus": total}}
+            )
         offset = 0
         for key, spec in instances.items():
             instance = copy(args)
@@ -140,6 +149,9 @@ def prepare_shared_task(
                 "model_id": key,
                 "phase": phase,
             }
+            if delta_routes:
+                options["teacher_to_adts_id"] = route_ids
+                instance.teacher_sglang_disable_cuda_graph = True
             if role_binding is not None:
                 placements.append((Role.TEACHER, key, start + offset, spec["num_gpus"], size, phase, role_binding))
             else:
@@ -173,7 +185,10 @@ def prepare_shared_task(
         for key, owner in teachers.items():
             snapshot = ray.get(owner.dispatch.remote("teacher", key, "snapshot"))
             routes[key] = [replica.base_url + "/generate" for model in snapshot.models for replica in model.replicas]
-        if getattr(args, "opd_teacher_routes", None):
+        if delta_routes:
+            args.opd_teacher_routes_map = dict.fromkeys(delta_routes, routes[initial])
+            args._opd_delta_pool_id = initial
+        elif getattr(args, "opd_teacher_routes", None):
             args.opd_teacher_routes_map = routes
         else:
             args._teacher_inference_manager_handle = teachers["default"]

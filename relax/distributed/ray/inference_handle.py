@@ -12,6 +12,8 @@ WORKLOAD_METHODS = frozenset(
         "drain_eval_judges",
         "run_predict",
         "eval",
+        "drain_eval_judges",
+        "reset_data_window",
         "save",
         "load",
         "get_num_rollout_per_epoch",
@@ -60,7 +62,7 @@ def shared_task_enabled(args: Any) -> bool:
     """Prepare a task owner whenever the job deploys a GPU rollout role."""
     from relax.engine.sft.runtime import is_offline_mode
 
-    if getattr(args, "debug_train_only", False):
+    if getattr(args, "inference_recovery", False) or getattr(args, "debug_train_only", False):
         return False
     if is_offline_mode(args) and getattr(args, "sft_predict_interval", None) is None:
         return False

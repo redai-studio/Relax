@@ -89,19 +89,32 @@ class RolloutWorker:
         self._active.add(cleanup)
         cleanup.add_done_callback(self._active.discard)
 
-    async def generate(self, rollout_id: int) -> None:
+    async def generate(self, rollout_id: int) -> bool | None:
         await self.coordinator.begin_round.remote()
         await self.manager.begin_rollout.remote(rollout_id)
-        await self._run("generate", rollout_id)
+        complete = await self._run("generate", rollout_id)
         await self.coordinator.complete_round.remote()
+        return complete
+
+    async def bind_lora_runtime(self, host: Any) -> None:
+        from relax.agentic.rollout import bind_agentic_lora_runtime
+
+        await asyncio.to_thread(bind_agentic_lora_runtime, host)
 
     async def eval(self, rollout_id: int) -> None:
         await self.coordinator.switch.remote(PHASE_GENERATE)
         await self.manager.begin_rollout.remote(rollout_id)
         await self._run("eval", rollout_id)
 
-    async def drain_eval_judges(self) -> None:
-        await self._run("drain_eval_judges")
+    async def drain_eval_judges(self, *args, **kwargs) -> None:
+        await self._run("drain_eval_judges", *args, **kwargs)
+
+    def reset_data_window(self, timeout: float = 30.0) -> None:
+        from relax.engine.rollout.sglang_rollout import reset_data_window
+
+        if self._active:
+            raise RuntimeError("Rollout worker must be idle before resetting its data window")
+        reset_data_window(timeout)
 
     async def run_predict(self, train_step: int) -> None:
         await self.coordinator.switch.remote(PHASE_GENERATE)

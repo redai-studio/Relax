@@ -182,10 +182,15 @@ def test_compact_logprobs_preserve_scheduler_flat_topk():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "image_count,repeats,avoid_retokenize,use_legacy_fallback", [(2, 257, True, False), (2, 257, True, True)]
+    "image_count,repeats,avoid_retokenize,use_legacy_fallback,qwen4_tokenized_input",
+    [
+        pytest.param(2, 257, True, False, False, id="qwen35-fast"),
+        pytest.param(2, 257, True, True, False, id="qwen35-legacy"),
+        pytest.param(2, 257, True, False, True, id="qwen4-native-ids"),
+    ],
 )
 async def test_qwen_uncached_image_prefill_preserves_sampled_ids(
-    monkeypatch, image_count, repeats, avoid_retokenize, use_legacy_fallback
+    monkeypatch, image_count, repeats, avoid_retokenize, use_legacy_fallback, qwen4_tokenized_input
 ):
     from sglang.srt.multimodal.processors import base_processor, qwen_vl
 
@@ -216,11 +221,16 @@ async def test_qwen_uncached_image_prefill_preserves_sampled_ids(
     images = [object() for _ in counts]
     processor = qwen_vl.QwenVLImageProcessor.__new__(qwen_vl.QwenVLImageProcessor)
     processor._tokenizer = tokenizer
+    processor._processor = SimpleNamespace(tokenizer=tokenizer)
+    # __new__ skips the constructor's Qwen4 processor capability detection.
+    processor._qwen4_tokenized_input = qwen4_tokenized_input
+    # Model features are CPU-only in this fixture, including cache cleanup.
+    processor._fast_image_processor_device = lambda _: "cpu"
     processor.skip_tokenizer_init = False
     processor.use_cuda_ipc = False
     processor.support_dynamic_frame_expansion = use_legacy_fallback
-    processor.hf_config = SimpleNamespace(model_type="qwen3_5")
-    processor.model_type = "qwen3_5"
+    processor.model_type = "qwen4_exp" if qwen4_tokenized_input else "qwen3_5"
+    processor.hf_config = SimpleNamespace(model_type=processor.model_type)
     processor.video_config = {}
     processor.vision_start_token_id = 1
     processor.vision_end_token_id = 2
@@ -266,7 +276,11 @@ async def test_qwen_uncached_image_prefill_preserves_sampled_ids(
     processor._resolve_processor = lambda processor=None: (None, tokenizer)
     processor.resolve_image_token_counts = lambda loaded: counts
 
+    processor_input_ids = []
+
     def process_features(input_text, **kwargs):
+        # Observe the real dispatch at the expensive feature-extraction boundary.
+        processor_input_ids.append(kwargs.get("input_ids"))
         retokenized = tokenizer.encode(input_text)
         ids = processor._expand_input_ids(retokenized, counts, 99)
         return [], torch.tensor(ids), {"image_grid_thw": torch.tensor([[1, 4, n] for n in counts])}
@@ -295,5 +309,6 @@ async def test_qwen_uncached_image_prefill_preserves_sampled_ids(
     assert result.input_ids == expected
     assert result.input_ids[-len(expected_response) :] == expected_response
     assert loaders_used == ["legacy" if use_legacy_fallback else "fast"]
+    assert processor_input_ids == [original_ids if qwen4_tokenized_input else None]
     assert result.mrope_positions.shape[-1] == len(expected)
     assert original_ids == prompt_ids + response_ids

@@ -14,6 +14,10 @@ arguments_module = _arguments_module_fixture
 
 def _sc_args(**overrides) -> SimpleNamespace:
     values = dict(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         advantage_estimator="score_centering",
         loss_type="policy_loss",
         use_opd=False,
@@ -29,6 +33,16 @@ def _sc_args(**overrides) -> SimpleNamespace:
     )
     values.update(overrides)
     return _rloo_args(**values)
+
+
+def test_sc_allows_standard_image_rollout_without_truncation(arguments_module):
+    args = _sc_args(
+        multimodal_keys={"image": "images"},
+        rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
+        rollout_top_p=1.0,
+        rollout_top_k=-1,
+    )
+    arguments_module.relax_validate_args(args)
 
 
 def test_sc_parser_keeps_recording_k_separate_from_sampling_k(arguments_module):
@@ -54,7 +68,7 @@ def test_sc_preserves_execution_modes_and_diagnostic_only_mismatch(arguments_mod
         custom_tis_function_path=None,
         resource={"actor": [0], "rollout": [0], "actor_fwd": [0]},
     )
-    arguments_module.slime_validate_args(args)
+    arguments_module.relax_validate_args(args)
     assert args.use_critic is False
 
 
@@ -77,17 +91,18 @@ def test_sc_preserves_execution_modes_and_diagnostic_only_mismatch(arguments_mod
         ({"rewards_normalization": False}, "rewards normalization"),
         ({"calculate_per_token_loss": False}, "calculate-per-token-loss"),
         ({"kl_coef": 0.1}, "does not support nonzero --kl-coef"),
-        ({"multimodal_keys": {"image": "images"}}, "text-only"),
+        ({"multimodal_keys": {"video": "videos"}}, "images only"),
+        ({"multimodal_keys": {"image": "images"}, "custom_generate_function_path": "custom.gen"}, "standard SGLang"),
     ],
 )
 def test_sc_rejects_incompatible_effective_config(arguments_module, overrides, match):
     with pytest.raises(ValueError, match=match):
-        arguments_module.slime_validate_args(_sc_args(**overrides))
+        arguments_module.relax_validate_args(_sc_args(**overrides))
 
 
 def test_sc_yaml_cannot_enable_opd_after_validation(arguments_module, tmp_path):
     args = _sc_args()
-    arguments_module.slime_validate_args(args)
+    arguments_module.relax_validate_args(args)
     config = tmp_path / "override.yaml"
     config.write_text("use_opd: true\nopd_loss_coef: 1.0\nopd_kl_coef: 0.0\n")
     args.custom_config_path = str(config)

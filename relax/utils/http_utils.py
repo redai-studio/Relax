@@ -10,6 +10,7 @@ import re
 import socket
 import threading
 import time
+from argparse import Namespace
 from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -21,6 +22,17 @@ import httpx
 
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+
+
+try:
+    import orjson
+
+    def _dumps_to_bytes(payload: dict) -> bytes:
+        return orjson.dumps(payload, option=orjson.OPT_SERIALIZE_NUMPY)
+except ImportError:  # pragma: no cover - orjson is normally available via sglang
+
+    def _dumps_to_bytes(payload: dict) -> bytes:
+        return json.dumps(payload).encode("utf-8")
 
 
 logger = get_logger(__name__)
@@ -48,6 +60,26 @@ class PostObservation:
 
 
 post_observation: ContextVar[PostObservation | None] = ContextVar("post_observation", default=None)
+
+
+def aiohttp_json_post_kwargs(payload: dict) -> dict:
+    """Send pre-encoded JSON bytes with aiohttp."""
+    return {
+        "data": _dumps_to_bytes(payload),
+        "headers": {"Content-Type": "application/json"},
+    }
+
+
+def router_routing_policies(args: Namespace) -> tuple[str | None, ...]:
+    """Return the policies used by the primary model's router."""
+    policy = getattr(args, "sglang_router_policy", None) or getattr(args, "router_policy", None)
+    has_pd = getattr(args, "_sglang_router_pd_disaggregation", args.prefill_num_servers is not None)
+    if has_pd:
+        return (
+            getattr(args, "router_prefill_policy", None) or policy,
+            getattr(args, "router_decode_policy", None) or policy,
+        )
+    return (policy,)
 
 
 def is_expected_sglang_499(error: httpx.HTTPStatusError) -> bool:
@@ -224,6 +256,12 @@ def router_worker_base_urls(urls: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(router_worker_base_url(url) for url in urls))
 
 
+async def get_router_worker_urls(router_base: str) -> list[str]:
+    """Discover reachable, deduplicated worker URLs from the native router."""
+    response = await get(f"{router_base}/workers")
+    return router_worker_base_urls(worker["url"] for worker in response["workers"])
+
+
 def run_router(args):
     try:
         from sglang_router.launch_router import launch_router
@@ -319,26 +357,31 @@ async def _post(client, url, payload, max_retries=MAX_RETRIES, headers=None, fai
                 observation.token_count_complete = False
             retry_count += 1
 
+            status_code = None
             if isinstance(e, httpx.HTTPStatusError):
-                response_text = e.response.text
                 status_code = e.response.status_code
                 if fail_fast_no_workers and is_router_no_available_workers(e):
                     raise
                 is_retryable_http_error = status_code >= 500 or status_code in {408, 409, 425, 429}
                 if not is_retryable_http_error:
                     logger.info(
-                        f"Error: {e}, not retrying non-retryable HTTP status "
-                        f"(url={url}, status_code={status_code}, response={response_text})"
+                        "HTTP POST failed error_type=%s status_code=%s attempt=%s max_attempts=%s retryable=False",
+                        type(e).__name__,
+                        status_code,
+                        retry_count,
+                        max_retries,
                     )
                     raise
-            else:
-                response_text = None
 
             logger.info(
-                f"Error: {e}, retrying... (attempt {retry_count}/{max_retries}, url={url}, response={response_text})"
+                "HTTP POST failed error_type=%s status_code=%s attempt=%s max_attempts=%s",
+                type(e).__name__,
+                status_code,
+                retry_count,
+                max_retries,
             )
             if retry_count >= max_retries:
-                logger.info(f"Max retries ({max_retries}) reached, failing... (url={url})")
+                logger.info("HTTP POST max attempts reached max_attempts=%s", max_retries)
                 raise e
             await asyncio.sleep(1)
             continue
@@ -689,7 +732,9 @@ async def _poster_control_ack(call: Callable[[], Awaitable]) -> object:
             raise DistributedPostUnconfirmed("Could not confirm that the distributed HTTP poster stopped") from exc
 
 
-async def post(url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no_workers=False):
+async def post(url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no_workers=False, *, client=None):
+    if client is not None:
+        return await _post(client, url, payload, max_retries, headers, fail_fast_no_workers)
     # If distributed mode is enabled and actors exist, dispatch via Ray.
     if _distributed_post_enabled and _post_actors:
         observation = post_observation.get()
@@ -719,8 +764,9 @@ async def post(url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no
             # Ray-actor/transport fault. Do NOT fall back to a local re-send:
             # that would double the logical attempt and, for an SGLang
             # pre-dispatch 499, hide the real error the 499 mapping needs to
-            # see. Only transport/actor failures fall back to the local client.
-            if isinstance(e, httpx.HTTPStatusError):
+            # see. Only transport/actor failures fall back to the local client,
+            # and an explicitly single-attempt call must never be resent.
+            if isinstance(e, httpx.HTTPStatusError) or max_retries == 1:
                 raise
             logger.info(f"[http_utils] Distributed POST failed, falling back to local: {e} (url={url})")
             # fall through to local
@@ -728,17 +774,19 @@ async def post(url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no
     return await _post(_http_client, url, payload, max_retries, headers, fail_fast_no_workers)
 
 
-async def get(url, max_retries=MAX_RETRIES):
+async def get(url, max_retries=MAX_RETRIES, *, client=None):
+    if client is None:
+        client = _http_client
     # Mirror `_post`'s retry policy: a bare GET without retries lets a transient
     # connection drop (e.g. httpx.RemoteProtocolError "Server disconnected") on a
-    # control call such as the router's /list_workers propagate immediately. In the
+    # control call such as the router's /workers propagate immediately. In the
     # rollout abort path that raise fails the whole rollout step and deadlocks the
     # colocate loop, so GET must be as resilient as POST.
     retry_count = 0
     while retry_count < max_retries:
         response = None
         try:
-            response = await _http_client.get(url)
+            response = await client.get(url)
             response.raise_for_status()
             content = await response.aread()
             try:
