@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from .codecs import replay_codec
 from .config import rollout_kinds
-from .ref_data import FIELDS, REFERENCE_FIELD, ReplayRef, publisher_holds, token_digest
+from .ref_data import FIELDS, REFERENCE_FIELD, ReplayRef, publisher_holds, sampling_digest, token_digest
 
 
 if TYPE_CHECKING:
@@ -127,6 +127,26 @@ class Producer:
         )
 
     def _publish_response(self, values: Any, *, kind: str, tokens: list[int], codec: str = "int32") -> dict:
+        return self._publish_array(values, kind, codec, lambda pub: pub.finish(tokens))
+
+    def publish_sampling_batch(self, samples: Sequence[Any]) -> None:
+        for sample in samples:
+            ref = self.publish_sampling(sample)
+            sample.rollout_replay_refs = {**(sample.rollout_replay_refs or {}), "sampling": ref}
+            self.manager.native_route_owners[ref["record"]] = sample
+
+    def publish_sampling(self, sample: Any) -> dict:
+        from .sampling import pack
+
+        words = pack(sample.rollout_sampling_mask)
+        return self._publish_array(
+            words.reshape(-1, 1, 1),
+            "sampling",
+            "int32",
+            lambda pub: pub.finish_sampling(sample.tokens, sample.response_length),
+        )
+
+    def _publish_array(self, values: Any, kind: str, codec: str, finish: Callable) -> dict:
         import numpy as np
 
         publication = self.begin(kind=kind, layers=values.shape[1], topk=values.shape[2], codec=codec)
@@ -136,7 +156,7 @@ class Producer:
                 publication.append(
                     stop - start, lambda layer: np.array(values[start:stop, layer], copy=True, order="C")
                 )
-            return publication.finish(tokens).to_dict()
+            return finish(publication).to_dict()
         except BaseException as error:
             try:
                 publication.abort()
@@ -272,7 +292,10 @@ class ProducerPublication:
         self.store, self.writer = store, writer
         self.kind, self.layers, self.topk = kind, layers, topk
         self.codec = codec
-        self.chunk_rows = min(store.chunk_rows, writer.capacity_bytes // (topk * replay_codec(codec).element_bytes))
+        row_bytes = topk * replay_codec(codec).element_bytes
+        # CSR rows are single words; size their chunks in bytes instead of token rows.
+        chunk_rows = (1 << 20) // row_bytes if kind == "sampling" else store.chunk_rows
+        self.chunk_rows = min(chunk_rows, writer.capacity_bytes // row_bytes)
         if not self.chunk_rows:
             raise BufferError("One replay row exceeds publication budget")
         self.record = new_data_id() if record is None else record
@@ -380,6 +403,9 @@ class ProducerPublication:
         if self._sealed or self.rows != len(tokens) - 1:
             raise ValueError("Replay publication does not cover the finalized request")
         return self._finish_with_digest(token_digest(tokens), attempt)
+
+    def finish_sampling(self, tokens: list[int], response_length: int) -> ReplayRef:
+        return self._finish_with_digest(sampling_digest(tokens, response_length), None).result()
 
     def finish_media(self, image_hash: str) -> ReplayRef:
         """Seal media coordinates with their hash, not generated token

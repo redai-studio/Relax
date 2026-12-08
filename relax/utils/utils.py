@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
 import json
 import os
 import socket
@@ -244,8 +245,9 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
             singleton = np.diff(mask.offsets.numpy()) == 1
             if not np.allclose(np.exp(behavior[singleton]), 1.0, rtol=1e-5, atol=1e-5):
                 raise ValueError(f"Sample {sample.index}: singleton support must have unit behavior probability")
-        train_data["rollout_sampling_mask_ids"] = [sample.rollout_sampling_mask.ids for sample in samples]
-        train_data["rollout_sampling_mask_offsets"] = [sample.rollout_sampling_mask.offsets for sample in samples]
+        if not replay_data_manager.uses_references:
+            train_data["rollout_sampling_mask_ids"] = [sample.rollout_sampling_mask.ids for sample in samples]
+            train_data["rollout_sampling_mask_offsets"] = [sample.rollout_sampling_mask.offsets for sample in samples]
 
     # loss mask
     # TODO: compress the loss mask
@@ -767,6 +769,13 @@ async def put_rollout_batch(
     """Attach replay holds before sending samples and sampler metadata to
     TQ."""
     if batch is None:
+        if getattr(args, "use_rollout_sampling_replay", False) and replay_data_manager.uses_references:
+            producer = replay_data_manager.register_producer({"sampling"})
+            from relax.utils.async_utils import finish_before_cancellation
+
+            await finish_before_cancellation(
+                asyncio.to_thread(producer.publish_sampling_batch, samples), "publish-sampling"
+            )
         batch = convert_samples_to_train_data(args, samples)
     custom_meta = build_rollout_custom_meta(batch)
     if args.save_debug_rollout_data and replay_data_manager.uses_references:

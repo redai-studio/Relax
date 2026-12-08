@@ -99,7 +99,6 @@ from relax.utils.reloadable_process_group import destroy_process_groups, monkey_
 from relax.utils.replay import capture_hooks
 from relax.utils.rotate_ckpt import rotate_ckpt
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
-from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
 from relax.utils.score_centering import SCORE_CENTERING_TRAIN_FIELDS
 from relax.utils.timer import Timer, inverse_timer, timer, with_defer
 from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
@@ -2421,12 +2420,11 @@ class MegatronTrainRayActor(TrainRayActor):
                 os.environ["ROUTING_REPLAY_STAGE"] = "record"
         logger.info(f"start to get rollout_id: {rollout_id} data from transfer queue for compute_actor_log_prob.")
         data_fields = ["tokens", "total_lengths", "response_lengths", "loss_masks", "rollout_log_probs"]
-        if getattr(self.args, "use_rollout_sampling_replay", False):
-            data_fields.extend(SAMPLING_MASK_FIELDS)
         if self.args.multimodal_keys is not None:
             data_fields.append("multimodal_train_inputs")
-        if self.args.use_rollout_routing_replay:
-            data_fields = replay_data_manager.register_consumer({"moe"}).fields(data_fields)
+        data_fields = replay_data_manager.register_consumer(rollout_kinds(self.args) & {"moe", "sampling"}).fields(
+            data_fields
+        )
 
         if self._use_streaming_fwd():
             self._streaming_fwd_putback(
@@ -2684,8 +2682,6 @@ class MegatronTrainRayActor(TrainRayActor):
                 rollout_mini_local_sample_counts.append(len(sub_batch["total_lengths"]))
         else:
             data_fields = base_rollout_fields(self.args)
-            if getattr(self.args, "use_rollout_sampling_replay", False):
-                data_fields.extend(SAMPLING_MASK_FIELDS)
             if self.args.advantage_estimator == "score_centering":
                 data_fields.extend(SCORE_CENTERING_TRAIN_FIELDS)
             if self.args.use_opd and self.args.opd_type == "sglang":

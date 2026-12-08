@@ -54,6 +54,7 @@ from relax.utils.megatron_peft_utils import is_lora_enabled
 from relax.utils.memory_utils import available_memory, clear_memory, collect_manual_gc, log_step_peak_memory
 from relax.utils.opd.opd_utils import consume_opd_train_data
 from relax.utils.replay import capture_hooks
+from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
 from relax.utils.straggler import note_microbatch_tokens, straggler_timers
 from relax.utils.timer import Timer, timer
 from relax.utils.training.metadata_metrics import (
@@ -84,7 +85,7 @@ from .checkpoint import (
 )
 from .conditional_branch_sync import disable_frozen_conditional_branch_sync
 from .data import ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY, DataIterator, get_batch
-from .loss import get_log_probs_and_entropy, loss_function, normalize_reduced_loss_metrics
+from .loss import get_log_probs_and_entropy, get_values, loss_function, normalize_reduced_loss_metrics
 from .model_provider import (
     get_bridge_distributed_model,
     get_model_provider_func,
@@ -1118,8 +1119,7 @@ def forward_only(
                 "classification_labels",
                 "sample_weights",
                 "pre_shifted_labels",
-                "rollout_sampling_mask_ids",
-                "rollout_sampling_mask_offsets",
+                *(SAMPLING_MASK_FIELDS if not store_prefix and f is not get_values else ()),
             ],
             args.data_pad_size_multiplier,
             args.qkv_format,
@@ -1436,7 +1436,7 @@ def train_one_step(
 
     bind_routing_replay = None
     if (
-        (kinds := rollout_kinds(args))
+        (kinds := rollout_kinds(args) - {"sampling"})
         and args.fully_async
         and not args.hybrid
         and getattr(model[0], "role", None) == "actor"
@@ -1530,8 +1530,7 @@ def train_one_step(
                     "advantages",
                     "returns",
                     "rollout_log_probs",
-                    "rollout_sampling_mask_ids",
-                    "rollout_sampling_mask_offsets",
+                    *(SAMPLING_MASK_FIELDS if getattr(model, "role", "actor") == "actor" else ()),
                     "rollout_topk_token_ids",
                     "rollout_topk_log_probs",
                     "rollout_topk_support_complete",

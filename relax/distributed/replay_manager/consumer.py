@@ -28,12 +28,16 @@ def materialize_debug_routes(sample: dict[str, Any]) -> dict[str, Any]:
     """Snapshot live MoE references before their run-local bodies are
     retired."""
     refs = sample.get("rollout_replay_refs") or {}
-    if "moe" not in refs:
+    # Rollout dumps already serialize the canonical sampling mask with the sample.
+    portable = {"sampling"} if sample.get("rollout_sampling_mask") is not None else set()
+    if "moe" in refs:
+        portable.add("moe")
+    if not portable.intersection(refs):
         return sample
     result = dict(sample)
-    if result.get("rollout_routed_experts") is None:
+    if "moe" in refs and result.get("rollout_routed_experts") is None:
         result["rollout_routed_experts"] = read_debug_routes(sample["tokens"], refs["moe"])
-    result["rollout_replay_refs"] = {kind: value for kind, value in refs.items() if kind != "moe"}
+    result["rollout_replay_refs"] = {kind: value for kind, value in refs.items() if kind not in portable}
     return result
 
 
@@ -186,11 +190,15 @@ class Consumer:
         if REFERENCE_FIELD not in batch:
             return
         refs = self.manager.receive(REFERENCE_FIELD, batch[REFERENCE_FIELD], device="cpu")
-        for ref, tokens in zip(refs, batch["tokens"], strict=True):
+        for i, (ref, tokens) in enumerate(zip(refs, batch["tokens"], strict=True)):
             # Called before the existing token H2D boundary, never on GPU.
             if hasattr(tokens, "device") and tokens.device.type != "cpu":
                 raise ValueError("Replay identity validation requires CPU tokens")
-            validate_sample(ref, tokens.tolist() if hasattr(tokens, "tolist") else list(tokens))
+            validate_sample(
+                ref,
+                tokens.tolist() if hasattr(tokens, "tolist") else list(tokens),
+                batch["response_lengths"][i] if "sampling" in ref else None,
+            )
         batch[REFERENCE_FIELD] = refs
 
     def receive_tensors(self, batch: dict[str, Any], *, device: Any) -> None:
@@ -233,6 +241,14 @@ class ConsumerReadSession:
             if self._closing:
                 raise RuntimeError("Replay reader is closing or released")
             self._users += 1
+
+    def read_sampling_words(self) -> list:
+        """Read whole CSR bodies by chunk, without building per-token gather
+        indices."""
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("Replay reader is closing or released")
+            return self.store.read_sampling_words(self.refs, self._leases)
 
     def read_into(self, sample: int, layer: int, rows: Any, output: Any, destinations: Any) -> None:
         with self._lock:
