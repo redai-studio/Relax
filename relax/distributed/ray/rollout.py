@@ -1982,6 +1982,7 @@ class EnginePool:
 
     def initialize_rollout_engines(self, args: Any, pg: Any, *, managed: bool) -> None:
         self._inference_only = managed
+        self.recovering = False
         self._engine_shutdown_confirmed = False
         self._unconfirmed_rollback_placement_groups = []
         self._scale_placement_groups: set[Any] = set()
@@ -2326,7 +2327,8 @@ class EnginePool:
         failures = []
         for engine in all_engines:
             try:
-                ref = engine.shutdown.remote()
+                shutdown = engine.shutdown_for_recovery if self.recovering else engine.shutdown
+                ref = shutdown.remote()
                 shutdown_refs.append((engine, ref))
             except Exception as e:
                 failures.append(e)
