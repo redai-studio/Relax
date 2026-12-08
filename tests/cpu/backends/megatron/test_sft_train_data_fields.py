@@ -12,6 +12,9 @@ import torch
 def _mk_actor_args(loss_type: str):
     return Namespace(
         loss_type=loss_type,
+        task_type="causal_lm",
+        advantage_estimator=None,
+        hybrid=False,
         compute_advantages_and_returns=(loss_type not in {"sft", "dpo", "rm"}),
         debug_train_only=False,
         offload_train=False,
@@ -20,14 +23,19 @@ def _mk_actor_args(loss_type: str):
         n_samples_per_prompt=1,
         global_batch_size=2,
         use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        true_on_policy_mode=False,
+        use_rollout_logprobs=False,
+        kl_coef=0.0,
         multimodal_keys=None,
         use_opd=False,
         opd_type=None,
         opd_log_prob_top_k=0,
+        generation_task=None,
     )
 
 
-def test_sft_data_fields_excludes_rl_only_keys():
+def test_sft_data_fields_excludes_rl_only_keys(monkeypatch):
     """In SFT mode, data_fields must NOT include rollout_log_probs / rewards /
     raw_reward."""
     from relax.utils.training.data_fields import build_data_fields
@@ -45,6 +53,12 @@ def test_sft_data_fields_excludes_rl_only_keys():
     assert "dataset_ids" not in fields
     args._sft_dataset_names = ("general", "code")
     assert "dataset_ids" in build_data_fields(args)
+    args.sft_metric_groups = {"fields": ["domain", "channel"]}
+    assert "sft_metric_groups" in build_data_fields(args)
+    args.sft_metric_groups = {"extractor": "business.groups.extract"}
+    assert "sft_metric_groups" in build_data_fields(args)
+    args.task_type = "seq_cls"
+    assert "sft_metric_groups" not in build_data_fields(args)
 
 
 @pytest.mark.parametrize("loss_type", ["dpo", "rm"])
@@ -80,7 +94,19 @@ def test_preference_rows_expand_before_generic_rollout_post_processing(monkeypat
         "chosen_total_lengths": [3],
         "rejected_total_lengths": [2],
     }
-    args = Namespace(qkv_format="thd", is_vl_model=False, uses_unsplit_forward=False, use_opd=False)
+    args = Namespace(
+        qkv_format="thd",
+        is_vl_model=False,
+        uses_unsplit_forward=False,
+        use_opd=False,
+        train_backend="megatron",
+        kl_coef=0.0,
+        true_on_policy_mode=False,
+        use_rollout_logprobs=False,
+        use_rollout_indexer_replay=False,
+        generation_task=None,
+        opd_fkl_entropy_gate=False,
+    )
     monkeypatch.setattr(stream_dataloader.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
 
     stream_dataloader.post_process_rollout_data(args, rollout_data)
@@ -128,15 +154,17 @@ def test_rl_data_fields_include_replay_metadata():
 
 @pytest.mark.parametrize("algorithm", ["grpo", "score_centering"])
 def test_score_centering_requests_rollout_head_fields(algorithm):
-    from relax.utils.training.data_fields import build_data_fields
+    from relax.utils.training.data_fields import build_async_train_data_fields, build_data_fields
 
     args = _mk_actor_args(loss_type="policy_loss")
     args.advantage_estimator = algorithm
+    args.kl_coef = 0.0
+    args.use_kl_loss = False
 
-    fields = build_data_fields(args)
-
-    for field in ("rollout_topk_token_ids", "rollout_topk_log_probs"):
-        assert (field in fields) == (algorithm == "score_centering")
+    for build_fields in (build_data_fields, build_async_train_data_fields):
+        fields = build_fields(args)
+        for field in ("rollout_topk_token_ids", "rollout_topk_log_probs", "rollout_topk_support_complete"):
+            assert (field in fields) == (algorithm == "score_centering")
 
 
 def test_sft_partition_naming_uses_sft_prefix():

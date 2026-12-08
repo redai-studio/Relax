@@ -8,17 +8,17 @@ Relax 框架集成了多种策略梯度算法，均通过 `--advantage-estimator
 
 ## 支持的算法
 
-| 算法                      | 启用参数                                             | 推荐场景                                                   |
-| ------------------------- | ---------------------------------------------------- | ---------------------------------------------------------- |
-| **PPO**                   | `--advantage-estimator ppo`                          | Actor-Critic、token 级 GAE                                 |
-| **GRPO**                  | `--advantage-estimator grpo`                         | 默认、大多数场景                                           |
-| **Score Centering（SC）** | `--advantage-estimator score_centering`              | 文本训练中校正 rollout 与训练分布不一致时的平均 score 漂移 |
-| **REINFORCE++**           | `--advantage-estimator reinforce_plus_plus`          | token KL-to-go 与全局归一化                                |
-| **REINFORCE++-baseline**  | `--advantage-estimator reinforce_plus_plus_baseline` | group baseline 与独立 k2 KL                                |
-| **RLOO**                  | `--advantage-estimator rloo`                         | 无偏基线、非裁剪 REINFORCE                                 |
-| **CISPO**                 | `--advantage-estimator cispo`                        | 保留梯度方向、需要更高精度                                 |
-| **GSPO**                  | `--advantage-estimator gspo`                         | 序列级约束、稳定训练                                       |
-| **SAPO**                  | `--advantage-estimator sapo`                         | 平滑优化、soft 信任域                                      |
+| 算法                      | 启用参数                                             | 推荐场景                                                                     |
+| ------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------- |
+| **PPO**                   | `--advantage-estimator ppo`                          | Actor-Critic、token 级 GAE                                                   |
+| **GRPO**                  | `--advantage-estimator grpo`                         | 默认、大多数场景                                                             |
+| **Score Centering（SC）** | `--advantage-estimator score_centering`              | 校正 rollout 与训练分布不一致时的平均 score 漂移（支持纯文本与标准图像输入） |
+| **REINFORCE++**           | `--advantage-estimator reinforce_plus_plus`          | token KL-to-go 与全局归一化                                                  |
+| **REINFORCE++-baseline**  | `--advantage-estimator reinforce_plus_plus_baseline` | group baseline 与独立 k2 KL                                                  |
+| **RLOO**                  | `--advantage-estimator rloo`                         | 无偏基线、非裁剪 REINFORCE                                                   |
+| **CISPO**                 | `--advantage-estimator cispo`                        | 保留梯度方向、需要更高精度                                                   |
+| **GSPO**                  | `--advantage-estimator gspo`                         | 序列级约束、稳定训练                                                         |
+| **SAPO**                  | `--advantage-estimator sapo`                         | 平滑优化、soft 信任域                                                        |
 
 ## 选择建议
 
@@ -42,7 +42,7 @@ SC 从 sampled-token 的 score 中减去生成分布下的平均 score，修正 
 
 **默认 SC 使用组内减均值、不除标准差的 advantage 模式。** 这与[原作者实现的默认 `group_centered` 配置](https://github.com/martin-marek/score-centering/blob/7c56e9ee2972aa57f446cf564de1a1658d14b321/train_rl.py#L53-L58)一致：[原实现](https://github.com/martin-marek/score-centering/blob/7c56e9ee2972aa57f446cf564de1a1658d14b321/losses.py#L107-L124)保持对齐。Relax 的 `score_centering` 预设据此采用 `group_mean`。
 
-可从现有 text-only Megatron GRPO recipe 切换，包含原生单轮、文本 Agentic/自定义多轮与 partial rollout；文本工具调用及工具返回仍属于 text-only 范围。沿用 recipe 的 Colocate、Hybrid、Fully Async 和 TP/DP/PP/CP 配置，工具观测 token 沿用现有 loss mask。自定义生成或数据转换函数须保留 sampled log-q 以及对齐的 `rollout_topk_token_ids`、`rollout_topk_log_probs`；当前 FSDP diffusion 训练入口不属于该文本 token loss 路径。
+可从现有 text-only Megatron GRPO recipe 切换，包含原生单轮、文本 Agentic/自定义多轮与 partial rollout；文本工具调用及工具返回仍属于 text-only 范围。沿用 recipe 的 Colocate、Hybrid、Fully Async 和 TP/DP/PP/CP 配置，工具观测 token 沿用现有 loss mask。自定义生成或数据转换函数须保留 sampled log-q 以及对齐的 `rollout_topk_token_ids`、`rollout_topk_log_probs`；当前 FSDP diffusion 训练入口不属于该文本 token loss 路径。也支持基于标准 SGLang rollout 的图像多模态 recipe（暂不支持音视频、图像 Agentic 及自定义 rollout / 数据转换）。
 
 ### REINFORCE++ 两个变体
 
@@ -225,7 +225,7 @@ bash scripts/training/text/run-qwen3-4B-8xgpu.sh
 
 | 参数                         | 默认值 | 说明                                                                                      |
 | ---------------------------- | ------ | ----------------------------------------------------------------------------------------- |
-| `--rollout-top-logprobs-num` | `128`  | 手动设置每个生成位置记录的候选数量 K，要求 `1 ≤ K ≤ 模型真实词表大小`；一次运行中保持固定 |
+| `--rollout-top-logprobs-num` | `128`  | 手动设置每个生成位置使用的候选宽度 K，范围 `1 ≤ K ≤ 模型真实词表大小`，一次运行中保持固定 |
 | `--score-centering-is`       | `none` | 内部 importance weighting：`none`、`tis` 或 `mis`，同时作用于 sampled 项与中心化修正项    |
 | `--score-centering-tis-clip` | `2.0`  | TIS 权重上限 c，须为有限正数；权重为 `min(r, c)`                                          |
 | `--score-centering-mis-low`  | `0.5`  | MIS 权重保留区间下界 l                                                                    |
@@ -233,9 +233,9 @@ bash scripts/training/text/run-qwen3-4B-8xgpu.sh
 
 这里 `r = pθ(a|h) / q(a|h)`，分母 q 始终来自实际生成调用。`none` 的 sampled weight 为 1；`mis` 在 `l ≤ r ≤ u` 时保留权重 r，否则设为 0。MIS 的 sampled weight 为 0 时仍保留中心化修正项，不删除该 token，也不改变有效 token 分母。
 
-`--rollout-top-logprobs-num` 控制 SC 的候选记录量，现有 `--rollout-top-k` 控制采样过滤，两者独立。增大 K 会增加存储、传输与评分开销，并减少依赖尾部近似的范围，不保证训练收益单调提高。尾部概率计算使用固定 `1e-6` floor，没有额外 epsilon 参数。
+`--rollout-top-k` 控制采样过滤。当 `0 < top_k <= K` 且配置选用原生采集时，SC 省略 top-K 请求。SGLang 服务端须支持 `sampling_logprobs_mode="support"`，并为每个支持集 ID 返回对应的 `log-q`。若仅返回所采样 token 的标量 `log-q`，解析会报错。其余受支持的配置请求 top-K logprobs，此时增大 K 会增加采集开销，也可减少对尾部近似的依赖。尾部概率计算使用固定 `1e-6` floor，没有额外 epsilon 参数。
 
-固定 K 的候选记录加尾部近似不等于完整截断 support replay。生成端的 support 信息仅用于恢复真实 behavior q；训练端仍在完整模型词表上计算 p，不按生成 support 重放过滤或重新归一化。
+候选标记为完整支持集时，SC 将全词表计算的训练侧概率在该支持集上重新归一化。
 
 SC 还需遵守以下已有参数约束：
 

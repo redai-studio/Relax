@@ -80,7 +80,7 @@ def record_run_startup(args: Namespace) -> None:
             total_steps / steps_per_epoch if total_steps is not None and steps_per_epoch else None
         ),
         # The actor may still restore a different step from its checkpoint.
-        configured_start_rollout_id=getattr(args, "start_rollout_id", None),
+        configured_start_rollout_id=args.start_rollout_id,
     )
     completed = ExportStageRecord(
         None,

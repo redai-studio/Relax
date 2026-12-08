@@ -24,6 +24,7 @@ from relax.utils.hf_page_cache import warm_hf_checkpoint_page_cache
 from relax.utils.logging_utils import get_logger
 from relax.utils.model_source import is_model_source_alias
 from relax.utils.training.ppo_utils import (
+    update_task_head_master_weights,
     use_critic_lm_head_for_hf_load,
     use_sequence_classification_lm_head_for_hf_load,
 )
@@ -33,7 +34,11 @@ from .checkpoint_metadata import (
     _collective_checkpoint_probe,
     validate_native_checkpoint,
 )
-from .compat import patch_hybrid_optimizer_native_fp32_checkpoint_load, preserve_hdo_dp_reshardable_steps_on_load
+from .compat import (
+    patch_hybrid_optimizer_native_fp32_checkpoint_load,
+    patch_te_optimizer_remainder_initialization,
+    preserve_hdo_dp_reshardable_steps_on_load,
+)
 
 
 try:
@@ -321,7 +326,7 @@ def _lora_checkpoint_metadata(args, trainable_names: tuple[str, ...]) -> dict:
         "lora_target_modules": tuple(args.lora_target_modules or ()),
         "lora_scope": args.lora_scope,
         "lora_merge_mode": args.lora_merge_mode,
-        "lora_adapter_mode": getattr(args, "lora_adapter_mode", False),
+        "lora_adapter_mode": args.lora_adapter_mode,
         "tensor_model_parallel_size": args.tensor_model_parallel_size,
         "pipeline_model_parallel_size": args.pipeline_model_parallel_size,
         "context_parallel_size": args.context_parallel_size,
@@ -665,6 +670,9 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
     exist = state["exists"]
 
     if state["megatron"]:
+        from relax.backends.megatron.fsdp_pp_patch import check_fsdp_pp_checkpoint_support
+
+        check_fsdp_pp_checkpoint_support(args)
         current_is_rm = is_rm_mode(args) and getattr(ddp_model[0], "role", "actor") == "actor"
         iter_dir = state["iteration_dir"]
         # A Megatron release checkpoint is explicitly a weights-only source.
@@ -687,6 +695,12 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
             )
 
         _alias_renamed_transfer_queue_enum()
+        if (
+            load_optimizer
+            and getattr(args, "use_precision_aware_optimizer", False)
+            and patch_te_optimizer_remainder_initialization()
+        ):
+            logger.info("Applied dtype-aware TE optimizer remainder initialization for checkpoint load")
         if (
             optimizer is not None
             and getattr(args, "optimizer_cpu_offload", False)
@@ -786,9 +800,9 @@ def _format_opt_param_scheduler_error(args, original: AssertionError) -> str:
         f"by changing one of the args that feed into `lr_decay_steps` / `wd_incr_steps`:\n"
         f"    lr_decay_steps = num_rollout * rollout_batch_size * n_samples_per_prompt\n"
         f"Current values:\n"
-        f"    --num-rollout            {getattr(args, 'num_rollout', None)}\n"
-        f"    --rollout-batch-size     {getattr(args, 'rollout_batch_size', None)}\n"
-        f"    --n-samples-per-prompt   {getattr(args, 'n_samples_per_prompt', None)}\n"
+        f"    --num-rollout            {args.num_rollout}\n"
+        f"    --rollout-batch-size     {args.rollout_batch_size}\n"
+        f"    --n-samples-per-prompt   {args.n_samples_per_prompt}\n"
         f"    --global-batch-size      {getattr(args, 'global_batch_size', None)}\n"
         f"    --lr-decay-iters         {getattr(args, 'lr_decay_iters', None)}\n"
         f"    --lr-warmup-iters        {getattr(args, 'lr_warmup_iters', None)}\n"
@@ -870,25 +884,48 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
     assert args.megatron_to_hf_mode == "bridge", "Only bridge mode is supported for loading HF checkpoint"
     from megatron.bridge import AutoBridge
 
+    from relax.models.qwen3_8.precision import validate_fp8_hf_import
+
     source_path = _select_hf_load_source(args, load_path)
     logger.info(
         f"Load checkpoint from HuggingFace model into Megatron (requested_path={load_path}, source_path={source_path})"
     )
 
-    if getattr(args, "warm_hf_checkpoint_page_cache", False):
+    if args.warm_hf_checkpoint_page_cache:
         warm_hf_checkpoint_page_cache(source_path)
 
     with use_critic_lm_head_for_hf_load(ddp_model):
         with use_sequence_classification_lm_head_for_hf_load(ddp_model):
             with megatron_bridge_utils.patch_megatron_model(ddp_model):
                 bridge = AutoBridge.from_hf_pretrained(source_path, trust_remote_code=True)
+                fp8_source = validate_fp8_hf_import(bridge, optimizer)
+                capture_original = optimizer is not None and (
+                    fp8_source
+                    or (
+                        getattr(args, "fp8_param_gather", False)
+                        and not getattr(args, "use_layer_wise_distributed_optimizer", False)
+                        and not getattr(args, "use_megatron_fsdp", False)
+                    )
+                )
+                if capture_original:
+                    # Capture the HF values before copying into quantized model
+                    # parameters; master weights must not start from FP8 rounding.
+                    bridge.export_weight_dtype = "fp8"
                 with _patch_scatter_dtype_cast():
                     bridge.load_hf_weights(ddp_model)
 
     # Copied from Megatron-core :: load_checkpoint (with simplifications)
     if (args.fp16 or args.bf16) and optimizer is not None:
         assert not args.load_main_params_from_ckpt
-        optimizer.reload_model_params()
+        if capture_original:
+            original_weights = getattr(bridge, "unquantized_state_dict", None)
+            if original_weights is None:
+                raise RuntimeError("FP8 initialization requires Bridge unquantized HF weight capture")
+            update_task_head_master_weights(ddp_model, original_weights)
+            optimizer.reload_model_params(state_dict=original_weights)
+            bridge.unquantized_state_dict = None
+        else:
+            optimizer.reload_model_params()
 
     # We can see `successfully loaded checkpoint from ... [ t 1/2, p 1/1 ] at iteration 0`
     # when loading Megatron, thus it is 0
@@ -990,7 +1027,7 @@ def _save_lora_to_checkpoint(model, checkpoint_dir: str, args, bridge=None) -> N
                 "lora_target_modules": list(args.lora_target_modules),
                 "lora_dropout": args.lora_dropout,
                 "lora_merge_mode": args.lora_merge_mode,
-                "lora_adapter_mode": getattr(args, "lora_adapter_mode", False),
+                "lora_adapter_mode": args.lora_adapter_mode,
             }
             with open(adapter_dir / "relax_lora_meta.json", "w") as f:
                 json.dump(metadata, f)

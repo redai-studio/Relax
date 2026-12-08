@@ -92,6 +92,46 @@ def test_gather_preserves_gdn_glu_and_replicated_layouts(tp, wrapped, async_mode
     assert result[-1].data_ptr() == replicated.data_ptr()
 
 
+@pytest.mark.parametrize("strided", [False, True])
+def test_tp1_gather_without_partition_stride_returns_contiguous_local_weight(monkeypatch, strided):
+    from relax.backends.megatron.weight_update import common
+
+    source = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3).requires_grad_()
+    if strided:
+        source = source.T
+    source.tensor_model_parallel = True
+    source.partition_dim = 0
+    monkeypatch.setattr(common.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(common.mpu, "get_tensor_model_parallel_group", lambda: "tp")
+    name = "embedding.word_embeddings.weight"
+    single = common.all_gather_param(None, name, source)
+    (batched,) = common.all_gather_params_async([(SimpleNamespace(name=name), source)])
+    for output in (single, batched):
+        assert torch.equal(output, source) and output.is_contiguous() and not output.requires_grad
+        assert (output.data_ptr() == source.data_ptr()) == (not strided)
+
+
+def test_tp2_gather_without_partition_stride_preserves_row_order(monkeypatch):
+    from relax.backends.megatron.weight_update import common
+
+    expected = torch.arange(12, dtype=torch.bfloat16).reshape(4, 3)
+    local_shard, peer_shard = expected.chunk(2, dim=0)
+    local_shard.tensor_model_parallel = True
+    local_shard.partition_dim = 0
+    monkeypatch.setattr(common.mpu, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(common.mpu, "get_tensor_model_parallel_group", lambda: "tp")
+
+    def all_gather_into_tensor(output, source, *, group, async_op):
+        assert group == "tp" and not async_op
+        first, second = output.chunk(2, dim=0)
+        first.copy_(source)
+        second.copy_(peer_shard)
+
+    monkeypatch.setattr(common.dist, "all_gather_into_tensor", all_gather_into_tensor)
+    result = common.all_gather_param(None, "embedding.word_embeddings.weight", local_shard)
+    torch.testing.assert_close(result, expected)
+
+
 @pytest.mark.parametrize("kind", ["replicated", "duplicated", "buffer"])
 def test_non_sharded_gdn_named_tensor_needs_no_gdn_config(monkeypatch, kind):
     from relax.backends.megatron.weight_update import common

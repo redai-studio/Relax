@@ -310,6 +310,7 @@ def test_save_model_persists_reference_identity(tmp_path, reference_actor_method
         async_save=False,
         save=str(tmp_path),
         save_hf=None,
+        save_lora_only=False,
     )
     instance.role = "actor"
     instance.model = [object()]
@@ -322,7 +323,9 @@ def test_save_model_persists_reference_identity(tmp_path, reference_actor_method
         save=Mock(),
     )
     instance.save_model(7)
-    namespace["save"].assert_called_once_with(7, instance.model, None, None, lora_only=False)
+    namespace["save"].assert_called_once_with(
+        7, instance.model, None, None, lora_only=False, checkpointing_context=None
+    )
     path = reference_identity_path(tmp_path, 7)
     assert read_reference_identity(path) == instance._dpo_reference_identity
     assert json.loads(path.read_text()) == {"schema_version": 2, "parameter_sha256": "a" * 64}
