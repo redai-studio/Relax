@@ -44,16 +44,6 @@ def select_library_path(library_path: str, cuda_home: Path, driver_version: Path
     return os.pathsep.join(paths)
 
 
-def worker_python() -> str:
-    # Ray activates the worker's environment, but the job can supply its own PATH.
-    for name in ("VIRTUAL_ENV", "CONDA_PREFIX"):
-        if prefix := os.environ.get(name):
-            python = Path(prefix) / "bin" / "python"
-            if python.is_file() and os.access(python, os.X_OK):
-                return str(python)
-    return sys.executable
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
@@ -63,10 +53,15 @@ def main() -> None:
 
     if args.ray_runtime_env:
         runtime_env = json.load(sys.stdin)
-        # Send the selector with the job so even new workers can start without
-        # a shared checkout. Ray activates the worker's Python environment first.
-        launcher = shlex.join(["python3", "-c", Path(__file__).read_text(encoding="utf-8"), "--exec"])
-        runtime_env.setdefault("py_executable", launcher)
+        # Ray runs this command in Bash on the worker. Its activated environment
+        # takes precedence over the PATH forwarded by the submitter.
+        python = (
+            '"$(command -v "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}" || '
+            'command -v "${CONDA_PREFIX:+$CONDA_PREFIX/bin/python}" || '
+            'command -v python3 || command -v python)"'
+        )
+        worker_args = shlex.join(["-c", Path(__file__).read_text(encoding="utf-8"), "--exec"])
+        runtime_env.setdefault("py_executable", f"{python} {worker_args}")
         json.dump(runtime_env, sys.stdout)
         return
 
@@ -77,8 +72,7 @@ def main() -> None:
     )
     if args.worker_args is not None:
         os.environ["LD_LIBRARY_PATH"] = library_path
-        python = worker_python()
-        os.execv(python, [python, *args.worker_args])
+        os.execv(sys.executable, [sys.executable, *args.worker_args])
     sys.stdout.write(library_path)
 
 

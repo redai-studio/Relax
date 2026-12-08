@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import venv
@@ -75,7 +76,8 @@ def test_unresolvable_compat_symlink_reports_link_error(tmp_path: Path) -> None:
     assert exc_info.value.filename == str(libcuda)
 
 
-def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("activated", [True, False])
+def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path, activated: bool) -> None:
     runtime_env = subprocess.run(
         [sys.executable, cuda_compat.__file__, "--ray-runtime-env"],
         input="{}",
@@ -88,13 +90,19 @@ def test_ray_worker_launcher_executes_python_without_a_checkout(tmp_path: Path) 
     worker_env = tmp_path / "worker-env"
     venv.create(worker_env, with_pip=False)
     env = os.environ.copy()
-    env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env['PATH']}"
-    env["VIRTUAL_ENV"] = str(worker_env)
+    if activated:
+        env["PATH"] = str(Path(sys.executable).parent)
+        env["VIRTUAL_ENV"] = str(worker_env)
+    else:
+        env.pop("VIRTUAL_ENV", None)
+        env.pop("CONDA_PREFIX", None)
+        (worker_env / "bin" / "python3").unlink(missing_ok=True)
+        env["PATH"] = str(worker_env / "bin")
     env["CUDA_HOME"] = str(tmp_path)
     env["LD_LIBRARY_PATH"] = f"{tmp_path}/torch:{tmp_path}/nvshmem"
     result = subprocess.run(
         [
-            "bash",
+            shutil.which("bash"),
             "-c",
             f'exec {launcher} "$@"',
             "ray-worker",

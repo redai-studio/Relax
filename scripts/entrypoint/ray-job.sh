@@ -268,14 +268,15 @@ export RUNTIME_ENV_JSON="{
 }
 }"
 
+_ray_job_python=$(command -v python3 || command -v python)
 if [[ -z "${RELAX_RAY_LD_LIBRARY_PATH:-}" ]]; then
-    RUNTIME_ENV_JSON="$(python3 "${DIR}/cuda_compat.py" --ray-runtime-env <<< "${RUNTIME_ENV_JSON}")"
+    RUNTIME_ENV_JSON="$("$_ray_job_python" "${DIR}/cuda_compat.py" --ray-runtime-env <<< "${RUNTIME_ENV_JSON}")"
 fi
 
 relax_kernel_cache_inject_runtime_env
 
 if [[ -v RELAX_ELASTIC_NODE_GROUP ]]; then
-    RUNTIME_ENV_JSON="$(python3 - "$RELAX_ELASTIC_NODE_GROUP" <<'PY'
+    RUNTIME_ENV_JSON="$("$_ray_job_python" - "$RELAX_ELASTIC_NODE_GROUP" <<'PY'
 import json
 import os
 import sys
