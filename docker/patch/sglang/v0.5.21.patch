@@ -3539,6 +3539,237 @@ index 9629b7aa..d1f593a4 100644
  class SetInjectDumpMetadataReqOutput(BaseReq, kw_only=True):
      success: bool
  
+diff --git a/python/sglang/srt/managers/mm_schedule.py b/python/sglang/srt/managers/mm_schedule.py
+--- a/python/sglang/srt/managers/mm_schedule.py
++++ b/python/sglang/srt/managers/mm_schedule.py
+@@ -656,7 +656,15 @@
+ def _get_multimodal_mask(
+     input_ids: torch.Tensor, placeholder_tensor: torch.Tensor
+ ) -> torch.Tensor:
+-    return torch.isin(input_ids, placeholder_tensor).unsqueeze(-1)
++    # placeholder_tensor arrives sorted from _sorted_pad_values_tensor. torch.isin
++    # brute-forces only while P < 10 * N**0.145 (P placeholders, N ids); past
++    # that it sorts with unique(), whose count syncs the host. The sorted
++    # lookup never syncs.
++    assert placeholder_tensor.numel() > 0
++    placeholders = placeholder_tensor.to(input_ids.dtype)
++    idx = torch.searchsorted(placeholders, input_ids)
++    idx.clamp_(max=placeholders.numel() - 1)
++    return (placeholders[idx] == input_ids).unsqueeze(-1)
+
+
+ def _count_mm_tokens_in_extend(
+diff --git a/python/sglang/srt/managers/mm_utils.py b/python/sglang/srt/managers/mm_utils.py
+--- a/python/sglang/srt/managers/mm_utils.py
++++ b/python/sglang/srt/managers/mm_utils.py
+@@ -38,6 +38,7 @@
+ from sglang.srt.managers.schedule_batch import (
+     CudaIpcTensorTransportProxy,
+     Modality,
++    MultimodalDataItem,
+     MultimodalInputs,
+     MultimodalProcessorOutput,
+ )
+@@ -342,6 +343,18 @@
+         return padded_ids
+
+
++def _mm_placeholder_token_id(
++    mm_inputs: MultimodalInputs, modality: Modality
++) -> Optional[int]:
++    if modality == Modality.IMAGE:
++        return mm_inputs.im_token_id
++    if modality == Modality.VIDEO:
++        return mm_inputs.video_token_id
++    if modality == Modality.AUDIO:
++        return mm_inputs.audio_token_id
++    return None
++
++
+ class MultiModalityDataPaddingPatternMultimodalTokens(MultiModalityDataPaddingPattern):
+     """In this pattern, data tokens should be represented as repetitions of a single token
+     e.g. <image><image>....<image>, or <audio><audio>...<audio>
+@@ -366,14 +379,8 @@
+         for item in mm_inputs.mm_items:
+             items_by_modality[item.modality].append(item)
+
+-        token_id_map = {
+-            Modality.IMAGE: mm_inputs.im_token_id,
+-            Modality.AUDIO: mm_inputs.audio_token_id,
+-            Modality.VIDEO: mm_inputs.video_token_id,
+-        }
+-
+         for modality, items in items_by_modality.items():
+-            token_id = token_id_map.get(modality)
++            token_id = _mm_placeholder_token_id(mm_inputs=mm_inputs, modality=modality)
+
+             if not items or token_id is None:
+                 continue
+@@ -406,6 +413,64 @@
+     dest.index_copy_(0, rows[:num_src_rows], src)
+
+
++def _fill_mm_placeholder_token_ids(
++    input_ids: torch.Tensor,
++    mm_inputs_list: List[MultimodalInputs],
++    modalities: List[Modality],
++    masks: List[Optional[torch.Tensor]],
++) -> None:
++    for modality, mask in zip(modalities, masks):
++        if mask is None:
++            continue
++        # One processor config per server: requests that carry the id agree.
++        token_ids = (
++            _mm_placeholder_token_id(mm_inputs=mm_inputs, modality=modality)
++            for mm_inputs in mm_inputs_list
++        )
++        token_id = next((t for t in token_ids if t is not None), None)
++        if token_id is not None:
++            input_ids.masked_fill_(mask.view(input_ids.shape), token_id)
++
++
++def _sorted_pad_values_tensor(
++    items: List[MultimodalDataItem], device: torch.device
++) -> torch.Tensor:
++    pad_values = sorted(item.pad_value for item in items)
++    if device.type == "cuda":
++        # Pinned staging keeps the placeholder copy asynchronous on CUDA.
++        pad_values_cpu = torch.tensor(
++            pad_values, dtype=torch.int64, device="cpu", pin_memory=True
++        )
++        return pad_values_cpu.to(device, non_blocking=True)
++    return torch.as_tensor(pad_values, device=device)
++
++
++def _fill_mm_placeholder_token_ids_from_pad_values(
++    input_ids: torch.Tensor, mm_inputs_list: List[MultimodalInputs]
++) -> None:
++    items = [
++        item
++        for mm_inputs in mm_inputs_list
++        for item in mm_inputs.mm_items
++        if item is not None
++    ]
++    modalities, masks = [], []
++    for modality in Modality.all():
++        modality_items = [item for item in items if item.is_modality(modality=modality)]
++        if modality_items:
++            pad_values = _sorted_pad_values_tensor(
++                items=modality_items, device=input_ids.device
++            )
++            modalities.append(modality)
++            masks.append(mm_schedule._get_multimodal_mask(input_ids, pad_values))
++    _fill_mm_placeholder_token_ids(
++        input_ids=input_ids,
++        mm_inputs_list=mm_inputs_list,
++        modalities=modalities,
++        masks=masks,
++    )
++
++
+ def embed_mm_inputs(
+     mm_inputs_list: List[MultimodalInputs],
+     extend_prefix_lens: List[int],
+@@ -461,19 +526,9 @@
+             embedder = getattr(multimodal_model, f"get_{modality_id}_feature", None)
+         if len(items) != 0:
+             assert embedder is not None, f"no embedding method found for {modality}"
+-            pad_values = [item.pad_value for item in items]
+-            if input_ids.device.type == "cuda":
+-                # Pinned staging keeps the placeholder copy asynchronous on CUDA.
+-                placeholder_cpu = torch.tensor(
+-                    pad_values, dtype=torch.int64, device="cpu", pin_memory=True
+-                )
+-                placeholder_tensor = placeholder_cpu.to(
+-                    input_ids.device, non_blocking=True
+-                )
+-            else:
+-                placeholder_tensor = torch.as_tensor(
+-                    pad_values, device=input_ids.device
+-                )
++            placeholder_tensor = _sorted_pad_values_tensor(
++                items=items, device=input_ids.device
++            )
+             # calculate per request items length offset
+             items_size = [0]
+             items_offsets = []
+@@ -488,6 +543,9 @@
+                     flatten_nested_list([item.offsets for item in mm_items])
+                 )
+
++            # TODO(esarafian): when EVS prunes tokens this returns a new
++            # input_ids, so forward_batch.input_ids keeps the pad values there
++            # and per-layer embeddings still differ from HF.
+             embedding, mask, input_ids = get_embedding_and_mask(
+                 data_embedding_func=embedder,
+                 embedding_items=items,
+@@ -511,11 +569,16 @@
+             masks += [mask]
+
+     # 3. Get input embeddings
++    # Models may read input_ids after this routine (e.g. per-layer N-gram
++    # embeddings); give multimodal positions their placeholder token id.
++    _fill_mm_placeholder_token_ids(
++        input_ids=input_ids,
++        mm_inputs_list=mm_inputs_list,
++        modalities=modalities,
++        masks=masks,
++    )
+     vocab_size = input_embedding.num_embeddings
+-    # Important: clamp after getting original multimodal regions
+-    # Clamp input ids. This is because the input_ids for the multimodal tokens are
+-    # filled with the hash values of the multimodal for the prefix matching in the radix attention.
+-    # There values are useless because their embeddings will be replaced by vision embeddings anyway.
++    # Bound remaining pad values for modalities without a placeholder ID.
+     input_ids.clamp_(min=0, max=vocab_size - 1)
+     input_embeds = input_embedding(input_ids)
+
+@@ -642,6 +705,10 @@
+             input_embeds[start : start + req_len] = sub_embeds[
+                 offset : offset + req_len
+             ]
++            # embed_mm_inputs rewrote the torch.cat copy; mirror it into input_ids.
++            input_ids[start : start + req_len] = sub_input_ids[
++                offset : offset + req_len
++            ]
+             if (
+                 input_deepstack_embeds is not None
+                 and "input_deepstack_embeds" in sub_info
+@@ -683,12 +750,13 @@
+     """
+     assert hasattr(language_model, "get_input_embeddings")
+     embed_tokens = language_model.get_input_embeddings()
++    is_mm_extend = (
++        not forward_batch.forward_mode.is_decode()
++        and not forward_batch.forward_mode.is_target_verify()
++        and forward_batch.contains_mm_inputs()
++    )
+     if not hasattr(language_model, "pp_group") or language_model.pp_group.is_first_rank:
+-        if (
+-            not forward_batch.forward_mode.is_decode()
+-            and not forward_batch.forward_mode.is_target_verify()
+-            and forward_batch.contains_mm_inputs()
+-        ):
++        if is_mm_extend:
+             mm_inputs_list = [
+                 mm_input for mm_input in forward_batch.mm_inputs if mm_input is not None
+             ]
+@@ -807,6 +875,15 @@
+             forward_batch.input_embeds.copy_(input_embeds)
+             input_embeds = forward_batch.input_embeds
+     else:
++        if is_mm_extend:
++            _fill_mm_placeholder_token_ids_from_pad_values(
++                input_ids=input_ids,
++                mm_inputs_list=[
++                    mm_input
++                    for mm_input in forward_batch.mm_inputs
++                    if mm_input is not None
++                ],
++            )
+         input_embeds = None
+
+     with torch.profiler.record_function("sglang.vlm.language_model_prefill"):
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
 index 52c72a0e..b9f676c8 100755
 --- a/python/sglang/srt/managers/schedule_batch.py
@@ -12182,6 +12413,218 @@ index 13210da..b330ea3 100644
          }
          full_pool_kwargs = {
              **common,
+diff --git a/python/sglang/srt/configs/qwen4_exp.py b/python/sglang/srt/configs/qwen4_exp.py
+index 01e18c7..ff1a799 100644
+--- a/python/sglang/srt/configs/qwen4_exp.py
++++ b/python/sglang/srt/configs/qwen4_exp.py
+@@ -1,3 +1,5 @@
++from copy import deepcopy
++
+ from transformers import PretrainedConfig
+ 
+ from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+@@ -169,3 +171,57 @@ class Qwen4ExpConfig(PretrainedConfig):
+             self.text_config, "rope_parameters", {}
+         )
+         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
++
++
++class Qwen4MoeConfig(Qwen4ExpConfig):
++    """Load published Qwen4 names into the existing BF16 runtime in memory.
++
++    Preserve source identity, but normalize runtime dispatch so PLE, GDN,
++    CUDA Graphs and weight loading use the same implementation as Qwen4-Exp.
++    This does not introduce FP4 K/V fake quantization.
++    """
++
++    model_type = "qwen4_moe"
++
++    @classmethod
++    def from_dict(cls, config_dict, **kwargs):
++        normalized = deepcopy(config_dict)
++        normalized.update(
++            model_type=Qwen4ExpConfig.model_type,
++            architectures=["Qwen4ExpForConditionalGeneration"],
++            source_model_type=cls.model_type,
++        )
++        for key, config_class in (
++            ("text_config", Qwen4ExpTextConfig),
++            ("vision_config", Qwen4ExpVisionConfig),
++        ):
++            nested = normalized.get(key)
++            if not isinstance(nested, dict):
++                raise ValueError(f"Qwen4 checkpoint requires a {key} dictionary")
++            nested["source_model_type"] = nested.get("model_type")
++            nested["model_type"] = config_class.model_type
++        return Qwen4ExpConfig.from_dict(normalized, **kwargs)
++
++
++class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
++    model_type = "qwen4_moe_text"
++
++    @classmethod
++    def from_dict(cls, config_dict, **kwargs):
++        text_config = deepcopy(config_dict)
++        text_config.update(
++            model_type=Qwen4ExpTextConfig.model_type,
++            source_model_type=cls.model_type,
++        )
++        return Qwen4ExpConfig.from_dict(
++            {
++                "model_type": Qwen4ExpConfig.model_type,
++                "source_model_type": cls.model_type,
++                "architectures": ["Qwen4ExpForConditionalGeneration"],
++                "language_model_only": True,
++                # The runtime copies the outer setting back to the text config.
++                "tie_word_embeddings": text_config.get("tie_word_embeddings", False),
++                "text_config": text_config,
++            },
++            **kwargs,
++        )
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 6845aa4..4f64da5 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -370,7 +370,8 @@ class OpenAIServingChat(OpenAIServingBase):
+             )
+         except Exception:
+             self._tokenizer_auto_adds_specials = True
+-        self._prompt_text_round_trip_is_lossy = self._probe_prompt_text_round_trip()
++        self._qwen4_tokenizer = type(self.tokenizer_manager.tokenizer).__name__ == "Qwen4Tokenizer"
++        self._prompt_text_round_trip_is_lossy = self._qwen4_tokenizer or self._probe_prompt_text_round_trip()
+         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
+             OrderedDict()
+         )
+@@ -1148,6 +1149,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             is_multimodal
+             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
+             and not prefers_prompt_ids
++            and not self._qwen4_tokenizer
+         ):
+             return "text", processed_messages.prompt
+         if isinstance(processed_messages.prompt_ids, str):
+@@ -1475,7 +1477,9 @@ class OpenAIServingChat(OpenAIServingBase):
+         audio_data = []
+         modalities = []
+ 
+-        template_content_format = self.template_manager.jinja_template_content_format
++        template_content_format = (
++            "openai" if self._qwen4_tokenizer else self.template_manager.jinja_template_content_format
++        )
+ 
+         # Try custom encoding first (override in subclass for custom renderers)
+         thinking_requested = (request.chat_template_kwargs or {}).get(
+diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
+index 07cc4da..c573c04 100644
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -397,6 +397,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+             hf_config = hf_config.thinker_config
+ 
+         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
++        self._qwen4_tokenized_input = type(_processor).__name__ == "Qwen4VLProcessor"
+ 
+         self.IM_START_TOKEN_ID = hf_config.vision_start_token_id
+         self.IM_END_TOKEN_ID = hf_config.vision_end_token_id
+@@ -1108,6 +1109,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+                 do_sample_frames=False,
+             )
+ 
++        if self._qwen4_tokenized_input and isinstance(base_output.input_ids, list):
++            processor_kwargs["input_ids"] = base_output.input_ids
+         mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
+             base_output, self.mm_tokens, **processor_kwargs
+         )
+diff --git a/python/sglang/srt/utils/hf_transformers/config.py b/python/sglang/srt/utils/hf_transformers/config.py
+index 645ee3c..9dcf1a8 100644
+--- a/python/sglang/srt/utils/hf_transformers/config.py
++++ b/python/sglang/srt/utils/hf_transformers/config.py
+@@ -119,6 +119,21 @@ def _try_load_raw_mamba_config(model, revision: Optional[str], **kwargs):
+     )
+ 
+ 
++def _try_load_qwen4_moe_config(model, revision: Optional[str], **kwargs):
++    # Keep runtime aliases out of the process-wide AutoConfig registry: Relax
++    # can import both backends in one process and must retain native HF names.
++    config_dict, unused_kwargs = PretrainedConfig.get_config_dict(
++        model, revision=revision, **kwargs
++    )
++    model_type = config_dict.get("model_type")
++    if model_type not in ("qwen4_moe", "qwen4_moe_text"):
++        return None
++    from sglang.srt.configs.qwen4_exp import Qwen4MoeConfig, Qwen4MoeTextConfig
++
++    config_class = Qwen4MoeConfig if model_type == "qwen4_moe" else Qwen4MoeTextConfig
++    return config_class.from_dict(config_dict, **unused_kwargs)
++
++
+ @register_model_config_parser("hf")
+ class HfModelConfigParser(ModelConfigParserBase):
+     def parse(
+@@ -128,7 +143,9 @@ class HfModelConfigParser(ModelConfigParserBase):
+         revision: Optional[str] = None,
+         **kwargs,
+     ):
+-        config = _try_load_longcat_config(model, revision, **kwargs)
++        config = _try_load_qwen4_moe_config(model, revision, **kwargs)
++        if config is None:
++            config = _try_load_longcat_config(model, revision, **kwargs)
+         if config is None:
+             config = _try_load_raw_mamba_config(model, revision, **kwargs)
+         if config is None:
+@@ -185,6 +202,10 @@ class HfModelConfigParser(ModelConfigParserBase):
+             _apply_deepseek_ocr_overrides(config, model)
+         elif isinstance(config, DeepseekV41Config):
+             config._name_or_path = model
++        elif getattr(config, "source_model_type", None) in ("qwen4_moe", "qwen4_moe_text"):
++            # The native adapter already normalized nested configs and dispatch.
++            # Reloading as qwen4_exp would reintroduce the checkpoint's names.
++            config._name_or_path = model
+         elif config.model_type in _CONFIG_REGISTRY:
+             model_type = config.model_type
+             if model_type == "deepseek_vl_v2" and is_ocr:
+diff --git a/python/sglang/srt/utils/hf_transformers/processor.py b/python/sglang/srt/utils/hf_transformers/processor.py
+--- a/python/sglang/srt/utils/hf_transformers/processor.py
++++ b/python/sglang/srt/utils/hf_transformers/processor.py
+@@ -40,6 +40,7 @@ from .common import (
+ )
++from .config import _try_load_qwen4_moe_config
+ from .mistral_utils import (
+     is_mistral_model,
+     load_mistral_config,
+     patch_mistral_common_tokenizer,
+     wrap_as_pixtral,
+@@ -243,17 +244,18 @@ def get_processor(
+-    elif model_name is not None:
+-        config = AutoConfig.from_pretrained(
+-            model_name,
+-            trust_remote_code=trust_remote_code,
+-            revision=revision,
+-            **kwargs,
+-        )
+     else:
+-        config = AutoConfig.from_pretrained(
+-            tokenizer_name,
+-            trust_remote_code=trust_remote_code,
+-            revision=revision,
+-            **kwargs,
++        # Processor subprocesses do not inherit Megatron's config registry.
++        config_name = model_name if model_name is not None else tokenizer_name
++        config = _try_load_qwen4_moe_config(
++            config_name,
++            revision,
++            **kwargs,
+         )
++        if config is None:
++            config = AutoConfig.from_pretrained(
++                config_name,
++                trust_remote_code=trust_remote_code,
++                revision=revision,
++                **kwargs,
++            )
+     if config.model_type == "deepseek_v41" and config.vision_n_layers > 0:
+         return get_tokenizer(
+             tokenizer_name, trust_remote_code=trust_remote_code, revision=revision
 diff --git a/python/sglang/srt/disaggregation/base/conn.py b/python/sglang/srt/disaggregation/base/conn.py
 --- a/python/sglang/srt/disaggregation/base/conn.py
 +++ b/python/sglang/srt/disaggregation/base/conn.py

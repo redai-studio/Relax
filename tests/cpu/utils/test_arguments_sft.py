@@ -27,7 +27,10 @@ def test_sft_reasoning_mask_is_opt_in(arguments_module):
 
 def test_sft_legacy_prepack_allows_single_in_flight_step(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=1, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=1,
+        sft_async_prepack=True,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
@@ -36,7 +39,10 @@ def test_sft_legacy_prepack_allows_single_in_flight_step(arguments_module):
 
 def test_sft_legacy_prepack_allows_zero_max_staleness_without_alias(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=None, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=None,
+        sft_async_prepack=True,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
@@ -45,7 +51,10 @@ def test_sft_legacy_prepack_allows_zero_max_staleness_without_alias(arguments_mo
 
 def test_sft_async_prepack_maps_two_in_flight_steps_to_one_stale_step(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=2, sft_async_prepack=True, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=2,
+        sft_async_prepack=True,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
@@ -55,7 +64,10 @@ def test_sft_async_prepack_maps_two_in_flight_steps_to_one_stale_step(arguments_
 
 def test_sft_without_async_prepack_allows_one_in_flight_step(arguments_module):
     args = SimpleNamespace(
-        sft_max_in_flight_steps=1, sft_async_prepack=False, max_staleness=0, data_pad_size_multiplier=128
+        sft_max_in_flight_steps=1,
+        sft_async_prepack=False,
+        max_staleness=0,
+        data_pad_size_multiplier=128,
     )
 
     arguments_module._normalize_sft_max_in_flight_steps(args, is_offline=True)
@@ -111,6 +123,24 @@ def test_offline_loss_selects_dataset_training(arguments_module, loss_type):
     assert args.balance_data
     assert args.max_staleness == 1
     assert args.sft_tq_timeout_minutes == args.distributed_timeout_minutes
+
+
+@pytest.mark.parametrize("settings", ["fields: [domain]", "extractor: my_project.extract"])
+def test_sft_rejects_metadata_groups_with_custom_dataset(arguments_module, tmp_path, settings):
+    config = tmp_path / "groups.yaml"
+    config.write_text(f"sft_metric_groups:\n  {settings}\n")
+    args = _opd_args()
+    vars(args).update(
+        loss_type="sft",
+        prompt_data=["/train.jsonl"],
+        custom_dataset_class_path="examples.retool.sft_dataset.AuthorMaskedSFTDataset",
+        custom_config_path=str(config),
+        sft_oversize_strategy="keep",
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=4096,
+    )
+    with pytest.raises(ValueError, match="sft_metric_groups.*--custom-dataset-class"):
+        arguments_module.relax_validate_args(args)
 
 
 @pytest.mark.parametrize("argv", [["--sft-objective", "dpo"], ["--sft-objective=dpo"]])

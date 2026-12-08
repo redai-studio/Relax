@@ -4264,7 +4264,7 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
 
 
 def relax_validate_args(args):
-    if getattr(args, "qwen38_sft_mok_packing", False) and (
+    if args.qwen38_sft_mok_packing and (
         args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or args.custom_model_provider_path
     ):
         raise ValueError("--qwen38-sft-mok-packing requires the built-in patched Qwen3.8 Megatron Bridge provider")
@@ -4758,7 +4758,7 @@ def relax_validate_args(args):
 
         validate_preference_args(args)
 
-    elif getattr(args, "sft_async_prepack", False):
+    elif args.sft_async_prepack:
         raise ValueError("--sft-async-prepack is only meaningful under --loss-type sft.")
 
     task_type = args.task_type
@@ -5020,13 +5020,20 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if args.loss_type == "sft" and args.task_type == "causal_lm" and args.custom_dataset_class_path:
+        from relax.utils.training.metadata_metrics import metadata_metrics_enabled
+
+        if metadata_metrics_enabled(args):
+            raise ValueError(
+                "sft_metric_groups requires the built-in dataset. Remove --custom-dataset-class or disable grouping."
+            )
     if args.task_type == "embedding":
         from relax.utils.training.embedding import validate_embedding_args
 
         validate_embedding_args(args)
     _validate_sft_epoch_eval_args(args)
     _normalize_sft_max_in_flight_steps(args, is_offline)
-    if not is_offline and getattr(args, "sft_train_data_prefetch", False):
+    if not is_offline and args.sft_train_data_prefetch:
         raise ValueError("--sft-train-data-prefetch is only meaningful for offline training.")
 
     # Custom YAML is applied late and may override any checkpoint or MTP option, so

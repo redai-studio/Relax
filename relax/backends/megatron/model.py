@@ -56,6 +56,11 @@ from relax.utils.opd.opd_utils import consume_opd_train_data
 from relax.utils.replay import capture_hooks
 from relax.utils.straggler import note_microbatch_tokens, straggler_timers
 from relax.utils.timer import Timer, timer
+from relax.utils.training.metadata_metrics import (
+    METADATA_GROUP_FIELD,
+    align_metadata_step_metrics,
+    metadata_metrics_enabled,
+)
 from relax.utils.training.nonfinite_grad import (
     NonFiniteGradientNormError,
     configure_nonfinite_guard,
@@ -1513,6 +1518,7 @@ def train_one_step(
                     "loss_masks",
                     "classification_labels",
                     "dataset_ids",
+                    METADATA_GROUP_FIELD,
                     "log_probs",
                     "ref_log_probs",
                     "preference_branch_pair_ids",
@@ -1868,13 +1874,21 @@ def train_one_step(
 
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
         # Average loss across microbatches.
-        keys = losses_reduced[0]["keys"]
-        values = None
-        for x in losses_reduced:
-            if values is None:
-                values = x["values"]
-            else:
-                values += x["values"]
+        if args.loss_type == "sft" and args.task_type == "causal_lm" and metadata_metrics_enabled(args):
+            keys, values = align_metadata_step_metrics(
+                losses_reduced,
+                process_group=mpu.get_data_parallel_group_gloo(with_context_parallel=True),
+                known_keys=getattr(args, "_sft_metadata_metric_keys", ()),
+            )
+            args._sft_metadata_metric_keys = tuple(keys)
+        else:
+            keys = losses_reduced[0]["keys"]
+            values = None
+            for x in losses_reduced:
+                if values is None:
+                    values = x["values"]
+                else:
+                    values += x["values"]
         assert len(keys) + 1 == values.numel()
         torch.distributed.all_reduce(values, group=mpu.get_data_parallel_group(with_context_parallel=True))
 
@@ -2468,7 +2482,7 @@ def _apply_fp8_quantization_config(config_path, strategy, block_size, modules_to
     with open(config_path) as f:
         cfg = json.load(f)
     cfg["quantization_config"] = build_quantization_config(strategy, block_size, modules_to_not_convert)
-    if cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text"):
+    if cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
         # The Qwen export policy retains the trainable PLE table in BF16.
         cfg.get("text_config", cfg)["ple_embedding_dtype"] = "bfloat16"
     with open(config_path, "w") as f:

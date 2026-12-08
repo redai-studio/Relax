@@ -46,6 +46,7 @@ from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, build_metadata_group_encoder
 from relax.utils.types import MultimodalTypes
 
 
@@ -108,6 +109,7 @@ class ProcessedSample:
     image_refs_descriptor: dict[str, Any] | None = None
     pre_shifted_labels: torch.Tensor | None = None
     dataset_id: int | None = None
+    metric_groups: torch.Tensor | None = None
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -605,6 +607,7 @@ class SFTStreamingDataset:
         cpt_template: str = "raw",
         line_offsets_cache: dict | None = None,
         image_preprocess_on_rank: bool = False,
+        metric_groups: dict[str, Any] | None = None,
     ) -> None:
         if training_mode not in {"sft", "cpt"}:
             raise ValueError(f"Unknown SFT training mode: {training_mode!r}")
@@ -657,6 +660,11 @@ class SFTStreamingDataset:
         # (e.g. DeepSeek-R1 distill templates strip <think>...</think>).
         self.apply_chat_template_kwargs = apply_chat_template_kwargs
         self.task_type = task_type
+        self._metric_group_encoder = (
+            build_metadata_group_encoder(metric_groups, metadata_key=metadata_key)
+            if task_type == "causal_lm"
+            else None
+        )
         self.num_labels = num_labels
         self.problem_type = problem_type
         if loss_mask_reasoning and task_type != "causal_lm":
@@ -803,14 +811,20 @@ class SFTStreamingDataset:
                 out.append(sample)
         return out
 
-    def get_batch_by_indices(self, indices: Iterable[int]) -> list[ProcessedSample]:
+    def get_batch_by_indices(
+        self, indices: Iterable[int], *, collect_metric_groups: bool = True
+    ) -> list[ProcessedSample]:
         """Render physical row IDs in the provided deterministic order."""
         self._raise_if_failed()
         out: list[ProcessedSample] = []
         for idx in indices:
             if idx < 0 or idx >= len(self.reader):
                 raise IndexError(f"index {idx} out of range [0, {len(self.reader)})")
-            sample = self._process_one(idx)
+            sample = (
+                self._process_one(idx)
+                if collect_metric_groups
+                else self._process_rendered(self._render_one(idx, collect_metric_groups=False))
+            )
             if sample is not None:
                 out.append(sample)
         return out
@@ -1112,14 +1126,16 @@ class SFTStreamingDataset:
             return None
         return self._build_processed(rendered, prompt_ids, mm_inputs)
 
-    def _render_one(self, idx: int) -> "_RenderedSample | None":
+    def _render_one(self, idx: int, *, collect_metric_groups: bool = True) -> "_RenderedSample | None":
         if self.tokenizer is None:
             raise RuntimeError("SFTStreamingDataset: tokenizer is required for _render_one")
         row = self.reader[idx]
         sample = self._canonical_sample_or_skip(idx, row)
         if sample is None:
             return None
-        return self._render_sample(idx, row, sample)
+        if collect_metric_groups:
+            return self._render_sample(idx, row, sample)
+        return self._render_sample(idx, row, sample, collect_metric_groups=False)
 
     def _canonical_sample_or_skip(self, idx: int, row: dict[str, Any]) -> CanonicalSample | None:
         try:
@@ -1137,6 +1153,7 @@ class SFTStreamingDataset:
         sample: CanonicalSample,
         *,
         encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
+        collect_metric_groups: bool = True,
     ) -> "_RenderedSample | None":
         cpt_rendered_text = None
         sft_processor_text = None
@@ -1244,6 +1261,11 @@ class SFTStreamingDataset:
             processor_kwargs=processor_kwargs,
             image_refs=image_refs,
             image_fallback=image_fallback,
+            metric_groups=(
+                self._metric_group_encoder(row)
+                if collect_metric_groups and self._metric_group_encoder is not None
+                else None
+            ),
         )
 
     async def _finalize_async(self, rendered: "_RenderedSample") -> ProcessedSample | None:
@@ -1359,6 +1381,7 @@ class SFTStreamingDataset:
             multimodal_train_inputs=mm_inputs,
             source_idx=rendered.idx,
             dataset_id=self.reader.dataset_id(rendered.idx) if hasattr(self.reader, "dataset_id") else None,
+            metric_groups=rendered.metric_groups,
             image_refs_descriptor=image_refs_descriptor,
         )
 
@@ -1421,6 +1444,7 @@ class _RenderedSample:
     # Inline payload could not be expressed as file references and the
     # pixel_payload fallback is enabled: this sample ships its pixels.
     image_fallback: bool = False
+    metric_groups: torch.Tensor | None = None
 
 
 def _to_long_tensor(ids: Any) -> torch.Tensor:
@@ -1550,6 +1574,10 @@ def pack_samples_for_tq(
         if not all(s.dataset_id is not None for s in samples):
             raise ValueError("dataset ids must be present for every sample in a mixture batch")
         batch["dataset_ids"] = [s.dataset_id for s in samples]
+    if any(s.metric_groups is not None for s in samples):
+        if not all(s.metric_groups is not None for s in samples):
+            raise ValueError("metadata group payloads must be present for every sample when enabled")
+        batch[METADATA_GROUP_FIELD] = [s.metric_groups for s in samples]
     if is_classification:
         batch["classification_labels"] = [s.classification_label.tolist() for s in samples]
     if has_pre_shifted_labels:

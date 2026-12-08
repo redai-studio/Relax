@@ -2777,7 +2777,9 @@ diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
  
          // Record worker errors for server errors (5xx)
          if status.is_server_error() {
-@@ -592,22 +607,34 @@
+@@ -591,23 +606,35 @@
+-                    "Failed to send typed request worker_url={} route={} error={}",
++                    "Failed to send typed request worker_url={} route={} error={:?}",
                      worker_url, route, e
                  );
  

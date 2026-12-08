@@ -28,7 +28,7 @@ def mtp_loss(monkeypatch):
 def pack_batch(monkeypatch):
     from relax.backends.megatron import data
 
-    monkeypatch.setattr(data, "get_args", lambda: Namespace(enable_mtp_training=True))
+    monkeypatch.setattr(data, "get_args", lambda: Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False))
     monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 2)
 
     def pack(cp_size, rank, raw):
@@ -101,7 +101,9 @@ def test_legacy_packing_mask_tokens_ce_and_gradients(pack_batch, mtp_model, mtp_
         for rank in range(cp_size):
             batch = make_batch(pack_batch, cp_size, rank, lengths)
             kwargs = legacy_kwargs(batch)
-            mtp_model._attach_mtp_forward_kwargs(Namespace(enable_mtp_training=True), batch, kwargs)
+            mtp_model._attach_mtp_forward_kwargs(
+                Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False), batch, kwargs
+            )
             labels = kwargs["mtp_kwargs"]["mtp_labels"]
             mask = kwargs["loss_mask"]
             if cp_size > 1:
@@ -162,7 +164,9 @@ def test_single_sequence_mask_matches_bridge_input_mode(
         kwargs["position_ids"] = torch.arange(4432).unsqueeze(0)
     elif position_kind == "mrope":
         kwargs["position_ids"] = torch.arange(4432).reshape(1, 1, -1).expand(3, 1, -1)
-    mtp_model._attach_mtp_forward_kwargs(Namespace(enable_mtp_training=True), batch, kwargs)
+    mtp_model._attach_mtp_forward_kwargs(
+        Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False), batch, kwargs
+    )
     legacy = attention_mask_present and position_kind != "mrope"
     expected = batch["unsplit_mtp_loss_mask"] if legacy else batch["unsplit_full_mtp_loss_mask"]
     assert kwargs["loss_mask"] is expected
@@ -173,9 +177,13 @@ def test_disabled_mtp_preserves_forward_and_existing_mask(pack_batch, mtp_model)
     kwargs = legacy_kwargs(batch)
     existing = object()
     kwargs["loss_mask"] = existing
-    mtp_model._attach_mtp_forward_kwargs(Namespace(enable_mtp_training=False), batch, kwargs)
+    mtp_model._attach_mtp_forward_kwargs(
+        Namespace(enable_mtp_training=False, qwen38_sft_mok_packing=False), batch, kwargs
+    )
     assert "mtp_kwargs" not in kwargs
-    mtp_model._attach_mtp_forward_kwargs(Namespace(enable_mtp_training=True), batch, kwargs)
+    mtp_model._attach_mtp_forward_kwargs(
+        Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False), batch, kwargs
+    )
     assert kwargs["loss_mask"] is existing
 
 
@@ -248,7 +256,9 @@ def test_zero_supervision_singleton_keeps_local_mask_and_zero_gradient(pack_batc
     }
     batch = pack_batch(4, rank, raw)
     kwargs = legacy_kwargs(batch)
-    mtp_model._attach_mtp_forward_kwargs(Namespace(enable_mtp_training=True), batch, kwargs)
+    mtp_model._attach_mtp_forward_kwargs(
+        Namespace(enable_mtp_training=True, qwen38_sft_mok_packing=False), batch, kwargs
+    )
     labels, mask = kwargs["mtp_kwargs"]["mtp_labels"], kwargs["loss_mask"]
     assert labels.shape == mask.shape == (1, 1108)
     head = CPUHead()
@@ -262,7 +272,10 @@ def test_zero_supervision_singleton_keeps_local_mask_and_zero_gradient(pack_batc
 @pytest.mark.parametrize("per_token,microbatches,values", [(True, 4, [0.2, 0.4]), (False, 4, [0.8, 1.6])])
 def test_mtp_metrics_preserve_objective_and_recover_raw_ce(mtp_model, per_token, microbatches, values):
     args = Namespace(
-        calculate_per_token_loss=per_token, mtp_num_layers=2, mtp_loss_scaling_factor=0.2, megatron_to_hf_mode="raw"
+        calculate_per_token_loss=per_token,
+        mtp_num_layers=2,
+        mtp_loss_scaling_factor=0.2,
+        megatron_to_hf_mode="raw",
     )
     objective, raw = mtp_model._mtp_metric_scales(args, microbatches, token_tracker=True)
     torch.testing.assert_close(torch.tensor(values) * objective, torch.tensor([0.2, 0.4]))
@@ -271,7 +284,10 @@ def test_mtp_metrics_preserve_objective_and_recover_raw_ce(mtp_model, per_token,
 
 def test_mtp_metrics_keep_legacy_normalization_and_handle_zero_scale(mtp_model):
     args = Namespace(
-        calculate_per_token_loss=True, mtp_num_layers=2, mtp_loss_scaling_factor=0.2, megatron_to_hf_mode="raw"
+        calculate_per_token_loss=True,
+        mtp_num_layers=2,
+        mtp_loss_scaling_factor=0.2,
+        megatron_to_hf_mode="raw",
     )
     assert mtp_model._mtp_metric_scales(args, 4, token_tracker=False) == (0.25, None)
     args.mtp_loss_scaling_factor = 0
