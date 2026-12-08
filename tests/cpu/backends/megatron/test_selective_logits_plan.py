@@ -210,6 +210,10 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
     if case in ("vl_with_images", "vl_images_opt_out"):
         rollout["multimodal_train_inputs"] = [{"pixel_values": torch.zeros((1, 3, 4, 4))}, None]
         keys.append("multimodal_train_inputs")
+    elif case == "vl_text_only":
+        # Text-only VLM batches retain empty multimodal slots after ingestion.
+        rollout["multimodal_train_inputs"] = [None, {}]
+        keys.append("multimodal_train_inputs")
     stream_dataloader.post_process_rollout_data(args, rollout)
     assert "selective_loss_masks_cpu" in rollout
     assert all(mask.device.type == "cpu" for mask in rollout["selective_loss_masks_cpu"])

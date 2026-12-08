@@ -35,6 +35,7 @@ from relax.utils.training.metadata_metrics import (
     finalize_metadata_loss_metrics,
     metadata_loss_sums,
 )
+from relax.utils.training.packing_metrics import record_head_rows
 from relax.utils.training.ppo_utils import (
     calculate_log_probs_and_entropy,
     compute_approx_kl,
@@ -233,17 +234,14 @@ def get_responses(
             assert logits_0.size(0) == tokens_0.size(0), f"{logits_0.size(0)} vs {tokens_0.size(0)}"
             assert logits_1.size(0) == tokens_1.size(0), f"{logits_1.size(0)} vs {tokens_1.size(0)}"
 
-            if raw_score_centering:
-                # When the response intersects both local chunks, it covers
-                # the end of the first and the beginning of the second.
-                if logits_0.size(0) and logits_1.size(0):
-                    start = end - 2 * chunk_size + logits_offset[0][0] - chunks_offset[0][0]
-                    stop = end - chunk_size + logits_offset[1][1] - chunks_offset[1][0]
-                    logits_chunk = logits[start:stop]
-                else:
-                    logits_chunk = logits_0 if logits_0.size(0) else logits_1
+            # The suffix of the first local chunk touches the prefix of the
+            # second in packed logits/hidden states, so both form one view.
+            if logits_0.size(0) and logits_1.size(0):
+                start = end - 2 * chunk_size + logits_offset[0][0] - chunks_offset[0][0]
+                stop = end - chunk_size + logits_offset[1][1] - chunks_offset[1][0]
+                logits_chunk = logits[start:stop]
             else:
-                logits_chunk = torch.cat([logits_0, logits_1], dim=0)
+                logits_chunk = logits_0 if logits_0.size(0) else logits_1
             tokens_chunk = torch.cat([tokens_0, tokens_1], dim=0)
 
         seq_start += total_length
@@ -585,6 +583,7 @@ def get_log_probs_and_entropy(
                     hidden = hidden.index_select(0, indices)
                     tokens = tokens.index_select(0, indices)
 
+            record_head_rows("lm", hidden.size(0))
             log_prob = _chunked_sft_log_probs(
                 hidden,
                 tokens,

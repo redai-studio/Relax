@@ -66,10 +66,13 @@ if not os.environ.get("EXP_NAME"):
 
 training_command = ["python3", "-m", "relax.entrypoints.train"]
 planner_env = dict(os.environ, DRY_RUN="1", RESUME="0", SAVE_INTERVAL="50", MOE_BACKEND="mok")
+# This MXFP8/Muon recipe derives arguments from the legacy non-FSDP plan.
+planner_env["QWEN38_BACKEND_PROFILE"] = "native"
+planner_env["QWEN_LONG_CONTEXT_MODEL"] = "qwen38"
 planner_env["QWEN38_SFT_MODALITY"] = "text" if is_text else "multimodal"
 # Some original recipes require this field even when only generating argv.
 planner_env["RELAX_HYBRID_EP_COMMIT"] = os.environ.get("RELAX_HYBRID_EP_COMMIT") or "dry-run"
-for key in ("SEQ_LENGTH", "MAX_TOKENS_PER_GPU"):
+for key in ("SEQ_LENGTH", "MAX_TOKENS_PER_GPU", "LOAD_DIR"):
     planner_env.pop(key, None)
 
 
