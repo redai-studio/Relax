@@ -43,6 +43,7 @@ def _args(**overrides):
         "rollout_external": False,
         "debug_train_only": False,
         "load_debug_rollout_data": None,
+        "use_agentic_rollout": False,
     }
     values.update(overrides)
     return SimpleNamespace(**values)

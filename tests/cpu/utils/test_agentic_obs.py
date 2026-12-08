@@ -80,7 +80,7 @@ def test_resolve_agentic_obs_config_paths(tmp_path):
 def test_resolve_agentic_obs_config_falls_back_when_run_id_is_missing(tmp_path):
     # run_id is derived in relax_validate_args, never parsed, so it is only
     # absent when a caller builds a Namespace by hand. Must not crash a run.
-    config = resolve_agentic_obs_config(Namespace(dump_agentic_obs=str(tmp_path)))
+    config = resolve_agentic_obs_config(Namespace(dump_agentic_obs=str(tmp_path), dump_agentic_obs_media=False))
     assert config is not None
     assert config.root == tmp_path / "run_unknown"
     assert config.dump_media is False
@@ -239,6 +239,7 @@ def test_startup_preserves_unknown_epochs_and_configured_resume(tmp_path, steps_
         start_rollout_id=7,
         api_key="must-not-be-recorded",
         reward_key=None,
+        dump_agentic_obs_media=False,
     )
     record_run_startup(args)
     record_run_startup(args)  # Service reinitialization creates a new interval.
@@ -269,7 +270,14 @@ def test_startup_disabled_and_write_failure_do_not_affect_training(tmp_path):
     assert not list(tmp_path.iterdir())
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory")
-    record_run_startup(Namespace(dump_agentic_obs=str(blocker), reward_key=None, start_rollout_id=None))
+    record_run_startup(
+        Namespace(
+            dump_agentic_obs=str(blocker),
+            reward_key=None,
+            start_rollout_id=None,
+            dump_agentic_obs_media=False,
+        )
+    )
 
 
 @pytest.fixture(autouse=True)

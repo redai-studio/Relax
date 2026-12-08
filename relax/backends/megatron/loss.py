@@ -813,7 +813,7 @@ def compute_advantages_and_returns(
 
     # Optional pure OPD mode: remove all non-OPD reward contribution.
     # This keeps only the OPD KL term injected below.
-    if args.use_opd and getattr(args, "opd_only_reward", False):
+    if args.use_opd and args.opd_only_reward:
         assert isinstance(advantages, list), f"Expected list advantages, got {type(advantages)}"
         assert isinstance(returns, list), f"Expected list returns, got {type(returns)}"
         advantages = [torch.zeros_like(a) for a in advantages]
@@ -1913,7 +1913,7 @@ def sft_loss_function_chunked(
             coverage.append(((flat == 0) | kept).all())
         torch._assert_async(torch.stack(coverage).all(), "Selective SFT logits omit supervised rows")
 
-    if getattr(args, "_qwen_fused_head", False):
+    if getattr(args, "_qwen_fused_head", False) and getattr(lm_head_forward, "_relax_supports_fused_head", True):
         assert args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == "linear"
         assert args.context_parallel_size == 1 and args.rollout_temperature == 1.0
         assert batch.get("dynamic_cp_size", 1) in (None, 1)
