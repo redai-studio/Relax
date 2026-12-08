@@ -475,6 +475,7 @@ def test_fused_mtp_empty_selective_runs_single_dummy_row(monkeypatch, collect_ac
 
     monkeypatch.setattr(fused, "supported", lambda *_args: True)
     monkeypatch.setattr(fused, "linear_cross_entropy", linear)
+
     def acceptance(logits, lbls, m, *_args):
         return ((logits[:, 0].argmax(-1) == lbls[0]) & m[0].bool()).sum(), m.bool().sum()
 

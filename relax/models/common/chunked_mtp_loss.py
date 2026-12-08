@@ -136,10 +136,7 @@ def _chunked_head_ce(
             # Compact only after the existing full-sequence SP gather; its
             # backward must still scatter gradients over the original rows.
             empty_selective = (
-                selected_rows is not None
-                and mtp_hidden.shape[1] == 1
-                and selected_rows.numel() == 0
-                and seq_len > 0
+                selected_rows is not None and mtp_hidden.shape[1] == 1 and selected_rows.numel() == 0 and seq_len > 0
             )
             if empty_selective:
                 # Run a 1-row zero-weighted dummy projection so TP collectives
