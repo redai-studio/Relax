@@ -303,6 +303,7 @@ FREEZE_ARGS=(
     --freeze-params-name-list
     'self_attention\.indexer\.'
     '(^|\.)per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$'
+    --qwen-ple-skip-frozen-sync # Skip frozen CPU PLE after the first full sync; rebuilds get a full sync.
 )
 
 PERF_ARGS=(

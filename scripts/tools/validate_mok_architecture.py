@@ -50,8 +50,9 @@ def connect_existing_cluster() -> None:
 def validate_capabilities(node: str, capabilities: list[str]) -> None:
     if not capabilities or any(capability.strip() != "10.3" for capability in capabilities):
         raise ValueError(
-            f"MoK/FSDP in the supplied image requires SM103 GPUs; {node} reports {capabilities}. "
-            "SM100 devices require a compatible MoK build or the native profile."
+            f"This MoK/FSDP recipe supports only SM103 GPUs; {node} reports {capabilities}. "
+            "Installing another MoK build does not change this recipe restriction. "
+            "Qwen3.8 can use the native profile; Qwen4 has no native profile."
         )
 
 
