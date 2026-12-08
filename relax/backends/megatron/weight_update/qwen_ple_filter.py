@@ -13,6 +13,14 @@ import torch.distributed as dist
 QWEN_PLE_TABLE_PATTERN = r"(?:^|\.)(?:per_layer_embedding|ple)\.ple_embedding\.ngram_embedding\.weight$"
 
 
+def is_frozen_host_qwen_ple(name: str, tensor: torch.Tensor) -> bool:
+    return (
+        tensor.device.type == "cpu"
+        and not tensor.requires_grad
+        and name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight")
+    )
+
+
 def frozen_qwen_ple_skip_pattern(
     model: Sequence[torch.nn.Module], process_group: dist.ProcessGroup, *, fsdp_turbo: bool = False
 ) -> str | None:

@@ -36,6 +36,8 @@ from relax.utils import device as device_utils
 from relax.utils.device import device_module
 from relax.utils.logging_utils import get_logger
 
+from .qwen_ple_filter import is_frozen_host_qwen_ple
+
 
 logger = get_logger(__name__)
 
@@ -545,13 +547,7 @@ class _SelectiveOffloadStrategy:
             tensor.untyped_storage().data_ptr() for tensor in weights.values()
         ):
             raise RuntimeError("Source weight sync cannot release gradients that alias retained parameters or buffers")
-        host_qwen_ple_names = {
-            name
-            for name, tensor in weights.items()
-            if name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight")
-            and tensor.device.type == "cpu"
-            and not tensor.requires_grad
-        }
+        host_qwen_ple_names = {name for name, tensor in weights.items() if is_frozen_host_qwen_ple(name, tensor)}
         if any(t.device.type != "cuda" and name not in host_qwen_ple_names for name, t in weights.items()):
             raise RuntimeError("Source weight sync requires CUDA weights except frozen host PLE tables")
         reason = self.validate_optimizer_storage_aliases()

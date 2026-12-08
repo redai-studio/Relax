@@ -15,6 +15,7 @@ from megatron.core import parallel_state as mpu
 from relax.distributed.checkpoint_service.backends.shard_p2p.ipc import group_storage_views
 
 from .bridge_converter import _normalize_global_name
+from .qwen_ple_filter import is_frozen_host_qwen_ple
 
 
 def _gdn_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_size: int) -> list[dict] | None:
@@ -271,7 +272,11 @@ class OrdinaryTPSource:
                     not info.attrs.get("tensor_model_parallel") or info.attrs.get("parallel_mode") == "duplicated"
                 ):
                     continue
-                value = weights[self.iterator._vanilla_key_map[info.name]].detach()
+                key = self.iterator._vanilla_key_map[info.name]
+                value = weights[key]
+                if is_frozen_host_qwen_ple(key, value):
+                    continue
+                value = value.detach()
                 if tuple(value.shape) != tuple(info.shape) or value.dtype != info.dtype or not value.is_cuda:
                     raise ValueError("Ordinary TP source no longer matches its live inventory")
                 for key, attr in info.attrs.items():

@@ -46,3 +46,28 @@ def test_qwen_tp_regions_reconstruct_native_hf_weights(monkeypatch, kind):
             target.copy_(shard.as_strided((rows, columns), (region["stride"], 1), region["storage_offset"]))
     for key, value in values.items():
         torch.testing.assert_close(received[names[key]], value, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_tp1_catalogue_leaves_frozen_host_ple_to_native_sync(monkeypatch, requires_grad):
+    from relax.backends.megatron.weight_update import tp_shard_source as module
+
+    name = "decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    table = torch.zeros(4, 2, requires_grad=requires_grad)
+    info = SimpleNamespace(name=name, shape=tuple(table.shape), dtype=table.dtype, attrs={})
+    source = object.__new__(module.OrdinaryTPSource)
+    source.iterator = SimpleNamespace(
+        _bridge_converter=object(), _vanilla_key_map={name: name}, _non_expert_buckets=[[info]]
+    )
+    source.rank = source.tp_rank = source.replica_rank = 0
+    source.tp_size, source.replica_ranks, source.group = 1, (0,), None
+    source.native_specs = {"model.ple.weight": {"shape": [4, 2], "dtype": str(table.dtype)}}
+    monkeypatch.setattr(module.dist, "get_global_rank", lambda group, rank: rank)
+
+    if requires_grad:
+        with pytest.raises(ValueError, match="live inventory"):
+            source.catalogue({name: table})
+    else:
+        catalogue = source.catalogue({name: table})
+        assert not catalogue["regions"] and not catalogue["groups"]
+        assert catalogue["native_specs"] == source.native_specs
