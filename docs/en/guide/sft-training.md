@@ -134,7 +134,7 @@ sft_metric_groups:
   fields: [domain, channel]
 ```
 
-Omitting `sft_metric_groups` disables grouping. Listed metadata fields are independent grouping dimensions, without an automatic domain × channel cross product. Use `fields: [domain]` to group only by domain. Values must be nonempty strings. Missing or null labels omit that group contribution without filtering the training sample. Labels apply to the whole sample: `channel=think` does not select reasoning tokens within a sample.
+Metadata grouping requires the built-in streaming dataset. Omitting `sft_metric_groups` disables grouping. Listed metadata fields are independent grouping dimensions, without an automatic domain × channel cross product. Use `fields: [domain]` to group only by domain. Values must be nonempty strings. Missing or null labels omit that group contribution without filtering the training sample. Labels apply to the whole sample: `channel=think` does not select reasoning tokens within a sample.
 
 For top-level or nested fields, numeric ID mapping, or derived labels, use an optional extractor instead of rewriting the data:
 

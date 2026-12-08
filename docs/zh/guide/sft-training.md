@@ -134,7 +134,7 @@ sft_metric_groups:
   fields: [domain, channel]
 ```
 
-省略 `sft_metric_groups` 即关闭。列表中的字段各自分组，不自动生成 domain × channel 的交叉组合；只看 domain 时配置 `fields: [domain]`。字段值须为非空字符串；缺失或 null 的标签不进入对应分组，但样本仍照常训练。这里是样本级标签，`channel=think` 不会切出样本内部的 reasoning token。
+按 metadata 分组需要使用内置流式数据集。省略 `sft_metric_groups` 即关闭。列表中的字段各自分组，不自动生成 domain × channel 的交叉组合；只看 domain 时配置 `fields: [domain]`。字段值须为非空字符串；缺失或 null 的标签不进入对应分组，但样本仍照常训练。这里是样本级标签，`channel=think` 不会切出样本内部的 reasoning token。
 
 顶层字段、嵌套字段、数字 ID 映射或派生标签可以通过可选 extractor 提取，无需改写数据：
 

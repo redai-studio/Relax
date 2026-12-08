@@ -4979,6 +4979,13 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if args.loss_type == "sft" and args.task_type == "causal_lm" and args.custom_dataset_class_path:
+        from relax.utils.training.metadata_metrics import metadata_metrics_enabled
+
+        if metadata_metrics_enabled(args):
+            raise ValueError(
+                "sft_metric_groups requires the built-in dataset. Remove --custom-dataset-class or disable grouping."
+            )
     if args.task_type == "embedding":
         from relax.utils.training.embedding import validate_embedding_args
 

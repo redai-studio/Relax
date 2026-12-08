@@ -113,6 +113,24 @@ def test_offline_loss_selects_dataset_training(arguments_module, loss_type):
     assert args.sft_tq_timeout_minutes == args.distributed_timeout_minutes
 
 
+@pytest.mark.parametrize("settings", ["fields: [domain]", "extractor: my_project.extract"])
+def test_sft_rejects_metadata_groups_with_custom_dataset(arguments_module, tmp_path, settings):
+    config = tmp_path / "groups.yaml"
+    config.write_text(f"sft_metric_groups:\n  {settings}\n")
+    args = _opd_args()
+    vars(args).update(
+        loss_type="sft",
+        prompt_data=["/train.jsonl"],
+        custom_dataset_class_path="examples.retool.sft_dataset.AuthorMaskedSFTDataset",
+        custom_config_path=str(config),
+        sft_oversize_strategy="keep",
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=4096,
+    )
+    with pytest.raises(ValueError, match="sft_metric_groups.*--custom-dataset-class"):
+        arguments_module.relax_validate_args(args)
+
+
 @pytest.mark.parametrize("argv", [["--sft-objective", "dpo"], ["--sft-objective=dpo"]])
 def test_removed_sft_objective_is_rejected_before_backend_parsing(arguments_module, monkeypatch, argv):
     monkeypatch.setattr(arguments_module.sys, "argv", ["train", "--loss-type", "sft", *argv])
