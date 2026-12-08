@@ -14,6 +14,9 @@ from unittest.mock import Mock
 import pytest
 
 
+pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
+
+
 def _method(filename: str, class_name: str, name: str):
     relative = filename if "/" in filename else f"relax/distributed/ray/{filename}"
     path = Path(__file__).parents[4] / relative
@@ -166,16 +169,17 @@ def test_cancelled_generate_await_does_not_claim_thread_idle():
     assert not manager._recovery_generate_active
 
 
-def test_engine_shutdown_confirms_entire_captured_process_tree(monkeypatch):
+def test_engine_shutdown_confirms_entire_captured_process_tree(monkeypatch, sglang_engine_module):
     import psutil
 
     root, child = Mock(pid=100), Mock(pid=101)
     root.children.return_value = [child]
+    for process in (root, child):
+        process.status.return_value = psutil.STATUS_RUNNING
     monkeypatch.setattr(psutil, "Process", Mock(return_value=root))
     events = []
-    shutdown = _method("relax/backends/sglang/sglang_engine.py", "SGLangEngine", "shutdown")
     kill = Mock(side_effect=lambda _pid: events.append("kill"))
-    shutdown.__globals__.update(logger=Mock(), kill_process_tree=kill)
+    monkeypatch.setattr(sglang_engine_module, "kill_process_tree", kill)
     engine = SimpleNamespace(
         args=SimpleNamespace(rollout_external=False),
         process=Mock(pid=100),
@@ -183,7 +187,7 @@ def test_engine_shutdown_confirms_entire_captured_process_tree(monkeypatch):
         server_port=1,
         unregister_from_router=Mock(side_effect=lambda **_kwargs: events.append("unregister")),
     )
-    engine.shutdown = lambda: shutdown(engine)
+    engine.shutdown = lambda: sglang_engine_module.SGLangEngine.shutdown(engine)
 
     def wait_procs(processes, timeout):
         assert processes == [root, child] and timeout == 7
@@ -191,30 +195,32 @@ def test_engine_shutdown_confirms_entire_captured_process_tree(monkeypatch):
         return processes, []
 
     monkeypatch.setattr(psutil, "wait_procs", wait_procs)
-    _method("relax/backends/sglang/sglang_engine.py", "SGLangEngine", "shutdown_for_recovery")(engine, timeout=7)
+    sglang_engine_module.SGLangEngine.shutdown_for_recovery(engine, timeout=7)
     root.children.assert_called_once_with(recursive=True)
     engine.unregister_from_router.assert_called_once_with(timeout=5.0)
     kill.assert_called_once_with(engine.process.pid)
 
 
-def test_engine_shutdown_rejects_surviving_child(monkeypatch):
+def test_engine_shutdown_rejects_surviving_child(monkeypatch, sglang_engine_module):
     import psutil
 
     root, child = Mock(pid=100), Mock(pid=101)
     root.children.return_value = [child]
+    for process in (root, child):
+        process.status.return_value = psutil.STATUS_RUNNING
     monkeypatch.setattr(psutil, "Process", Mock(return_value=root))
     monkeypatch.setattr(psutil, "wait_procs", Mock(return_value=([root], [child])))
     engine = SimpleNamespace(args=SimpleNamespace(rollout_external=False), process=Mock(pid=100), shutdown=Mock())
 
     with pytest.raises(RuntimeError, match="did not exit.*101"):
-        _method("relax/backends/sglang/sglang_engine.py", "SGLangEngine", "shutdown_for_recovery")(engine)
+        sglang_engine_module.SGLangEngine.shutdown_for_recovery(engine)
 
 
-def test_engine_shutdown_rejects_already_dead_server():
+def test_engine_shutdown_rejects_already_dead_server(sglang_engine_module):
     engine = SimpleNamespace(args=SimpleNamespace(rollout_external=False), process=Mock(), shutdown=Mock())
     engine.process.is_alive.return_value = False
     with pytest.raises(RuntimeError, match="live, owned"):
-        _method("relax/backends/sglang/sglang_engine.py", "SGLangEngine", "shutdown_for_recovery")(engine)
+        sglang_engine_module.SGLangEngine.shutdown_for_recovery(engine)
     engine.shutdown.assert_not_called()
 
 
