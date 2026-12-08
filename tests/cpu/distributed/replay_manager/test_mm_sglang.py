@@ -221,12 +221,14 @@ async def test_builtin_mm_generation_transfers_only_delivered_response_leases(ca
 
     args = SimpleNamespace(fully_async=True)
     if delivery == "managed-success":
-        from unittest.mock import AsyncMock
 
-        args._inference_manager_handle = SimpleNamespace(
-            admit_request=SimpleNamespace(remote=AsyncMock(return_value=("http://worker", "default", True, "permit"))),
-            complete_request=SimpleNamespace(remote=AsyncMock()),
-        )
+        async def dispatch(role, model_id, method, *args):
+            assert role == "rollout" and model_id == "default"
+            if method == "admit_request":
+                return "http://worker", model_id, True, "permit"
+            assert method == "complete_request" and args == ("permit",)
+
+        args._inference_manager_handle = SimpleNamespace(dispatch=SimpleNamespace(remote=dispatch))
     async with httpx.AsyncClient(transport=httpx.MockTransport(worker)) as client:
         monkeypatch.setattr(http_utils, "_http_client", client)
         monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
