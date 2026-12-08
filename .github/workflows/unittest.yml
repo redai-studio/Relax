@@ -90,9 +90,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOST_UV_CACHE_DIR" "$ARTIFACT_DIR"
           if (( GPU_COUNT > 0 )); then
-            # The runtimes load compiled kernels from disk. Keep caches separate by ref and image.
-            jit_cache_key="$(printf '%s\0' "$GITHUB_REPOSITORY" "$GITHUB_REF" "$CI_IMAGE" | sha256sum)"
-            jit_cache_dir="$HOME/.cache/relax-ci/jit/${jit_cache_key%% *}"
+            jit_cache_dir="$HOME/.cache/relax-ci/jit"
             mkdir -p "$jit_cache_dir"
             runtime_args=(
               --gpus "\"device=${CI_DEVICES:?Missing device allocation}\""
