@@ -2,6 +2,7 @@
 
 """Shared fixtures and helpers for autoscale tests."""
 
+import asyncio
 import os
 import sys
 import threading
@@ -134,21 +135,43 @@ def make_mock_args(**overrides):
         num_gpus_per_node=8,
         scale_out_timeout=1800.0,
         scale_out_partial_success_policy="rollback_all",
+        use_fault_tolerance=False,
+        use_health_check=False,
+        fault_events_enabled=False,
+        fault_events_port=0,
+        scale_weight_sync_precheck=True,
+        rollout_engine_init_timeout=3600.0,
         scale_in_drain_timeout=30.0,
         scale_in_shutdown_timeout=30.0,
         fully_async=True,
-        use_fault_tolerance=False,
         debug_train_only=False,
+        use_agentic_rollout=False,
         offload_rollout=False,
         sglang_pp_size=1,
         scale_out_max_concurrent_weight_syncs=4,
         hf_checkpoint="/tmp/test",
         rollout_health_check_interval=10,
         rollout_health_check_timeout=5,
-        slime_router_health_check_failure_threshold=3,
         sglang_dp_size=1,
         rollout_external=False,
         ci_test=False,
+        train_backend="megatron",
+        load_debug_rollout_data=None,
+        genrm_instances=None,
+        genrm_model_path=None,
+        offload_train=False,
+        agentic_custom_advantage_path=None,
+        kl_coef=0.0,
+        true_on_policy_mode=False,
+        num_steps_per_rollout=None,
+        megatron_to_hf_mode="raw",
+        use_rollout_logprobs=False,
+        data_pad_size_multiplier=128,
+        sft_oversize_strategy="keep",
+        custom_loss_function_path=None,
+        only_load_weight=False,
+        rollout_result_dir=None,
+        contrastive_temperature=0.05,
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
@@ -206,7 +229,7 @@ def make_rollout_server(
 # ---------------------------------------------------------------------------
 # Testable RolloutManager factory
 # ---------------------------------------------------------------------------
-def create_test_manager(args=None, servers=None):
+def create_test_manager(args=None, servers=None, *, manager_class=None):
     """Create a rollout engine pool for testing.
 
     Bypasses ``__init__`` entirely and sets up the minimal state needed by the
@@ -217,7 +240,10 @@ def create_test_manager(args=None, servers=None):
     if args is None:
         args = make_mock_args()
 
-    manager = object.__new__(EnginePool)
+    manager = object.__new__(manager_class or EnginePool)
+    manager._weight_sync_port_cursor = None
+    manager._weight_sync_port_allocation_lock = asyncio.Lock()
+    manager._scale_weight_sync_precheck_port_allocation_lock = asyncio.Lock()
     manager.args = args
     manager._inference_only = False
     manager._engine_shutdown_confirmed = False

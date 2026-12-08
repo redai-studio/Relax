@@ -10,6 +10,8 @@ WORKLOAD_METHODS = frozenset(
     {
         "generate",
         "eval",
+        "drain_eval_judges",
+        "reset_data_window",
         "save",
         "load",
         "get_num_rollout_per_epoch",

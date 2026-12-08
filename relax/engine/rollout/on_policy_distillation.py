@@ -1,14 +1,15 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
-import json
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from contextlib import nullcontext
 from typing import Any
 
 import aiohttp
 import numpy as np
 
+from relax.utils.http_utils import aiohttp_json_post_kwargs
 from relax.utils.logging_utils import get_logger
 from relax.utils.opd import opd_main_worker, opd_opsd_worker
 from relax.utils.opd.opd_multimodal import (
@@ -18,17 +19,6 @@ from relax.utils.opd.opd_multimodal import (
     validate_image_input_ids,
 )
 from relax.utils.types import Sample
-
-
-try:
-    import orjson
-
-    def _dumps_to_bytes(payload: dict) -> bytes:
-        return orjson.dumps(payload, option=orjson.OPT_SERIALIZE_NUMPY)
-except ImportError:  # pragma: no cover - orjson is normally available via sglang
-
-    def _dumps_to_bytes(payload: dict) -> bytes:
-        return json.dumps(payload).encode("utf-8")
 
 
 logger = get_logger(__name__)
@@ -78,21 +68,12 @@ def _insert_teacher_response_prefix(
     return teacher_input_ids, insertion_index + len(prefix_token_ids)
 
 
-def _aiohttp_json_post_kwargs(payload: dict) -> dict:
-    """Bypass aiohttp's ``json=`` kwarg: serialize via orjson and ship as raw
-    ``data=``."""
-    return {
-        "data": _dumps_to_bytes(payload),
-        "headers": {"Content-Type": "application/json"},
-    }
-
-
 def is_opd_enabled(args, evaluation: bool = False) -> bool:
-    return not evaluation and getattr(args, "use_opd", False) and getattr(args, "opd_type", None) == "sglang"
+    return not evaluation and args.use_opd and args.opd_type == "sglang"
 
 
 def is_teacher_routing_enabled(args, evaluation: bool = False) -> bool:
-    return is_opd_enabled(args, evaluation=evaluation) and bool(getattr(args, "opd_teacher_routes_map", None))
+    return is_opd_enabled(args, evaluation=evaluation) and bool(args.opd_teacher_routes_map)
 
 
 def _create_teacher_client_session(args) -> aiohttp.ClientSession:
@@ -172,7 +153,7 @@ def bind_teacher(args, sample: Sample) -> None:
 
 
 def _pick_teacher_url(args, sample: Sample) -> str:
-    routes_map = getattr(args, "opd_teacher_routes_map", None)
+    routes_map = args.opd_teacher_routes_map
     if routes_map:
         teacher_id = sample.metadata["teacher_id"]
         return _pick_replica(routes_map[teacher_id], sample, teacher_id)
@@ -218,13 +199,12 @@ class TeacherResponseStats:
 class OpdManager:
     def __init__(self, args):
         self.args = args
+        self.use_shared_teacher = bool(args.opd_teacher_delta_dir)
         routes = args.opd_teacher_routes_map
         self.response_stats = TeacherResponseStats(routes) if routes else None
-        self.student_eos_token_id = getattr(args, "opd_student_eos_token_id", None)
-        self.teacher_eos_token_id = getattr(args, "opd_teacher_eos_token_id", None)
-        self.teacher_response_prefix_token_ids = tuple(
-            getattr(args, "opd_teacher_response_prefix_token_ids", None) or ()
-        )
+        self.student_eos_token_id = args.opd_student_eos_token_id
+        self.teacher_eos_token_id = args.opd_teacher_eos_token_id
+        self.teacher_response_prefix_token_ids = tuple(args.opd_teacher_response_prefix_token_ids or ())
         self.topk_worker: opd_main_worker.TopkWorker | None = None
         self.sampled_worker: opd_main_worker.SampledTokenWorker | None = None  # 仅 student_sampled
         self.opsd_worker: opd_opsd_worker.OpsdWorker | None = None
@@ -232,7 +212,7 @@ class OpdManager:
         token_selection = args.opd_token_selection
         if token_selection != "student_sampled":
             self.topk_worker = opd_main_worker.TopkWorker.from_args(args)
-            if bool(getattr(args, "opd_fkl_entropy_gate", False)):
+            if bool(args.opd_fkl_entropy_gate):
                 # EOPD: sampled-token reverse-KL advantages ride alongside the
                 # entropy-gated top-k forward-KL loss; both workers are active.
                 self.sampled_worker = opd_main_worker.SampledTokenWorker.from_args(args)
@@ -360,6 +340,17 @@ class OpdManager:
         stage inside the teacher's activation phase and the student stage in
         another, instead of holding both models resident at once.
         """
+        if self.use_shared_teacher:
+            # Queued delta scores must settle before the Teacher can release its GPUs.
+            results = await asyncio.gather(
+                *(self._teacher_prefill(sample, session) for sample in samples), return_exceptions=True
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            if not all(results):
+                raise RuntimeError("Shared Teacher failed to produce complete logprobs for this batch")
+            return results
         if session is not None:
             return list(await asyncio.gather(*[self._teacher_prefill(s, session) for s in samples]))
         async with _create_teacher_client_session(self.args) as owned:
@@ -393,7 +384,8 @@ class OpdManager:
 
         await self.prepare_teacher_inputs(sample_list)
 
-        async with _create_teacher_client_session(self.args) as session:
+        needs_http = self.needs_student_prefill or not self.use_shared_teacher
+        async with _create_teacher_client_session(self.args) if needs_http else nullcontext() as session:
             fetch_results = await self.score_teacher(sample_list, session)
             self._raise_if_all_failed(sample_list, fetch_results)
             await self.score_student_at_teacher(sample_list, session, encode_multimodal_inputs)
@@ -462,7 +454,7 @@ class OpdManager:
             elif student_manager is not None and err_tag == "student-at-teacher-topk":
                 data = await self._post_managed_student(student_manager, payload, sample)
             else:
-                async with session.post(url, **_aiohttp_json_post_kwargs(payload)) as resp:
+                async with session.post(url, **aiohttp_json_post_kwargs(payload)) as resp:
                     if resp.status >= 400:
                         body = await resp.text()
                         logger.error(
@@ -481,6 +473,34 @@ class OpdManager:
                 raise RuntimeError(f"Native image OPD {err_tag} failed for sample_index={sample.index}") from exc
             return None
 
+        response = opd_main_worker.LogprobResponse(data)
+        if expected_input_ids is not None:
+            response.validate_native_prefill(expected_input_ids, int(sample.response_length))
+        return response
+
+    async def _score_shared_teacher(
+        self, sample: Sample, payload: dict, expected_input_ids: list[int] | None
+    ) -> opd_main_worker.LogprobResponse:
+        import ray
+
+        budget = {"token_count": len(expected_input_ids)} if expected_input_ids is not None else {}
+        teacher = sample.metadata["teacher_id"]
+        pool_id = getattr(self.args, "_opd_delta_pool_id", None)
+        if pool_id is None:
+            score_ref = self.args._opd_shared_teacher_manager.score.remote(teacher, payload, **budget)
+        else:
+            score_ref = self.args._teacher_inference_managers[pool_id].dispatch.remote(
+                "teacher", pool_id, "score", teacher, payload, **budget
+            )
+        try:
+            data = await score_ref
+        except asyncio.CancelledError:
+            # Cancel this caller's queued score; the manager drains already dispatched HTTP work.
+            try:
+                ray.cancel(score_ref, recursive=False)
+            except Exception:
+                logger.warning("Could not cancel shared Teacher score for sample %s", sample.index, exc_info=True)
+            raise
         response = opd_main_worker.LogprobResponse(data)
         if expected_input_ids is not None:
             response.validate_native_prefill(expected_input_ids, int(sample.response_length))
@@ -570,10 +590,12 @@ class OpdManager:
         if native:
             payload["return_prompt_token_ids"] = True
 
-        teacher_url = _pick_teacher_url(self.args, sample)
-        resp_obj = await self._post_logprob(
-            session, teacher_url, payload, sample, "teacher prefill", expanded_ids if native else None
-        )
+        expected_ids = expanded_ids if native else None
+        if self.use_shared_teacher:
+            resp_obj = await self._score_shared_teacher(sample, payload, expected_ids)
+        else:
+            teacher_url = _pick_teacher_url(self.args, sample)
+            resp_obj = await self._post_logprob(session, teacher_url, payload, sample, "teacher prefill", expected_ids)
         if resp_obj is None:
             return False
 
@@ -617,6 +639,8 @@ class OpdManager:
                     if native
                     else self.topk_worker.parse_prefill_other_topk(resp_obj, response_length)
                 )
+        if self.use_shared_teacher and (missing := [name for name, value in fields.items() if value is None]):
+            raise RuntimeError(f"Missing shared Teacher fields for sample_index={sample.index}: {', '.join(missing)}")
         for name, value in fields.items():
             setattr(sample, name, value)
 
@@ -656,15 +680,16 @@ class OpdManager:
         resp_obj = await self._post_logprob(
             session, student_url, payload, sample, "student-at-teacher-topk", sample.tokens if native else None
         )
-        if resp_obj is None:
-            return
-        sample.student_at_teacher_topk_log_probs = (
-            resp_obj.strict_topk(
-                "input_token_ids_logprobs", response_length, self.topk_worker.top_k, teacher_topk_ids
-            )[1]
-            if native
-            else self.topk_worker.parse_prefill_other_topk(resp_obj, response_length)
-        )
+        if resp_obj is not None:
+            sample.student_at_teacher_topk_log_probs = (
+                resp_obj.strict_topk(
+                    "input_token_ids_logprobs", response_length, self.topk_worker.top_k, teacher_topk_ids
+                )[1]
+                if native
+                else self.topk_worker.parse_prefill_other_topk(resp_obj, response_length)
+            )
+        if self.use_shared_teacher and (resp_obj is None or sample.student_at_teacher_topk_log_probs is None):
+            raise RuntimeError(f"Missing Student scores at Teacher top-k IDs for sample_index={sample.index}")
 
     def _assemble_transfer(self, samples: list[Sample]) -> None:
         if self.topk_worker is None:

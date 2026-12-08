@@ -312,6 +312,7 @@ class InferenceRequestExecutor:
         replica_cursor: int | None = None,
         target: str | None = None,
         abort_event: asyncio.Event | None = None,
+        replay_rid: str | None = None,
     ) -> Any:
         """Execute internal rollout directly, without re-entering its Serve
         deployment."""
@@ -328,6 +329,8 @@ class InferenceRequestExecutor:
                 await self.manager_call("wait_ready", exc.model_id)
         try:
             payload = dict(payload)
+            if replay_rid is not None:
+                request.rid = replay_rid
             assign_backend_rids(request, payload)
             response = await self.send(
                 request,

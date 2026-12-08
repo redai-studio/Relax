@@ -72,3 +72,41 @@ def test_update_weights_shares_rollout_recovery_result_before_weight_sync(monkey
     assert all(call.args == (process_group,) for call in get_rank.call_args_list)
     assert reached_weight_sync == ([] if fails else [0, 1])
     assert manager.get_rollout_engines_and_lock.remote.call_count == (0 if fails else 2)
+
+
+def test_train_initialization_excludes_live_teacher_owner_from_checkpoint_args(monkeypatch):
+    import io
+    from argparse import Namespace
+
+    import torch
+
+    class LiveTeacherOwner:
+        def __reduce__(self):
+            raise AssertionError("Live Ray owner must not be persisted")
+
+    owner = LiveTeacherOwner()
+    original = Namespace(hf_checkpoint="student", lr=1e-6, use_opd=True, teacher_hf_checkpoint="teacher")
+    original._teacher_inference_manager_handle = owner
+    captured = []
+
+    class DistributedBoundaryReached(Exception):
+        pass
+
+    def stop_before_distributed_init(args):
+        captured.append(args)
+        raise DistributedBoundaryReached
+
+    monkeypatch.setattr(actor_module, "monkey_patch_torch_dist", stop_before_distributed_init)
+    actor = object.__new__(actor_module.MegatronTrainRayActor)
+    # Execute the actual initialization body, omitting only its timing decorator.
+    with pytest.raises(DistributedBoundaryReached):
+        actor_module.MegatronTrainRayActor._init.__wrapped__(actor, original, "actor")
+    training_args = captured[0]
+    assert training_args is not original
+    assert not hasattr(training_args, "_teacher_inference_manager_handle")
+    assert original._teacher_inference_manager_handle is owner
+    storage = io.BytesIO()
+    torch.save({"args": training_args}, storage)
+    storage.seek(0)
+    restored = torch.load(storage, weights_only=False)["args"]
+    assert vars(restored) == dict(hf_checkpoint="student", lr=1e-6, use_opd=True, teacher_hf_checkpoint="teacher")

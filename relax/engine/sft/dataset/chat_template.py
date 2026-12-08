@@ -34,11 +34,13 @@ from relax.engine.sft.dataset.gemma4_chat_template_patch import (
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     is_qwen38_chat_template,
     split_qwen38_leading_thinking,
+    supports_batched_qwen_chat_template,
     try_patch_qwen_chat_template,
 )
 from relax.engine.sft.dataset.raw_text import _render_raw_text_concat, raw_text_concat_enabled
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 from relax.utils.data.kimi_k3 import encode_kimi_k3_sft, is_kimi_k3_tokenizer, make_kimi_k3_sft_request
+from relax.utils.data.qwen4 import encode_qwen4_sft, qwen4_chat_encoder
 from relax.utils.logging_utils import get_logger
 
 
@@ -67,6 +69,7 @@ def _to_chat_messages(
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
     include_tool_correlation: bool = True,
+    mask_reasoning: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert CanonicalMessage list to dict format expected by
     apply_chat_template."""
@@ -77,6 +80,21 @@ def _to_chat_messages(
         if normalize_deepseek_reasoning and m.role == "assistant" and reasoning_content is None:
             reasoning_content, content = split_embedded_thinking(content)
         if normalize_qwen38_reasoning and m.role == "assistant":
+            # Qwen renders consecutive text blocks together, so the opener can span blocks.
+            if (
+                mask_reasoning
+                and isinstance(content, list)
+                and len(content) > 1
+                and all(
+                    isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+                    for part in content
+                )
+                and "".join(part["text"] for part in content).lstrip().startswith(_THINK_OPEN_TAG)
+            ):
+                raise ValueError(
+                    "Qwen3.8 cannot mask a leading <think> block in multi-part text; "
+                    "provide separate reasoning_content and content fields"
+                )
             text_item = (
                 content[0]
                 if isinstance(content, list)
@@ -87,7 +105,8 @@ def _to_chat_messages(
                 else None
             )
             split = split_qwen38_leading_thinking(
-                content if isinstance(content, str) else text_item["text"] if text_item is not None else ""
+                content if isinstance(content, str) else text_item["text"] if text_item is not None else "",
+                reject_ambiguous=mask_reasoning and reasoning_content is None,
             )
             if split is not None:
                 if reasoning_content is not None:
@@ -105,6 +124,45 @@ def _to_chat_messages(
             d["name"] = m.name
         out.append(d)
     return out
+
+
+def qwen4_chat_messages(sample: CanonicalSample, *, mask_reasoning: bool = False) -> list[dict]:
+    """Adapt canonical response roles and legacy leading thinking blocks."""
+    messages = _to_chat_messages(sample)
+    for message in messages:
+        if message["role"] == "function_call":
+            message["role"] = "assistant"
+        if message["role"] != "assistant" or message.get("reasoning_content"):
+            continue
+        content = message["content"]
+        if isinstance(content, str):
+            prefix = content
+        elif isinstance(content, list):
+            # The leading block may span adjacent text parts before the first image.
+            leading = []
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "text":
+                    break
+                leading.append(part.get("text", ""))
+            prefix = "".join(leading)
+        else:
+            continue
+        reasoning, answer = split_embedded_thinking(prefix.lstrip())
+        if reasoning is None:
+            continue
+        if mask_reasoning and _THINK_CLOSE_TAG in answer:
+            raise ValueError("Ambiguous Qwen4 thinking block; provide separate reasoning_content and content fields")
+        if isinstance(content, str):
+            message.update(reasoning_content=reasoning, content=answer)
+            continue
+        remaining = len(prefix) - len(answer)
+        for i, text in enumerate(leading):
+            if remaining <= len(text):
+                tail = [{**content[i], "text": text[remaining:]}, *content[i + 1 :]]
+                message.update(reasoning_content=reasoning, content=tail)
+                break
+            remaining -= len(text)
+    return messages
 
 
 def _last_round_learn_indices(sample: CanonicalSample) -> set[int]:
@@ -126,6 +184,8 @@ def _render_with_assistant_mask(
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
     last_turn_only: bool = False,
+    mask_reasoning: bool = False,
+    ignore_empty_think: bool = False,
     effective_template: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Path 1: ask tokenizer for the assistant-only mask directly."""
@@ -139,6 +199,7 @@ def _render_with_assistant_mask(
         last_turn_only=last_turn_only,
         normalize_deepseek_reasoning=normalize_deepseek_reasoning,
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
+        mask_reasoning=mask_reasoning,
     )
     result = tokenizer.apply_chat_template(
         messages,
@@ -165,16 +226,18 @@ def _render_with_assistant_mask(
         not msg.learn and msg.role in _ASSISTANT_MASKED_ROLES and (not last_turn_only or i > last_user_index)
         for i, msg in enumerate(sample.messages)
     )
-    if needs_message_exclusions:
-        # Keep HF's exact generation boundaries, intersecting only with message
-        # selection. Full rendering handles templates that rewrite past turns.
+    if needs_message_exclusions or mask_reasoning:
+        # Keep HF's exact generation boundaries, intersecting with message
+        # selection and optional reasoning exclusions in the full render.
         selected_ids, selected_mask = _render_per_message_fallback(
             sample,
             tokenizer=tokenizer,
             apply_chat_template_kwargs=apply_chat_template_kwargs,
             effective_template=effective_template,
             last_turn_only=last_turn_only,
-            message_selection_only=True,
+            message_selection_only=not mask_reasoning,
+            mask_reasoning=mask_reasoning,
+            ignore_empty_think=ignore_empty_think,
         )
         if not torch.equal(input_ids, selected_ids):
             raise RuntimeError("Native generation mask and message selection token sequences differ.")
@@ -256,8 +319,8 @@ _THINK_CLOSE_TAG = "</think>"
 _NON_THINKING_PREFIX = "<think>\n\n</think>\n\n"
 _IM_END = "<|im_end|>"
 # Qwen3.5 wraps tool messages inside a user block as
-# `<tool_response>\n{content}\n</tool_response>`, so role=="tool" has no
-# `<|im_start|>tool\n` header — scan the wrapper instead.
+# `<tool_response>\n{content}\n</tool_response>`; other ChatML templates use
+# an independent `<|im_start|>tool\n` turn. Accept both boundaries.
 _TOOL_RESPONSE_OPEN = "<tool_response>\n"
 _TOOL_RESPONSE_CLOSE = "\n</tool_response>"
 
@@ -300,8 +363,8 @@ class _ChatTemplateDialect(Protocol):
 
 
 class _ChatMLDialect:
-    """Qwen-style ChatML: ``<|im_start|>{role}\\n…<|im_end|>`` with tool
-    messages wrapped in ``<tool_response>…</tool_response>``.
+    """ChatML turns, with standalone tool turns or Qwen-style tool messages
+    wrapped in ``<tool_response>…</tool_response>``.
 
     The implicit default.
     """
@@ -312,8 +375,10 @@ class _ChatMLDialect:
         return bool(template) and "<|im_start|>" in template
 
     def locate(self, text: str, cursor: int, msg: CanonicalMessage) -> _MsgSpan:
-        if msg.role == "tool":
-            open_pos = text.find(_TOOL_RESPONSE_OPEN, cursor)
+        header = f"<|im_start|>{msg.role}\n"
+        header_pos = text.find(header, cursor)
+        open_pos = text.find(_TOOL_RESPONSE_OPEN, cursor) if msg.role == "tool" else -1
+        if msg.role == "tool" and (header_pos < 0 or 0 <= open_pos < header_pos):
             if open_pos < 0:
                 raise RuntimeError(
                     f"could not locate <tool_response> for tool message after cursor {cursor} "
@@ -326,8 +391,6 @@ class _ChatMLDialect:
             span_end = close_pos
             next_cursor = close_pos + len(_TOOL_RESPONSE_CLOSE)
         else:
-            header = f"<|im_start|>{msg.role}\n"
-            header_pos = text.find(header, cursor)
             if header_pos < 0:
                 raise RuntimeError(
                     f"could not locate {msg.role!r} message after cursor {cursor} in rendered chat template output"
@@ -485,6 +548,7 @@ def _prepare_chat_messages(
     last_turn_only: bool,
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
+    mask_reasoning: bool = False,
 ) -> tuple[list[dict[str, Any]], dict]:
     """Prepare template input, including the ms-swift non-thinking prefix.
 
@@ -502,6 +566,7 @@ def _prepare_chat_messages(
         normalize_deepseek_reasoning=normalize_deepseek_reasoning,
         include_tool_correlation=not ms_swift_compat,
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
+        mask_reasoning=mask_reasoning,
     )
     if not add_non_thinking_prefix or normalize_qwen38_reasoning:
         # Qwen3.8's native template renders one think scaffold per assistant
@@ -550,6 +615,30 @@ def _empty_think_region_end(rendered_text: str, content_start: int, span_end: in
     return end
 
 
+def _reasoning_region_end(text: str, start: int, end: int, reasoning: str | None) -> int:
+    """Exclude a leading think block, retaining the original rendered input.
+
+    A structured reasoning field disambiguates literal closing tags inside
+    reasoning or answers. Without it, reject ambiguous or incomplete blocks
+    instead of silently supervising reasoning or masking an answer.
+    """
+    if not text.startswith(_THINK_OPEN_TAG, start):
+        return start
+    body_start = start + len(_THINK_OPEN_TAG)
+    close = text.find(_THINK_CLOSE_TAG, body_start, end)
+    if isinstance(reasoning, str):
+        while close >= 0 and text[body_start:close].strip() != reasoning.strip():
+            close = text.find(_THINK_CLOSE_TAG, close + len(_THINK_CLOSE_TAG), end)
+        if close < 0:
+            raise ValueError("Cannot align reasoning_content with the rendered thinking block")
+    elif close >= 0 and text[body_start:close].strip():
+        if text.find(_THINK_CLOSE_TAG, close + len(_THINK_CLOSE_TAG), end) >= 0:
+            raise ValueError("Ambiguous thinking block; provide structured reasoning_content to mask reasoning")
+    if close < 0:
+        raise ValueError("Cannot mask an unterminated thinking block")
+    return close + len(_THINK_CLOSE_TAG)
+
+
 def _render_per_message_fallback(
     sample: CanonicalSample,
     *,
@@ -558,6 +647,7 @@ def _render_per_message_fallback(
     effective_template: str | None = None,
     last_turn_only: bool = False,
     ignore_empty_think: bool = False,
+    mask_reasoning: bool = False,
     message_selection_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Path 2: single full render + char-level mask projected back through
@@ -595,6 +685,7 @@ def _render_per_message_fallback(
             and _EMBEDDED_THINK_INDICES_KEY in (apply_chat_template_kwargs or {})
         ),
         normalize_qwen38_reasoning=qwen38_template,
+        mask_reasoning=mask_reasoning,
     )
     rendered_text = tokenizer.apply_chat_template(msgs, tools=sample.tools, tokenize=False, **extra_kwargs)
 
@@ -624,6 +715,11 @@ def _render_per_message_fallback(
         )
 
     dialect = _detect_dialect(rendered_text)
+    if mask_reasoning:
+        if dialect.name.startswith("gemma4"):
+            dialect = _GEMMA4
+        elif deepseek_dialect.name != "deepseek_v4" and "<|im_start|>" not in rendered_text:
+            raise ValueError("Reasoning masking requires a ChatML, DeepSeek-V4, or Gemma4 chat template")
     if (
         not message_selection_only
         and dialect.name.startswith("gemma4")
@@ -637,7 +733,7 @@ def _render_per_message_fallback(
             last_turn_only=last_turn_only,
             tool_turn_boundary=GEMMA4_SFT_TOOL_TURN_BOUNDARY_SENTINEL in (effective_template or ""),
         )
-        return _project_char_mask(token_ids, offset_mapping, char_mask)
+        return _project_char_mask(token_ids, offset_mapping, char_mask, require_full_token=mask_reasoning)
 
     last_round_learn_indices = _last_round_learn_indices(sample) if last_turn_only else set()
     char_mask = bytearray(len(rendered_text))  # zeros
@@ -646,7 +742,18 @@ def _render_per_message_fallback(
         if deepseek_dialect.name == "deepseek_v4":
             span = deepseek_dialect.locate(rendered_text, cursor, msg)
             if msg.learn and (not last_turn_only or msg_idx in last_round_learn_indices):
-                for pos in range(cursor if message_selection_only else span.learn_start, span.span_end):
+                mask_start = cursor if message_selection_only else span.learn_start
+                if mask_reasoning and msg.role == "assistant":
+                    # The dialect skips the opener by default; recover its
+                    # start to locate the complete leading reasoning block.
+                    for opener in (_THINK_OPEN, _THINK_OPEN_TAG):
+                        start = span.learn_start - len(opener)
+                        if start >= cursor and rendered_text[start : span.learn_start] == opener:
+                            mask_start = _reasoning_region_end(
+                                rendered_text, start, span.span_end, msgs[msg_idx].get("reasoning_content")
+                            )
+                            break
+                for pos in range(mask_start, span.span_end):
                     char_mask[pos] = 1
             cursor = span.next_cursor
             continue
@@ -656,18 +763,10 @@ def _render_per_message_fallback(
                     f"tool messages are not supported by the {dialect.name!r} loss-mask dialect; "
                     f"add its tool-call delimiters to _Dialect first"
                 )
-            open_pos = rendered_text.find(_TOOL_RESPONSE_OPEN, cursor)
-            if open_pos < 0:
-                raise RuntimeError(
-                    f"could not locate <tool_response> for tool message after cursor {cursor} "
-                    f"in rendered chat template output"
-                )
-            content_start = open_pos + len(_TOOL_RESPONSE_OPEN)
-            close_pos = rendered_text.find(_TOOL_RESPONSE_CLOSE, content_start)
-            if close_pos < 0:
-                raise RuntimeError("could not locate </tool_response> for tool message")
-            span_end = close_pos
-            cursor = close_pos + len(_TOOL_RESPONSE_CLOSE)
+            span = _DEFAULT_DIALECT.locate(rendered_text, cursor, msg)
+            content_start = span.learn_start
+            span_end = span.span_end
+            cursor = span.next_cursor
         else:
             header = dialect.header(msg.role)
             header_pos = rendered_text.find(header, cursor)
@@ -694,15 +793,21 @@ def _render_per_message_fallback(
 
         mask_start = (header_pos if msg.role != "tool" else content_start) if message_selection_only else content_start
         if msg.role == "assistant" and not message_selection_only:
+            reasoning = msgs[msg_idx].get("reasoning_content")
+            # A literal closing tag at the start of structured reasoning can look like an empty block.
             think_end = (
                 _empty_think_region_end(rendered_text, content_start, span_end)
-                if ignore_empty_think and dialect is _CHATML
+                if ignore_empty_think
+                and dialect is _CHATML
+                and not (mask_reasoning and reasoning and reasoning.strip())
                 else -1
             )
             if think_end >= 0:
                 # empty `<think>…</think>` region (plus trailing whitespace)
                 # stays out of the loss.
                 mask_start = think_end
+            elif mask_reasoning and dialect is _CHATML:
+                mask_start = _reasoning_region_end(rendered_text, content_start, span_end, reasoning)
             elif dialect.think_open is not None and rendered_text.startswith(dialect.think_open, content_start):
                 if dialect.think_close is None:
                     # ms-swift's Qwen3.8 ignore_empty_think policy learns the
@@ -719,7 +824,7 @@ def _render_per_message_fallback(
         for pos in range(mask_start, span_end):
             char_mask[pos] = 1
 
-    return _project_char_mask(token_ids, offset_mapping, char_mask)
+    return _project_char_mask(token_ids, offset_mapping, char_mask, require_full_token=mask_reasoning)
 
 
 def _gemma4_context_safe_render(
@@ -891,7 +996,13 @@ def _mask_gemma4_model_turns(
     return char_mask
 
 
-def _project_char_mask(token_ids: list[int], offset_mapping: list[tuple[int, int]], char_mask: bytearray):
+def _project_char_mask(
+    token_ids: list[int],
+    offset_mapping: list[tuple[int, int]],
+    char_mask: bytearray,
+    *,
+    require_full_token: bool = False,
+):
     """Project a rendered-text character mask onto tokenizer offsets."""
     psum = [0] * (len(char_mask) + 1)
     for index, value in enumerate(char_mask):
@@ -899,7 +1010,9 @@ def _project_char_mask(token_ids: list[int], offset_mapping: list[tuple[int, int
 
     loss_mask = [0] * len(token_ids)
     for index, (start, end) in enumerate(offset_mapping):
-        if end > start and psum[end] - psum[start] > 0:
+        covered = psum[end] - psum[start]
+        # A boundary token must not leak masked reasoning into the loss.
+        if end > start and (covered == end - start if require_full_token else covered > 0):
             loss_mask[index] = 1
     return torch.tensor(token_ids, dtype=torch.long), torch.tensor(loss_mask, dtype=torch.long)
 
@@ -936,6 +1049,112 @@ def _resolve_sft_template_kwargs(
     )
 
 
+def supports_text_chat_batching(tokenizer: Any, template_kwargs: dict[str, Any] | None) -> bool:
+    template = (template_kwargs or {}).get("chat_template") or getattr(tokenizer, "chat_template", None)
+    return (
+        not raw_text_concat_enabled()
+        and getattr(tokenizer, "is_fast", False)
+        and supports_batched_qwen_chat_template(template)
+    )
+
+
+def _log_effective_chat_template(tokenizer: Any, patch_result: TemplatePatchResult) -> None:
+    eff = patch_result.template or ""
+    preserve = patch_result.kwargs.get("preserve_thinking")
+    log_key = (id(tokenizer), hash(eff), repr(preserve))
+    if log_key in _TEMPLATE_LOGGED:
+        return
+    template_hash = hashlib.sha256(eff.encode()).hexdigest()[:16]
+    bound = getattr(tokenizer, "chat_template", None) or ""
+    if patch_result.patch_name:
+        status = "patched" if patch_result.changed else "native"
+        source = f"{patch_result.patch_name} ({status})"
+    elif patch_result.kwargs.get("chat_template"):
+        source = "override (apply_chat_template_kwargs)"
+    else:
+        source = "tokenizer.chat_template"
+    eff_preview = eff[:120].replace("\n", "\\n")
+    logger.info(
+        f"SFT chat_template source={source} "
+        f"sha256={template_hash} "
+        f"len={len(eff)} "
+        f"matches_bound={eff == bound} "
+        f"has_generation_marker={HAS_GENERATION_MARKER(eff)} "
+        f"preserve_thinking={preserve!r} "
+        f"preview={eff_preview!r}"
+    )
+    _TEMPLATE_LOGGED.add(log_key)
+
+
+def render_text_chat_batch(
+    samples: list[CanonicalSample],
+    *,
+    tokenizer: Any,
+    apply_chat_template_kwargs: dict[str, Any] | None,
+) -> list[tuple[torch.Tensor, torch.Tensor] | None]:
+    """Batch native Qwen assistant masks for plain, unfiltered conversations.
+
+    The caller supplies full-round text SFT samples and renders entries with no
+    batch result using the ordinary per-sample path.
+    """
+    rendered: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(samples)
+    groups: dict[tuple[tuple[str, Any], ...], list[tuple[int, list[dict[str, Any]]]]] = {}
+    for position, sample in enumerate(samples):
+        if (
+            sample.tools is not None
+            or sample.images
+            or sample.videos
+            or sample.audios
+            or any(
+                msg.role not in ("system", "user", "assistant")
+                or msg.tool_calls
+                or (msg.role == "assistant" and not msg.learn)
+                for msg in sample.messages
+            )
+        ):
+            continue
+        result = _resolve_sft_template_kwargs(
+            sample, tokenizer=tokenizer, apply_chat_template_kwargs=apply_chat_template_kwargs
+        )
+        if (
+            result.patch_name != "qwen_history_thinking"
+            or not HAS_GENERATION_MARKER(result.template)
+            or is_qwen38_chat_template(result.template)
+            or result.kwargs.keys() - {"chat_template", "preserve_thinking", "enable_thinking"}
+            or not isinstance(result.kwargs.get("enable_thinking"), (bool, type(None)))
+        ):
+            continue
+        _log_effective_chat_template(tokenizer, result)
+        messages, kwargs = _prepare_chat_messages(sample, result.kwargs, last_turn_only=False)
+        groups.setdefault(tuple(sorted(kwargs.items())), []).append((position, messages))
+
+    for kwargs, group in groups.items():
+        if len(group) < 2:
+            continue
+        try:
+            encoded = tokenizer.apply_chat_template(
+                [messages for _, messages in group],
+                tokenize=True,
+                return_dict=True,
+                return_assistant_tokens_mask=True,
+                **_thread_local_chat_template_kwargs(tokenizer, dict(kwargs)),
+            )
+            ids, masks = encoded["input_ids"], encoded["assistant_masks"]
+            lengths = [len(row) for row in ids]
+            if len(lengths) != len(group) or [len(row) for row in masks] != lengths:
+                raise ValueError("Batched tokenizer returned misaligned input IDs and assistant masks")
+            token_rows = [torch.tensor(row, dtype=torch.long) for row in ids]
+            mask_rows = [torch.tensor(row, dtype=torch.long) for row in masks]
+        except Exception:
+            # A tokenizer may support scalar templates only. Retry each row
+            # through the scalar path so genuine sample errors still surface.
+            logger.debug("Batched SFT tokenization failed; falling back to scalar rendering", exc_info=True)
+            continue
+        for (position, _), token_row, mask_row in zip(group, token_rows, mask_rows, strict=True):
+            rendered[position] = (token_row, mask_row)
+    return rendered
+
+
 def render_with_loss_mask(
     sample: CanonicalSample,
     *,
@@ -943,6 +1162,7 @@ def render_with_loss_mask(
     apply_chat_template_kwargs: dict | None = None,
     last_turn_only: bool = False,
     ignore_empty_think: bool = False,
+    mask_reasoning: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Render a single sample.
 
@@ -965,12 +1185,40 @@ def render_with_loss_mask(
     because HF assistant masks do not distinguish empty thinking. Other native
     generation templates keep their assistant-mask path and warn if unsupported.
 
+    ``mask_reasoning``: exclude complete leading reasoning blocks, including
+    their delimiters, without changing input tokens. Supports ChatML,
+    DeepSeek-V4 and Gemma4 templates; intersects native generation masks.
+
     ``RELAX_SFT_RAW_TEXT_CONCAT=1`` bypasses chat templates for upstream
     raw-text comparison recipes.
     """
     if raw_text_concat_enabled():
+        if mask_reasoning:
+            raise ValueError("Reasoning masking is unsupported with raw-text concatenation")
         return _render_raw_text_concat(sample, tokenizer=tokenizer)
+    if qwen4_chat_encoder(tokenizer) is not None:
+        kwargs = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
+        if kwargs.pop("add_generation_prompt", False):
+            raise ValueError("Qwen4 SFT expects complete messages, without a generation prompt")
+        last_round = _last_round_learn_indices(sample) if last_turn_only else None
+        learn = [
+            msg.learn and (last_round is None or i in last_round)
+            for i, msg in enumerate(sample.messages)
+            if msg.role in _ASSISTANT_MASKED_ROLES
+        ]
+        ids, mask = encode_qwen4_sft(
+            tokenizer,
+            qwen4_chat_messages(sample, mask_reasoning=mask_reasoning),
+            sample.tools,
+            learn,
+            kwargs,
+            mask_reasoning=mask_reasoning,
+            ignore_empty_think=ignore_empty_think,
+        )
+        return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long)
     if is_kimi_k3_tokenizer(tokenizer):
+        if mask_reasoning:
+            raise ValueError("Reasoning masking is not implemented for the Kimi K3 encoder")
         request = make_kimi_k3_sft_request(
             sample,
             apply_chat_template_kwargs,
@@ -995,34 +1243,12 @@ def render_with_loss_mask(
     # confirm an apply_chat_template_kwargs override is actually taking
     # effect (sha256 + short prefix; the full template can be 1000s of chars).
     tok_id = id(tokenizer)
-    eff = effective_template or ""
-    log_key = (tok_id, hash(eff), repr(merged.get("preserve_thinking")))
-    if log_key not in _TEMPLATE_LOGGED:
-        template_hash = hashlib.sha256(eff.encode()).hexdigest()[:16]
-        bound = getattr(tokenizer, "chat_template", None) or ""
-        if patch_result.patch_name:
-            status = "patched" if patch_result.changed else "native"
-            source = f"{patch_result.patch_name} ({status})"
-        elif merged.get("chat_template"):
-            source = "override (apply_chat_template_kwargs)"
-        else:
-            source = "tokenizer.chat_template"
-        eff_preview = eff[:120].replace("\n", "\\n")
-        logger.info(
-            f"SFT chat_template source={source} "
-            f"sha256={template_hash} "
-            f"len={len(eff)} "
-            f"matches_bound={eff == bound} "
-            f"has_generation_marker={HAS_GENERATION_MARKER(eff)} "
-            f"preserve_thinking={merged.get('preserve_thinking')!r} "
-            f"preview={eff_preview!r}"
-        )
-        _TEMPLATE_LOGGED.add(log_key)
+    _log_effective_chat_template(tokenizer, patch_result)
 
     has_generation_marker = HAS_GENERATION_MARKER(effective_template)
     use_empty_think_fallback = ignore_empty_think and patch_result.patch_name == "qwen_history_thinking"
     if has_generation_marker and not use_empty_think_fallback:
-        if ignore_empty_think and tok_id not in _EMPTY_THINK_UNSUPPORTED_WARNED:
+        if ignore_empty_think and not mask_reasoning and tok_id not in _EMPTY_THINK_UNSUPPORTED_WARNED:
             logger.warning(
                 "--sft-ignore-empty-think is unsupported for this native generation template; "
                 "preserving its assistant-mask path."
@@ -1036,6 +1262,8 @@ def render_with_loss_mask(
             normalize_qwen38_reasoning=is_qwen38_chat_template(effective_template),
             last_turn_only=last_turn_only,
             effective_template=effective_template,
+            mask_reasoning=mask_reasoning,
+            ignore_empty_think=ignore_empty_think,
         )
 
     if has_generation_marker:
@@ -1055,6 +1283,7 @@ def render_with_loss_mask(
         effective_template=effective_template,
         last_turn_only=last_turn_only,
         ignore_empty_think=ignore_empty_think,
+        mask_reasoning=mask_reasoning,
     )
 
 

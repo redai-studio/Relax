@@ -132,6 +132,7 @@ class TestMetricsServiceAdapter(unittest.TestCase):
     def setUp(self):
         args_dict = {
             "use_metrics_service": True,
+            "timeline_dump_dir": None,
         }
         self.args = create_namespace(args_dict)
 
@@ -148,7 +149,9 @@ class TestMetricsServiceAdapter(unittest.TestCase):
         mock_get_client.return_value = self.mock_client
         self.mock_client.health_check.return_value = {"status": "healthy"}
 
-        _ = MetricsServiceAdapter(self.args)
+        adapter = MetricsServiceAdapter(self.args)
+
+        self.assertFalse(adapter._timeline_enabled)
 
         mock_get_serve_url.assert_called_once_with(route_prefix="/metrics")
         mock_get_client.assert_called_once_with("http://test:8000/metrics")
@@ -207,6 +210,7 @@ class TestTrackingUtilsIntegration(unittest.TestCase):
     def setUp(self):
         args_dict = {
             "use_metrics_service": True,
+            "timeline_dump_dir": None,
             "use_wandb": False,
             "use_tensorboard": False,
             "use_clearml": False,

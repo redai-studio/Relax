@@ -609,6 +609,18 @@ class InferenceGatewayService:
     def get_rollout_manager(self) -> Any:
         return self.services["rollout"].get_rollout_manager()
 
+    async def drain_eval_judges(self, *, recovering: bool = False) -> None:
+        await self.services["rollout"]._workload.drain_eval_judges(recovering=recovering)
+
+    async def discard_recovery_window(self) -> None:
+        await self.services["rollout"]._workload.discard_recovery_window()
+
+    async def stop_for_recovery(self) -> list:
+        return await self.services["rollout"]._workload.stop_for_recovery()
+
+    def resume_data_source(self) -> None:
+        self.services["rollout"]._workload.resume_data_source()
+
     def set_barriers(self, **kwargs: Any) -> Any:
         return self.services["rollout"].set_barriers(**kwargs)
 
