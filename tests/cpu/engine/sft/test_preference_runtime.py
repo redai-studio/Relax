@@ -14,6 +14,7 @@ from relax.engine.sft.runtime import is_preference_mode, validate_preference_arg
 def _args(**overrides) -> Namespace:
     values = {
         "loss_type": "dpo",
+        "task_type": "causal_lm",
         "custom_dataset_class_path": None,
         "multimodal_keys": None,
         "n_samples_per_prompt": 1,
@@ -27,6 +28,7 @@ def _args(**overrides) -> Namespace:
         "use_gloo_process_groups": True,
         "sft_chunked_logits": False,
         "enable_mtp_training": False,
+        "mtp_only_training": False,
         "calculate_per_token_loss": False,
         "lora_rank": 0,
         "hidden_dropout": 0.0,
@@ -36,6 +38,7 @@ def _args(**overrides) -> Namespace:
         "eval_interval": None,
         "dpo_beta": 0.1,
         "rollout_temperature": 1.0,
+        "sft_async_prepack": False,
         "dpo_reference_free": False,
         "ref_load": None,
         "ref_update_interval": None,
@@ -45,6 +48,7 @@ def _args(**overrides) -> Namespace:
         "seq_length": 2048,
     }
     values.update(overrides)
+    values.setdefault("enable_mtp_training", False)
     return Namespace(**values)
 
 

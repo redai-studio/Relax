@@ -5,7 +5,7 @@ from argparse import Namespace
 import pytest
 import torch
 
-from relax.backends.megatron.selective_logits import prepare_selective_logits
+from relax.backends.megatron.selective_logits import prepare_selective_logits, prepare_selective_logits_zigzag
 
 
 def test_main_selection_preserves_weights_and_empty_rows():
@@ -42,6 +42,125 @@ def test_mtp_plan_respects_document_and_physical_padding():
     assert [x.tolist() for x in mapped.relax_sft_selective_mtp_rows] == [[0, 1, 5, 6], [0, 4, 5]]
 
 
+@pytest.mark.parametrize("rank", range(4))
+@pytest.mark.parametrize("bridge", [False, True])
+@pytest.mark.parametrize("masks_aligned", [False, True])
+def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge, masks_aligned):
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.transformer.multi_token_prediction import roll_tensor
+
+    from relax.backends.megatron.loss import get_responses
+
+    cp_size = 4
+    widths = [24, 16] if bridge else [16, 8]
+    offsets = [0, widths[0], sum(widths)]
+    if not bridge:
+        offsets.append(offsets[-1] + 8)
+    boundaries = torch.tensor(offsets, dtype=torch.int32)
+    packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=boundaries, cu_seqlens_q_padded=boundaries)
+    packed.qsa_select_offsets_cpu = tuple(offsets)
+    masks = [torch.tensor([0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1]), torch.tensor([1, 0, 1])]
+    aligned = torch.tensor([0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0])
+    batch = {
+        "total_lengths": [11, 7],
+        "response_lengths": [11, 3],
+        "loss_masks": [aligned, masks[1]],
+        "selective_loss_masks_cpu": masks,
+        "packed_seq_params": object() if bridge else packed,
+    }
+    if bridge:
+        batch.update(vlm_packed_seq_params=packed, padded_total_lengths=widths)
+    args = Namespace(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
+        enable_mtp_training=True,
+        mtp_num_layers=2,
+        qkv_format="thd",
+        sft_chunked_logits=True,
+        allgather_cp=False,
+        advantage_estimator=None,
+    )
+    prepare_selective_logits_zigzag(batch, args, cp_size, rank, masks_aligned=masks_aligned)
+
+    # Dense reference: roll packed masks before taking the mirrored chunks,
+    # including a native padding-only segment when present.
+    def local_view(full):
+        local_parts = []
+        for start, stop in zip(offsets[:-1], offsets[1:], strict=True):
+            chunks = full[start:stop].chunk(2 * cp_size)
+            local_parts.extend((chunks[rank], chunks[-rank - 1]))
+        return torch.cat(local_parts)
+
+    dense_masks = torch.zeros(offsets[-1])
+    dense_masks[:11] = aligned
+    dense_masks[widths[0] + 3 : widths[0] + 6] = masks[1]
+    dense_roll = dense_masks[None]
+    for rows in packed.relax_sft_selective_mtp_rows:
+        [dense_roll] = roll_tensor([dense_roll], shifts=-1, dims=-1, cp_group=None, packed_seq_params=packed)
+        torch.testing.assert_close(rows, local_view(dense_roll[0]).nonzero(as_tuple=True)[0])
+    assert packed.relax_sft_selective_full_rows == offsets[-1] // cp_size
+
+    # Global predictor indices in the hidden states let us check the targets
+    # as well as the masks selected by the CP loss path.
+    hidden = local_view(torch.arange(offsets[-1], dtype=torch.float32))[None, :, None]
+    tokens = [torch.arange(100, 111), torch.arange(200, 207)]
+    responses = get_responses(
+        hidden,
+        args=args,
+        unconcat_tokens=tokens,
+        total_lengths=batch["total_lengths"],
+        response_lengths=batch["response_lengths"],
+        padded_total_lengths=batch.get("padded_total_lengths"),
+        apply_temperature=False,
+        dynamic_cp_size=cp_size,
+        dynamic_cp_rank=rank,
+    )
+    for start, document, (hidden_rows, target), (size, rows) in zip(
+        offsets, tokens, responses, batch["selective_logit_rows"], strict=False
+    ):
+        assert size == target.numel()
+        predictors = hidden_rows[:, 0].long()
+        torch.testing.assert_close(rows, dense_masks[predictors].nonzero(as_tuple=True)[0])
+        torch.testing.assert_close(target[rows], document[predictors[rows] - start + 1])
+
+
+@pytest.mark.parametrize("has_image", [False, True])
+def test_zigzag_batch_with_multimodal_slots(monkeypatch, has_image):
+    from relax.backends.megatron import data
+
+    args = Namespace(
+        loss_type="sft",
+        sft_chunked_logits=True,
+        enable_mtp_training=True,
+        mtp_num_layers=1,
+        qwen38_sft_mok_packing=False,
+    )
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setattr(data, "get_args", lambda: args)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(data.mpu, "is_pipeline_last_stage", lambda: False)
+    image = {"pixel_values": torch.zeros(1, 3, 4, 4)} if has_image else None
+    rollout = {
+        "tokens": [torch.arange(9), torch.arange(7)],
+        "loss_masks": [torch.ones(9), torch.ones(7)],
+        "total_lengths": [9, 7],
+        "response_lengths": [9, 7],
+        "multimodal_train_inputs": [image, None],
+    }
+    batch = data.get_batch(
+        data.DataIterator(rollout, micro_batch_size=2),
+        tuple(rollout),
+        pad_multiplier=8,
+        is_vl_model=True,
+    )
+    assert ("selective_logit_rows" in batch) == (not has_image)
+    assert hasattr(batch["vlm_packed_seq_params"], "relax_sft_selective_mtp_rows") == (not has_image)
+
+
 @pytest.mark.parametrize("allgather_cp", [False, True])
 @pytest.mark.parametrize(
     "case", ["packed", "response", "dummy", "repeated_dummy", "vl_text_only", "vl_with_images", "vl_images_opt_out"]
@@ -66,7 +185,12 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
     monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
     monkeypatch.setenv("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", "1" if case == "vl_with_images" else "0")
     args = Namespace(
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        sft_train_data_prefetch=False,
+        sft_logits_chunk_size=1024,
         loss_type="sft",
+        task_type="causal_lm",
         qkv_format="thd",
         sft_chunked_logits=True,
         enable_mtp_training=True,
@@ -75,6 +199,9 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
         pipeline_model_parallel_size=8 if case in ("vl_with_images", "vl_images_opt_out") else 4,
         is_vl_model=case.startswith("vl_"),
         use_opd=False,
+        train_backend="megatron",
+        use_rollout_indexer_replay=False,
+        opd_fkl_entropy_gate=False,
     )
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 1)
@@ -96,6 +223,10 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
     keys = ["tokens", "loss_masks", "total_lengths", "response_lengths"]
     if case in ("vl_with_images", "vl_images_opt_out"):
         rollout["multimodal_train_inputs"] = [{"pixel_values": torch.zeros((1, 3, 4, 4))}, None]
+        keys.append("multimodal_train_inputs")
+    elif case == "vl_text_only":
+        # Text-only VLM batches retain empty multimodal slots after ingestion.
+        rollout["multimodal_train_inputs"] = [None, {}]
         keys.append("multimodal_train_inputs")
     stream_dataloader.post_process_rollout_data(args, rollout)
     assert "selective_loss_masks_cpu" in rollout

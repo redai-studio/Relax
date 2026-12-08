@@ -29,6 +29,12 @@ class PrepareDomain:
         self.data_source = data_source
         self.runtime_domain = runtime_domain
         self._prelaunch_next_step = False
+        args = getattr(runtime_domain, "args", None)
+        self._prepare_limit = (
+            args.agentic_prepare_groups
+            if args.agentic_runtime_groups is not None and getattr(runtime_domain, "rollout_mode", "train") == "train"
+            else None
+        )
         self._next_group_sequence = 0
         self._prepare_fetch_task: Optional[asyncio.Task[None]] = None
         self._pending_group_inputs: Deque[GroupInput] = deque()
@@ -58,6 +64,8 @@ class PrepareDomain:
 
     def fill(self, demand: int = 0) -> None:
         target = self.runtime_domain.concurrency if self._prelaunch_next_step else demand
+        if self._prepare_limit is not None:
+            target = self._prepare_limit if self._prelaunch_next_step else min(demand, self._prepare_limit)
         gap = target - sum(self.counts)
         while gap > 0 and self._pending_group_inputs:
             self._start_prepare(self._pending_group_inputs.popleft())
@@ -96,18 +104,32 @@ class PrepareDomain:
         prepare_fetch_task = self._prepare_fetch_task
         self._prepare_fetch_task = None
         self._pending_group_inputs.clear()
-        tasks = list(self._warming_prepare_tasks)
+        await self._discard_prepared_tasks(() if prepare_fetch_task is None else (prepare_fetch_task,))
+
+    async def _discard_prepared_tasks(self, extra_tasks: tuple[asyncio.Task, ...] = ()) -> None:
+        tasks = list(extra_tasks)
+        tasks.extend(self._warming_prepare_tasks)
         tasks.extend(self._ready_prepare_tasks)
-        if prepare_fetch_task is not None:
-            tasks.append(prepare_fetch_task)
         for task in tasks:
             task.cancel()
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         self._warming_prepare_tasks.clear()
         self._ready_prepare_tasks.clear()
-        for outcome in outcomes:
+        # A completed Prepare task owns a registered stream even when it was
+        # never leased. Cancelling that already-done task cannot release it.
+        streams = {outcome[0].group_id: outcome[0] for outcome in outcomes if isinstance(outcome, tuple)}
+        drops = await asyncio.gather(
+            *(self.runtime_domain.drop_group(stream) for stream in streams.values()), return_exceptions=True
+        )
+        for outcome in (*outcomes, *drops):
             if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
                 raise outcome
+
+    async def discard_step(self) -> None:
+        """Release surplus preparation while retaining unfetched/deferred
+        input."""
+        self.close_step()
+        await self._discard_prepared_tasks()
 
     async def _fetch_group_inputs(self, requested_group_count: int) -> None:
         sample_groups = await self.data_source.get_samples.remote(requested_group_count)

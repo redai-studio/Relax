@@ -229,6 +229,52 @@ def test_qsa_mixed_in_isolated_process() -> None:
     assert " skipped" not in result.stdout, output
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CuTe QSA requires a Blackwell GPU")
+def test_qsa_cute_small_gqa_in_isolated_process() -> None:
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("CuTe QSA requires a Blackwell GPU")
+    environment = os.environ.copy()
+    environment.update(
+        RELAX_QWEN38_QSA_COMMUNITY_BACKEND="mixed",
+        MCORE_QSA_SPARSE_BACKEND="id_sparse",
+        RELAX_QWEN38_QSA_FUSED_ATTENTION="0",
+        RELAX_QWEN38_QSA_MIXED_LONG_BACKEND="cute",
+        RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN="0",
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+    )
+    environment.pop("PYTEST_ADDOPTS", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(Path(__file__).resolve()),
+            "-o",
+            "python_functions=check_qsa_cute_*",
+            "-v",
+            "--tb=short",
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert " skipped" not in result.stdout, output
+
+
+@pytest.mark.parametrize(
+    "geometry,lengths,budget",
+    [
+        *((geometry, (7, 65), 8) for geometry in ((1, 1), (2, 1), (3, 1), (4, 1), (6, 2), (12, 1))),
+        ((3, 1), (2052,), 512),
+    ],
+)
+def check_qsa_cute_small_gqa_output_and_gradients(geometry, lengths, budget):
+    _run_case(lengths, budget, geometry)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--layout-binding":
         _check_layout_binding()
@@ -248,3 +294,58 @@ def check_qsa_mixed_parallel_geometry(geometry, lengths):
 @pytest.mark.parametrize("lengths", [(2052,), (16385,)])
 def check_qsa_mixed_production_sparse_budget(geometry, lengths):
     _run_case(lengths, 512, geometry)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CP1 radix fallback requires CUDA")
+def test_cp1_dosa_fallback_bounds_radix_queries(monkeypatch):
+    from relax.models.qwen3_8.ops.qsa_cute import triton_qsa_select
+    from relax.models.qwen3_8.ops.qsa_mixed_ops import selector
+
+    monkeypatch.setenv("RELAX_QWEN38_QSA_SELECTOR_BACKEND", "dosa")
+    monkeypatch.setenv("QWEN38_DOSA_VARIANT", "boundary")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND", "cute")
+    monkeypatch.setattr(selector.dist, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(selector.dist, "get_rank", lambda group: 0)
+
+    # One document with 256 complete blocks naturally takes the DoSA fallback.
+    rows, topk = 1025, 32
+    hidden = torch.zeros(rows, 1, 640, dtype=torch.bfloat16, device="cuda")
+    freqs = torch.zeros(rows, 1, 1, 128, device=hidden.device)
+    norm = SimpleNamespace(weight=hidden.new_zeros(128))
+    indexer = SimpleNamespace(
+        config=SimpleNamespace(
+            context_parallel_size=1,
+            qsa_indexer_loss_coeff=0,
+            layernorm_zero_centered_gamma=True,
+            sequence_parallel=False,
+            rotary_interleaved=False,
+            layernorm_epsilon=1e-6,
+        ),
+        pg_collection=SimpleNamespace(tp=object(), cp=object()),
+        parameters=lambda: (),
+        n_heads=4,
+        kv_heads=1,
+        head_dim=128,
+        compress_ratio=4,
+        token_budget=topk * 4,
+        block_topk=topk,
+        index_qk_proj=lambda x: (x, None),
+        q_layernorm=norm,
+        k_layernorm=norm,
+    )
+    radix = triton_qsa_select.qsa_select_topk_keys
+    chunks = []
+
+    def record(q, *args, **kwargs):
+        chunks.append(len(q))
+        return radix(q, *args, **kwargs)
+
+    monkeypatch.setattr(triton_qsa_select, "qsa_select_topk_keys", record)
+    actual = selector.forward(indexer, hidden, freqs, output_format="ids").selected_ids
+    assert sum(chunks) == rows
+    assert all(0 < chunk <= 512 for chunk in chunks)
+    # Every score ties. The expected IDs are the first complete causal blocks.
+    ids = torch.arange(topk, dtype=torch.int32, device=hidden.device)
+    visible = (torch.arange(rows, device=hidden.device) + 1) // 4
+    expected = torch.where(ids < visible[:, None], ids, -1)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

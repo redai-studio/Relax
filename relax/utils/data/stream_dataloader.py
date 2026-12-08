@@ -13,15 +13,18 @@ import torch
 import torch.distributed as dist
 from megatron.core import mpu
 from tensordict import TensorDict
+from torch.utils._pytree import tree_map
 from transfer_queue.dataloader.streaming_dataloader import StreamingDataLoader
 from transfer_queue.dataloader.streaming_dataset import StreamingDataset
 
+from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils import device as device_utils
 from relax.utils.data.image_refs import MULTIMODAL_PAYLOAD_FIELDS
 from relax.utils.env import Envs
 from relax.utils.opd.opd_utils import iter_opd_cp_float_fields
 from relax.utils.timer import Timer, timer
+from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, decode_metadata_groups
 
 
 logger = logging.getLogger(__name__)
@@ -237,12 +240,12 @@ def create_stream_dataloader(
         microbatches for each step in the rollout.
     """
 
+    data_fields = replay_data_manager.register_consumer().fields(data_fields)
+
     # Choose the appropriate fetch function based on fully_async mode
     # Use partial to bind the broadcast_pp parameter
     # broadcast_pp is the inverse of fully_async: True for colocate, False for fully async
-    fetch_batch_fn = partial(
-        get_data_from_transfer_queue, args=args, broadcast_pp=not getattr(args, "fully_async", False)
-    )
+    fetch_batch_fn = partial(get_data_from_transfer_queue, args=args, broadcast_pp=not args.fully_async)
     dataset = StreamingDataset(
         config=args.tq_config,
         batch_size=args.micro_batch_size * args.n_samples_per_prompt,
@@ -321,6 +324,7 @@ class MicroBatchListIterator:
         # Shallow-copy so injected scalar fields don't mutate the cached entry
         # (the same `mbs` list may be re-iterated via __iter__ → reset offset).
         out = dict(batch)
+        out["micro_batch_index"] = self.offset
         if self.loss_scale is not None:
             out["__loss_scale__"] = self.loss_scale
         if self.dummy_after is not None and self.offset >= self.dummy_after:
@@ -477,13 +481,9 @@ def _broadcast_routed_experts(
         is_tp_rank0 = mpu.get_tensor_model_parallel_rank() == 0
 
         # --- Step 0: CP broadcast (cp_rank==0 -> others in each CP group) ---
-        # Only the (TP=0, PP=0) CP group needs this: it fans data from
-        # CP=0 to all CP peers.  Other CP groups are skipped — their
-        # ranks receive data later via the PP and TP broadcasts (the
-        # PP/TP source ranks already have data from this CP step).
-        # All members of a CP group share the same TP/PP rank, so the
-        # guard is uniform within each group — no hang risk.
-        if not cp_trivial and is_tp_rank0 and is_pp_rank0:
+        # Async stages fetch independently on TP0/CP0. When PP broadcasts
+        # are enabled, only stage zero fetches the original CPU tensor.
+        if not cp_trivial and is_tp_rank0 and (not broadcast_pp or is_pp_rank0):
             cp_group = mpu.get_context_parallel_group()
             cp_src_global = dist.get_global_rank(cp_group, 0)
             tensor = _bcast_unknown_shape(tensor, is_cp_rank0, cp_src_global, cp_group)
@@ -548,6 +548,64 @@ def _replay_values_and_offsets(field_data: torch.Tensor, field_name: str) -> tup
     if values.ndim != 2:
         raise ValueError(f"{field_name} values must be 2-D after packing, got {values.shape}")
     return values.contiguous(), offsets.contiguous()
+
+
+_SCORE_TOPK_FIELDS = ("rollout_topk_token_ids", "rollout_topk_log_probs")
+_TOPK_BROADCAST_BYTES = 64 * 1024 * 1024
+
+
+def _pack_topk_field(field: torch.Tensor | list, default_dtype: torch.dtype) -> tuple[torch.Tensor, list[torch.Size]]:
+    """Keep packed CPU storage when TransferQueue returns contiguous jagged
+    rows."""
+    if not isinstance(field, torch.Tensor):
+        rows = [torch.as_tensor(row, device="cpu") for row in field]
+        values = torch.cat([row.reshape(-1) for row in rows]) if rows else torch.empty(0, dtype=default_dtype)
+        return values, [row.shape for row in rows]
+    rows = field.unbind(0)
+    shapes = [row.shape for row in rows]
+    if not field.is_nested:
+        return field.detach().to("cpu").reshape(-1), shapes
+    if field.is_contiguous() and getattr(field, "_ragged_idx", 1) == 1:
+        values = field.values()
+        if values.numel() == sum(shape.numel() for shape in shapes):
+            return values.detach().to("cpu").reshape(-1), shapes
+    # Views with holes or a nonstandard ragged axis need logical row order.
+    return torch.cat([row.detach().to("cpu").reshape(-1) for row in rows]), shapes
+
+
+def _broadcast_topk_rows(
+    source: torch.Tensor | None,
+    dtype: torch.dtype,
+    shapes: list[torch.Size],
+    cuda_dev: torch.device,
+    broadcast_pp: bool,
+) -> list[torch.Tensor]:
+    """Send each chunk from CP0 to CP peers, across PP, then to local TP
+    peers."""
+    tp0 = mpu.get_tensor_model_parallel_rank() == 0
+    pp_source = not broadcast_pp or mpu.get_pipeline_model_parallel_rank() == 0
+    groups = []
+    if tp0 and pp_source and mpu.get_context_parallel_world_size() > 1:
+        groups.append(mpu.get_context_parallel_group())
+    if tp0 and broadcast_pp and mpu.get_pipeline_model_parallel_world_size() > 1:
+        groups.append(mpu.get_pipeline_model_parallel_group())
+    if mpu.get_tensor_model_parallel_world_size() > 1:
+        groups.append(mpu.get_tensor_model_parallel_group())
+
+    sizes = [shape.numel() for shape in shapes]
+    flat = source if source is not None else torch.empty(sum(sizes), dtype=dtype, device="cpu")
+    if groups and flat.numel():
+        chunk_size = max(1, _TOPK_BROADCAST_BYTES // flat.element_size())
+        staging = torch.empty(min(chunk_size, flat.numel()), dtype=dtype, device=cuda_dev)
+        for host_chunk in flat.split(chunk_size):
+            chunk = staging[: host_chunk.numel()]
+            if source is not None:
+                chunk.copy_(host_chunk)
+            for group in groups:
+                dist.broadcast(chunk, src=dist.get_global_rank(group, 0), group=group)
+            if source is None:
+                host_chunk.copy_(chunk)
+    return [row.view(shape) for row, shape in zip(flat.split(sizes), shapes, strict=True)]
 
 
 def _bcast_known_tensor(tensor, is_src, dtype, shape, cuda_dev, broadcast_pp):
@@ -997,6 +1055,30 @@ def get_data_from_transfer_queue(
     if has_indexer_topk:
         rollout_data.append(indexer_topk_extract_error)
 
+    stream_topk = not per_rank_fetch and any(key in data_fields for key in _SCORE_TOPK_FIELDS)
+    topk_sources = {}
+    if stream_topk:
+        topk_spec, topk_error = {}, None
+        td = rollout_data[0]
+        if should_fetch and td is not None:
+            try:
+                for key in _SCORE_TOPK_FIELDS:
+                    if key in td.keys():
+                        dtype = torch.int32 if key == "rollout_topk_token_ids" else torch.float32
+                        flat, shapes = _pack_topk_field(td[key], dtype)
+                        topk_sources[key] = flat
+                        topk_spec[key] = (flat.dtype, shapes)
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                topk_error = str(exc)
+            # Never pickle the tables, including when reporting a malformed source.
+            keys = [key for key in _SCORE_TOPK_FIELDS if key in td.keys()]
+            if keys:
+                if isinstance(td, TensorDict):
+                    rollout_data[0] = td.exclude(*keys)
+                else:
+                    rollout_data[0] = {key: value for key, value in td.items() if key not in keys}
+        rollout_data.append((topk_spec, topk_error))
+
     if per_rank_fetch:
         # Cheap byte-only diagnostic; never pickles (that would defeat the
         # whole point of per_rank_fetch).
@@ -1037,6 +1119,10 @@ def get_data_from_transfer_queue(
 
     # Unpack the broadcasted metadata and surface extraction failures on every
     # rank only after the object collective has completed.
+    if stream_topk:
+        topk_spec, topk_error = rollout_data.pop()
+        if topk_error is not None:
+            raise RuntimeError(f"Unable to transfer Score Centering Top-K rows: {topk_error}")
     indexer_topk_extract_error = rollout_data[3] if has_indexer_topk else None
     rollout_data, batch_meta, mm_spec = rollout_data[0], rollout_data[1], rollout_data[2]
 
@@ -1087,7 +1173,9 @@ def get_data_from_transfer_queue(
         for k, v in rollout_data.items():
             # Keep scalar metadata as Python values across the TensorDict boundary,
             # including NestedTensor values reconstructed by TransferQueue.
-            if k == "agentic_group_ids":
+            if k == METADATA_GROUP_FIELD:
+                new_rollout_data[k] = decode_metadata_groups(list(v.unbind(0)))
+            elif k == "agentic_group_ids":
                 from relax.utils.agentic_obs.records import decode_group_ids
 
                 new_rollout_data[k] = decode_group_ids(v)
@@ -1134,6 +1222,11 @@ def get_data_from_transfer_queue(
                 raise TypeError(f"Unsupported rollout_data type for key '{k}': {type(v)}")
 
         rollout_data = new_rollout_data
+
+    if stream_topk:
+        with timer("tgd_bcast_score_topk"):
+            for key, (dtype, shapes) in topk_spec.items():
+                rollout_data[key] = _broadcast_topk_rows(topk_sources.get(key), dtype, shapes, cuda_dev, broadcast_pp)
 
     # Re-attach routed_experts as a list of 2D tensors (per-sample) — only on
     # the bcast path, where the NestedTensor was extracted into ``routed_experts_values``
@@ -1182,6 +1275,14 @@ def _add_sft_token_lengths(args: Namespace, rollout_data: dict[str, Any]) -> Non
 
 
 def post_process_rollout_data(args, rollout_data):
+    from relax.engine.sft.runtime import is_embedding_sft_mode
+
+    if is_embedding_sft_mode(args):
+        from relax.utils.training.embedding import expand_embedding_pairs
+
+        expanded = expand_embedding_pairs(rollout_data)
+        rollout_data.clear()
+        rollout_data.update(expanded)
     _add_sft_token_lengths(args, rollout_data)
     # move tokens/loss_masks to GPU in-place as a list of tensors (downstream
     # code in this module expects lists of sequence tensors for packing)
@@ -1196,7 +1297,9 @@ def post_process_rollout_data(args, rollout_data):
 
     from relax.backends.megatron.cp_utils import maybe_padded_total_lengths, slice_log_prob_with_cp
 
-    if Envs.RELAX_SFT_SELECTIVE_LOGITS and getattr(args, "loss_type", None) == "sft":
+    replay_consumer = replay_data_manager.register_consumer(rollout_kinds(args))
+    replay_consumer.receive_references(rollout_data)
+    if Envs.RELAX_SFT_SELECTIVE_LOGITS and args.loss_type == "sft":
         masks = rollout_data["loss_masks"]
         # Per-rank fetch supplies CPU masks. Never copy CUDA masks back in the
         # training path; unsupported producers simply retain the original head.
@@ -1213,11 +1316,7 @@ def post_process_rollout_data(args, rollout_data):
             torch.as_tensor(label, dtype=torch.long, device=cuda_dev) for label in rollout_data["pre_shifted_labels"]
         ]
     if "classification_labels" in rollout_data:
-        label_dtype = (
-            torch.long
-            if getattr(args, "problem_type", "single_label_classification") == "single_label_classification"
-            else torch.float32
-        )
+        label_dtype = torch.long if args.problem_type == "single_label_classification" else torch.float32
         rollout_data["classification_labels"] = [
             torch.as_tensor(label, dtype=label_dtype, device=cuda_dev)
             for label in rollout_data["classification_labels"]
@@ -1233,17 +1332,25 @@ def post_process_rollout_data(args, rollout_data):
         max_seq_len = max(rollout_data["total_lengths"])
 
         # pad to reduce memory fragmentation and maybe make the computation faster
-        pad_size = mpu.get_tensor_model_parallel_world_size() * args.data_pad_size_multiplier
+        pad_size = (
+            mpu.get_tensor_model_parallel_world_size() if args.train_backend == "megatron" else 1
+        ) * args.data_pad_size_multiplier
         max_seq_len = (max_seq_len + pad_size - 1) // pad_size * pad_size
 
         rollout_data["max_seq_lens"] = [max_seq_len] * len(rollout_data["tokens"])
 
-    padded_total_lengths = maybe_padded_total_lengths(
-        rollout_data["total_lengths"],
-        args.qkv_format,
-        getattr(args, "is_vl_model", False)
-        or "multimodal_train_inputs" in rollout_data
-        or getattr(args, "uses_unsplit_forward", False),
+    uses_megatron_cp = args.train_backend == "megatron"
+    padded_total_lengths = (
+        maybe_padded_total_lengths(
+            rollout_data["total_lengths"],
+            args.qkv_format,
+            getattr(args, "is_vl_model", False)
+            or "multimodal_train_inputs" in rollout_data
+            or getattr(args, "uses_unsplit_forward", False),
+            args=args,
+        )
+        if uses_megatron_cp
+        else None
     )
 
     response_float_fields = [
@@ -1256,12 +1363,13 @@ def post_process_rollout_data(args, rollout_data):
         *iter_opd_cp_float_fields(),
     ]
     response_field_dtypes = dict.fromkeys(response_float_fields, torch.float32)
-    for key, dtype in (("rollout_topk_token_ids", torch.long), ("rollout_topk_log_probs", torch.float32)):
+    response_field_dtypes["rollout_topk_support_complete"] = torch.bool
+    # Keep SC tables on CPU through packing/CP slicing; only the loss stage uploads them.
+    topk_dtypes = {"rollout_topk_token_ids": torch.long, "rollout_topk_log_probs": torch.float32}
+    for key, dtype in topk_dtypes.items():
         if key in rollout_data:
             rollout_data[key] = [
-                torch.as_tensor(row, device=cuda_dev, dtype=dtype).reshape(
-                    response_length, args.rollout_top_logprobs_num
-                )
+                torch.as_tensor(row, device="cpu", dtype=dtype).reshape(response_length, args.rollout_top_logprobs_num)
                 for row, response_length in zip(rollout_data[key], rollout_data["response_lengths"], strict=True)
             ]
             response_field_dtypes[key] = dtype
@@ -1276,6 +1384,7 @@ def post_process_rollout_data(args, rollout_data):
     for key, dtype in response_field_dtypes.items():
         if key not in rollout_data:
             continue
+        field_device = "cpu" if key in topk_dtypes else cuda_dev
         # Dynamic CP: keep per-sample log-prob fields FULL-length at ingestion.
         # Each micro-batch picks its own CP size at train time and get_batch
         # re-slices these fields per-mb (data.py dynamic-CP reslice); log_rollout_data
@@ -1285,7 +1394,7 @@ def post_process_rollout_data(args, rollout_data):
         # forward, but rollout_log_probs is not, so it would reach logging CP-split.
         if getattr(args, "dynamic_context_parallel", False):
             rollout_data[key] = [
-                torch.as_tensor(log_prob, device=cuda_dev, dtype=dtype) for log_prob in rollout_data[key]
+                torch.as_tensor(log_prob, device=field_device, dtype=dtype) for log_prob in rollout_data[key]
             ]
             continue
         rollout_data[key] = [
@@ -1297,8 +1406,9 @@ def post_process_rollout_data(args, rollout_data):
                     args.qkv_format,
                     rollout_data["max_seq_lens"][i] if args.qkv_format == "bshd" else None,
                     padded_total_length=padded_total_lengths[i] if padded_total_lengths is not None else None,
+                    dynamic_cp_size=None if uses_megatron_cp else 1,
                 ),
-                device=cuda_dev,
+                device=field_device,
                 dtype=dtype,
             )
             for i, (log_prob, total_length, response_length) in enumerate(
@@ -1316,15 +1426,7 @@ def post_process_rollout_data(args, rollout_data):
 
         restore_opd_topk_rollout_fields(rollout_data, args, cuda_dev)
 
-    if "rollout_routed_experts" in rollout_data:
-        from tensordict.tensorclass import NonTensorData
-
-        # Pack CP/TP slices and PP-local layers on CPU in fill_routing_replay.
-        # Upload and widen indices only when a router consumes its microbatch.
-        rollout_data["rollout_routed_experts"] = [
-            torch.as_tensor(r.data if isinstance(r, NonTensorData) else r, dtype=torch.int32, device="cpu")
-            for r in rollout_data["rollout_routed_experts"]
-        ]
+    replay_consumer.receive_tensors(rollout_data, device=cuda_dev)
 
     if getattr(args, "use_rollout_indexer_replay", False) and "rollout_indexer_topk" in rollout_data:
         from tensordict.tensorclass import NonTensorData
@@ -1402,7 +1504,7 @@ class StreamingTQIterator:
             raise ValueError(f"max_stream_stall_s must be positive, got {max_stream_stall_s}")
         self.args = args
         self.tq_client = tq_client
-        self.data_fields = data_fields
+        self.data_fields = replay_data_manager.register_consumer().fields(data_fields)
         self.rollout_id = rollout_id
         self.token_budget = token_budget
         self.loss_scale = loss_scale
@@ -1439,6 +1541,8 @@ class StreamingTQIterator:
         # Buffer of (batch_dict, meta) tuples — populated by __next__ so that
         # get_buffer() can be used for end-of-rollout logging (mirrors MicroBatchListIterator).
         self._buffer: List[Tuple[Dict[str, Any], Any]] = []
+        # Train-only dummy template: retain at most the latest device batch.
+        self._last_real_batch: Optional[Tuple[Dict[str, Any], Any]] = None
 
         # ── cross-DP micro-batch alignment (dummy padding) ───────────────
         # With dynamic batch + DP>1, each DP packs a different number of
@@ -1447,7 +1551,6 @@ class StreamingTQIterator:
         # all-reduce stays in lockstep.  After real data is exhausted, the
         # iterator MAX-reduces its real mb count across DP and yields dummy
         # mbs (tagged __is_dummy__, zero gradient) up to that maximum.
-        self._last_batch: Optional[Tuple[Dict[str, Any], Any]] = None
         self._dummies_remaining: Optional[int] = None  # computed at end-of-stream
 
         # ── tail prefetch ────────────────────────────────────────────────
@@ -1543,7 +1646,8 @@ class StreamingTQIterator:
         """Build a dummy micro-batch from the last real one, tagged so the loss
         contributes zero gradient (keeps all DP ranks at the same micro-batch
         count)."""
-        if self._last_batch is None:
+        template = self._last_real_batch if self.per_round_dummy else (self._buffer[-1] if self._buffer else None)
+        if template is None:
             # A dp asked to emit a dummy before ever seeing a real batch = it got
             # ZERO samples this window. With the fair per-window quota
             # (mini_global_samples % dp_size == 0) every dp normally gets >= 1
@@ -1554,10 +1658,11 @@ class StreamingTQIterator:
                 f"dp={self.dp_rank} must emit a dummy micro-batch but received zero real samples "
                 "this window (no template to build a dummy from)."
             )
-        data, meta = self._last_batch
+        data, meta = template
         dummy = dict(data)
         dummy["__is_dummy__"] = True
         dummy["__loss_scale__"] = self.loss_scale
+        dummy["micro_batch_index"] = self._mb_count - 1
         return dummy, meta
 
     def _emit_dummy_batch(self) -> Tuple[Dict[str, Any], Any]:
@@ -1567,7 +1672,6 @@ class StreamingTQIterator:
         Advances batch_index + mb_count for lockstep with other DPs; does NOT
         count toward sample_count or the log buffer (it carries no real data).
         """
-        dummy = self._make_dummy_batch()
         self._batch_index += 1
         self._mb_count += 1
         if self._mb_count % 20 == 0:
@@ -1579,7 +1683,7 @@ class StreamingTQIterator:
                 self._mb_count,
                 self._batch_index,
             )
-        return dummy
+        return self._make_dummy_batch()
 
     def _finish_real_batches(self, reason: str) -> Tuple[Dict[str, Any], Any]:
         # Real data exhausted. Align mb count across DP ranks: MAX-reduce the
@@ -1603,7 +1707,7 @@ class StreamingTQIterator:
             reason,
         )
         pad = k_global - k_real
-        if pad > 0 and self._last_batch is None:
+        if pad > 0 and not self._buffer:
             self._shutdown_prefetch()
             raise RuntimeError(
                 f"StreamingTQIterator rollout={self.rollout_id} mini={self.rollout_mini_index} "
@@ -1629,19 +1733,18 @@ class StreamingTQIterator:
         # straddles a window boundary — no consumer-side split/spill needed.
         data["__loss_scale__"] = self.loss_scale
         self._sample_count += n_samples
-        self._buffer.append((data, meta))
-        # Snapshot for dummy padding.  ``get_batch`` mutates the batch
-        # dict IN PLACE (e.g. reassigns ``batch["tokens"]`` to the
-        # concatenated+padded packed tensor), and the schedule passes
-        # this very ``data`` object to ``get_batch``.  If we kept a
-        # reference to it, a later ``_make_dummy_batch`` would copy the
-        # ALREADY-PACKED ``tokens`` while ``loss_masks`` / ``total_lengths``
-        # stay per-sample lists → loss_mask/token shape mismatch in
-        # ``get_batch`` (tok length = sum of two samples).  Store a
-        # shallow dict copy (new top-level dict, same per-sample list
-        # values, which get_batch does not mutate) so the dummy always
-        # rebuilds from the pristine raw fields.
-        self._last_batch = (dict(data), meta)
+        if self.per_round_dummy:
+            # Logging spans the whole window; keep its history off the accelerator.
+            # Copy CPU tensors too so later mutations cannot change recorded rows.
+            log_data = tree_map(
+                lambda value: value.detach().to(device="cpu", copy=True) if isinstance(value, torch.Tensor) else value,
+                data,
+            )
+            self._buffer.append((log_data, meta))
+            self._last_real_batch = (data, meta)
+        else:
+            # Forward-only consumers retain the existing log-prob/replay behavior.
+            self._buffer.append((data, meta))
         self._batch_index += 1
         self._mb_count += 1
 
@@ -1649,10 +1752,13 @@ class StreamingTQIterator:
         if "advantages" in data:
             advs = data["advantages"]
             if isinstance(advs, list) and len(advs) > 0:
-                adv_vals = [a.float().mean().item() if hasattr(a, "mean") else float(a) for a in advs]
-                adv_info = (
-                    f" adv_means=[{','.join(f'{v:.4f}' for v in adv_vals[:4])}{'...' if len(adv_vals) > 4 else ''}]"
-                )
+                adv_vals = [
+                    "empty"
+                    if isinstance(a, torch.Tensor) and a.numel() == 0
+                    else f"{a.float().mean().item() if hasattr(a, 'mean') else float(a):.4f}"
+                    for a in advs
+                ]
+                adv_info = f" adv_means=[{','.join(adv_vals[:4])}{'...' if len(adv_vals) > 4 else ''}]"
         # ``samples`` reports GLOBAL window progress (sum across all dps) vs the
         # window quota, so it monotonically approaches ``window_quota`` (e.g.
         # 256).  The controller piggybacks this global count on the fetched
@@ -1682,7 +1788,9 @@ class StreamingTQIterator:
         # Warm the controller cache for the next mb while the trainer
         # computes this one (tail prefetch; meta-only).
         self._warm_next_batch_index(self._batch_index)
-        return data, meta
+        # get_batch repacks tokens and replaces other top-level fields during training.
+        # A shallow copy keeps the original rows intact for metrics and dummy padding.
+        return {**data, "micro_batch_index": self._mb_count - 1}, meta
 
     def __next__(self) -> Tuple[Dict[str, Any], Any]:
         # Dummy-padding phase: real data exhausted, emit dummies up to k_global.
@@ -1739,6 +1847,7 @@ class StreamingTQIterator:
                     return self._emit_dummy_batch()
                 if extra.get("stream_end"):
                     self._shutdown_prefetch()
+                    self._last_real_batch = None
                     raise StopIteration
             else:
                 # Forward-only / legacy path: end-phase dummy-pad via all_reduce
