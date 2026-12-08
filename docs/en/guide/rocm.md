@@ -87,3 +87,10 @@ The image sets these environment variables. Keep them unless you are debugging t
 | `SGLANG_RUST_BUILD_MODE` | `never` | Uses the Rust radix-tree cache built into the image instead of compiling one in every new container. |
 
 The SGLang base image also enables aiter kernels with `SGLANG_USE_AITER=1`.
+
+The image also rebuilds ROCr (`libhsa-runtime64.so.1`) from the base's ROCm 10.0 source with
+[ROCm/rocm-systems#9908](https://github.com/ROCm/rocm-systems/pull/9908), part of ROCm 10.1. Without it, colocated
+runs with `--rollout-num-gpus-per-engine 1` read stale weights after a weight sync (NaN logprobs,
+`--check-weight-update-equal` failures). If you mount or preload another ROCr, keep this fix. Once the base image
+moves to ROCm 10.1 or later, the fix is no longer needed and the image build stops at its ROCm 10.0 check; remove
+the rebuild then.

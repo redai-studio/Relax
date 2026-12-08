@@ -54,6 +54,25 @@ COPY docker/patch/sglang-router /tmp/router-patch
 COPY docker/scripts/build_sglang_router.sh /tmp/build_sglang_router.sh
 RUN bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels
 
+# ROCm 10.0's ROCr frees the KFD allocation behind VMM shareable handles. With --colocate and
+# --rollout-num-gpus-per-engine 1, the engine then reads stale weights after a weight sync (garbled
+# rollouts, NaN, --check-weight-update-equal failures). Rebuild ROCr from the base's source
+# (therock-10.0) with the fix from ROCm 10.1 (ROCm/rocm-systems#9908).
+FROM base-${GPU_ARCH} as rocr_builder
+RUN test "$(cat /opt/rocm/.info/version)" = "10.0.0" && \
+    apt-get update && apt-get install -y --no-install-recommends xxd && \
+    git init -q /tmp/src && cd /tmp/src && git sparse-checkout set projects/rocr-runtime && \
+    git remote add origin https://github.com/ROCm/rocm-systems.git && \
+    git fetch -q --filter=blob:none --depth=1 origin 6b0e43f341195e203754e08f850e437ff2fc09f9 && \
+    git checkout -q FETCH_HEAD && \
+    git fetch -q --filter=blob:none --depth=3 origin 391ec91ede33dcf0ac1a784cbdd9aad9403f97a5 && \
+    git diff 1e0287ee25bc79536fca9bfe4f2a8d7108008793^ 391ec91ede33dcf0ac1a784cbdd9aad9403f97a5 | git apply && \
+    SYS=/opt/rocm/lib/rocm_sysdeps && export PKG_CONFIG_PATH=$SYS/lib/pkgconfig && \
+    cmake -G Ninja -S projects/rocr-runtime -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=/opt/rocm;$SYS" \
+        '-DCMAKE_BUILD_RPATH=$ORIGIN:$ORIGIN/rocm_sysdeps/lib' && \
+    cmake --build build && \
+    install -D build/rocr/lib/libhsa-runtime64.so.1 /opt/rocr/libhsa-runtime64.so.1
+
 FROM base-${GPU_ARCH} as relax
 
 SHELL ["/bin/bash", "-ceuxo", "pipefail"]
@@ -202,6 +221,13 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
         assert sglang_router.__version__ == b['version'] == '0.3.2+slime.dpaware'; \
         assert b['source_commit'] == '9daabcd801c861088d93b8ce8a2a831490ce4bee'; print(b)" && \
     rm -rf /tmp/router-wheels
+
+# Fix the ROCm 10.0 ROCr shareable-handle bug that leaves colocated TP=1 engines with stale weights.
+COPY --from=rocr_builder /opt/rocr/libhsa-runtime64.so.1 /tmp/
+RUN find "$(python3 -c 'import site; print(site.getsitepackages()[0])')"/_rocm_sdk_*/lib \
+        -name 'libhsa-runtime64.so*' -type f -exec sh -c \
+        'for dst do install -m0755 /tmp/libhsa-runtime64.so.1 "$dst" || exit; done' sh {} + && \
+    cmp /tmp/libhsa-runtime64.so.1 /opt/rocm/lib/libhsa-runtime64.so.1 && rm /tmp/libhsa-runtime64.so.1
 
 # Collapse duplicate ROCm SDK libraries that could otherwise load twice (ROCm/TheRock#7818).
 RUN SP="$(python3 -c 'import site; print(site.getsitepackages()[0])')"; \
