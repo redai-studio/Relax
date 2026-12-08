@@ -172,7 +172,7 @@ def _cold_mtp_worker(rank: int, rendezvous: str) -> None:
     dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(minutes=2))
     parallel_state.initialize_model_parallel()
     try:
-        set_args(Namespace(cross_entropy_backend="native", sft_chunked_logits=True))
+        set_args(Namespace(cross_entropy_backend="native", sft_chunked_logits=True, sft_logits_chunk_size=1024))
         tensor_parallel.model_parallel_cuda_manual_seed(123)
         config = TransformerConfig(
             num_layers=1,
