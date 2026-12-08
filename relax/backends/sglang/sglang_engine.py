@@ -745,15 +745,7 @@ class SGLangEngine(RayActor):
 
         def _sanity_check_server_args(actual_server_args, expect_server_args):
             for adapter in model_launch_adapters():
-                for name in adapter.MODEL_CONFIG_FIELDS:
-                    expected = expect_server_args.get(name)
-                    if expected is not None:
-                        actual = actual_server_args.get(name)
-                        if isinstance(expected, str):
-                            expected = json.loads(expected)
-                        assert isinstance(actual, dict) and expected.items() <= actual.items(), (
-                            f"External SGLang engine argument differs: {name}"
-                        )
+                adapter.check_external_server_args(expect_server_args, actual_server_args)
             for name in external_engine_need_check_fields:
                 expect_value = expect_server_args.get(name)
                 actual_value = actual_server_args.get(name)

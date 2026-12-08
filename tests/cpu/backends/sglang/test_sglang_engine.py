@@ -810,6 +810,40 @@ def test_external_pd_routing_replay_registers_native_worker(
 
 
 @pytest.mark.parametrize(
+    "client_nodes,client_config,server_nodes,server_config,accepted",
+    [
+        (4, {"placement": "cpu", "replication": "none"}, 4, {"placement": "cpu"}, True),
+        (1, {"placement": "cpu"}, 1, {"placement": "cpu", "replication": "none"}, False),
+        (1, {"placement": "cpu"}, 4, {"placement": "cpu"}, False),
+        (1, {"placement": "gpu"}, 1, None, False),
+        (1, None, 1, {"placement": "cpu"}, True),
+    ],
+    ids=["same-shards", "shared-vs-sharded", "different-node-defaults", "unreported-layout", "no-requirement"],
+)
+def test_external_engram_layout_registration(
+    monkeypatch, client_nodes, client_config, server_nodes, server_config, accepted
+):
+    from relax.backends.sglang import sglang_engine
+
+    engine = object.__new__(sglang_engine.SGLangEngine)
+    engine.rank, engine.server_host, engine.server_port = 0, "localhost", 8000
+    engine._skip_router_registration = False
+    engine.register_to_router = Mock()
+    response = Mock()
+    response.json.return_value = {"nnodes": server_nodes, "engram_config": server_config}
+    monkeypatch.setattr(sglang_engine.requests, "get", Mock(return_value=response))
+    monkeypatch.setattr(sglang_engine, "_wait_server_healthy", Mock())
+    expected = {"nnodes": client_nodes, "engram_config": client_config}
+    if accepted:
+        engine._init_external(expected, external_engine_need_check_fields=[])
+        engine.register_to_router.assert_called_once_with()
+    else:
+        with pytest.raises(AssertionError, match="engram_config"):
+            engine._init_external(expected, external_engine_need_check_fields=[])
+        engine.register_to_router.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "engine,worker,gpus,engine_gpus,cli,overrides,expected",
     [
         ("policy", "regular", 2, None, [], {}, "cuda_ipc"),

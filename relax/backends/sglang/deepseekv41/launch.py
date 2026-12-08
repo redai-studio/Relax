@@ -18,6 +18,26 @@ POLICY_ENV_VARS = (
 MODEL_CONFIG_FIELDS = ("engram_config",)
 
 
+def check_external_server_args(expected: dict, actual: dict) -> None:
+    expected_config = expected.get("engram_config")
+    if expected_config is None:
+        return
+    actual_config = actual.get("engram_config")
+    if actual_config is None or actual.get("nnodes") is None:
+        # An external service may have selected its layout through its own environment.
+        raise AssertionError("External SGLang engine must report engram_config and nnodes to verify the layout.")
+
+    from sglang.srt.arg_groups.engram_config import engram_host_table_layout
+
+    expected_layout = engram_host_table_layout(expected_config, expected["nnodes"])
+    actual_layout = engram_host_table_layout(actual_config, actual["nnodes"])
+    if actual_layout != expected_layout:
+        raise AssertionError(
+            f"External SGLang engine argument differs: engram_config "
+            f"(expected {expected_layout or 'gpu'}, got {actual_layout or 'gpu'})."
+        )
+
+
 def clear_policy_settings(
     args: argparse.Namespace, env: MutableMapping[str, str], *, keep_model_package: bool
 ) -> None:
