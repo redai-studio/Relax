@@ -324,3 +324,54 @@ def test_hybrid_fetch_requests_enabled_replay_payload(
     actor._get_data_from_transfer_queue = fetch
     with pytest.raises(FetchObserved):
         actor.train_hybrid(0)
+
+
+@pytest.mark.parametrize("mode", ["colocate", "hybrid", "async"])
+def test_weight_management_publishes_snapshot_or_live_model(monkeypatch, mode):
+    import torch
+
+    from relax.utils.training import tensor_backper
+
+    monkeypatch.setattr(tensor_backper, "_PIN_MEMORY", False)
+    monkeypatch.setattr(tensor_backper, "_NON_BLOCKING", False)
+    monkeypatch.setattr(tensor_backper, "device_module", torch.cpu)
+    actor = object.__new__(actor_module.MegatronTrainRayActor)
+    actor.args = SimpleNamespace(
+        loss_type="policy_loss",
+        fully_async=mode != "colocate",
+        hybrid=mode == "hybrid",
+        colocate=mode == "colocate",
+        enable_weights_backuper=True,
+        hybrid_weights_backuper_on_gpu=False,
+        megatron_to_hf_mode="bridge",
+        keep_old_actor=False,
+        model_name=None,
+    )
+    actor.role = "actor"
+    actor.hf_config = SimpleNamespace()
+    model = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        model.weight.fill_(2)
+    actor.model = [model]
+    actor._resolve_push_quantization_config = lambda: None
+
+    def endpoint(*args, weights_getter=None, **kwargs):
+        return SimpleNamespace(weights_getter=weights_getter, actor_weight_retention_requested=False)
+
+    # Only isolate external publication; snapshot creation/reads use the real model.
+    actor._create_checkpoint_engine_client = endpoint
+    monkeypatch.setattr(actor_module, "UpdateWeightFromTensor", endpoint)
+    actor._init_weight_management(
+        with_ref=False, with_opd_teacher=False, resumed_from_megatron=False, loaded_rollout_id=-1
+    )
+    with torch.no_grad():
+        model.weight.fill_(7)
+    publisher = actor.weight_updater if mode == "colocate" else actor.checkpoint_engine_client
+    if mode == "async":
+        assert publisher.weights_getter is None
+        assert not hasattr(actor, "weights_backuper")
+        return
+    snapshot = publisher.weights_getter()
+    torch.testing.assert_close(snapshot["vp_stages.0.weight"], torch.tensor([[2.0]]))
+    actor.weights_backuper.backup("actor")
+    torch.testing.assert_close(publisher.weights_getter()["vp_stages.0.weight"], torch.tensor([[7.0]]))
