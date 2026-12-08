@@ -13,10 +13,9 @@ import torch
 from torch import Tensor
 
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RELAX_TEST_V41_GPU") != "1" or not torch.cuda.is_available(),
-    reason="Requires RELAX_TEST_V41_GPU=1 and an idle CUDA GPU in the Relax image.",
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+cuda_capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+requires_e4m3 = pytest.mark.skipif(cuda_capability < (8, 9), reason="Triton E4M3 conversion requires SM89 or newer")
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +44,9 @@ def _dense_sparse_oracle(q: Tensor, kv: Tensor, indices: Tensor, sink: Tensor) -
 @pytest.mark.parametrize("backend", ["tilelang", "flash_mla"])
 def test_sparse_attention_matches_dense_formula(backend: str) -> None:
     from relax.models.deepseekv41.ops.sparse_attention import SparseAttentionConfig, sparse_attention
+
+    if backend == "flash_mla" and cuda_capability[0] not in (9, 10):
+        pytest.skip("FlashMLA sparse prefill requires SM9x or SM10x")
 
     seq, topk, batch, heads = 37, 65, 2, 8
     torch.manual_seed(271)
@@ -118,7 +120,10 @@ def test_indexer_logits_matches_relu_weighted_formula(heads: int) -> None:
     )
 
 
-@pytest.mark.parametrize("kind,block", [("fp4", 32), ("compressed", 16), ("fp8", 64)])
+@pytest.mark.parametrize(
+    "kind,block",
+    [("fp4", 32), pytest.param("compressed", 16, marks=requires_e4m3), pytest.param("fp8", 64, marks=requires_e4m3)],
+)
 def test_quantization_matches_codebook_and_straight_through_gradient(kind: str, block: int) -> None:
     from relax.models.deepseekv41.ops.kernels.fake_quant import fake_quant_fp8_block
     from relax.models.deepseekv41.ops.quant import fake_quant_compressed_kv, fake_quant_fp4
@@ -199,6 +204,7 @@ def _config(ratios: list[int], cp_size: int, tp_size: int = 1, sequence_parallel
     return config
 
 
+@requires_e4m3
 def test_packed_attention_matches_independent_samples_and_gradients(tmp_path: Path) -> None:
     """Real packed attention vs separate BSHD samples, including empty CP
     ranks."""

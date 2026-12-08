@@ -5,8 +5,6 @@
 set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../../.." && pwd)"
-export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2
-export RELAX_SKIP_CLUSTER_CLEANUP=1
 if [[ "${DRY_RUN:-0}" != 1 && -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     exec bash "${RELAX_ROOT}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
 fi
@@ -49,7 +47,7 @@ TRAIN_ARGS=(
     --num-rollout 200
     --global-batch-size 128
     --max-tokens-per-gpu 8192
-    --data-pad-size-multiplier "${DATA_PAD_SIZE_MULTIPLIER:-128}"
+    --data-pad-size-multiplier 128
     --sft-oversize-strategy skip
     --sft-max-in-flight-steps 2
     "${EVAL_ARGS[@]}"
@@ -77,10 +75,10 @@ TRAIN_ARGS=(
     --overlap-param-gather
     --optimizer adam
     --lr 1e-6
-    --lr-decay-style "${LR_DECAY_STYLE:-constant}"
+    --lr-decay-style constant
     --weight-decay 0.1
     --adam-beta1 0.9
-    --adam-beta2 "${ADAM_BETA2:-0.98}"
+    --adam-beta2 0.98
     --adam-eps 1e-8
     --clip-grad 1.0
     --optimizer-cpu-offload
@@ -117,10 +115,8 @@ import os
 
 runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON", "{}"))
 env = runtime.setdefault("env_vars", {})
-for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
-    env[key] = os.environ[key]
-for key, default in (("CUDA_DEVICE_MAX_CONNECTIONS", "1"), ("NCCL_NVLS_ENABLE", "0"),
-                     ("RELAX_PROCESSOR_POOL_SIZE", "8"),
+env.update(OMP_NUM_THREADS="4", MKL_NUM_THREADS="4", OPENBLAS_NUM_THREADS="2")
+for key, default in (("NCCL_NVLS_ENABLE", "0"), ("RELAX_PROCESSOR_POOL_SIZE", "8"),
                      ("MEGATRON_SYNC_SAVE_BOUNDED_STAGING", "1"), ("MEGATRON_SYNC_SAVE_STAGE_BYTES", "0")):
     env[key] = os.environ.get(key, env.get(key, default))
 print(json.dumps(runtime))

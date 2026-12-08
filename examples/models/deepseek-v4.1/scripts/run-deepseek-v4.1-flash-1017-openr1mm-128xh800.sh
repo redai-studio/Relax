@@ -46,14 +46,14 @@ ROLLOUT_ARGS=(
     --rollout-shuffle
     --rollout-seed 42
     --rm-type openr1mm
-    --num-rollout "${NUM_ROLLOUT:-200}"
+    --num-rollout 200
     --rollout-batch-size "${ROLLOUT_BATCH_SIZE}"
     --n-samples-per-prompt "${N_SAMPLES_PER_PROMPT}"
     --global-batch-size "$((ROLLOUT_BATCH_SIZE * N_SAMPLES_PER_PROMPT))"
     --num-steps-per-rollout 1
     --num-iters-per-train-update 1
     --rollout-max-prompt-len 2048
-    --rollout-max-response-len "${RESPONSE_LEN:-2048}"
+    --rollout-max-response-len 2048
     --rollout-max-context-len 4096
     --rollout-temperature 1
     --image-max-token-num 1024
@@ -178,8 +178,9 @@ runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}")
 env = runtime.setdefault("env_vars", {})
 env.update({
     "TENSORBOARD_DIR": sys.argv[1],
-    "CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_CUMEM_ENABLE": "1", "NCCL_NVLS_ENABLE": "0",
-    "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "0", "SGLANG_OPT_FUSE_WQA_WKV": "0",
+    "NCCL_CUMEM_ENABLE": "1", "NCCL_NVLS_ENABLE": "0",
+    # Online updates can deliver the Q and KV projections in separate weight buckets.
+    "SGLANG_OPT_FUSE_WQA_WKV": "0",
     "SGLANG_HEALTH_CHECK_TIMEOUT": "900", "TORCHINDUCTOR_COMPILE_THREADS": "1",
     "MEGATRON_SYNC_SAVE_BOUNDED_STAGING": "1",
 })
