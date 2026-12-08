@@ -375,12 +375,19 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
     )
     updater._send_hf_params = send
     monkeypatch.setattr(sync.ray, "get", get)
-    monkeypatch.setattr(sync.dist, "get_rank", lambda: 0)
+    get_rank = Mock(return_value=0)
+    monkeypatch.setattr(sync.dist, "get_rank", get_rank)
     monkeypatch.setattr(sync.dist, "barrier", lambda **kwargs: None)
     monkeypatch.setattr(sync, "get_gloo_group", lambda: "gloo")
     monkeypatch.setattr(sync.device_utils, "maybe_backend_barrier_on_weight_chunk", lambda **kw: None)
-    with pytest.raises(RuntimeError):
+    expected_error = {
+        "conversion": "next conversion failed",
+        "previous_ack": "previous reader failed",
+        "dispatch": "partial dispatch failed",
+    }
+    with pytest.raises(RuntimeError, match=expected_error[failure]):
         updater.update_weights()
+    get_rank.assert_called_once_with(group="gloo")
     assert set(completed) == set(alive)
 
 
