@@ -722,8 +722,8 @@ class UpdateWeightFromTensor:
         dist.barrier(group=get_gloo_group())
 
         megatron_local_weights = live_weights if retained else self.weights_getter()
-        check_consistency = getattr(self.args, "check_shard_p2p_weight_consistency", False)
         cold_direct = expert_ipc is not None and expert_ipc.needs_seed
+        check_consistency = cold_direct and getattr(self.args, "check_shard_p2p_weight_consistency", False)
         ordinary = expert_ipc is not None and expert_ipc.source.has_ordinary
         if cold_direct and ordinary:
             expert_ipc._phase(expert_ipc.source.begin_native_seed)
