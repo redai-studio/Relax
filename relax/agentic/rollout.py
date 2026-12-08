@@ -622,7 +622,7 @@ class AgenticResidentPipeline:
             )
             if self._stage_recorder.enabled:
                 await self._record_rollout(context)
-            await _transfer_batch_to_data_system(
+            _ = await _transfer_batch_to_data_system(
                 args=self.args,
                 batch_samples=[group.samples for group in groups],
                 partition_id=partition_id,

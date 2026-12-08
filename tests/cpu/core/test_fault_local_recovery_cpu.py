@@ -128,6 +128,7 @@ def make_service(trace, *, failure=None):
     }
     cls = load_classes("relax/core/service.py", {"Service"}, namespace)["Service"]
     service = object.__new__(cls)
+    service.gateway_roles = ()
     service.role = Roles.advantages
     service.config = SimpleNamespace()
     service._task_ref = None

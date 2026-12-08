@@ -901,9 +901,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 try:
                     # Recovery restores new engines' weights itself; wake existing engines first.
                     if self.args.offload_rollout:
-                        ray.get(self.rollout_manager.onload_weights.remote())
+                        ray.get(self.rollout_manager.pool_call.remote("onload_weights"))
                     if self.args.use_fault_tolerance:
-                        ray.get(self.rollout_manager.recover_rollout_engines.remote())
+                        ray.get(self.rollout_manager.pool_call.remote("recover_rollout_engines"))
                 except Exception as error:
                     recovery_error[0] = f"{type(error).__name__}: {error}"
             dist.broadcast_object_list(recovery_error, src=0, group=get_gloo_group())
@@ -911,7 +911,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 raise RuntimeError(f"Rollout engine recovery failed: {recovery_error[0]}")
         dist.barrier(group=get_gloo_group())
         rollout_engines, rollout_engine_lock, num_new_engines, engine_gpu_counts, engine_gpu_offsets = ray.get(
-            self.rollout_manager.get_rollout_engines_and_lock.remote()
+            self.rollout_manager.pool_call.remote("get_rollout_engines_and_lock")
         )
         if num_new_engines > 0:
             self.weight_updater.connect_rollout_engines(
@@ -922,11 +922,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             )
             dist.barrier(group=get_gloo_group())
             if dist.get_rank() == 0:
-                ray.get(self.rollout_manager.clear_num_new_engines.remote())
+                ray.get(self.rollout_manager.pool_call.remote("clear_num_new_engines"))
         self.weight_updater.update_weights()
         # Warm KV and graph regions for the next generate round.
         if self.args.offload_rollout and dist.get_rank() == 0:
-            ray.get(self.rollout_manager.onload_kv.remote())
+            ray.get(self.rollout_manager.pool_call.remote("onload_kv"))
 
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         if self.args.debug_rollout_only or self.role != "actor":

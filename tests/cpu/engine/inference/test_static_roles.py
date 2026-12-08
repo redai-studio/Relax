@@ -93,13 +93,28 @@ async def test_genrm_managed_request_scores_again_after_replica_replacement(monk
 
 @pytest.mark.asyncio
 async def test_managed_teacher_total_timeout_aborts_and_retains_unfinished_permit(monkeypatch):
+    import ray
+
+    from relax.distributed.ray import inference_manager
     from relax.engine.rollout.on_policy_distillation import OpdManager
     from relax.utils import http_utils
+    from relax.utils.opd.opd_utils import create_managed_opd_teacher_manager
     from relax.utils.types import Sample
 
     owner, remote = _owner(Role.TEACHER)
     worker = OpdManager.__new__(OpdManager)
-    worker.args = SimpleNamespace(_teacher_inference_manager_handle=remote, opd_teacher_timeout_s=0.02)
+    worker.args = SimpleNamespace(colocate=False, opd_teacher_timeout_s=0.02)
+    dispatch = remote.dispatch.remote
+
+    def serve(role, model, method, *args, **kwargs):
+        if method == "get_urls":
+            return ["http://stale/generate"]
+        return dispatch(role, model, method, *args, **kwargs)
+
+    remote.dispatch.remote = serve
+    monkeypatch.setattr(inference_manager, "create_static_inference_manager", lambda *args, **kwargs: remote)
+    monkeypatch.setattr(ray, "get", lambda ref: ref)
+    _, urls = create_managed_opd_teacher_manager(worker.args, num_replicas=1, gpus_per_replica=2)
     requests = []
 
     async def respond(request):
@@ -114,9 +129,7 @@ async def test_managed_teacher_total_timeout_aborts_and_retains_unfinished_permi
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         monkeypatch.setattr(http_utils, "_http_client", client)
         result = await asyncio.wait_for(
-            worker._post_logprob(
-                None, "http://stale/generate", {"input_ids": [1]}, Sample(index=1), "teacher prefill"
-            ),
+            worker._post_logprob(None, urls[0], {"input_ids": [1]}, Sample(index=1), "teacher prefill"),
             2,
         )
     assert result is None
@@ -157,28 +170,6 @@ def test_genrm_factory_assigns_disjoint_unequal_slices_and_rolls_back(monkeypatc
     assert launched == [("a", 0), ("b", 1)]
     assert closed == ["a"]
     assert killed == [first]
-
-
-def test_teacher_factory_injects_public_owner_for_independent_requests(monkeypatch):
-    import ray
-
-    import relax.distributed.ray.inference_manager as manager_module
-    from relax.utils.opd.opd_utils import create_managed_opd_teacher_manager
-
-    teacher = SimpleNamespace(dispatch=SimpleNamespace(remote=lambda *args: ["http://engine/generate"]))
-    captured = []
-
-    def allocate(args, role, **options):
-        captured.append((role, options["num_replicas"], options["gpus_per_replica"]))
-        return teacher
-
-    monkeypatch.setattr(manager_module, "create_static_inference_manager", allocate)
-    monkeypatch.setattr(ray, "get", lambda ref: ref)
-    args = SimpleNamespace(colocate=False)
-    handle, urls = create_managed_opd_teacher_manager(args, num_replicas=2, gpus_per_replica=4)
-    assert captured == [("teacher", 2, 4)]
-    assert args._teacher_inference_manager_handle is handle is teacher
-    assert urls == ["http://engine/generate"]
 
 
 @pytest.mark.asyncio

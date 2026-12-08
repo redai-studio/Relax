@@ -2,58 +2,7 @@
 
 """Serializable compatibility surface for the Rollout manager's consumers."""
 
-from dataclasses import dataclass
 from typing import Any
-
-
-WORKLOAD_METHODS = frozenset(
-    {
-        "generate",
-        "eval",
-        "drain_eval_judges",
-        "reset_data_window",
-        "save",
-        "load",
-        "get_num_rollout_per_epoch",
-        "get_dynamic_global_batch_size",
-        "reload_function_by_name",
-        "reload_all_functions",
-        "reload_module",
-        "get_loaded_modules",
-        "get_loaded_functions_info",
-    }
-)
-
-
-@dataclass(frozen=True)
-class ManagedRolloutHandle:
-    """Keep Actor/Controller interfaces while separating workload and GPU
-    ownership."""
-
-    inference_manager: Any
-    worker: Any
-
-    def __getattr__(self, method: str) -> Any:
-        if method.startswith("_"):
-            raise AttributeError(method)
-        if method in WORKLOAD_METHODS:
-            return getattr(self.worker, method)
-        return _PoolCall(self, method)
-
-
-@dataclass(frozen=True)
-class _PoolCall:
-    handle: ManagedRolloutHandle
-    method: str
-
-    def remote(self, *args: Any, **kwargs: Any) -> Any:
-        if self.method in {"offload", "get_status"}:
-            return getattr(self.handle.inference_manager, self.method).remote()
-        if self.method == "dispose":
-            from relax.distributed.ray.inference_manager import dispose_managed_rollout
-
-            return dispose_managed_rollout.remote(self.handle.inference_manager, self.handle.worker)
-        return self.handle.inference_manager.pool_call.remote(self.method, *args, **kwargs)
 
 
 def use_managed_rollout(args: Any) -> bool:

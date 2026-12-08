@@ -354,20 +354,18 @@ async def test_uncertain_score_failure_stops_switching_before_reusing_engine(poo
     physical.offload.remote.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_managed_delta_pool_drains_cancelled_score_before_phase_handoff(pool, monkeypatch):
+@pytest_asyncio.fixture
+async def managed_teacher(pool, monkeypatch):
     from relax.distributed.ray.inference_manager import InferenceManager
     from relax.distributed.ray.rollout import TeacherEnginePool
 
-    _, _, engines, identities, released, arrived = pool
+    _, _, engines, identities, _, _ = pool
+    url = next(iter(engines))
     backend = MagicMock()
-    group = SimpleNamespace(nodes_per_engine=1, all_engines=[MagicMock() for _ in identities])
-    for actor, identity in zip(group.all_engines, identities.values(), strict=True):
-        actor._actor_id.hex.return_value = identity
+    group = SimpleNamespace(nodes_per_engine=1, all_engines=[MagicMock()])
+    group.all_engines[0]._actor_id.hex.return_value = identities[url]
     backend.engine_groups = [group]
-    backend.replica_endpoints.side_effect = lambda: [
-        (idx, url.removesuffix("/generate"), True) for idx, url in enumerate(engines)
-    ]
+    backend.replica_endpoints.return_value = [(0, url.removesuffix("/generate"), True)]
     teacher = TeacherEnginePool()
 
     def start(args, binding, options):
@@ -388,6 +386,15 @@ async def test_managed_delta_pool_drains_cancelled_score_before_phase_handoff(po
     manager.configure_phases({"teacher": [("teacher", "A")], "startup": []}, "startup")
     try:
         await manager.switch("teacher")
+        yield manager, backend, url
+    finally:
+        await teacher.dispose()
+
+
+async def test_managed_delta_pool_drains_cancelled_score_before_phase_handoff(pool, managed_teacher):
+    _, _, engines, _, released, arrived = pool
+    manager, backend, _ = managed_teacher
+    try:
         score = asyncio.create_task(manager.dispatch("teacher", "A", "score", "B", {"input_ids": [77]}))
         await asyncio.wait_for(arrived[77].wait(), 3)
         score.cancel()
@@ -402,4 +409,21 @@ async def test_managed_delta_pool_drains_cancelled_score_before_phase_handoff(po
         assert any(("switch", "b") in engine.commands for engine in engines.values())
     finally:
         released[77].set()
-        await teacher.dispose()
+
+
+async def test_delta_gateway_pins_logical_teacher_until_backend_completion(pool, managed_teacher):
+    _, _, engines, _, released, arrived = pool
+    manager, _, url = managed_teacher
+    target, teacher, via_router, permit = await manager.dispatch("teacher", "A", "admit_request", "B")
+    try:
+        assert (target, teacher, via_router) == (url.removesuffix("/generate"), "B", False)
+        assert engines[url].current == "b"
+        await manager.dispatch("teacher", "A", "retain_unfinished_request", permit, teacher, ("stream-rid",))
+        score = asyncio.create_task(manager.dispatch("teacher", "A", "score", "A", {"input_ids": [81]}))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(arrived[81].wait(), 0.1)
+        assert engines[url].current == "b"
+    finally:
+        await manager.dispatch("teacher", "A", "complete_request", permit)
+        released[81].set()
+    assert await asyncio.wait_for(score, 3) == {"teacher": "a", "token": 81}
