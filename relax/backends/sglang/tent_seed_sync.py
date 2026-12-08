@@ -107,12 +107,16 @@ def named_model_tensors(model: torch.nn.Module) -> dict[str, torch.Tensor]:
 
 
 def compute_layout_digest(tensors: dict[str, torch.Tensor], tp_rank: int, tp_size: int) -> str:
-    """Compute a rank-specific SHA-256 digest of parameter names, shapes, and
-    dtypes."""
+    """Compute a rank-specific SHA-256 digest of parameter names, shapes,
+    strides, contiguity, and dtypes."""
     hasher = hashlib.sha256()
     hasher.update(f"tp={tp_rank}/{tp_size};count={len(tensors)};".encode("utf-8"))
     for name, tensor in tensors.items():
-        hasher.update(f"{name}:{tuple(tensor.shape)}:{tensor.dtype};".encode("utf-8"))
+        hasher.update(
+            f"{name}:{tuple(tensor.shape)}:{tuple(tensor.stride())}:{int(tensor.is_contiguous())}:{tensor.dtype};".encode(
+                "utf-8"
+            )
+        )
     return hasher.hexdigest()[:16]
 
 
@@ -295,8 +299,10 @@ def execute_tent_batch_transfer(
     remote_ptrs: Sequence[int],
     lengths: Sequence[int],
     chunk_size: int = _SUBMIT_CHUNK_SIZE,
+    timeout_s: float | None = 60.0,
 ) -> tuple[bool, bool, str]:
-    """Submit and wait for a batched TENT transfer.
+    """Submit and wait for a batched TENT transfer with a bounded polling
+    deadline.
 
     Returns:
         (succeeded, terminated_confirmed, error_message)
@@ -360,8 +366,9 @@ def execute_tent_batch_transfer(
     all_submitted_completed = True
     all_completed = not submit_error
     first_error = submit_error
+    deadline = time.monotonic() + float(timeout_s) if timeout_s is not None and float(timeout_s) > 0 else None
 
-    # Poll EVERY submitted batch to a terminal state before freeing or returning.
+    # Poll EVERY submitted batch to a terminal state (or deadline) before freeing or returning.
     for bid in submitted_bids:
         try:
             while True:
@@ -386,6 +393,13 @@ def execute_tent_batch_transfer(
                     if not first_error:
                         first_error = f"TENT transfer batch {bid} returned unknown status {status}"
                     break
+                if deadline is not None and time.monotonic() >= deadline:
+                    all_submitted_completed = False
+                    all_completed = False
+                    if not first_error:
+                        first_error = f"TENT transfer batch {bid} polling timed out after {timeout_s}s"
+                    break
+                time.sleep(0.0005)
         except Exception as exc:
             all_submitted_completed = False
             all_completed = False
@@ -441,6 +455,19 @@ def _run_rank_command(model: torch.nn.Module, command: dict[str, Any], tp_rank: 
     hostname = command.get("hostname") or "127.0.0.1"
     transport_mode = command.get("transport_mode", "auto")
     tensors = named_model_tensors(model)
+    if op in ("export_seed", "prepare_target", "transfer_push"):
+        non_contiguous = [name for name, t in tensors.items() if not t.is_contiguous()]
+        if non_contiguous:
+            return {
+                "tp_rank": tp_rank,
+                "ok": False,
+                "phase": TentSeedSyncPhase.PRE_WRITE,
+                "terminated_confirmed": True,
+                "error": (
+                    f"Non-contiguous model parameter(s) unsupported by TENT seed sync "
+                    f"on tp_rank={tp_rank}: {non_contiguous[:5]}"
+                ),
+            }
     layout_digest = compute_layout_digest(tensors, tp_rank, tp_size)
     storage_ids = {name: t.untyped_storage()._cdata for name, t in tensors.items()}
 
@@ -554,12 +581,19 @@ def _run_rank_command(model: torch.nn.Module, command: dict[str, Any], tp_rank: 
         s_ptrs, d_ptrs, req_lens = coalesce_transfer_spans(
             my_ptrs, peer["ptrs"], my_lens, state["segments"], peer["segments"]
         )
+        xfer_timeout_s = command.get("timeout_s", 60.0)
         t0 = time.perf_counter()
         if command.get("inject_fail_on_rank") == tp_rank:
             # Deterministic partial-write fault injection for testing rank-failure propagation.
             partial = min(4, len(s_ptrs))
             _, term_part, err_part = execute_tent_batch_transfer(
-                state["engine"], "WRITE", peer["session_id"], s_ptrs[:partial], d_ptrs[:partial], req_lens[:partial]
+                state["engine"],
+                "WRITE",
+                peer["session_id"],
+                s_ptrs[:partial],
+                d_ptrs[:partial],
+                req_lens[:partial],
+                timeout_s=xfer_timeout_s,
             )
             sync_err = ""
             if torch.cuda.is_available():
@@ -578,7 +612,13 @@ def _run_rank_command(model: torch.nn.Module, command: dict[str, Any], tp_rank: 
             }
 
         ok, terminated, err = execute_tent_batch_transfer(
-            state["engine"], "WRITE", peer["session_id"], s_ptrs, d_ptrs, req_lens
+            state["engine"],
+            "WRITE",
+            peer["session_id"],
+            s_ptrs,
+            d_ptrs,
+            req_lens,
+            timeout_s=xfer_timeout_s,
         )
         if torch.cuda.is_available():
             try:
@@ -749,10 +789,14 @@ def install_tent_seed_sync_hook(
 
         requested_version = getattr(recv_req, "weight_version", None)
         requested_flush = getattr(recv_req, "flush_cache", False)
+        orig_record_version = getattr(manager_type, "record_weight_version_after_update", None)
         recv_req.weight_version = None
         recv_req.flush_cache = False
+        setattr(manager_type, "record_weight_version_after_update", lambda *_a, **_kw: None)
         try:
             result = original(self, recv_req)
+            if orig_record_version is not None:
+                setattr(manager_type, "record_weight_version_after_update", orig_record_version)
             selector = getattr(self, "_select_runners", None)
             models = (
                 [runner.weight_updater.get_model() for _, runner in selector("all")]
@@ -761,19 +805,65 @@ def install_tent_seed_sync_hook(
             )
             replies = [m.__dict__.pop("_relax_tent_seed_sync_reply", None) for m in models]
             replies = [r for r in replies if r is not None]
-            if replies:
-                reply = replies[-1]
+            reply = replies[-1] if replies else None
+            if reply is None and isinstance(getattr(result, "message", None), str):
+                try:
+                    parsed, _ = json.JSONDecoder().raw_decode(result.message.strip())
+                    if isinstance(parsed, dict) and "ranks" in parsed:
+                        reply = parsed
+                except Exception:
+                    reply = None
+            if isinstance(reply, dict):
+                if bool(reply.get("success", False)) and requested_flush:
+                    recv_req.flush_cache = True
+                    flush_ok = True
+                    flush_err = ""
+                    try:
+                        self.flush_cache_after_weight_update(recv_req)
+                    except Exception as exc:
+                        flush_ok = False
+                        flush_err = str(exc) or f"{type(exc).__name__}: cache flush failed"
+                    tp_cpu_group = getattr(self, "tp_cpu_group", None)
+                    tp_rank = 0
+                    tp_size = 1
+                    if tp_cpu_group is not None and dist.is_initialized():
+                        try:
+                            tp_rank = dist.get_rank(group=tp_cpu_group)
+                            tp_size = dist.get_world_size(group=tp_cpu_group)
+                        except Exception:
+                            tp_rank, tp_size = 0, 1
+                    local_flush = {"tp_rank": tp_rank, "ok": flush_ok, "error": flush_err}
+                    if tp_size > 1 and tp_cpu_group is not None:
+                        flush_gathered: list[dict[str, Any]] = [None] * tp_size  # type: ignore[list-item]
+                        dist.all_gather_object(flush_gathered, local_flush, group=tp_cpu_group)
+                    else:
+                        flush_gathered = [local_flush]
+                    if not all(bool(item and item.get("ok", False)) for item in flush_gathered):
+                        ranks_by_id = {
+                            int(r.get("tp_rank", idx)): dict(r)
+                            for idx, r in enumerate(reply.get("ranks") or [])
+                            if isinstance(r, dict)
+                        }
+                        for item in flush_gathered:
+                            if not isinstance(item, dict) or item.get("ok", False):
+                                continue
+                            r_id = int(item.get("tp_rank", 0))
+                            entry = ranks_by_id.get(r_id, {"tp_rank": r_id})
+                            entry["ok"] = False
+                            entry["phase"] = TentSeedSyncPhase.IN_FLIGHT_UNCERTAIN
+                            entry["terminated_confirmed"] = False
+                            entry["error"] = item.get("error") or "Cache flush failed after updating weights"
+                            ranks_by_id[r_id] = entry
+                        reply = aggregate_rank_results(list(ranks_by_id.values()))
                 result.success = bool(reply.get("success", False))
                 result.message = json.dumps(reply, separators=(",", ":"))
-                if result.success:
-                    if requested_flush:
-                        recv_req.flush_cache = True
-                        self.flush_cache_after_weight_update(recv_req)
-                    if requested_version is not None:
-                        recv_req.weight_version = requested_version
-                        self.record_weight_version_after_update(requested_version)
+                if result.success and requested_version is not None:
+                    recv_req.weight_version = requested_version
+                    self.record_weight_version_after_update(requested_version)
             return result
         finally:
+            if orig_record_version is not None:
+                setattr(manager_type, "record_weight_version_after_update", orig_record_version)
             recv_req.weight_version = requested_version
             recv_req.flush_cache = requested_flush
 

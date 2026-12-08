@@ -696,7 +696,7 @@ class TestSyncWeightsFromSeedEngine:
         reliably release _weight_sync_lock without reusing stale candidate A."""
         seed_a = make_mock_engine(url="http://seed-a:30000", weight_version="v8")
         seed_a._actor_id.hex.return_value = "actor-a"
-        seed_b = make_mock_engine(url="http://seed-b:30000", weight_version="v9")
+        seed_b = make_mock_engine(url="http://seed-b:30000", weight_version="v8")
         seed_b._actor_id.hex.return_value = "actor-b"
         new = make_mock_engine(url="http://target-node:30000", weight_version="default")
 
@@ -813,7 +813,7 @@ class TestSyncWeightsFromSeedEngine:
         run precheck on replacement seed B before syncing from B."""
         seed_a = make_mock_engine(url="http://seed-a:30000", weight_version="v8")
         seed_a._actor_id.hex.return_value = "actor-a"
-        seed_b = make_mock_engine(url="http://seed-b:30000", weight_version="v9")
+        seed_b = make_mock_engine(url="http://seed-b:30000", weight_version="v8")
         seed_b._actor_id.hex.return_value = "actor-b"
         new = make_mock_engine(url="http://target-node:30000", weight_version="default")
         new.tent_seed_sync_control.remote.return_value = AwaitableValue(
@@ -838,9 +838,10 @@ class TestSyncWeightsFromSeedEngine:
 
         manager._run_scale_weight_sync_precheck = record_precheck
         manager._weight_sync_lock.acquire.remote.side_effect = lambda: (
+            setattr(seed_b.get_weight_version.remote, "return_value", AwaitableValue("v9")),
             setattr(manager, "_last_synced_actor_ids", {"actor-b"}),
             AwaitableValue(True),
-        )[1]
+        )[2]
 
         ok = await manager._sync_weights_from_seed_engine([new], timeout=60, run_precheck=True)
         assert ok is True
@@ -1082,3 +1083,189 @@ class TestSyncWeightsForScaledOutEngines:
         result = await manager.sync_weights_for_scaled_out_engines()
         assert result["success"] is True
         assert result["synced_count"] == 1
+        # Item 3c: Re-syncing already-admitted scaled-out engines must not enable TENT
+        seed.tent_seed_sync_control.remote.assert_not_called()
+        e_scaled.tent_seed_sync_control.remote.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_continue_generation_and_flush_cache_failures_abort_admission(self, patch_async_helpers):
+        """Item 2a: If continue_generation raises or NCCL fallback flush_cache
+        fails, finalizer must fail and never register DCS or Router."""
+        from relax.distributed.ray.rollout import ScaleOutRequest, ScaleOutStatus
+
+        seed = make_mock_engine(url="http://seed:1", weight_version="v1")
+        g_init = make_engine_group(engines=[seed])
+        srv = make_rollout_server(engine_groups=[g_init])
+        manager = create_test_manager(servers={"default": srv})
+
+        # Case 1: continue_generation raises -> finalizer fails before DCS/Router
+        new_resume_fail = make_mock_engine(url="http://new1:1")
+        new_resume_fail.continue_generation.remote.return_value = AwaitableValue(RuntimeError("resume RPC failed"))
+        req1 = ScaleOutRequest(
+            request_id="req-resume-fail",
+            status=ScaleOutStatus.CREATING,
+            model_name="default",
+            timeout_secs=60,
+        )
+        res1 = await manager._finalize_engine_group_registration(req1, srv, engines=[new_resume_fail])
+        assert res1.success is False
+        new_resume_fail.register_dcs.remote.assert_not_called()
+        new_resume_fail.register_to_router.remote.assert_not_called()
+
+        # Case 2: NCCL fallback flush_cache fails -> finalizer fails before resume/DCS/Router
+        new_flush_fail = make_mock_engine(url="http://new2:1")
+        new_flush_fail.flush_cache.remote.return_value = AwaitableValue(RuntimeError("flush RPC failed"))
+        req2 = ScaleOutRequest(
+            request_id="req-flush-fail",
+            status=ScaleOutStatus.CREATING,
+            model_name="default",
+            timeout_secs=60,
+        )
+        res2 = await manager._finalize_engine_group_registration(req2, srv, engines=[new_flush_fail])
+        assert res2.success is False
+        new_flush_fail.continue_generation.remote.assert_not_called()
+        new_flush_fail.register_dcs.remote.assert_not_called()
+        new_flush_fail.register_to_router.remote.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_partial_prepare_target_failure_retires_target_before_nccl_fallback(self, patch_async_helpers):
+        """Item 2b: If TP0 registers target MRs and TP1 fails prepare_target,
+        RolloutManager must confirm retire_target before falling back to in-
+        place NCCL; if retire_target fails, the dirty instance must not be
+        reused."""
+        seed = make_mock_engine(url="http://seed:1", weight_version="v1")
+        g_init = make_engine_group(engines=[seed])
+        srv = make_rollout_server(engine_groups=[g_init])
+        manager = create_test_manager(servers={"default": srv})
+
+        ops_called: list[str] = []
+
+        def target_ctrl_retired_ok(cmds, **kw):
+            op = cmds[0]["op"]
+            ops_called.append(op)
+            if op == "prepare_target":
+                return AwaitableValue(
+                    {
+                        "success": False,
+                        "phase": "pre_write",
+                        "all_terminated_confirmed": True,
+                        "failed_ranks": [1],
+                        "ranks": [
+                            {"tp_rank": 0, "ok": True, "terminated_confirmed": True},
+                            {"tp_rank": 1, "ok": False, "terminated_confirmed": True},
+                        ],
+                    }
+                )
+            return AwaitableValue({"success": True, "all_terminated_confirmed": True, "ranks": []})
+
+        new_ok = make_mock_engine(url="http://new-ok:1")
+        new_ok.tent_seed_sync_control.remote.side_effect = target_ctrl_retired_ok
+        ok = await manager._sync_weights_from_seed_engine([new_ok], timeout=60)
+        assert ok is True
+        assert ops_called == ["prepare_target", "retire_target"]
+        new_ok.init_weights_send_group_for_remote_instance.remote.assert_called_once()
+
+        # If retire_target cannot confirm cleanup, abort without running NCCL fallback
+        ops_called.clear()
+
+        def target_ctrl_retire_fail(cmds, **kw):
+            op = cmds[0]["op"]
+            ops_called.append(op)
+            return AwaitableValue({"success": False, "all_terminated_confirmed": False, "ranks": []})
+
+        new_dirty = make_mock_engine(url="http://new-dirty:1")
+        new_dirty.tent_seed_sync_control.remote.side_effect = target_ctrl_retire_fail
+        ok_dirty = await manager._sync_weights_from_seed_engine([new_dirty], timeout=60)
+        assert ok_dirty is False
+        assert ops_called == ["prepare_target", "retire_target"]
+        new_dirty.init_weights_send_group_for_remote_instance.remote.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_partial_dcs_or_router_registration_cleans_up_before_lock_release(self, patch_async_helpers):
+        """Item 2c: If one of two target engines fails register_dcs or
+        register_to_router, already-registered targets must be unregistered
+        inside _weight_sync_lock before releasing the lock."""
+        from types import SimpleNamespace
+
+        from relax.distributed.ray.rollout import ScaleOutRequest, ScaleOutStatus
+
+        seed = make_mock_engine(url="http://seed:1", weight_version="v1")
+        g_init = make_engine_group(engines=[seed])
+        srv = make_rollout_server(engine_groups=[g_init])
+        manager = create_test_manager(servers={"default": srv})
+
+        events: list[str] = []
+        manager._weight_sync_lock.release.remote.side_effect = lambda: (
+            events.append("lock_released"),
+            AwaitableValue(None),
+        )[1]
+
+        # Subcase A: e0 succeeds register_dcs, e1 fails register_dcs
+        e0 = make_mock_engine(url="http://e0:1")
+        e1 = make_mock_engine(url="http://e1:1")
+        e0.register_dcs.remote.side_effect = lambda: (events.append("e0_reg_dcs"), AwaitableValue(None))[1]
+        e1.register_dcs.remote.side_effect = lambda: AwaitableValue(RuntimeError("e1 dcs failed"))
+        e0.unregister_dcs.remote.side_effect = lambda: (events.append("e0_unreg_dcs"), AwaitableValue(None))[1]
+        e1.unregister_dcs.remote.side_effect = lambda: (events.append("e1_unreg_dcs"), AwaitableValue(None))[1]
+
+        req_a = ScaleOutRequest(
+            request_id="req-partial-dcs",
+            status=ScaleOutStatus.CREATING,
+            model_name="default",
+            timeout_secs=60,
+        )
+        res_a = await manager._finalize_engine_group_registration(req_a, srv, engines=[e0, e1])
+        assert res_a.success is False
+        assert events.index("e0_unreg_dcs") < events.index("lock_released")
+
+        # Subcase B: both succeed register_dcs, e0 succeeds register_to_router, e1 returns False
+        events.clear()
+        r0 = make_mock_engine(url="http://r0:1")
+        r1 = make_mock_engine(url="http://r1:1")
+        r0.register_to_router.remote.return_value = AwaitableValue(True)
+        r1.register_to_router.remote.return_value = AwaitableValue(False)
+        r0.unregister_from_router = SimpleNamespace(
+            remote=lambda: (events.append("r0_unreg_router"), AwaitableValue(True))[1]
+        )
+        r0.unregister_dcs.remote.side_effect = lambda: (events.append("r0_unreg_dcs"), AwaitableValue(None))[1]
+        r1.unregister_dcs.remote.side_effect = lambda: (events.append("r1_unreg_dcs"), AwaitableValue(None))[1]
+
+        req_b = ScaleOutRequest(
+            request_id="req-partial-router",
+            status=ScaleOutStatus.CREATING,
+            model_name="default",
+            timeout_secs=60,
+        )
+        res_b = await manager._finalize_engine_group_registration(req_b, srv, engines=[r0, r1])
+        assert res_b.success is False
+        assert events.index("r0_unreg_router") < events.index("lock_released")
+        assert events.index("r0_unreg_dcs") < events.index("lock_released")
+
+    def test_unconfirmed_recipient_report_at_v9_rejects_stale_v8_seed(self, patch_ray_get):
+        """Item 3c: If Actor published v9 to B while reporting RPC to Manager
+        failed (leaving Manager's recipient record at v8), Manager must not
+        select A at v8 and must defer admission until v9 is confirmed."""
+        engine_a = make_mock_engine(url="http://a:1", weight_version="v8")
+        engine_a._actor_id.hex.return_value = "actor-a"
+        engine_b = make_mock_engine(url="http://b:1", weight_version="v8")
+        engine_b._actor_id.hex.return_value = "actor-b"
+        grp = make_engine_group(engines=[engine_a, engine_b])
+        srv = make_rollout_server(engine_groups=[grp])
+        manager = create_test_manager(servers={"default": srv})
+
+        # At v8, Actor reported [actor-a, actor-b] (or [actor-a])
+        manager.register_recovered_engines(["actor-a", "actor-b"])
+        assert manager._last_synced_weight_version == "v8"
+        assert manager._get_healthy_seed_engines() == [engine_a, engine_b]
+
+        # At v9, Actor updates engine_b to v9 (engine_a stays at v8), and the RPC to Manager fails
+        engine_b.get_weight_version.remote.return_value = AwaitableValue("v9")
+        assert manager._get_healthy_seed_engines() == []
+
+        # Also if only [actor-a] was in v8's recipient set when engine_b advances to v9, A (v8) must not be chosen
+        manager._last_synced_actor_ids = {"actor-a"}
+        assert manager._get_healthy_seed_engines() == []
+
+        # Once v9's recipient report [actor-b] arrives, engine_b at v9 is selected
+        manager.register_recovered_engines(["actor-b"], weight_version="v9")
+        assert manager._get_healthy_seed_engines() == [engine_b]

@@ -3343,8 +3343,24 @@ class MegatronTrainRayActor(TrainRayActor):
             )
             if not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0 and full_sync_reported:
                 try:
+                    published_version = getattr(self.checkpoint_engine_client, "_last_rollout_weight_version", None)
+                    if published_version is None:
+                        raw_ver = getattr(
+                            getattr(self.checkpoint_engine_client, "_backend", None), "weight_version", None
+                        )
+                        if isinstance(raw_ver, (int, str)) and not isinstance(raw_ver, bool):
+                            published_version = str(raw_ver)
+                    if published_version is not None:
+                        try:
+                            reg_ref = self.rollout_manager.register_recovered_engines.remote(
+                                synced_actor_ids, weight_version=published_version
+                            )
+                        except TypeError:
+                            reg_ref = self.rollout_manager.register_recovered_engines.remote(synced_actor_ids)
+                    else:
+                        reg_ref = self.rollout_manager.register_recovered_engines.remote(synced_actor_ids)
                     ray.get(
-                        self.rollout_manager.register_recovered_engines.remote(synced_actor_ids),
+                        reg_ref,
                         timeout=self.args.rollout_http_timeout,
                     )
                 except Exception:

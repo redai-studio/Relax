@@ -478,8 +478,9 @@ def test_tent_seed_sync_mode_gating_and_http_read_timeout_classification(monkeyp
 
 
 def test_tent_seed_sync_layout_digest_detects_shape_and_tp_mismatch():
-    """Layout digest must change if any parameter shape, dtype, or TP rank
-    changes."""
+    """Layout digest must change if any parameter shape, stride, contiguity,
+    dtype, or TP rank changes, and non-contiguous parameters must be rejected
+    pre-write."""
     m1 = torch.nn.Linear(8, 4, bias=False)
     m2 = torch.nn.Linear(8, 8, bias=False)
     d_base = compute_layout_digest(dict(m1.named_parameters()), tp_rank=0, tp_size=4)
@@ -487,3 +488,197 @@ def test_tent_seed_sync_layout_digest_detects_shape_and_tp_mismatch():
     d_rank = compute_layout_digest(dict(m1.named_parameters()), tp_rank=1, tp_size=4)
     assert d_base != d_shape
     assert d_base != d_rank
+
+    # Non-contiguous strided parameter [0, 2, 4, 6] vs contiguous (4,) tensor
+    strided = torch.arange(8, dtype=torch.float32)[::2]
+    contig = torch.tensor([0.0, 2.0, 4.0, 6.0], dtype=torch.float32)
+    assert strided.shape == contig.shape
+    assert not strided.is_contiguous()
+    assert compute_layout_digest({"w": strided}, 0, 1) != compute_layout_digest({"w": contig}, 0, 1)
+
+    class _StridedModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(strided, requires_grad=False)
+
+    s_model = _StridedModel()
+    for op in ("export_seed", "prepare_target", "transfer_push"):
+        cmd = json.dumps({"op": op, "hostname": "127.0.0.1"})
+        reply = tent_seed_sync_loader(
+            s_model,
+            [(cmd, torch.empty(0, dtype=torch.uint8))],
+            tp_rank=0,
+            tp_size=1,
+            tp_cpu_group=None,
+        )
+        assert reply["success"] is False
+        assert reply["phase"] == TentSeedSyncPhase.PRE_WRITE
+        assert reply["all_terminated_confirmed"] is True
+        assert "Non-contiguous" in reply["error"]
+
+
+def test_tent_seed_sync_finalize_target_propagates_rank1_flush_cache_failure_and_blocks_commit(monkeypatch):
+    """Item 1: If rank 1's flush_cache returns False during finalize_target at
+    tp_size=2, the scheduler hook must propagate the failure across all TP
+    ranks before committing weight_version or returning a success receipt."""
+    from sglang.srt.managers.scheduler_components import weight_updater as sglang_sched_wu
+    from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+    from sglang.srt.model_executor.model_runner_components import weight_updater as sglang_runner_wu
+    from sglang.srt.model_executor.model_runner_components.weight_updater import WeightUpdater
+    from sglang.srt.utils import MultiprocessingSerializer
+
+    model = torch.nn.Linear(8, 4, bias=False)
+    model._relax_tent_target_state = {"engine": None, "segments": []}
+    committed_versions: list[str] = []
+
+    monkeypatch.setattr(sglang_runner_wu, "get_model", lambda: SimpleNamespace(weight_cache_mode="off"))
+    monkeypatch.setattr(sglang_runner_wu, "_unsupported_derived_weight_cache_error", lambda _m=None: None)
+    monkeypatch.setattr(sglang_runner_wu, "monkey_patch_torch_reductions", lambda: None)
+    monkeypatch.setattr(sglang_sched_wu.torch.distributed, "barrier", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda _dev: SimpleNamespace(current_device=lambda: "cpu"),
+    )
+
+    def fake_all_gather_object(output_list, obj, group=None):
+        output_list[0] = dict(obj, tp_rank=0)
+        if "phase" in obj:
+            # First all_gather_object inside tent_seed_sync_loader: both ranks deregistered MRs
+            output_list[1] = dict(obj, tp_rank=1, ok=True, terminated_confirmed=True)
+        else:
+            # Second all_gather_object inside scheduler hook: rank 1 flush_cache failed!
+            output_list[1] = {
+                "tp_rank": 1,
+                "ok": False,
+                "error": "Cache flush failed after updating weights",
+            }
+
+    monkeypatch.setattr(tent_mod.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(tent_mod.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(tent_mod.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(tent_mod.dist, "all_gather_object", fake_all_gather_object)
+
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_parallel",
+        lambda: SimpleNamespace(
+            tp_rank=0,
+            tp_size=2,
+            pp_size=1,
+            tp_group=SimpleNamespace(cpu_group="fake_tp_cpu_group"),
+        ),
+        raising=False,
+    )
+
+    install_tent_seed_sync_hook(SchedulerWeightUpdaterManager, WeightUpdater)
+
+    runner_wu = WeightUpdater(
+        tp_rank=0,
+        device="cpu",
+        gpu_id=0,
+        model_config=SimpleNamespace(),
+        custom_weight_loaders={TENT_SEED_SYNC_LOADER: tent_seed_sync_loader},
+        get_model=lambda: model,
+        update_model_fields=lambda *a, **kw: None,
+        recapture_cuda_graph=lambda: None,
+        get_model_runner=lambda: SimpleNamespace(model=model),
+    )
+    tp_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(model=model, weight_updater=runner_wu),
+        weight_update_runners=lambda: [("target", SimpleNamespace(weight_updater=runner_wu))],
+        deserialize_own_rank=lambda payloads: MultiprocessingSerializer.deserialize(payloads[0]),
+    )
+    sched_wu = SchedulerWeightUpdaterManager(
+        tp_worker=tp_worker,
+        draft_worker=None,
+        tp_cpu_group="fake_tp_cpu_group",
+        memory_saver_adapter=None,
+        flush_cache=lambda **kw: True,  # Rank 0 succeeds, while Rank 1 fails in fake_all_gather_object
+        is_fully_idle=lambda: True,
+        scheduler=SimpleNamespace(
+            record_weight_version_change=lambda new_version=None: committed_versions.append(new_version)
+        ),
+        metrics_collector=None,
+    )
+
+    payloads = encode_tent_control_payload([{"op": "finalize_target"}, {"op": "finalize_target"}])
+    req = SimpleNamespace(
+        serialized_named_tensors=payloads,
+        load_format=TENT_SEED_SYNC_LOADER,
+        flush_cache=True,
+        torch_empty_cache=False,
+        weight_version="v9",
+        selector="target",
+        disable_draft_model=True,
+    )
+    out = sched_wu.update_weights_from_tensor(req)
+    assert out.success is False
+    assert committed_versions == []
+    decoded = decode_tent_control_response(
+        {"success": out.success, "message": out.message},
+        op="finalize_target",
+        expected_tp_size=2,
+    )
+    assert decoded["success"] is False
+    assert decoded["phase"] == TentSeedSyncPhase.IN_FLIGHT_UNCERTAIN
+    assert decoded["all_terminated_confirmed"] is False
+    assert decoded["failed_ranks"] == [1]
+    assert "Cache flush failed after updating weights" in decoded["error"]
+
+
+def test_tent_seed_sync_execute_batch_transfer_enforces_polling_deadline(monkeypatch):
+    """Item 3b: When a transfer batch remains in PENDING,
+    execute_tent_batch_transfer must terminate once timeout_s elapses, free the
+    batch, and return (False, False, ...) so the synchronous seed scheduler
+    handler never hangs."""
+    fake_tent = SimpleNamespace(
+        OpCode=SimpleNamespace(WRITE=1, READ=2),
+        PRIO_HIGH=0,
+        TransportType=SimpleNamespace(UNSPEC=0),
+        IntentType=SimpleNamespace(WEIGHT_LOADING=0),
+        TransferStatusEnum=SimpleNamespace(
+            INITIAL=0,
+            PENDING=1,
+            IN_PROGRESS=2,
+            COMPLETED=3,
+            FAILED=4,
+            CANCELED=5,
+            INVALID=6,
+            TIMEOUT=7,
+        ),
+        Request=lambda *args: args,
+    )
+    monkeypatch.setitem(__import__("sys").modules, "tent", fake_tent)
+
+    freed_bids: list[int] = []
+
+    class _PendingEngine:
+        def open_segment(self, peer_sid):
+            return 1
+
+        def allocate_transfer_batch(self, count):
+            return 99
+
+        def submit_transfer(self, bid, reqs):
+            pass
+
+        def get_transfer_status_overall(self, bid):
+            return SimpleNamespace(state=fake_tent.TransferStatusEnum.PENDING)
+
+        def free_transfer_batch(self, bid):
+            freed_bids.append(bid)
+            return 0
+
+    ok, terminated, err = execute_tent_batch_transfer(
+        _PendingEngine(),
+        "WRITE",
+        "target:15000",
+        [1000],
+        [2000],
+        [128],
+        timeout_s=0.01,
+    )
+    assert ok is False
+    assert terminated is False
+    assert freed_bids == [99]
+    assert "polling timed out" in err
