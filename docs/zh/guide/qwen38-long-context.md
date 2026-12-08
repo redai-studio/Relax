@@ -2,7 +2,7 @@
 
 现有长上下文 SFT 入口默认使用 MoK BF16/FSDP，在 32 张 Blackwell 上支持 128K–1M。512K/1M 继续使用原脚本名，无需设置额外 profile。运行环境需包含 MoK/FSDP、HC/head 重计算、PLE 分块和 checkpoint 输入卸载实现。
 
-当前镜像的 MoK wheel 仅编译 **SM103**。SM100 设备不能使用该 wheel。入口在提交前检查所有存活 GPU 节点的计算能力；`DRY_RUN=1` 不做硬件检查。其他架构需使用兼容的 MoK 构建或 native 配置。MoK/FSDP 不支持 `RELAX_SKIP_NONFINITE_GRAD=1`。
+当前 MoK/FSDP recipe **仅支持 SM103**，与镜像提供的 MoK wheel 一致。入口在提交前检查所有存活 GPU 节点的计算能力；`DRY_RUN=1` 不做硬件检查。更换 MoK wheel 不会解除此限制。Qwen3.8 另有 native 配置；Qwen4 必须使用 MoK/FSDP，目前没有面向其他 GPU 架构的 recipe。MoK/FSDP 不支持 `RELAX_SKIP_NONFINITE_GRAD=1`。
 
 预检查保留 `RAY_ADDRESS` 中显式指定的 GCS 或 `ray://` 地址，并确认它属于 Ray 解析出的 Jobs 目标集群。若 `RAY_ADDRESS` 是 HTTP(S) 地址，则仅发现本地已有 Core 连接，再验证其集群归属；仅有远程 Jobs 地址不会自动发现远程 Core 地址，远程集群请显式设置 Core/Client 地址。整个预检查有 90 秒超时。
 
@@ -63,7 +63,7 @@ CONTEXT_LENGTH=1m GBS=32 EXP_NAME=qwen4-1m \
   bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-两个模型入口均通过共享脚本默认启用 ClearML（`USE_CLEARML=1`）。请配置运行环境的 ClearML，或设置 `USE_CLEARML=0` 关闭。默认项目为 `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`，可用 `PROJECT_NAME` 覆盖，`EXP_NAME` 作为运行名称。保存与续训遵循下文同一契约，包括模型选择和训练总步数保持一致。
+两个模型入口默认均不启用 ClearML。如需使用，请配置运行环境的 ClearML，并显式设置 `USE_CLEARML=1`。默认项目为 `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`，可用 `PROJECT_NAME` 覆盖，`EXP_NAME` 作为运行名称。保存与续训遵循下文同一契约，包括模型选择和训练总步数保持一致。
 
 ## 保存与续训
 

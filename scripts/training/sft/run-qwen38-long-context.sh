@@ -410,7 +410,7 @@ METRICS_ARGS=(
     --tb-experiment-name "${EXP_NAME}-${now}"
 )
 
-if [[ "${USE_CLEARML:-1}" == 1 ]]; then METRICS_ARGS+=(--use-clearml); fi
+if [[ "${USE_CLEARML:-0}" == 1 ]]; then METRICS_ARGS+=(--use-clearml); fi
 if [[ "${RESUME:-0}" == 1 ]]; then CKPT_ARGS+=(--use-checkpoint-opt_param-scheduler); fi
 
 TRAIN_ARGS=(
@@ -435,92 +435,18 @@ TRAIN_ARGS=(
 # Output locations and the requested checkpoint step may differ on resume.
 export QWEN38_PROFILE_IDENTITY_JSON='{}'
 if [[ "${QWEN38_BACKEND_PROFILE}" == mok-fsdp-bf16 ]]; then
-    QWEN38_PROFILE_IDENTITY_JSON=$(python3 - "${TRAIN_ENV_JSON}" "${TRAIN_ARGS[@]}" <<'PYPROFILE'
-import json
-import sys
-
-skip_values = {"--load", "--save", "--save-interval", "--ckpt-step", "--tb-project-name",
-               "--tb-experiment-name", "--train-env-vars"}
-skip_flags = {"--use-checkpoint-opt_param-scheduler", "--use-clearml"}
-args = iter(sys.argv[2:])
-semantic = []
-for arg in args:
-    key, separator, value = arg.partition("=")
-    if key in skip_values:
-        if not separator:
-            next(args)
-    elif key not in skip_flags:
-        semantic.append(arg)
-env = json.loads(sys.argv[1])
-features = {k: v for k, v in env.items() if k.startswith(("RELAX_QWEN38_", "RELAX_SFT_", "QWEN38_PLE_", "QWEN38_DOSA_"))
-            or k in {"RELAX_QSA_EXACT_FRESH_MODE", "MCORE_QSA_SPARSE_BACKEND"}}
-print(json.dumps({"backend_profile": "mok-fsdp-bf16", "argv": semantic, "features": features}))
-PYPROFILE
-)
+    QWEN38_PROFILE_IDENTITY_JSON=$(python3 "${RELAX_ROOT}/scripts/tools/qwen38_recipe_identity.py" \
+        profile "${TRAIN_ENV_JSON}" "${TRAIN_ARGS[@]}")
     export QWEN38_PROFILE_IDENTITY_JSON
 fi
 
 # Keep data semantics and parallel/optimizer settings consistent on resume.
 # This is a recipe check; checkpoint loading and data-position recovery remain native.
-python3 - "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
+python3 "${RELAX_ROOT}/scripts/tools/qwen38_recipe_identity.py" check "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
     "${CONTEXT_LENGTH}" "${MODEL_DIR}" "${DATA_DIR}" "${SEQ_LENGTH}" "${CP_SIZE}" \
     "${MAX_TOKENS_PER_GPU}" "${GBS:-32}" "${SEED:-9714}" \
     "${QWEN38_PLE_INPUT_HALO_TRANSPORT}" "${LR:-2e-5}" "${MIN_LR:-2e-6}" \
-    "${PIPELINE_LAYOUT:-${DEFAULT_LAYOUT}}" "$@" <<'PYIDENTITY'
-import json
-import os
-import sys
-from pathlib import Path
-
-root, resume, dry = Path(sys.argv[1]), sys.argv[2] == "1", sys.argv[3] == "1"
-keys = ("context_length", "model", "data", "seq_length", "cp", "packing_budget", "gbs", "seed",
-        "ple_transport", "lr", "min_lr", "pipeline_layout")
-identity = dict(zip(keys, sys.argv[4:16], strict=True))
-extra = iter(sys.argv[16:])
-identity["extra_args"] = []
-for arg in extra:
-    if arg == "--ckpt-step":
-        next(extra)
-    elif not arg.startswith("--ckpt-step=") and arg != "--use-checkpoint-opt_param-scheduler":
-        identity["extra_args"].append(arg)
-profile = json.loads(os.environ["QWEN38_PROFILE_IDENTITY_JSON"])
-if profile:
-    identity["profile"] = profile
-    # Keep CLI overrides such as --train-env-vars in the identity, while
-    # allowing save cadence changes just as profile.argv does.
-    def resume_extra_args(argv):
-        result = []
-        extra = iter(argv)
-        for arg in extra:
-            key, separator, _ = arg.partition("=")
-            if key == "--save-interval":
-                if not separator:
-                    next(extra)
-            else:
-                result.append(arg)
-        return result
-
-    identity["extra_args"] = resume_extra_args(identity["extra_args"])
-source = Path(os.environ["LOAD_DIR"])
-same_output = root.resolve() == source.resolve()
-tracker = source / "latest_checkpointed_iteration.txt"
-manifest = source / "recipe-config.json"
-if resume:
-    if not tracker.is_file() or not manifest.is_file():
-        raise SystemExit("Resume requires the original checkpoint tracker and recipe-config.json")
-    saved_identity = json.loads(manifest.read_text())
-    if profile and saved_identity.get("profile"):
-        saved_identity["extra_args"] = resume_extra_args(saved_identity.get("extra_args", []))
-    if saved_identity != identity:
-        raise SystemExit("Resume recipe differs from the saved configuration; keep context length, data and training settings unchanged")
-elif (root / "latest_checkpointed_iteration.txt").exists():
-    raise SystemExit("Checkpoint already exists: use RESUME=1 or choose a new EXP_NAME")
-if resume and not same_output and (root / "latest_checkpointed_iteration.txt").exists():
-    raise SystemExit("Resume output already has checkpoints; choose a fresh EXP_NAME")
-if not dry and (not resume or not same_output):
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "recipe-config.json").write_text(json.dumps(identity, indent=2) + "\n")
-PYIDENTITY
+    "${PIPELINE_LAYOUT:-${DEFAULT_LAYOUT}}" "$@"
 
 # Record the effective argv and worker environment for reproducibility.
 if [[ "${DRY_RUN:-0}" != 1 ]]; then

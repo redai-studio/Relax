@@ -2,7 +2,7 @@
 
 The existing long-context SFT entrypoints now default to MoK BF16/FSDP for 128K–1M training on 32 Blackwell GPUs. The 512K/1M script names remain unchanged; no additional profile selection is needed. The runtime must include MoK/FSDP, HC/head recomputation, PLE chunking and checkpoint-input offload support.
 
-The supplied MoK wheel is compiled for **SM103**. SM100 devices cannot use this wheel. Before submission the recipe checks the GPU capability on every live GPU node; `DRY_RUN=1` skips hardware checks. Use a compatible MoK build or the native profile for other architectures. `RELAX_SKIP_NONFINITE_GRAD=1` is not supported with MoK/FSDP.
+The MoK/FSDP recipe supports **SM103 only**, matching the supplied MoK wheel. Before submission the recipe checks the GPU capability on every live GPU node; `DRY_RUN=1` skips hardware checks. Installing a different MoK wheel does not relax this restriction. Qwen3.8 also provides the native profile; Qwen4 requires MoK/FSDP and currently has no recipe for other GPU architectures. `RELAX_SKIP_NONFINITE_GRAD=1` is not supported with MoK/FSDP.
 
 The preflight preserves an explicit GCS or `ray://` address in `RAY_ADDRESS` and checks that it belongs to the Jobs endpoint resolved by Ray. With an HTTP(S) `RAY_ADDRESS`, it discovers an existing local Core connection and verifies that same membership; remote Jobs access alone does not discover a remote Core address. Set an explicit Core/Client address for remote clusters. The full preflight has a 90-second timeout.
 
@@ -63,7 +63,7 @@ CONTEXT_LENGTH=1m GBS=32 EXP_NAME=qwen4-1m \
   bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-Both model routes enable ClearML by default (`USE_CLEARML=1`) through the shared entrypoint. Configure ClearML in the runtime, or set `USE_CLEARML=0` to disable it. The default project is `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`; `PROJECT_NAME` overrides it and `EXP_NAME` names the run. Save and resume use the same contract below, including matching the selected model and training horizon.
+Both model routes leave ClearML disabled by default. To enable it explicitly, configure ClearML in the runtime and set `USE_CLEARML=1`. The default project is `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`; `PROJECT_NAME` overrides it and `EXP_NAME` names the run. Save and resume use the same contract below, including matching the selected model and training horizon.
 
 ## Save and resume
 

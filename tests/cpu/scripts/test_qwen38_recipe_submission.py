@@ -1,0 +1,147 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+"""Check recipe submission failures and address wiring at external CLI
+boundaries."""
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPTS = ROOT / "scripts/training/sft"
+
+
+def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **overrides):
+    env = os.environ.copy()
+    for name in (
+        "CONTEXT_LENGTH",
+        "QWEN38_BACKEND_PROFILE",
+        "QWEN_LONG_CONTEXT_MODEL",
+        "USE_CLEARML",
+        "LOAD_DIR",
+        "DATA_MODE",
+        "RESUME",
+        "EXP_NAME",
+        "MAX_TOKENS_PER_GPU",
+        "QWEN38_PLE_INPUT_HALO_TRANSPORT",
+        "RUNTIME_ENV_JSON",
+        "RAY_NO_WAIT",
+        "RAY_API_SERVER_ADDRESS",
+        "RAY_JOBS_ADDRESS",
+        "RELAX_QSA_EXACT_FRESH_MODE",
+        "RELAX_QWEN38_QSA_SELECTOR_BACKEND",
+    ):
+        env.pop(name, None)
+    env.update(
+        DRY_RUN="1",
+        MODEL_DIR=str(tmp_path / "model"),
+        DATA_DIR=str(tmp_path / "data.jsonl"),
+        SAVE_DIR=str(tmp_path / "save"),
+        MEGATRON=env.get("MEGATRON", "/run/ci-megatron"),
+        RELAX_HYBRID_EP_COMMIT="recipe-test",
+        RELAX_ENTRYPOINT_MODE="test",
+        SUBMISSION_ID="recipe-test-job",
+    )
+    env.update(overrides)
+    # These cases exercise recipe/manifest behavior, not the external GPU cluster.
+    # Intercept only the architecture probe; all actual recipe Python still runs.
+    import shlex
+    import sys
+
+    shim = tmp_path / "python-boundary"
+    shim.mkdir(exist_ok=True)
+    executable = shim / "python3"
+    probe = ROOT / "scripts/tools/validate_mok_architecture.py"
+    probe_code = (
+        "import json,os\nfrom pathlib import Path\n"
+        "if path := os.environ.get('CAPTURE_ARCHITECTURE_PROBE'):\n"
+        " Path(path).write_text(json.dumps({'address':os.environ.get('RAY_ADDRESS')}))\n"
+    )
+    executable.write_text(
+        f'#!/bin/sh\nif [ "$1" = {shlex.quote(str(probe))} ]; then '
+        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(probe_code)}; fi\n"
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    executable.chmod(0o755)
+    env["PATH"] = str(shim) + os.pathsep + env["PATH"]
+    return subprocess.run(["bash", str(SCRIPTS / script), *extra], env=env, capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("extra", [("--load", "/other"), ("--load=/other",), ("--save", "/other"), ("--save=/other",)])
+def test_checkpoint_path_override_rejected(tmp_path, extra):
+    result = run_recipe(tmp_path, extra=extra)
+    assert result.returncode != 0
+    assert "Use SAVE_DIR, EXP_NAME and SAVE_INTERVAL" in result.stderr
+    assert not (tmp_path / "save").exists()
+
+
+@pytest.mark.parametrize("no_wait,exit_code", [(None, 0), ("", 0), ("1", 0), (None, 23)])
+def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
+    executable = tmp_path / "bin/ray"
+    executable.parent.mkdir()
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport json,os,sys\nfrom pathlib import Path\n"
+        "Path(os.environ['CAPTURE_RAY']).write_text(json.dumps(sys.argv[1:]))\n"
+        "sys.exit(int(os.environ['FAKE_RAY_EXIT']))\n"
+    )
+    executable.chmod(0o755)
+    capture = tmp_path / "ray.json"
+    overrides = {} if no_wait is None else {"RAY_NO_WAIT": no_wait}
+    result = run_recipe(
+        tmp_path,
+        DRY_RUN="0",
+        CAPTURE_RAY=str(capture),
+        FAKE_RAY_EXIT=str(exit_code),
+        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
+        **overrides,
+    )
+    assert result.returncode == exit_code, result.stderr
+    submitted = json.loads(capture.read_text())
+    assert ("--no-wait" in submitted) == bool(no_wait)
+
+
+@pytest.mark.parametrize("core_address", ["192.0.2.20:6379", "http://192.0.2.20:8265"])
+def test_node_discovery_and_submission_share_ray_address(tmp_path, core_address):
+    # Run the real shared entrypoint; replace only external executables. No Ray
+    # service, GPU query, cleanup, or kernel-cache agent is started by this test.
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    executable = binary / "ray"
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport json,os,sys\nfrom pathlib import Path\n"
+        "with Path(os.environ['CAPTURE_RAY']).open('a') as f:\n"
+        " f.write(json.dumps({'argv':sys.argv[1:],'address':os.environ.get('RAY_API_SERVER_ADDRESS')})+'\\n')\n"
+        "if sys.argv[1:3]==['list','nodes']:\n"
+        " print(json.dumps([{'state':'ALIVE','resources_total':{'GPU':8},'is_head_node':True,'node_ip':'192.0.2.1'}]))\n"
+    )
+    executable.chmod(0o755)
+    gpu = binary / "nvidia-smi"
+    gpu.write_text("#!/bin/sh\nexit 1\n")
+    gpu.chmod(0o755)
+    jq = binary / "jq"
+    jq.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint('192.0.2.1')\n")
+    jq.chmod(0o755)
+    capture = tmp_path / "ray.jsonl"
+    address = "http://192.0.2.20:8265"
+    probe_capture = tmp_path / "probe.json"
+    result = run_recipe(
+        tmp_path,
+        DRY_RUN="0",
+        RELAX_ENTRYPOINT_MODE="",
+        RELAX_SKIP_CLUSTER_CLEANUP="1",
+        RELAX_KERNEL_CACHE_DIR="",
+        RAY_NO_WAIT="1",
+        RAY_API_SERVER_ADDRESS=address,
+        RAY_ADDRESS=core_address,
+        CAPTURE_ARCHITECTURE_PROBE=str(probe_capture),
+        CAPTURE_RAY=str(capture),
+        PATH=str(binary) + os.pathsep + os.environ["PATH"],
+    )
+    assert result.returncode == 0, result.stderr
+    calls = [json.loads(line) for line in capture.read_text().splitlines()]
+    assert [call["argv"][:2] for call in calls] == [["list", "nodes"], ["job", "submit"]]
+    assert all(call["address"] == address for call in calls)
+    assert json.loads(probe_capture.read_text())["address"] == core_address
