@@ -72,7 +72,6 @@ def test_global_restart_disposes_owner_before_deleting_deployments(monkeypatch, 
     controller.config = SimpleNamespace()
     controller.runtime_env = {}
     controller._health_manager = SimpleNamespace(_checker=None, stop=Mock())
-    controller.serve_dict = {controller_module.ROLES.rollout: SimpleNamespace(_stop_heartbeat_thread=Mock())}
     events = []
     controller._cancel_pending_tasks = lambda: events.append("cancel")
     controller._dispose_rollout_manager = Mock(side_effect=lambda: events.append("dispose") or True)
@@ -81,11 +80,13 @@ def test_global_restart_disposes_owner_before_deleting_deployments(monkeypatch, 
     class ReachedDeletion(BaseException):
         pass
 
-    def delete(role):
+    def delete():
         events.append("delete")
         raise ReachedDeletion
 
-    monkeypatch.setattr(controller_module.serve, "delete", delete)
+    controller.serve_dict = {
+        controller_module.ROLES.rollout: SimpleNamespace(_stop_heartbeat_thread=Mock(), delete_deployment=delete)
+    }
     with pytest.raises(ReachedDeletion):
         controller._run_global_restart()
     assert events == ["cancel", "dispose", "delete"]

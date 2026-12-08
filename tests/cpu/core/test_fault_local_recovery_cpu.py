@@ -127,6 +127,7 @@ def make_service(trace, *, failure=None):
     cls = load_classes("relax/core/service.py", {"Service"}, namespace)["Service"]
     service = object.__new__(cls)
     service.role = Roles.advantages
+    service.gateway_roles = ()
     service.config = SimpleNamespace()
     service._task_ref = None
     service._stop_heartbeat_thread = lambda: trace.append("stop_heartbeat")

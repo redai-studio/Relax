@@ -71,6 +71,9 @@ def test_sft_eval_reports_completed_train_step_and_uses_eval_reward_key(monkeypa
         advantage_estimator="grpo",
         custom_eval_rollout_log_function_path=None,
         log_passrate=False,
+        rollout_result_dir=None,
+        sglang_speculative_algorithm=None,
+        opd_teacher_key=None,
     )
     sample = Sample(response="ready", reward={"eval_score": 1.0})
     data = {"sft_predict": {"rewards": [1.0], "samples": [sample]}}

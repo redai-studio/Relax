@@ -545,6 +545,7 @@ def test_controller_startup_preserves_tokenizer_caches(monkeypatch, tmp_path, us
         advantage_estimator="grpo",
         loss_type="policy_loss",
         use_agentic_rollout=use_agentic_rollout,
+        use_opd=False,
         debug_train_only=False,
         debug_rollout_only=True,
         colocate=False,
@@ -684,12 +685,10 @@ def test_recovery_initial_sync_observes_results_before_cleanup_and_training(monk
         )
         for role in roles
     }
-    instance._teacher_manager = None
     instance._pending_task_refs, instance._pending_task_refs_lock = [], threading.Lock()
     instance._restarting = False
     monkeypatch.setattr(instance, "_cleanup_s3_model_weights_after_init", lambda: events.append("cleanup"))
     monkeypatch.setattr(instance, "_report_error_to_metrics_service", lambda _error: None)
-    monkeypatch.setattr(controller, "set_managed_opd_teacher_on_actor_service", lambda *_args: _async_noop())
     monkeypatch.setattr(controller.ray, "get", lambda value: value)
     monkeypatch.setattr(controller, "run", lambda coro: asyncio.run(drive(coro)))
 

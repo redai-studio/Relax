@@ -18,6 +18,10 @@ async def test_genrm_session_scores_before_publish_and_reuses_processed_reward(m
     from relax.utils.utils import convert_samples_to_train_data
 
     args = SimpleNamespace(
+        train_backend="megatron",
+        custom_convert_samples_to_train_data_path=None,
+        use_rollout_indexer_replay=False,
+        advantage_estimator="grpo",
         _genrm_instances_resolved={"judge": {}},
         defer_reward_to_post_process=True,
         _genrm_colocate_with_rollout=True,
@@ -200,6 +204,7 @@ async def test_shared_teacher_scores_all_batches_before_returning_to_student(mon
         opd_type="sglang",
         teacher_hf_checkpoint="teacher",
         colocate=True,
+        hybrid=False,
         resource={"actor": [1, 1], "rollout": [1, 1], "teacher": [1, 1]},
     )
     manager = SimpleNamespace(

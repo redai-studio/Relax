@@ -162,6 +162,8 @@ async def test_resident_teacher_tracks_original_session(monkeypatch, cancel) -> 
         opd_type="sglang",
         opd_token_selection="student_sampled",
         opd_teacher_key="domain",
+        teacher_hf_checkpoint=None,
+        opd_teacher_routes=None,
         opd_teacher_routes_map={"A": ["http://a"], "B": ["http://b"]},
         opd_teacher_timeout_s=10,
         rollout_batch_size=1,

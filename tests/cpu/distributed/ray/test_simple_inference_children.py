@@ -12,8 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-
-pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
+from tests.cpu.backends.sglang.test_router_registration import sglang_engine_module as sglang_engine_module
 
 
 def _method(filename: str, class_name: str, name: str):
