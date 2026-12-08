@@ -625,12 +625,16 @@ def post_process_env(args, env):
     # of env-var names the driver wants forwarded to every Ray actor. Each
     # name is copied from the driver's os.environ; missing names are
     # silently skipped.
-    propagate_list = Envs.RELAX_PROPAGATE_ENV_VARS
+    propagate_names = Envs.RELAX_PROPAGATE_ENV_VARS.split(",")
+    # Both the SFT producer and vision ranks consume the WDM settings.
+    propagate_names.append("WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE")
+    if Envs.WDM_MEDIA_BUNDLE_ROOTS is not None:
+        propagate_names.append("WDM_MEDIA_BUNDLE_ROOTS")
     # Training scripts may replace the generic passthrough list. Preserve the
     # explicitly selected numerical-failure policy across detached Ray actors.
     if (value := os.environ.get("RELAX_SKIP_NONFINITE_GRAD")) is not None:
         env["env_vars"].setdefault("RELAX_SKIP_NONFINITE_GRAD", value)
-    for var in propagate_list.split(","):
+    for var in propagate_names:
         var = var.strip()
         if not var or var in env["env_vars"]:
             continue

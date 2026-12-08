@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import base64
 import errno
+import os
+import tarfile
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from io import BytesIO
+from pathlib import Path
+from threading import Event
 from typing import BinaryIO
 from unittest.mock import Mock
+from urllib.parse import urlencode
 
 import pytest
 from PIL import Image
 
-from relax.utils.multimodal import image_utils
+from relax.utils.multimodal import image_utils, media_bundle
 from relax.utils.multimodal.image_utils import (
     decode_data_uri,
     get_resize_height_width,
@@ -26,6 +33,212 @@ def _png_bytes(image: Image.Image) -> bytes:
     buffer = BytesIO()
     image.save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+@pytest.fixture
+def bundle_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, bytes]]:
+    shard = tmp_path / "Test.Bundle-1" / "shards" / "shard-00000.tar"
+    shard.parent.mkdir(parents=True)
+    images = [
+        _png_bytes(Image.new("RGB", (3, 2), (9, 8, 7))),
+        _png_bytes(Image.new("RGBA", (2, 3), (1, 2, 3, 4))),
+    ]
+    with tarfile.open(shard, "w", format=tarfile.USTAR_FORMAT) as archive:
+        for index, payload in enumerate(images):
+            member = tarfile.TarInfo(f"{index}.png")
+            member.size = len(payload)
+            archive.addfile(member, BytesIO(payload))
+
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path))
+    with tarfile.open(shard) as archive:
+        refs = []
+        for member, payload in zip(archive, images, strict=True):
+            query = urlencode(
+                {
+                    "offset": member.offset_data,
+                    "length": member.size,
+                    "mime": "image/png",
+                    "sha256": sha256(payload).hexdigest(),
+                }
+            )
+            refs.append((f"wdm-bundle://Test.Bundle-1/{shard.name}?{query}", payload))
+    return refs
+
+
+def test_load_image_reads_each_wdm_bundle_member(bundle_images: list[tuple[str, bytes]]) -> None:
+    for uri, payload in reversed(bundle_images):
+        expected = load_image("data:image/png;base64," + base64.b64encode(payload).decode())
+        loaded = load_image(uri if expected.mode == "RGB" else {"path": f"{uri}&w=2&h=3"})
+        assert (loaded.mode, loaded.size, loaded.tobytes()) == (expected.mode, expected.size, expected.tobytes())
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "error", "match"),
+    [
+        ("shard-00000.tar", "shard-00001.tar", FileNotFoundError, "shard-00001"),
+        ("offset=512", "offset=999999", ValueError, "exceeds shard size"),
+        ("shard-00000.tar", "sub%2Fshard-00000.tar", ValueError, "Invalid WDM shard"),
+        ("Test.Bundle-1", "Test..Bundle", ValueError, "Invalid WDM bundle ID"),
+        ("offset=512", "offset=512&offset=1024", ValueError, "expected one each"),
+        ("length=", "length=100000000", ValueError, "length must be between"),
+        ("sha256=", "sha256=invalid", ValueError, "invalid image MIME type or SHA-256"),
+    ],
+)
+def test_load_image_rejects_invalid_wdm_bundle_references(
+    bundle_images: list[tuple[str, bytes]], old: str, new: str, error: type[Exception], match: str
+) -> None:
+    uri, _ = bundle_images[0]
+    assert old in uri
+    with pytest.raises(error, match=match):
+        load_image(uri.replace(old, new, 1))
+
+
+def test_load_image_reads_wdm_bundle_byte_range_with_a_different_digest(
+    bundle_images: list[tuple[str, bytes]],
+) -> None:
+    uri, payload = bundle_images[0]
+    wrong_digest = sha256(bundle_images[1][1]).hexdigest()
+
+    changed_uri = uri.replace(sha256(payload).hexdigest(), wrong_digest)
+    with Image.open(BytesIO(payload)) as expected, load_image(changed_uri) as loaded:
+        assert loaded.tobytes() == expected.tobytes()
+
+
+def test_load_image_retries_transient_wdm_bundle_read(
+    bundle_images: list[tuple[str, bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri, payload = bundle_images[0]
+    pread = media_bundle.os.pread
+
+    def read_shard(fd: int, length: int, offset: int) -> bytes:
+        if read.call_count == 1:
+            raise OSError(errno.EIO, "transient read")
+        return pread(fd, length, offset)
+
+    read = Mock(side_effect=read_shard)
+    monkeypatch.setattr(media_bundle.os, "pread", read)
+    monkeypatch.setattr(image_utils.time, "sleep", Mock())
+
+    with Image.open(BytesIO(payload)) as expected:
+        assert load_image(uri).tobytes() == expected.tobytes()
+    assert read.call_count == 2
+
+
+def test_load_image_completes_short_wdm_bundle_read(
+    bundle_images: list[tuple[str, bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri, payload = bundle_images[0]
+    pread = media_bundle.os.pread
+    monkeypatch.setattr(media_bundle.os, "pread", lambda fd, length, offset: pread(fd, min(length, 17), offset))
+
+    assert media_bundle.read_bundle_image_bytes(uri) == payload
+
+
+def test_load_image_rejects_unexpected_wdm_bundle_eof(
+    bundle_images: list[tuple[str, bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pread = media_bundle.os.pread
+
+    def truncate_read(fd: int, length: int, offset: int) -> bytes:
+        return pread(fd, 1, offset) if offset == 512 else b""
+
+    monkeypatch.setattr(media_bundle.os, "pread", truncate_read)
+    with pytest.raises(OSError, match="unexpected EOF at offset 513"):
+        load_image(bundle_images[0][0])
+
+
+def test_load_image_reuses_wdm_fallback_without_reprobing(
+    bundle_images: list[tuple[str, bytes]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = (uri for uri, _ in bundle_images)
+    local = tmp_path / "local"
+    shared_shard = tmp_path / "Test.Bundle-1" / "shards" / "shard-00000.tar"
+    local_shard = local / shared_shard.relative_to(tmp_path)
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", os.pathsep.join((str(local), str(tmp_path))))
+    open_shard = Mock(wraps=os.open)
+    monkeypatch.setattr(media_bundle.os, "open", open_shard)
+
+    assert load_image(first).size == (3, 2)
+    assert load_image(second).size == (2, 3)
+    assert load_image(first).size == (3, 2)
+    assert [call.args[0] for call in open_shard.call_args_list] == [local_shard, shared_shard]
+
+
+def test_load_image_does_not_fall_back_from_an_invalid_local_wdm_shard(
+    bundle_images: list[tuple[str, bytes]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri, _ = bundle_images[0]
+    local = tmp_path / "local"
+    shard_path = local / "Test.Bundle-1" / "shards" / "shard-00000.tar"
+    shard_path.parent.mkdir(parents=True)
+    shard_path.write_bytes(b"truncated")
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", os.pathsep.join((str(local), str(tmp_path))))
+    with pytest.raises(ValueError, match="exceeds shard size"):
+        load_image(uri)
+
+
+def test_load_image_reopens_stale_wdm_shard_and_reuses_replacement(
+    bundle_images: list[tuple[str, bytes]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = (uri for uri, _ in bundle_images)
+    local = tmp_path / "local"
+    shared_shard = tmp_path / "Test.Bundle-1" / "shards" / "shard-00000.tar"
+    local_shard = local / shared_shard.relative_to(tmp_path)
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", os.pathsep.join((str(local), str(tmp_path))))
+    assert load_image(first).size == (3, 2)
+    local_shard.parent.mkdir(parents=True)
+    local_shard.hardlink_to(shared_shard)
+    pread = media_bundle.os.pread
+    open_shard = Mock(wraps=media_bundle.os.open)
+
+    def read_shard(fd: int, length: int, offset: int) -> bytes:
+        if read.call_count == 1:
+            raise OSError(errno.ESTALE, "stale shard")
+        return pread(fd, length, offset)
+
+    read = Mock(side_effect=read_shard)
+    monkeypatch.setattr(media_bundle.os, "open", open_shard)
+    monkeypatch.setattr(media_bundle.os, "pread", read)
+    monkeypatch.setattr(image_utils.time, "sleep", Mock())
+    assert load_image(first).size == (3, 2)
+    assert load_image(second).size == (2, 3)
+    assert [call.args[0] for call in open_shard.call_args_list] == [local_shard]
+
+
+def test_load_image_keeps_wdm_fd_alive_during_cache_eviction(
+    bundle_images: list[tuple[str, bytes]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_size = 2
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE", str(cache_size))
+    uri, _ = bundle_images[0]
+    shard = tmp_path / "Test.Bundle-1" / "shards" / "shard-00000.tar"
+    entered, resume = Event(), Event()
+    pread = media_bundle.os.pread
+    held_fds: list[int] = []
+
+    def read_shard(fd: int, length: int, offset: int) -> bytes:
+        if not entered.is_set():
+            held_fds.append(fd)
+            entered.set()
+            assert resume.wait(timeout=5)
+        return pread(fd, length, offset)
+
+    monkeypatch.setattr(media_bundle.os, "pread", read_shard)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(load_image, uri)
+        try:
+            assert entered.wait(timeout=5)
+            for index in range(cache_size):
+                alternate = shard.with_name(f"alternate-{index}.tar")
+                alternate.hardlink_to(shard)
+                assert load_image(uri.replace(shard.name, alternate.name)).size == (3, 2)
+        finally:
+            resume.set()
+        assert pending.result(timeout=5).size == (3, 2)
+
+    with pytest.raises(OSError) as error:
+        os.fstat(held_fds[0])
+    assert error.value.errno == errno.EBADF
 
 
 def test_get_resize_height_width_downscales_and_aligns_to_scale_factor():
