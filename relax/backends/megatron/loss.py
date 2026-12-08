@@ -573,7 +573,21 @@ def get_log_probs_and_entropy(
                 expected_rows, indices = selective_logit_rows[sample_idx]
                 if expected_rows != full_rows:
                     raise ValueError("Selective logits metadata does not match response length")
-                # Keep the original head/collective path for all-zero masks.
+                if indices.numel() == 0 and full_rows > 0 and gather_topk_token_ids is None:
+                    # Run a 1-row zero-weighted dummy projection so TP collectives
+                    # and FSDP/DDP weight-grad hooks still fire without scoring
+                    # every masked-out token.
+                    dummy_lp = _chunked_sft_log_probs(
+                        hidden[:1],
+                        tokens.new_zeros(1),
+                        args=args,
+                        lm_head_forward=lm_head_forward,
+                        tp_group=tp_group,
+                        chunk_size=sft_chunk_size,
+                        unfused_wgrad=unfused_wgrad,
+                    )
+                    res["log_probs"].append(dummy_lp.new_zeros(full_rows) + dummy_lp.sum() * 0)
+                    continue
                 if 0 < indices.numel() < full_rows:
                     selected_rows = indices
                     hidden = hidden.index_select(0, indices)

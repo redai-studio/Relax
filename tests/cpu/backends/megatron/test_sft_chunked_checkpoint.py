@@ -270,10 +270,48 @@ def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enable
     actual = -result["log_probs"][0]
     torch.testing.assert_close(actual * mask, expected * mask)
     forward_rows = sum(calls)
-    wanted_rows = indices.numel() if enabled and indices.numel() else 23
+    wanted_rows = max(indices.numel(), 1) if enabled else 23
     assert forward_rows == wanted_rows
     (actual * mask).sum().backward()
     assert sum(calls) == 2 * wanted_rows  # checkpoint recomputes exactly the selected head rows
     torch.testing.assert_close(weight.main_grad, expected_grads[-1], atol=3e-6, rtol=3e-5)
     if not frozen_hidden:
         torch.testing.assert_close(hidden.grad, expected_grads[0], atol=3e-6, rtol=3e-5)
+
+
+def test_selective_logits_empty_mask_fused_ce_runs_single_dummy_row(monkeypatch):
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "1")
+    torch.manual_seed(73)
+    hidden = torch.randn(17, 9, requires_grad=True)
+    weight = torch.randn(31, 9, requires_grad=True)
+    labels = torch.full((17,), -100, dtype=torch.long)
+    args = _setup(monkeypatch, labels, 7, 1.0)
+    fused_calls = []
+
+    def head(values):
+        raise AssertionError("unfused lm_head_forward should not run when fused_ce is active")
+
+    def fused_ce(h, targets, temperature):
+        fused_calls.append((tuple(h.shape), targets.tolist(), temperature))
+        logits = F.linear(h[:, 0], weight)
+        return F.cross_entropy(logits, targets, reduction="none").unsqueeze(-1)
+
+    head._relax_fused_linear_ce = fused_ce
+    _, result = loss_module.get_log_probs_and_entropy(
+        hidden.unsqueeze(0),
+        args=args,
+        unconcat_tokens=[labels],
+        total_lengths=[17],
+        response_lengths=[17],
+        with_entropy=False,
+        lm_head_forward=head,
+        selective_logit_rows=[(17, torch.empty(0, dtype=torch.long))],
+    )
+    log_probs = result["log_probs"][0]
+    assert log_probs.shape == (17,)
+    assert torch.count_nonzero(log_probs).item() == 0
+    assert fused_calls == [((1, 1, 9), [0], 1.0)]
+    grads = torch.autograd.grad(log_probs.sum(), (hidden, weight))
+    for g in grads:
+        assert torch.count_nonzero(g).item() == 0
