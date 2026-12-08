@@ -14,10 +14,17 @@ from fastapi import FastAPI
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "lookup,fail,multi_worker",
-    [(True, False, False), (True, True, False), (False, True, False), (True, False, True), (True, True, True)],
+    "lookup,fail,multi_worker,newer_pause",
+    [
+        (True, False, False, False),
+        (True, True, False, False),
+        (False, True, False, False),
+        (True, False, True, False),
+        (True, True, True, False),
+        (True, False, True, True),
+    ],
 )
-async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, fail, multi_worker):
+async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, fail, multi_worker, newer_pause):
     with monkeypatch.context() as imports:
         imports.setattr(asyncio, "set_event_loop_policy", lambda _: None)
         http_server = pytest.importorskip("sglang.srt.entrypoints.http_server")
@@ -49,7 +56,7 @@ async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, 
     )
     scheduler._prepare_resume_generation = partial(Scheduler._prepare_resume_generation, scheduler)
     from sglang.srt.managers import multi_tokenizer_mixin
-    from sglang.srt.managers.io_struct import PauseContinueBroadcastReq
+    from sglang.srt.managers.io_struct import PauseContinueBroadcastReq, PauseGenerationReqInput
 
     manager = object.__new__(multi_tokenizer_mixin.TokenizerWorker if multi_worker else TokenizerManager)
     manager.is_pause_cond = asyncio.Condition()
@@ -69,22 +76,27 @@ async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, 
 
     manager._async_dispatch_to_scheduler = async_dispatch
     monkeypatch.setattr(tokenizer_control_mixin, "get_parallel", lambda: SimpleNamespace(dp_size=1))
-    manager.init_communicators()
     router_task = None
     peer = None
     if multi_worker:
         queue = asyncio.Queue()
-        manager._pause_continue_future = None
+        manager._pause_continue_waiters = {}
         manager._result_dispatcher += TypeBasedDispatcher(
             [(PauseContinueBroadcastReq, manager._handle_pause_continue_broadcast)]
         )
-        manager._dispatch_to_scheduler = queue.put_nowait
+
+        def send_from(worker_name, obj):
+            obj.http_worker_ipc = worker_name
+            queue.put_nowait(obj)
+
+        manager._dispatch_to_scheduler = partial(send_from, "origin")
         router = object.__new__(multi_tokenizer_mixin.MultiTokenizerRouter)
         router.receive_from_worker = router.send_to_scheduler = None
         peer = object.__new__(multi_tokenizer_mixin.TokenizerWorker)
         peer.is_pause_cond = asyncio.Condition()
         peer.is_pause = True
-        peer._pause_continue_future = None
+        peer._pause_continue_waiters = {}
+        peer._dispatch_to_scheduler = partial(send_from, "peer")
         workers = {"origin": manager, "peer": peer}
         router.all_worker_ipcs = set(workers)
         router.socket_mapping = SimpleNamespace(
@@ -93,6 +105,7 @@ async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, 
         monkeypatch.setattr(multi_tokenizer_mixin, "async_sock_recv", lambda _: queue.get())
         monkeypatch.setattr(multi_tokenizer_mixin, "async_sock_send", lambda _, obj: async_dispatch(obj))
         router_task = asyncio.create_task(router.router_worker_obj())
+    manager.init_communicators()
     monkeypatch.setattr(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager))
     app = FastAPI()
     app.post("/continue_generation")(http_server.continue_generation)
@@ -111,12 +124,20 @@ async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, 
             assert scheduler._engine_paused is fail
             # Scheduler completion alone is insufficient until its reply reaches the tokenizer.
             assert not task.done() and manager.is_pause
+            if newer_pause:
+                # The router accepts a later pause while A's successful scheduler ACK is in flight.
+                request_ready.clear()
+                pause = asyncio.create_task(peer.pause_generation(PauseGenerationReqInput(mode="in_place")))
+                await asyncio.wait_for(request_ready.wait(), 5)
+                Scheduler.pause_generation(scheduler, requests[-1])
+                await asyncio.wait_for(pause, 5)
+                assert scheduler._engine_paused and manager.is_pause and peer.is_pause
             manager._result_dispatcher(result)
             response = await asyncio.wait_for(task, 5)
-            assert response.status_code == (400 if fail else 200)
-            assert manager.is_pause is fail
+            assert response.status_code == (409 if newer_pause else 400 if fail else 200)
+            assert manager.is_pause == (fail or newer_pause)
             if peer is not None:
-                assert peer.is_pause is fail
+                assert peer.is_pause == manager.is_pause
             assert prepared == [True]
             assert state.resumed == (None if fail else "seed")
         finally:
@@ -125,6 +146,39 @@ async def test_continue_generation_waits_for_scheduler_ack(monkeypatch, lookup, 
             if router_task is not None:
                 router_task.cancel()
                 await asyncio.gather(router_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_superseded_resume_only_completes_its_origin_waiter(monkeypatch):
+    with monkeypatch.context() as imports:
+        imports.setattr(asyncio, "set_event_loop_policy", lambda _: None)
+        multi = pytest.importorskip("sglang.srt.managers.multi_tokenizer_mixin")
+    from fastapi import HTTPException
+    from sglang.srt.managers.io_struct import PauseContinueBroadcastReq
+
+    worker = object.__new__(multi.TokenizerWorker)
+    worker.is_pause_cond = asyncio.Condition()
+    worker.is_pause = True
+    worker._pause_continue_waiters = {}
+    sent = asyncio.Queue()
+    worker._dispatch_to_scheduler = sent.put_nowait
+
+    def request(rid):
+        return PauseContinueBroadcastReq(is_pause=False, rid=rid)
+
+    older = asyncio.create_task(worker._await_admission_broadcast(request("older")))
+    newer = asyncio.create_task(worker._await_admission_broadcast(request("newer")))
+    await asyncio.wait_for(sent.get(), 5)
+    await asyncio.wait_for(sent.get(), 5)
+    await worker._apply_pause_continue_broadcast(request("newer"))
+    await asyncio.wait_for(newer, 5)
+    assert not older.done() and not worker.is_pause
+    await worker._apply_pause_continue_broadcast(
+        PauseContinueBroadcastReq(is_pause=False, rid="older", superseded=True)
+    )
+    with pytest.raises(HTTPException) as error:
+        await asyncio.wait_for(older, 5)
+    assert error.value.status_code == 409 and not worker.is_pause
 
 
 def _pipeline_resume_rank(rank, rendezvous):

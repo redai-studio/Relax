@@ -18553,3 +18553,181 @@ diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/manager
 
      def _prepare_resume_generation(self, recv_req):
          self.weight_updater.finalize_pending_bf16_weights()
+
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -1876,9 +1876,10 @@
+
+
+ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
+-    """Broadcast from router to all workers to set is_pause state."""
++    """Apply the admission decision, or reject a superseded request at its origin."""
+
+     is_pause: bool
++    superseded: bool = False
+
+
+ class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
+
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2345,14 +2345,16 @@
+                         next_abort = now + 1.0
+                     await asyncio.sleep(0.01)
+
++    async def _await_scheduler_resume(self, obj: ContinueGenerationReqInput):
++        self.auto_create_handle_loop()
++        results = await self.continue_generation_communicator(obj)
++        if not all(result.success for result in results):
++            message = " | ".join(result.message for result in results if not result.success)
++            raise fastapi.HTTPException(status_code=400, detail=message)
++
+     async def continue_generation(self, obj: ContinueGenerationReqInput):
+-        self.auto_create_handle_loop()
+         async with self.is_pause_cond:
+-            results = await self.continue_generation_communicator(obj)
+-            success = all(result.success for result in results)
+-            if not success:
+-                message = " | ".join(result.message for result in results if not result.success)
+-                raise fastapi.HTTPException(status_code=400, detail=message)
++            await self._await_scheduler_resume(obj)
+             self.is_pause = False
+             self.is_pause_cond.notify_all()
+
+
+diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+--- a/python/sglang/srt/managers/multi_tokenizer_mixin.py
++++ b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+@@ -27,9 +27,12 @@
+ import signal
+ import sys
+ import threading
++import uuid
+ import zlib
+ from multiprocessing import shared_memory
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type
++
++from fastapi import HTTPException
+
+ import psutil
+ import setproctitle
+@@ -507,6 +510,9 @@
+
+     async def router_worker_obj(self):
+         """Forward path: workers → scheduler, with pause/continue broadcast."""
++        # Each worker's communicator serializes scheduler resumes. Its final
++        # broadcast request is sent on the same socket before its next resume.
++        pending_resume = {}
+         while True:
+             recv_obj = await async_sock_recv(self.receive_from_worker)
+
+@@ -520,7 +526,12 @@
+                 continue
+
+             if isinstance(recv_obj, PauseContinueBroadcastReq):
+-                # The originating worker sends this only after scheduler ACKs.
++                origin = recv_obj.http_worker_ipc
++                if pending_resume.get(origin) != recv_obj.rid:
++                    recv_obj.superseded = True
++                    self.socket_mapping.send_output(origin, recv_obj)
++                    continue
++                del pending_resume[origin]
+                 for ipc_name in self.all_worker_ipcs:
+                     self.socket_mapping.send_output(ipc_name, recv_obj)
+                 continue
+@@ -529,9 +540,14 @@
+                 recv_obj, (PauseGenerationReqInput, ContinueGenerationReqInput)
+             ):
+                 if isinstance(recv_obj, PauseGenerationReqInput):
+-                    broadcast = PauseContinueBroadcastReq(is_pause=True)
++                    pending_resume.clear()
++                    broadcast = PauseContinueBroadcastReq(
++                        is_pause=True, rid=recv_obj.rid, http_worker_ipc=recv_obj.http_worker_ipc
++                    )
+                     for ipc_name in self.all_worker_ipcs:
+                         self.socket_mapping.send_output(ipc_name, broadcast)
++                else:
++                    pending_resume[recv_obj.http_worker_ipc] = recv_obj.rid
+                 # Forward to scheduler rank 0 (it broadcasts to all TP/PP/DP
+                 # ranks internally). Skip for abort mode which drains via polling.
+                 if not (
+@@ -685,7 +701,7 @@
+         self._dispatch_to_scheduler(reg)
+
+         # Future for awaiting pause/continue broadcast confirmation
+-        self._pause_continue_future: Optional[asyncio.Future] = None
++        self._pause_continue_waiters: Dict[str, asyncio.Future] = {}
+
+         # Register PauseContinueBroadcastReq in the result dispatcher so
+         # handle_loop routes it to _handle_pause_continue_broadcast
+@@ -695,13 +711,19 @@
+             [(PauseContinueBroadcastReq, self._handle_pause_continue_broadcast)]
+         )
+
++    async def _await_admission_broadcast(self, obj):
++        waiter = asyncio.get_running_loop().create_future()
++        self._pause_continue_waiters[obj.rid] = waiter
++        try:
++            self._dispatch_to_scheduler(obj)
++            if not await waiter:
++                raise HTTPException(status_code=409, detail="A newer pause superseded this resume")
++        finally:
++            del self._pause_continue_waiters[obj.rid]
++
+     async def pause_generation(self, obj: PauseGenerationReqInput):
+-        loop = asyncio.get_event_loop()
+-        self._pause_continue_future = loop.create_future()
+-        # Send to router which will broadcast to all workers
+-        # (router also handles forwarding to scheduler for non-abort modes)
+-        self._dispatch_to_scheduler(obj)
+-        await self._pause_continue_future
++        obj.rid = uuid.uuid4().hex
++        await self._await_admission_broadcast(obj)
+
+         if obj.mode == "abort":
+             # Abort polling: only the originator checks its own lock state
+@@ -713,11 +735,10 @@
+                 await asyncio.sleep(1.0)
+
+     async def continue_generation(self, obj: ContinueGenerationReqInput):
+-        await super().continue_generation(obj)
+-        loop = asyncio.get_event_loop()
+-        self._pause_continue_future = loop.create_future()
+-        self._dispatch_to_scheduler(PauseContinueBroadcastReq(is_pause=False))
+-        await self._pause_continue_future
++        obj.rid = uuid.uuid4().hex
++        await self._await_scheduler_resume(obj)
++        # Only the router orders this completion against other workers' pauses.
++        await self._await_admission_broadcast(PauseContinueBroadcastReq(is_pause=False, rid=obj.rid))
+
+     def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
+         """Called from handle_loop when a broadcast arrives from the router."""
+@@ -726,17 +747,15 @@
+
+     async def _apply_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
+         """Apply pause/continue state under the condition lock."""
+-        async with self.is_pause_cond:
+-            if obj.is_pause:
+-                self.is_pause = True
+-            else:
+-                self.is_pause = False
+-                self.is_pause_cond.notify_all()
+-
+-        # Resolve the pending future if this worker initiated the pause/continue
+-        if self._pause_continue_future and not self._pause_continue_future.done():
+-            self._pause_continue_future.set_result(True)
+-            self._pause_continue_future = None
++        if not obj.superseded:
++            async with self.is_pause_cond:
++                self.is_pause = obj.is_pause
++                if not self.is_pause:
++                    self.is_pause_cond.notify_all()
++
++        waiter = self._pause_continue_waiters.get(obj.rid)
++        if waiter is not None and not waiter.done():
++            waiter.set_result(not obj.superseded)
+
+
+ def get_tokenizer_worker_class(server_args: ServerArgs) -> Type[TokenizerWorker]:
