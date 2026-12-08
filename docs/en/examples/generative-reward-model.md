@@ -217,6 +217,7 @@ With `--genrm-elastic` enabled, use `--genrm-elastic-config` to override individ
 ```
 
 This allocates four GPUs per elastic replica and starts it with TP4. Omit the GPU count to inherit it from the fixed replicas. The `engine_config` entries override individual fixed-engine settings. Elastic replicas use the same model and sampling parameters as the fixed replicas.
+The elastic GPU count sets the TP size. The resolved config requires `pp_size=1` and, when `dp_size` exceeds 1, DP attention.
 
 With `--genrm-instances`, each instance can specify an `elastic_config` object of the same shape to override individual fields from the global elastic config.
 

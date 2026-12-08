@@ -3415,7 +3415,7 @@ def _parse_genrm_elastic_config(config: object, name: str) -> dict:
 
 
 def _resolve_genrm_elastic_config(
-    instance: dict, defaults: dict, overrides: dict, gpus_per_node: int, name: str
+    instance: dict, defaults: dict, overrides: dict, args: argparse.Namespace, name: str
 ) -> dict | None:
     width = overrides.get("num_gpus_per_engine", defaults.get("num_gpus_per_engine"))
     engine_overrides = {**defaults.get("engine_config", {}), **overrides.get("engine_config", {})}
@@ -3423,6 +3423,7 @@ def _resolve_genrm_elastic_config(
         return None
     if width is None:
         width = instance["num_gpus_per_engine"]
+    gpus_per_node = args.num_gpus_per_node
     if gpus_per_node <= 0:
         raise ValueError("--num-gpus-per-node must be positive for elastic GenRM.")
     if width > gpus_per_node and width % gpus_per_node:
@@ -3433,6 +3434,13 @@ def _resolve_genrm_elastic_config(
         key: value for key, value in instance["engine_config"].items() if key not in _GENRM_ELASTIC_PLACEMENT_FIELDS
     }
     engine_config.update(engine_overrides)
+
+    # Elastic placement reserves one GPU per TP rank. PP and independent DP add ranks.
+    if engine_config.get("pp_size", 1) != 1:
+        raise ValueError(f"{name} requires pp_size=1 because all {width} reserved GPUs are used for TP.")
+    dp_attention = engine_config.get("enable_dp_attention", getattr(args, "sglang_enable_dp_attention", False))
+    if engine_config.get("dp_size", 1) != 1 and not dp_attention:
+        raise ValueError(f"{name} requires dp_size=1 unless enable_dp_attention is enabled.")
     return {"num_gpus_per_engine": width, "engine_config": engine_config}
 
 
@@ -3485,7 +3493,7 @@ def _resolve_genrm_instances(args) -> dict:
             name = f"--genrm-instances[{key!r}].elastic_config"
             overrides = _parse_genrm_elastic_config(spec.get("elastic_config"), name)
             instance["elastic_config"] = _resolve_genrm_elastic_config(
-                instance, elastic_defaults, overrides, args.num_gpus_per_node, name
+                instance, elastic_defaults, overrides, args, name
             )
             resolved[key] = instance
         return resolved
@@ -3501,7 +3509,7 @@ def _resolve_genrm_instances(args) -> dict:
         "sampling_config": args.genrm_sampling_config or {},
     }
     instance["elastic_config"] = _resolve_genrm_elastic_config(
-        instance, elastic_defaults, {}, args.num_gpus_per_node, "--genrm-elastic-config"
+        instance, elastic_defaults, {}, args, "--genrm-elastic-config"
     )
     return {_GENRM_DEFAULT_INSTANCE_KEY: instance}
 
