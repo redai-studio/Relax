@@ -24,6 +24,7 @@ from relax.utils.data.image_refs import MULTIMODAL_PAYLOAD_FIELDS
 from relax.utils.env import Envs
 from relax.utils.opd.opd_utils import iter_opd_cp_float_fields
 from relax.utils.timer import Timer, timer
+from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, decode_metadata_groups
 
 
 logger = logging.getLogger(__name__)
@@ -1172,7 +1173,9 @@ def get_data_from_transfer_queue(
         for k, v in rollout_data.items():
             # Keep scalar metadata as Python values across the TensorDict boundary,
             # including NestedTensor values reconstructed by TransferQueue.
-            if k == "agentic_group_ids":
+            if k == METADATA_GROUP_FIELD:
+                new_rollout_data[k] = decode_metadata_groups(list(v.unbind(0)))
+            elif k == "agentic_group_ids":
                 from relax.utils.agentic_obs.records import decode_group_ids
 
                 new_rollout_data[k] = decode_group_ids(v)

@@ -63,6 +63,110 @@ def _make_args(global_batch_size=4, max_tokens_per_gpu=128, num_rollout=1):
     )
 
 
+def _extract_metric_labels(row):
+    return {"domain": row["metadata"]["domain"]}
+
+
+def test_sft_heldout_read_preserves_existing_custom_dataset_override(tmp_path):
+    import struct
+
+    from examples.retool.sft_dataset import AuthorMaskedSFTDataset
+    from relax.components.sft import SFT
+
+    tokens, mask = tmp_path / "tokens.bin", tmp_path / "mask.bin"
+    tokens.write_bytes(struct.pack("<4I", 1, 2, 3, 9))
+    mask.write_bytes(bytes([0, 1, 1, 1]))
+    row = dict(
+        positions=4,
+        tokens_path=str(tokens),
+        mask_path=str(mask),
+        token_offset=0,
+        mask_offset=0,
+        assistant_loss_tokens=3,
+        eos_token_id=9,
+        supervised_assistant_EOS=1,
+    )
+    path = tmp_path / "author.jsonl"
+    path.write_text((json.dumps(row) + "\n") * 2)
+    dataset = AuthorMaskedSFTDataset(str(path), capacity=8, prefetch_max_cached=0)
+    cls = SFT.func_or_class
+    service = cls.__new__(cls)
+    service._dataset, service._eval_indices, service._eval_dataset = dataset, (1, 0), None
+    try:
+        samples = service._build_eval_batches()
+        assert [sample.source_idx for sample in samples] == [1, 0]
+        assert [sample.tokens.tolist() for sample in samples] == [[1, 2, 3, 9]] * 2
+        assert [sample.loss_mask.tolist() for sample in samples] == [[0, 1, 1, 1]] * 2
+    finally:
+        dataset.stop()
+
+
+@pytest.mark.parametrize("eval_mode", ["separate", "split", "remote-split"])
+def test_sft_eval_skips_training_group_extraction(tmp_path, monkeypatch, eval_mode):
+    from relax.components import sft as sft_module
+    from relax.engine.sft.dataset.streaming import pack_samples_for_tq
+    from relax.utils import misc
+    from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, decode_metadata_groups
+    from tests.cpu.engine.sft.dataset.test_streaming import _FakeTokenizer
+
+    args = _make_args(global_batch_size=2)
+    args.sft_metric_groups = {"extractor": f"{__name__}._extract_metric_labels"}
+    train_path = tmp_path / "train.jsonl"
+    eval_path = tmp_path / "eval.jsonl"
+    train_indices, eval_indices = resolve_sft_split_indices(6, 2, args.seed)
+    rows = [
+        {
+            "messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}],
+            "metadata": {"domain": "math"},
+        }
+        for _ in range(6)
+    ]
+    eval_rows = [{**rows[i], "metadata": {"domain": 42}} for i in eval_indices]
+    if eval_mode == "separate":
+        args.eval_prompt_data = ["heldout", str(eval_path)]
+    else:
+        args.eval_size = 2
+        for i in eval_indices:
+            rows[i] = {**rows[i], "metadata": {"domain": 42}}
+    train_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    eval_path.write_text("".join(json.dumps(row) + "\n" for row in eval_rows))
+    args.prompt_data = str(train_path)
+    monkeypatch.setattr(sft_module, "prepare_model_maybe_update_args", lambda *a, **kw: None)
+    monkeypatch.setattr(sft_module.AutoTokenizer, "from_pretrained", lambda *a, **kw: _FakeTokenizer())
+    monkeypatch.setattr(sft_module, "ProcessorPool", lambda *a, **kw: None)
+    monkeypatch.setattr(sft_module, "_resolve_pad_token_ids_from_config", lambda *a, **kw: frozenset())
+    monkeypatch.setattr(sft_module, "print_first_sample", lambda **kw: None)
+    loader = MagicMock(wraps=misc.load_function)
+    monkeypatch.setattr(misc, "load_function", loader)
+    cls = sft_module.SFT.func_or_class
+    service = cls.__new__(cls)
+    service.config, service.step = args, 0
+    service._dataset = service._eval_dataset = service._eval_indices = None
+    service._batch_producers = []
+    service._train_size = 0
+    service._logger_instance = MagicMock()
+    service._should_use_remote_batch_producer = lambda: eval_mode == "remote-split"
+    service._init_remote_batch_producers = lambda: setattr(service, "_train_size", len(train_indices))
+    service._init_data_pipeline()
+    try:
+        assert loader.call_count == (0 if eval_mode == "remote-split" else 1)
+        if eval_mode != "remote-split":
+            train_samples, _ = service._dataset.get_batch(2)
+            payload = pack_samples_for_tq(train_samples)
+            assert decode_metadata_groups(payload[METADATA_GROUP_FIELD]) == [{"domain": "math"}] * 2
+        eval_samples = service._build_eval_batches()
+        assert len(eval_samples) == 2
+        assert all(sample.metric_groups is None for sample in eval_samples)
+        assert METADATA_GROUP_FIELD not in pack_samples_for_tq(eval_samples)
+        if eval_mode == "split":
+            with pytest.raises(ValueError, match="nonempty string"):
+                service._dataset._process_one(eval_indices[0])
+    finally:
+        service._dataset.stop()
+        if service._eval_dataset is not None:
+            service._eval_dataset.stop()
+
+
 def _patch_pipeline_dependencies(monkeypatch, n_samples: int = 8):
     fake_processed = [_make_processed(i) for i in range(n_samples)]
 

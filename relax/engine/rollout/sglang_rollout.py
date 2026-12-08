@@ -41,6 +41,7 @@ from relax.engine.rollout.request_permit import GenerationAborted, InferencePerm
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
 from relax.utils.async_utils import run
 from relax.utils.data.data import Dataset
+from relax.utils.data.data_utils import get_preencoded_text_prompt_ids
 from relax.utils.data.image_capture import (
     get_image_token_id,
     image_inputs,
@@ -416,6 +417,7 @@ async def _generate(
     if args.ci_test:
         assert isinstance(sample.prompt, str)
 
+    preencoded_prompt_ids = get_preencoded_text_prompt_ids(sample)
     state = GenerateState(args)
     opd_enabled = opd.is_opd_enabled(args, evaluation=evaluation)
     url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
@@ -441,7 +443,9 @@ async def _generate(
         image_inputs(sample.multimodal_inputs)
     from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
 
-    if is_kimi_k3_tokenizer(state.tokenizer):
+    if preencoded_prompt_ids is not None:
+        tokenizer_prompt_ids = preencoded_prompt_ids
+    elif is_kimi_k3_tokenizer(state.tokenizer):
         tokenizer_prompt_ids = encode_kimi_k3_rollout_prompt(
             state.tokenizer, sample.prompt, len((sample.multimodal_inputs or {}).get("images") or [])
         )
@@ -456,8 +460,9 @@ async def _generate(
     if image_sc:
         validate_image_features(sample.multimodal_inputs, sample.multimodal_train_inputs)
 
-    if len(sample.response) > 0:
-        sampling_params["max_new_tokens"] -= len(sample.tokens) - len(processor_prompt_ids)
+    # Generated tokens count even when detokenization produces no text.
+    prior_response_length = sample.response_length
+    sampling_params["max_new_tokens"] -= prior_response_length
 
     assert sampling_params["max_new_tokens"] >= 0, (
         f"max_new_tokens: {sampling_params['max_new_tokens']} should not be less than 0"
@@ -502,15 +507,15 @@ async def _generate(
             encoded_mm, _t_mm_encode = await _encode_multimodal_inputs(sample.multimodal_inputs)
         payload.update(encoded_mm)
 
-    # Use existing tokens for multi-turn or tokenize the new prompt
-    if len(sample.response) > 0:
+    # Resume with the exact rollout prefix, including any tokens that decoded to empty text.
+    if prior_response_length > 0:
         payload["input_ids"] = sample.rollout_tokens
     else:
         payload["input_ids"] = tokenizer_prompt_ids
         # Initialize sample.tokens for the first turn
-        if not sample.tokens:
+        if preencoded_prompt_ids is not None or not sample.tokens:
             sample.tokens = processor_prompt_ids
-        if not sample.rollout_tokens:
+        if preencoded_prompt_ids is not None or not sample.rollout_tokens:
             sample.rollout_tokens = tokenizer_prompt_ids
 
     if verify_image_prefix:
