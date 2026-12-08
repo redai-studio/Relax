@@ -349,7 +349,39 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                      if time.time() - start_time > TQ_CONTROLLER_GET_METADATA_TIMEOUT:
                          return BatchMeta.empty()
                      time.sleep(TQ_CONTROLLER_GET_METADATA_CHECK_INTERVAL)
-@@ -1785,6 +1847,29 @@
+@@ -1761,11 +1823,26 @@
+                     if field_name in partition.field_name_mapping
+                 ]
+                 if field_indices:
+-                    for i, global_idx in enumerate(batch_global_indexes):
+-                        if global_idx < partition.production_status.shape[0]:
+-                            sample_status = partition.production_status[global_idx, field_indices]
+-                            if torch.all(sample_status == 1):
+-                                production_status[i] = 1
++                    column_indexes = torch.tensor(
++                        field_indices, dtype=torch.long, device=partition.production_status.device
++                    )
++                    rows_per_chunk = max(1, min(65536, 1048576 // len(field_indices)))
++                    for start in range(0, batch_size, rows_per_chunk):
++                        valid_positions = [
++                            i
++                            for i in range(start, min(start + rows_per_chunk, batch_size))
++                            if batch_global_indexes[i] < partition.production_status.shape[0]
++                        ]
++                        if valid_positions:
++                            row_indexes = torch.tensor(
++                                [batch_global_indexes[i] for i in valid_positions],
++                                dtype=torch.long,
++                                device=partition.production_status.device,
++                            )
++                            sample_status = partition.production_status[row_indexes[:, None], column_indexes]
++                            production_status[valid_positions] = (
++                                torch.all(sample_status == 1, dim=1).to(dtype=torch.int8).cpu().numpy()
++                            )
+
+         custom_meta_dict = partition.get_custom_meta(batch_global_indexes)
+         custom_backend_meta = partition.get_field_custom_backend_meta(batch_global_indexes, data_fields)
+@@ -1785,6 +1862,29 @@
          return batch_meta
 
      def clear_partition(self, partition_id: str, clear_consumption: bool = True):
@@ -379,7 +411,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
          """
          Clear data for a specific partition (delete the whole partition).
 
-@@ -1835,6 +1920,10 @@
+@@ -1835,6 +1935,10 @@
          partition_ids: list[str],
          clear_consumption: bool = True,
      ):
@@ -390,7 +422,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
          """
          Clear meta for individual samples (preserving the partition).
 
-@@ -1887,6 +1976,7 @@
+@@ -1887,6 +1991,7 @@
                  continue
 
              # Clear data from partition
@@ -398,7 +430,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
              partition.clear_data(global_indexes_to_clear, clear_consumption)
 
              # Release the specific indexes from index manager
-@@ -2127,22 +2217,29 @@
+@@ -2127,22 +2232,29 @@
                  with monitor.measure(op_type="GET_META"):
                      params = request_msg.body
 
@@ -439,7 +471,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                      )
 
              elif request_msg.request_type == ZMQRequestType.NOTIFY_DATA_UPDATE:
-@@ -2382,12 +2479,18 @@
+@@ -2382,12 +2494,18 @@
                      partition_id = params["partition_id"]
                      create = params["create"]
 
@@ -460,7 +492,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
                      )
 
              elif request_msg.request_type == ZMQRequestType.KV_RETRIEVE_KEYS:
-@@ -2485,17 +2588,21 @@
+@@ -2485,17 +2603,21 @@
              Exception: If serialization or file I/O fails.
          """
          try:
@@ -493,7 +525,7 @@ diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
              with open(path, "wb") as f:
                  pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
              logger.info(f"[{self.controller_id}]: dumped to {path}")
-@@ -2515,16 +2622,24 @@
+@@ -2515,16 +2637,24 @@
              with open(path, "rb") as f:
                  state = pickle.load(f)
 
