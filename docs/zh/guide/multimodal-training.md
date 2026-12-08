@@ -90,9 +90,11 @@ SFT producer                         Vision training rank
 
 ### WDM 图片包
 
-训练使用 `wdm-media-bundle-tar-v1` 数据集时，可以在消息图片或配置的图片列中使用 `wdm-bundle://` URI。将 `WDM_MEDIA_BUNDLE_ROOTS` 设为包含各图包 ID 子目录的挂载路径。可以在启动训练前导出环境变量，也可以写入 Ray 运行时环境的 `env_vars`。Producer 和负责重建像素的 vision rank 都需要能访问同一份分片。
+训练使用 `wdm-media-bundle-tar-v1` 数据集时，可以在消息图片或配置的图片列中使用 `wdm-bundle://` URI。启动前导出 `WDM_MEDIA_BUNDLE_ROOTS`，或写入 Ray 运行时环境的 `env_vars`。该变量接受一个目录或用冒号分隔的多个目录，每个目录下按图包 ID 存放分片。
 
-Relax 按 URI 指定的偏移和长度读取 `<root>/<bundle_id>/shards/<shard>.tar`。分片需要保持未压缩且内容不变，这样同一个 URI 才能持续指向同一段图片字节。
+Relax 按顺序查找 `<root>/<bundle_id>/shards/<shard>.tar`，仅在分片缺失时查找下一个目录。要优先读本地 NVMe，先在各参与节点准备分片，再把本地目录放在共享目录之前。各副本须一致、未压缩，且训练期间不可修改。每个进程缓存已打开的分片及文件大小。
+
+训练每次读取都会检查字节范围，默认关闭图片内容的 SHA-256 校验。训练前验证本地副本时，可使用与训练相同的目录列表，对每个唯一 URI 调用 `relax.utils.multimodal.media_bundle.read_bundle_image_bytes(uri, verify_sha256=True)`。
 
 ### 性能观察与排查
 

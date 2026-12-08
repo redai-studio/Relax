@@ -1,9 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import errno
 import os
 import re
+from collections import OrderedDict
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from relax.utils.env import Envs
@@ -18,6 +22,90 @@ _OPTIONAL_FIELDS = {"w", "h"}
 _MAX_IMAGE_BYTES = 64 * 1024 * 1024
 
 
+_SHARD_CACHE_SIZE = 16
+
+
+@dataclass
+class _Shard:
+    fd: int
+    size: int
+    readers: int = 0
+
+
+class _ShardCache:
+    """Keep immutable shards open without closing a descriptor in use."""
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.entries: OrderedDict[Path, _Shard] = OrderedDict()
+        self.open_fds: set[int] = set()
+        os.register_at_fork(
+            before=self.lock.acquire,
+            after_in_parent=self.lock.release,
+            after_in_child=self._reset_after_fork,
+        )
+
+    def _reset_after_fork(self) -> None:
+        try:
+            for fd in self.open_fds:
+                os.close(fd)
+            self.open_fds.clear()
+            self.entries.clear()
+        finally:
+            self.lock.release()
+
+    def _close(self, fd: int) -> None:
+        self.open_fds.remove(fd)
+        os.close(fd)
+
+    def acquire(self, path: Path) -> _Shard:
+        with self.lock:
+            shard = self.entries.get(path)
+            if shard is not None:
+                self.entries.move_to_end(path)
+            else:
+                fd = os.open(path, os.O_RDONLY)
+                try:
+                    shard = _Shard(fd, os.fstat(fd).st_size)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self.open_fds.add(fd)
+                if len(self.entries) == _SHARD_CACHE_SIZE:
+                    _, old_shard = self.entries.popitem(last=False)
+                    if not old_shard.readers:
+                        self._close(old_shard.fd)
+                self.entries[path] = shard
+            shard.readers += 1
+            return shard
+
+    def release(self, path: Path, shard: _Shard, *, stale: bool) -> None:
+        with self.lock:
+            shard.readers -= 1
+            if stale and self.entries.get(path) is shard:
+                del self.entries[path]
+            if not shard.readers and self.entries.get(path) is not shard:
+                self._close(shard.fd)
+
+
+_SHARDS = _ShardCache()
+
+
+def _pread_exact(fd: int, offset: int, length: int, label: str) -> bytes:
+    data = os.pread(fd, length, offset)
+    if len(data) == length:
+        return data
+
+    chunks = bytearray()
+    while data:
+        chunks.extend(data)
+        remaining = length - len(chunks)
+        if not remaining:
+            return bytes(chunks)
+        data = os.pread(fd, remaining, offset + len(chunks))
+    raise OSError(f"{label}: unexpected EOF at offset {offset + len(chunks)}, expected {length} bytes")
+
+
 def _read_uint(query: dict[str, str], key: str, label: str) -> int:
     value = query[key]
     if not _UNSIGNED_INT.fullmatch(value):
@@ -25,7 +113,7 @@ def _read_uint(query: dict[str, str], key: str, label: str) -> int:
     return int(value)
 
 
-def read_bundle_image_bytes(uri: str) -> bytes:
+def read_bundle_image_bytes(uri: str, *, verify_sha256: bool = False) -> bytes:
     """Read one image from a mounted, uncompressed WDM tar shard."""
     parsed = urlsplit(uri)
     bundle_id = parsed.netloc
@@ -58,18 +146,32 @@ def read_bundle_image_bytes(uri: str) -> bytes:
     ):
         raise ValueError(f"{label}: w and h must both be positive when provided")
 
-    root = Envs.WDM_MEDIA_BUNDLE_ROOTS
-    if not root:
-        raise ValueError(f"{label}: set WDM_MEDIA_BUNDLE_ROOTS to the mounted bundle root")
-    path = Path(root) / bundle_id / "shards" / shard
-    with path.open("rb") as stream:
-        fd = stream.fileno()
-        shard_size = os.fstat(fd).st_size
-        if offset + length > shard_size:
-            raise ValueError(f"{label}: range offset={offset}, length={length} exceeds shard size {shard_size}")
-        raw = os.pread(fd, length, offset)
-    if len(raw) != length:
-        raise OSError(f"{label}: short read at offset {offset}: expected {length} bytes, got {len(raw)}")
-    if sha256(raw).hexdigest() != query["sha256"]:
+    roots = (Envs.WDM_MEDIA_BUNDLE_ROOTS or "").split(os.pathsep)
+    roots = [root for root in roots if root]
+    if not roots:
+        raise ValueError(f"{label}: set WDM_MEDIA_BUNDLE_ROOTS to the mounted bundle roots")
+
+    for root in roots:
+        path = Path(root).absolute() / bundle_id / "shards" / shard
+        try:
+            opened = _SHARDS.acquire(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        break
+    else:
+        raise FileNotFoundError(f"{label}: shard missing from all configured bundle roots")
+
+    stale = False
+    try:
+        if offset + length > opened.size:
+            raise ValueError(f"{label}: range offset={offset}, length={length} exceeds shard size {opened.size}")
+        raw = _pread_exact(opened.fd, offset, length, label)
+    except OSError as exc:
+        stale = exc.errno == errno.ESTALE
+        raise
+    finally:
+        _SHARDS.release(path, opened, stale=stale)
+
+    if verify_sha256 and sha256(raw).hexdigest() != query["sha256"]:
         raise ValueError(f"{label}: SHA-256 mismatch at offset {offset}, length={length}")
     return raw

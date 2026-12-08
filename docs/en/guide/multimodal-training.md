@@ -90,9 +90,11 @@ File errors depend on the stage. Producer read or processing failures follow `--
 
 ### WDM Media Bundles
 
-Use `wdm-bundle://` URIs in message images or the configured image column to train from a `wdm-media-bundle-tar-v1` dataset. Set `WDM_MEDIA_BUNDLE_ROOTS` to the mounted directory containing the bundle IDs. You can export it before starting training or set it under `env_vars` in the Ray runtime environment. The producer and any vision ranks rebuilding pixels must have access to the same shards.
+Use `wdm-bundle://` URIs in message images or the configured image column to train from a `wdm-media-bundle-tar-v1` dataset. Set `WDM_MEDIA_BUNDLE_ROOTS` before training or in Ray's runtime `env_vars`. The value accepts a single directory or a colon-separated list of directories containing the bundle IDs.
 
-Relax reads the byte range in each URI from `<root>/<bundle_id>/shards/<shard>.tar`. Keep the shards uncompressed and immutable so that each URI continues to identify the same bytes.
+Relax looks for `<root>/<bundle_id>/shards/<shard>.tar` in order and moves to the next root only when the shard is missing. To prefer local NVMe, stage the shards on each participating node and list the local root before the shared root. Keep all copies identical, uncompressed, and immutable during training. Each process caches open shards and their sizes.
+
+Training checks the byte range on every read. Payload SHA-256 verification is off by default. To verify a staged copy before training, call `relax.utils.multimodal.media_bundle.read_bundle_image_bytes(uri, verify_sha256=True)` for each unique URI against the same root list used for training.
 
 ### Performance Observation and Troubleshooting
 

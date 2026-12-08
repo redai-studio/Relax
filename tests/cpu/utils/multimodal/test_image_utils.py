@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 import errno
+import os
 import tarfile
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from typing import BinaryIO
 from unittest.mock import Mock
 from urllib.parse import urlencode
@@ -94,8 +97,10 @@ def test_load_image_rejects_wdm_bundle_checksum_mismatch(bundle_images: list[tup
     uri, payload = bundle_images[0]
     wrong_digest = sha256(bundle_images[1][1]).hexdigest()
 
+    changed_uri = uri.replace(sha256(payload).hexdigest(), wrong_digest)
+    assert load_image(changed_uri).tobytes() == load_image(uri).tobytes()
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        load_image(uri.replace(sha256(payload).hexdigest(), wrong_digest))
+        load_image(changed_uri, verify_bundle_sha256=True)
 
 
 def test_load_image_retries_transient_wdm_bundle_read(
@@ -118,14 +123,99 @@ def test_load_image_retries_transient_wdm_bundle_read(
     assert read.call_count == 2
 
 
-def test_load_image_rejects_short_wdm_bundle_read(
+def test_load_image_completes_short_wdm_bundle_read(
+    bundle_images: list[tuple[str, bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri, payload = bundle_images[0]
+    pread = media_bundle.os.pread
+    monkeypatch.setattr(media_bundle.os, "pread", lambda fd, length, offset: pread(fd, min(length, 17), offset))
+
+    with Image.open(BytesIO(payload)) as expected:
+        assert load_image(uri, verify_bundle_sha256=True).tobytes() == expected.tobytes()
+
+
+def test_load_image_rejects_unexpected_wdm_bundle_eof(
     bundle_images: list[tuple[str, bytes]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pread = media_bundle.os.pread
-    monkeypatch.setattr(media_bundle.os, "pread", lambda fd, length, offset: pread(fd, length - 1, offset))
 
-    with pytest.raises(OSError, match="short read"):
+    def truncate_read(fd: int, length: int, offset: int) -> bytes:
+        return pread(fd, 1, offset) if offset == 512 else b""
+
+    monkeypatch.setattr(media_bundle.os, "pread", truncate_read)
+    with pytest.raises(OSError, match="unexpected EOF at offset 513"):
         load_image(bundle_images[0][0])
+
+
+def test_load_image_prefers_local_wdm_shard_and_falls_back_only_when_missing(
+    bundle_images: list[tuple[str, bytes]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri, _ = bundle_images[0]
+    local = tmp_path / "local"
+    shard_path = local / "Test.Bundle-1" / "shards" / "shard-00000.tar"
+    shard_path.parent.mkdir(parents=True)
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", os.pathsep.join((str(local), str(tmp_path))))
+    assert load_image(uri).size == (3, 2)
+
+    shard_path.write_bytes(b"truncated")
+    with pytest.raises(ValueError, match="exceeds shard size"):
+        load_image(uri)
+
+
+def test_load_image_reopens_stale_wdm_shard_and_reuses_replacement(
+    bundle_images: list[tuple[str, bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = (uri for uri, _ in bundle_images)
+    assert load_image(first).size == (3, 2)
+    pread = media_bundle.os.pread
+    open_shard = Mock(wraps=media_bundle.os.open)
+
+    def read_shard(fd: int, length: int, offset: int) -> bytes:
+        if read.call_count == 1:
+            raise OSError(errno.ESTALE, "stale shard")
+        return pread(fd, length, offset)
+
+    read = Mock(side_effect=read_shard)
+    monkeypatch.setattr(media_bundle.os, "open", open_shard)
+    monkeypatch.setattr(media_bundle.os, "pread", read)
+    monkeypatch.setattr(image_utils.time, "sleep", Mock())
+    assert load_image(first).size == (3, 2)
+    assert load_image(second).size == (2, 3)
+    assert open_shard.call_count == 1
+
+
+def test_load_image_keeps_wdm_fd_alive_during_cache_eviction(
+    bundle_images: list[tuple[str, bytes]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri, _ = bundle_images[0]
+    shard = tmp_path / "Test.Bundle-1" / "shards" / "shard-00000.tar"
+    entered, resume = Event(), Event()
+    pread = media_bundle.os.pread
+    held_fds: list[int] = []
+
+    def read_shard(fd: int, length: int, offset: int) -> bytes:
+        if not entered.is_set():
+            held_fds.append(fd)
+            entered.set()
+            assert resume.wait(timeout=5)
+        return pread(fd, length, offset)
+
+    monkeypatch.setattr(media_bundle.os, "pread", read_shard)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(load_image, uri)
+        try:
+            assert entered.wait(timeout=5)
+            for index in range(media_bundle._SHARD_CACHE_SIZE):
+                alternate = shard.with_name(f"alternate-{index}.tar")
+                alternate.hardlink_to(shard)
+                assert load_image(uri.replace(shard.name, alternate.name)).size == (3, 2)
+        finally:
+            resume.set()
+        assert pending.result(timeout=5).size == (3, 2)
+
+    with pytest.raises(OSError) as error:
+        os.fstat(held_fds[0])
+    assert error.value.errno == errno.EBADF
 
 
 def test_get_resize_height_width_downscales_and_aligns_to_scale_factor():
