@@ -68,7 +68,10 @@ def _base_args(**overrides):
         enable_affinity=True,
         rollout_num_gpus=8,
         teacher_num_gpus_per_engine=None,
+        teacher_hf_checkpoint=None,
         opd_teacher_key=None,
+        opd_teacher_routes=None,
+        opd_teacher_delta_dir=None,
         resource={"actor": [1, 16], "rollout": [1, 8], "teacher": [1, 8]},
     )
     defaults.update(overrides)

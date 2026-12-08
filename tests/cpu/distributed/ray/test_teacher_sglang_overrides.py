@@ -12,6 +12,9 @@ from relax.utils.opd.opd_utils import (
 
 def test_teacher_mem_fraction_is_projected_to_engine_args():
     args = SimpleNamespace(
+        opd_teacher_delta_dir=None,
+        opd_teacher_routes=None,
+        opd_teacher_key=None,
         teacher_hf_checkpoint="/teacher",
         teacher_sglang_mem_fraction_static=0.73,
         sglang_mem_fraction_static=0.42,

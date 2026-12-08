@@ -14,6 +14,10 @@ from relax.utils.http_utils import router_worker_base_url
 
 @pytest.fixture()
 def sglang_engine_module(monkeypatch):
+    # Publication adapters share process-global configuration. Load them before
+    # substituting the server/process boundaries so no dependency caches test Envs.
+    importlib.import_module("relax.distributed.replay_manager.backend.sglang")
+
     ray = ModuleType("ray")
     ray.get_runtime_context = lambda: SimpleNamespace(get_actor_id=lambda: "replacement-actor")
     monkeypatch.setitem(sys.modules, "ray", ray)

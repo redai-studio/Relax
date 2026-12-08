@@ -185,7 +185,9 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
         pipeline_model_parallel_size=8 if case in ("vl_with_images", "vl_images_opt_out") else 4,
         is_vl_model=case.startswith("vl_"),
         use_opd=False,
+        train_backend="megatron",
         use_rollout_indexer_replay=False,
+        opd_fkl_entropy_gate=False,
     )
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 1)

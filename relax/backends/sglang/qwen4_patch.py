@@ -8,9 +8,6 @@ import json
 from pathlib import Path
 
 
-_DUMMY_FREQS = {}
-
-
 def is_qwen4_moe_model(model_path: str | None) -> bool:
     """Return True if ``model_path`` is a local ``qwen4_moe`` checkpoint."""
     if not model_path:
@@ -42,12 +39,10 @@ def _normalize_qwen4_moe(config_dict: dict, exp_cls, exp_text_cls, exp_vision_cl
 
 def apply_patch() -> None:
     """Install Qwen4-35B-A3B SGLang runtime hooks (idempotent)."""
-    import torch
-    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import rope_tail_fake_quant_fp4
     from sglang.srt.configs import qwen4_exp as qwen4_exp_cfg
     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
     from sglang.srt.models.qwen3_5 import Qwen3_5ForConditionalGeneration
-    from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer, Qwen4ExpForConditionalGeneration
+    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
     from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
     from sglang.srt.utils.hf_transformers.common import _CONFIG_REGISTRY
     from transformers import AutoConfig
@@ -77,31 +72,20 @@ def apply_patch() -> None:
 
     # The language model already implements Qwen3.5's gated QKV, GDN and
     # MoE LoRA geometry. Expose it on the VLM wrapper for the adapter pool.
-    Qwen4ExpForConditionalGeneration.supported_lora_modules = Qwen3_5ForConditionalGeneration.supported_lora_modules
-    Qwen4ExpForConditionalGeneration.get_hidden_dim = Qwen3_5ForConditionalGeneration.get_hidden_dim
+    Qwen4ExpForConditionalGeneration.supported_lora_modules = [
+        *Qwen3_5ForConditionalGeneration.supported_lora_modules,
+        "in_proj_ba",
+    ]
 
-    # 2. QSA FP4 K/V fake-quantization for published qwen4_moe checkpoints
-    orig_layer_init = Qwen4ExpAttentionDecoderLayer.__init__
-    orig_prepare = Qwen4ExpAttentionDecoderLayer._prepare_qkv_gate
+    def _get_hidden_dim(self, module_name, layer_idx):
+        if module_name == "in_proj_ba":
+            config = self.model.config
+            return config.hidden_size, 2 * config.linear_num_value_heads
+        return Qwen3_5ForConditionalGeneration.get_hidden_dim(self, module_name, layer_idx)
 
-    @functools.wraps(orig_layer_init)
-    def _patched_layer_init(self, config, *args, **kwargs):
-        orig_layer_init(self, config, *args, **kwargs)
-        self.qwen4_fp4_kv = getattr(config, "source_model_type", None) == "qwen4_moe"
+    Qwen4ExpForConditionalGeneration.get_hidden_dim = _get_hidden_dim
 
-    @functools.wraps(orig_prepare)
-    def _patched_prepare(self, *args, **kwargs):
-        q, k, v, gate = orig_prepare(self, *args, **kwargs)
-        if self.qwen4_fp4_kv:
-            freqs = _DUMMY_FREQS.setdefault(k.device, torch.empty((1, 1), dtype=torch.complex64, device=k.device))
-            k = rope_tail_fake_quant_fp4(k.reshape(-1, self.head_dim), freqs, 0, compressed_kv=True).reshape_as(k)
-            v = rope_tail_fake_quant_fp4(v.reshape(-1, self.head_dim), freqs, 0, compressed_kv=True).reshape_as(v)
-        return q, k, v, gate
-
-    Qwen4ExpAttentionDecoderLayer.__init__ = _patched_layer_init
-    Qwen4ExpAttentionDecoderLayer._prepare_qkv_gate = _patched_prepare
-
-    # 3. Forward pre-tokenized input_ids for Qwen4VLProcessor.
+    # 2. Forward pre-tokenized input_ids for Qwen4VLProcessor.
     # Preserve chat control-token boundaries when the processor expands vision pads.
     orig_combine = QwenVLImageProcessor.process_and_combine_mm_data_async
 
@@ -113,7 +97,7 @@ def apply_patch() -> None:
 
     QwenVLImageProcessor.process_and_combine_mm_data_async = _patched_combine
 
-    # 4. Preserve native chat-template IDs for Qwen4Tokenizer in OpenAI serving
+    # 3. Preserve native chat-template IDs for Qwen4Tokenizer in OpenAI serving
     orig_chat_init = OpenAIServingChat.__init__
     orig_engine_prompt = OpenAIServingChat._engine_prompt
 

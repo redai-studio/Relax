@@ -232,9 +232,9 @@ def validate_fsdp_turbo_args(args) -> None:
         problems.append("only --loss-type sft and policy_loss are supported")
     if not args.colocate:
         problems.append("--colocate is required (fsdp_turbo is colocate-only)")
-    if getattr(args, "fully_async", False):
+    if args.fully_async:
         problems.append("--fully-async is not supported")
-    if getattr(args, "hybrid", False):
+    if args.hybrid:
         problems.append("--hybrid is not supported")
     if args.sft_predict_interval is not None:
         problems.append("--sft-predict-interval is not supported (SFT on fsdp_turbo runs no rollout service)")
@@ -253,13 +253,13 @@ def validate_fsdp_turbo_args(args) -> None:
             problems.append("fsdp_turbo weight synchronization requires --sglang-dp-size 1")
         if int(getattr(args, "sglang_attn_dp_size", 1) or 1) != 1:
             problems.append("fsdp_turbo weight synchronization requires --sglang-attn-dp-size 1")
-        rows = int(getattr(args, "rollout_batch_size", 0) or 0) * int(getattr(args, "n_samples_per_prompt", 1) or 1)
+        rows = int(args.rollout_batch_size or 0) * int(args.n_samples_per_prompt or 1)
         if rows != int(args.global_batch_size or rows):
             problems.append(
                 "fsdp_turbo requires rollout_batch_size * n_samples_per_prompt == global_batch_size "
                 "(one optimizer batch per rollout)"
             )
-        if getattr(args, "advantage_estimator", "grpo") != "grpo":
+        if args.advantage_estimator != "grpo":
             problems.append("only --advantage-estimator grpo is implemented for fsdp_turbo RL")
         for name in ("normalize_advantages", "use_tis", "use_opd", "use_opsm", "custom_pg_loss_reducer_function_path"):
             if getattr(args, name, False):

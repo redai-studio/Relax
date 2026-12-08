@@ -24,7 +24,7 @@ def interval_is_due(args: Namespace, interval: int | str | None, completed_steps
 
 
 def should_save_checkpoint(args: Namespace, completed_steps: int) -> bool:
-    if getattr(args, "save", None) is None or completed_steps <= 0:
+    if args.save is None or completed_steps <= 0:
         return False
     interval = args.save_interval
     return bool(

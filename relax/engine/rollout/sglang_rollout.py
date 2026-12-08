@@ -1233,6 +1233,7 @@ async def _generate_rollout_async(
                     metric_gatherer.on_dynamic_filter_drop(reason=dynamic_filter_output.reason)
                     state.remaining_batch_size -= 1
                     continue
+                metric_gatherer.on_group_accepted()
 
             # Commit completed groups up to the target. Surplus and aborted
             # groups may survive this step only in explicit off-policy modes.
@@ -1432,6 +1433,7 @@ async def _generate_rollout_async(
                 await replay_data_manager.discard_async(group)
                 metric_gatherer.on_dynamic_filter_drop(reason=dynamic_filter_output.reason)
                 continue
+            metric_gatherer.on_group_accepted()
         aborted_samples.append(group)
     if aborted_samples:
         logger.info(
@@ -1466,6 +1468,8 @@ async def _generate_rollout_async(
         f"aborted={len(aborted_samples) - len(carried_surplus)}"
     )
 
+    delivered_groups = total_transfer_samples
+
     # When dynamic global batch size is enabled, extract fully-completed groups
     # from aborted_samples and send them to training instead of carrying over.
     if args.partial_rollout and args.use_dynamic_global_batch_size:
@@ -1495,10 +1499,12 @@ async def _generate_rollout_async(
                 )
                 transfer_tasks.append(transfer_task)
                 await asyncio.shield(transfer_task)
+                delivered_groups += len(accepted)
             logger.info(f"Transferred {len(accepted)} extra completed groups to training ")
 
     global CURRENT_ROLLOUT_BATCH
     filter_metrics = metric_gatherer.collect()
+    filter_metrics["rollout/groups_delivered"] = delivered_groups
     if teacher_routing_enabled:
         filter_metrics.update(state.opd_manager.response_stats.metrics())
     if CURRENT_ROLLOUT_BATCH:

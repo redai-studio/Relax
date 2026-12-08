@@ -77,6 +77,7 @@ def test_train_one_step_counts_each_logical_microbatch_once(
         use_rollout_indexer_replay=replay,
         uses_unsplit_forward=False,
         use_dynamic_batch_size=False,
+        opd_fkl_entropy_gate=False,
     )
     batch = {
         "full_loss_masks": None,

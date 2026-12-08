@@ -17,6 +17,7 @@ the same order. They never gate a collective behind a rank check.
 
 import torch
 import torch.distributed as dist
+from transformers import PretrainedConfig
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.engine.lora_versions.identity import AdapterSnapshot, snapshot_adapter
@@ -51,6 +52,7 @@ class LoraAdapterSync:
     def __init__(self, args, model) -> None:
         self.args = args
         self.model = model
+        self.model_type = PretrainedConfig.get_config_dict(args.hf_checkpoint)[0]["model_type"]
         self.bridge = None
         self.prev_state: dict[str, torch.Tensor] | None = None
         self.base_sync_done = False
@@ -89,7 +91,9 @@ class LoraAdapterSync:
         return build_hf_peft_config_dict(
             lora_rank=self.args.lora_rank,
             lora_alpha=self.args.lora_alpha,
-            target_modules=convert_megatron_to_sglang_target_modules(self.args.lora_target_modules),
+            target_modules=convert_megatron_to_sglang_target_modules(
+                self.args.lora_target_modules, model_type=self.model_type
+            ),
             lora_dropout=self.args.lora_dropout,
         )
 
@@ -121,7 +125,7 @@ class LoraAdapterSync:
                 item.param_name: item.weight.detach().cpu()
                 for item in bridge.export_adapter_weights(self.model, cpu=True, show_progress=False)
             }
-        return repack_gdn_adapter_for_sglang(exported)
+        return repack_gdn_adapter_for_sglang(exported, model_type=self.model_type)
 
     def export_snapshot(
         self, all_params: dict, version_id: int, *, base_fingerprint: str, all_gather: bool = False

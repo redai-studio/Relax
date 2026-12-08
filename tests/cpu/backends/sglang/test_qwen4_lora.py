@@ -42,6 +42,7 @@ def test_qwen4_lora_uses_gated_attention_gdn_and_moe_dimensions():
         "o_proj": (32, 32),
         "in_proj_qkvz": (32, 96),  # Q/K: 2*2*8; V/Z: 2*4*8.
         "out_proj": (32, 32),
+        "in_proj_ba": (32, 8),  # Two gates, one row per value head.
         "gate_up_proj": (32, 16),  # Shared expert, not routed-expert width.
         "down_proj": (8, 32),
         "gate_up_proj_moe": (32, 32),

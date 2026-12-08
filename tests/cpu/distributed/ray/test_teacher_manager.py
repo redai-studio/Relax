@@ -52,6 +52,9 @@ def _make_teacher_manager(monkeypatch, *, num_replicas=1, gpus_per_replica=16, s
 
     monkeypatch.setattr(teacher_manager_module.MultiEngineManager, "__init__", skip_engine_init)
     args = SimpleNamespace(
+        opd_teacher_delta_dir=None,
+        opd_teacher_routes=None,
+        opd_teacher_key=None,
         num_gpus_per_node=8,
         megatron_to_hf_mode="raw",
         rollout_num_gpus=80,

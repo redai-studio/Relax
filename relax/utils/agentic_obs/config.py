@@ -131,7 +131,7 @@ def resolve_agentic_obs_config(args: Optional[Namespace]) -> Optional[AgenticObs
     return AgenticObsConfig(
         root=Path(str(root_dir)) / str(run_id),
         run_id=str(run_id),
-        dump_media=bool(getattr(args, "dump_agentic_obs_media", False)),
+        dump_media=bool(args.dump_agentic_obs_media),
     )
 
 

@@ -227,23 +227,24 @@ class TestCheckpointModeDetection:
 # ---------------------------------------------------------------------------
 
 
-def _make_sync(save="/data/run"):
+def _make_sync(tmp_path, model_type="qwen3", save="/data/run"):
     # The helper imports relax.backends.megatron.misc_utils; skip if unavailable.
     lora_adapter_sync = pytest.importorskip("relax.backends.megatron.weight_update.lora_adapter_sync")
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     args = SimpleNamespace(
         lora_rank=8,
         lora_alpha=16,
         lora_dropout=0.05,
         lora_target_modules=["linear_qkv", "linear_proj"],
         save=save,
-        hf_checkpoint="/models/base",
+        hf_checkpoint=str(tmp_path),
     )
     return lora_adapter_sync.LoraAdapterSync(args, model=None)
 
 
 class TestConfigDict:
-    def test_config_dict_shape(self):
-        cd = _make_sync().config_dict()
+    def test_config_dict_shape(self, tmp_path):
+        cd = _make_sync(tmp_path).config_dict()
         assert cd["r"] == 8
         assert cd["lora_alpha"] == 16
         assert cd["lora_dropout"] == 0.05
@@ -251,16 +252,21 @@ class TestConfigDict:
         assert cd["task_type"] == "CAUSAL_LM"
         assert cd["bias"] == "none"
 
-    def test_config_dict_converts_target_modules_to_engine_flavor(self):
+    def test_config_dict_converts_target_modules_to_engine_flavor(self, tmp_path):
         # Canonical Megatron names must be expanded to the leaf names SGLang matches by.
-        cd = _make_sync().config_dict()
+        cd = _make_sync(tmp_path).config_dict()
         assert "linear_qkv" not in cd["target_modules"]
         assert {"q_proj", "k_proj", "v_proj", "o_proj"}.issubset(set(cd["target_modules"]))
 
+    def test_native_qwen4_config_preserves_gdn_gate_targets(self, tmp_path):
+        sync = _make_sync(tmp_path, model_type="qwen4_moe")
+        sync.args.lora_target_modules = ["in_proj"]
+        assert sync.config_dict()["target_modules"] == ["in_proj_qkvz", "in_proj_ba"]
+
 
 class TestInitialState:
-    def test_fresh_sync_state(self):
-        h = _make_sync()
+    def test_fresh_sync_state(self, tmp_path):
+        h = _make_sync(tmp_path)
         assert h.base_sync_done is False
         assert h.adapter_loaded is False
         assert h.prev_state is None

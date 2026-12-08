@@ -342,6 +342,7 @@ def test_chunked_draws_and_checkpoint_resume_match_original(tokenizer, tmp_path)
         save=str(tmp_path / "save"),
         load=None,
         reward_key=None,
+        dump_agentic_obs_media=False,
     )
     Path(args.save).mkdir()
     source = ReToolAgenticDataSource(args)
