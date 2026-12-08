@@ -357,9 +357,7 @@ class AgenticResidentPipeline:
             metrics["rollout/groups_delivered"] = len(output.samples)
             if self.runtime_domain.teacher_routing_enabled:
                 metrics.update(self._opd_manager.response_stats.metrics())
-            if getattr(self.args, "agentic_program_admission", False) or getattr(
-                self.args, "agentic_session_lifecycle", False
-            ):
+            if self.args.agentic_program_admission or getattr(self.args, "agentic_session_lifecycle", False):
                 metrics.update(await self.runtime_domain.collect_agentic_kv_metrics())
             for key, value in _collect_agentic_metadata_metrics(samples).items():
                 metrics.setdefault(key, value)
@@ -856,7 +854,7 @@ class AgenticResidentPipeline:
 
     @property
     def _runtime_target(self) -> int | None:
-        return getattr(self.args, "agentic_runtime_groups", None)
+        return self.args.agentic_runtime_groups
 
     def _final_generation_step(self, context: _StepContext) -> bool:
         return context.final_backfill or context.rollout_id + 1 >= self.args.num_rollout
@@ -944,7 +942,7 @@ class AgenticResidentPipeline:
         return {
             "runtime_group_count": runtime,
             "runtime_group_target": self._runtime_target,
-            "prepare_group_limit": getattr(self.args, "agentic_prepare_groups", 16),
+            "prepare_group_limit": self.args.agentic_prepare_groups,
             "reward_inflight_group_count": max(0, len(self._active_group_tasks) - finished - runtime),
             "completed_buffer_group_count": len(self._finalized_groups) + complete,
             "completion_capacity_groups": self._runtime_target + self.args.rollout_batch_size,

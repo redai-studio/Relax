@@ -3804,7 +3804,7 @@ class AgenticSessionShard:
     def _native_replay_session_outcome(
         self, session: _SessionRecord, outcome: _SessionResultPayload
     ) -> dict[str, Any] | None:
-        if not getattr(self.args, "agentic_native_replay_dir", None):
+        if not self.args.agentic_native_replay_dir:
             return
         group = session.group
         try:

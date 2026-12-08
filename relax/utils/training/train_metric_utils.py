@@ -31,6 +31,8 @@ def log_perf_data_raw(
     timer_instance = Timer()
     log_dict_raw = deepcopy(timer_instance.log_dict())
     timer_instance.reset()
+    head_projection_tokens = getattr(timer_instance, "head_projection_tokens", None)
+    timer_instance.head_projection_tokens = None
 
     if not is_primary_rank:
         return
@@ -69,10 +71,12 @@ def log_perf_data_raw(
                 lora_rank=getattr(args, "lora_rank", 0),
                 freeze_params_name_list=getattr(args, "freeze_params_name_list", None),
                 only_train_params_name_list=getattr(args, "only_train_params_name_list", None),
+                qsa_indexer_loss_coeff=getattr(args, "qsa_indexer_loss_coeff", 0.0),
             )
             for name in ("enable_mtp_training", "mtp_num_layers", "mtp_detach_paths", "mtp_only_training"):
                 if hasattr(args, name):
                     estimate_kwargs[name] = getattr(args, name)
+            estimate_kwargs.update(head_projection_tokens or {})
             estimated_tflops, peak_tflops = flops_counter.estimate(**estimate_kwargs)
         except Exception as e:  # noqa: BLE001 - perf metrics are advisory
             logger.warning(
@@ -88,7 +92,12 @@ def log_perf_data_raw(
             infer_timers = ("log_probs", "ref_log_probs")
             if any(log_dict.get(f"perf/{name}_time", 0) > 0 for name in infer_timers):
                 # Frozen encoders still run during inference: train / 3 is wrong.
-                forward_tflops, _ = flops_counter.estimate(**estimate_kwargs, forward_only=True)
+                inference_kwargs = {
+                    key: value
+                    for key, value in estimate_kwargs.items()
+                    if key not in ("lm_head_tokens", "mtp_head_tokens")
+                }
+                forward_tflops, _ = flops_counter.estimate(**inference_kwargs, forward_only=True)
                 if math.isfinite(forward_tflops):
                     for name in infer_timers:
                         elapsed = log_dict.get(f"perf/{name}_time", 0)

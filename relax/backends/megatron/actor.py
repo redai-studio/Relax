@@ -490,7 +490,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self._sft_train_prefetch: Future[tuple[list, float]] | None = None
         self._sft_train_prefetch_rollout_id: int | None = None
         self._sft_train_prefetch_cancel: Event | None = None
-        if is_offline_mode(self.args) and getattr(self.args, "sft_train_data_prefetch", False):
+        if is_offline_mode(self.args) and self.args.sft_train_data_prefetch:
             self._sft_train_prefetch_executor = ThreadPoolExecutor(
                 max_workers=1,
                 thread_name_prefix="sft-tq-prefetch",

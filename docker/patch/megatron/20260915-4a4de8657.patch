@@ -1067,10 +1067,10 @@ index b3b829b..8e21e01 100644
  
  
 diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
-index 4bb6d954baec..a6a8d69a1f6c 100644
+index 4bb6d95..e127aac 100644
 --- a/megatron/core/ssm/gated_delta_net/gdn.py
 +++ b/megatron/core/ssm/gated_delta_net/gdn.py
-@@ -27,6 +27,7 @@
+@@ -27,6 +27,7 @@ from megatron.core.ssm.gated_delta_net.common import (
      get_parameter_local_cp,
      l2norm,
  )
@@ -1078,7 +1078,7 @@ index 4bb6d954baec..a6a8d69a1f6c 100644
  from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx_range_push
  
  
-@@ -35,6 +36,9 @@
+@@ -35,6 +36,9 @@ class GatedDeltaNet(_GDNBase):
  
      def _setup_variant_attrs(self):
          """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
@@ -1088,7 +1088,7 @@ index 4bb6d954baec..a6a8d69a1f6c 100644
          self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
          if self.config.deterministic_mode and self.gdn_pre_gated_delta_rule_fusion:
              raise ValueError(
-@@ -86,8 +90,15 @@
+@@ -86,8 +90,15 @@ class GatedDeltaNet(_GDNBase):
          """Compute the per-head log-decay g and the write strength beta."""
          # ``gate_feats`` arrives in ``in_proj_split_names`` order: beta, then alpha.
          beta, alpha = gate_feats
@@ -1106,7 +1106,7 @@ index 4bb6d954baec..a6a8d69a1f6c 100644
          return g, {"beta": beta.contiguous()}
  
      @jit_fuser
-@@ -100,7 +111,7 @@
+@@ -100,7 +111,7 @@ class GatedDeltaNet(_GDNBase):
          # Output gate. In the fused pre-GDR path, gate is a strided view of
          # qkvzba's Z channels. Keep it 4-D so this pointwise operation reads Z
          # through its strides instead of reshape() materializing a copy.
@@ -1115,7 +1115,7 @@ index 4bb6d954baec..a6a8d69a1f6c 100644
          y = y.to(x_dtype)
          return y
  
-@@ -307,7 +318,11 @@
+@@ -307,18 +318,49 @@ class GatedDeltaNet(_GDNBase):
          """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
          # Input projection
          nvtx_range_push(suffix="in_proj")
@@ -1127,8 +1127,54 @@ index 4bb6d954baec..a6a8d69a1f6c 100644
 +            qkvzba, _ = self.in_proj(hidden_states)
          nvtx_range_pop(suffix="in_proj")
  
-         qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
-@@ -368,21 +383,29 @@
+-        qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
+-            qkvzba,
+-            self.in_proj_split_sections,
+-            cp_size_headwise,
+-            cp_group_headwise,
+-            cu_seqlens_q,
+-            seq_len_post_headwise,
+-            packed_seq_params,
++        fuse_split_sections = (
++            tuple(self._get_feat_dim_split(cp_size_headwise))
++            if (
++                not self.gdn_pre_gated_delta_rule_fusion
++                and not self.config.deterministic_mode
++                and not getattr(self.config, "_relax_qwen35_optimized", False)
++                and cp_size_headwise > 1
++                and batch == 1
++                and packed_seq_params is not None
++                and packed_seq_params.qkv_format == "thd"
++                and qkvzba.is_cuda
++                and getattr(a2a_cp_to_hp, "_relax_supports_fused_split4", False)
++            )
++            else None
+         )
++        if fuse_split_sections is not None:
++            qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
++                qkvzba,
++                self.in_proj_split_sections,
++                cp_size_headwise,
++                cp_group_headwise,
++                cu_seqlens_q,
++                seq_len_post_headwise,
++                packed_seq_params,
++                split_sections=fuse_split_sections,
++            )
++        else:
++            qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
++                qkvzba,
++                self.in_proj_split_sections,
++                cp_size_headwise,
++                cp_group_headwise,
++                cu_seqlens_q,
++                seq_len_post_headwise,
++                packed_seq_params,
++            )
+ 
+         if self.gdn_pre_gated_delta_rule_fusion:
+             if cp_size_chunkwise > 1 and batch > 1:
+@@ -368,21 +410,29 @@ class GatedDeltaNet(_GDNBase):
                      "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. Padding "
                      "chunk-local causal-conv inputs can change later chunk numerics."
                  )
@@ -1169,7 +1215,7 @@ index 4bb6d954baec..a6a8d69a1f6c 100644
              **kernel_inputs,
              initial_state=None,
              output_final_state=False,
-@@ -424,7 +447,11 @@
+@@ -424,7 +474,11 @@ class GatedDeltaNet(_GDNBase):
  
          # Output projection
          nvtx_range_push(suffix="out_proj")
@@ -1182,17 +1228,28 @@ index 4bb6d954baec..a6a8d69a1f6c 100644
          nvtx_range_pop(suffix="out_proj")
  
          if self.recompute_norm_out and self.training:
-@@ -470,6 +497,10 @@
+@@ -470,10 +524,17 @@ class GatedDeltaNet(_GDNBase):
      ):
          """Prepare QKV, gate, beta, and decay tensors before the gated delta rule."""
  
+-        qkvzba = qkvzba.transpose(0, 1)
+-        qkv, gate, beta, alpha = torch.split(
+-            qkvzba, self._get_feat_dim_split(cp_size_headwise), dim=-1
+-        )
 +        if getattr(self.config, "_relax_qwen35_optimized", False):
 +            from relax.models.qwen3_5.gdn_preprocessing import pre
 +            return pre(self, qkvzba, batch, seq_len, cp_size_headwise,
 +                       cp_group_headwise, cu_seqlens_q, chunkwise_cp_context, packed_seq_params)
-         qkvzba = qkvzba.transpose(0, 1)
-         qkv, gate, beta, alpha = torch.split(
-             qkvzba, self._get_feat_dim_split(cp_size_headwise), dim=-1
++        if isinstance(qkvzba, tuple):
++            qkv, gate, beta, alpha = qkvzba
++        else:
++            qkvzba = qkvzba.transpose(0, 1)
++            qkv, gate, beta, alpha = torch.split(
++                qkvzba, self._get_feat_dim_split(cp_size_headwise), dim=-1
++            )
+         gate = gate.reshape(batch, seq_len, -1, self.value_head_dim)
+ 
+         nvtx_range_push(suffix="conv1d")
 diff --git a/megatron/core/ssm/gated_delta_net/gate_precision.py b/megatron/core/ssm/gated_delta_net/gate_precision.py
 new file mode 100644
 index 000000000000..719baf83f40f
@@ -12048,6 +12105,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/common.py b/megatron/core/ssm/gat
              key = key.repeat_interleave(repeat_factor, dim=2)
  
 diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
+index e127aac..08c4912 100644
 --- a/megatron/core/ssm/gated_delta_net/gdn.py
 +++ b/megatron/core/ssm/gated_delta_net/gdn.py
 @@ -5,6 +5,7 @@
@@ -12058,7 +12116,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_
  from functools import partial
  from typing import Optional
  
-@@ -60,6 +61,13 @@
+@@ -64,6 +65,13 @@ class GatedDeltaNet(_GDNBase):
          self.dt_bias_dim = self.num_v_heads_local_tp
          self.a_log_dim = self.num_v_heads_local_tp
  
@@ -12072,7 +12130,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_
          if self.config.deterministic_mode:
              self.gated_delta_rule = torch_chunk_gated_delta_rule
          else:
-@@ -401,7 +409,7 @@
+@@ -436,7 +444,7 @@ class GatedDeltaNet(_GDNBase):
              **kernel_inputs,
              initial_state=None,
              output_final_state=False,
@@ -12081,7 +12139,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_
              cu_seqlens=cu_seqlens_q,
              cp_context=chunkwise_cp_context,
          )
-@@ -586,6 +594,7 @@
+@@ -624,6 +632,7 @@ class GatedDeltaNet(_GDNBase):
              beta,
              alpha,
              cp_size_headwise=cp_size_headwise,

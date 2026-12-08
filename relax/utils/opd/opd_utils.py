@@ -67,7 +67,7 @@ def is_managed_opd_teacher_enabled(args: Any) -> bool:
     return (
         args.use_opd
         and args.opd_type == "sglang"
-        and (getattr(args, "teacher_hf_checkpoint", None) is not None or args.opd_teacher_routes is not None)
+        and (args.teacher_hf_checkpoint is not None or args.opd_teacher_routes is not None)
         and args.resource is not None
         and "teacher" in args.resource
     )
@@ -238,7 +238,7 @@ def maybe_start_managed_opd_teacher(args: Any, *, runtime_env: dict | None = Non
     # engine). When the per-engine knob is unset, fall back to a single replica
     # that uses all teacher GPUs (backward-compatible with the previous default).
     _, teacher_total_gpus = args.resource["teacher"]
-    gpus_per_replica = getattr(args, "teacher_num_gpus_per_engine", None) or teacher_total_gpus
+    gpus_per_replica = args.teacher_num_gpus_per_engine or teacher_total_gpus
     assert teacher_total_gpus % gpus_per_replica == 0, (
         f"teacher GPUs in --resource ({teacher_total_gpus}) must be divisible by "
         f"--teacher-num-gpus-per-engine ({gpus_per_replica})."
@@ -375,7 +375,7 @@ def _start_managed_multi_teacher(
     import ray
 
     _, total_teacher_gpus = args.resource["teacher"]
-    teacher_tp = getattr(args, "teacher_num_gpus_per_engine", None)
+    teacher_tp = args.teacher_num_gpus_per_engine
     delta_dir = args.opd_teacher_delta_dir
     if delta_dir:
         from relax.backends.sglang.adts import package_teacher_ids
@@ -983,7 +983,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
         # _start_managed_multi_teacher; here we only validate the spec.
         opd_teacher_routes = args.opd_teacher_routes
         if opd_teacher_routes is not None:
-            if getattr(args, "teacher_hf_checkpoint", None) is not None:
+            if args.teacher_hf_checkpoint is not None:
                 raise ValueError(
                     "--opd-teacher-routes is mutually exclusive with --teacher-hf-checkpoint. "
                     "Use routes for multi-teacher, or a single checkpoint for single-teacher."
@@ -997,7 +997,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
                 routes_map = _parse_teacher_routes(
                     opd_teacher_routes,
                     args.resource["teacher"][1],
-                    getattr(args, "teacher_num_gpus_per_engine", None),
+                    args.teacher_num_gpus_per_engine,
                 )
                 log.info(
                     "MOPD managed multi-teacher enabled: %d teachers, key='%s', sources=%s",
@@ -1007,9 +1007,7 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
                 )
 
         has_managed_teacher = (
-            getattr(args, "teacher_hf_checkpoint", None) is not None
-            and args.resource is not None
-            and "teacher" in args.resource
+            args.teacher_hf_checkpoint is not None and args.resource is not None and "teacher" in args.resource
         )
         has_managed_multi_teacher = (
             opd_teacher_routes is not None and args.resource is not None and "teacher" in args.resource

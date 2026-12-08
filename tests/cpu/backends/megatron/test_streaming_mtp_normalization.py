@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from relax.utils.data.stream_dataloader import StreamingTQIterator
+from relax.utils.timer import Timer
 
 
 _ROOT = Path(__file__).resolve().parents[4]
@@ -103,6 +104,7 @@ def _train_loop(monkeypatch, step, *, enable_mtp=True, per_token=False):
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
     namespace = {
         "torch": torch,
+        "Timer": Timer,
         "get_args": lambda: args,
         "get_model_config": lambda _: SimpleNamespace(),
         "DataIterator": type("UnusedDataIterator", (), {}),

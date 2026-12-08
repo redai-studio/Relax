@@ -2,6 +2,9 @@
 
 """Numeric Qwen3.8 performance oracles retained from the baseline branch."""
 
+from argparse import Namespace
+from types import SimpleNamespace
+
 import pytest
 
 from relax.utils.training.flops_counter import FlopsCounter
@@ -135,7 +138,62 @@ def test_flops_counter_qwen38_frozen_vision_forward_cost(qwen38_config):
     assert with_image - baseline == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("text_only", [False, True])
+def test_flops_counter_native_qwen4_uses_sparse_hybrid_formula(qwen38_config, text_only):
+    qwen38_config.model_type = "qwen4_moe"
+    qwen38_config.text_config.model_type = "qwen4_moe_text"
+    config = qwen38_config.text_config if text_only else qwen38_config
+    result, _ = FlopsCounter(config).estimate([512, 1024, 4096], 2.0, **_QWEN38_POLICY)
+    # Same audited dimensions as the existing oracle; only the published model
+    # names differ. A dense fallback drops the GDN/QSA/PLE/HC accounting.
+    assert result == pytest.approx(233.897266774016 / 2)
+
+
+@pytest.mark.parametrize("indexer_loss", [0.0, 0.1])
+def test_qwen4_mtp_mfu_without_indexer_freeze(qwen38_config, monkeypatch, indexer_loss):
+    from relax.utils.training import train_metric_utils
+
+    qwen38_config.model_type = "qwen4_moe"
+    text = qwen38_config.text_config
+    text.mtp_layer_types = ["indexed_attention"]
+    args = Namespace(
+        **_QWEN38_MTP,
+        freeze_params_name_list=[r"per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$"],
+        qsa_indexer_loss_coeff=indexer_loss,
+        wandb_always_use_train_step=False,
+    )
+    timer = SimpleNamespace(seq_lens=[512, 1024, 4096], log_dict=lambda: {"actor_train": 2.0}, reset=lambda: None)
+    metrics = {}
+    monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
+    monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda _, values, **kw: metrics.update(values))
+    monkeypatch.setattr("relax.utils.training.flops_counter.get_device_peak_flops", lambda unit: 148.0)
+    train_metric_utils.log_perf_data_raw(0, args, True, FlopsCounter(qwen38_config), world_size=32)
+
+    assert metrics["perf/actor_train_tokens"] == 5632
+    if indexer_loss == 0:
+        # MTP golden above plus the two PLE projections' and convolution's weight gradients.
+        ple_backward = 2 * (2560 * 2560 * 5 + 4 * 2560 * 4) * 5632 / 1e12
+        per_gpu = (261.24036079616 + ple_backward) / 2 / 32
+        assert metrics["perf/actor_train_tflops"] == pytest.approx(per_gpu)
+        assert metrics["perf/mfu/actor_train"] == pytest.approx(per_gpu / 148)
+    else:
+        assert "perf/actor_train_tflops" not in metrics
+        assert "perf/mfu/actor_train" not in metrics
+
+
 @pytest.mark.parametrize("policy", [{"lora_rank": 8}, {"only_train_params_name_list": ["output_layer"]}])
 def test_qwen38_flops_rejects_unvalidated_trainable_subset(qwen38_config, policy):
     result, _ = FlopsCounter(qwen38_config).estimate([1024], 1.0, **{**_QWEN38_POLICY, **policy})
     assert result == 0.0
+
+
+def test_qwen38_selective_heads_change_only_projection_flops(qwen38_config):
+    counter = FlopsCounter(qwen38_config)
+    policy = {**_QWEN38_POLICY, **_QWEN38_MTP}
+    full, _ = counter.estimate([512, 1024], delta_time=1.0, **policy)
+    selected, _ = counter.estimate([512, 1024], delta_time=1.0, lm_head_tokens=500, mtp_head_tokens=400, **policy)
+    # Three GEMMs (forward, input gradient, weight gradient), two FLOPs per MAC.
+    expected_saved = 6 * 2560 * 248320 * ((1536 - 500) + (1536 - 400)) / 1e12
+    assert full - selected == pytest.approx(expected_saved)
+    zero, _ = counter.estimate([512, 1024], delta_time=1.0, lm_head_tokens=0, mtp_head_tokens=0, **policy)
+    assert full - zero == pytest.approx(6 * 2560 * 248320 * 1536 * 2 / 1e12)

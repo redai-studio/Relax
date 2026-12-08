@@ -81,6 +81,7 @@ def _worker(rank, root):
                 use_persistent_ckpt_worker=True,
                 async_strategy="nvrx",
                 async_ckpt_use_cpu_shm=False,
+                only_load_weight=False,
             )
         )
         # Resolve after install: MCore itself calls the patched strategy getter.

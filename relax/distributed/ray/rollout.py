@@ -417,7 +417,7 @@ class EngineGroup:
             and self.skip_router_registration
             and self.router_ip
             and self.router_port
-            and self.sglang_overrides.get("dp_size", getattr(self.args, "sglang_dp_size", 1)) == 1
+            and self.sglang_overrides.get("dp_size", self.args.sglang_dp_size) == 1
             and parse(sglang_router.__version__) >= parse("0.3.0")
         )
 
@@ -5564,7 +5564,7 @@ def start_rollout_servers(args, pg) -> dict[str, RolloutServer]:
     routers_before = tuple(_LAUNCHED_ROUTER_PROCESSES)
     try:
         servers = _start_rollout_servers_impl(args, pg, groups)
-        if getattr(args, "use_agentic_rollout", False):
+        if args.use_agentic_rollout:
             from relax.agentic.rollout import bind_agentic_router
 
             bind_agentic_router(args.sglang_router_ip, args.sglang_router_port)
@@ -5634,7 +5634,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             if decode_count < 2 or any(group.worker_type == "regular" for group in model_cfg.engine_groups):
                 raise ValueError("Managed power-of-two startup requires at least two D engines and only PD groups")
             if any(
-                group.overrides.get("dp_size", getattr(args, "sglang_dp_size", 1)) != 1
+                group.overrides.get("dp_size", args.sglang_dp_size) != 1
                 for group in model_cfg.engine_groups
                 if group.worker_type != "placeholder"
             ):

@@ -1165,6 +1165,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             # update weight
             parser.add_argument(
+                "--qwen-ple-skip-frozen-sync",
+                action="store_true",
+                help="Skip frozen CPU PLE tables in Qwen3.8 and Qwen4 after the first successful full sync. "
+                "Uses the shared QWEN38_PLE_CPU_OFFLOAD environment setting; "
+                "rollout weight offload requires a full-model CPU backup on inference workers.",
+            )
+            parser.add_argument(
                 "--use-direct-gpu-weight-sync",
                 action="store_true",
                 help=(
@@ -3685,9 +3692,9 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError(f"--agent-env entry must include a non-empty key, got {item!r}.")
         if key.startswith("RELAX_"):
             raise ValueError(f"--agent-env does not allow reserved key {key!r}.")
-    runtime_groups = getattr(args, "agentic_runtime_groups", None)
+    runtime_groups = args.agentic_runtime_groups
     if runtime_groups is not None:
-        prepare_groups = getattr(args, "agentic_prepare_groups", 16)
+        prepare_groups = args.agentic_prepare_groups
         if runtime_groups <= 0 or prepare_groups <= 0:
             raise ValueError("--agentic-runtime-groups and --agentic-prepare-groups must be > 0.")
         if not args.fully_async or args.use_dynamic_global_batch_size:
@@ -3773,7 +3780,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
             "reinforce_plus_plus_baseline freezes inclusive group-mean centering; "
             "--agentic-custom-advantage-path is not supported."
         )
-    if not getattr(args, "rewards_normalization", True):
+    if not args.rewards_normalization:
         raise ValueError(
             "reinforce_plus_plus_baseline requires group-mean centering; "
             "--disable-rewards-normalization is not supported."
@@ -3903,8 +3910,18 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         return
     if args.loss_type != "policy_loss":
         raise ValueError("score_centering requires --loss-type policy_loss.")
-    if getattr(args, "multimodal_keys", None):
-        raise ValueError("score_centering currently accepts text-only training inputs.")
+    keys = getattr(args, "multimodal_keys", None)
+    if keys:
+        if set(keys) != {"image"}:
+            raise ValueError("Image policy capture supports images only")
+        if (
+            getattr(args, "use_agentic_rollout", False)
+            or getattr(args, "custom_generate_function_path", None)
+            or getattr(args, "custom_convert_samples_to_train_data_path", None)
+            or getattr(args, "rollout_function_path", None)
+            not in (None, "relax.engine.rollout.sglang_rollout.generate_rollout")
+        ):
+            raise ValueError("Image policy capture requires the standard SGLang rollout and data conversion")
     if args.train_backend == "fsdp":
         raise ValueError(
             "score_centering requires a text token policy-loss backend; the current FSDP backend trains diffusion."
@@ -4247,7 +4264,7 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
 
 
 def relax_validate_args(args):
-    if getattr(args, "qwen38_sft_mok_packing", False) and (
+    if args.qwen38_sft_mok_packing and (
         args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or args.custom_model_provider_path
     ):
         raise ValueError("--qwen38-sft-mok-packing requires the built-in patched Qwen3.8 Megatron Bridge provider")
@@ -4652,7 +4669,7 @@ def relax_validate_args(args):
             )
 
     if hasattr(args, "rollout_result_dir"):
-        if args.rollout_result_dir is None and getattr(args, "save", None):
+        if args.rollout_result_dir is None and args.save:
             args.rollout_result_dir = f"{args.save}/rollout_result"
         elif args.rollout_result_dir == "":
             args.rollout_result_dir = None
@@ -4717,7 +4734,7 @@ def relax_validate_args(args):
 
         validate_preference_args(args)
 
-    elif getattr(args, "sft_async_prepack", False):
+    elif args.sft_async_prepack:
         raise ValueError("--sft-async-prepack is only meaningful under --loss-type sft.")
 
     task_type = args.task_type
@@ -4979,13 +4996,20 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if args.loss_type == "sft" and args.task_type == "causal_lm" and args.custom_dataset_class_path:
+        from relax.utils.training.metadata_metrics import metadata_metrics_enabled
+
+        if metadata_metrics_enabled(args):
+            raise ValueError(
+                "sft_metric_groups requires the built-in dataset. Remove --custom-dataset-class or disable grouping."
+            )
     if args.task_type == "embedding":
         from relax.utils.training.embedding import validate_embedding_args
 
         validate_embedding_args(args)
     _validate_sft_epoch_eval_args(args)
     _normalize_sft_max_in_flight_steps(args, is_offline)
-    if not is_offline and getattr(args, "sft_train_data_prefetch", False):
+    if not is_offline and args.sft_train_data_prefetch:
         raise ValueError("--sft-train-data-prefetch is only meaningful for offline training.")
 
     # Custom YAML is applied late and may override any checkpoint or MTP option, so

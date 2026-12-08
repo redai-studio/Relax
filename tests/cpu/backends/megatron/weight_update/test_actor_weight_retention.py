@@ -8,6 +8,38 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize("kind", ["frozen_ple", "trainable_ple", "other_cpu_weight"])
+def test_retained_weight_backup_borrows_only_frozen_host_ple(monkeypatch, kind):
+    from relax.backends.megatron.weight_update import train_offload as module
+
+    name = "decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    if kind == "other_cpu_weight":
+        name = "decoder.layers.0.weight"
+    table = torch.ones(2, 2, requires_grad=kind == "trainable_ple")
+    strategy = module._SelectiveOffloadStrategy([], None, SimpleNamespace())
+    monkeypatch.setattr(strategy, "validate_optimizer_storage_aliases", lambda: None)
+    monkeypatch.setattr(strategy, "_clear_moe_dispatcher_caches", lambda: None)
+    monkeypatch.setattr(strategy, "_offload_training_state", lambda **kwargs: None)
+    monkeypatch.setattr(module.device_module, "empty_cache", lambda: None)
+    # Exercise the CPU-only host-buffer branch; no CUDA tensor or allocation.
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    done = Mock()
+    monkeypatch.setattr(torch.cuda, "Event", lambda: done)
+    if kind != "frozen_ple":
+        with pytest.raises(RuntimeError, match="requires CUDA weights"):
+            strategy.begin_weight_sync({name: table}, overlap=True)
+        return
+    assert strategy.begin_weight_sync({name: table}, overlap=True) is done
+    snapshot = strategy.finish_weight_sync()
+    assert snapshot[name].data_ptr() == table.data_ptr()
+    torch.testing.assert_close(snapshot[name], table)
+    cached = strategy._standalone_cpu_weights.get(name)
+    assert cached is None or cached.data_ptr() == table.data_ptr()
+    done.synchronize.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("failure", "keep_process_groups"),
     [(None, False), (None, True), ("receiver", False), ("backup", False), ("skipped", False)],

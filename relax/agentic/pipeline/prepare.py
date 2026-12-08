@@ -31,9 +31,8 @@ class PrepareDomain:
         self._prelaunch_next_step = False
         args = getattr(runtime_domain, "args", None)
         self._prepare_limit = (
-            getattr(args, "agentic_prepare_groups", 16)
-            if getattr(args, "agentic_runtime_groups", None) is not None
-            and getattr(runtime_domain, "rollout_mode", "train") == "train"
+            args.agentic_prepare_groups
+            if args.agentic_runtime_groups is not None and getattr(runtime_domain, "rollout_mode", "train") == "train"
             else None
         )
         self._next_group_sequence = 0

@@ -1,4 +1,8 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
 from abc import ABC, abstractmethod
+
+from .param_filter import WeightSyncFilter
 
 
 class HfWeightIteratorBase(ABC):
@@ -19,6 +23,7 @@ class HfWeightIteratorBase(ABC):
         self.model = model
         self.model_name = model_name
         self.quantization_config = quantization_config
+        self.param_filter = WeightSyncFilter(args, model)
 
     @abstractmethod
     def get_hf_weight_chunks(self, megatron_local_weights):
