@@ -158,6 +158,23 @@ def _assistant_identity(message: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _source_context_identity(context: dict[str, Any]) -> dict[str, Any]:
+    # The SDK may clean a whitespace text block from an older tool reply too.
+    # This key only matches client histories; the committed messages stay exact.
+    messages = []
+    for message in context["messages"]:
+        content = message.get("content")
+        if (
+            message.get("role") == "assistant"
+            and message.get("tool_calls")
+            and isinstance(content, str)
+            and content.isspace()
+        ):
+            message = {**message, "content": ""}
+        messages.append(message)
+    return {**context, "messages": messages}
+
+
 @dataclass(frozen=True)
 class _CapturedSegment:
     source_context: dict[str, Any]
@@ -204,7 +221,7 @@ class ContextCapture:
                     "tools": prefix_request["tools"],
                     "chat_template_kwargs": prefix_request["chat_template_kwargs"],
                 }
-                if prefix_context != segment.source_context:
+                if _source_context_identity(prefix_context) != _source_context_identity(segment.source_context):
                     continue
                 committed_messages = segment.context["messages"]
                 committed_identity = _assistant_identity(committed_messages[-1])

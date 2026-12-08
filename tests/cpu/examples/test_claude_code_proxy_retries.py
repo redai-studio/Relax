@@ -442,3 +442,71 @@ def test_proxy_capture_twenty_four_fragmented_tool_turns_export_one_complete_rec
         expected.append({"role": "tool", "tool_call_id": f"call-{turn}", "content": f"result-{turn}"})
     assert len(calls) == 24
     assert len(records[0]["messages"]) == 48
+
+
+@pytest.mark.parametrize("historical_change", ["drop_whitespace", "visible_text", "thinking", "arguments"])
+def test_proxy_capture_late_historical_cleanup_preserves_only_equivalent_history(
+    proxy, model_replies, historical_change
+):
+    proxy, calls = proxy
+    history = [{"role": "user", "content": "inspect sequentially"}]
+    committed = [history[0]]
+    for turn in range(3):
+        reply = {
+            "role": "assistant",
+            "content": "\n\n",
+            "reasoning_content": f"Check {turn}.",
+            "tool_calls": [
+                {
+                    "id": f"call-{turn}",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": f'{{"index":{turn}}}'},
+                }
+            ],
+        }
+        model_replies.append(copy.deepcopy(reply))
+        assert send(proxy, {"messages": copy.deepcopy(history), "max_tokens": 32}) == "\n\n"
+        assert calls[-1]["messages"] == committed
+        committed.append(reply)
+        history.extend(
+            [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": f"Check {turn}."},
+                        {"type": "text", "text": "\n\n"},
+                        {"type": "tool_use", "id": f"call-{turn}", "name": "lookup", "input": {"index": turn}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": f"call-{turn}", "content": f"result-{turn}"},
+                    ],
+                },
+            ]
+        )
+        committed.append({"role": "tool", "tool_call_id": f"call-{turn}", "content": f"result-{turn}"})
+    expected = copy.deepcopy(committed)
+    if historical_change == "drop_whitespace":
+        # This block was present in multiple earlier requests, then the SDK drops it.
+        del history[1]["content"][1]
+    elif historical_change == "visible_text":
+        history[1]["content"][1]["text"] = "Actual edit."
+        expected[1]["content"] = "Actual edit."
+    elif historical_change == "thinking":
+        history[1]["content"][0]["thinking"] = "Changed reasoning."
+        expected[1]["reasoning_content"] = "Changed reasoning."
+    else:
+        history[1]["content"][2]["input"]["index"] = 999
+        expected[1]["tool_calls"][0]["function"]["arguments"] = '{"index":999}'
+    model_replies.append({"role": "assistant", "content": "done"})
+    payload = {"messages": history, "max_tokens": 32}
+    assert send(proxy, payload) == "done"
+    assert calls[-1]["messages"] == expected
+    records = proxy.capture.export(1.0)
+    assert len(records) == (1 if historical_change == "drop_whitespace" else 2)
+    assert records[-1]["messages"] == [*expected, {"role": "assistant", "content": "done"}]
+    assert send(proxy, payload) == "done"
+    assert len(calls) == 4
+    assert proxy.capture.export(1.0) == records
