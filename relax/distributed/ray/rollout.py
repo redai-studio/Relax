@@ -1546,6 +1546,7 @@ class RolloutManager(EvalJudgeMixin, ReloadableMixin):
     def _initialize_rollout(self, data_source=None):
         args, pg = self.args, self.pg
         inference_only = self._inference_only
+        self.recovering = False
         self._engine_shutdown_confirmed = False
         self._unconfirmed_rollback_placement_groups = []
         self._unconfirmed_rollback_engines = []
@@ -1983,7 +1984,9 @@ class RolloutManager(EvalJudgeMixin, ReloadableMixin):
             raise RuntimeError("Rollout manager is closing")
         self._worker = worker
 
-    async def close_managed(self, worker: Any = None) -> None:
+    async def close_managed(self, worker: Any = None, *, recovering: bool = False) -> None:
+        if recovering:
+            self.recovering = True
         if worker is not None:
             self._worker = worker
         worker = self._worker
@@ -2610,7 +2613,8 @@ class RolloutManager(EvalJudgeMixin, ReloadableMixin):
         failures = []
         for engine in all_engines:
             try:
-                ref = engine.shutdown.remote()
+                shutdown = engine.shutdown_for_recovery if self.recovering else engine.shutdown
+                ref = shutdown.remote()
                 shutdown_refs.append((engine, ref))
             except Exception as e:
                 failures.append(e)

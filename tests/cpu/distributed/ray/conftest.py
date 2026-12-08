@@ -253,6 +253,7 @@ def create_test_manager(args=None, servers=None):
     manager._scale_weight_sync_precheck_port_allocation_lock = asyncio.Lock()
     manager.args = args
     manager._inference_only = False
+    manager.recovering = False
     manager._engine_shutdown_confirmed = False
     manager._unconfirmed_rollback_engines = []
     manager._unconfirmed_rollback_placement_groups = []
