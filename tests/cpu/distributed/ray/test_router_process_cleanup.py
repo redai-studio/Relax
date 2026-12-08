@@ -25,9 +25,9 @@ def test_rollout_manager_dispose_stops_owned_router_even_if_engine_shutdown_fail
         if shutdown_fails:
             raise RuntimeError("engine shutdown failed")
 
-    from relax.distributed.ray.rollout import EnginePool
+    from relax.distributed.ray.rollout import RolloutEnginePool
 
-    pool = object.__new__(EnginePool)
+    pool = object.__new__(RolloutEnginePool)
     pool.__dict__.update(
         _inference_only=False,
         _engine_shutdown_confirmed=False,

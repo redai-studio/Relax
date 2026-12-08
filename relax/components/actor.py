@@ -128,7 +128,9 @@ class Actor(Base):
         """Set the rollout manager and initialize weights."""
         self.rollout_manager = rollout_manager
         if self.config.train_backend == "megatron":
-            self._managed_lora_publication = ray.get(rollout_manager.get_lora_training_config.remote()) is not None
+            self._managed_lora_publication = (
+                ray.get(rollout_manager.pool_call.remote("get_lora_training_config")) is not None
+            )
         self.actor_model.set_rollout_manager(self.rollout_manager)
 
         # The backend owns sync and offload lifecycles. SFT syncs before predict.
@@ -140,7 +142,9 @@ class Actor(Base):
         idle."""
         self.rollout_manager = rollout_manager
         if self.config.train_backend == "megatron":
-            self._managed_lora_publication = ray.get(rollout_manager.get_lora_training_config.remote()) is not None
+            self._managed_lora_publication = (
+                ray.get(rollout_manager.pool_call.remote("get_lora_training_config")) is not None
+            )
         wait_all(self.actor_model.async_inference_call("set_rollout_manager", rollout_manager))
 
     def recovery_update_weights_colocate(
