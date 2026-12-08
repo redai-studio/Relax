@@ -3,6 +3,7 @@
 import json
 import logging
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -35,6 +36,23 @@ def _make_args() -> SimpleNamespace:
         use_dynamic_global_batch_size=False,
         over_sampling_batch_size=1,
     )
+
+
+def test_post_process_env_keeps_credentials_out_of_logs(monkeypatch):
+    logger = Mock()
+    monkeypatch.setattr("relax.utils.utils.logger", logger)
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "HF_TOKEN,CLEARML_API_SECRET_KEY")
+    monkeypatch.setenv("CLEARML_API_SECRET_KEY", "test-clearml-secret-do-not-log")
+    configured = {"HF_TOKEN": "test-hf-token-do-not-log", "CUSTOM_AUTH": "test-custom-secret-do-not-log"}
+
+    result = post_process_env(_make_args(), {"env_vars": configured.copy()})["env_vars"]
+
+    expected = {**configured, "CLEARML_API_SECRET_KEY": "test-clearml-secret-do-not-log"}
+    assert all(result[name] == value for name, value in expected.items())
+    messages = "\n".join(str(call) for call in logger.mock_calls)
+    assert all(value not in messages for value in expected.values())
+    assert all(name in messages for name in expected)
 
 
 def test_sft_tq_shards_is_registered_and_typed(monkeypatch):

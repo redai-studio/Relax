@@ -30,6 +30,11 @@ from relax.utils.opd.opd_utils import (
 from relax.utils.replay import capture_hooks
 from relax.utils.training.dataset_metrics import dataset_loss_sums, finalize_dataset_loss_metrics
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
+from relax.utils.training.metadata_metrics import (
+    METADATA_GROUP_FIELD,
+    finalize_metadata_loss_metrics,
+    metadata_loss_sums,
+)
 from relax.utils.training.packing_metrics import record_head_rows
 from relax.utils.training.ppo_utils import (
     calculate_log_probs_and_entropy,
@@ -79,6 +84,7 @@ def normalize_reduced_loss_metrics(keys: list[str], values: list[float]) -> dict
     denominator = values[0]
     metrics = dict(zip(keys, values[1:], strict=True))
     dataset_metrics = finalize_dataset_loss_metrics(metrics)
+    dataset_metrics.update(finalize_metadata_loss_metrics(metrics))
     keys = list(metrics)
     numerators = list(metrics.values())
     if denominator == 0:
@@ -571,7 +577,22 @@ def get_log_probs_and_entropy(
                 expected_rows, indices = selective_logit_rows[sample_idx]
                 if expected_rows != full_rows:
                     raise ValueError("Selective logits metadata does not match response length")
-                # Keep the original head/collective path for all-zero masks.
+                if indices.numel() == 0 and full_rows > 0 and gather_topk_token_ids is None:
+                    # Run a 1-row zero-weighted dummy projection so TP collectives
+                    # and FSDP/DDP weight-grad hooks still fire without scoring
+                    # every masked-out token.
+                    record_head_rows("lm", 1)
+                    dummy_lp = _chunked_sft_log_probs(
+                        hidden[:1],
+                        tokens.new_zeros(1),
+                        args=args,
+                        lm_head_forward=lm_head_forward,
+                        tp_group=tp_group,
+                        chunk_size=sft_chunk_size,
+                        unfused_wgrad=unfused_wgrad,
+                    )
+                    res["log_probs"].append(dummy_lp.new_zeros(full_rows) + dummy_lp.sum() * 0)
+                    continue
                 if 0 < indices.numel() < full_rows:
                     selected_rows = indices
                     hidden = hidden.index_select(0, indices)
@@ -1430,13 +1451,11 @@ def _sft_loss_metrics(
     loss."""
     metrics = {"loss": loss.clone().detach()}
     names = getattr(args, "_sft_dataset_names", ())
-    if not names:
+    groups = batch.get(METADATA_GROUP_FIELD)
+    if not names and groups is None:
         return metrics
     if negate:
         token_losses = -token_losses.detach()
-    dataset_ids = batch.get("dataset_ids")
-    if dataset_ids is None:
-        raise ValueError("YAML mixture training requires dataset_ids in every microbatch")
     masks = get_cp_local_loss_masks(
         batch["total_lengths"],
         batch["response_lengths"],
@@ -1450,7 +1469,13 @@ def _sft_loss_metrics(
     cp_rank = batch.get("dynamic_cp_rank")
     if cp_rank is None:
         cp_rank = mpu.get_context_parallel_rank()
-    metrics.update(dataset_loss_sums(names, dataset_ids, token_losses, masks, count_samples=cp_rank == 0))
+    if names:
+        dataset_ids = batch.get("dataset_ids")
+        if dataset_ids is None:
+            raise ValueError("YAML mixture training requires dataset_ids in every microbatch")
+        metrics.update(dataset_loss_sums(names, dataset_ids, token_losses, masks, count_samples=cp_rank == 0))
+    if groups is not None:
+        metrics.update(metadata_loss_sums(groups, token_losses, masks, count_samples=cp_rank == 0))
     return metrics
 
 

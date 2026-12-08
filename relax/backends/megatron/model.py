@@ -56,6 +56,11 @@ from relax.utils.opd.opd_utils import consume_opd_train_data
 from relax.utils.replay import capture_hooks
 from relax.utils.straggler import note_microbatch_tokens, straggler_timers
 from relax.utils.timer import Timer, timer
+from relax.utils.training.metadata_metrics import (
+    METADATA_GROUP_FIELD,
+    align_metadata_step_metrics,
+    metadata_metrics_enabled,
+)
 from relax.utils.training.nonfinite_grad import (
     NonFiniteGradientNormError,
     configure_nonfinite_guard,
@@ -1360,6 +1365,7 @@ def forward_only(
 
 def _reduce_loss_metrics(
     losses_reduced: list[dict[str, object]],
+    args: Namespace,
 ) -> tuple[list[str], torch.Tensor, torch.Tensor]:
     """Sum the per-microbatch metric vectors and reduce them over DP+CP once.
 
@@ -1367,11 +1373,23 @@ def _reduce_loss_metrics(
     denominator is the CP-local effective token count. The globally reduced
     token count is appended to the same collective so the zero-token check does
     not need a second DP+CP all-reduce.
+
+    Metadata-grouped SFT metrics are sparse across microbatches and ranks, so
+    align their key set first (on the Gloo DP+CP group) before the tensor
+    reduction below.
     """
-    keys = losses_reduced[0]["keys"]
-    values = losses_reduced[0]["values"]
-    for x in losses_reduced[1:]:
-        values += x["values"]
+    if args.loss_type == "sft" and args.task_type == "causal_lm" and metadata_metrics_enabled(args):
+        keys, values = align_metadata_step_metrics(
+            losses_reduced,
+            process_group=mpu.get_data_parallel_group_gloo(with_context_parallel=True),
+            known_keys=getattr(args, "_sft_metadata_metric_keys", ()),
+        )
+        args._sft_metadata_metric_keys = tuple(keys)
+    else:
+        keys = losses_reduced[0]["keys"]
+        values = losses_reduced[0]["values"]
+        for x in losses_reduced[1:]:
+            values += x["values"]
     assert len(keys) + 1 == values.numel()
     num_tokens = sum(x["num_tokens"] for x in losses_reduced).reshape(1)
     reduce_buf = torch.cat((values, num_tokens.to(dtype=values.dtype)))
@@ -1579,6 +1597,7 @@ def train_one_step(
                     "loss_masks",
                     "classification_labels",
                     "dataset_ids",
+                    METADATA_GROUP_FIELD,
                     "log_probs",
                     "ref_log_probs",
                     "preference_branch_pair_ids",
@@ -1834,7 +1853,7 @@ def train_one_step(
     metric_values: torch.Tensor | None = None
     global_num_tokens: torch.Tensor | None = None
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
-        metric_keys, metric_values, global_num_tokens = _reduce_loss_metrics(losses_reduced)
+        metric_keys, metric_values, global_num_tokens = _reduce_loss_metrics(losses_reduced, args)
 
     # CI check: verify only MTP parameters have non-zero gradients when truncation happens
     # This check must happen before optimizer.step() as gradients may be modified during step
@@ -2585,7 +2604,7 @@ def _apply_fp8_quantization_config(config_path, strategy, block_size, modules_to
     with open(config_path) as f:
         cfg = json.load(f)
     cfg["quantization_config"] = build_quantization_config(strategy, block_size, modules_to_not_convert)
-    if cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text"):
+    if cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
         # The Qwen export policy retains the trainable PLE table in BF16.
         cfg.get("text_config", cfg)["ple_embedding_dtype"] = "bfloat16"
     with open(config_path, "w") as f:

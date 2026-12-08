@@ -22,7 +22,7 @@ from relax.utils.agentic_obs import agentic_obs_enabled
 from relax.utils.agentic_obs.records import UNASSIGNED_SAMPLE_EXPORT_ID, encode_group_ids, group_ids_to_tensor
 from relax.utils.data.image_refs import MULTIMODAL_PAYLOAD_FIELDS
 from relax.utils.device import get_ray_accelerator_name
-from relax.utils.env import KERNEL_CACHE_ENV_NAMES, Envs, mask_if_sensitive, validate_env
+from relax.utils.env import KERNEL_CACHE_ENV_NAMES, Envs, validate_env
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
 from relax.utils.types import Sample
@@ -649,10 +649,7 @@ def post_process_env(args, env):
     # tokenizer threads without overriding an explicit runtime configuration.
     env["env_vars"].setdefault("TOKENIZERS_PARALLELISM", "true")
 
-    logger.info(
-        "Ray runtime env: %s",
-        {name: mask_if_sensitive(name, value) for name, value in env["env_vars"].items()},
-    )
+    logger.info("Ray runtime env variable names: %s", sorted(env["env_vars"]))
 
     # Last point where both env sources are merged and still on the driver:
     # reject unparseable declared variables here, where a single traceback is
