@@ -255,7 +255,7 @@ def test_train_one_step_preserves_logical_batch_and_capture(
         param_groups=[],
         mtp_only_training=False,
     )
-    scheduler = SimpleNamespace(step=lambda increment: calls["scheduler"].append(increment), mtp_only_training=False)
+    scheduler = SimpleNamespace(step=lambda increment: calls["scheduler"].append(increment))
     optimizer_observations = []
     monkeypatch.setattr(train_hooks, "record_optimizer_result", optimizer_observations.append)
     monkeypatch.setattr(model_module, "get_args", lambda: args)
@@ -300,7 +300,7 @@ def test_train_one_step_preserves_logical_batch_and_capture(
         rollout_id=0,
         step_id=3,
         data_iterator=[[]],
-        model=[SimpleNamespace(zero_grad_buffer=lambda: None, mtp_only_training=False)],
+        model=[SimpleNamespace(zero_grad_buffer=lambda: None)],
         optimizer=optimizer,
         opt_param_scheduler=scheduler,
         num_microbatches=1,
